@@ -5,6 +5,7 @@ from collections import defaultdict
 from contextlib import closing
 from functools import lru_cache
 import importlib
+import os
 from pathlib import Path
 import re
 import sqlite3
@@ -21,10 +22,26 @@ GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": 
 TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
         ".sh", ".md", ".txt", ".rs", ".rb", ".cs", ".kt", ".c", ".cpp", ".h", ".php"}
 IGNORE_DIRS = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv", "target"}
-WORD = re.compile(rb"(?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]{2,95}(?![A-Za-z_0-9])")
+# Bytes >= 0x80 belong to a non-ASCII character, so they are not word boundaries.
+WORD = re.compile(rb"(?<![A-Za-z_0-9\x80-\xff])[A-Za-z_][A-Za-z_0-9]{2,95}(?![A-Za-z_0-9\x80-\xff])")
+# The spellings lookup() accepts. A syntax identifier is indexed only when its whole token is one.
+TERM = re.compile(rb"[A-Za-z_][A-Za-z_0-9]{2,95}")
 DECLARATIONS = {"function_definition", "class_definition", "function_declaration", "method_declaration",
                 "class_declaration", "interface_declaration", "method_definition", "type_spec",
-                "type_alias_declaration", "variable_declarator", "constructor_declaration", "enum_declaration"}
+                "type_alias_declaration", "variable_declarator", "constructor_declaration", "enum_declaration",
+                "abstract_class_declaration", "function_signature", "method_signature",
+                "abstract_method_signature", "internal_module", "module", "generator_function_declaration",
+                "record_declaration", "annotation_type_declaration", "const_spec", "var_spec", "type_alias",
+                "method_elem", "field_definition", "public_field_definition", "property_signature", "enum_constant"}
+# Variables declared inside a function body are locals, not definitions other code can use.
+VARIABLES = {"variable_declarator", "const_spec", "var_spec"}
+FUNCTION_BODIES = {"function_definition", "lambda", "function_declaration", "function_expression", "function",
+                   "arrow_function", "method_definition", "generator_function_declaration", "generator_function",
+                   "method_declaration", "constructor_declaration", "lambda_expression", "func_literal"}
+# Python assignments at module or class level declare their plain names.
+BINDING_TARGETS = {"identifier", "pattern_list", "tuple_pattern"}
+# `shorthand_property_identifier_pattern` is the name bound by `const {payout} = ...`.
+IDENTIFIERS = ("identifier", "identifier_pattern")
 IMPORTS = {"import_statement", "import_from_statement", "import_declaration", "import_spec",
            "export_statement"}
 MAX_FILE = 128 * 1024
@@ -32,6 +49,7 @@ MAX_TREE = 16 * 1024 * 1024
 MAX_RECORDS = 8192
 MAX_BYTES = 256 * 1024 * 1024
 MAX_POSTINGS = 1_000_000
+LOOKUP_SECONDS = 0.25
 
 
 @lru_cache(maxsize=len(GRAMMARS))
@@ -54,27 +72,62 @@ def postings(language, data):
                 if len(result) == MAX_RECORDS:
                     return result
         return result
+    syntax(language, data, result)
     if language == "python":
-        result.update(sorted(local_calls(data))[:MAX_RECORDS])
+        # Calls fill what the syntax walk left, so a call-heavy file keeps its definitions.
+        # A caller row replaces the plain reference at the same place.
+        for term, line, kind in sorted(local_calls(data)):
+            result.discard((term, line, "reference"))
+            if len(result) >= MAX_RECORDS:
+                break
+            result.add((term, line, kind))
+    return result
+
+
+def syntax(language, data, result):
     tree = parser(language).parse(data)
-    stack = [(tree.root_node, False, False)]
+    stack = [(tree.root_node, False, False, False)]
     while stack and len(result) < MAX_RECORDS:
-        node, in_import, definition = stack.pop()
+        node, in_import, definition, local = stack.pop()
         name = node.type
         # An inline exported declaration still has ordinary definition/reference children.
         in_import = in_import or (name in IMPORTS and
                                   (name != "export_statement" or node.child_by_field_name("source") is not None))
-        if not node.named_child_count and (name.endswith("identifier") or in_import and "string" in name):
+        if not node.named_child_count and (name.endswith(IDENTIFIERS) or in_import and "string" in name):
             kind = "definition" if definition else "import" if in_import else "reference"
+            token = data[node.start_byte:node.end_byte]
+            if name.endswith(IDENTIFIERS):
+                # `$total`, `total$net` and `#total` are other names than `total`.
+                if TERM.fullmatch(token):
+                    result.add((token.decode(), node.start_point.row + 1, kind))
+                continue
             for offset, line in enumerate(data[node.start_byte:node.end_byte].split(b"\n"), node.start_point.row + 1):
                 for word in WORD.finditer(line):
                     result.add((word[0].decode(), offset, kind))
                     if len(result) == MAX_RECORDS:
-                        return result
+                        return
         else:
-            declared = node.child_by_field_name("name") if name in DECLARATIONS else None
-            stack.extend((child, in_import, child == declared) for child in reversed(node.named_children))
-    return result
+            declared = () if local and name in VARIABLES else declared_names(language, node)
+            local = local or name in FUNCTION_BODIES
+            # A declared name may be a pattern (`const {payout} = ...`) or dotted (`namespace A.B`):
+            # its parts are definitions too, except a pattern's property keys and default values.
+            stack.extend((child, in_import, child in declared or definition and
+                          node.field_name_for_named_child(position) not in {"key", "right"}, local)
+                         for position, child in reversed(list(enumerate(node.named_children))))
+
+
+def declared_names(language, node):
+    if node.type in DECLARATIONS:
+        # A JavaScript class field names itself in `property`.
+        return node.children_by_field_name("name") or node.children_by_field_name("property")
+    if language == "python" and node.type == "assignment":
+        left, statement = node.child_by_field_name("left"), node.parent
+        scope = statement.parent if statement is not None and statement.type == "expression_statement" else None
+        if scope is not None and (scope.type == "module" or scope.type == "block" and
+                                  scope.parent is not None and scope.parent.type == "class_definition") and \
+                left.type in BINDING_TARGETS and all(c.type == "identifier" for c in left.named_children):
+            return [left]
+    return ()
 
 
 def local_git(repo):
@@ -87,7 +140,8 @@ def repository_key(args, env):
     # git-sync replaces the current worktree path; its common Git directory is stable.
     common = subprocess.run([*args, "rev-parse", "--path-format=absolute", "--git-common-dir"],
                             env=env, capture_output=True, check=True, timeout=1).stdout
-    return str(Path(common.decode().rstrip("\n")).resolve())
+    # Bytes, stored as a BLOB: a checkout path need not be UTF-8, and the key must stay lossless.
+    return os.fsencode(Path(os.fsdecode(common.rstrip(b"\n"))).resolve())
 
 
 def resolve(args, env, revision):
@@ -145,7 +199,7 @@ CREATE INDEX IF NOT EXISTS referenced_blobs ON files(lang,oid);
 CREATE TABLE IF NOT EXISTS blobs(lang TEXT, oid TEXT, count INTEGER, PRIMARY KEY(lang,oid)) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS postings(lang TEXT, oid TEXT, term TEXT, line INTEGER, kind TEXT,
                                     PRIMARY KEY(lang,oid,term,line,kind)) WITHOUT ROWID;
-CREATE INDEX IF NOT EXISTS terms ON postings(term,lang,oid);
+CREATE INDEX IF NOT EXISTS term_kinds ON postings(term,kind,lang,oid);
 """
 
 
@@ -191,6 +245,9 @@ def build(repo, revision, cache_dir):
     args, env = local_git(Path(repo).resolve(strict=True))
     checkout = repository_key(args, env)
     commit = resolve(args, env, revision)
+    # git-sync can replace and delete this worktree while the build runs. The commit is
+    # resolved; read its objects through the stable common Git directory.
+    args = ["git", "--no-replace-objects", "--git-dir=" + os.fsdecode(checkout)]
     path = Path(cache_dir) / DATABASE
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=60)) as db, db:
@@ -242,25 +299,54 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     """Find exact identifier matches in one prewarmed commit. A missing/busy cache is a normal miss."""
     if not valid_sha(revision) or limit < 1:
         return []
-    words = sorted({v for v in terms if isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{2,95}", v)})[:32]
+    # Keep the caller's order: when more than 32 terms are given, the first ones are searched.
+    words = list(dict.fromkeys(v for v in terms if isinstance(v, str) and v.isascii() and TERM.fullmatch(v.encode())))[:32]
     if not words:
         return []
-    selected = sorted(set(kinds) or {"definition", "reference", "caller", "import", "text"})
-    if not set(selected) <= {"definition", "reference", "caller", "import", "text"}:
+    ranked = ("definition", "caller", "import", "reference", "text")
+    if not set(kinds) <= set(ranked):
         raise ValueError("Unknown repository index location kind")
-    params = ",".join("?" for _ in words)
-    filters = ",".join("?" for _ in selected)
-    query = f"""SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
-                ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term IN ({params}) AND p.kind IN ({filters})
-                ORDER BY f.path,p.line,p.kind LIMIT ?"""
+    selected = [kind for kind in ranked if not kinds or kind in kinds]
+    query = """SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
+               ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term=? AND p.kind=?
+               ORDER BY f.path, p.line LIMIT ?"""
     uri = (Path(cache_dir) / DATABASE).resolve().as_uri() + "?mode=ro"
+    cap = min(limit, 256)
+    hits = []
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
-            deadline = time.monotonic() + 0.25
+            end = time.monotonic() + LOOKUP_SECONDS
+            deadline = end
             db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
-            return db.execute(query, (revision, *words, *selected, min(limit, 256))).fetchall()
+            # Each term gets an equal share of the time left, so a very common term that runs
+            # out of time does not discard the other terms' hits. Within a term, one query per
+            # kind, definitions first: a term's many references cannot cost it its definition.
+            for left, word in zip(range(len(words), 0, -1), words):
+                now = time.monotonic()
+                deadline = now + max(end - now, 0) / left
+                rows = []
+                hits.append(rows)
+                for kind in selected:
+                    try:
+                        rows += db.execute(query, (revision, word, kind, cap - len(rows))).fetchall()
+                    except sqlite3.OperationalError as error:
+                        if "interrupted" not in str(error):
+                            raise
+                        break
+                    if len(rows) >= cap:
+                        break
     except sqlite3.Error:
         return []
+    # Take each term's best rows in turn (definitions first), so one common term cannot
+    # fill the result, then return them in path order.
+    found = set()
+    for rank in range(cap):
+        for rows in hits:
+            if len(found) >= cap:
+                return sorted(found)
+            if rank < len(rows):
+                found.add(rows[rank])
+    return sorted(found)
 
 
 def main():
@@ -280,10 +366,11 @@ def main():
         repos = [p.checkout for p in parse_projects(managed).values()] if managed else []
     failed = False
     for repo in repos:
+        shown = str(repo).encode("utf-8", "backslashreplace").decode()
         try:
             commit, files, parsed = build(repo, options.revision, options.cache_dir)
-            print(f"{repo}: {commit} ({files} files, {parsed} new blobs)")
-        except (OSError, ReviewError, sqlite3.Error, subprocess.SubprocessError) as error:
-            print(f"{repo}: index unavailable ({type(error).__name__})")
+            print(f"{shown}: {commit} ({files} files, {parsed} new blobs)")
+        except (OSError, ReviewError, sqlite3.Error, subprocess.SubprocessError, UnicodeError) as error:
+            print(f"{shown}: index unavailable ({type(error).__name__})")
             failed = True
     return int(failed)

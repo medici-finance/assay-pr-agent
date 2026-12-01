@@ -99,9 +99,83 @@ def atoms(f):
         out.append({"id": atom_id(f.path, hunk), "head": [min(head), max(head)] if head else None,
                     "near": near, "added": len(added), "removed": len(removed),
                     "text": [line.value.rstrip("\r\n") for line in (*added, *removed)],
+                    # The changed lines that are code, not inside a string or comment, on their own side.
+                    "defines": code_lines(f.path, hunk),
                     # Unchanged lines the hunk shows: a use or import there still ties the change to another file.
                     "context": [line.value.rstrip("\r\n") for line in hunk if line.is_context]})
     return out
+
+
+def code_lines(path, hunk):
+    """The added and removed lines of a hunk that are code: each side is read with the lines it shows."""
+    out = []
+    for changed, side in ((lambda line: line.is_added, lambda line: not line.is_removed),
+                          (lambda line: line.is_removed, lambda line: not line.is_added)):
+        rows = [line for line in hunk if side(line)]
+        flags = defining_lines(path, [line.value.rstrip("\r\n") for line in rows])
+        out += [line.value.rstrip("\r\n") for line, code in zip(rows, flags, strict=True) if code and changed(line)]
+    return out
+
+
+# A line that opens a Python block: a docstring's opening quotes follow one.
+HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b.*:\s*$")
+
+
+def defining_lines(path, lines):
+    """For each line of one side of a hunk, whether it can define a name.
+
+    Python lines inside a string that visibly opens, and whole-line `#` comments, cannot. Every other
+    language is read line by line, as before: tracking its strings, comments and regular expressions
+    by hand was a lexer per language, so a definition inside a block comment there still counts.
+    """
+    name = path.rsplit("/", 1)[-1].lower()
+    extension = name.rsplit(".", 1)[-1] if "." in name else name
+    if extension not in ("py", "pyi", "pyx"):
+        return [True] * len(lines)
+    return [code and not text.lstrip().startswith("#") for text, code in zip(lines, python_scan(lines), strict=True)]
+
+
+# What comes right before a triple quote that opens a string: an assignment, an argument, a return.
+OPENS_STRING = re.compile(r"(?:[=(\[{,:]|\breturn|\byield|\bprint)\s*[rRbBuUfF]{0,2}$")
+
+
+def python_scan(lines):
+    """Whether each Python line starts outside a string.
+
+    A hunk can begin inside a string it does not show, and nothing in view says so for sure. So a triple
+    quote opens a string only where the opening is plain: right after a block header (a docstring), or
+    after an assignment, an argument or a return on its line. Any other triple quote is taken to close a
+    string out of view, and the lines around it stay code. A definition is then dropped only inside a
+    string that visibly opened, never by a guess about what came before the hunk.
+    """
+    flags, state, previous = [], None, ""
+    for text in lines:
+        flags.append(state is None)
+        i = 0
+        while i < len(text):
+            if state:
+                end = text.find(state, i)
+                if end < 0:
+                    break
+                i, state = end + 3, None
+                continue
+            char = text[i]
+            if char == "#":
+                break
+            if char in "\"'":
+                if text.startswith(char * 3, i):
+                    before = text[:i].rstrip()
+                    if (not before and HEADER.match(previous)) or OPENS_STRING.search(before):
+                        state = char * 3
+                    i += 3
+                    continue
+                i += 1
+                while i < len(text) and text[i] != char:
+                    i += 2 if text[i] == "\\" else 1
+            i += 1
+        if text.strip():
+            previous = text
+    return flags
 
 
 def used(text):
@@ -145,7 +219,7 @@ def symbols(lines):
 
 def plan(files, head="", base=""):
     """The deterministic walkthrough of a change: steps in reading order, and its line accounting."""
-    steps, folded, unavailable, unchanged, texts, shown = [], [], [], [], {}, {}
+    steps, folded, unavailable, unchanged, texts, shown, definers = [], [], [], [], {}, {}, {}
     for f in files:
         kind = visual.category(f.path, f.patch, f.status)
         if f.absent:
@@ -161,6 +235,7 @@ def plan(files, head="", base=""):
                "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
                "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}
         texts[f.path] = [text for atom in pieces for text in atom["text"]]
+        definers[f.path] = [text for atom in pieces for text in atom["defines"]]
         shown[f.path] = texts[f.path] + [text for atom in pieces for text in atom["context"]]
         if kind in FOLDED or visual.BOILERPLATE.search(f.path):
             folded.append(row)
@@ -174,7 +249,7 @@ def plan(files, head="", base=""):
     # Only schema and logic define what others use, and only they and the tests are ordered by use. A
     # name defined in more than one changed file (each route's `router`, each class's `to_dict`) says
     # nothing about which comes first, so only a name one file defines can order another after it.
-    defined = {row["path"]: symbols(texts[row["path"]]) for row in steps if row["kind"] in visual.READ}
+    defined = {row["path"]: symbols(definers[row["path"]]) for row in steps if row["kind"] in visual.READ}
     owners = Counter(name for names in defined.values() for name in names)
     defined = {path: {name for name in names if owners[name] == 1} for path, names in defined.items()}
     # Definitions come from changed lines only; uses from every line a hunk shows.
