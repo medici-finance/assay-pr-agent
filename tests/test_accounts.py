@@ -45,6 +45,18 @@ class AccountTests(unittest.TestCase):
         self.assertEqual([str(c.args[0]) for c in notice.call_args_list],
                          ["GitHub has no user account named 'ghost'", "Resolved GitHub user alice to account 13."])
 
+    def test_prompt_reasks_an_unknown_forge_before_any_forge_question(self):
+        from cursor_pr.config import prompt_config
+        answers = ["gh", "GitHub", "https://github.com/org/repo", "/repos/x", "27", "", "n"]
+        with patch("builtins.input", side_effect=answers) as asked, patch("cursor_pr.config.notice") as notice:
+            rows = prompt_config()["projects"]
+        self.assertEqual(rows[0]["provider"], "github")
+        self.assertEqual(rows[0]["requester_ids"], [27])
+        labels = [c.args[0] for c in asked.call_args_list]
+        self.assertEqual(labels[:3], ["Forge (github/gitlab): ", "Forge (github/gitlab): ", "Full HTTPS project URL: "])
+        self.assertIn("Trusted Go analysis GitHub Actions workflow filename or ID (blank to skip): ", labels)
+        self.assertEqual([str(c.args[0]) for c in notice.call_args_list], ["Choose github or gitlab"])
+
     def test_prompt_reasks_with_the_reason_when_github_refuses_the_lookup(self):
         from cursor_pr.config import prompt_config
         _, stop = serve(403, {"message": "Forbidden"})
