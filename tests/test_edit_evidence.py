@@ -818,5 +818,17 @@ class EditEvidenceTest(unittest.TestCase):
                             "other.py": "".join(f"loader{i} = {i}\n" for i in range(14)) + "cfg = config.load(name)\n"})
         self.assertIn("Possible caller other.py:15: cfg = config.load(name)", self.evidence(base, head, shown="config.py"))
 
+    def test_client_calls_annotations_and_a_bom_are_read_as_python_does(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "from typing import Callable\nhelper: Callable\n",
+                            "web.ts": "export {};\n"})
+        (self.repo/"tools.py").write_bytes(b"\xef\xbb\xbfdef calculate(): pass\n")
+        base = self.commit({})
+        head = self.commit({"app.py": "from lib import helper\nfrom tools import calculate\n",
+                            "web.ts": 'api.get("/orders");\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target tools.py:1: ﻿def calculate(): pass"])
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertNotIn("route", [signal[0] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))])
+
 if __name__ == "__main__":
     unittest.main()

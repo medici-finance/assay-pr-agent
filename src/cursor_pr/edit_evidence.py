@@ -35,7 +35,8 @@ ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mappin
                "Route", "Get", "Post", "Put", "Delete", "Patch"}
 # A method call is a route only on a receiver named like a router or an app, or as a decorator, so
 # sftp.get("/var/log/app.log") and storage.delete("/tmp/x") are not routes.
-ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?)$|(?:router|app|application|api)$")
+# A client named api (api.get("/orders") in front-end code) calls a route; it does not define one.
+ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?)$|(?:router|app)$")
 IDENTIFIER = re.compile(r"[A-Za-z_]\w{1,80}")
 GUARDS = (ast.If, ast.Assert, ast.Raise)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -69,7 +70,8 @@ def parse(path, text):
         try:
             with warnings.catch_warnings():
                 warnings.simplefilter("ignore")  # Repository source is data: no SyntaxWarning in the log.
-                return Parsed(path, text, ast.parse(text))
+                # Python skips a UTF-8 BOM; ast.parse on a str does not. Line numbers stay the same.
+                return Parsed(path, text, ast.parse(text.removeprefix("\ufeff")))
         except (SyntaxError, ValueError, RecursionError, MemoryError):
             return None
     if path.endswith((*JS, ".go")):  # Go is read for route calls only.
@@ -261,7 +263,9 @@ def defining_line(parsed, hint):
         for node in parsed.tree.body:
             if isinstance(node, SCOPES) and node.name == hint:
                 return node.lineno
-            targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+            # A bare annotation (helper: Callable) binds nothing at runtime.
+            targets = (node.targets if isinstance(node, ast.Assign)
+                       else [node.target] if isinstance(node, ast.AnnAssign) and node.value is not None else [])
             if any(isinstance(target, ast.Name) and target.id == hint for target in targets):
                 return node.lineno
         return None
