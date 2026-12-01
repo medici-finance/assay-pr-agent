@@ -325,14 +325,19 @@ After a confirmed close, automatic reviews wait for a complete, verified read of
 
 #### Trusted submitters
 
-The trusted list is optional, and off unless you set it. It is one global filter on top of each project's own settings. `requester_ids` is untouched. A project's `auto_review.contributors` list is narrowed to the trusted authors on its host. Only a project that lists no `contributors` takes the trusted list as its contributors, which is the one way the list starts automatic reviews, or subscriptions, where there were none. Agent loops working on this repository check the same list with `ci/trusted.py` before they act on an issue or pull request (see [AGENTS.md](AGENTS.md#trusted-submitters)). Without the list, nothing changes.
+The trusted list is optional, and off unless you set it. It is one global filter on top of each project's own settings. `requester_ids` is untouched. A project's `auto_review.contributors` list is narrowed to the trusted authors on its forge installation. Only a project that lists no `contributors` takes the trusted list as its contributors, which is the one way the list starts automatic reviews, or subscriptions, where there were none. Agent loops working on this repository check the same list with `ci/trusted.py` before they act on an issue or pull request (see [AGENTS.md](AGENTS.md#trusted-submitters)). Without the list, nothing changes.
 
-The list is `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `host:login:numeric-id` entries, for example `github.com:octocat:583231,gitlab.example.com:jdoe:12`. The host is the forge host of the projects the entry applies to. An account ID means something only on its own host, so an entry for gitlab.com never trusts the account with the same ID on a self-hosted GitLab. Write the host in lowercase and without a port. An older entry that names the forge (`github:…`) is refused with a message saying what to write instead. The numeric ID is what the reviewer checks; the login is for the people who read the list.
+The list is `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `login:numeric-id@installation` entries, for example `octocat:583231@github.com,jdoe:12@git.example.com:8443/gitlab`.
+
+- **The installation** is the forge's base URL without `https://`: the host in lowercase, then a port if it is not 443, then the path prefix the forge is served under, with no trailing slash. For a project it is the project URL less its `owner/project` path, so `https://git.example.com:8443/gitlab/acme/api` belongs to `git.example.com:8443/gitlab`, and `https://github.com/acme/api` to `github.com`.
+- **An entry applies only on its own installation.** An account ID means something only there, so two forges on one host, told apart by port or by path, are two installations with separate accounts.
+- **Older forms** (`github:login:id`, `github.com:login:id`) are refused, with a message saying what to write instead.
+- **The numeric ID is what the reviewer checks.** The login is for the people who read the list.
 
 With a list:
 
-- An automatic review also requires the change author to be on it for the project's host, and this holds for subscribed changes too.
-- A project that omits `contributors` from `auto_review` takes the trusted list for its host as its contributors. A project that lists them reviews only those that are also trusted on its host, so the list never widens a project's own contributors. Without a list, a project without `contributors` gets no automatic reviews, as before.
+- An automatic review also requires the change author to be on it for the project's installation, and this holds for subscribed changes too.
+- A project that omits `contributors` from `auto_review` takes the trusted list for its installation as its contributors. A project that lists them reviews only those that are also trusted on its installation, so the list never widens a project's own contributors. Without a list, a project without `contributors` gets no automatic reviews, as before.
 - A list that is set but cannot be used trusts nobody, and automatic reviews stop until it is fixed. That covers a named file that is missing, unreadable or does not set the variable, an empty value and a malformed entry. The log says what is wrong, without quoting the entries, when the problem appears and again when it is fixed.
 - The list follows the change's author, not the author of each commit on the branch. Anyone who can push to a pull request's branch already has write access to the base repository, which trusts them, or to the author's fork, which is the author's own responsibility.
 - Manual requests are not affected. Listed requesters can still ask for `/review`, `/review-mid`, `/review-max`, `/security-review` and `/visual-review` on any author's change, and an author outside `requester_ids` still cannot start one.
@@ -346,12 +351,12 @@ Where the reviewer reads it:
 
 The list is read again at every check, so a change to the file takes effect at the next poll without a restart. A list set in the environment changes only when the process restarts.
 
-- **Compose:** Compose passes the variable to the `reviewer` service when your shell or the `.env` beside `compose.yaml` sets it. Restart the service after you change it. Compose does not pass `REVIEW_TRUSTED_FILE` or mount a file, so set the variable itself there.
+- **Compose:** Compose passes the variable to the `reviewer` service when your shell or the `.env` beside `compose.yaml` sets it. Compose reads it when it creates the container, and `docker compose restart` keeps the old value, so after a change run `docker compose up -d --force-recreate reviewer`. Compose does not pass `REVIEW_TRUSTED_FILE` or mount a file, so set the variable itself there.
 - **Kubernetes:** the bundled manifest does not use the list. To opt in, uncomment the `patches` lines in `k8s/kustomization.yaml`, which enable [`k8s/opt-in/trusted-submitters.yaml`](k8s/opt-in/trusted-submitters.yaml), apply, and create the Secret. With your own Kustomization, copy the patch into it instead, and set its namespace to yours.
 
   ```sh
   kubectl apply -k k8s
-  # trusted.env holds one line: REVIEW_TRUSTED_SUBMITTERS=github.com:octocat:583231
+  # trusted.env holds one line: REVIEW_TRUSTED_SUBMITTERS=octocat:583231@github.com
   kubectl -n pr-agent create secret generic pr-agent-trusted --from-file=trusted.env=trusted.env
   ```
 
@@ -512,7 +517,7 @@ Mount the checkout for each project read-only and a writable volume at `/state` 
 | `REVIEW_GITLAB_BASE_URL` | HTTPS GitLab installation URL, including optional port and path prefix. An entry in `REVIEW_PROJECTS` can specify `gitlab_base`. |
 | `REVIEW_GITLAB_CA_FILE`, `REVIEW_GITLAB_CRL_FILE` | Optional absolute paths to a PEM private CA bundle and PEM CRL. The corresponding variables without `_FILE` accept inline PEM. Supply the same paths to setup, sync and reviewer. |
 | `REVIEW_WITHHELD_IDENTIFIERS` | Optional comma-separated identifiers to block in comments on internal and public projects. |
-| `REVIEW_TRUSTED_SUBMITTERS` | Optional, off by default: a comma-separated `host:login:numeric-id` list of trusted submitters, a global filter that narrows automatic reviews to their changes on top of each project's settings. See [Trusted submitters](#trusted-submitters). |
+| `REVIEW_TRUSTED_SUBMITTERS` | Optional, off by default: a comma-separated `login:numeric-id@installation` list of trusted submitters, a global filter that narrows automatic reviews to their changes on top of each project's settings. See [Trusted submitters](#trusted-submitters). |
 | `REVIEW_TRUSTED_FILE` | Optional absolute path of a dotenv file that sets `REVIEW_TRUSTED_SUBMITTERS`, read at every check when the environment does not set it. A missing file trusts nobody. |
 | `REVIEW_PROJECTS` | JSON project list. Each entry has a forge, full HTTPS URL, checkout path, allowed human account IDs and optional `visibility` (`private` by default, `internal`, or `public`). Set the actual visibility to authorize posting on public or internal projects. |
 

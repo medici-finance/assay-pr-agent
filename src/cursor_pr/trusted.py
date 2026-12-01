@@ -1,9 +1,11 @@
 """The operator's local list of trusted submitters, which automatic reviews and agent loops check.
 
-REVIEW_TRUSTED_SUBMITTERS is a comma-separated list of host:login:numeric-id entries, for example
-``github.com:octocat:583231,gitlab.example.com:jdoe:12``. An account ID means something only on its
-own forge host, so an entry applies only to projects on that host. The numeric ID is what is
-checked; the login is for people reading the list and for tools that only know a login. The
+REVIEW_TRUSTED_SUBMITTERS is a comma-separated list of login:numeric-id@installation entries, for
+example ``octocat:583231@github.com,jdoe:12@git.example.com:8443/gitlab``. The installation is the
+forge's base URL without its scheme: the host in lowercase, a port other than 443, and any path
+prefix the forge is served under. An account ID means something only on its own installation, so
+an entry applies only to projects whose URL has the same base. The numeric ID is what is checked;
+the login is for people reading the list and for tools that only know a login. The
 process environment wins;
 otherwise the variable is read from the file named by REVIEW_TRUSTED_FILE (an absolute path), or
 from the .env file at the root of a source checkout. The list is operator-side: it is never part
@@ -32,10 +34,12 @@ FILE = "REVIEW_TRUSTED_FILE"
 # package has no such file beside it, and the current directory, which may be a reviewed checkout,
 # is never read.
 DEFAULT_FILE = Path(__file__).resolve().parents[2] / ".env"
-# A DNS name, lowercase. A single label (an internal GitLab called `git`, say) is allowed, except the
-# bare forge names an older list used, which parse() refuses with its own message.
+# A forge installation as an entry names it: a lowercase DNS name, a port other than the default,
+# and a path prefix of plain segments.
 HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
-ENTRY = re.compile(rf"({HOST}):([A-Za-z0-9][A-Za-z0-9._-]{{0,254}}):([1-9][0-9]{{0,18}})")
+INSTALLATION = rf"{HOST}(?::[1-9][0-9]{{0,4}})?(?:/[A-Za-z0-9._~-]+)*"
+LOGIN = r"[A-Za-z0-9][A-Za-z0-9._-]{0,254}"
+ENTRY = re.compile(rf"({LOGIN}):([1-9][0-9]{{0,18}})@({INSTALLATION})")
 ASSIGNMENT = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)")
 # A .env larger than this is not a list someone keeps by hand.
 MAX_FILE_BYTES = 1 << 20
@@ -51,9 +55,29 @@ class TrustError(ValueError):
 
 @dataclass(frozen=True)
 class Submitter:
-    host: str
+    installation: str
     login: str
     id: int
+
+
+def installation(url):
+    """The installation key of a forge base URL: host[:port][/path prefix], as entries write it.
+
+    The host is lowercased, the default HTTPS port dropped and the path kept as it is, without a
+    trailing slash. Two forges on one host, told apart by port or by path, are two installations."""
+    try:
+        parts = urlsplit(url)
+        host, port = (parts.hostname or "").lower(), parts.port
+    except ValueError:
+        return ""
+    if not host:
+        return ""
+    return host + ("" if port in (None, 443) else f":{port}") + parts.path.rstrip("/")
+
+
+def project_installation(project):
+    """The installation a project's URL belongs to: its URL less the owner/project slug."""
+    return installation(project.url.removesuffix("/" + project.slug))
 
 
 def parse(value):
@@ -61,14 +85,18 @@ def parse(value):
     entries = []
     for position, item in enumerate(value.split(","), 1):
         item = item.strip()
-        if item.split(":", 1)[0] in ("github", "gitlab"):
-            raise TrustError(f"{NAME} entry {position} names a forge, not its host: "
-                             "write host:login:numeric-id, such as github.com:login:123")
+        if "@" not in item and item.count(":") == 2:
+            raise TrustError(f"{NAME} entry {position} is in the older host:login:id form: "
+                             "write login:numeric-id@installation, such as login:123@github.com")
         match = ENTRY.fullmatch(item)
-        if not match or not int(match[3]) < 2**63:
-            raise TrustError(f"{NAME} entry {position} is not host:login:numeric-id with a lowercase host")
-        entries.append(Submitter(match[1], match[2], int(match[3])))
-    ids = [(entry.host, entry.id) for entry in entries]
+        if not match or not int(match[2]) < 2**63:
+            raise TrustError(f"{NAME} entry {position} is not login:numeric-id@installation "
+                             "with a lowercase host and no default port")
+        if match[3].split("/", 1)[0].endswith(":443") or match[3] != installation("https://" + match[3]):
+            raise TrustError(f"{NAME} entry {position} names its installation in a form other than "
+                             "host[:port][/path], with no default port and no trailing slash")
+        entries.append(Submitter(match[3], match[1], int(match[2])))
+    ids = [(entry.installation, entry.id) for entry in entries]
     if len(set(ids)) != len(ids):
         raise TrustError(f"{NAME} lists one account more than once")
     return frozenset(entries)
@@ -161,20 +189,21 @@ def submitters(environ=None):
     return entries
 
 
-def ids(host, environ=None):
-    """The trusted numeric account IDs on one forge host, or None when no list is configured."""
+def ids(installation_key, environ=None):
+    """The trusted numeric account IDs on one forge installation, or None when no list is configured."""
     entries = submitters(environ)
-    host = (host or "").lower()
-    return None if entries is None else frozenset(e.id for e in entries if host and e.host == host)
+    return None if entries is None else frozenset(
+        e.id for e in entries if installation_key and e.installation == installation_key)
 
 
 def automatic_contributors(project, environ=None):
     """The authors whose changes this project reviews automatically.
 
     The project's own contributors list, narrowed to the trusted list when one is configured. A
-    project that lists no contributors takes the trusted list of its forge host; with neither, nobody."""
+    project that lists no contributors takes the trusted list of its installation; with neither,
+    nobody."""
     listed = project.auto_review.contributors
-    trusted = ids(urlsplit(project.url).hostname, environ)
+    trusted = ids(project_installation(project), environ)
     if trusted is None:
         return listed or frozenset()
     return trusted if listed is None else listed & trusted

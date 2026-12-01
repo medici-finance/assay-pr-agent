@@ -91,18 +91,18 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
     def test_a_subscription_reviews_automatically_only_a_trusted_author(self):
         subscribe = self.note("/review subscribe", 1)
-        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github.com:bob:8"}):
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "bob:8@github.com"}):
             called, receipts = self.tick([subscribe])
         # The trusted list leaves the project no automatic contributor: the subscription cannot start a review.
         self.assertEqual(0, called)
         self.assertIn("The project needs explicit contributor and target branch allowlists", receipts[0])
         self.assertFalse(self.jobs.automatic_spent(self.project.key, 3))
-        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github.com:alice:7"}):
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "alice:7@github.com"}):
             self.assertEqual(1, self.tick([subscribe, self.note("/review subscribe", 2)], head=NEXT)[0])
         # The project still has a trusted contributor, so the subscription is accepted, but the change's
         # own author, a listed contributor, is not trusted: no automatic review.
         project = replace(self.project, auto_review=replace(self.project.auto_review, contributors=frozenset({7, 8})))
-        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github.com:bob:8"}):
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "bob:8@github.com"}):
             called, receipts = self.tick([self.note("/review subscribe", 3)], head=HEAD, project=project)
             self.assertEqual(0, called)
             self.assertIn("Change preference is subscribed.", receipts[0])
@@ -112,7 +112,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
     def test_a_project_without_contributors_takes_the_trusted_list_for_subscriptions(self):
         project = project_from(dict(provider="github", url="https://github.com/acme/api", checkout=str(self.state),
             requester_ids=[9], auto_review=dict(mode="manual", target_branches=["main"])))
-        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github.com:alice:7"}):
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "alice:7@github.com"}):
             self.assertTrue(auto_preferences.permitted(project))
             self.assertEqual(1, self.tick([self.note("/review subscribe", 1)], project=project)[0])
         with patch.dict(os.environ), patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent"):

@@ -1,15 +1,25 @@
 """Say whether an agent loop may act on an account or a GitHub issue or pull request.
 
-Usage: python3 ci/trusted.py check <host:login|host:id:numeric-id>
-       python3 ci/trusted.py item <owner/repo#N>
+Usage: python3 ci/trusted.py check <login@github.com|id:numeric-id@installation>
+       python3 ci/trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX]
+       python3 ci/trusted.py digest <file.json>
 
 Reads the operator's trusted list, REVIEW_TRUSTED_SUBMITTERS, from the environment or the local
 .env (see src/cursor_pr/trusted.py and AGENTS.md). Exits 0 when trusted, 1 when not, and 2 when
 there is no usable list or the answer could not be found out. Anything but 0 means: do not act.
 
-`check github.com:<login>` asks GitHub for that login's current numeric ID and compares IDs, so a
-login that changed hands is not trusted. `check <host>:id:<n>` names an account by its ID; a bare
-value is always a login, even one made of digits. Accounts on other hosts are named by ID.
+`check <login>@github.com` asks GitHub for that login's current numeric ID and compares IDs, so a
+login that changed hands is not trusted. `check id:<n>@<installation>` names an account by its ID;
+a value without `id:` is always a login, even one made of digits. Accounts on other installations
+are named by ID.
+
+`item` prints, when it accepts, the snapshot it accepted: the head for a pull request and the
+digest of the title and body. A loop reads the item first, then passes what it read with
+`--expect-head` and `--expect-digest`; the answer is then 0 only if that is what was accepted, so
+an edit or a push between the read and the check, re-admitted or not, is refused. `digest` prints
+the digest of a file holding the item's JSON as `gh issue view N --json title,body` or `gh pr view
+N --json title,body,headRefOid` prints it: sha256 of the UTF-8 JSON array [title, body], written
+without spaces and without escaping non-ASCII characters.
 
 `item` (github.com) accepts an issue or pull request whose author is trusted (for a pull request,
 from a branch in the base repository or in the author's own fork), or one a trusted
@@ -32,6 +42,7 @@ run: every fact comes from GitHub's metadata through the gh CLI, with whatever a
 has set for it.
 """
 from datetime import datetime
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -42,7 +53,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from cursor_pr import trusted  # noqa: E402  (standard library only)
 
 HOST = "github.com"
-ACCOUNT = re.compile(rf"({trusted.HOST}):(?:id:([1-9][0-9]{{0,18}})|([A-Za-z0-9][A-Za-z0-9._-]{{0,254}}))")
+ACCOUNT = re.compile(rf"(?:id:([1-9][0-9]{{0,18}})|({trusted.LOGIN}))@({trusted.INSTALLATION})")
+DIGEST = re.compile(r"[0-9a-f]{64}")
 ITEM = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
 ADMIT = re.compile(r"/admit(?:[ \t]+([0-9a-f]{40}))?")
@@ -51,9 +63,9 @@ META = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issueOrPullRequest(number: $number) {
       __typename
-      ... on Issue { %(author)s createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
+      ... on Issue { %(author)s title body createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
       ... on PullRequest {
-        %(author)s createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName headRepository { nameWithOwner }
+        %(author)s title body createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName headRepository { nameWithOwner }
       }
     }
   }
@@ -91,7 +103,8 @@ CONNECTION = """query($owner: String!, $name: String!, $number: Int!, $endCursor
 # One row per comment or review: who, when, what, and whether it was ever edited.
 ROW = ("{id: .author.databaseId, type: .author.__typename, at: .createdAt, edited: .lastEditedAt, "
        "body: .body, commit: .commit.oid, state: .state}")
-USAGE = "usage: trusted.py check <host:login|host:id:N> | trusted.py item <owner/repo#N>"
+USAGE = ("usage: trusted.py check <login@github.com|id:N@installation> | "
+         "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX] | trusted.py digest <file.json>")
 
 
 class Undecided(Exception):
@@ -138,17 +151,19 @@ def rows(args, what):
 def check(entries, account):
     match = ACCOUNT.fullmatch(account)
     if not match:
-        raise ValueError("name an account as host:login or host:id:numeric-id, such as github.com:octocat")
-    host, number, login = match[1], match[2], match[3]
+        raise ValueError("name an account as login@github.com or id:numeric-id@installation")
+    number, login, host = match[1], match[2], match[3]
+    if host != trusted.installation("https://" + host):
+        raise ValueError("name the installation as host[:port][/path], with no default port")
     if number is None:
         if host != HOST:
-            raise ValueError(f"name an account on {host} as {host}:id:numeric-id")
+            raise ValueError(f"name an account on {host} as id:numeric-id@{host}")
         # A login can be renamed and claimed again: compare the ID it belongs to now.
         value = gh(["api", f"users/{login}", "--jq", ".id"], "the account").strip()
         if not value.isascii() or not value.isdecimal():
             raise Undecided("gh returned an answer this script does not recognise")
         number = value
-    found = any(e.host == host and e.id == int(number) for e in entries)
+    found = any(e.installation == host and e.id == int(number) for e in entries)
     return found, f"{account} is {'' if found else 'not '}on the trusted list"
 
 
@@ -236,14 +251,14 @@ def at(head):
     return "" if head is None else f"; act only on head {head}"
 
 
-def item(entries, address):
+def decide(entries, address):
     match = ITEM.fullmatch(address)
     if not match:
         raise ValueError("name an item as owner/repo#number")
     owner, name, number = match[1], match[2], int(match[3])
     repo = f"{owner}/{name}"
     node = meta(owner, name, number)
-    ids = {e.id for e in entries if e.host == HOST}
+    ids = {e.id for e in entries if e.installation == HOST}
     pull = node.get("__typename") == "PullRequest"
     kind = "pull request" if pull else "issue"
     author = node.get("author") or {}
@@ -259,7 +274,7 @@ def item(entries, address):
     own = not pull or source.lower() == repo.lower() or source.split("/")[0].lower() == login.lower()
     timeline = events(owner, name, number, pull)
     if account_id(author) in ids and own and not edited_by_others(node, timeline, ids):
-        return True, f"{address}: the {kind} author {login} is trusted{at(head)}"
+        return True, f"{address}: the {kind} author {login} is trusted{at(head)}", node
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
     changed = max(instant(value) for value in changes if value is not None)
     field = "pullRequest" if pull else "issue"
@@ -267,28 +282,76 @@ def item(entries, address):
                 if (command := admits(row, ids, changed))]
     if not pull:
         if any(command[1] is None for _, command in commands):
-            return True, f"{address}: a trusted person admitted the issue by {login} after its last change"
+            return True, f"{address}: a trusted person admitted the issue by {login} after its last change", node
         return False, (f"{address}: {why_not(author, ids, own=True)} and no trusted person has posted /admit "
-                       "since its last change")
+                       "since its last change"), node
     if any(command[1] == head for _, command in commands):
-        return True, f"{address}: a trusted person admitted the pull request by {login} at its head{at(head)}"
+        return True, f"{address}: a trusted person admitted the pull request by {login} at its head{at(head)}", node
     for row in reviews(owner, name, number):
         command = admits(row, ids, changed)
         if command and row.get("commit") == head and command[1] in (None, head):
-            return True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}"
+            return True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}", node
     plain = [instant(row["at"]) for row, command in commands if command[1] is None]
     if plain and forced_head_at_any(timeline, head, plain):
         return True, (f"{address}: a trusted person admitted the pull request by {login} while a force-push "
-                      f"had made this its head{at(head)}")
+                      f"had made this its head{at(head)}"), node
     if plain:
         return False, (f"{address}: GitHub keeps no record of which commit was the head when /admit was "
                        f"posted; the pull request by {login} is not admitted. Post `/admit {head}` or submit "
-                       "/admit as a review")
+                       "/admit as a review"), node
     if commands:
         return False, (f"{address}: /admit after the last change names another commit than the head {head}; "
-                       f"the pull request by {login} is not admitted")
+                       f"the pull request by {login} is not admitted"), node
     return False, (f"{address}: {why_not(author, ids, own)} and no trusted person has posted /admit "
-                   "since its last change")
+                   "since its last change"), node
+
+
+def digest(title, body):
+    """The digest of an item's text: sha256 of the UTF-8 JSON array [title, body], compact."""
+    text = json.dumps([title or "", body or ""], ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def item(entries, address, expect_head=None, expect_digest=None):
+    """decide(), bound to the snapshot it judged: the head and the digest of the title and body."""
+    allowed, why, node = decide(entries, address)
+    head = node.get("headRefOid") if node.get("__typename") == "PullRequest" else None
+    text = digest(node.get("title"), node.get("body"))
+    if not allowed:
+        return False, why
+    if expect_head is not None and expect_head != head:
+        return False, f"{address}: the head is not {expect_head}, which you read; read the item again"
+    if expect_digest is not None and expect_digest != text:
+        return False, f"{address}: the title or body is not what you read; read the item again"
+    return True, f"{why}; digest {text}"
+
+
+def digest_file(path):
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as err:
+        raise ValueError(f"cannot read {path} as JSON ({type(err).__name__})") from None
+    if not isinstance(data, dict) or not isinstance(data.get("title"), str) or \
+            not isinstance(data.get("body", ""), (str, type(None))):
+        raise ValueError("the file must hold a JSON object with a title and a body, as gh prints them")
+    return digest(data["title"], data.get("body"))
+
+
+def options(argv):
+    """The item command's address and expectations, or None for anything else."""
+    if len(argv) < 3 or argv[2].startswith("-"):
+        return None
+    expected = {}
+    rest = argv[3:]
+    while rest:
+        if len(rest) < 2 or rest[0] not in ("--expect-head", "--expect-digest") or rest[0] in expected:
+            return None
+        expected[rest[0]] = rest[1]
+        rest = rest[2:]
+    head, text = expected.get("--expect-head"), expected.get("--expect-digest")
+    if (head is not None and not FULL_SHA.fullmatch(head)) or (text is not None and not DIGEST.fullmatch(text)):
+        return None
+    return argv[2], head, text
 
 
 def forced_head_at_any(timeline, head, times):
@@ -310,12 +373,16 @@ def forced_head_at_any(timeline, head, times):
 
 
 def main(argv):
-    if len(argv) != 3 or argv[1] not in ("check", "item") or argv[2].startswith("-"):
+    parsed = options(argv) if len(argv) >= 3 and argv[1] == "item" else None
+    if not (parsed or (len(argv) == 3 and argv[1] in ("check", "digest") and not argv[2].startswith("-"))):
         print(USAGE, file=sys.stderr)
         return 2
     try:
+        if argv[1] == "digest":
+            print(digest_file(argv[2]))
+            return 0
         entries = trusted_list()
-        allowed, why = (check if argv[1] == "check" else item)(entries, argv[2])
+        allowed, why = check(entries, argv[2]) if argv[1] == "check" else item(entries, *parsed)
     except (trusted.TrustError, Undecided, ValueError) as err:
         print(f"trusted: {err}", file=sys.stderr)
         return 2

@@ -3,7 +3,7 @@
 # directory so that `kubectl apply -f k8s/` never applies it as one. To opt in:
 #   1. Uncomment the `patches` lines in ../kustomization.yaml and apply it (kubectl apply -k k8s).
 #   2. Create the Secret from a git-ignored file holding the one line
-#      REVIEW_TRUSTED_SUBMITTERS=github.com:login:123,...
+#      REVIEW_TRUSTED_SUBMITTERS=login:123@github.com,...
 #        kubectl -n pr-agent create secret generic pr-agent-trusted --from-file=trusted.env=<file>
 #      Until it exists, nobody is trusted for automatic reviews.
 # The reviewer reads the file at every check, and Kubernetes updates a mounted Secret in place, so
