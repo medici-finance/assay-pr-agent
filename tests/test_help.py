@@ -22,13 +22,19 @@ class HelpTextTests(unittest.TestCase):
     def test_every_command_has_a_help_line(self):
         # A command added to the table without a description fails here, before it can fail a request.
         self.assertEqual(set(discovery.HELP), set(discovery.COMMANDS.values()))
-        rows = [line for line in discovery.help_text().splitlines() if line.startswith("- ")]
+        with patch.dict(os.environ, {"REVIEW_F1_ENABLED": "1"}):
+            rows = [line for line in discovery.help_text().splitlines() if line.startswith("- ")]
         self.assertEqual([re.match(r"- `(/[\w-]+(?: \w+)?)`: \S", row).group(1) for row in rows], list(discovery.COMMANDS))
         with patch.dict(discovery.COMMANDS, {"/review-huge": "huge"}), self.assertRaises(KeyError):
             discovery.help_text()
 
+    def test_disabled_f1_is_not_advertised(self):
+        with patch.dict(os.environ, {"REVIEW_F1_ENABLED": "0"}):
+            self.assertNotIn("/review-f1", discovery.help_text())
+
     def test_the_text_is_fixed_and_closes_like_a_review(self):
-        text = discovery.help_text()
+        with patch.dict(os.environ, {"REVIEW_F1_ENABLED": "1"}):
+            text = discovery.help_text()
         self.assertEqual((text.splitlines()[0], text.splitlines()[-1]), (discovery.HELP_HEADING, ATTRIBUTION))
         self.assertEqual(sorted(set(re.findall(r"`(/[\w-]+(?: \w+)?)`", text))), sorted(discovery.COMMANDS))
         self.assertLess(len(text.encode()), cli.FORGE_COMMENT_BYTES)

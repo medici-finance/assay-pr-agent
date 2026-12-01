@@ -96,7 +96,7 @@ class TierContextTests(unittest.TestCase):
 
     def test_a_comment_that_only_starts_with_a_review_command_is_conversation(self):
         # Every exact command the poller accepts is a request, not conversation, padded or not.
-        commands = ["/review", "/review-regular", "/review-mid", "/review-max", "/review-dropped",
+        commands = ["/review", "/review-regular", "/review-mid", "/review-max", "/review-f1", "/review-dropped",
                     "/review-dropped mid", "/review-dropped max", "/review subscribe", "/review unsubscribe",
                     "/review status", "/visual-review", "/security-review", "/help"]
         self.assertEqual(set(commands), set(discovery.COMMANDS))
