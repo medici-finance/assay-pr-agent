@@ -418,6 +418,31 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertNotIn("regular_evidence_excerpts", retrying)
         self.assertLessEqual(2 * retrying["estimated_input_tokens"], budget)
 
+    def test_nearby_guard_stays_inside_the_edited_function(self):
+        base = self.commit({"app.py": "def last(data):\n    if not data:\n        return\n    use(data)\n\n\n"
+                            "if __name__ == '__main__':\n    last(1)\n"})
+        head = self.commit({"app.py": "def last(data):\n    use(data)\n\n\nif __name__ == '__main__':\n    last(1)\n"})
+        self.assertNotIn("Nearby guard", str(self.evidence(base, head)))
+        tail = "".join(f"x{i} = {i}\n" for i in range(5))
+        base = self.commit({"mod.py": "def before(x):\n    a(x)\n    if not x:\n        return\n    b(x)\n" + tail
+                            + "if VERSION < 3:\n    raise SystemExit\n"})
+        head = self.commit({"mod.py": "def before(x):\n    a(x)\n    if not x:\n        return\n    b(x)\n" + tail})
+        self.assertNotIn("Nearby guard", str(self.evidence(base, head)))
+
+    def test_paths_and_path_arguments_are_not_routes(self):
+        base = self.commit({"app.py": "pass\n", "compose.yaml": "volumes: []\n"})
+        head = self.commit({"app.py": 'DATA = Path("/var/data")\nhandle = open(path="/tmp/x")\n',
+                            "compose.yaml": "volumes: [/var/data, /tmp/x]\n"})
+        files = local_change(self.repo, base, head).files
+        self.assertEqual(edit_evidence.signals(files, {"app.py": {1: ""}}), [])
+        self.assertEqual(edit_evidence.ROUTE.search('@Get("/users")')[1], "/users")
+
+    def test_backslash_continued_import_skips_its_module(self):
+        base = self.commit({"pkg/__init__.py": "\n", "pkg/x.py": "def alpha(): pass\ndef beta(): pass\n",
+                            "pkg/use.py": "from .x import alpha, \\\n    beta\n"})
+        head = self.commit({"pkg/use.py": "from .x import alpha, beta\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
 
 if __name__ == "__main__":
     unittest.main()

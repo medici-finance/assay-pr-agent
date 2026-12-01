@@ -27,9 +27,10 @@ JS_WORDS = ("import", "export", "type", "typeof", "as", "const", "let", "var", "
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 IMPORT = re.compile(r'''(?:\bfrom\s*|^\s*import\s*|\brequire\(\s*)["'](\.{1,2}/[^"'\s\\]+)["']''')
 GUARD = re.compile(r"^\s*(?:if\b|unless\b|assert(?:\b|[A-Z])|guard\b|require\s*\(|raise\b|throw\b)")
-# The route word must introduce the string (route("/x"), "path": "/x", url = "/x"); os.path.join("/tmp") does not.
-ROUTE = re.compile(r"""\b(?:route|path|location|prefix|url|get|post|put|delete|patch|mapping)["']?\s*[(:=]\s*["']"""
-                   r"""(/[A-Za-z0-9_.:/{}-]+)["']""", re.I)
+# The route word must introduce the string as a call or a key: route("/x"), @Get("/x"), "path": "/x".
+# Case matters and an assignment does not count, so Path("/var/data") and open(path="/tmp/x") are not routes.
+ROUTE = re.compile(r"""\b(?:route|path|location|prefix|url|get|post|put|delete|patch|mapping"""
+                   r"""|Route|Get|Post|Put|Delete|Patch)["']?\s*[(:]\s*["'](/[A-Za-z0-9_.:/{}-]+)["']""")
 # Declarations start their line, so a comment or string that mentions "the fn returns" is not one.
 MODIFIERS = r"^\s*(?:(?:export|default|async|static|public|private|protected|pub(?:\([^)]{0,40}\))?|unsafe)\s+)*"
 CALLABLE = re.compile(MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?([a-zA-Z_]\w{1,80})\b")
@@ -84,7 +85,7 @@ def python_imports(match):
     """(module, name) pairs for an added import line. A bare import names the module itself."""
     if match["from"]:
         names = match["names"].strip()
-        if names.startswith("(") and ")" not in names:
+        if (names.startswith("(") and ")" not in names) or names.endswith("\\"):
             return []  # The names of a multi-line import are on lines this match does not see.
         names = first_words(names.strip("()\\"))
         pairs = [(match["from"], name) for name in names if NAME.fullmatch(name) and "$" not in name]
@@ -153,7 +154,7 @@ def partial_import(path, text):
     """Module of a line that is only part of a multi-line import, whose names are on other lines."""
     if path.endswith(".py") and (match := PY_IMPORT.search(text)) and match["from"]:
         names = match["names"].strip()
-        return match["from"] if names.startswith("(") and ")" not in names else None
+        return match["from"] if (names.startswith("(") and ")" not in names) or names.endswith("\\") else None
     if path.endswith(JS) and (match := IMPORT.search(text)):
         prefix = text[:match.start()]
         return match[1] if "}" in prefix and "{" not in prefix else None
@@ -221,7 +222,7 @@ def signals(files, anchors):
                         # blob. The hunk header is not used: Git takes it from the preimage.
                         batch.append(("guard", file.path, "", f"{max(hunk.target_start - 1, 1)}:{depth}"))
                     if guard_at is None:
-                        guard_at = max(previous, 0)
+                        guard_at = (max(previous, 0), indent(text))
                 if not line.is_added:
                     base_side.append((text, line.is_removed))
                 elif line.is_added:
@@ -237,7 +238,7 @@ def signals(files, anchors):
                 # Include the head's nearby guard if the guard moved beyond this hunk.
                 start = max(1, hunk.target_start)
                 end = max(start, hunk.target_start + hunk.target_length - 1)
-                if found(("nearby guard", file.path, f"{start}:{end}:{guard_at}", "")):
+                if found(("nearby guard", file.path, f"{start}:{end}:{guard_at[0]}:{guard_at[1]}", "")):
                     return result
     return result
 
@@ -386,17 +387,22 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                 oid = entries((path,)).get(path)
                 if oid:
                     content = lines(oid)
-                    start, end, at = map(int, term.split(":"))
+                    start, end, at, depth = map(int, term.split(":"))
                     # Walk out from where the guard was removed, up to 14 lines past the hunk's edges,
-                    # and stop at a declaration: a guard beyond it belongs to another function.
+                    # and stop at a declaration or a line indented less than the removed guard: a guard
+                    # beyond either belongs to another function or to module-level code.
                     near = []
                     for step, stop in ((-1, max(1, start-14) - 1), (1, min(len(content), end+14) + 1)):
                         for number in range(at if step < 0 else at + 1, stop, step):
-                            if not 1 <= number <= len(content) or declaration(content[number-1]):
+                            line = content[number-1] if 1 <= number <= len(content) else None
+                            if line is None or declaration(line) or (line.strip() and indent(line) < depth):
                                 break
                             near.append(number)
                     for number in sorted(near, key=lambda i: max(start-i, i-end, 0)):
-                        if number not in anchors[path] and GUARD.search(content[number-1]):
+                        # Only a guard at the removed one's own level: a deeper one sits in another block,
+                        # such as the body of the function above a module-level guard.
+                        if (number not in anchors[path] and GUARD.search(content[number-1])
+                                and indent(content[number-1]) == depth):
                             add("Nearby guard", path, number, content[number-1])
                             break
             else:
