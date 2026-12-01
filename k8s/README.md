@@ -697,3 +697,30 @@ to a revision above all of them.
    storage preparation.
 4. Restore the replicas. Each role records the projected revision as its new
    checkpoint on its first load. Continue with ordinary editor saves.
+
+### Repository index
+
+For the example `pr-agent.yaml` deployment, add `k8s/repository-index.yaml` to your
+Flux resources after setup has written `projects.json` and the reviewer has created
+its cache directory. Use the same reviewer image version for both workloads. This
+CPU CronJob runs daily at 02:17 UTC alongside the reviewer on the same node. It
+reads each configured managed checkout at the commit currently synchronized to
+`current`, and publishes to the reviewer's cache PVC. It has no forge or model
+credentials. For an operator-mounted checkout or another deployment layout, run
+`cursor-review-index --repo /path/to/repo --revision HEAD --cache-dir /state/cache`
+with access to the local checkout and the reviewer's cache.
+
+The index stores identifier locations and paths, keyed by exact commit and Git blob.
+Tree-sitter extracts syntax-level definitions, imports and references for Python,
+Go, Java, JavaScript and TypeScript (including TSX). A text index covers common
+configuration and other source formats. A Python compiler symbol-table pass also marks
+direct unshadowed calls to supported same-file module-level functions. Other references are candidate locations; an
+identifier match alone cannot establish which implementation is called. A new
+snapshot reuses parsing of unchanged blobs, with a separate parse per language.
+Each checkout retains its two most recently indexed revisions. Run the command for
+a PR's base commit explicitly if it needs a different revision.
+
+The index skips symlinks, submodules, generated directories, unsupported file types,
+and files larger than 128 KiB. It records up to 8,192 locations per blob and limits
+a snapshot to 25,000 eligible paths, 256 MiB of source and one million locations.
+If a snapshot cannot be completed, the last published snapshots remain available.

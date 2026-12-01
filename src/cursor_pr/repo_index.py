@@ -1,0 +1,251 @@
+"""Build and query local, commit-specific source indexes without executing repository code."""
+import argparse
+import json
+from collections import defaultdict
+from contextlib import closing
+from functools import lru_cache
+import importlib
+from pathlib import Path
+import re
+import sqlite3
+import subprocess
+import time
+
+from .python_calls import local_calls
+from .source import ReviewError, child_env, command_prefix, valid_sha
+
+# Bump the cache namespace when changing grammars, extraction rules or limits.
+DATABASE = Path("repository-index/v1.sqlite3")
+GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
+            ".cjs": "javascript", ".ts": "typescript", ".tsx": "tsx", ".go": "go", ".java": "java"}
+TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
+        ".sh", ".md", ".txt", ".rs", ".rb", ".cs", ".kt", ".c", ".cpp", ".h", ".php"}
+IGNORE_DIRS = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv", "target"}
+WORD = re.compile(rb"[A-Za-z_][A-Za-z_0-9]{2,95}")
+DECLARATIONS = {"function_definition", "class_definition", "function_declaration", "method_declaration",
+                "class_declaration", "interface_declaration", "method_definition", "type_spec",
+                "type_alias_declaration", "variable_declarator", "constructor_declaration", "enum_declaration"}
+IMPORTS = {"import_statement", "import_from_statement", "import_declaration", "import_spec",
+           "export_statement"}
+MAX_FILE = 128 * 1024
+MAX_TREE = 16 * 1024 * 1024
+MAX_RECORDS = 8192
+MAX_BYTES = 256 * 1024 * 1024
+MAX_POSTINGS = 1_000_000
+
+
+@lru_cache(maxsize=len(GRAMMARS))
+def parser(language):
+    from tree_sitter import Language, Parser
+    module = importlib.import_module("tree_sitter_" + ("typescript" if language == "tsx" else language))
+    factory = "language_" + language if language in {"typescript", "tsx"} else "language"
+    return Parser(Language(getattr(module, factory)()))
+
+
+def postings(language, data):
+    """Return candidate locations, with Git's one-based line numbers. Never store source snippets."""
+    result = set()
+    if b"\x00" in data:
+        return result
+    if language == "text":
+        for number, line in enumerate(data.split(b"\n"), 1):
+            for word in WORD.finditer(line):
+                result.add((word[0].decode(), number, "text"))
+                if len(result) == MAX_RECORDS:
+                    return result
+        return result
+    if language == "python":
+        result.update(sorted(local_calls(data))[:MAX_RECORDS])
+    tree = parser(language).parse(data)
+    stack = [(tree.root_node, False, False)]
+    while stack and len(result) < MAX_RECORDS:
+        node, in_import, definition = stack.pop()
+        name = node.type
+        # An inline exported declaration still has ordinary definition/reference children.
+        in_import = in_import or (name in IMPORTS and
+                                  (name != "export_statement" or node.child_by_field_name("source") is not None))
+        if not node.named_child_count and (name.endswith("identifier") or in_import and "string" in name):
+            line = node.start_point.row + 1
+            for word in WORD.finditer(data, node.start_byte, node.end_byte):
+                result.add((word[0].decode(), line, "definition" if definition else "import" if in_import else "reference"))
+                if len(result) == MAX_RECORDS:
+                    break
+        else:
+            declared = node.child_by_field_name("name") if name in DECLARATIONS else None
+            stack.extend((child, in_import, child == declared) for child in reversed(node.named_children))
+    return result
+
+
+def resolve(repo, revision):
+    args = ["git", "--no-replace-objects", "-C", str(repo)]
+    env = child_env() | {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0"}
+    commit = subprocess.run([*args, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
+                            env=env, capture_output=True, check=True, timeout=30).stdout.decode().strip()
+    if not valid_sha(commit):
+        raise ReviewError("Git returned an invalid commit")
+    return commit, args, env
+
+
+def inventory(commit, args, env):
+    raw = command_prefix([*args, "ls-tree", "-r", "-z", "-l", commit], MAX_TREE + 1, timeout=90, env=env)
+    if raw is None or len(raw) > MAX_TREE:
+        raise ReviewError("Repository tree unavailable or exceeds index size limit")
+    files = []
+    objects = defaultdict(dict)
+    for entry in raw.split(b"\0"):
+        if not entry:
+            continue
+        meta, _, path_bytes = entry.partition(b"\t")
+        mode, kind, oid, size = meta.split()
+        if mode not in (b"100644", b"100755") or kind != b"blob" or int(size) > MAX_FILE:
+            continue
+        try:
+            path = path_bytes.decode()
+        except UnicodeDecodeError:
+            continue
+        file = Path(path)
+        if IGNORE_DIRS.intersection(file.parts[:-1]) or file.name.endswith((".min.js", ".lock")):
+            continue
+        ext = file.suffix.lower()
+        lang = GRAMMARS.get(ext)
+        if not lang:
+            if ext not in TEXT and file.name not in {"Dockerfile", "Makefile", "Caddyfile", "Procfile"}:
+                continue
+            lang = "text"
+        if not path.isprintable():
+            continue
+        blob = oid.decode("ascii")
+        files.append((commit, path, lang, blob))
+        objects[blob][lang] = int(size)
+    if len(files) > 25000 or sum(sum(v.values()) for v in objects.values()) > MAX_BYTES:
+        raise ReviewError("Indexable source exceeds repository index limit")
+    return files, objects
+
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS owners(seq INTEGER PRIMARY KEY, checkout TEXT, revision TEXT,
+                                  UNIQUE(checkout, revision));
+CREATE INDEX IF NOT EXISTS owner_revision ON owners(revision);
+CREATE TABLE IF NOT EXISTS files(revision TEXT, path TEXT, lang TEXT, oid TEXT,
+                                 PRIMARY KEY(revision,path)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS blob_paths ON files(revision,lang,oid,path);
+CREATE INDEX IF NOT EXISTS referenced_blobs ON files(lang,oid);
+CREATE TABLE IF NOT EXISTS blobs(lang TEXT, oid TEXT, count INTEGER, PRIMARY KEY(lang,oid)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS postings(lang TEXT, oid TEXT, term TEXT, line INTEGER, kind TEXT,
+                                    PRIMARY KEY(lang,oid,term,line,kind)) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS terms ON postings(term,lang,oid);
+"""
+
+
+def index_blobs(db, objects, args, env):
+    missing = {}
+    total = 0
+    for oid, modes in objects.items():
+        for lang in modes:
+            count = db.execute("SELECT count FROM blobs WHERE lang=? AND oid=?", (lang, oid)).fetchone()
+            if count is None:
+                missing.setdefault(oid, []).append(lang)
+            else:
+                total += count[0]
+    new = list(missing)
+    for pos in range(0, len(new), 32):
+        group = new[pos:pos + 32]
+        proc = subprocess.run([*args, "cat-file", "--batch"], env=env, timeout=60, check=True,
+                              input=("\n".join(group) + "\n").encode(), capture_output=True)
+        offset = 0
+        for oid in group:
+            size = next(iter(objects[oid].values()))
+            header = f"{oid} blob {size}\n".encode()
+            if not proc.stdout.startswith(header, offset):
+                raise ReviewError("Git batch omitted an indexed blob")
+            offset += len(header)
+            data = proc.stdout[offset:offset + size]
+            offset += size + 1
+            for lang in missing[oid]:
+                rows = postings(lang, data)
+                total += len(rows)
+                if total > MAX_POSTINGS:
+                    raise ReviewError("Repository exceeds index postings limit")
+                db.execute("INSERT INTO blobs VALUES(?,?,?)", (lang, oid, len(rows)))
+                db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
+                               ((lang, oid, term, line, kind) for term, line, kind in sorted(rows)))
+    if total > MAX_POSTINGS:
+        raise ReviewError("Repository exceeds index postings limit")
+    return len(new)
+
+
+def build(repo, revision, cache_dir):
+    """Publish a whole snapshot transactionally. Keep the two latest revisions per checkout."""
+    checkout = str(Path(repo).absolute())
+    commit, args, env = resolve(Path(repo).resolve(strict=True), revision)
+    path = Path(cache_dir) / DATABASE
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with closing(sqlite3.connect(path, timeout=60)) as db, db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+        parsed = 0
+        if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone():
+            files, objects = inventory(commit, args, env)
+            parsed = index_blobs(db, objects, args, env)
+            db.executemany("INSERT INTO files VALUES(?,?,?,?)", files)
+        file_count, = db.execute("SELECT count(*) FROM files WHERE revision=?", (commit,)).fetchone()
+        db.execute("INSERT OR REPLACE INTO owners(checkout,revision) VALUES(?,?)", (checkout, commit))
+        expired = db.execute("""DELETE FROM owners WHERE checkout=? AND seq NOT IN
+                      (SELECT seq FROM owners WHERE checkout=? ORDER BY seq DESC LIMIT 2)""", (checkout, checkout))
+        if expired.rowcount:
+            db.execute("DELETE FROM files WHERE revision NOT IN (SELECT revision FROM owners)")
+            db.execute("DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.lang=blobs.lang AND files.oid=blobs.oid)")
+            db.execute("DELETE FROM postings WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE blobs.lang=postings.lang AND blobs.oid=postings.oid)")
+    return commit, file_count, parsed
+
+
+def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
+    """Find exact identifier matches in one prewarmed commit. A missing/busy cache is a normal miss."""
+    if not valid_sha(revision) or limit < 1:
+        return []
+    words = sorted({v for v in terms if isinstance(v, str) and re.fullmatch(r"[A-Za-z_][A-Za-z_0-9]{2,95}", v)})[:32]
+    if not words:
+        return []
+    selected = sorted(set(kinds) or {"definition", "reference", "caller", "import", "text"})
+    if not set(selected) <= {"definition", "reference", "caller", "import", "text"}:
+        raise ValueError("Unknown repository index location kind")
+    params = ",".join("?" for _ in words)
+    filters = ",".join("?" for _ in selected)
+    query = f"""SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
+                ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term IN ({params}) AND p.kind IN ({filters})
+                ORDER BY f.path,p.line,p.kind LIMIT ?"""
+    uri = (Path(cache_dir) / DATABASE).resolve().as_uri() + "?mode=ro"
+    try:
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
+            deadline = time.monotonic() + 0.25
+            db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+            return db.execute(query, (revision, *words, *selected, min(limit, 256))).fetchall()
+    except sqlite3.Error:
+        return []
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__)
+    sources = cli.add_mutually_exclusive_group(required=True)
+    sources.add_argument("--repo", type=Path, help="local trusted checkout")
+    sources.add_argument("--projects", type=Path, help="reviewer's projects.json; index managed checkouts")
+    cli.add_argument("--revision", default="HEAD", help="local base revision (default: synced HEAD)")
+    cli.add_argument("--cache-dir", type=Path, required=True, help="the same cache directory passed to cursor-review")
+    options = cli.parse_args()
+    if options.repo:
+        repos = [options.repo]
+    else:
+        from .config import parse_projects
+        rows = json.loads(options.projects.read_text())["projects"]
+        managed = [r for r in rows if r.get("managed") is True]
+        repos = [p.checkout for p in parse_projects(managed).values()] if managed else []
+    failed = False
+    for repo in repos:
+        try:
+            commit, files, parsed = build(repo, options.revision, options.cache_dir)
+            print(f"{repo}: {commit} ({files} files, {parsed} new blobs)")
+        except (OSError, ReviewError, sqlite3.Error, subprocess.SubprocessError) as error:
+            print(f"{repo}: index unavailable ({type(error).__name__})")
+            failed = True
+    return int(failed)

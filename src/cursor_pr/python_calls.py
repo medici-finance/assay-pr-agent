@@ -1,0 +1,78 @@
+"""Locate direct calls to module-level Python functions using the compiler's scope tables."""
+import ast
+from collections import Counter
+import symtable
+
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+SCOPES = (*FUNCTIONS, ast.ClassDef)
+EXPRESSIONS_WITH_SCOPES = (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
+
+
+def module_bindings(tree):
+    """Count lexical module bindings. Skip nested scopes; their global writes are handled below."""
+    bindings = Counter()
+    pending = list(tree.body)
+    while pending:
+        node = pending.pop()
+        if isinstance(node, SCOPES):
+            bindings[node.name] += 1
+            continue
+        if isinstance(node, EXPRESSIONS_WITH_SCOPES):
+            continue
+        if isinstance(node, ast.Name) and isinstance(node.ctx, (ast.Store, ast.Del)):
+            bindings[node.id] += 1
+        elif isinstance(node, ast.alias):
+            bindings[node.asname or node.name.split(".")[0]] += 1
+        elif isinstance(node, (ast.ExceptHandler, ast.MatchAs, ast.MatchStar)) and node.name:
+            bindings[node.name] += 1
+        elif isinstance(node, ast.MatchMapping) and node.rest:
+            bindings[node.rest] += 1
+        pending.extend(ast.iter_child_nodes(node))
+    return bindings
+
+
+def local_calls(data):
+    """Return source locations as lookup hints. Dynamic Python dispatch still needs review."""
+    try:
+        text = data.decode("utf-8-sig")
+        tree = ast.parse(text)
+        table = symtable.symtable(text, "<index>", "exec")
+    except (SyntaxError, UnicodeError, ValueError, RecursionError):
+        return set()
+    targets = {node.name for node in tree.body if isinstance(node, FUNCTIONS) and not node.decorator_list}
+    if not targets:
+        return set()
+    bindings = module_bindings(tree)
+    targets = {name for name in targets if bindings[name] == 1}
+    # Global declarations or assignment expressions can rebind a module name from
+    # inside a nested body, a comprehension, or a function's default arguments.
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Global):
+            targets.difference_update(node.names)
+        elif isinstance(node, ast.NamedExpr):
+            targets.discard(node.target.id)
+        elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
+            return set()
+
+    found = set()
+    scopes = [(tree, table)]
+    while scopes and targets:
+        scope, symbols = scopes.pop()
+        children = {(s.get_name(), s.get_lineno()): s for s in symbols.get_children()}
+        names = set(symbols.get_identifiers())
+        pending = list(scope.body)
+        while pending:
+            node = pending.pop()
+            if isinstance(node, SCOPES):
+                child = children.get((node.name, node.lineno))
+                if child is not None and not node.type_params:
+                    scopes.append((node, child))
+                continue
+            if isinstance(node, (*EXPRESSIONS_WITH_SCOPES, ast.TypeAlias)):
+                continue
+            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in targets:
+                name = node.func.id
+                if name in names and symbols.lookup(name).is_global():
+                    found.add((name, node.func.lineno, "caller"))
+            pending.extend(ast.iter_child_nodes(node))
+    return found
