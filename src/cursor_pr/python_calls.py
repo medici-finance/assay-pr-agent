@@ -4,6 +4,7 @@ import builtins
 import re
 from collections import Counter, defaultdict
 import symtable
+import sys
 import warnings
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -116,7 +117,8 @@ def call_counts(data):
         elif isinstance(node, ast.ImportFrom) and any(a.name == "*" for a in node.names):
             return Counter()
 
-    eager = not any(isinstance(node, ast.ImportFrom) and node.module == "__future__" and
+    # Python 3.14 (PEP 649) defers annotations unless something reads them.
+    eager = sys.version_info < (3, 14) and not any(isinstance(node, ast.ImportFrom) and node.module == "__future__" and
                     any(a.name == "annotations" for a in node.names) for node in tree.body)
     found = Counter()
     scopes = [(tree, table)]

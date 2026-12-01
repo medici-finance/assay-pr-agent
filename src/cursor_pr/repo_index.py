@@ -354,14 +354,15 @@ def release_checkouts(db, checkouts):
             drop_owners(db, "checkout=?", (checkout,))
 
 
-def reconcile(cache_dir, configured):
+def reconcile(cache_dir, configured, deadline=None):
     """Release the snapshots of scheduled checkouts that projects.json no longer lists.
     Checkouts indexed only by an explicit `--repo` run are left alone."""
     path = Path(cache_dir) / DATABASE
     if not path.is_file():
         return 0
     keep = {os.fsencode(os.path.abspath(repo)) for repo in configured}
-    with closing(sqlite3.connect(path, timeout=LOCK_SECONDS)) as db, db:
+    wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
+    with closing(sqlite3.connect(path, timeout=wait)) as db, db:
         db.executescript(SCHEMA)
         db.execute("BEGIN IMMEDIATE")
         gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
@@ -383,8 +384,11 @@ def indexed_ancestor(cache_dir, checkout, revision):
         owner = repository_key(args, env)
         uri = path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
-            # Retention bounds these: the two latest plus the scheduled job's revision.
-            revisions = {r for r, in db.execute("SELECT revision FROM owners WHERE checkout=?", (owner,))}
+            # Retention bounds these: the two latest plus the scheduled job's revision. A partial
+            # snapshot (a partial clone's unfetched files left out) is never chosen: its misses
+            # would read as absent code.
+            revisions = {r for r, in db.execute("""SELECT revision FROM owners WHERE checkout=? AND
+                         revision NOT IN (SELECT revision FROM partial)""", (owner,))}
         if revision in revisions:
             return revision
         if revisions:
@@ -481,18 +485,22 @@ def main():
         try:
             commit, files, parsed = build(repo, options.revision, options.cache_dir, **extra)
             print(f"{shown}: {commit} ({files} files, {parsed} new blobs)")
-        except (ReviewError, FileNotFoundError) as error:
-            # A scheduled run expects some refusals: a repository over the limits, out of time,
-            # or not cloned yet. They are reported, and do not fail the daily Job.
-            reason = "checkout not found" if isinstance(error, FileNotFoundError) else str(error)
-            print(f"{shown}: index unavailable ({reason})")
+        except ReviewError as error:
+            # A scheduled run expects some refusals: a repository over the limits or out of
+            # time. They are reported, and do not fail the daily Job.
+            print(f"{shown}: index unavailable ({error})")
             failed = failed or not scheduled
+        except FileNotFoundError as error:
+            # Not cloned yet is expected too. A missing `git` is not: it fails the Job.
+            missing = not os.path.lexists(repo)
+            print(f"{shown}: index unavailable ({'checkout not found' if missing else type(error).__name__})")
+            failed = failed or not (scheduled and missing)
         except Exception as error:  # one repository must never stop the others
             print(f"{shown}: index unavailable ({type(error).__name__})")
             failed = True
     if scheduled:
         try:
-            released = reconcile(options.cache_dir, repos)
+            released = reconcile(options.cache_dir, repos, None if end is None else end + RESERVE_SECONDS)
         except (OSError, sqlite3.Error) as error:
             print(f"index cleanup unavailable ({type(error).__name__})")
             return 1

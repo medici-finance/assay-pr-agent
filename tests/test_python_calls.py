@@ -125,3 +125,5 @@ nested = [[check() for b in a] for a in items]
         self.assertEqual(local_calls(source), {("check", 2, "caller"), ("check", 3, "caller")})
         lazy = b"from __future__ import annotations\n" + source
         self.assertEqual(local_calls(lazy), set())
+        with patch.object(python_calls.sys, "version_info", (3, 14)):
+            self.assertEqual(local_calls(source), set())

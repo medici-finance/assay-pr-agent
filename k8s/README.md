@@ -737,4 +737,5 @@ and files larger than 128 KiB. It records up to 8,192 locations per blob, defini
 a snapshot to 25,000 eligible paths, 256 MiB of source and one million locations.
 If a snapshot cannot be completed, the last published snapshots remain available.
 In a partial clone, blobs Git has not fetched are left out (the index never fetches), and
-the snapshot is marked partial; any later build of the same commit indexes it again.
+the snapshot is marked partial. A review never uses a partial snapshot, and any later
+build of the same commit indexes it again.

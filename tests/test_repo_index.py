@@ -252,6 +252,8 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertEqual(index.build(clone, "HEAD", self.cache), (base, 0, 0))
         with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
             self.assertEqual(db.execute("SELECT revision FROM partial").fetchall(), [(base,)])
+        # Its misses would read as absent code, so the review never picks a partial snapshot.
+        self.assertIsNone(index.indexed_ancestor(self.cache, clone, base))
         # A build of the same commit where its blobs are present completes the snapshot.
         self.assertEqual(index.build(self.repo, base, self.cache), (base, 1, 1))
         self.assertEqual(index.lookup(self.cache, base, ["payable"]), [("a.py", 1, "definition")])
@@ -489,6 +491,13 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertLess(deadlines[0], 1000 - 2 * index.RESERVE_SECONDS + 1)
         self.assertGreater(deadlines[2], 1000 - 5)
         self.assertIn("index unavailable (Repository index time limit reached)", out.getvalue())
+        # Releasing removed projects keeps to the run's time too.
+        index.build(self.repo, "HEAD", self.cache)
+        waits = []
+        real = sqlite3.connect
+        with patch.object(index.sqlite3, "connect", lambda *a, timeout, **k: waits.append(timeout) or real(*a, **k)):
+            index.reconcile(self.cache, [], index.time.monotonic() + 5)
+        self.assertLessEqual(waits[0], 5)
 
     def test_a_scheduled_run_does_not_fail_on_expected_refusals(self):
         projects = self.repo.parent / "projects.json"
@@ -499,10 +508,15 @@ class RepositoryIndexTest(unittest.TestCase):
         for argv, error, code in ((scheduled, index.ReviewError("Indexable source exceeds repository index limit"), 0),
                                   (scheduled, FileNotFoundError(2, "missing"), 0),
                                   (scheduled, ValueError("bad"), 1),
+                                  # `git` missing from the image: the checkout exists, so it is not expected.
+                                  (["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache)],
+                                   FileNotFoundError(2, "git"), "exists"),
                                   (explicit, index.ReviewError("Indexable source exceeds repository index limit"), 1)):
+            exists = code == "exists"
             with self.subTest(argv=argv[1], error=error), patch.object(sys, "argv", argv), \
-                    patch.object(index, "build", side_effect=error), patch("sys.stdout", new_callable=io.StringIO):
-                self.assertEqual(index.main(), code)
+                    patch.object(index, "build", side_effect=error), patch("sys.stdout", new_callable=io.StringIO), \
+                    patch.object(index.os.path, "lexists", return_value=exists):
+                self.assertEqual(index.main(), 1 if exists else code)
 
     def test_a_second_writer_waits_for_the_first(self):
         self.commit(**{"a.py": "def payable(): pass\n"})
