@@ -584,3 +584,28 @@ class RepositoryIndexTest(unittest.TestCase):
         with patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO) as out:
             index.main()
         self.assertIn("index unavailable (checkout not found)", out.getvalue())
+
+    def test_partial_snapshots_do_not_evict_complete_ones(self):
+        complete = self.commit(**{"a.py": "def payable(): pass\n"})
+        self.git("config", "uploadpack.allowFilter", "true")
+        clone = self.repo.parent / "blobless"
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.repo.as_uri(), str(clone)],
+                       check=True, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(clone), "checkout", "-q"], check=True, stderr=subprocess.DEVNULL)
+        index.build(clone, "HEAD", self.cache, scheduled=True)
+        for n in range(3):
+            self.commit(**{f"b{n}.py": f"def later_{n}(): pass\n"})
+            subprocess.run(["git", "-C", str(clone), "fetch", "-q", "origin"], check=True, stderr=subprocess.DEVNULL)
+            index.build(clone, "origin/HEAD", self.cache, scheduled=True)
+        self.assertEqual(index.indexed_ancestor(self.cache, clone, complete), complete)
+        self.assertEqual(self.counts()["owners"], 2)
+
+    def test_a_lock_held_past_the_deadline_is_an_expected_refusal(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        head = self.commit(**{"a.py": "def refundable(): pass\n"})
+        holder = sqlite3.connect(self.cache / index.DATABASE, isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        with self.assertRaises(index.IndexLimit):
+            index.build(self.repo, head, self.cache, deadline=index.time.monotonic() + 0.2)

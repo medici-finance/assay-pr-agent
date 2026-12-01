@@ -303,9 +303,14 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
     # Another build holds the write lock for its whole run: wait for it rather than fail.
     wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
     with closing(sqlite3.connect(path, timeout=wait)) as db, db:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.executescript(SCHEMA)
-        db.execute("BEGIN IMMEDIATE")
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as error:
+            if deadline is None or "locked" not in str(error):
+                raise
+            raise IndexLimit("Repository index time limit reached waiting for the cache") from error
         parsed = 0
         if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone() or \
                 db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone():
@@ -319,15 +324,21 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
             release_blobs(db, old)
         file_count, = db.execute("SELECT count(*) FROM files WHERE revision=?", (commit,)).fetchone()
         db.execute("INSERT OR REPLACE INTO owners(checkout,revision) VALUES(?,?)", (checkout, commit))
-        if scheduled:
+        complete = not db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone()
+        if scheduled and complete:
             where = os.fsencode(os.path.abspath(repo))
             before = db.execute("SELECT checkout FROM scheduled WHERE path=?", (where,)).fetchone()
             db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, commit))
             if before is not None and before[0] != checkout:
                 release_checkouts(db, [before[0]])  # the configured path now holds another repository
-        drop_owners(db, """checkout=? AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? ORDER BY seq DESC LIMIT 2)
-                           AND revision NOT IN (SELECT revision FROM scheduled WHERE checkout=?)""",
-                    (checkout, checkout, checkout))
+        # Keep the two latest complete snapshots, the latest partial one and the scheduled one:
+        # a partial snapshot, which reviews never use, must not evict a complete one.
+        drop_owners(db, """checkout=? AND revision NOT IN (SELECT revision FROM scheduled WHERE checkout=?)
+                           AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
+                                           revision NOT IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 2)
+                           AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
+                                           revision IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 1)""",
+                    (checkout,) * 4)
     return commit, file_count, parsed
 
 
