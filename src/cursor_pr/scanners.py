@@ -1,4 +1,4 @@
-"""Summary-only scanners. Native reports never enter the model prompt or cache key."""
+"""Native scanner summaries and opt-in, anchored rule IDs for Regular."""
 from collections import Counter, defaultdict
 import json
 import os

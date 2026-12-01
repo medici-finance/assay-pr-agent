@@ -266,7 +266,8 @@ print(json.dumps([dict(file=sys.argv[-1],code='DL3007',message='pin it',line=1)]
             return scanners.local(self.root, rev, "hadolint", DOCKER, cache)
         with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"]}):
             self.assertEqual(scan(self.head)["state"], "complete")
-            subprocess.run(["git","-C",str(self.root),"commit","--allow-empty","-qm","other PR"],check=True)
+            subprocess.run(["git","-C",str(self.root),"-c","user.name=Test","-c","user.email=t@example.org",
+                            "commit","--allow-empty","-qm","other PR"],check=True)
             self.assertTrue(scan("HEAD")["cache_hit"])
             with patch.dict(os.environ, {"REVIEW_PRIVATE_REPOSITORIES":"another-org/private"}):
                 self.assertFalse(scan("HEAD").get("cache_hit"))
@@ -301,6 +302,22 @@ print(json.dumps([dict(file=sys.argv[-1],code='DL3007',message='pin it',line=1)]
         self.assertIn("DL9999", prompt)
         self.assertNotIn("DL9988", prompt)
         self.assertNotIn("private diagnostic prose", prompt)
+        # At the exact original budget, hints give way to the reviewable diff.
+        with patch.dict(os.environ, {"REVIEW_NATIVE_SCAN_EVIDENCE": "0"}):
+            original, _ = cli.run_request(args)
+        args.max_input_tokens = original["estimated_input_tokens"]
+        bounded, _ = cli.run_request(args)
+        self.assertEqual(bounded["state"], "reviewed")
+        self.assertEqual(bounded["estimated_input_tokens"], args.max_input_tokens)
+        self.assertTrue(bounded["cache_hit"])
+        # Offline benchmark and command-line reviews use the same opt-in on a local base and head.
+        local_head = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
+            "user.email=t@example.org", "commit-tree", "HEAD^{tree}", "-p", empty, "-m", "add inputs"], text=True).strip()
+        local_args = cli.parser().parse_args(["--base", empty, "--head", local_head,
+            "--repo", str(self.root), "--cache-dir", str(self.root/"local-cache"), "--max-input-tokens", "6000"])
+        local_report, _ = cli.run_request(local_args)
+        self.assertEqual(local_report["state"], "reviewed")
+        self.assertIn("DL9999", invoke.call_args.args[0])
 
     def test_osv_profiles_pin_database_content(self):
         db = self.root/"state"/"osv-db"
@@ -313,6 +330,34 @@ print(json.dumps([dict(file=sys.argv[-1],code='DL3007',message='pin it',line=1)]
             self.assertTrue(old)
             archive.write_bytes(b"2026-01-02")
             self.assertNotEqual(old,scanners.scan_cache.profile("osv-scanner",db))
+
+    def test_osv_refresh_never_reuses_an_offline_result(self):
+        binary = self.root/"bin"/"osv-scanner"
+        binary.parent.mkdir()
+        binary.write_text("""#!/usr/bin/env python3
+import os, sys
+from pathlib import Path
+db = Path(os.environ['OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY'])/'osv-scalibr'/'PyPI'/'all.zip'
+if '--download-offline-databases' in sys.argv:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    if not db.exists(): db.write_bytes(b'new archive')
+with Path(__file__).with_suffix('.calls').open('a') as stream: stream.write('1')
+print('{"results":[]}')
+""")
+        binary.chmod(0o700)
+        cache = self.root/"state"/"osv-db"
+        with patch.dict(os.environ, {"PATH": str(binary.parent)+os.pathsep+os.environ["PATH"],
+                                     "REVIEW_OSV_DOWNLOAD_DATABASES": "1"}):
+            fresh = scanners.local(self.root,self.head,"osv-scanner",LOCK,cache)
+            self.assertEqual(fresh["state"],"complete")
+            self.assertNotIn("profile", fresh)
+            stable = scanners.local(self.root,self.head,"osv-scanner",LOCK,cache)
+            self.assertTrue(stable["profile"])
+            cached = scanners.local(self.root,self.head,"osv-scanner",LOCK,cache,offline=True)
+            self.assertTrue(cached["cache_hit"])
+            refreshed = scanners.local(self.root,self.head,"osv-scanner",LOCK,cache)
+            self.assertFalse(refreshed.get("cache_hit"))
+            self.assertEqual(binary.with_suffix(".calls").read_text(),"111")
 
     def test_comparison_keeps_ambiguous_duplicates_and_hides_untrusted_prose_from_model(self):
         def lint(code, n):
