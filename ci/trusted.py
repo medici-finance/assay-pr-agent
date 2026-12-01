@@ -361,6 +361,12 @@ def item(entries, address, expect_head=None, expect_digest=None, author_trusted=
     allowed, why, node = decide(entries, address)
     if not allowed:
         return False, why
+    pull = node.get("__typename") == "PullRequest"
+    if author_trusted and not pull:
+        return False, f"{address}: an issue is never written to by a loop; --author-trusted is for pull requests"
+    if author_trusted and (expect_head is None or expect_digest is None):
+        # The gate for a write binds the snapshot the loop read, or it binds nothing.
+        return False, f"{address}: --author-trusted needs --expect-head and --expect-digest from your last check"
     # The item, its events, comments and reviews are separate reads. An edit or push between the
     # first and an admission read after it would pass for the text first read, so the item is read
     # again and must be the same: the snapshot judged is the snapshot reported.

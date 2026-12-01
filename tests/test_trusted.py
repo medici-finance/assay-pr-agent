@@ -374,12 +374,18 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("must never edit an item's title or body", section)
         self.assertIn("A loop must not edit the title or body of an issue, or of a pull request whose author is "
                       "not on the trusted list", section)
-        self.assertIn("`REVIEW_TRUSTED_FILE=<path> python3 ci/trusted.py ...`", section)
+        self.assertIn("`REVIEW_TRUSTED_FILE=<path> python3 <your main checkout>/ci/trusted.py ...`", section)
         # A description edit re-reads first, comes last, and any write after it reads and checks afresh.
         self.assertIn("--expect-digest <digest> --author-trusted", section)
         self.assertIn("Edit a description last in a loop's sequence of writes", section)
-        self.assertIn("any write after it needs a fresh read and a fresh `item` check", section)
+        self.assertIn("any write after your own push or description edit needs a fresh read and a fresh `item` check",
+                      section)
         self.assertIn("GitHub has no conditional write for a body, so that race remains", section)
+        self.assertIn("python3 <your main checkout>/ci/trusted.py", section)
+        self.assertIn("Act further only if your fresh read after the edit has that same digest", section)
+        self.assertIn("Never copy in text from comments", section)
+        # A description edit by an account off the list would make the pull request need an admission.
+        self.assertIn("A loop that edits descriptions must run under an account on the trusted list", section)
         self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
 
@@ -906,14 +912,33 @@ class TrustedScriptTests(unittest.TestCase):
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
         text = self.read(path)
         self.assertEqual(self.run_script("item", "acme/api#5", "--expect-digest", text)[0], 0)
-        code, output = self.run_script("item", "acme/api#5", "--expect-digest", text, "--author-trusted")
+        code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text,
+                                       "--author-trusted")
         self.assertEqual(code, 1, output)
         self.assertIn("needs a trusted author", output)
+        # The gate binds a snapshot, and only a pull request's: without both expectations, or on an issue, it refuses.
+        self.pull(author=100)
+        for argv, reason in ((["--author-trusted"], "needs --expect-head and --expect-digest"),
+                             (["--expect-head", HEAD, "--author-trusted"], "needs --expect-head and --expect-digest"),
+                             (["--expect-digest", self.read(path), "--author-trusted"],
+                              "needs --expect-head and --expect-digest")):
+            with self.subTest(argv=argv):
+                code, output = self.run_script("item", "acme/api#5", *argv)
+                self.assertEqual(code, 1, output)
+                self.assertIn(reason, output)
+        self.issue(author=dict(__typename="User", login="maintainer", databaseId=100), editor=dict(databaseId=100))
+        code, output = self.run_script("item", "acme/api#5", "--expect-digest", self.read(path), "--author-trusted")
+        self.assertEqual(code, 1, output)
+        self.assertIn("an issue is never written to by a loop", output)
         # The flag takes no value and is given once.
         for argv in (["item", "acme/api#5", "--author-trusted", "yes"], ["item", "acme/api#5", "--author-trusted",
                                                                           "--author-trusted"]):
             with self.subTest(argv=argv):
-                self.assertEqual(self.run_script(*argv)[0], 2)
+                self.calls = []
+                code, output = self.run_script(*argv)
+                self.assertEqual(code, 2)
+                self.assertIn("usage:", output)  # refused by the parser, before any read
+                self.assertEqual(self.calls, [])
 
     def test_validate_uses_the_reviewers_reader_and_never_prints_an_entry(self):
         tmp = tempfile.TemporaryDirectory()
