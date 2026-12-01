@@ -863,5 +863,47 @@ class EditEvidenceTest(unittest.TestCase):
             self.assertEqual(blobs.entries(("pkg/missing.py",)), {})
         self.assertEqual([call.args[1] for call in git.call_args_list], ["ls-tree", "cat-file"])
 
+    # Follow-ups from the deployed review of #209.
+
+    def test_many_removed_guards_stop_at_the_signal_cap_and_count_functions_once(self):
+        size = 300
+        base = self.commit({"gen.py": "".join(f"def f{i}(x):\n    if not x:\n        return\n    return x\n\n\n"
+                                              for i in range(size))})
+        head = self.commit({"gen.py": "".join(f"def f{i}(x):\n    return x\n\n\n" for i in range(size))})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "function_counts", wraps=edit_evidence.function_counts) as counted, \
+             patch.object(edit_evidence, "owner", wraps=edit_evidence.owner) as owned:
+            found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(len(found), edit_evidence.MAX_SIGNALS)
+        self.assertEqual(counted.call_count, 2)  # Once per side, not once per removed guard.
+        self.assertLess(owned.call_count, 2 * edit_evidence.MAX_SIGNALS)  # Streamed: it stops at the cap.
+
+    def test_fastify_routes_are_routes(self):
+        base = self.commit({"server.js": "x;\n"})
+        head = self.commit({"server.js": 'fastify.get("/orders", h);\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)),
+                         [("route", "server.js", "/orders", "")])
+
+    def test_an_import_added_to_another_function_is_new(self):
+        base = self.commit({"lib.py": "def calculate(): pass\n",
+                            "app.py": "def a():\n    from lib import calculate\n    return calculate()\n\n\n"
+                                      "def b():\n    return 1\n"})
+        head = self.commit({"app.py": "def a():\n    from lib import calculate\n    return calculate()\n\n\n"
+                                      "def b():\n    from lib import calculate\n    return calculate()\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target lib.py:1: def calculate(): pass"])
+
+    def test_a_deleted_file_is_not_in_the_prompt_and_gives_no_signals(self):
+        base = self.commit({"web.py": 'app.get("/orders")\n', "keep.py": "x = 1\n", "routes.yaml": "path: /orders\n"})
+        (self.repo/"web.py").unlink()
+        head = self.commit({"keep.py": "x = 2\n"})
+        files = local_change(self.repo, base, head).files
+        prompt, anchors, omitted, _ = engine.pack(files, [])
+        # The prompt leaves a deleted file out, so the model could neither see nor cite its route.
+        self.assertEqual((omitted, "app.get" in prompt), (["web.py"], False))
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [])
+
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,7 @@ Source is read with a parser: Python's ast, and the repository index's tree-sitt
 JavaScript and TypeScript. Each changed file is parsed once per side. A file that does not parse
 gives no evidence; its patch is still reviewed as before."""
 import ast
+from collections import Counter
 from functools import lru_cache
 import os
 from pathlib import PurePosixPath
@@ -36,7 +37,7 @@ ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mappin
 # A method call is a route only on a receiver named like a router or an app, or as a decorator, so
 # sftp.get("/var/log/app.log") and storage.delete("/tmp/x") are not routes.
 # A client named api (api.get("/orders") in front-end code) calls a route; it does not define one.
-ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?)$|(?:router|app)$")
+ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?|fastify)$|(?:router|app)$")
 IDENTIFIER = re.compile(r"[A-Za-z_]\w{1,80}")
 GUARDS = (ast.If, ast.Assert, ast.Raise)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -356,23 +357,30 @@ def guards(parsed):
     return found
 
 
-def module_functions(parsed, name):
-    """Module-level defs of that name; typing.overload stubs are not separate functions."""
-    return [node for node in parsed.tree.body if isinstance(node, FUNCTIONS) and node.name == name
-            and not any(dotted_tail(item) == "overload" for item in node.decorator_list)]
+def function_counts(parsed):
+    """How many module-level defs each name has; typing.overload stubs are not separate functions."""
+    return Counter(node.name for node in parsed.tree.body if isinstance(node, FUNCTIONS)
+                   and not any(dotted_tail(item) == "overload" for item in node.decorator_list))
+
+
+def import_scopes(parsed):
+    """First line -> enclosing def/class names of each Python import statement."""
+    if not parsed.python:
+        return {}
+    return {item.lineno: tuple(scope.name for scope in chain) for item, chain, _ in statements(parsed.tree)
+            if isinstance(item, (ast.Import, ast.ImportFrom))}
 
 
 def owner(chain, base, head):
     """The module-level function a guard sits in, if the head still has exactly one of that name.
 
     A method or a nested function is called through a receiver or a closure that a name search cannot
-    tell apart from others, and a renamed or removed function's callers are not looked up."""
+    tell apart from others, and a renamed or removed function's callers are not looked up.
+    base and head are function_counts() of each side, computed once per file."""
     if len(chain) != 1 or not isinstance(chain[0], FUNCTIONS):
         return None
     name = chain[0].name
-    if len(module_functions(base, name)) != 1 or len(module_functions(head, name)) != 1:
-        return None
-    return name
+    return name if base[name] == 1 and head[name] == 1 else None
 
 
 def head_scope(chain, head):
@@ -612,15 +620,14 @@ def signals(files, anchors, blobs, deadline=None):
         if not shown or not file.path.endswith((".py", ".go", *JS)):
             continue
         try:
-            parsed = shown_hunks(hunks(file), shown)
-            file_signals = list(signals_of(file, parsed, shown, blobs, deadline))
+            # Streamed: a file with hundreds of removed guards stops at the cap, not after all of them.
+            for signal in signals_of(file, shown_hunks(hunks(file), shown), shown, blobs, deadline):
+                if signal is None:
+                    return result  # The deadline passed.
+                if found(signal):
+                    return result
         except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
-            continue  # One unreadable patch or blob drops only its own file's signals.
-        for signal in file_signals:
-            if signal is None:
-                return result  # The deadline passed.
-            if found(signal):
-                return result
+            continue  # One unreadable patch or blob drops only its own file's signals (those found stay).
     return result
 
 
@@ -641,20 +648,24 @@ def signals_of(file, parsed, shown, blobs, deadline):
     if base_exists and base is None:
         return
     head_imports = imports(head)
-    # Names the base already imported are not new, wherever they were: a moved import is not looked up.
-    known = {(module, name) for _, _, module, name in imports(base)} if base else set()
+    # Names the base already imported in the same scope are not new, wherever they were: a moved
+    # import is not looked up, but the same import added to another function is.
+    head_scopes, base_scopes = import_scopes(head), import_scopes(base) if base else {}
+    known = {(base_scopes.get(first, ()), module, name) for first, _, module, name in imports(base)} if base else set()
     head_routes, base_routes = {}, {}
     for line, route in routes(head):
         head_routes.setdefault(line, []).append(route)
     for line, route in routes(base) if base else ():
         base_routes.setdefault(line, []).append(route)
     base_guards = guards(base) if base and head.python else {}
+    counts = (function_counts(base), function_counts(head)) if base_guards else None
     emitted = set()
     for hunk in parsed:
         added = {line.target_line_no for line in hunk if line.is_added}
         statements_here = {}
         for first, last, module, name in head_imports:
-            if (module, name) not in known and any(first <= number <= last for number in added):
+            if ((head_scopes.get(first, ()), module, name) not in known
+                    and any(first <= number <= last for number in added)):
                 statements_here.setdefault((first, last), []).append((module, name))
         previous_line = hunk.target_start - 1  # Last head line seen, which a removed line follows.
         first_guard = None
@@ -667,7 +678,7 @@ def signals_of(file, parsed, shown, blobs, deadline):
             if line.is_removed:
                 if line.source_line_no in base_guards:
                     guard, chain, block = base_guards[line.source_line_no]
-                    if name := owner(chain, base, head):
+                    if name := owner(chain, *counts):
                         yield ("guard", path, name, "")
                     if first_guard is None:
                         first_guard = (guard, chain, block, previous_line)
