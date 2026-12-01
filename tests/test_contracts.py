@@ -414,6 +414,10 @@ class TestSiblingContracts(unittest.TestCase):
              patch.object(contracts, "compare", failing):
             report = contracts.check(project, 1, PRODUCER, {CONFIG: "modified"})
         self.assertEqual(report["unavailable"], 1)
+        self.assertEqual(contracts.summary(report), [
+            "Sibling configuration comparison did not finish: a forge read failed.",
+            "Sibling configuration comparison could not read 1 snapshot(s).",
+        ])
 
     def test_an_ending_that_is_not_a_read_failure_is_not_reported_as_one(self):
         report = {"advisories": [], "capped": False, "stale": 0, "unavailable": 0}
