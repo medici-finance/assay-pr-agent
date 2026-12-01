@@ -11,6 +11,7 @@ import shutil
 import signal
 import subprocess
 import tempfile
+import threading
 import time
 from urllib.parse import unquote, urlsplit
 import zipfile
@@ -220,9 +221,10 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
             target = base / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(blob)
-            env = {"PATH": os.environ["PATH"], "HOME": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CONFIG_DIRS": tmp}
+            # TMPDIR too, so a scanner's own temporary files stay in the directory removed after the scan.
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CONFIG_DIRS": tmp}
             if tool == "hadolint":
-                env = {"PATH": os.environ["PATH"], "HOME": tmp}
+                env = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": tmp}
                 argv = [tool, "--format", "json", "--no-fail", "./" + path]
                 if os.getenv("REVIEW_HADOLINT_CONFIG"):
                     # The operator's policy file; the profile carries its digest.
@@ -309,12 +311,23 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, findi
     return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
 
 
-def _bounded_child(send, work, args, scratch):
-    # A session of its own, so the parent can kill every scanner or Git process this starts. Temporary
-    # files go to a directory the parent removes, since a killed child cleans up nothing.
+def _watchdog(parent, deadline, scratch):
+    # The parent kills this session at the deadline. If the parent died first, or did not, the session
+    # ends itself: nothing it started outlives the deadline or the reviewer.
+    while os.getppid() == parent and time.monotonic() < deadline:
+        time.sleep(0.1)
+    shutil.rmtree(scratch, ignore_errors=True)
+    os.killpg(0, signal.SIGKILL)
+
+
+def _bounded_child(send, work, args, scratch, parent, deadline):
+    # A session of its own, so every scanner or Git process this starts can be killed with it. Temporary
+    # files go to a directory that is removed, since a killed child cleans up nothing. time.monotonic
+    # is system-wide, so the deadline means the same here as in the parent.
     os.setsid()
     os.environ["TMPDIR"] = scratch
     tempfile.tempdir = scratch
+    threading.Thread(target=_watchdog, args=(parent, deadline, scratch), daemon=True).start()
     try:
         result = work(*args)
     except BaseException:
@@ -333,12 +346,13 @@ def bounded(work, args, deadline):
     """
     if deadline - REAP_SECONDS - time.monotonic() <= 0:
         return None
-    context = multiprocessing.get_context("spawn")
-    receive, send = context.Pipe(duplex=False)
-    child = None
-    scratch = tempfile.mkdtemp(prefix="review-recovery-")
+    child = receive = send = scratch = None
     try:
-        process = context.Process(target=_bounded_child, args=(send, work, args, scratch), daemon=True)
+        context = multiprocessing.get_context("spawn")
+        receive, send = context.Pipe(duplex=False)
+        scratch = tempfile.mkdtemp(prefix="review-recovery-")
+        process = context.Process(target=_bounded_child, daemon=True,
+                                  args=(send, work, args, scratch, os.getpid(), deadline))
         process.start()
         child = process
         send.close()
@@ -356,9 +370,11 @@ def bounded(work, args, deadline):
                 with contextlib.suppress(OSError):
                     child.kill()
             child.join(REAP_SECONDS)
-        receive.close()
-        send.close()
-        shutil.rmtree(scratch, ignore_errors=True)
+        for end in (receive, send):
+            if end is not None:
+                end.close()
+        if scratch is not None:
+            shutil.rmtree(scratch, ignore_errors=True)
 
 
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
@@ -407,7 +423,9 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             baseline = []
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
             if not check.get("profile"):
-                recoveries.append((tool, path, check, file, old_path, root))
+                # Only when a profile could be reached at all; this looks at no file contents.
+                if scan_cache.reachable(tool, cache):
+                    recoveries.append((tool, path, check, file, old_path, root))
                 continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:

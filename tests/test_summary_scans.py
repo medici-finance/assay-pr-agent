@@ -939,6 +939,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 base = dict(scanners.completed("hadolint", DOCKER, "local", []), profile="snapshot")
                 deadline = time.monotonic() + 6
                 with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), \
+                        patch.object(scanners.scan_cache, "reachable", return_value=True), \
                         patch.object(scanners, "recover", work), \
                         patch.object(scanners, "local", return_value=base):
                     scanners.compare_base({("osv-scanner", LOCK): unprofiled, ("hadolint", DOCKER): profiled},
@@ -976,11 +977,65 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   time.monotonic()+15, head=self.head)
         self.assertEqual(head["comparison"], "unavailable")
 
+    def test_a_recovery_that_cannot_start_leaves_the_findings(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                patch.object(scanners.tempfile, "mkdtemp", side_effect=OSError("no space left")):
+            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
+                                  self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual((unprofiled["comparison"], unprofiled["findings"]), ("unavailable", [advisory]))
+
+    def test_no_recovery_without_a_reachable_profile(self):
+        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(rule="PYSEC-1", line=None, message="x 1")])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        # No advisory archive: nothing a recovery could match.
+        with patch.object(scanners.scan_cache, "executable", return_value="/bin/sh"), \
+                patch.object(scanners, "bounded", side_effect=AssertionError("a hopeless recovery")):
+            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
+                                  self.root / "empty-db", time.monotonic() + 30, head=self.head)
+        self.assertEqual(unprofiled["comparison"], "unavailable")
+
+    def test_a_recovery_ends_itself_when_the_parent_does_not_kill_it(self):
+        # The parent's kill never happens, as when the reviewer itself dies: the child's watchdog ends
+        # its session at the deadline, scanner-like grandchild and temporary directory included.
+        marker = self.root / "orphan.pid"
+        deadline = time.monotonic() + 3
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), \
+                patch.object(scanners.os, "killpg"), \
+                patch.object(scanners.multiprocessing.context.SpawnProcess, "kill"):
+            self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
+                              "osv-scanner", LOCK, LOCK, self.root / "db", []), deadline))
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        for _ in range(60):
+            try:
+                os.kill(grandchild, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the grandchild outlived the deadline")
+        self.assertFalse(Path(marker.with_suffix(".tmp-root").read_text()).exists())
+
+    def test_scanners_keep_temporary_files_in_the_scan_directory(self):
+        binary = self.root / "bin" / "hadolint"
+        binary.parent.mkdir()
+        binary.write_text("#!/usr/bin/env python3\nimport json, os, sys\n"
+                          "print(json.dumps([dict(file=sys.argv[-1], code='DL3007', line=1, "
+                          "message=os.environ.get('TMPDIR', 'unset') + ' ' + os.environ['HOME'])]))\n")
+        binary.chmod(0o700)
+        with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"]}):
+            result = scanners.local(self.root, self.head, "hadolint", DOCKER, self.root / "state" / "osv-db")
+        tmpdir, home = result["findings"][0]["message"].split(" ")
+        self.assertEqual(tmpdir, home)
+
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
         unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
         file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        with patch.object(scanners, "recover", recover_quickly), \
+        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                patch.object(scanners, "recover", recover_quickly), \
                 patch.object(scanners, "local", side_effect=AssertionError("the parent never scans")):
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
                                   self.root, time.monotonic() + 30, head=self.head)
