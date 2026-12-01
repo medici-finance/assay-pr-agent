@@ -223,10 +223,10 @@ def check_rows(rows):
             raise ValueError(f"projects[{index}] must be an object")
         required = ("provider", "url", "requester_ids") + (() if row.get("managed") else ("checkout",))
         for field in required:
-            if field not in row:
+            if row.get(field) is None:
                 raise ValueError(f"projects[{index}] has no {field}")
         for field in ("provider", "url", "checkout", "gitlab_base"):
-            if field in row and not isinstance(row[field], str):
+            if row.get(field) is not None and not isinstance(row[field], str):
                 raise ValueError(f"projects[{index}] {field} must be a string")
     return rows
 

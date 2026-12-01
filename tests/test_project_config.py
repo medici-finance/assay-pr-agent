@@ -36,6 +36,11 @@ class ProjectListShapeTest(unittest.TestCase):
     def test_a_well_formed_list_still_parses(self):
         self.assertEqual([p.slug for p in parse_projects([ROW]).values()], ["org/repo"])
 
+    def test_null_stands_for_a_missing_optional_field_as_before(self):
+        self.assertEqual(len(parse_projects([ROW | {"gitlab_base": None, "checkout": None}])), 1)
+        with self.assertRaisesRegex(ValueError, r"projects\[0\] has no url"):
+            parse_projects([ROW | {"url": None}])
+
     def test_setup_reports_the_field_before_looking_up_usernames(self):
         for rows, words in MALFORMED:
             with self.subTest(rows=rows), self.assertRaises(ValueError) as raised:
