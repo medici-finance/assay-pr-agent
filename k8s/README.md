@@ -748,5 +748,7 @@ Each combination of extraction rules, Python version and grammar versions has it
 database file under `repository-index/`, so images with different rules can share the cache
 without reading or overwriting each other's snapshots. The index never deletes another
 version's file, since an image still running may have it open: once no image of that version
-runs, delete its files (and the `v1.sqlite3` of earlier builds) by hand. Releasing removed
-projects stops at the time limit and keeps what it has released; the next run finishes it.
+runs, delete its files (and the `v1.sqlite3` of earlier builds) by hand. A snapshot that is no
+longer kept stops being served at once; its files and blobs are deleted afterwards, in small
+steps after a build has published and in the daily cleanup. A run that reaches its time limit
+keeps the steps it finished, and the next run does the rest.

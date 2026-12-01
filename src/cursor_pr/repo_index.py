@@ -63,6 +63,8 @@ MAX_TREE = 16 * 1024 * 1024
 MAX_RECORDS = 8192
 MAX_BYTES = 256 * 1024 * 1024
 MAX_POSTINGS = 1_000_000
+# Files of expired snapshots deleted per cleanup transaction, so cleanup keeps its progress.
+DRAIN_ROWS = 500
 LOOKUP_SECONDS = 0.25
 # How long a build waits for another build's write lock when it has no deadline of its own.
 LOCK_SECONDS = 1800
@@ -262,24 +264,21 @@ def inventory(commit, args, env, deadline=None):
 
 
 def partial_clone(args, env, deadline=None):
-    """Whether Git is set up to leave blobs to a promisor remote."""
-    found = subprocess.run([*args, "config", "-z", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
-                           env=env, capture_output=True, timeout=git_seconds(10, deadline))
+    """Whether Git is set up to leave blobs to a promisor remote. Git itself reads each
+    `remote.*.promisor` as a boolean, so every spelling it accepts counts."""
+    def git(*command):
+        return subprocess.run([*args, "config", *command], env=env, capture_output=True,
+                              timeout=git_seconds(10, deadline))
+    found = git("-z", "--name-only", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$")
     if found.returncode not in (0, 1):
         raise ReviewError("Git configuration unavailable")
-    for entry in filter(None, found.stdout.split(b"\0")):
-        name, has_value, value = entry.partition(b"\n")  # -z: a bare key has no newline, and is true
-        if name == b"extensions.partialclone" or git_true(value if has_value else None):
+    for name in filter(None, found.stdout.split(b"\0")):
+        if name == b"extensions.partialclone":
+            return True
+        value = git("--type=bool", "--get", os.fsdecode(name))
+        if value.returncode == 0 and value.stdout.strip() == b"true":
             return True
     return False
-
-
-def git_true(value):
-    """Git's reading of a boolean setting; None is a key given without a value."""
-    if value is None:
-        return True
-    value = value.strip().lower()
-    return value in {b"true", b"yes", b"on"} or value.lstrip(b"-").isdigit() and int(value) != 0
 
 
 SCHEMA = """
@@ -300,6 +299,8 @@ CREATE TABLE IF NOT EXISTS scheduled(path BLOB PRIMARY KEY, checkout BLOB, revis
 CREATE TABLE IF NOT EXISTS partial(revision TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Checkouts whose scheduled path went away or now holds another repository, still to release.
 CREATE TABLE IF NOT EXISTS orphans(checkout BLOB PRIMARY KEY);
+-- Revisions no checkout owns any more, whose files and unused blobs are still to delete.
+CREATE TABLE IF NOT EXISTS expired(revision TEXT PRIMARY KEY) WITHOUT ROWID;
 """
 
 
@@ -382,91 +383,127 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Another build holds the write lock for its whole run: wait for it rather than fail.
     wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
-    with closing(sqlite3.connect(path, timeout=wait)) as db, db:
-        try:
-            db.execute("PRAGMA journal_mode=WAL")
-            db.executescript(SCHEMA)
-            db.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as error:
-            if deadline is None or "locked" not in str(error):
-                raise
-            raise IndexLimit("Repository index time limit reached waiting for the cache") from error
-        parsed = 0
-        if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone() or \
-                db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone():
-            files, objects, unavailable = inventory(commit, args, env, deadline)
-            parsed = index_blobs(db, objects, args, env, deadline)
-            old = set(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (commit,)))
-            db.execute("DELETE FROM files WHERE revision=?", (commit,))
-            db.executemany("INSERT INTO files VALUES(?,?,?,?)", files)
-            db.execute("INSERT OR IGNORE INTO partial VALUES(?)" if unavailable else
-                       "DELETE FROM partial WHERE revision=?", (commit,))
-            release_blobs(db, old, deadline)
-        # Nothing is published past the deadline: the transaction rolls back.
-        check_deadline(deadline)
-        file_count, = db.execute("SELECT count(*) FROM files WHERE revision=?", (commit,)).fetchone()
-        db.execute("INSERT OR REPLACE INTO owners(checkout,revision) VALUES(?,?)", (checkout, commit))
-        complete = not db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone()
-        if scheduled:
-            # Record which checkout the path holds even for a partial build, so it can be released;
-            # only a complete snapshot becomes the protected scheduled revision.
-            where = os.fsencode(os.path.abspath(repo))
-            before = db.execute("SELECT checkout, revision FROM scheduled WHERE path=?", (where,)).fetchone()
-            kept = commit if complete else before[1] if before is not None and before[0] == checkout else None
-            db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, kept))
-            if before is not None and before[0] != checkout:
-                # The path now holds another repository. The old one's snapshots are released by
-                # the run's cleanup, in batches, not inside this build's transaction.
-                db.execute("INSERT OR IGNORE INTO orphans VALUES(?)", (before[0],))
-        # Keep the two latest complete snapshots, the scheduled one, and the latest partial one
-        # while it is newer than every complete one (a later build may complete it): a partial
-        # snapshot, which reviews never use, must not evict a complete one, nor outlive them.
-        drop_owners(db, """checkout=? AND revision NOT IN (SELECT revision FROM scheduled WHERE checkout=? AND
-                                                            revision IS NOT NULL)
-                           AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
-                                           revision NOT IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 2)
-                           AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
-                                           revision IN (SELECT revision FROM partial) AND
-                                           seq > (SELECT coalesce(max(seq), 0) FROM owners WHERE checkout=? AND
-                                                  revision NOT IN (SELECT revision FROM partial))
-                                           ORDER BY seq DESC LIMIT 1)""",
-                    (checkout,) * 5, deadline)
-        check_deadline(deadline)  # pruning, too, must end before the deadline, or nothing commits
+    with closing(sqlite3.connect(path, timeout=wait)) as db:
+        with db:
+            commit, file_count, parsed = publish(db, repo, checkout, commit, args, env, scheduled, deadline)
+        # Deleting what expired is not part of the snapshot: it runs after the commit, in small
+        # transactions, until done or the deadline. What is left, the next build or cleanup does.
+        db.isolation_level = None
+        drain(db, deadline)
     return commit, file_count, parsed
 
 
-def drop_owners(db, where, params, deadline=None):
-    """Release these owners' snapshots. Past the deadline it raises IndexLimit, and the
-    caller's transaction rolls back."""
+def publish(db, repo, checkout, commit, args, env, scheduled, deadline):
+    """The build's one transaction: index the commit if needed, record its owner, apply retention."""
+    try:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.executescript(SCHEMA)
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as error:
+        if deadline is None or "locked" not in str(error):
+            raise
+        raise IndexLimit("Repository index time limit reached waiting for the cache") from error
+    parsed = 0
+    if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone() or \
+            db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone():
+        files, objects, unavailable = inventory(commit, args, env, deadline)
+        parsed = index_blobs(db, objects, args, env, deadline)
+        old = set(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (commit,)))
+        db.execute("DELETE FROM files WHERE revision=?", (commit,))
+        db.executemany("INSERT INTO files VALUES(?,?,?,?)", files)
+        db.execute("INSERT OR IGNORE INTO partial VALUES(?)" if unavailable else
+                   "DELETE FROM partial WHERE revision=?", (commit,))
+        # Only blobs the earlier, partial snapshot of this commit had and this one lacks.
+        release_blobs(db, old - {(lang, blob) for _, _, lang, blob in files})
+    # Nothing is published past the deadline: the transaction rolls back.
+    check_deadline(deadline)
+    file_count, = db.execute("SELECT count(*) FROM files WHERE revision=?", (commit,)).fetchone()
+    db.execute("INSERT OR REPLACE INTO owners(checkout,revision) VALUES(?,?)", (checkout, commit))
+    db.execute("DELETE FROM expired WHERE revision=?", (commit,))
+    complete = not db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone()
+    if scheduled:
+        # Record which checkout the path holds even for a partial build, so it can be released;
+        # only a complete snapshot becomes the protected scheduled revision.
+        where = os.fsencode(os.path.abspath(repo))
+        before = db.execute("SELECT checkout, revision FROM scheduled WHERE path=?", (where,)).fetchone()
+        kept = commit if complete else before[1] if before is not None and before[0] == checkout else None
+        db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, kept))
+        if before is not None and before[0] != checkout:
+            # The path now holds another repository. The old one's snapshots are released by
+            # the run's cleanup, in batches, not inside this build's transaction.
+            db.execute("INSERT OR IGNORE INTO orphans VALUES(?)", (before[0],))
+    # Keep the two latest complete snapshots, the scheduled one, and the latest partial one
+    # while it is newer than every complete one (a later build may complete it): a partial
+    # snapshot, which reviews never use, must not evict a complete one, nor outlive them.
+    drop_owners(db, """checkout=? AND revision NOT IN (SELECT revision FROM scheduled WHERE checkout=? AND
+                                                        revision IS NOT NULL)
+                       AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
+                                       revision NOT IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 2)
+                       AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
+                                       revision IN (SELECT revision FROM partial) AND
+                                       seq > (SELECT coalesce(max(seq), 0) FROM owners WHERE checkout=? AND
+                                              revision NOT IN (SELECT revision FROM partial))
+                                       ORDER BY seq DESC LIMIT 1)""",
+                (checkout,) * 5)
+    check_deadline(deadline)  # nothing commits past the deadline
+    return commit, file_count, parsed
+
+
+def drop_owners(db, where, params):
+    """Drop these owners. A revision no checkout owns any more is queued in `expired`;
+    `drain` deletes its files and blobs later, in small transactions."""
     revisions = {r for r, in db.execute("SELECT revision FROM owners WHERE " + where, params)}
     db.execute("DELETE FROM owners WHERE " + where, params)
-    blobs = set()
     for revision in revisions:
-        check_deadline(deadline)
-        if db.execute("SELECT 1 FROM owners WHERE revision=?", (revision,)).fetchone():
-            continue  # another checkout holds the same commit
-        blobs.update(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (revision,)))
-        db.execute("DELETE FROM files WHERE revision=?", (revision,))
-        db.execute("DELETE FROM partial WHERE revision=?", (revision,))
-    release_blobs(db, blobs, deadline)
+        if not db.execute("SELECT 1 FROM owners WHERE revision=?", (revision,)).fetchone():
+            db.execute("INSERT OR IGNORE INTO expired VALUES(?)", (revision,))
+            db.execute("DELETE FROM partial WHERE revision=?", (revision,))
+    return bool(revisions)
 
 
-def release_blobs(db, blobs, deadline=None):
+def release_blobs(db, blobs):
     """Delete the parsed blobs no snapshot uses. Every statement is keyed by revision or blob,
     so the cost follows what is released, not the size of the cache."""
-    for position, (lang, oid) in enumerate(blobs):
-        if position % 64 == 0:
-            check_deadline(deadline)
+    for lang, oid in blobs:
         if not db.execute("SELECT 1 FROM files WHERE lang=? AND oid=?", (lang, oid)).fetchone():
             db.execute("DELETE FROM blobs WHERE lang=? AND oid=?", (lang, oid))
             db.execute("DELETE FROM postings WHERE lang=? AND oid=?", (lang, oid))
 
 
+def drain(db, deadline=None):
+    """Delete expired snapshots' files, DRAIN_ROWS per transaction, and the blobs they alone
+    used. Each step commits, so stopping at the deadline or on a busy cache keeps what was
+    done. Returns whether everything expired is gone. `db` must be in autocommit mode."""
+    while deadline is None or time.monotonic() < deadline:
+        try:
+            with release_batch(db, deadline):
+                if not drain_step(db):
+                    return True
+        except IndexLimit:
+            return False
+    return False
+
+
+def drain_step(db):
+    row = db.execute("SELECT revision FROM expired LIMIT 1").fetchone()
+    if row is None:
+        return False
+    revision, = row
+    rows = [] if db.execute("SELECT 1 FROM owners WHERE revision=?", (revision,)).fetchone() else \
+        db.execute("SELECT path, lang, oid FROM files WHERE revision=? LIMIT ?", (revision, DRAIN_ROWS)).fetchall()
+    if not rows:  # owned again, or no files left
+        db.execute("DELETE FROM expired WHERE revision=?", (revision,))
+        return True
+    db.executemany("DELETE FROM files WHERE revision=? AND path=?", ((revision, path) for path, _, _ in rows))
+    release_blobs(db, {(lang, oid) for _, lang, oid in rows})
+    return True
+
+
 def reconcile(cache_dir, configured, deadline=None):
     """Release the snapshots of scheduled checkouts that projects.json no longer lists, and
-    of checkouts a configured path no longer holds. Checkouts indexed only by an explicit
-    `--repo` run are left alone. Each snapshot is released in its own transaction, so a run
-    stopped by its deadline (IndexLimit) keeps what it released, and the next run carries on."""
+    of checkouts a configured path no longer holds, then drain what expired. Checkouts indexed
+    only by an explicit `--repo` run are left alone. Every step is its own small transaction, so
+    a run stopped by its deadline (IndexLimit) keeps what it did, and the next run carries on."""
     path = Path(cache_dir) / database()
     if not path.is_file():
         return 0
@@ -480,7 +517,8 @@ def reconcile(cache_dir, configured, deadline=None):
             gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
                     if where not in keep]
             db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
-            db.executemany("INSERT OR IGNORE INTO orphans VALUES(?)", ((checkout,) for _, checkout in gone))
+            db.executemany("INSERT OR IGNORE INTO orphans VALUES(?)",
+                           ((checkout,) for _, checkout in gone if checkout is not None))
         while True:
             check_deadline(deadline)
             with release_batch(db, deadline):
@@ -489,14 +527,11 @@ def reconcile(cache_dir, configured, deadline=None):
                     break
                 checkout, = row
                 # A scheduled path that holds it again keeps its snapshots.
-                held = db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone()
-                revision = None if held else db.execute(
-                    "SELECT revision FROM owners WHERE checkout=? LIMIT 1", (checkout,)).fetchone()
-                if revision is None:
-                    db.execute("DELETE FROM orphans WHERE checkout=?", (checkout,))
-                    released += not held
-                else:
-                    drop_owners(db, "checkout=? AND revision=?", (checkout, revision[0]), deadline)
+                if not db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone():
+                    released += drop_owners(db, "checkout=?", (checkout,))
+                db.execute("DELETE FROM orphans WHERE checkout=?", (checkout,))
+        if not drain(db, deadline):
+            raise IndexLimit("the rest is released by the next run")
     return released
 
 

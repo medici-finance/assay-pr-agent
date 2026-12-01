@@ -686,29 +686,53 @@ class RepositoryIndexTest(unittest.TestCase):
 
     def test_cleanup_stops_at_its_deadline_and_keeps_what_it_released(self):
         other = self.second_repository()
-        for n in range(3):
-            self.commit_in(other, **{"b.py": f"def refundable_{n}(): pass\n"})
-            index.build(other, "HEAD", self.cache, scheduled=True)
-        self.assertEqual(self.counts()["owners"], 2)
+        self.commit_in(other, **{f"m{n}.py": f"def refundable_{n}(): pass\n" for n in range(4)})
+        index.build(other, "HEAD", self.cache, scheduled=True)
         now, clock = index.time.monotonic(), [0]
-        real = index.drop_owners
+        real = index.release_blobs
 
         def slow(*args):
             real(*args)
-            clock[0] += 60
+            clock[0] += 10  # each step of the release takes a while
 
-        with patch.object(index, "drop_owners", slow), \
+        with patch.object(index, "DRAIN_ROWS", 1), patch.object(index, "release_blobs", slow), \
                 patch.object(index.time, "monotonic", lambda: now + clock[0]), \
                 self.assertRaises(index.IndexLimit):
-            index.reconcile(self.cache, [], now + 30)
-        # The first snapshot's release was committed; the checkout stays queued for the next run.
-        self.assertEqual(self.counts()["owners"], 1)
-        with closing(sqlite3.connect(self.cache / index.database())) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM orphans").fetchone()[0], 1)
-        self.assertEqual(index.reconcile(self.cache, []), 1)
+            index.reconcile(self.cache, [], now + 25)
+        # The snapshot is no longer served, and the steps done before the deadline were kept.
+        self.assertEqual(self.counts()["owners"], 0)
+        self.assertEqual(self.counts()["files"], 1)
+        self.assertEqual(index.reconcile(self.cache, []), 0)
         self.assertEqual(self.counts(), {"owners": 0, "files": 0, "blobs": 0, "postings": 0})
         with closing(sqlite3.connect(self.cache / index.database())) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM orphans").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM expired").fetchone()[0], 0)
+
+    def test_a_build_publishes_before_it_deletes_what_expired(self):
+        # Deleting an expired snapshot is never part of the build's transaction: a build that
+        # runs out of time while deleting keeps its snapshot, and the next run deletes the rest.
+        self.commit(**{f"m{n}.py": f"def payable_{n}(): pass\n" for n in range(4)})
+        index.build(self.repo, "HEAD", self.cache)
+        for n in range(2):
+            self.commit(**{"z.py": f"def later_{n}(): pass\n"})
+            index.build(self.repo, "HEAD", self.cache)
+        head = self.commit(**{"z.py": "def refundable(): pass\n"})
+        now, clock = index.time.monotonic(), [0]
+        real = index.release_blobs
+
+        def slow(*args):
+            real(*args)
+            clock[0] += 10
+
+        with patch.object(index, "DRAIN_ROWS", 1), patch.object(index, "release_blobs", slow), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]):
+            self.assertEqual(index.build(self.repo, head, self.cache, deadline=now + 25)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["refundable"]), [("z.py", 1, "definition")])
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM expired").fetchone()[0], 1)
+        index.build(self.repo, head, self.cache)
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM expired").fetchone()[0], 0)
 
     def test_no_build_starts_once_the_time_limit_is_spent(self):
         projects = self.repo.parent / "projects.json"
@@ -819,8 +843,9 @@ class RepositoryIndexTest(unittest.TestCase):
         real_drop, real_connect = index.drop_owners, sqlite3.connect
 
         def slow(*args):
-            real_drop(*args)
+            dropped = real_drop(*args)
             clock[0] += 1000
+            return dropped
 
         def traced(*args, **kwargs):
             db = real_connect(*args, **kwargs)
@@ -848,9 +873,10 @@ class RepositoryIndexTest(unittest.TestCase):
         where = os.fsencode(os.path.abspath(configured))
 
         def drop_then_repoint(db, *args):
-            real(db, *args)
+            dropped = real(db, *args)
             # Meanwhile a scheduled build points the same path at another repository.
             db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,NULL)", (where, new_key))
+            return dropped
 
         with patch.object(index, "drop_owners", drop_then_repoint):
             index.reconcile(self.cache, [])
@@ -863,13 +889,13 @@ class RepositoryIndexTest(unittest.TestCase):
             index.build(self.repo, "HEAD", self.cache)
         head = self.commit(**{"a.py": "def refundable(): pass\n"})
         now, clock = index.time.monotonic(), [0]
-        real = index.release_blobs
+        real = index.drop_owners
 
         def slow(*args):
-            clock[0] += 60  # releasing the expired snapshot runs past the deadline
+            clock[0] += 100  # retention runs past the deadline
             return real(*args)
 
-        with patch.object(index, "release_blobs", slow), \
+        with patch.object(index, "drop_owners", slow), \
                 patch.object(index.time, "monotonic", lambda: now + clock[0]), \
                 self.assertRaises(index.IndexLimit):
             index.build(self.repo, head, self.cache, deadline=now + 90)
@@ -889,12 +915,13 @@ class RepositoryIndexTest(unittest.TestCase):
         self.commit(**{"a.py": "def payable(): pass\n"})
         args, env = index.local_git(self.repo)
         self.assertFalse(index.partial_clone(args, env))
-        for value in ("yes", "on", "1", "TRUE"):
+        for value in ("yes", "on", "1", "TRUE", "+1", "1k"):
             with self.subTest(value=value):
                 self.git("config", "remote.my remote.promisor", value)
                 self.assertTrue(index.partial_clone(args, env))
-        self.git("config", "remote.my remote.promisor", "false")
-        self.assertFalse(index.partial_clone(args, env))
+        for value in ("false", "--1"):  # Git rejects a malformed value; it is not true
+            self.git("config", "remote.my remote.promisor", value)
+            self.assertFalse(index.partial_clone(args, env))
         with open(self.repo / ".git" / "config", "a") as config:
             config.write('[remote "bare"]\n\tpromisor\n')
         self.assertTrue(index.partial_clone(args, env))
