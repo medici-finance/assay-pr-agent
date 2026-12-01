@@ -643,6 +643,10 @@ For each code finding, the prompt asks for a concrete scenario, the behavior on 
 
 The model rates each finding's impact as `critical` for widespread loss or compromise, `high` for major impact, `medium` for a bounded regression or `low` for a minor actionable defect. JSON findings use `severity` for those ratings. A missing or unrecognized rating counts as `unknown` and sorts after low. `severity_counts` counts findings kept within each pass's cap, after any successful verification and before the final tier cap. It covers the completed review scope and is `null` for unavailable results, including an estimate, a model failure or an answer with all findings dropped. A complete review with no findings reports zeros. The summary and forge status include these counts. Severity does not change the review's exit code or the review check's conclusion.
 
+### Code-intel service (spike)
+
+[`code-intel/`](code-intel/README.md) is a prototype, for evaluation, of a code-intelligence service that indexes a commit with pinned SCIP indexers (Python, TypeScript/JavaScript, Go, Java and Rust) in a sandbox without network or credentials, and answers definition, references and enclosing-function queries over HTTP, authenticated through Kubernetes TokenReview and SubjectAccessReview. The reviewer does not call it, its image is not published, and `k8s/code-intel` is not applied by default. [docs/code-intel-comparison.md](docs/code-intel-comparison.md) compares its answers with the reviewer's current edit evidence on merged pull requests.
+
 ### Cost and coverage
 
 - `--estimate` makes zero model calls. It performs the same diff preparation and static checks as a review.

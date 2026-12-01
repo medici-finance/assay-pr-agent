@@ -1,0 +1,13 @@
+# Optional code-intel service (spike, issue #235). Not part of ../kustomization.yaml: apply it on
+# its own, after ../pr-agent.yaml has created the namespace and the repos volume
+# (kubectl apply -k k8s/code-intel). See k8s/README.md under "Code-intel service (spike)".
+# reviewer-client.yaml is not applied: it is the patch that lets the reviewer call the service.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+namespace: pr-agent
+resources:
+  - rbac.yaml
+  - storage.yaml
+  - deployment.yaml
+  - service.yaml
+  - network.yaml
