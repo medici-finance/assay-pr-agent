@@ -513,6 +513,19 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                          [("DL2","also reported on base"),("DL1","introduced")])
         self.assertEqual(scanners.model_checks({("hadolint",DOCKER):head})[0]["findings"][0]["rule"], "DL1")
 
+    def test_a_finding_fixed_on_an_unchanged_line_does_not_hide_a_new_one(self):
+        # The fix edits line 3, so line 2 that carried the finding is unchanged; line 5 adds the same finding.
+        patch_text = "@@ -1,4 +1,5 @@\n on: push\n jobs:\n-  env: a\n+  env: b\n   run: x\n+  run: y\n"
+        file = source.File(WORKFLOW, patch_text, "modified")
+        def lint(line):
+            return dict(rule="template-injection", line=line, message="same message")
+        head = dict(scanners.completed("zizmor",WORKFLOW,"local",[lint(5)]), profile="tool1")
+        base = dict(scanners.completed("zizmor",WORKFLOW,"local",[lint(2)]), profile="tool1")
+        with patch.object(scanners,"local",return_value=base):
+            scanners.compare_base({("zizmor",WORKFLOW):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15)
+        self.assertEqual(head["findings"][0]["change"], "introduced")
+
     def test_an_edited_line_keeps_its_existing_finding(self):
         # The line changes in place, and a block of two lines is edited with its findings kept.
         patch_text = ("@@ -1,5 +1,5 @@\n FROM a\n-RUN apt-get install -y curl\n+RUN apt-get install -y curl jq\n"
@@ -649,8 +662,10 @@ print(json.dumps([dict(file=sys.argv[-1],code='DL3026',message=config,line=1)]))
                          [lint("OLD",1), lint("OLD",3), lint("NEW",4)]), profile="tool1")
         previous = dict(scanners.completed("hadolint",DOCKER,"local",[lint("OLD",1)]), profile="tool1")
         checks = {("hadolint",DOCKER):head}
+        # Without a patch to map lines through, duplicates can only be compared by count.
+        unmapped = [source.File(DOCKER, "", "modified", True)]
         with patch.object(scanners,"local",return_value=previous):
-            scanners.compare_base(checks,self.files,self.root,self.root,self.head,self.root, time.monotonic()+15)
+            scanners.compare_base(checks,unmapped,self.root,self.root,self.head,self.root, time.monotonic()+15)
         self.assertEqual([r["change"] for r in head["findings"]],["increased count","increased count","introduced"])
         evidence = scanners.model_checks(checks)[0]["findings"]
         self.assertEqual([(r["rule"],r["line"]) for r in evidence],[("NEW",4)])

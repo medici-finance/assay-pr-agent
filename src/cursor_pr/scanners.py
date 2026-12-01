@@ -339,9 +339,9 @@ def located(file, baseline, rows, identity):
 
     A line the patch leaves unchanged pairs with its base line. An edited line pairs within its change
     region: the removed and added lines between two context lines. Paired head rows are marked as also
-    reported on base. Returns the ids of the base rows left to compare by count, without those on removed
-    lines: an occurrence removed and not re-added in its region was fixed, and does not account for one
-    elsewhere. None when the patch cannot map lines; then every row is counted.
+    reported on base. Returns the ids of the base rows left to compare by count: only those without a
+    line. A line-anchored base occurrence the head does not report at the mapped line was fixed, and does
+    not account for one elsewhere. None when the patch cannot map lines; then every row is counted.
     """
     for row in rows:
         row.pop("change", None)
@@ -381,7 +381,7 @@ def located(file, baseline, rows, identity):
         for row in rows:
             row.pop("change", None)
         return None
-    return {id(row) for row in baseline if id(row) not in paired and row["line"] not in removed}
+    return {id(row) for row in baseline if id(row) not in paired and type(row["line"]) is not int}
 
 
 def model_checks(checks):
