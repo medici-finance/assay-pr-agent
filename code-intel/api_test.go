@@ -305,6 +305,8 @@ func TestLoadsAreBoundedAndFailuresRemembered(t *testing.T) {
 		t.Fatalf("a head still loading was evicted: %d kept", kept)
 	}
 	close(release)
+	// Both queued loads run, one after the other, and fail.
+	api.head(context.Background(), repoName, other)
 	for i := 0; i < 3; i++ {
 		if _, _, err := api.head(context.Background(), repoName, sha1); err == nil {
 			t.Fatal("no error")
@@ -323,5 +325,42 @@ func TestLoadRefusesBeforeReading(t *testing.T) {
 	if _, err := api.load(context.Background(), store.HeadDir(repoName, sha1), st); err == nil ||
 		!strings.Contains(err.Error(), "load limit") {
 		t.Fatal(err)
+	}
+}
+
+func TestNoLoadStartsWhileEverySlotIsBusy(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoaded = 1
+	release := make(chan struct{})
+	defer close(release)
+	api.loader = func(ctx context.Context, dir string, st Status) (*Head, error) {
+		<-release
+		return demoHead(t), nil
+	}
+	var shas []string
+	for _, c := range "cde" {
+		sha := strings.Repeat(string(c), 40)
+		os.MkdirAll(store.HeadDir(repoName, sha), 0o750)
+		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady})
+		shas = append(shas, sha)
+	}
+	for _, sha := range shas {
+		short, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		api.head(short, repoName, sha)
+		cancel()
+	}
+	api.mu.Lock()
+	defer api.mu.Unlock()
+	if len(api.loaded) != 2 {
+		t.Fatalf("%d entries held; want MaxLoaded+1", len(api.loaded))
+	}
+}
+
+func TestRepeatedFailuresStand(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Attempts: maxAttempts,
+		Updated: time.Now().Add(-time.Hour)})
+	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`); w.Code != 200 {
+		t.Fatalf("a head that failed %d times was queued again: %d", maxAttempts, w.Code)
 	}
 }

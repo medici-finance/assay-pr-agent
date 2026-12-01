@@ -109,7 +109,8 @@ split a name into extra javac arguments in the `@argfile`).
   crafted repository could exploit would reach other repositories' code and indexes. A
   repository's own configuration (a tsconfig `include`, a Pyright `extraPaths`, a go.mod
   `replace`) can already point an indexer at another checkout; the API drops documents outside
-  the repository, but the indexer has read them. Before production: run each index job in its
+  the repository, but the indexer has read them, and an in-repository occurrence of a symbol
+  defined there still answers with its SCIP symbol string (names and paths, not code). Before production: run each index job in its
   own pod (a Job with only that checkout, no index volume, its output copied back), or at least
   in a user namespace.
 - **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
@@ -118,6 +119,9 @@ split a name into extra javac arguments in the `@argfile`).
   GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
   limit even the reviewer to some repositories.
 - **No eviction.** Old heads are never deleted from the index volume.
+- **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
+  the api container with it. A head is indexed at most three times; a commit that keeps
+  killing the worker then stays failed.
 - **Rust.** Only the outermost Cargo.toml of a tree is indexed, so crates below a root crate that
   are not workspace members (`fuzz/`, `benches/`) are not.
 

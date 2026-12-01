@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -135,5 +136,21 @@ func TestTakeSnapshot(t *testing.T) {
 	missing := "1111111111111111111111111111111111111111"
 	if _, err := TakeSnapshot(context.Background(), repo, missing, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err == nil {
 		t.Fatal("a missing commit was accepted")
+	}
+}
+
+func TestSnapshotRefusesExportIgnore(t *testing.T) {
+	repo, _ := gitRepo(t)
+	os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("pkg/a.py export-ignore\n"), 0o640)
+	cmd := exec.Command("git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qam", "hide")
+	cmd.Dir = repo
+	exec.Command("git", "-C", repo, "add", ".gitattributes").Run()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	sha, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	_, err := TakeSnapshot(context.Background(), repo, string(bytes.TrimSpace(sha)), t.TempDir(), t.TempDir(), DefaultSnapshotLimits)
+	if err == nil || !strings.Contains(err.Error(), "export-ignore") {
+		t.Fatalf("got %v", err)
 	}
 }

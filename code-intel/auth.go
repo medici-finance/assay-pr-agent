@@ -120,8 +120,9 @@ type KubeAuthorizer struct {
 	MaxCached int
 	now       func() time.Time
 
-	mu    sync.Mutex
-	cache map[[32]byte]cached
+	mu      sync.Mutex
+	cache   map[[32]byte]cached // allows
+	refused map[[32]byte]cached
 }
 
 func (a *KubeAuthorizer) clock() time.Time {
@@ -137,7 +138,11 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
 	a.mu.Lock()
-	if c, ok := a.cache[key]; ok && a.clock().Before(c.expires) {
+	c, ok := a.cache[key]
+	if !ok {
+		c, ok = a.refused[key]
+	}
+	if ok && a.clock().Before(c.expires) {
 		a.mu.Unlock()
 		return c.decision, c.reason
 	}
@@ -149,10 +154,15 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	if d != Unavailable && ttl > 0 {
 		a.mu.Lock()
-		if a.cache == nil || len(a.cache) >= a.MaxCached {
-			a.cache = map[[32]byte]cached{} // simple bound: start over when full
+		// Refusals live in their own map, so a stream of bad tokens cannot flush the allows.
+		m := &a.cache
+		if d != Allowed {
+			m = &a.refused
 		}
-		a.cache[key] = cached{d, reason, a.clock().Add(ttl)}
+		if *m == nil || len(*m) >= a.MaxCached {
+			*m = map[[32]byte]cached{} // simple bound: start over when full
+		}
+		(*m)[key] = cached{d, reason, a.clock().Add(ttl)}
 		a.mu.Unlock()
 	}
 	return d, reason

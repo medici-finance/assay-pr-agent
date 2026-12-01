@@ -88,10 +88,11 @@ ARG SCIP_JAVA_VERSION
 ARG RUST_ANALYZER_VERSION
 ARG SCIP_PYTHON_VERSION
 ARG SCIP_TYPESCRIPT_VERSION
-# git reads the read-only checkout for snapshots. Nothing else is installed: in particular no
+# git reads the read-only checkout for snapshots, pinned to the version the base image's
+# bookworm carries (bump it with the base image). Nothing else is installed: in particular no
 # Python interpreter, so Pyright cannot run one, and no package manager for any language.
-# hadolint ignore=DL3008
-RUN apt-get update && apt-get install -y --no-install-recommends git \
+ARG GIT_VERSION=1:2.39.5-0+deb12u3
+RUN apt-get update && apt-get install -y --no-install-recommends "git=${GIT_VERSION}" \
     && rm -rf /var/lib/apt/lists/* \
     && ! command -v python3 && ! command -v python && ! command -v pip3
 COPY --from=npm /usr/local/bin/node /opt/code-intel/node/bin/node

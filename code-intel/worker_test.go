@@ -197,3 +197,29 @@ func TestWorkerDoesNotRetryAHeadThatKilledIt(t *testing.T) {
 		t.Fatal("leftover job directory kept")
 	}
 }
+
+func TestShutdownLeavesTheRequestToRunAgain(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "sleep")}, time.Minute)
+	store.Enqueue(repoName, sha, 4, time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if st, _ := store.Status(repoName, sha); st.State == StateRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never ran")
+		}
+	}
+	cancel()
+	<-done
+	st, _ := store.Status(repoName, sha)
+	if st.State != StateQueued {
+		t.Fatalf("after shutdown: %+v", st)
+	}
+	if st, _ := w.store.Status(repoName, sha); st.Attempts != 0 {
+		t.Fatalf("%+v", st)
+	}
+}

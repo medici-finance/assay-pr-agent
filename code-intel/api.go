@@ -24,6 +24,9 @@ type APIConfig struct {
 	MaxLoadBytes int64 // total .scip bytes of one head that may be loaded
 }
 
+// maxAttempts is how many times a head is indexed before a failure stands.
+const maxAttempts = 3
+
 // authTimeout bounds the TokenReview and SubjectAccessReview of one request together.
 const authTimeout = 3 * time.Second
 
@@ -31,12 +34,12 @@ const authTimeout = 3 * time.Second
 const failedRetry = 10 * time.Minute
 
 var DefaultAPIConfig = APIConfig{QueryTimeout: 2 * time.Second, LoadTimeout: 60 * time.Second, MaxResults: 100,
-	MaxQueue: 64, MaxLoaded: 3, MaxLoadBytes: MaxIndexBytes}
+	MaxQueue: 64, MaxLoaded: 2, MaxLoadBytes: MaxIndexBytes}
 
 // MaxIndexBytes bounds the .scip bytes of one head: the worker refuses a larger index and the
 // API never loads more. Loading takes about 3.4 times the file size at its peak (a 147 MB Go
-// index: 496 MB resident, 0.9 s), so MaxLoaded heads plus one load at this bound fit the api
-// container's 3Gi limit; typical heads are a few MB.
+// index: 496 MB resident, 0.9 s), so MaxLoaded (2) heads plus one load at this bound fit under
+// the api container's GOMEMLIMIT (2400MiB of a 3Gi limit); typical heads are a few MB.
 const MaxIndexBytes = 256 << 20
 
 type API struct {
@@ -54,7 +57,14 @@ type API struct {
 
 	mu     sync.Mutex
 	loaded map[string]*loading // by head directory
-	order  []string            // least recently used first
+	// failures remembers heads whose load failed, for failedLoad.
+	failures map[string]failure
+	order    []string // least recently used first
+}
+
+type failure struct {
+	at  time.Time
+	err error
 }
 
 type loading struct {
@@ -66,7 +76,7 @@ type loading struct {
 
 func NewAPI(cfg APIConfig, store *Store, repos Repos, auth Authorizer) *API {
 	a := &API{cfg: cfg, store: store, repos: repos, auth: auth, logf: log.Printf, loaded: map[string]*loading{},
-		slots: make(chan struct{}, 1)}
+		failures: map[string]failure{}, slots: make(chan struct{}, 1)}
 	a.loader = a.load
 	return a
 }
@@ -167,8 +177,9 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	switch {
 	case st.State == StateReady || st.State == StateRunning || st.State == StateQueued,
-		// A failed head is retried, but not more often than failedRetry.
-		st.State == StateFailed && time.Since(st.Updated) < failedRetry:
+		// A failed head is retried, but not more often than failedRetry, and not after
+		// maxAttempts: a commit that kills the worker would otherwise stall the queue for good.
+		st.State == StateFailed && (time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts):
 		writeJSON(w, http.StatusOK, st)
 		return
 	}
@@ -286,13 +297,16 @@ func (a *API) unindexed(repo, sha, file string) bool {
 	if lang == "" || err != nil {
 		return false
 	}
+	// The run whose directory is the longest prefix of file decides: a nested Go module that
+	// indexed fine answers for its files even when the root module failed.
+	best, bestDir := "", -1
 	for _, run := range st.Indexers {
 		l, dir, _ := strings.Cut(run.Language, ":")
-		if run.State != "ok" && l == lang && (dir == "" || strings.HasPrefix(file, dir+"/")) {
-			return true
+		if l == lang && (dir == "" || strings.HasPrefix(file, dir+"/")) && len(dir) > bestDir {
+			best, bestDir = run.State, len(dir)
 		}
 	}
-	return false
+	return bestDir >= 0 && best != "ok"
 }
 
 // failedLoad is how long a head whose load failed answers not_indexed before it is tried again.
@@ -300,8 +314,7 @@ const failedLoad = time.Minute
 
 // head returns the decoded indexes of a ready head, loading them once. A load that outlives
 // the request goes on in the background, so the next query finds it. Loads run one at a time,
-// and a head still loading is never evicted, so at most MaxLoaded heads plus one load are in
-// memory.
+// a head still loading is never evicted, and no load starts while MaxLoaded+1 entries are held.
 func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error) {
 	st, err := a.store.Status(repo, sha)
 	if err != nil || st.State != StateReady {
@@ -310,16 +323,22 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 	dir := a.store.HeadDir(repo, sha)
 	key := dir + "\x00" + st.Updated.String()
 	a.mu.Lock()
-	l, ok := a.loaded[key]
-	if ok && l.failed() && time.Since(l.finished) >= failedLoad {
-		a.drop(key)
-		ok = false
+	if f, failed := a.failures[key]; failed && time.Since(f.at) < failedLoad {
+		a.mu.Unlock()
+		return nil, "", f.err
 	}
+	l, ok := a.loaded[key]
 	if !ok {
+		a.evict()
+		// Every slot holds a head or a load still to finish: start no more loads until one does.
+		// Bounds memory to MaxLoaded heads plus one load, and the backlog to MaxLoaded+1.
+		if len(a.order) > a.cfg.MaxLoaded {
+			a.mu.Unlock()
+			return nil, "", context.DeadlineExceeded
+		}
 		l = &loading{done: make(chan struct{})}
 		a.loaded[key] = l
 		a.order = append(a.order, key)
-		a.evict()
 		go func() {
 			a.slots <- struct{}{}
 			defer func() { <-a.slots }()
@@ -328,8 +347,17 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 			head, err := a.loader(lctx, dir, st)
 			a.mu.Lock()
 			l.head, l.err, l.finished = head, err, time.Now()
-			a.mu.Unlock()
 			close(l.done)
+			if err != nil {
+				// Remembered apart from the heads, so it holds no slot and survives eviction.
+				if len(a.failures) >= 1024 {
+					a.failures = map[string]failure{}
+				}
+				a.failures[key] = failure{time.Now(), err}
+				a.drop(key)
+			}
+			a.evict()
+			a.mu.Unlock()
 		}()
 	} else {
 		a.touch(key)
@@ -343,18 +371,10 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, string, error)
 	}
 }
 
-func (l *loading) failed() bool {
-	select {
-	case <-l.done:
-		return l.err != nil
-	default:
-		return false
-	}
-}
-
-// evict drops the least recently used finished heads beyond MaxLoaded. Called with mu held.
+// evict drops the least recently used finished heads until at most MaxLoaded entries remain,
+// leaving room for one more. Called with mu held.
 func (a *API) evict() {
-	for i := 0; len(a.order) > a.cfg.MaxLoaded && i < len(a.order); {
+	for i := 0; len(a.order) >= a.cfg.MaxLoaded+1 && i < len(a.order); {
 		select {
 		case <-a.loaded[a.order[i]].done:
 			a.drop(a.order[i])

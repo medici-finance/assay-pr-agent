@@ -33,6 +33,10 @@ type Worker struct {
 // Index builds the indexes of one head into its head directory and returns its status.
 func (w *Worker) Index(ctx context.Context, req Request) Status {
 	st := Status{Repo: req.Repo, SHA: req.SHA, Toolset: w.store.toolset.ID(), State: StateRunning, Updated: time.Now().UTC()}
+	if prev, err := w.store.Status(req.Repo, req.SHA); err == nil {
+		st.Attempts = prev.Attempts
+	}
+	st.Attempts++
 	fail := func(err error) Status {
 		st.State, st.Error, st.Updated = StateFailed, err.Error(), time.Now().UTC()
 		return st
@@ -77,10 +81,21 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	if err := os.MkdirAll(head, 0o750); err != nil {
 		return fail(err)
 	}
+	var total int64
 	for i, u := range units {
+		if ctx.Err() != nil {
+			return fail(fmt.Errorf("time limit: %w", ctx.Err()))
+		}
 		tool, _ := w.store.toolset.Tool(u.Language)
 		work := filepath.Join(job, fmt.Sprintf("unit-%d", i))
-		res := w.runUnit(ctx, u, tool, req, src, work, filepath.Join(head, u.OutputName()))
+		out := filepath.Join(head, u.OutputName())
+		res := w.runUnit(ctx, u, tool, req, src, work, out)
+		// The API loads a head's indexes together: keep their sum within what it loads.
+		if res.State == "ok" && total+res.Bytes > w.limits.MaxOutput {
+			os.Remove(out)
+			res.State, res.File, res.Error = "failed", "", "the head's indexes are over the size limit"
+		}
+		total += res.Bytes * int64(map[bool]int{true: 1}[res.State == "ok"])
 		st.Indexers = append(st.Indexers, res)
 		os.RemoveAll(work)
 		w.logf("%s@%s %s:%s %s in %.1fs (%d documents, %d bytes, peak %d MiB)%s", req.Repo, req.SHA[:12],
@@ -233,13 +248,21 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			st.Error = "the worker stopped while indexing this commit (out of memory or time?)"
 			if err := w.store.WriteStatus(st); err != nil {
 				log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
+				select {
+				case <-ctx.Done():
+				case <-time.After(poll):
+				}
+				continue
 			}
 			os.Remove(path)
 			continue
 		}
 		st := w.Index(ctx, req)
 		if ctx.Err() != nil {
-			return // shutting down: the request stays queued and runs again
+			// Shutting down: the request stays queued and runs again. Its running status goes,
+			// so the next worker does not take it for a run that killed the worker.
+			os.Remove(filepath.Join(w.store.HeadDir(req.Repo, req.SHA), "status.json"))
+			return
 		}
 		if err := w.store.WriteStatus(st); err != nil {
 			// Left queued: the next pass finds it running and records it failed.

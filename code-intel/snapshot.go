@@ -148,7 +148,35 @@ func TakeSnapshot(ctx context.Context, checkout, sha, dir, home string, lim Snap
 	if werr != nil {
 		return snap, fmt.Errorf("git archive: %v: %s", werr, strings.TrimSpace(stderr.String()))
 	}
+	// git archive honours the tree's own .gitattributes, so export-ignore can leave files out.
+	// A snapshot with fewer files than the tree is refused: missing code would read as absent.
+	blobs, err := treeFiles(ctx, checkout, sha, home)
+	if err != nil {
+		return snap, err
+	}
+	if snap.Files+snap.Skipped < blobs {
+		return snap, fmt.Errorf("git archive wrote %d of the tree's %d files (export-ignore attributes?)",
+			snap.Files+snap.Skipped, blobs)
+	}
 	return snap, nil
+}
+
+// treeFiles counts the regular files and links in a commit's tree: what git archive should emit.
+func treeFiles(ctx context.Context, checkout, sha, home string) (int, error) {
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "ls-tree", "-r", "-z",
+		"--format=%(objectmode)", sha+"^{tree}")
+	cmd.Env = gitEnv(home)
+	out, err := cmd.Output()
+	if err != nil {
+		return 0, fmt.Errorf("git ls-tree: %v", err)
+	}
+	n := 0
+	for _, mode := range strings.Split(string(out), "\x00") {
+		if mode == "100644" || mode == "100755" || mode == "120000" {
+			n++
+		}
+	}
+	return n, nil
 }
 
 type limitedWriter struct {

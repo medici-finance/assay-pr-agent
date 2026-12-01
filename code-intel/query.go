@@ -206,7 +206,7 @@ func (h *Head) enclosingIn(d int, line, char int32) (*Definition, bool) {
 func (h *Head) collect(ctx context.Context, refs []occRef, limit int, enclose bool) ([]Location, bool, error) {
 	out := make([]Location, 0, min(len(refs), limit))
 	for i, r := range refs {
-		if i%1024 == 0 {
+		if i%16 == 0 {
 			if err := ctx.Err(); err != nil {
 				return nil, false, err
 			}

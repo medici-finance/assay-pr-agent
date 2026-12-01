@@ -72,7 +72,11 @@ spec:
             # are at most 256 MiB and take up to about 3.4 times that while loading (measured);
             # keep the memory limit in step if you raise this.
             - name: CODE_INTEL_MAX_LOADED
-              value: "3"
+              value: "2"
+            # Go does not read the cgroup limit: without this the GC lets the heap grow to twice
+            # the live set before collecting, past the limit.
+            - name: GOMEMLIMIT
+              value: 2400MiB
           resources:
             requests: {cpu: 250m, memory: 512Mi}
             limits: {cpu: "1", memory: 3Gi}
@@ -109,6 +113,9 @@ spec:
             # (scip-go, 3,082 files), 1.4 GiB (scip-python, this repository).
             - name: CODE_INTEL_MEMORY_MB
               value: "2048"
+            # The worker's own heap: it decodes each index once (up to 256 MiB) to check it.
+            - name: GOMEMLIMIT
+              value: 1GiB
           resources:
             requests: {cpu: "1", memory: 2Gi}
             limits: {cpu: "2", memory: 4Gi}

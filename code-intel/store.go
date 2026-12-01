@@ -143,11 +143,13 @@ type IndexerRun struct {
 }
 
 type Status struct {
-	Repo     string       `json:"repo"`
-	SHA      string       `json:"sha"`
-	Toolset  string       `json:"toolset"`
-	State    string       `json:"state"`
-	Updated  time.Time    `json:"updated"`
+	Repo    string    `json:"repo"`
+	SHA     string    `json:"sha"`
+	Toolset string    `json:"toolset"`
+	State   string    `json:"state"`
+	Updated time.Time `json:"updated"`
+	// Attempts counts the runs of this head, including one the worker died in.
+	Attempts int          `json:"attempts,omitempty"`
 	Snapshot *Snapshot    `json:"snapshot,omitempty"`
 	Indexers []IndexerRun `json:"indexers,omitempty"`
 	Error    string       `json:"error,omitempty"`
