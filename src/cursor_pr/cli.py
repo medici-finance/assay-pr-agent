@@ -2394,13 +2394,14 @@ def execute_review(args, verification_resources):
     report["context"] = [sent.get(name) or (dict(row, state="not sent") if row["state"] in USED else row)
                          for name, row in context_fates.items()]
     report["delivered"] = reached(completed) if completed else None
+    unchecked = []
     if tier != "regular" and findings:
         before = len(findings)
         left = budget - report["estimated_input_tokens"]
         report["verification"] = {"state": "unavailable", "before": before}
         comparison = context.verification_comparison(base_checkout, checkout, patch_base, change.head)
         check, size, summarized = fit_verification(findings, files, left, comparison, model=args.model)
-        unchecked, planned = [], caps[first_tier] * len(completed)
+        planned = caps[first_tier] * len(completed)
         if check is None and len(findings) > planned:
             # Verification is planned for as many findings as the passes asked for. When more do not fit,
             # the most severe of that many are verified as before and the rest are shown unverified.
@@ -2469,7 +2470,9 @@ def execute_review(args, verification_resources):
             deep_order.setdefault(engine.finding_key(issue), index)
         # Prefer deep findings at the cap when their severity is equal, in the deep pass's own order,
         # so that a repeat of a first-pass finding cannot displace a new one the deep pass ranked first.
-        ranked = sorted(findings, key=lambda issue: (severity.rank(issue),
+        # A finding verification had no room for never takes a place ahead of an equally severe verified one.
+        skipped = {engine.finding_key(issue) for issue in unchecked}
+        ranked = sorted(findings, key=lambda issue: (severity.rank(issue), engine.finding_key(issue) in skipped,
                                                      deep_order.get(engine.finding_key(issue), len(deep_order))))
         selected_keys = {engine.finding_key(issue) for issue in ranked[:cap]}
         # The rest are shown too, after them: in the summary's "More findings" and its follow-up comments,

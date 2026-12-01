@@ -33,7 +33,8 @@ def section(rows, cap, shown):
     """The section's lines with the first `shown` rows and a pointer to the follow-up comments for the rest."""
     lines = ["", f"<details><summary>{TITLE}: {len(rows)} past the {cap}-finding cap</summary>", "", *rows[:shown]]
     if left := len(rows) - shown:
-        lines.append(f"{plural(left, 'more finding')} in the follow-up comments below.")
+        lines.append(f"{plural(left, 'more finding')} in the follow-up comments below (at most {MAX_FOLLOW_UPS}; "
+                     "the last counts any they cannot hold).")
     return [*lines, "", "</details>"]
 
 
