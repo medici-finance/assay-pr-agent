@@ -1,11 +1,14 @@
 """Native scanner summaries and opt-in, anchored rule IDs for Regular."""
 from collections import Counter, defaultdict
+import contextlib
 import json
 import multiprocessing
 import os
 from pathlib import Path, PurePosixPath
 import pickle
 import re
+import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -306,7 +309,12 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, findi
     return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
 
 
-def _bounded_child(send, work, args):
+def _bounded_child(send, work, args, scratch):
+    # A session of its own, so the parent can kill every scanner or Git process this starts. Temporary
+    # files go to a directory the parent removes, since a killed child cleans up nothing.
+    os.setsid()
+    os.environ["TMPDIR"] = scratch
+    tempfile.tempdir = scratch
     try:
         result = work(*args)
     except BaseException:
@@ -320,16 +328,17 @@ def _bounded_child(send, work, args):
 def bounded(work, args, deadline):
     """work(*args) in a spawned child process, or None if it has not answered by the absolute deadline.
 
-    The child is killed and reaped then, so nothing it does (hashing, Git reads, scans) runs past the
-    deadline, and the caller never waits beyond it.
+    The child's whole process group (the scanners and Git commands it started included) is killed then,
+    its temporary directory removed, and the caller waits at most REAP_SECONDS more to reap it.
     """
     if deadline - REAP_SECONDS - time.monotonic() <= 0:
         return None
     context = multiprocessing.get_context("spawn")
     receive, send = context.Pipe(duplex=False)
     child = None
+    scratch = tempfile.mkdtemp(prefix="review-recovery-")
     try:
-        process = context.Process(target=_bounded_child, args=(send, work, args), daemon=True)
+        process = context.Process(target=_bounded_child, args=(send, work, args, scratch), daemon=True)
         process.start()
         child = process
         send.close()
@@ -340,11 +349,16 @@ def bounded(work, args, deadline):
         return None
     finally:
         if child is not None:
-            if child.is_alive():
-                child.kill()
-            child.join()
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except OSError:
+                # The child had not yet started its own session, or has already left with it.
+                with contextlib.suppress(OSError):
+                    child.kill()
+            child.join(REAP_SECONDS)
         receive.close()
         send.close()
+        shutil.rmtree(scratch, ignore_errors=True)
 
 
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
@@ -402,7 +416,9 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             if before["state"] != "complete":
                 continue
             if before.get("profile") != check["profile"]:
-                recoveries.append((tool, path, check, file, old_path, root))
+                # A base scan without a profile cannot be matched however often it runs.
+                if before.get("profile"):
+                    recoveries.append((tool, path, check, file, old_path, root))
                 continue
             baseline = before["findings"]
         else:
