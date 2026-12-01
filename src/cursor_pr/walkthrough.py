@@ -245,7 +245,8 @@ def reader(checkout, head, base="", base_roots=()):
     shallow clone) gives nothing for it. Only blobs up to MAX_READ are read, and for each side no more
     than READ_TOTAL bytes in all, taken in the order asked whichever root holds them.
 
-    A host where git is missing or cannot run gives nothing. A root with its own `.git` is a
+    A host where git is missing or cannot be executed gives nothing; any other failure to start it (a
+    process or file limit) raises. A root with its own `.git` is a
     repository: any failure git reports there (a refusal such as `safe.directory`, a corrupt repository)
     raises. Any other root is one only if git's own discovery finds a repository; when it does not or is
     refused there, that root gives nothing. Reads that together take more than READ_TIMEOUT seconds
@@ -271,10 +272,18 @@ def reader(checkout, head, base="", base_roots=()):
         try:
             git(root, None, "rev-parse", "--git-dir")
             return True
-        except (ReviewError, OSError):  # Not found, refused there, or git missing or not runnable here.
+        except ReviewError:  # Not found or refused there.
             return False
 
     def read(side, paths):
+        try:
+            return gather(side, paths)
+        except (FileNotFoundError, PermissionError):
+            # Git missing or not runnable on this host. Any other failure to start git (EAGAIN, EMFILE)
+            # is raised: no walkthrough is made from fewer files.
+            return {}
+
+    def gather(side, paths):
         commit = head if side == "head" else base
         roots = [str(root) for root in ((checkout,) if side == "head" else (checkout, *base_roots)) if root]
         paths = [path for path in dict.fromkeys(paths) if "\n" not in path and "\0" not in path]
@@ -282,23 +291,20 @@ def reader(checkout, head, base="", base_roots=()):
             return {}
         # Where each path is and how large, from the first root that holds it; then the budget, in order.
         found, left = {}, paths
-        try:
-            for root in dict.fromkeys(roots):
-                if not left or not repository(root):
-                    continue
-                # In a repository, a commit or path it lacks is a `missing` row.
-                rows = git(root, "".join(f"{commit}:{path}\n" for path in left).encode(), "cat-file",
-                           "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
-                missing = []
-                for path, row in zip(left, rows):
-                    parts = row.split()
-                    if row.endswith(" missing") or len(parts) != 3:
-                        missing.append(path)
-                    elif parts[1] == "blob":
-                        found[path] = root, parts[0], int(parts[2])
-                left = missing
-        except OSError:
-            return {}  # Git missing or not runnable on this host.
+        for root in dict.fromkeys(roots):
+            if not left or not repository(root):
+                continue
+            # In a repository, a commit or path it lacks is a `missing` row.
+            rows = git(root, "".join(f"{commit}:{path}\n" for path in left).encode(), "cat-file",
+                       "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
+            missing = []
+            for path, row in zip(left, rows):
+                parts = row.split()
+                if row.endswith(" missing") or len(parts) != 3:
+                    missing.append(path)
+                elif parts[1] == "blob":
+                    found[path] = root, parts[0], int(parts[2])
+            left = missing
         chosen, used = {}, 0
         for path in paths:
             if path in found and found[path][2] <= MAX_READ and used + found[path][2] <= READ_TOTAL:

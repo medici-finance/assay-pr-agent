@@ -556,7 +556,8 @@ class PlanTests(unittest.TestCase):
     def test_reader_charges_the_budget_in_the_order_asked_whichever_root_holds_a_file(self):
         sha = "c" * 40
         blobs = {"first": {"b.py": ("2" * 40, b"y = 2\n")},
-                 "second": {"a.py": ("1" * 40, b"x = 1\n"), "b.py": ("2" * 40, b"y = 2\n")}}
+                 "second": {"a.py": ("1" * 40, b"x = 1\n"), "b.py": ("2" * 40, b"y = 2\n"),
+                            "app/my module.py": ("3" * 40, b"z = 4\n")}}
 
         def git(args, *, data=None, timeout=None, env=None):
             root, mode = args[2], args[4]
@@ -579,7 +580,7 @@ class PlanTests(unittest.TestCase):
             self.assertEqual(read("base", ["a.py", "b.py"]), {"a.py": "x = 1\n"})
             # A path with a space that the first root lacks is looked for in the next.
             self.assertEqual(walkthrough.reader(Path(tmp, "first"), sha, sha, (Path(tmp, "second"),))(
-                "base", ["a.py"]), {"a.py": "x = 1\n"})
+                "base", ["app/my module.py"]), {"app/my module.py": "z = 4\n"})
 
     def test_reader_raises_when_git_refuses_or_fails_in_a_repository(self):
         with tempfile.TemporaryDirectory() as repo:
@@ -646,6 +647,10 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(walkthrough.reader(tmp, head)("head", ["sub/a.py"]), {})
                 # A checkout without its own `.git` asks git to find one: no git means no repository.
                 self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)("head", ["sub/a.py"]), {})
+            # A git that cannot start for want of resources is raised, not taken for no git.
+            with patch.object(source.subprocess, "run", side_effect=OSError(11, "Resource temporarily unavailable")), \
+                    self.assertRaises(OSError):
+                walkthrough.reader(tmp, head)("head", ["sub/a.py"])
             # A git that is there but cannot run is no git, for either kind of checkout.
             with patch.object(source.subprocess, "run", side_effect=PermissionError("git")):
                 self.assertEqual(walkthrough.reader(tmp, head)("head", ["sub/a.py"]), {})
