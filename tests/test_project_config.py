@@ -84,6 +84,15 @@ class ConfigurationSourceTest(unittest.TestCase):
             self.assertIn(words, err.getvalue())
             self.assertEqual(err.getvalue().count("\n"), 1)
 
+    def test_handoff_service_needs_no_checkout(self):
+        row = {k: v for k, v in ROW.items() if k != "managed"}
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row]), "SHEPHERD_STATE_DIR": "unused"}), \
+             patch("cursor_pr.shepherd_handoff.ShepherdQueue"), \
+             patch("cursor_pr.shepherd_handoff.Service", side_effect=RuntimeError("started")) as service, \
+             self.assertRaisesRegex(RuntimeError, "started"):
+            shepherd_handoff.main()
+        self.assertEqual([p.slug for p in service.call_args.args[1].values()], ["org/repo"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -12,7 +12,7 @@ import sqlite3
 import ssl
 import sys
 
-from .config import DEFAULT_MAX_INPUT_TOKENS, check_rows, parse_projects
+from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
 from .shepherd_client import NOT_COMMITTED, recovery_receipt
 from .shepherd_evidence import complete_review, corroborated_review, open_policy_findings
 from .shepherd_queue import ShepherdQueue
@@ -263,9 +263,11 @@ class Handler(BaseHTTPRequestHandler):
 
 def main():
     try:
-        rows = check_rows(json.loads(os.environ["REVIEW_PROJECTS"]))
+        rows = json.loads(os.environ["REVIEW_PROJECTS"])
         # Bootstrap only the forge addresses and human identities. The ledger service has no checkout.
-        projects = parse_projects([row | {"managed": True} for row in rows])
+        # A row that is not an object is passed on as it is, for parse_projects to name.
+        projects = parse_projects([row | {"managed": True} if isinstance(row, dict) else row for row in rows]
+                                  if isinstance(rows, list) else rows)
     except ValueError as err:
         print(f"Handoff configuration: {err}", file=sys.stderr)
         return 2
