@@ -1059,12 +1059,13 @@ class F1Tests(unittest.TestCase):
             tracemalloc.start()
             try:
                 rows, heads, mode = nav.patch_shape("big.txt")
-                held = tracemalloc.get_traced_memory()[0]
+                held, peak = tracemalloc.get_traced_memory()
             finally:
                 tracemalloc.stop()
             # 200,000 rows and 100,000 head lines, held in well under 16 bytes each.
             self.assertEqual((len(rows), len(heads)), (200_000, 100_000))
             self.assertLess(held, 300_000 * 16)
+            self.assertLess(peak, 300_000 * 16)  # Building the shape holds no Python set of lines either.
             first, last = min(rows), max(rows)
             self.assertTrue(first in rows and first - 1 not in rows and last + 1 not in rows
                             and 100_000 in heads and 100_001 not in heads and "1" not in heads)

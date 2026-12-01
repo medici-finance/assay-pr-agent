@@ -306,10 +306,11 @@ class Navigator:
             metadata, _, name = record.partition(b"\t")
             if record and name == os.fsencode(path) and metadata.split()[1] == b"blob":
                 size = int(metadata.split()[3])
+                seconds = self.left(deadline)  # Before the process starts, so nothing is left unkilled.
                 with subprocess.Popen(self.command + ["cat-file", "blob", metadata.split()[2].decode("ascii")],
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
                                       cwd=self.cwd) as proc:
-                    timer = threading.Timer(self.left(deadline), proc.kill)
+                    timer = threading.Timer(seconds, proc.kill)
                     timer.daemon = True
                     timer.start()
                     try:
@@ -320,7 +321,7 @@ class Navigator:
                     # A read cut short by the deadline answers nothing and is not cached. The blob's size
                     # says whether the read is whole, whenever the deadline passed.
                     if b"\0" not in window and len(window) < min(size, BINARY_WINDOW):
-                        raise InputError("The time for this frozen diff ran out.")
+                        raise InputError("Git could not read this frozen object in full in the time left.")
                     found = b"\0" in window
             self.binary[(tree, path)] = found
         return self.binary[(tree, path)]
@@ -396,6 +397,17 @@ class Navigator:
             raise InputError("Git could not finish reading this frozen diff.")
         # Rows arrive in order, so they are appended; head lines are sorted once at the end.
         rows, heads, mode, n = array.array("I"), array.array("I"), False, 0
+        disordered = False
+
+        def touched(line):
+            # Head lines arrive in non-decreasing order, so a repeat is skipped as it arrives and no set
+            # of lines is ever built. A line out of order is kept and sorted at the end.
+            nonlocal disordered
+            if not heads or line > heads[-1]:
+                heads.append(line)
+            elif line < heads[-1]:
+                disordered = True
+                heads.append(line)
         head = base = head_left = base_left = 0
         in_hunks, pending, too_many = False, None, False
         # One deadline from the start covers the tree lookups and binary checks as well as the diff.
@@ -423,14 +435,14 @@ class Navigator:
                     elif base_left or head_left:
                         if head_left and marker in (b"+", b" "):
                             if pending is not None:
-                                heads.append(pending)  # The line after a removal exists.
+                                touched(pending)  # The line after a removal exists.
                                 pending = None
                             if marker == b"+":
                                 rows.append(n)
                                 if len(rows) > MAX_SHAPE_ROWS:
                                     too_many = True
                                     break
-                                heads.append(head)
+                                touched(head)
                             head += 1
                             head_left -= 1
                             if base_left and marker == b" ":
@@ -442,7 +454,7 @@ class Navigator:
                                 too_many = True
                                 break
                             if head > 1:
-                                heads.append(head - 1)
+                                touched(head - 1)
                             pending = head
                             base += 1
                             base_left -= 1
@@ -473,7 +485,7 @@ class Navigator:
                 raise InputError("Git could not finish reading this frozen diff.")
         # A patch without added or removed rows (binary, mode or type only) carries its change in
         # the header rows, so a pass must receive all of them.
-        self.shapes[path] = (Lines(rows) if rows else range(1, n + 1), Lines(set(heads)), mode)
+        self.shapes[path] = (Lines(rows) if rows else range(1, n + 1), Lines(array.array("I", sorted(set(heads))) if disordered else heads), mode)
         return self.shapes[path]
 
     def lines(self, name, args):
