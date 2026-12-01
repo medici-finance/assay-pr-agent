@@ -1797,9 +1797,9 @@ class EditEvidenceTest(unittest.TestCase):
         _, anchors, _, _ = engine.pack(files, [])
         walked, real = [], edit_evidence.routes
 
-        def routes(parsed, imported=None):
+        def routes(parsed):
             walked.append(parsed)
-            return real(parsed, imported)
+            return real(parsed)
         clock = Mock(monotonic=lambda: 10 if walked else 0)  # The head's walk uses up the share.
         with patch.object(edit_evidence, "time", clock), patch.object(edit_evidence, "routes", side_effect=routes):
             self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head), deadline=5), [])
@@ -1920,7 +1920,11 @@ class EditEvidenceTest(unittest.TestCase):
         def kept(count, guard):  # A guard stays beside every removed one: as many guards in the body as hunks.
             return "def f(x):\n" + "".join((f"    if x == {i}:\n        return {i}\n" if guard else "") + filler("    ")
                                           + f"    if x == -{i}:\n        return -{i}\n" + filler("    ") for i in range(count))
-        for shape in (flat, loops, kept):
+
+        def columns(count, guard):  # Every guard in an if of its own width: as many columns as hunks.
+            return "def f(x):\n" + "".join(f"    if x > {i}:\n" + (" " * (i + 5) + "assert x\n" if guard else "")
+                                          + " " * (i + 5) + "y = [\n" + "0,\n" * 8 + "]\n" for i in range(count))
+        for shape in (flat, loops, kept, columns):
             with self.subTest(shape=shape.__name__):
                 work = {}
                 for size in (100, 400):
@@ -1985,143 +1989,53 @@ class EditEvidenceTest(unittest.TestCase):
         with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
             self.assertEqual(self.evidence(base, head), ["Possible caller pkg/config.py:12: return load(DEFAULT)"])
 
-    def test_a_router_imported_from_another_module_is_followed_one_hop(self):
-        modules = {"routes/cjs.js": "const api = express.Router();\nmodule.exports = api;\n",
-                   "routes/esm.js": "export const api = express.Router();\nconst v2 = Router();\nexport default v2;\n",
-                   "routes/named.js": "const r = Router();\nexports.api = r;\n",
-                   # A client under the same names.
-                   "routes/client.js": "const api = axios.create();\nmodule.exports = api;\nexport { api };\nexport default api;\n",
-                   "routes/again.js": 'export { api } from "./esm";\n'}
+    def test_a_receiver_imported_from_another_module_is_judged_by_its_name_and_its_module_is_not_read(self):
+        # Whether an imported name is a router is in a module the patch does not show. It is not read:
+        # no file is, on the say of a changed line, beyond the changed files themselves.
+        names = [f"n{i}" for i in range(40)]
         importers = {"web/a.js": 'const api = require("../routes/cjs");\n',
-                     "web/b.js": 'import "../routes/again";\nimport { api } from "../routes/esm";\nimport v2 from "../routes/esm";\n',
-                     "web/c.js": 'const { api: orders } = require("../routes/named");\n',
-                     "web/d.js": 'const api = require("../routes/client");\nimport { api as other } from "../routes/client";\n',
-                     "web/f.js": 'import { api } from "../routes/esm";\nfunction load(api) { return 1; }\n',
-                     "web/g.js": 'import router from "../routes/client";\n'}
-        calls = {"web/a.js": 'api.get("/orders", h);\n', "web/b.js": 'api.post("/items", h);\nv2.get("/v2/items", h);\n',
-                 "web/c.js": 'orders.get("/named", h);\n', "web/d.js": 'api.get("/users");\nother.get("/users");\n',
-                 # A parameter of that name is not the import.
-                 "web/f.js": 'function load(api) { return api.get("/mine"); }\n',
-                 # A name like a router's is taken for one as before, whatever its module holds.
-                 "web/g.js": 'router.get("/by-name", h);\n'}
-        base = self.commit({**modules, **importers})
-        head = self.commit({path: text.split("function")[0] + calls[path] for path, text in importers.items()})
+                     "web/b.js": 'import { api } from "../routes/esm";\nimport v2 from "../routes/esm";\n',
+                     "web/c.js": f'import {{ {", ".join(names)} }} from "../routes/esm";\n',
+                     "web/d.js": 'import router from "../routes/esm";\nconst { app } = require("../routes/cjs");\n'}
+        base = self.commit({"routes/cjs.js": "const api = express.Router();\nmodule.exports = api;\n",
+                            "routes/esm.js": "export const api = express.Router();\nexport default api;\n"
+                                             + "".join(f"export const {name} = express.Router();\n" for name in names),
+                            **importers})
+        head = self.commit({"web/a.js": 'const api = require("../routes/cjs");\napi.get("/orders", h);\n',
+                            "web/b.js": 'import { api } from "../routes/esm";\nimport v2 from "../routes/esm";\n'
+                                        'api.post("/items", h);\nv2.get("/v2/items", h);\n',
+                            "web/c.js": f'import {{ {", ".join(names)} }} from "../routes/esm";\n'
+                                        + "".join(f'{name}.get("/{name}", h);\n' for name in names),
+                            # A name like a router's is taken for one, as it always was.
+                            "web/d.js": 'import router from "../routes/esm";\nconst { app } = require("../routes/cjs");\n'
+                                        'router.get("/by-name", h);\napp.get("/app", h);\n'})
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        expected = [("route", "web/a.js", "/orders", ""), ("route", "web/b.js", "/items", ""),
-                    ("route", "web/b.js", "/v2/items", ""), ("route", "web/c.js", "/named", ""),
-                    ("route", "web/g.js", "/by-name", "")]
         blobs = self.blobs(base, head)
-        self.assertEqual(edit_evidence.signals(files, anchors, blobs), expected)
-        # As many modules as one selection reads, and each was: none of the receivers above went unjudged.
-        self.assertEqual(sorted(blobs.hops), ["routes/cjs", "routes/client", "routes/esm", "routes/named"])
-        self.assertEqual(len(blobs.hops), edit_evidence.MAX_HOPS)
-        # The module is read at the side the call is on. A removed route call is found through the base,
-        # where routes/cjs.js still exported a router, though the head's exports a client.
-        client = "module.exports = axios.create();\n"
-        without = self.commit({**importers, "routes/cjs.js": client})
-        self.assertEqual(edit_evidence.signals(*self.changed(head, without)), expected)
-        # An added one is found through the head: not where the same commit makes the module a client,
-        # and where the same commit makes it a router.
-        restored = self.commit({"routes/cjs.js": modules["routes/cjs.js"]})
-        flipped = self.commit({"web/a.js": importers["web/a.js"] + calls["web/a.js"], "routes/cjs.js": client})
-        self.assertEqual(edit_evidence.signals(*self.changed(restored, flipped)), [])
-        self.assertEqual(edit_evidence.signals(*self.changed(self.commit({"web/a.js": importers["web/a.js"]}),
-                                                             self.commit({"web/a.js": importers["web/a.js"] + calls["web/a.js"],
-                                                                          "routes/cjs.js": modules["routes/cjs.js"]}))), expected[:1])
-        # Under --path a module outside the selection is not read, so its receiver stays an unknown name.
-        blobs = self.blobs(base, head)
-        self.assertEqual(edit_evidence.signals(files, anchors, blobs, allowed={"web/a.js"}), [])
-        self.assertEqual({path for path, _ in blobs.parsed_files}, {"web/a.js"})
-        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head), allowed={"web/a.js", "routes/cjs.js"}),
-                         expected[:1])
-        # Shown with the configuration that names the route, like any other route call.
-        last = self.commit({"web/a.js": importers["web/a.js"] + 'api.get("/orders", h);\napi.get("/refunds", h);\n',
-                            "gateway.yaml": "path: /refunds\n"})
-        self.assertEqual(self.evidence(head, last, shown="web/a.js"), ["Route config gateway.yaml:1: path: /refunds"])
-        # In a selection of its own, so that each is looked for: a re-export is a second hop, and a
-        # module the head does not have is no router. Nor is one two files answer to.
-        further = {"web/e.js": 'import { api } from "../routes/again";\nimport gone from "../routes/gone";\n'
-                               'import two from "../routes/two";\n'}
-        before = self.commit({**further, "routes/two.js": modules["routes/cjs.js"], "routes/two.ts": modules["routes/cjs.js"]})
-        after = self.commit({"web/e.js": further["web/e.js"] + 'api.get("/again", h);\ngone.get("/gone", h);\ntwo.get("/two", h);\n'})
-        *change, blobs = self.changed(before, after)
-        with patch.object(edit_evidence, "exports_router", wraps=edit_evidence.exports_router) as read:
-            self.assertEqual(edit_evidence.signals(*change, blobs), [])
-        self.assertEqual([call.args[0].path for call in read.call_args_list], ["routes/again.js"])
-        self.assertEqual(blobs.hops, {"routes/again": {("head", "api"): False}, "routes/gone": {("head", "default"): False},
-                                      "routes/two": {("head", "default"): False}})
+        self.assertEqual(edit_evidence.signals(files, anchors, blobs),
+                         [("route", "web/d.js", "/by-name", ""), ("route", "web/d.js", "/app", "")])
+        self.assertEqual({path for path, _ in blobs.parsed_files}, {"web/a.js", "web/b.js", "web/c.js", "web/d.js"})
+        # Removed calls are read the same way.
+        without = self.commit(importers)
+        blobs = self.blobs(head, without)
+        files = local_change(self.repo, head, without).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, blobs),
+                         [("route", "web/d.js", "/by-name", ""), ("route", "web/d.js", "/app", "")])
+        self.assertEqual({path for path, _ in blobs.parsed_files}, {"web/a.js", "web/b.js", "web/c.js", "web/d.js"})
 
-    def test_the_forms_a_module_exports_a_router_in(self):
-        def exported(text, path="routes.js"):
-            parsed = edit_evidence.parse(path, text)
-            return [name for name in ("", "default", "api", "other") if edit_evidence.exports_router(parsed, name)]
-        self.assertEqual(exported("const r = express.Router();\nmodule.exports = r;\n"), ["", "default"])
-        self.assertEqual(exported("module.exports = express();\n"), ["", "default"])
-        self.assertEqual(exported("const r = Router();\nmodule.exports = { api: r, other: 1 };\n"), ["api"])
-        self.assertEqual(exported("const api = Router();\nmodule.exports = { api, other };\n"), ["api"])
-        self.assertEqual(exported("module.exports.api = express.Router();\nexports.other = new Hono();\n"), ["api", "other"])
-        self.assertEqual(exported("export const api = express.Router(), other = 1;\n"), ["api"])
-        self.assertEqual(exported("const r = Router();\nexport { r as api, r as default };\n"), ["default", "api"])
-        self.assertEqual(exported("export default express.Router();\n"), ["default"])
-        self.assertEqual(exported("const r: Router = Router();\nexport default r;\n", "routes.ts"), ["default"])
-        # A client, a function, a name bound to something else, another module's export, and a property of another object.
-        self.assertEqual(exported("const api = axios.create();\nmodule.exports = api;\nexport { api };\nexport default api;\n"), [])
-        self.assertEqual(exported("export function api() {}\nexport default function () {}\n"), [])
-        self.assertEqual(exported("const api = load();\nexport { api };\nmodule.exports = { api };\n"), [])
-        self.assertEqual(exported('export { api } from "./v1";\nexport { default } from "./v1";\n'), [])
-        self.assertEqual(exported("const api = Router();\nregistry.api = api;\nregistry.exports = api;\n"), [])
-        self.assertEqual(exported("def api(): pass\n", "routes.py"), [])
-        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.ts", 'import api = require("./routes");\napi.get("/orders", h);\n'),
-                                              lambda line, spec, name: (line, spec, name) == (2, "./routes", "")), [(2, "/orders")])
-        # A name a function declares for itself is not the import, however it declares it.
-        text = ('import { api } from "./routes";\napi.get("/a", h);\n'
-                'function f() { let api; api = make(); api.get("/b"); }\n'
-                'function g() { const { api } = useServices(); api.get("/c"); }\n'
-                'function h({ v1: api }) { api.get("/d"); }\nfunction i([api]) { api.get("/e"); }\n'
-                'function j(api = fallback) { api.get("/f"); }\nfunction k(...api) { api.get("/g"); }\n'
-                'function l(other = api) { api.get("/l"); }\n')
-        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.js", text), lambda line, spec, name: True),
-                         [(2, "/a"), (9, "/l")])
-        # Nor is it an outer router: a destructured or defaulted parameter is judged by its own name.
+    def test_a_name_a_function_declares_for_itself_is_not_an_outer_router(self):
+        # However it declares it: a destructured or defaulted parameter, a destructuring, a bare let.
         text = ('const api = express.Router();\napi.get("/a", h);\nfunction f({ api }) { api.get("/b"); }\n'
-                'function g(api = client) { api.get("/c"); }\nfunction h({ app }: Deps) { app.get("/d", h); }\n')
-        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.ts", text)), [(2, "/a"), (5, "/d")])
+                'function g(api = client) { api.get("/c"); }\nfunction h({ app }: Deps) { app.get("/d", h); }\n'
+                'function i() { let api; api = make(); api.get("/e"); }\n'
+                'function j() { const { api } = useServices(); api.get("/f"); }\n'
+                'function k({ v1: api }) { api.get("/g"); }\nfunction l([api]) { api.get("/h"); }\n'
+                'function m(...api) { api.get("/i"); }\nfunction n(other = api) { api.get("/n", h); }\n')
+        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.ts", text)), [(2, "/a"), (5, "/d"), (11, "/n")])
         # A constructor named create is no call of axios.create, and nothing to fail on.
         self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.js", 'const c = new create();\nc.get("/x");\n'
                                                                             'const d = new Pool.create();\nd.get("/y");\n')), [])
-
-    def changed(self, base, head):
-        files = local_change(self.repo, base, head).files
-        _, anchors, _, _ = engine.pack(files, [])
-        return files, anchors, self.blobs(base, head)
-
-    def test_only_changed_route_calls_read_their_receivers_module_and_a_selection_reads_few(self):
-        limit = edit_evidence.MAX_HOPS
-        names = [f"{kind}{i}" for kind in "kc" for i in range(limit + 2)]
-        # c1 is a router among the modules read; the one after the last read is a router as well, and so is k0.
-        modules = {f"lib/{name}.js": "module.exports = express.Router();\n" if name in ("c1", f"c{limit}", "k0")
-                   else "module.exports = axios.create();\n" for name in names}
-        imports = "".join(f'const {name} = require("../lib/{name}");\n' for name in names)
-        kept = "".join(f'k{i}.get("/kept/{i}");\n' for i in range(limit + 2))
-        base = self.commit({**modules, "web/app.js": imports + kept + "\n" * 8, "web/more.js": imports})
-        head = self.commit({"web/app.js": imports + kept + "\n" * 8 + "".join(f'c{i}.get("/new/{i}");\n' for i in range(limit + 2)),
-                            "web/more.js": imports + 'k0.get("/more/0");\nc1.get("/more/1");\n'})
-        files, anchors, blobs = self.changed(base, head)
-        self.assertNotIn(len(names) + 1, anchors["web/app.js"])  # The calls that were there are outside the hunk.
-        with patch.object(edit_evidence, "exports_router", wraps=edit_evidence.exports_router) as read:
-            # A later file's receiver from a module already read is known; one from a further module is not.
-            self.assertEqual(edit_evidence.signals(files, anchors, blobs),
-                             [("route", "web/app.js", "/new/1", ""), ("route", "web/more.js", "/more/1", "")])
-        # No module is read for a call the patch does not change, none after the first few, and none twice.
-        self.assertEqual([call.args[0].path for call in read.call_args_list], [f"lib/c{i}.js" for i in range(limit)])
-        # The same modules are followed at the base: a removed call costs no further module.
-        without = self.commit({"web/more.js": imports})
-        blobs = self.blobs(head, without)
-        blobs.hops = {f"lib/c{i}": {} for i in range(limit)}
-        files = local_change(self.repo, head, without).files
-        _, anchors, _, _ = engine.pack(files, [])
-        self.assertEqual(edit_evidence.signals(files, anchors, blobs), [("route", "web/more.js", "/more/1", "")])
 
     def test_an_import_a_scope_holds_more_of_than_the_base_did_is_new(self):
         first = 'describe("a", () => {\n  const db = require("./db");\n  it("x", () => { db.x(); });\n});\n'
@@ -2177,7 +2091,6 @@ class EditEvidenceTest(unittest.TestCase):
             return edit_evidence.defining_line(edit_evidence.parse("m.ts", text), name)
         self.assertEqual(line("export let save = a;\n"), 1)
         self.assertIsNone(line("export let save = a;\nsave = b;\n"))
-        self.assertIsNone(line("export function save() {}\nif (fast) { save = memo(save); }\n"))
         self.assertIsNone(line("let impl = a;\nexport { impl as save };\nimpl ||= b;\n"))
         self.assertIsNone(line("export let count = 0;\ncount++;\n", "count"))
         self.assertEqual(line("let impl = a;\nexport { impl as save };\nsave = b;\n"), 2)  # save is not this module's name.
@@ -2188,8 +2101,15 @@ class EditEvidenceTest(unittest.TestCase):
             self.assertEqual(line("const other = 1;\nexport const save = { a: 1 };\n"), 2)
         walked.assert_not_called()
         self.assertEqual(line("export let save = a;\nconst table = { list: [save = b] };\n"), 1)
-        # A function's assignment may be to a name of its own, and a re-export binds nothing here.
+        # A function's assignment may be to a name of its own, and so may a block's or a loop's. Which
+        # it is, is not worked out: only a statement of the top level itself is read.
         self.assertEqual(line("export let save = a;\nfunction reset() { let save; save = b; }\n"), 1)
+        self.assertEqual(line("export function save() {}\n{ let save; save = b; }\n"), 1)
+        self.assertEqual(line("export let index = 0;\nfor (let index = 0; index < n; index++) {}\n", "index"), 1)
+        self.assertEqual(line("const save = 1;\n{ let save; save = 3; }\nexport { save };\n"), 3)
+        self.assertEqual(line("export function save() {}\nif (fast) { save = memo(save); }\n"), 1)
+        self.assertIsNone(line("export let save = a;\nready = true, save = b;\n"))
+        # A re-export binds nothing here.
         self.assertEqual(line('export { save } from "./impl";\nsave = b;\n'), 1)
         base = self.commit({"app.ts": "export {};\n", "store.ts": "export let save = slow;\nsave = fast;\n"})
         head = self.commit({"app.ts": 'import { save } from "./store";\n'})
