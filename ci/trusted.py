@@ -10,8 +10,11 @@ there is no usable list or the answer could not be found out. Anything but 0 mea
 `item` accepts an issue or pull request whose author is trusted, or one a trusted account admitted
 with a comment made after the item's last change: its creation, a body edit, a title change, and
 for a pull request the head commit's dates and the last force-push. A pull request's admission
-must also name its head commit (at least its first seven characters), because commit dates are
-set by whoever made the commit. The item's code is never fetched, built or run: every fact comes
+must also name its full head commit ID: commit dates are set by whoever made the commit, and a
+short prefix can be matched by a new commit made for the purpose.
+
+`check` with a GitHub login asks GitHub for that login's current numeric ID and compares IDs, so a
+login that changed hands is not trusted. A GitLab account is named by its numeric ID. The item's code is never fetched, built or run: every fact comes
 from GitHub's metadata through the gh CLI, with whatever account the caller has set for it.
 """
 import json
@@ -26,7 +29,7 @@ from cursor_pr import trusted  # noqa: E402  (standard library only)
 
 ACCOUNT = re.compile(r"(github|gitlab):([A-Za-z0-9][A-Za-z0-9._-]{0,254})")
 ITEM = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})")
-SHA_PREFIX = re.compile(r"\b[0-9a-f]{7,40}\b")
+FULL_SHA = re.compile(r"\b[0-9a-f]{40}\b")
 AUTHOR = "author { login ... on User { databaseId } ... on Bot { databaseId } }"
 QUERY = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -73,11 +76,30 @@ def check(entries, account):
     if not match:
         raise ValueError("name an account as provider:login or provider:numeric-id, with provider github or gitlab")
     provider, who = match[1], match[2]
-    if who.isdecimal():
-        found = any(e.provider == provider and e.id == int(who) for e in entries)
-    else:
-        found = any(e.provider == provider and e.login.lower() == who.lower() for e in entries)
+    if not who.isdecimal():
+        if provider != "github":
+            raise ValueError("name a GitLab account by its numeric ID")
+        # A login can be renamed and claimed again: compare the ID it belongs to now.
+        who = str(github_id(who))
+    found = any(e.provider == provider and e.id == int(who) for e in entries)
     return found, f"{account} is {'' if found else 'not '}on the trusted list"
+
+
+def github_id(login):
+    value = gh(["api", f"users/{login}", "--jq", ".id"], "the account").strip()
+    if not value.isascii() or not value.isdecimal():
+        raise Undecided("gh returned an answer this script does not recognise")
+    return int(value)
+
+
+def gh(args, what):
+    try:
+        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as err:
+        raise Undecided(f"gh could not be run ({type(err).__name__})") from None
+    if result.returncode != 0:
+        raise Undecided(f"gh could not read {what}: " + (result.stderr.strip().splitlines() or ["no message"])[-1][:200])
+    return result.stdout
 
 
 def account_id(actor):
@@ -86,16 +108,10 @@ def account_id(actor):
 
 
 def query(owner, name, number):
+    output = gh(["api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}", "-F", f"name={name}",
+                 "-F", f"number={number}"], "the item")
     try:
-        result = subprocess.run(["gh", "api", "graphql", "-f", f"query={QUERY}", "-F", f"owner={owner}",
-                                 "-F", f"name={name}", "-F", f"number={number}"],
-                                capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired) as err:
-        raise Undecided(f"gh could not be run ({type(err).__name__})") from None
-    if result.returncode != 0:
-        raise Undecided("gh could not read the item: " + (result.stderr.strip().splitlines() or ["no message"])[-1][:200])
-    try:
-        node = json.loads(result.stdout)["data"]["repository"]["issueOrPullRequest"]
+        node = json.loads(output)["data"]["repository"]["issueOrPullRequest"]
     except (ValueError, KeyError, TypeError):
         raise Undecided("gh returned an answer this script does not recognise") from None
     if not isinstance(node, dict):
@@ -129,12 +145,12 @@ def item(entries, address):
     for comment in (node.get("comments") or {}).get("nodes") or []:
         if not comment or account_id(comment.get("author")) not in ids or instant(comment.get("createdAt")) <= changed:
             continue
-        if head is None or any(head.startswith(p) for p in SHA_PREFIX.findall(comment.get("body") or "")):
+        if head is None or head in FULL_SHA.findall(comment.get("body") or ""):
             return True, f"{address}: a trusted account admitted the {kind} by {login} after its last change"
         unbound = True
     if unbound:
-        return False, (f"{address}: a trusted comment after the last change does not name the head commit "
-                       f"{head[:12]}; the {kind} by {login} is not admitted")
+        return False, (f"{address}: a trusted comment after the last change does not name the full head commit "
+                       f"{head}; the {kind} by {login} is not admitted")
     return False, (f"{address}: the {kind} author {login} is not trusted and no trusted account "
                    "has admitted it since its last change")
 

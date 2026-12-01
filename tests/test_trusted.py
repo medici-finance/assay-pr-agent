@@ -219,7 +219,8 @@ class TrustedScriptTests(unittest.TestCase):
 
         def gh(argv, **options):
             calls.append(argv)
-            return subprocess.CompletedProcess(argv, returncode, json.dumps(answer), stderr)
+            return subprocess.CompletedProcess(argv, returncode, answer if isinstance(answer, str) else json.dumps(answer),
+                                               stderr)
 
         out, err = io.StringIO(), io.StringIO()
         with patch.object(self.script.subprocess, "run", side_effect=gh), \
@@ -227,13 +228,26 @@ class TrustedScriptTests(unittest.TestCase):
             code = self.script.main(["trusted.py", *args])
         return code, out.getvalue() + err.getvalue(), calls
 
-    def test_check_answers_by_login_or_id_and_refuses_anything_else(self):
-        for account, code in (("github:maintainer", 0), ("github:100", 0), ("github:200", 1), ("gitlab:200", 0),
-                              ("gitlab:Maintainer", 1), ("github:someone", 1)):
+    def test_check_answers_by_id_and_looks_a_github_login_up(self):
+        for account, code in (("github:100", 0), ("github:200", 1), ("gitlab:200", 0), ("gitlab:100", 1)):
             with self.subTest(account=account):
-                self.assertEqual(self.run_script("check", account)[0], code)
+                result, _, calls = self.run_script("check", account)
+                self.assertEqual(result, code)
+                self.assertEqual(calls, [])
+        # A login is resolved to the ID it belongs to now: a login that changed hands is not trusted.
+        for answer, code in (("100\n", 0), ("555\n", 1)):
+            with self.subTest(answer=answer):
+                result, _, calls = self.run_script("check", "github:Maintainer", answer=answer)
+                self.assertEqual(result, code)
+                self.assertEqual(calls, [["gh", "api", "users/Maintainer", "--jq", ".id"]])
+        for answer, returncode in (("", 1), ("not a number\n", 0)):
+            with self.subTest(answer=answer):
+                self.assertEqual(self.run_script("check", "github:maintainer", answer=answer, returncode=returncode)[0], 2)
+
+    def test_the_script_refuses_anything_else(self):
         for argv in (["check"], ["check", "github:a", "extra"], ["check", "--provider=github"], ["--help"],
-                     ["verify", "github:a"], ["check", "bitbucket:a"], ["item", "acme/api"]):
+                     ["verify", "github:a"], ["check", "bitbucket:a"], ["check", "gitlab:other"], ["item", "acme/api"],
+                     ["check", "github:a/../b"]):
             with self.subTest(argv=argv):
                 code, _, calls = self.run_script(*argv)
                 self.assertEqual(code, 2)
@@ -275,14 +289,15 @@ class TrustedScriptTests(unittest.TestCase):
         late = "2026-11-03T10:00:00Z"
         cases = (
             ([], 1, "no trusted account"),
-            ([self.comment(late, f"ok to run at {HEAD[:7]}")], 0, "admitted"),
-            ([self.comment(late, f"ok {HEAD}")], 0, "admitted"),
+            ([self.comment(late, f"ok to run at {HEAD}")], 0, "admitted"),
+            # A short prefix can be matched by a new commit made for the purpose.
+            ([self.comment(late, f"ok {HEAD[:7]}")], 1, "does not name the full head commit"),
+            ([self.comment(late, f"ok {HEAD}0")], 1, "does not name the full head commit"),
             # Commit dates are set by the committer, so a time alone does not bind the admission to the code.
-            ([self.comment(late)], 1, "does not name the head commit"),
-            ([self.comment(late, "ok 0000000")], 1, "does not name the head commit"),
-            ([self.comment(late, f"ok {HEAD[:7]}", account=7)], 1, "no trusted account"),
-            ([self.comment(late, f"ok {HEAD[:7]}", account=200)], 1, "no trusted account"),  # GitLab ID
-            ([self.comment("2026-11-02T09:30:00Z", f"ok {HEAD[:7]}")], 1, "no trusted account"),
+            ([self.comment(late)], 1, "does not name the full head commit"),
+            ([self.comment(late, f"ok {HEAD}", account=7)], 1, "no trusted account"),
+            ([self.comment(late, f"ok {HEAD}", account=200)], 1, "no trusted account"),  # GitLab ID
+            ([self.comment("2026-11-02T09:30:00Z", f"ok {HEAD}")], 1, "no trusted account"),
             ([dict(author=None, createdAt=late, body=HEAD)], 1, "no trusted account"),
         )
         for comments, code, reason in cases:
@@ -291,7 +306,7 @@ class TrustedScriptTests(unittest.TestCase):
                 self.assertEqual(result, code, output)
                 self.assertIn(reason, output)
                 self.assertEqual(len(output.strip().splitlines()), 1)
-        admitted = [self.comment(late, f"ok {HEAD[:7]}")]
+        admitted = [self.comment(late, f"ok {HEAD}")]
         for later in (dict(lastEditedAt="2026-11-04T00:00:00Z"),
                       dict(renamed=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")])),
                       dict(pushed=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")]))):
