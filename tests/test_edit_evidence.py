@@ -279,7 +279,7 @@ class EditEvidenceTest(unittest.TestCase):
                             "def second(other):\n    if not other:\n        raise ValueError\n"})
         self.assertNotIn("Nearby guard", str(self.evidence(base, head)))
 
-    def test_method_guard_finds_its_function_when_the_header_is_the_class(self):
+    def test_method_guard_gives_no_callers(self):
         body = "".join(f"        x{i} = 1\n" for i in range(8))
         nightly = self.commit({"svc.py": "class Service:\n    def deliver(self, data):\n        def inner():\n"
                                "            pass\n" + body + "        if not data:\n            return\n        return 1\n",
@@ -293,7 +293,7 @@ class EditEvidenceTest(unittest.TestCase):
         _, anchors, _, _ = engine.pack(files, [])
         self.assertIn(("guard", "svc.py", "", "9:8"), edit_evidence.signals(files, anchors))
         evidence = edit_evidence.select(self.repo, nightly, head, Path(cache_tmp.name), files, anchors)
-        self.assertIn("Possible caller call.py:1: service.deliver(payload)", evidence)
+        self.assertNotIn("Possible caller", str(evidence))  # A method's receiver cannot be matched.
 
     def test_only_names_added_to_an_import_line_are_looked_up(self):
         base = self.commit({"pkg/__init__.py": "\n", "pkg/a.py": "def a(): pass\n", "pkg/b.py": "def b(): pass\n",
@@ -522,7 +522,9 @@ class EditEvidenceTest(unittest.TestCase):
         pattern = edit_evidence.reference_pattern("guard", "load", "config.py")
         self.assertTrue(pattern.search("load(x)"))
         self.assertFalse(pattern.search("json.load(x)"))
-        self.assertTrue(edit_evidence.reference_pattern("guard", "load", "config.py", True).search("self.load(x)"))
+        self.assertTrue(edit_evidence.reference_pattern("guard", "load", "pkg/config.py").search("pkg.config.load(x)"))
+        self.assertTrue(edit_evidence.reference_pattern("guard", "load", "pkg/__init__.py").search("pkg.load(x)"))
+        self.assertFalse(edit_evidence.reference_pattern("guard", "load", "pkg/config.py").search("pkg.other.load(x)"))
 
     def test_from_in_a_javascript_comment_is_not_an_import(self):
         base = self.commit({"app.ts": "export {};\n", "utils.ts": "export default function copy() {}\n"})
@@ -530,6 +532,25 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(self.evidence(base, head), [])
         self.assertEqual(edit_evidence.import_signals("a.ts", 'export * from "./x";'), [("import", "a.ts", "./x", "")])
         self.assertEqual(edit_evidence.import_signals("a.ts", 'const { a } = require("./x");'), [("import", "a.ts", "./x", "a")])
+
+    def test_nested_function_guard_gives_no_callers(self):
+        base = self.commit({"lib.py": "def outer(data):\n    def validate():\n        if not data:\n            return\n"
+                            "        use(data)\n    validate()\n"})
+        head = self.commit({"lib.py": "def outer(data):\n    def validate():\n        use(data)\n    validate()\n"})
+        self.assertEqual(self.guards(base, head), [])
+
+    def test_absolute_import_shadowed_beside_the_importer_shows_nothing(self):
+        base = self.commit({"pkg/__init__.py": "\n", "pkg/app.py": "pass\n", "pkg/json.py": "def dumps(x): pass\n"})
+        head = self.commit({"pkg/app.py": "import json\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_guard_far_below_its_def_in_one_hunk_takes_no_outside_function(self):
+        body_old = "".join(f"    old{i}(data)\n" for i in range(450))
+        body_new = "".join(f"    new{i}(data)\n" for i in range(450))
+        base = self.commit({"lib.py": "def before():\n    pass\n\n\ndef long(data):\n" + body_old
+                            + "    if not data:\n        return\n"})
+        head = self.commit({"lib.py": "def before():\n    pass\n\n\ndef long(data):\n" + body_new})
+        self.assertEqual(self.guards(base, head), [])
 
 
 if __name__ == "__main__":

@@ -133,18 +133,21 @@ def import_paths(path, spec, hint=""):
             package = posixpath.normpath(posixpath.join(posixpath.dirname(path), *([".."] * (dots-1))))
             roots = [posixpath.normpath(posixpath.join(package, module))] if module else [package]
         else:
-            # The import path is unknown. A module of that name beside the importer or in one of its
-            # ancestor directories makes the root module ambiguous, so they share one group.
-            parent, ancestors = posixpath.dirname(path), []
-            while parent and len(ancestors) < 8:
-                ancestors.append(posixpath.join(parent, module))
-                parent = posixpath.dirname(parent)
-            roots = [module, "src/" + module, *ancestors]
+            roots = [module, "src/" + module]
         roots = [root for root in roots if not root.startswith(("../", "/")) and root != ".."]
 
         def files(root, forms):
             return [(posixpath.normpath(root + form) if root != "." else form.lstrip("/")) for form in forms]
         groups = []
+        if not dots and module:
+            # The import path is unknown. A module of that name beside the importer or in one of its
+            # ancestors could be what loads instead (or a stdlib module it shadows): show nothing then.
+            parent, near = posixpath.dirname(path), []
+            while parent and len(near) < 16:
+                near.extend(posixpath.join(parent, module) + form for form in (".py", "/__init__.py"))
+                parent = posixpath.dirname(parent)
+            if near:
+                groups.append((near, None))
         if hint:
             # from pkg import helper loads pkg/helper.py when the package does not define helper itself.
             groups.append(([name for root in roots for name in files(root, ("/" + hint + ".py", "/" + hint + "/__init__.py"))], True))
@@ -227,7 +230,8 @@ def signals(files, anchors, deadline=None):
                     # A module-level guard has no enclosing function: no walk. Otherwise the walk is
                     # bounded, so a large removed file cannot make it quadratic.
                     depth, owner = indent(text), None
-                    for earlier, removed in reversed(base_side[-400:] if depth else ()):
+                    window = base_side[-400:] if depth else []
+                    for earlier, removed in reversed(window):
                         if structural(earlier) and indent(earlier) < depth:
                             depth = indent(earlier)
                             if name := declaration(earlier):
@@ -238,10 +242,11 @@ def signals(files, anchors, deadline=None):
                     if owner:
                         # A removed declaration counts only if the hunk declares the same name again
                         # (a changed signature). A renamed function's callers are not looked up.
-                        if not owner[1] or owner[0] in head_names:
-                            # An indented def is a method: its callers name a receiver.
-                            batch.append(("guard", file.path, owner[0], "method" if owner[2] else ""))
-                    elif depth:
+                        # Only a module-level function: a method or a nested function is called through a
+                        # receiver or a closure that a name search cannot tell apart from others.
+                        if not owner[2] and (not owner[1] or owner[0] in head_names):
+                            batch.append(("guard", file.path, owner[0], ""))
+                    elif depth and len(window) == len(base_side):
                         # The enclosing declaration is above the hunk, unchanged: read it from the head
                         # blob. The hunk header is not used: Git takes it from the preimage.
                         batch.append(("guard", file.path, "", f"{max(hunk.target_start - 1, 1)}:{depth}"))
@@ -268,15 +273,15 @@ def signals(files, anchors, deadline=None):
     return result
 
 
-def reference_pattern(kind, term, source="", method=False):
+def reference_pattern(kind, term, source=""):
     if kind == "route":
         return re.compile(r"(?<![\w/.-])" + re.escape(term) + r"(?![\w/.-])")
-    if method:
-        return re.compile(r"\.\s*" + re.escape(term) + r"\s*\(")
-    # A module-level function is called bare or through its own module, so json.load( is not a call
-    # of a load() defined in config.py.
+    # A module-level function is called bare or through its own module (pkg.config.load(, or pkg.load(
+    # for pkg/__init__.py), so json.load( is not a call of a load() defined in config.py.
     stem = posixpath.splitext(posixpath.basename(source))[0]
-    qualifier = r"(?:" + re.escape(stem) + r"\.)?" if stem.isidentifier() else ""
+    if stem == "__init__":
+        stem = posixpath.basename(posixpath.dirname(source))
+    qualifier = r"(?:(?:[A-Za-z_]\w*\.)*" + re.escape(stem) + r"\.)?" if stem.isidentifier() else ""
     return re.compile(r"(?<![\w.])" + qualifier + re.escape(term) + r"\s*\(")
 
 
@@ -328,7 +333,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             line = content[i-1]
             if structural(line) and indent(line) < depth:
                 if name := declaration(line):
-                    return name, indent(line)
+                    return name, indent(line)  # The caller keeps only a module-level function.
                 depth = indent(line)
                 if not depth:
                     return None  # A module-level block, not a function.
@@ -353,12 +358,12 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         if ancestor and ancestor not in exact:
             yield ancestor
 
-    def related(kind, source, term, method=False):
+    def related(kind, source, term):
         is_route = kind == "route"
         words = IDENTIFIER.findall(term) if is_route else [term]
         if not words:
             return
-        needle = reference_pattern(kind, term, source, method)
+        needle = reference_pattern(kind, term, source)
 
         def eligible(path):
             # A Python function's callers are Python: a call of the same name in another language or a doc is not one.
@@ -391,16 +396,20 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         if len(output) >= MAX_PACKETS or time.monotonic() >= deadline:
             break
         try:
-            method = hint == "method"
             if kind == "guard" and not term:
                 owner = enclosing(path, hint)
-                if not owner:
-                    continue
-                term, method = owner[0], owner[1] > 0
+                if not owner or owner[1]:
+                    continue  # Not found, or a method or nested function.
+                term = owner[0]
             if kind == "import":
                 # Each group is resolved separately. A group naming more than one file is ambiguous.
                 resolved = []
-                for group, names_module in import_paths(path, term, hint):
+                groups = import_paths(path, term, hint)
+                if any(names_module is None and entries(tuple(group)) for group, names_module in groups):
+                    continue  # A nearer module of that name may be what loads.
+                for group, names_module in groups:
+                    if names_module is None:
+                        continue
                     found = entries(tuple(group))
                     if len(found) == 1:
                         target, oid = next(iter(found.items()))
@@ -449,8 +458,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             else:
                 # Prefer current changed-source hits, then a warmed exact head/base.
                 # Stale offsets must still match the actual head before being shown.
-                pattern = reference_pattern(kind, term, path, method)
-                for count, (target, number) in enumerate(related(kind, path, term, method)):
+                pattern = reference_pattern(kind, term, path)
+                for count, (target, number) in enumerate(related(kind, path, term)):
                     if count >= MAX_CANDIDATES:
                         break
                     oid = entries((target,)).get(target)
