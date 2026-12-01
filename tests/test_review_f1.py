@@ -317,9 +317,10 @@ class F1Tests(unittest.TestCase):
                 item("x.py", 10, "x.py", 10),        # unchanged line of a changed file
                 item("y.py", 1, "x.py", 10),         # link to an unchanged line
                 item("y.py", 1, "nope.py", 1),       # link outside the change
+                item("y.py", 1, "x.py", 5),          # link to a context line of a hunk
             ], nav)
             self.assertEqual([f["message"] for f in findings], ["x.py:3", "y.py:1"])
-            self.assertEqual(len(dropped), 4)
+            self.assertEqual(len(dropped), 5)
             self.assertTrue(all("not tied" in d["reason"] for d in dropped))
         self.assertIn("changed_line", f1.SCHEMA["properties"]["findings"]["items"]["required"])
 
@@ -331,17 +332,67 @@ class F1Tests(unittest.TestCase):
                         "params":{"name":"diff","arguments":dict(path="x.py", **arguments)}}
                 return json.dumps(call)
             # Headers only, then the first hunk only: changed lines of the second hunk were never served.
+            def entries():
+                return [json.loads(line) for line in log.read_text().splitlines()]
             f1_navigator.serve(nav, [ask(limit=1), ask(limit=12)], io.StringIO(), log)
-            self.assertFalse(log.exists())
+            self.assertEqual(entries(), [{"path": "x.py", "complete": False}])
+            log.unlink()
             f1_navigator.serve(nav, [ask(limit=12), ask(start_line=13)], io.StringIO(), log)
-            self.assertEqual(log.read_text().splitlines(), ['"x.py"'])
+            self.assertEqual(entries(), [{"path": "x.py", "complete": False}, {"path": "x.py", "complete": True}])
+
+    def test_header_only_read_is_partial(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         profile = self.root / "login/codex"
         profile.mkdir(parents=True)
         (profile / "header-only").touch()
         code, report = self.call()
-        self.assertEqual((code, report["state"]), (2, "model-unavailable"))
+        # A partial read keeps each pass's answer and marks the review partial, not unavailable.
+        self.assertEqual((code, report["state"]), (2, "partial"))
+        self.assertEqual([row["unopened"] for row in report["passes"]], [1, 1])
         self.assertEqual(report["coverage"]["diff_paths_opened"], 0)
+        self.assertEqual(len(report["findings"]), 1)
+
+    def test_head_attributes_cannot_hide_the_diff(self):
+        (self.repo / ".gitattributes").write_text("* -diff\n")
+        (self.repo / "x.py").write_text("newer\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "hide")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            self.assertIn("+newer", [row["text"] for row in nav.call("diff", {"path": "x.py"})["rows"]])
+
+    def test_failed_stream_is_not_resumed(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def broken(*args):
+                yield {"line": 1, "text": "first"}
+                yield {"line": 2, "text": "second"}
+                raise f1_navigator.InputError("Git could not finish reading this frozen tree.")
+            with patch.object(nav, "line_rows", broken), self.assertRaises(f1_navigator.InputError):
+                nav.call("read", {"path": "x.py", "limit": 5})
+            self.assertIsNone(nav.cursor)
+            self.assertEqual(nav.call("read", {"path": "x.py"})["rows"][0]["text"], "new")
+
+    def test_validation_errors_drop_one_finding_and_usage_ignores_non_integers(self):
+        with contextlib.closing(self.two_file_change()) as nav:
+            item = dict(file="x.py", start_line=3, end_line=3, message="m", severity="high",
+                        changed_file="x.py", changed_line=3)
+            with patch.object(nav, "call", side_effect=subprocess.TimeoutExpired("git", 45)):
+                self.assertEqual(f1.validated([item], nav), ([], [{"reason": "invalid head anchor or message"}]))
+        self.assertEqual(f1.usage_sum([{"input_tokens": 5, "cached_input_tokens": None}, {"input_tokens": 7,
+                                       "cached_input_tokens": 2}]), {"input_tokens": 12, "cached_input_tokens": 2})
+
+    def test_poller_deadline_covers_both_passes(self):
+        from cursor_pr import supervise
+        self.assertGreaterEqual(f1.deadline(), 2 * (f1.PASS_SECONDS + supervise.GRACE_SECONDS + 10) + 600)
+
+    def test_publish_without_passes(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        code, report = self.call()
+        del report["passes"]
+        with patch.object(cli, "post_comment") as posted:
+            cli.publish("acme/repo#1", report["head"], dict(report, state="model-unavailable"))
+        self.assertIn("Assay F1", posted.call_args.args[3])
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

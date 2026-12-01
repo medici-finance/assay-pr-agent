@@ -144,7 +144,9 @@ class Navigator:
                 raise InputError("Base and head must both identify commits")
         self.trees["diff_base"] = (revision(patch_base) if patch_base else
                                    self.small("merge-base", self.trees["base"], self.trees["head"]).decode().strip())
-        self.env["GIT_ATTR_SOURCE"] = self.trees["head"]
+        # Attributes from the reviewed head could mark every path "-diff" or binary and hide the
+        # changed lines. Read none from the trees; Git still detects binary content itself.
+        self.env["GIT_ATTR_SOURCE"] = self.small("hash-object", "-t", "tree", os.devnull).decode().strip()
         raw = self.small("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff",
                          "--no-textconv", "--name-status", "-z", self.trees["diff_base"], self.trees["head"], "--")
         parts = raw.split(b"\0")
@@ -243,18 +245,25 @@ class Navigator:
                 yield row
 
     def patch_shape(self, path):
-        """Return the patch rows that add or remove a line, and the head line span of each hunk."""
+        """Return the patch rows that add or remove a line, and the head lines the edit touches.
+
+        An added line is its own head line. A removed line touches the head lines on either side of the gap."""
         if path not in self.shapes:
-            changed, spans = set(), []
+            rows, heads = set(), set()
+            following = 1
             for row in self.line_rows("diff", path, None, 1):
-                if ("head_line" in row) != ("base_line" in row):
-                    changed.add(row["line"])
-                elif "head_line" not in row and (h := HUNK.match(row["text"].encode())):
-                    start, count = int(h[3]), int(h[4] or b"1")
-                    # A deletion-only hunk "+N,0" sits after head line N.
-                    if count or start:
-                        spans.append((start, start + max(count, 1) - 1))
-            self.shapes[path] = (frozenset(changed), tuple(spans))
+                if "head_line" in row:
+                    following = row["head_line"] + 1
+                    if "base_line" not in row:
+                        rows.add(row["line"])
+                        heads.add(row["head_line"])
+                elif "base_line" in row:
+                    rows.add(row["line"])
+                    heads.update(line for line in (following - 1, following) if line >= 1)
+                elif h := HUNK.match(row["text"].encode()):
+                    # "+N,0" places a deletion after head line N; otherwise the hunk starts at line N.
+                    following = int(h[3]) + (h[4] == b"0")
+            self.shapes[path] = (frozenset(rows), frozenset(heads))
         return self.shapes[path]
 
     def lines(self, name, args):
@@ -269,12 +278,18 @@ class Navigator:
             self.cursor_key = key
             self.cursor_started = time.monotonic()
             self.cursor = self.line_rows(name, path, tree, column)
-            self.next_row = next(self.cursor, None)
         rows = []
-        while self.next_row and self.next_row["line"] < first + limit:
-            if self.next_row["line"] >= first:
-                rows.append(self.next_row)
-            self.next_row = next(self.cursor, None)
+        try:
+            if self.next_row is None:
+                self.next_row = next(self.cursor, None)
+            while self.next_row and self.next_row["line"] < first + limit:
+                if self.next_row["line"] >= first:
+                    rows.append(self.next_row)
+                self.next_row = next(self.cursor, None)
+        except BaseException:
+            # A failed stream must not be resumed: a retry would read its end as the end of the file.
+            self.close()
+            raise
         more = self.next_row["line"] if self.next_row else None
         if more is None:
             self.close()
@@ -375,7 +390,7 @@ def main():
 def serve(nav, requests, output, diff_log):
     # A path counts as opened only once this pass has received every added and removed
     # row of its patch. A diff without such rows (binary, mode-only) needs any non-empty row.
-    served, received = set(), {}
+    served, touched, received = set(), set(), {}
     for line in requests:
         try:
             message = json.loads(line)
@@ -401,9 +416,12 @@ def serve(nav, requests, output, diff_log):
                     continue
                 got = received.setdefault(path, set())
                 got.update(rows & changed)
-                if len(got) == len(changed):
+                complete = len(got) == len(changed)
+                if complete or path not in touched:
                     with open(diff_log, "a", encoding="utf-8") as log:
-                        log.write(json.dumps(path) + "\n")
+                        log.write(json.dumps({"path": path, "complete": complete}) + "\n")
+                    touched.add(path)
+                if complete:
                     served.add(path)
                     del received[path]
 

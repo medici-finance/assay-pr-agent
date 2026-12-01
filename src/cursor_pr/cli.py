@@ -1126,7 +1126,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if tier == "f1":
         body.append("Assay F1: General and Contracts, with no input-token budget. "
                     "Static scanners and CI reports are not part of Assay F1.")
-        for row in report["passes"]:
+        for row in report.get("passes", ()):
             missing = f" Unopened diffs: {row['unopened']}." if row.get("unopened") else ""
             body.append(f"{row['name'].capitalize()} pass: {row['state']}.{missing}")
     elif tier != "regular" and report.get("delivered") is None:

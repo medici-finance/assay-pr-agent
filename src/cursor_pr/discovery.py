@@ -81,7 +81,8 @@ def retry_command(tier):
 
 def help_text():
     """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it."""
-    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items()]
+    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items()
+            if kind != "f1" or os.getenv("REVIEW_F1_ENABLED") == "1"]
     return "\n".join([HELP_HEADING, "", "Post a new comment that holds one of these commands and nothing else. "
                       "Only the accounts configured as requesters are answered.", "", *rows, "", ATTRIBUTION]) + "\n"
 

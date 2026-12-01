@@ -25,7 +25,7 @@ from .shepherd_recheck import policy as recheck_policy, review_parameters
 from .source import valid_sha
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
-from .f1 import PASS_SECONDS
+from .f1 import deadline as f1_deadline
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
                         refresh_shepherd_commands, retry_command, writer_reads)
@@ -850,7 +850,7 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
     for key in list(env):
         if key.startswith("REVIEW_SECRET_"):
             del env[key]
-    deadline = 2 * PASS_SECONDS + 300 if tier == "f1" else REVIEW_SECONDS
+    deadline = f1_deadline() if tier == "f1" else REVIEW_SECONDS
     stdout = supervised(argv, cwd=project.checkout, env=env, **({"seconds": deadline} if tier == "f1" else {}))
     if private_head is not None:
         return private_result(stdout, private_head)
