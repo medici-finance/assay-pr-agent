@@ -383,7 +383,7 @@ class RecipeTests(unittest.TestCase):
         # No shell options that outlive the setup and kill the loop on a routine exit 1.
         self.assertNotIn("set -e", section)
         self.assertIn('tmp="$(mktemp -d)" &&', section)
-        self.assertIn('TRUSTED="$tmp/main/ci/trusted.py" && echo "checker: $TRUSTED"', section)
+        self.assertIn('TRUSTED="$tmp/main/ci/trusted.py" && echo "copy: $tmp" && echo "checker: $TRUSTED"', section)
         self.assertIn('git worktree remove --force "$tmp/main"; rm -rf "$tmp"; git worktree prune', section)
         self.assertNotIn("export TRUSTED", section)
         self.assertNotIn('[ -d "$dir" ]', section)
@@ -406,6 +406,13 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("The check after your own description edit only confirms it", section)
         self.assertIn('on a JSON file `{"title": ..., "body": ...}` holding exactly what you sent', section)
         self.assertNotIn("in the environment overrides the list", section)
+        # Loop accounts are filtered in the comment recipe itself, not only in prose elsewhere.
+        self.assertIn("and `<user>` is not an account a loop runs under", section)
+        # Step 6's skip on exit 1 defers to step 4's retry after a loop's own write.
+        self.assertIn("Exit 1 right after your own push or description edit is retried as step 4 says", section)
+        # Both paths are printed, so a per-command shell can clean the copy up.
+        self.assertIn('echo "copy: $tmp"', section)
+        self.assertIn("Loops take it as a file, as below", section)
         # A push never drops a commit: it builds on the checked head, and the lease holds the branch there.
         self.assertIn("`git merge-base --is-ancestor <checked head> HEAD && git push "
                       "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>`", section)
@@ -511,6 +518,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.env = patch.dict(os.environ, {trusted.NAME: "Maintainer:100@github.com,other:200@gitlab.example.com"})
         self.env.start()
         self.addCleanup(self.env.stop)
+        os.environ.pop(trusted.FILE, None)  # a developer's own list file would make the checker refuse both
         self.calls = []
         self.failing = None
         self.repository = "acme/api"
@@ -1023,8 +1031,11 @@ class TrustedScriptTests(unittest.TestCase):
             self.answers["edits"] = [dict(id=300), dict(id=7)]
             self.pull(author=100, body="Updated by the loop.", lastEditedAt="2026-11-02T00:05:00Z",
                       editor=dict(databaseId=7))
-            self.assertEqual(self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", written,
-                                             "--author-trusted")[0], 1)
+            code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", written,
+                                           "--author-trusted")
+            self.assertEqual(code, 1, output)
+            self.assertNotIn("author trusted: yes", output)
+            self.assertNotIn("not what you expected", output)  # refused for the editor, not for the text
 
     def test_validate_uses_the_reviewers_reader_and_never_prints_an_entry(self):
         tmp = tempfile.TemporaryDirectory()
