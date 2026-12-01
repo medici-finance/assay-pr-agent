@@ -480,7 +480,12 @@ def base_record(case, command, options):
                           "pre_existing_advisories": options.pre_existing_advisories and command in TIERS,
                           "native_scan_evidence": native_requested(options, command),
                           "model": options.model, "max_input_tokens": options.max_input_tokens},
-            "cache": "reused" if options.cache_dir else "fresh"}
+            "cache": "reused" if options.cache_dir else "fresh",
+            # The setting the review resolved, read again from its own environment once that is set, and how many
+            # hints its first prompt held: None when no prompt reached the provider, as for a case that could not
+            # be built, a call past the cap, a provider that did not start or a cache hit.
+            **({"native_scan_evidence": {"setting": native_requested(options, command), "first_prompt_hints": None}}
+               if command == "regular" else {})}
 
 
 def native_requested(options, command):
@@ -504,11 +509,6 @@ def scan_hints(prompt):
 def run_case(case, label, stub, command, options, workdir, allowance):
     """Replay one case through one command and return its run record, scored."""
     record = base_record(case, command, options)
-    if command == "regular":
-        # The setting the review resolved, read again from its own environment once that is set, and how many
-        # hints its first prompt held: None when no prompt was sent, as for a case that could not be built, a
-        # cache hit or a call past the cap.
-        record["native_scan_evidence"] = {"setting": native_requested(options, command), "first_prompt_hints": None}
     directory = Path(tempfile.mkdtemp(prefix="review-bench-", dir=workdir))
     try:
         try:
@@ -554,13 +554,15 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             first = not attempts
             attempts.append(size)
             allowance.reserve(size)
-            if first and command == "regular":
-                # Counted only once the first prompt is on its way: one refused by the cap was never sent.
-                record["native_scan_evidence"]["first_prompt_hints"] = scan_hints(prompt)
+            launched = engine.started
             started = time.monotonic()
             try:
                 return real_invoke(prompt, model, *args, **kwargs)
             finally:
+                if first and command == "regular" and engine.started > launched:
+                    # Counted only once the provider CLI started with the prompt on its input: one refused by
+                    # the cap, or by a provider that is missing or could not start, never reached a model.
+                    record["native_scan_evidence"]["first_prompt_hints"] = scan_hints(prompt)
                 calls.append({"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                               "estimated_input_tokens": size, "seconds": round(time.monotonic() - started, 3)})
 

@@ -804,13 +804,46 @@ class NativeScanEvidenceTests(unittest.TestCase):
                                          {"name": "verification", "state": "complete"}]}))
             return 0
 
+        def answered(*args, **kwargs):
+            engine.started += 1  # The provider CLI started, as engine.invoke counts it.
+            return {"findings": [], "cursor_usage": None}
+
         row = case("docker", source={"files": {"base": {"Dockerfile": "FROM a\n"}, "head": {"Dockerfile": "FROM b\n"}}})
-        with patch.object(cli, "main", side_effect=review), \
-                patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}):
+        with patch.object(cli, "main", side_effect=review), patch.object(engine, "invoke", side_effect=answered):
             record = bench.run_case(row, label("docker"), None, "regular", options(native_scan_evidence=True),
                                     self.root, bench.Allowance(None))
         self.assertEqual(len(record["calls"]), 1)
         self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": None})
+
+    def test_a_first_prompt_counts_only_once_the_provider_started_with_it(self):
+        def missing(*args, **kwargs):
+            # Refused before any CLI starts, as a provider that is not installed or has no key is.
+            raise engine.ModelFailure("Cursor CLI is not installed")
+
+        def started_then_failed(*args, **kwargs):
+            engine.started += 1
+            raise engine.ModelFailure("Cursor CLI exceeded the 120-second limit")
+
+        for invoke, hints in ((missing, None), (started_then_failed, 1)):
+            with self.subTest(invoke=invoke.__name__), patch.object(engine, "invoke", side_effect=invoke):
+                work = self.root / invoke.__name__
+                work.mkdir()
+                record = bench.run_case(
+                    case("docker", source={"files": {"base": {"Dockerfile": "FROM ubuntu:22.04\n"},
+                                                     "head": {"Dockerfile": "FROM ubuntu:latest\n"}}}),
+                    label("docker"), None, "regular", options(native_scan_evidence=True), work, bench.Allowance(None))
+                self.assertEqual(len(record["calls"]), 1)
+                self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": hints})
+
+    def test_a_replay_that_cannot_get_a_directory_still_counts_as_enabled(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "run_case", side_effect=OSError("no space")):
+            code, _, err = run("run", "--suite", str(DEVELOPMENT), "--case", "regular-off-by-one", "--command",
+                               "regular", "--native-scan-evidence", "--out", tmp)
+            results = json.loads((Path(tmp) / "results.json").read_text())
+        self.assertEqual(code, 0, err)
+        self.assertEqual(results["runs"][0]["native_scan_evidence"], {"setting": True, "first_prompt_hints": None})
+        self.assertEqual(results["scorecard"]["regular"]["scanner_hints"],
+                         {"enabled_runs": 1, "delivered_runs": 0, "hints": 0, "first_prompt_unseen": 1})
 
     def test_the_option_sets_only_the_hints_and_an_offline_advisory_database(self):
         operator = {"PATH": "/usr/bin", "HOME": "/home/x", "REVIEW_NATIVE_SCAN_EVIDENCE": "1",
