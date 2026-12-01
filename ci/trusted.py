@@ -11,7 +11,8 @@ there is no usable list or the answer could not be found out. Anything but 0 mea
 login that changed hands is not trusted. `check <host>:id:<n>` names an account by its ID; a bare
 value is always a login, even one made of digits. Accounts on other hosts are named by ID.
 
-`item` (github.com) accepts an issue or pull request whose author is trusted, or one a trusted
+`item` (github.com) accepts an issue or pull request whose author is trusted (for a pull request,
+from a branch in the base repository or in the author's own fork), or one a trusted
 person admitted with a comment that is exactly `/admit`, never edited, posted after the item's last
 change: its creation or reopening, a body edit, a title change, and for a pull request a
 force-push, a deleted or restored head branch, or a new base branch. A bot's comment never admits.
@@ -232,7 +233,11 @@ def item(entries, address):
         head = node.get("headRefOid")
         if not FULL_SHA.fullmatch(head or ""):
             raise Undecided("GitHub did not report the pull request's head commit")
-    if account_id(author) in ids:
+    # A trusted author vouches for a branch in the base repository or in their own fork. A branch in
+    # someone else's fork can be pushed to by its owner, so it needs an admission like any other item.
+    source = (node.get("headRepository") or {}).get("nameWithOwner") or ""
+    own = not pull or source.lower() == repo.lower() or source.split("/")[0].lower() == login.lower()
+    if account_id(author) in ids and own:
         return True, f"{address}: the {kind} author {login} is trusted{at(head)}"
     timeline = events(owner, name, number, pull)
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
@@ -271,8 +276,9 @@ def forced_head_at_any(timeline, head, times):
 
     A reopening or a deleted or restored head branch between that force-push and the time may have
     moved the head without a force-push of its own, so it voids the record."""
-    forced = sorted((instant(e["createdAt"]), (e.get("afterCommit") or {}).get("oid"))
-                    for e in timeline if e.get("__typename") == "HeadRefForcePushedEvent")
+    # Sorted by time alone: pushes in the same second keep the order GitHub lists them in.
+    forced = sorted(((instant(e["createdAt"]), (e.get("afterCommit") or {}).get("oid"))
+                     for e in timeline if e.get("__typename") == "HeadRefForcePushedEvent"), key=lambda event: event[0])
     resets = [instant(e["createdAt"]) for e in timeline
               if e.get("__typename") in ("ReopenedEvent", "HeadRefDeletedEvent", "HeadRefRestoredEvent")]
     for moment in times:

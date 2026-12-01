@@ -80,7 +80,8 @@ def dotenv_value(text):
     Other lines are left alone: the file may hold other settings. Only this variable's own line is
     read strictly."""
     found = None
-    for line in text.removeprefix("\ufeff").splitlines():
+    # Lines end at a newline only, as Compose and the shell read them, not at every Unicode separator.
+    for line in text.removeprefix("\ufeff").split("\n"):
         line = line.strip()
         match = ASSIGNMENT.fullmatch(line)
         if not match or match[1] != NAME:

@@ -135,7 +135,11 @@ class TrustedListTests(unittest.TestCase):
                 ("export\tREVIEW_TRUSTED_SUBMITTERS github.com:a:1\n", frozenset()),
                 # Another variable whose name or value contains this one's is not this one.
                 ("OLD_REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\nNOTE=see REVIEW_TRUSTED_SUBMITTERS\n", None),
-                ("REVIEW_TRUSTED_SUBMITTERS=\n", frozenset())):
+                ("REVIEW_TRUSTED_SUBMITTERS=\n", frozenset()),
+                # Only a newline ends a line: a form feed or U+2028 stays inside the value, which is malformed.
+                ("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\u2028github.com:b:2\n", frozenset()),
+                ("OTHER=x\fREVIEW_TRUSTED_SUBMITTERS=github.com:a:1\n", None),
+                ("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\r\n", {1})):
             with self.subTest(text=text), patch("cursor_pr.trusted._reported", {"last": None}), \
                     self.assertLogs("cursor_pr.trusted", "ERROR") if expected == frozenset() else contextlib.nullcontext():
                 path.write_text(text)
@@ -376,6 +380,14 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertEqual(self.calls[0][self.calls[0].index("name=api") - 1], "-f")
         self.assertIn("number=5", self.calls[0])
 
+    def test_a_trusted_authors_pull_request_from_someone_elses_fork_needs_an_admission(self):
+        for source, code in (("stranger/api", 0), ("Stranger/api", 0), ("acme/api", 0), ("someone/api", 1), (None, 1)):
+            with self.subTest(source=source):
+                self.pull(author=100, headRepository=source and dict(nameWithOwner=source))
+                self.assertEqual(self.item()[0], code)
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        self.assertEqual(self.item()[0], 0)
+
     def test_only_an_exact_admit_from_a_trusted_person_after_the_last_change_admits_an_issue(self):
         self.issue()
         for comments, code in (
@@ -448,6 +460,10 @@ class TrustedScriptTests(unittest.TestCase):
             # A later force-push elsewhere, then an ordinary push back to this head, is not this record.
             (dict(events=[forced, forced | dict(createdAt="2026-11-02T06:00:00Z", afterCommit=dict(oid="d" * 40))]),
              1, "keeps no record"),
+            # Two force-pushes in the same second: the later one GitHub lists is the head, and a push
+            # whose commit is gone (no afterCommit) is no record of this head.
+            (dict(events=[forced | dict(afterCommit=dict(oid="f" * 40)), forced]), 0, "force-push had made"),
+            (dict(events=[forced, forced | dict(afterCommit=None)]), 1, "keeps no record"),
             # A reopening or a deleted or restored branch after the force-push may have moved the head.
             *[(dict(events=[forced, dict(__typename=kind, createdAt="2026-11-02T06:00:00Z")]), 1, "keeps no record")
               for kind in ("ReopenedEvent", "HeadRefDeletedEvent", "HeadRefRestoredEvent")],
