@@ -28,6 +28,35 @@ REQUESTER_POLICIES = ("allowlist", "forge-write")
 WALKTHROUGH_MODES = ("off", "auto", "always")
 DEFAULT_MAX_FINDINGS = 6
 MAX_FINDINGS_LIMIT = 12
+# The bound of every interval setting: one year of seconds. A longer wait overflows the timers that
+# sleep on it, and the poll schedule stores it in SQLite.
+MAX_INTERVAL_SECONDS = 365 * 86400
+# The bound of every token-count setting: the largest integer SQLite stores.
+MAX_TOKENS = 2**63 - 1
+
+
+def integer_setting(name, value, upper, lower=1, digits_only=False):
+    """A setting's value as an integer from lower to upper, or a ValueError naming the setting.
+
+    A string is read with the int() syntax the environment has always accepted, such as "6_000"
+    or "+6000", or as plain digits only with digits_only, as the settings page saves it.
+    """
+    if isinstance(value, str):
+        value = value.strip()
+        try:
+            # Python refuses a very long run of digits with a message of its own; it is out of range here.
+            value = int(value) if not digits_only or (value.isascii() and value.isdecimal()) else None
+        except ValueError:
+            value = None
+    if type(value) is not int or not lower <= value <= upper:
+        raise ValueError(f"{name} must be an integer from {lower} to {upper}")
+    return value
+
+
+def environment_integer(name, default, upper, lower=1):
+    """An integer setting taken only from the environment, or the default when it is not set."""
+    value = os.environ.get(name)
+    return default if value is None else integer_setting(name, value, upper, lower)
 
 
 @dataclass(frozen=True)
@@ -157,7 +186,7 @@ def project_from(row):
     settings = row.get("scanner_ci", {})
     ci_config(settings, row["provider"])
     allocation = row.get("monthly_input_tokens")
-    if allocation is not None and (type(allocation) is not int or not 0 < allocation < 2**63):
+    if allocation is not None and (type(allocation) is not int or not 0 < allocation <= MAX_TOKENS):
         raise ValueError("monthly_input_tokens must be a positive SQLite-sized integer")
     default_tier = row.get("default_tier", "regular")
     if not isinstance(default_tier, str) or default_tier not in FINDINGS_SETTINGS:

@@ -87,5 +87,5 @@ class MonthlyBudgetTests(unittest.TestCase):
                 self.assertEqual(monthly_budget.installation_cap(), cap)
         for value in ("1e6", "", " ", "0", "-1", str(2**63), "1.5"):
             with self.subTest(value=value), patch.dict(os.environ, {monthly_budget.ENV: value}), \
-                 self.assertRaisesRegex(ValueError, f"^{monthly_budget.ENV} must be a positive SQLite-sized integer$"):
+                 self.assertRaisesRegex(ValueError, f"^{monthly_budget.ENV} must be an integer from 1 to {2**63 - 1}$"):
                 monthly_budget.installation_cap()

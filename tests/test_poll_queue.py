@@ -2013,12 +2013,31 @@ class ReadScheduleTests(Offline):
         self.assertEqual(self.tick(60), [3])
 
     def test_setting_that_is_no_time_is_refused_at_startup(self):
-        for value in ("0", "-5", "soon"):
+        for value in ("0", "-5", "soon", "31536001", str(10**19)):
             with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_POLL_IDLE_MAX_SECONDS": value}), \
                  patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as stopped:
                 poller(self.state, env={"REVIEW_POLL_SECONDS": "120"})
             self.assertEqual(stopped.exception.code, 2)
-            self.assertTrue(err.getvalue().startswith("Polling configuration: "))
+            self.assertEqual(err.getvalue(), "Polling configuration: REVIEW_POLL_IDLE_MAX_SECONDS must be an integer "
+                                             "from 1 to 31536000\n")
+
+    def test_poll_interval_longer_than_a_year_is_refused_at_startup(self):
+        # Accepted, it would overflow the first sleep (`OverflowError: timestamp too large`) and the schedule's SQLite row.
+        for value in ("31536001", str(10**10), str(10**19), "9" * 5000):
+            with self.subTest(value=value), patch("sys.stderr", new_callable=io.StringIO) as err, \
+                 self.assertRaises(SystemExit) as stopped:
+                poller(self.state, env={"REVIEW_POLL_SECONDS": value})
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertEqual(err.getvalue(), "Polling configuration: REVIEW_POLL_SECONDS must be an integer from 1 to 31536000\n")
+        self.assertTrue(poller(self.state, env={"REVIEW_POLL_SECONDS": "31536000"}).called)
+
+    def test_shepherd_token_ceiling_beyond_sqlite_is_refused_at_startup(self):
+        with tempfile.TemporaryDirectory() as shepherd, patch("sys.stderr", new_callable=io.StringIO) as err, \
+             self.assertRaises(SystemExit) as stopped:
+            poller(self.state, env={"REVIEW_POLL_SECONDS": "120", "SHEPHERD_STATE_DIR": shepherd,
+                                    "SHEPHERD_MAX_INPUT_TOKENS": str(2**63)})
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertEqual(err.getvalue(), f"Polling configuration: SHEPHERD_MAX_INPUT_TOKENS must be an integer from 1 to {2**63 - 1}\n")
 
     def test_monthly_allowance_that_is_not_a_positive_integer_is_refused_at_startup(self):
         for value in ("1e6", "0", "-5", "", str(2**63)):
@@ -2028,7 +2047,7 @@ class ReadScheduleTests(Offline):
                     poller(self.state, env={"REVIEW_POLL_SECONDS": "120"})
                 self.assertEqual(stopped.exception.code, 2)
                 self.assertEqual(err.getvalue(), "Polling configuration: REVIEW_MONTHLY_INPUT_TOKENS must be "
-                                                 "a positive SQLite-sized integer\n")
+                                                 f"an integer from 1 to {2**63 - 1}\n")
 
     def test_valid_monthly_allowance_starts_the_poller(self):
         self.assertTrue(poller(self.state, env={"REVIEW_POLL_SECONDS": "120",

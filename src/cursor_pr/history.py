@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 
+from .config import MAX_INTERVAL_SECONDS, environment_integer
 from .scanners import fence
 from .setup import locked
 from .source import valid_sha
@@ -26,10 +27,7 @@ REFUSALS = ("qualgen: unknown flag: --json", "qualgen: unknown flag: --literal-p
 
 
 def interval():
-    seconds = int(os.getenv("REVIEW_QUALGEN_INTERVAL_SECONDS", DEFAULT_INTERVAL))
-    if seconds < 0:
-        raise ValueError("REVIEW_QUALGEN_INTERVAL_SECONDS must be nonnegative")
-    return seconds
+    return environment_integer("REVIEW_QUALGEN_INTERVAL_SECONDS", DEFAULT_INTERVAL, MAX_INTERVAL_SECONDS, lower=0)
 
 
 def store_for(state, project):

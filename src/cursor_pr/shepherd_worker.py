@@ -18,7 +18,7 @@ import httpx
 
 from . import buildinfo, failures, gitlab_tls, providers, receipt, shepherd_behavior
 from .setting_references import repeated_notice, resolved_groups
-from .config import load_config
+from .config import MAX_INTERVAL_SECONDS, MAX_TOKENS, environment_integer, load_config
 from .credentials import private_directory, durable_private_file, validate_token
 from .setup import max_input_tokens, saved_integer, state_dir
 from .shepherd_evidence import FIELDS, complete_review, corroborated, open_policy_findings
@@ -587,7 +587,7 @@ def main():
     if not (args.once or args.recheck):
         # Only the continuous loop waits; a single poll or a recheck never reads the interval.
         try:
-            interval = saved_integer(state, "REVIEW_POLL_SECONDS", 120)
+            interval = saved_integer(state, "REVIEW_POLL_SECONDS", 120, MAX_INTERVAL_SECONDS)
         except ValueError as err:
             parser.exit(2, f"Shepherd configuration: {err}\n")
     directory = private_directory(os.environ["SHEPHERD_STATE_DIR"])
@@ -602,7 +602,7 @@ def main():
     if targeted is None:
         raise ValueError(f"{shepherd_behavior.CONFIG} must be a JSON object")
     budget = max_input_tokens(state)
-    total = int(os.getenv("SHEPHERD_MAX_INPUT_TOKENS", budget * 5))
+    total = environment_integer("SHEPHERD_MAX_INPUT_TOKENS", min(budget * 5, MAX_TOKENS), MAX_TOKENS)
     attempts = int(os.getenv("SHEPHERD_MAX_ATTEMPTS", "2"))
     if not 0 < attempts <= 5 or not 0 < total < 2**63:
         raise ValueError("Use a positive token ceiling and one to five repair attempts")
