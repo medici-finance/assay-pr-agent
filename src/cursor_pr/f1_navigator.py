@@ -1,5 +1,6 @@
 """Read-only stdio MCP server for one frozen pull request. Python stdlib only."""
 import argparse
+import itertools
 import codecs
 from contextlib import closing, contextmanager
 import json
@@ -21,6 +22,7 @@ BINARY_WINDOW = 8000
 SHAPE_SECONDS = 600
 GIT = shutil.which("git", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+RECEIPTS = itertools.count()
 HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 
 
@@ -164,12 +166,16 @@ class Navigator:
         self.shapes = {}
         self.binary = {}
 
-    def shown(self, path):
+    def shown(self, path, register=True):
+        """The name a client sees. A changed path gets a unique alias; any other path, such as a search
+        result, gets its plain escaped form, which real() resolves the same way in every process."""
         try:
             path.encode("utf-8")
             return path
         except UnicodeEncodeError:
             pass
+        if not register:
+            return os.fsencode(path).decode("utf-8", "backslashreplace")
         for display, target in self.aliases.items():
             if target == path:
                 return display
@@ -193,7 +199,6 @@ class Navigator:
         candidate = os.fsdecode(raw)
         if candidate == path or self.tracked(path) or not self.tracked(candidate):
             return path
-        self.aliases.setdefault(path, candidate)
         return candidate
 
     def tracked(self, path):
@@ -318,7 +323,7 @@ class Navigator:
                     row["next_column"] = column + len(piece) - len(decoder.getstate()[0])
                 yield row
 
-    def patch_shape(self, path):
+    def patch_shape(self, path, seconds=SHAPE_SECONDS):
         """Return the patch rows that add or remove a line, the head lines the edit touches, and
         whether the patch changes the file mode or type.
 
@@ -333,7 +338,7 @@ class Navigator:
         with tempfile.TemporaryFile(dir=self.cwd) as diagnostics:
             proc = subprocess.Popen(self.command + self.diff_command(path), stdout=subprocess.PIPE,
                                     stderr=diagnostics, env=self.env, cwd=self.cwd)
-            timer = threading.Timer(SHAPE_SECONDS, proc.kill)
+            timer = threading.Timer(seconds, proc.kill)
             timer.daemon = True
             timer.start()
             try:
@@ -447,7 +452,7 @@ class Navigator:
                         context_from += 1
                     decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
                     text = decoder.decode(snippet, final=context_from - 1 + len(snippet) >= hit[1])
-                    matches.append({"path":self.shown(os.fsdecode(p[0][len(tree)+1:])), "line":int(line[0]),
+                    matches.append({"path":self.shown(os.fsdecode(p[0][len(tree)+1:]), register=False), "line":int(line[0]),
                                     "column":int(col[0]), "text_from_column":context_from,
                                     "text":text})
                 seen += 1
@@ -543,14 +548,19 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
     complete, touched, progress = set(), set(), {}
     deadline = time.monotonic() + seconds
     for receipt in receipts:
-        path, column = nav.real(receipt["path"]), receipt["column"]
-        rows = [tuple(row) for row in receipt["rows"]]
+        try:
+            path = nav.real(receipt["path"])
+        except (ValueError, OSError, subprocess.SubprocessError):
+            continue
+        column, rows = receipt["column"], [tuple(row) for row in receipt["rows"]]
         if any(nonempty for _, _, nonempty in rows):
             touched.add(path)
-        if path in complete or (path not in nav.shapes and time.monotonic() > deadline):
+        remaining = deadline - time.monotonic()
+        if path in complete or (path not in nav.shapes and remaining <= 0):
             continue
         try:
-            changed = nav.patch_shape(path)[0]
+            # A shape started near the deadline gets only the time left, so the replay stays bounded.
+            changed = nav.patch_shape(path, seconds=max(remaining, 0.001))[0]
         except (ValueError, OSError, subprocess.SubprocessError):
             continue
         if credit(progress.setdefault(path, {}), changed, rows, column):
@@ -560,23 +570,26 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
 
 def receipts(text):
     """The receipts in a diff log, without any whose response was not delivered."""
-    entries = []
+    entries = {}
     for line in text.splitlines():
         try:
             entry = json.loads(line)
         except ValueError:
             continue  # A line cut short when the server was stopped mid-write records nothing.
-        if entry.get("retract"):
-            entries.pop()
+        if not isinstance(entry, dict):
+            continue
+        if "retract" in entry:
+            entries.pop(entry["retract"], None)
         else:
-            entries.append(entry)
-    return entries
+            entries[entry.get("id", len(entries))] = entry
+    return list(entries.values())
 
 
 def serve(nav, requests, output, diff_log):
     # Each delivered diff page is recorded as a receipt before its response is sent, so a client that
     # shuts the server down on receiving it cannot lose the record. A response that could not be sent
-    # retracts its receipt. Coverage is computed from the receipts afterwards, outside any tool call.
+    # retracts its receipt by id. Coverage is computed from the receipts afterwards, outside any tool call.
+    # Each record starts on a fresh line, so one cut short by a stopped server cannot swallow the next.
     for line in requests:
         try:
             message = json.loads(line)
@@ -593,17 +606,18 @@ def serve(nav, requests, output, diff_log):
             if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
                 page = json.loads(payload["content"][0]["text"])
                 if page["rows"]:
-                    receipt = {"path": page["path"], "column": params["arguments"].get("column", 1),
+                    receipt = {"id": f"{os.getpid()}:{next(RECEIPTS)}", "path": page["path"],
+                               "column": params["arguments"].get("column", 1),
                                "rows": [[row["line"], row["next_column"] - 1 if "next_column" in row else None,
                                          bool(row["text"])] for row in page["rows"]]}
                     with open(diff_log, "a", encoding="utf-8") as log:
-                        log.write(json.dumps(receipt) + "\n")
+                        log.write("\n" + json.dumps(receipt) + "\n")
         try:
             print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
         except BaseException:
             if receipt is not None:
                 with open(diff_log, "a", encoding="utf-8") as log:
-                    log.write(json.dumps({"retract": True}) + "\n")
+                    log.write("\n" + json.dumps({"retract": receipt["id"]}) + "\n")
             raise
 
 

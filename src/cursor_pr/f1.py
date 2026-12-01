@@ -126,7 +126,7 @@ def validated(items, navigator):
             path, start, end = navigator.real(item["file"]), item["start_line"], item["end_line"]
             message, level = item["message"].strip(), severity.normalized(item["severity"])
             cause, cause_file = item.get("changed_line"), navigator.real(item.get("changed_file"))
-        except (KeyError, TypeError, AttributeError, ValueError):
+        except (KeyError, TypeError, AttributeError, ValueError, OSError, subprocess.SubprocessError):
             dropped.append({"reason": "malformed finding"})
             continue
         try:

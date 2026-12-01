@@ -793,6 +793,43 @@ class F1Tests(unittest.TestCase):
         self.assertEqual([row["state"] for row in report["passes"]], ["called", "failed"])
         self.assertNotIn("state", report["review_rules"]["passes"]["contracts"])
 
+    def test_search_results_resolve_the_same_in_server_and_parent(self):
+        self.add_raw(b"caf\\xe9.py", b"needle literal\n")
+        self.add_raw(b"caf\xe9.py", b"needle latin\n")
+        self.git("commit", "-qm", "unchanged names")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "z.py").write_text("changed\n")
+        self.git("add", "z.py")
+        self.git("commit", "-qm", "change")
+        head = self.git("rev-parse", "HEAD")
+        with (contextlib.closing(f1_navigator.Navigator(self.repo, base, head, str(self.root))) as server,
+              contextlib.closing(f1_navigator.Navigator(self.repo, base, head, str(self.root))) as parent):
+            shown = {m["path"] for m in server.call("search", {"query": "needle"})["matches"]}
+            self.assertEqual(shown, {"caf\\xe9.py"})
+            self.assertEqual(server.call("read", {"path": "caf\\xe9.py"})["rows"][0]["text"], "needle literal")
+            self.assertEqual(server.real("caf\\xe9.py"), parent.real("caf\\xe9.py"))
+
+    def test_retract_names_its_receipt_and_torn_lines_do_not_join(self):
+        torn = '\n{"id":"1:0","path":"x.py","column":1,"rows":[]}\n\n{"id":"1:1","path":"x.'
+        later = '\n{"id":"2:0","path":"x.py","column":1,"rows":[]}\n\n{"retract":"2:0"}\n\n{"retract":"9:9"}\n'
+        self.assertEqual([e["id"] for e in f1_navigator.receipts(torn + later)], ["1:0"])
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            item = dict(file="a\\xff.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="x.py", changed_line=1)
+            good = dict(item, file="x.py")
+            with patch.object(nav, "tracked", side_effect=subprocess.TimeoutExpired("git", 45)):
+                findings, dropped = f1.validated([item, good], nav)
+            self.assertEqual((len(findings), len(dropped)), (1, 1))
+            calls = []
+            original = nav.patch_shape
+            def shape(path, seconds=f1_navigator.SHAPE_SECONDS):
+                calls.append(seconds)
+                return original(path, seconds=seconds)
+            with patch.object(nav, "patch_shape", shape):
+                f1_navigator.coverage(nav, [{"path": "x.py", "column": 1, "rows": [[1, None, True]]}], seconds=5)
+            self.assertTrue(calls and all(seconds <= 5 for seconds in calls))
+
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
         self.assertEqual(field["default"], "0")
