@@ -48,6 +48,8 @@ MAX_FILE_BYTES = 1 << 20
 log = logging.getLogger(__name__)
 # The problem last logged, so it is logged once while it lasts and again if it comes back.
 _reported = {"last": None}
+# Forge-named single-label installations already warned about.
+_forge_named = set()
 
 
 class TrustError(ValueError):
@@ -208,6 +210,14 @@ def submitters(environ=None):
     if _reported["last"] is not None:
         _reported["last"] = None
         log.warning("%s can be used again" if entries is not None else "%s is no longer configured", NAME)
+    for entry in entries or ():
+        # A host named just `github` or `gitlab` is valid, but more often a typo for github.com or
+        # gitlab.com: say so once, without quoting the entry's account.
+        if re.split(r"[:/]", entry.installation, maxsplit=1)[0] in ("github", "gitlab") \
+                and entry.installation not in _forge_named:
+            _forge_named.add(entry.installation)
+            log.warning("%s has an entry for the installation %s, a host named like a forge; if you meant "
+                        "github.com or gitlab.com, write that", NAME, entry.installation)
     return entries
 
 

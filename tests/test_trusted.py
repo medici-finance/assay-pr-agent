@@ -74,6 +74,14 @@ class TrustedListTests(unittest.TestCase):
                            ("a:1@gitlab/x", "gitlab/x")):
             with self.subTest(value=value):
                 self.assertEqual(trusted.parse(value), {trusted.Submitter(key, "a", 1)})
+        # Valid, and said once, in case gitlab.com was meant.
+        with patch("cursor_pr.trusted._forge_named", set()), patch.dict(os.environ, {trusted.NAME: "a:1@gitlab,b:2@gitlab"}), \
+                self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            self.assertEqual(trusted.ids("gitlab"), {1, 2})
+            self.assertEqual(trusted.ids("gitlab"), {1, 2})
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("installation gitlab, a host named like a forge", logs.output[0])
+        self.assertNotIn("a:1", logs.output[0])
         project = SimpleNamespace(url="https://gitlab:8443/acme/api", slug="acme/api")
         self.assertEqual(trusted.project_installation(project), "gitlab:8443")
         # A single-label host, such as an internal GitLab, is a host like any other.
@@ -177,6 +185,11 @@ class TrustedListTests(unittest.TestCase):
             trusted.note_configuration(state)  # said once
         # A list that is set but broken is still configured: it trusts nobody, and that is logged elsewhere.
         with patch.dict(os.environ, {trusted.NAME: "broken"}):
+            trusted.note_configuration(state)
+        self.assertTrue((state / trusted.MARKER).exists())
+        # So is one that cannot be read at all, such as a mounted Secret missing for a moment.
+        with patch.dict(os.environ, {trusted.FILE: str(self.dir / "missing.env")}), self.assertNoLogs(
+                "cursor_pr.trusted", "WARNING"):
             trusted.note_configuration(state)
         self.assertTrue((state / trusted.MARKER).exists())
 

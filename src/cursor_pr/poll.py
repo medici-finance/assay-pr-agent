@@ -1477,9 +1477,9 @@ def main():
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         check_security_budget(state, projects)
         # A project whose automatic reviews would review nobody is paused and said so; nothing else stops.
-        trusted.note_configuration(state)
         trusted.warn_paused(projects)
         jobs = Jobs(state)
+        trusted.note_configuration(state)  # after Jobs, which creates the state directory
         jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)
         since = {key: jobs.activated(key) for key in projects}
