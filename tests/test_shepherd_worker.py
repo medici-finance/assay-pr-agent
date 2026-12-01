@@ -1,4 +1,6 @@
+import contextlib
 import fcntl
+import io
 import json
 import os
 from dataclasses import replace
@@ -17,6 +19,7 @@ from cursor_pr.poll import private_result
 from cursor_pr.shepherd_forge import Forge, Handoff, Pending, Snapshot
 from cursor_pr.shepherd_git import Workspace
 from cursor_pr.shepherd_queue import ShepherdQueue
+from cursor_pr import shepherd_worker
 from cursor_pr.shepherd_worker import Worker
 
 
@@ -734,6 +737,20 @@ class WorkerTests(unittest.TestCase):
             reason, status = db.execute("SELECT reason,status FROM outcomes JOIN runs USING(project,number,comment)").fetchone()
         self.assertEqual(status, "blocked")
         self.assertIn("ValueError", reason)
+
+
+class StartupTests(unittest.TestCase):
+    def test_poll_interval_is_checked_before_the_first_cycle(self):
+        for value in ("2m", "0", "-5", ""):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_POLL_SECONDS": value}), \
+                 patch("sys.argv", ["shepherd_worker"]), patch.object(shepherd_worker, "private_directory") as state, \
+                 contextlib.redirect_stderr(io.StringIO()) as err:
+                with self.assertRaises(SystemExit) as stopped:
+                    shepherd_worker.main()
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(err.getvalue(), "Shepherd configuration: REVIEW_POLL_SECONDS must be a positive integer\n")
+                state.assert_not_called()
 
 
 class ForgeTests(unittest.TestCase):

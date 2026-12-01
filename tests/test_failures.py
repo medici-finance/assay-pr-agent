@@ -801,6 +801,38 @@ class PollerLogTests(unittest.TestCase):
         self.assertEqual(said.output, [f"WARNING:cursor_pr.sync:Repository sync failed for {project.key}: "
                                        "repository-unavailable (git-sync exited 1); retrying"])
 
+    def test_sync_interval_is_checked_at_startup(self):
+        for value in ("2m", "0", "-5", ""):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": value}), \
+                 patch.object(sync, "apply_saved_setup") as saved:
+                with self.assertRaises(SystemExit) as stopped:
+                    sync.main()
+                self.assertEqual(stopped.exception.code,
+                                 "Sync configuration: REVIEW_SYNC_SECONDS must be a positive integer")
+                saved.assert_not_called()
+
+    def test_sync_waits_the_configured_interval(self):
+        waited = []
+
+        class Watch:
+            def __init__(self, state):
+                pass
+
+            def changed(self):
+                return bool(waited)
+
+            def wait(self, seconds):
+                waited.append(seconds)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": "300"}), \
+             patch.object(sync, "ConfigurationWatch", Watch), patch.object(sync, "apply_saved_setup"), \
+             patch.object(sync, "load_config", return_value={}), patch.object(sync, "forge_credentials"), \
+             patch.object(sync, "Path", side_effect=lambda *a: Path(tmp, "ready")):
+            sync.main()
+        self.assertEqual(waited, [300])
+
 
 if __name__ == "__main__":
     unittest.main()

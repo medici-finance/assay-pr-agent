@@ -12,7 +12,7 @@ from .manager import ConfigurationWatch
 from .gitlab_tls import local_url
 from .config import load_config
 from .credentials import forge_credentials
-from .setup import apply_saved_setup, state_dir
+from .setup import apply_saved_setup, saved_integer, state_dir
 from .source import complete_history, git, reviewer_token_file, ReviewError
 
 log = logging.getLogger(__name__)
@@ -118,14 +118,15 @@ def target_checkout(root, checkout, project, target_ref, target_sha):
 
 def main():
     state = state_dir().resolve()
+    try:
+        seconds = saved_integer(state, "REVIEW_SYNC_SECONDS", 120)
+    except ValueError as err:
+        raise SystemExit(f"Sync configuration: {err}") from None
     marker = Path("/tmp/sync-ready")
     marker.unlink(missing_ok=True)
     watch = ConfigurationWatch(state)
     apply_saved_setup(state, sync_only=True)
     projects = load_config(state)
-    seconds = int(os.getenv("REVIEW_SYNC_SECONDS", "120"))
-    if seconds < 1:
-        raise ValueError("REVIEW_SYNC_SECONDS must be positive")
     with forge_credentials(projects):
         while not watch.changed():
             for project in projects.values():
