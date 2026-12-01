@@ -2488,7 +2488,8 @@ def offer_walkthrough(args, report, files, change, checkouts=None):
 
     It is made from the patch, costs no model tokens, and only ever adds the report's own field: a
     failure here leaves the review as it would have been without the setting. `checkouts` is the review's
-    checkout, the patch's base commit and the base checkout, where changed Python files are read whole.
+    checkout, the patch's base commit and the base checkout: changed Python files are read whole at the
+    head and at that base commit, never by a branch name.
     """
     args.walkthrough_first = False
     project = getattr(args, "forge_project", None)
@@ -2511,6 +2512,11 @@ def offer_walkthrough(args, report, files, change, checkouts=None):
         plan = walkthrough.plan(files, change.head, change.base or "", read)
         if walkthrough.decide(mode, plan, first, change.head):
             report["walkthrough"] = dict(plan, mode=mode)
+    except walkthrough.Unread as err:
+        # Reads that ran out of time may not next time: the next review is offered the walkthrough
+        # instead. A git refusal or failure would only repeat, so it ends the offer like any failure.
+        args.walkthrough_first = args.walkthrough_first and not err.transient
+        print(f"cursor-review: suggested reading order skipped: files unread ({err})", file=sys.stderr)
     except Exception as err:  # Optional: no walkthrough failure may change or block the review.
         print(f"cursor-review: suggested reading order skipped: {type(err).__name__}", file=sys.stderr)
 
