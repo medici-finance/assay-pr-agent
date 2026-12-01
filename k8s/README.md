@@ -740,3 +740,5 @@ If a snapshot cannot be completed, the last published snapshots remain available
 In a partial clone, blobs Git has not fetched are left out (the index never fetches), and
 the snapshot is marked partial. A review never uses a partial snapshot, and any later
 build of the same commit indexes it again.
+The cache records the version of the extraction rules that built it. Reviews do not read a
+cache built by other rules, and the next build discards it and indexes again.

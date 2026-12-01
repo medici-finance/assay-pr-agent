@@ -15,8 +15,11 @@ import time
 from .python_calls import call_counts
 from .source import ReviewError, child_env, command_prefix, valid_sha
 
-# Bump the cache namespace when changing grammars, extraction rules or limits.
+# Bump the cache namespace when changing the database layout.
 DATABASE = Path("repository-index/v1.sqlite3")
+# Bump when grammars, extraction rules or limits change. A cache built by other rules is
+# not read, and the next build discards it and indexes again.
+EXTRACTOR = 2
 GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
             ".cjs": "javascript", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx", ".go": "go", ".java": "java"}
 TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
@@ -187,9 +190,21 @@ def resolve(args, env, revision):
     return commit
 
 
-def inventory(commit, args, env):
-    raw = command_prefix([*args, "ls-tree", "-r", "-z", "-l", commit], MAX_TREE + 1, timeout=90, env=env)
+def git_seconds(limit, deadline):
+    """A Git call's timeout: its own limit, cut to the time the build has left."""
+    return limit if deadline is None else min(limit, max(deadline - time.monotonic(), 0.1))
+
+
+def check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise IndexLimit("Repository index time limit reached")
+
+
+def inventory(commit, args, env, deadline=None):
+    raw = command_prefix([*args, "ls-tree", "-r", "-z", "-l", commit], MAX_TREE + 1,
+                         timeout=git_seconds(90, deadline), env=env)
     if raw is None:
+        check_deadline(deadline)
         raise ReviewError("Repository tree unavailable")
     if len(raw) > MAX_TREE:
         raise IndexLimit("Repository tree exceeds index size limit")
@@ -247,7 +262,27 @@ CREATE INDEX IF NOT EXISTS term_kinds ON postings(term,kind,lang,oid);
 CREATE TABLE IF NOT EXISTS scheduled(path BLOB PRIMARY KEY, checkout BLOB, revision TEXT);
 -- Revisions indexed without some blobs (a partial clone). A later build indexes them again.
 CREATE TABLE IF NOT EXISTS partial(revision TEXT PRIMARY KEY) WITHOUT ROWID;
+-- `extractor`: the EXTRACTOR version that built every row.
+CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value INTEGER) WITHOUT ROWID;
 """
+
+
+def current(db):
+    """Whether the cache was built by this version's extraction rules. A cache from before the
+    `meta` table raises sqlite3.Error, which readers treat as a miss."""
+    row = db.execute("SELECT value FROM meta WHERE key='extractor'").fetchone()
+    return row is not None and row[0] == EXTRACTOR
+
+
+def discard_stale(db):
+    """Drop every snapshot and parsed blob built by other extraction rules. The scheduled paths
+    are kept, so removed projects can still be released."""
+    if current(db):
+        return
+    for table in ("owners", "files", "blobs", "postings", "partial"):
+        db.execute(f"DELETE FROM {table}")
+    db.execute("UPDATE scheduled SET revision=NULL")
+    db.execute("INSERT OR REPLACE INTO meta VALUES('extractor', ?)", (EXTRACTOR,))
 
 
 def index_blobs(db, objects, args, env, deadline=None):
@@ -262,11 +297,14 @@ def index_blobs(db, objects, args, env, deadline=None):
                 total += count[0]
     new = list(missing)
     for pos in range(0, len(new), 32):
-        if deadline is not None and time.monotonic() >= deadline:
-            raise IndexLimit("Repository index time limit reached")
+        check_deadline(deadline)
         group = new[pos:pos + 32]
-        proc = subprocess.run([*args, "cat-file", "--batch"], env=env, timeout=60, check=True,
-                              input=("\n".join(group) + "\n").encode(), capture_output=True)
+        try:
+            proc = subprocess.run([*args, "cat-file", "--batch"], env=env, timeout=git_seconds(60, deadline),
+                                  check=True, input=("\n".join(group) + "\n").encode(), capture_output=True)
+        except subprocess.TimeoutExpired:
+            check_deadline(deadline)
+            raise
         offset = 0
         for oid in group:
             size = next(iter(objects[oid].values()))
@@ -311,10 +349,11 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
             if deadline is None or "locked" not in str(error):
                 raise
             raise IndexLimit("Repository index time limit reached waiting for the cache") from error
+        discard_stale(db)
         parsed = 0
         if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone() or \
                 db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone():
-            files, objects, unavailable = inventory(commit, args, env)
+            files, objects, unavailable = inventory(commit, args, env, deadline)
             parsed = index_blobs(db, objects, args, env, deadline)
             old = set(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (commit,)))
             db.execute("DELETE FROM files WHERE revision=?", (commit,))
@@ -322,6 +361,8 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
             db.execute("INSERT OR IGNORE INTO partial VALUES(?)" if unavailable else
                        "DELETE FROM partial WHERE revision=?", (commit,))
             release_blobs(db, old)
+        # Nothing is published past the deadline: the transaction rolls back.
+        check_deadline(deadline)
         file_count, = db.execute("SELECT count(*) FROM files WHERE revision=?", (commit,)).fetchone()
         db.execute("INSERT OR REPLACE INTO owners(checkout,revision) VALUES(?,?)", (checkout, commit))
         complete = not db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone()
@@ -410,6 +451,8 @@ def indexed_ancestor(cache_dir, checkout, revision):
         owner = repository_key(args, env)
         uri = path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
+            if not current(db):
+                return None  # built by other extraction rules
             # Retention bounds these: the two latest plus the scheduled job's revision. A partial
             # snapshot (a partial clone's unfetched files left out) is never chosen: its misses
             # would read as absent code.
@@ -448,6 +491,8 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     hits = []
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
+            if not current(db):
+                return []
             end = time.monotonic() + LOOKUP_SECONDS
             deadline = end
             db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)

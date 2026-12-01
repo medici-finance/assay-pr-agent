@@ -1,3 +1,4 @@
+import sys
 import unittest
 import warnings
 from unittest.mock import patch
@@ -122,7 +123,11 @@ nested = [[check() for b in a] for a in items]
     def test_eager_annotations_are_callers(self):
         source = b"def check(): return int\ndef run(x: check(), *args: check()) -> check(): pass\nlimit: check() = 1\n" \
                  b"def body():\n    local: check() = 1\n"
-        self.assertEqual(local_calls(source), {("check", 2, "caller"), ("check", 3, "caller")})
+        # Python 3.14 defers annotations (PEP 649): there they never run when `def` does.
+        eager = {("check", 2, "caller"), ("check", 3, "caller")} if sys.version_info < (3, 14) else set()
+        self.assertEqual(local_calls(source), eager)
+        with patch.object(python_calls.sys, "version_info", (3, 12)):
+            self.assertEqual(local_calls(source), {("check", 2, "caller"), ("check", 3, "caller")})
         lazy = b"from __future__ import annotations\n" + source
         self.assertEqual(local_calls(lazy), set())
         with patch.object(python_calls.sys, "version_info", (3, 14)):

@@ -15,6 +15,8 @@ import yaml
 
 from cursor_pr import repo_index as index
 
+REAL_RUN = subprocess.run
+
 
 class RepositoryIndexTest(unittest.TestCase):
     def setUp(self):
@@ -321,6 +323,7 @@ class RepositoryIndexTest(unittest.TestCase):
         path.parent.mkdir(parents=True)
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript(index.SCHEMA)
+            db.execute("INSERT INTO meta VALUES('extractor', ?)", (index.EXTRACTOR,))
             db.executemany("INSERT INTO files VALUES(?,?,?,?)",
                            ((revision, f"f{n}.py", "python", f"{n:040x}") for n in range(1000)))
             db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
@@ -636,3 +639,76 @@ class RepositoryIndexTest(unittest.TestCase):
                 patch("sys.stdout", new_callable=io.StringIO) as out:
             self.assertEqual(index.main(), 0)
         self.assertIn("index cleanup deferred", out.getvalue())
+
+    def test_a_change_of_extraction_rules_indexes_again(self):
+        base = self.commit(**{"a.py": "def payable(): pass\n"})
+        self.assertEqual(index.build(self.repo, base, self.cache, scheduled=True)[2], 1)
+        with patch.object(index, "EXTRACTOR", index.EXTRACTOR + 1):
+            # Rows built by other rules are never served.
+            self.assertIsNone(index.indexed_ancestor(self.cache, self.repo, base))
+            self.assertEqual(index.lookup(self.cache, base, ["payable"]), [])
+            # The next build discards them and parses every blob again.
+            self.assertEqual(index.build(self.repo, base, self.cache, scheduled=True), (base, 1, 1))
+            self.assertEqual(index.lookup(self.cache, base, ["payable"]), [("a.py", 1, "definition")])
+            self.assertEqual(index.indexed_ancestor(self.cache, self.repo, base), base)
+            self.assertEqual(index.reconcile(self.cache, []), 1)
+        self.assertEqual(self.counts(), {"owners": 0, "files": 0, "blobs": 0, "postings": 0})
+
+    def test_a_cache_from_before_extraction_versions_is_not_served(self):
+        base = self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, base, self.cache)
+        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db, db:
+            db.execute("DROP TABLE meta")
+        self.assertIsNone(index.indexed_ancestor(self.cache, self.repo, base))
+        self.assertEqual(index.lookup(self.cache, base, ["payable"]), [])
+        self.assertEqual(index.build(self.repo, base, self.cache)[2], 1)
+
+    def test_git_calls_are_cut_to_the_time_left(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        timeouts = {}
+        real_run, real_prefix = index.subprocess.run, index.command_prefix
+
+        def run(args, **kwargs):
+            if "cat-file" in args:
+                timeouts["cat-file"] = kwargs["timeout"]
+            return real_run(args, **kwargs)
+
+        def prefix(args, limit, *, timeout, env):
+            timeouts["ls-tree"] = timeout
+            return real_prefix(args, limit, timeout=timeout, env=env)
+
+        with patch.object(index.subprocess, "run", run), patch.object(index, "command_prefix", prefix):
+            index.build(self.repo, "HEAD", self.cache, deadline=index.time.monotonic() + 5)
+        self.assertLessEqual(timeouts["cat-file"], 5)
+        self.assertLessEqual(timeouts["ls-tree"], 5)
+        # A Git call cut off by the deadline is a time limit, not another error.
+        head = self.commit(**{"a.py": "def refundable(): pass\n"})
+        now, self.clock = index.time.monotonic(), 0
+        with patch.object(index.subprocess, "run", side_effect=self.expire), \
+                patch.object(index.time, "monotonic", lambda: now + self.clock), \
+                self.assertRaises(index.IndexLimit):
+            index.build(self.repo, head, self.cache, deadline=now + 30)
+
+    def expire(self, args, **kwargs):
+        if "cat-file" not in args:
+            return REAL_RUN(args, **kwargs)
+        self.clock += 60
+        raise subprocess.TimeoutExpired(args, kwargs["timeout"])
+
+    def test_nothing_is_published_past_the_deadline(self):
+        head = self.commit(**{"a.py": "def payable(): pass\n"})
+        real = index.index_blobs
+        now = index.time.monotonic()
+
+        def slow(*args):
+            parsed = real(*args)
+            self.clock += 60
+            return parsed
+
+        self.clock = 0
+        with patch.object(index, "index_blobs", slow), \
+                patch.object(index.time, "monotonic", lambda: now + self.clock), \
+                self.assertRaises(index.IndexLimit):
+            index.build(self.repo, head, self.cache, deadline=now + 30)
+        self.assertEqual(index.lookup(self.cache, head, ["payable"]), [])
+        self.assertIsNone(index.indexed_ancestor(self.cache, self.repo, head))
