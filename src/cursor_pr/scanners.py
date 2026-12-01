@@ -1,15 +1,16 @@
 """Native scanner summaries and opt-in, anchored rule IDs for Regular."""
 from collections import Counter, defaultdict
 import contextlib
+import ctypes
 import json
 import multiprocessing
 import os
 from pathlib import Path, PurePosixPath
 import pickle
 import re
+import select
 import shutil
 import signal
-import stat
 import subprocess
 import sys
 import tempfile
@@ -300,131 +301,71 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-# Seconds a recovery that rescans head and base (see compare_base) may take, within the deadline.
+# Seconds a recovery without a base scan (see compare_base) may take, within the deadline.
 RECOVERY_SECONDS = 30
 # Seconds reserved before a deadline to kill and reap a recovery child.
 REAP_SECONDS = 0.25
-# Of that, seconds left for reading the result and starting the cleaner.
-CLEANUP_SECONDS = 0.1
+# Largest recovery result read back, in bytes of JSON.
+RESULT_LIMIT = 2 * 1024 * 1024
 
 
-def recover(head_root, head, base_root, base, tool, path, old_path, cache, findings, base_scan=None):
-    """Scan the head again offline and, unless a base scan is given, its base.
+def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_profile=None):
+    """Scan the head again offline, and the base unless base_profile is the rescan's own profile.
 
-    Runs in a child process. Returns the head findings, their profile and the baseline, or None. The
-    rescan must report every head occurrence, and both sides must share one profile (scanner, rules and
-    archive fingerprint).
+    Runs in a child process. Returns the head findings, their profile and the baseline (None when the
+    caller's base scan of base_profile stands), or None. The caller checks that every head occurrence
+    is kept.
     """
     again = local(head_root, head, tool, path, cache, offline=True)
-    if (again["state"] != "complete" or not again.get("profile")
-            or Counter((r["rule"], r["message"], r["line"]) for r in findings)
-            - Counter((r["rule"], r["message"], r["line"]) for r in again["findings"])):
+    if again["state"] != "complete" or not again.get("profile"):
         return None
-    # Given a base scan, only the head is rescanned: the caller lifted the 30-second cap on that basis.
-    before = base_scan or local(base_root, base, tool, old_path, cache, offline=True)
+    if base_profile and base_profile == again["profile"]:
+        return {"findings": again["findings"], "profile": again["profile"], "baseline": None}
+    # No base scan, or one of another snapshot (the archive moved again): scan the base here as well.
+    before = local(base_root, base, tool, old_path, cache, offline=True)
     if before["state"] != "complete" or before.get("profile") != again["profile"]:
         return None
     return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
 
 
-# Largest recovery result read back, in bytes of JSON.
-RESULT_LIMIT = 2 * 1024 * 1024
-
-# Runs in the recovery session, apart from the child's interpreter, so it needs nothing from it: at the
-# deadline, or once the reviewer is gone, it has the scratch directory removed and ends the session.
-WATCHER = """
-import os, signal, subprocess, sys, time
-reviewer, deadline, scratch, cleaner = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3], sys.argv[4]
-child = os.getppid()
-def reviewer_alive():
-    # A dead reviewer's children are reparented at once, even while it is an unreaped zombie, so the
-    # child's parent is the signal; a reused reviewer PID cannot fake it.
-    if os.getppid() != child:
-        return False  # The child itself is gone.
-    try:
-        with open("/proc/%d/stat" % child) as stream:
-            return int(stream.read().rsplit(")", 1)[1].split()[1]) == reviewer
-    except OSError:
-        pass
-    try:
-        os.kill(reviewer, 0)  # No /proc: the best signal there is.
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
-while reviewer_alive() and time.monotonic() < deadline:
-    time.sleep(0.1)
-try:
-    # Its own session from the start: the kill below must not reach it.
-    subprocess.Popen([sys.executable, "-I", "-c", cleaner, scratch, str(os.getpgrp())], start_new_session=True,
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-except OSError:
-    pass
-os.killpg(0, signal.SIGKILL)
-"""
-
-# Leaves the recovery session, waits until no process of it is left (a while at most), then removes
-# the scratch directory: removed earlier, it could gain files from a scanner that is still dying.
-CLEANER = """
-import os, shutil, sys, time
-try:
-    os.setsid()
-except OSError:
-    pass  # Already in a session of its own.
-scratch, group = sys.argv[1], int(sys.argv[2])
-def running():
-    # Zombies, left for a PID 1 that does not reap, write nothing: only live members count.
-    if os.path.isdir("/proc/self"):
-        for entry in os.listdir("/proc"):
-            try:
-                with open("/proc/%s/stat" % entry) as stream:
-                    fields = stream.read().rsplit(")", 1)[1].split()
-            except (OSError, ValueError):
-                continue
-            if int(fields[2]) == group and fields[0] != "Z":
-                return True
-        return False
-    try:
-        os.killpg(group, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        pass
-    return True
-end = time.monotonic() + 30
-while running() and time.monotonic() < end:
-    time.sleep(0.1)
-shutil.rmtree(scratch, ignore_errors=True)
-"""
+def _scratch(pid):
+    return os.path.join(tempfile.gettempdir(), "review-recovery-%d" % pid)
 
 
-def _bounded_child(work, scratch, parent, deadline):
-    # A session of its own, so every scanner or Git process this starts can be killed with it. Its
-    # temporary files go below the scratch directory, which is removed once the session is gone.
-    # time.monotonic is system-wide, so the deadline means the same here as in the parent.
-    os.setsid()
-    tmp = os.path.join(scratch, "tmp")
-    os.mkdir(tmp)
-    os.environ["TMPDIR"] = tmp
-    tempfile.tempdir = tmp
-    try:
-        subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(parent), repr(deadline), scratch, CLEANER],
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        # Arguments and result pass through files, never a pipe: neither side can block on the other.
-        with open(os.path.join(scratch, "args.pickle"), "rb") as stream:
-            result = work(*pickle.load(stream))
-        partial = os.path.join(scratch, "result.partial")
-        with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as stream:
-            json.dump(result, stream)
-        # Complete or absent: a child killed while writing leaves only the partial file.
-        os.replace(partial, os.path.join(scratch, "result.json"))
-    except BaseException:
-        # Reported before the session ends, which would otherwise swallow it.
-        traceback.print_exc()
-    finally:
-        # Done or failed: end the whole session, this process, the watcher and anything a scanner left.
+def _bounded_child(send, work, args, limit):
+    """The recovery's only process apart from the scanners and Git commands it runs.
+
+    Its own process group, so the reviewer can end all of it at once; its own timer, so it also ends
+    itself at the limit if the reviewer cannot. Its temporary files go to a directory the reviewer
+    knows from its process ID and removes after it.
+    """
+    os.setpgid(0, 0)
+    scratch = _scratch(os.getpid())
+
+    def end(*_):
+        # At the limit: the reviewer kills the group itself unless it is gone, so clean up and go.
+        shutil.rmtree(scratch, ignore_errors=True)
         os.killpg(0, signal.SIGKILL)
+
+    signal.signal(signal.SIGALRM, end)
+    signal.setitimer(signal.ITIMER_REAL, max(0.01, limit - time.monotonic()))
+    os.mkdir(scratch, 0o700)
+    os.environ["TMPDIR"] = scratch
+    tempfile.tempdir = scratch
+    try:
+        data = json.dumps(work(*args)).encode()
+    except BaseException:
+        traceback.print_exc()
+        data = b"null"
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+    # Raw bytes, read by the reviewer with its own deadline; it never waits on a framed message.
+    view = memoryview(data)
+    while view:
+        view = view[os.write(send.fileno(), view):]
+    send.close()
+    # Done or failed: end the group, this process and anything a scanner left behind.
+    os.killpg(0, signal.SIGKILL)
 
 
 def _end_session(child):
@@ -435,26 +376,28 @@ def _end_session(child):
     except OSError:
         with contextlib.suppress(OSError):
             child.kill()
-        # The child may have started its session between the two calls; its ID is still held.
+        # The child may have made its group between the two calls; its ID is still held.
         with contextlib.suppress(OSError):
             os.killpg(child.pid, signal.SIGKILL)
 
 
-def _remove_later(scratch, group, deadline):
-    """Have a detached cleaner remove scratch once no live process of the group is left (it gives up
-    waiting after 30 s). Started through a shell that exits at once; it is waited for only until the
-    deadline, and a shell still starting then is reaped by a later subprocess call."""
-    try:
-        # A session of its own from the start, so a group kill of the review cannot reach the cleaner.
-        shell = subprocess.Popen(["sh", "-c", '"$@" &', "sh", sys.executable, "-I", "-c", CLEANER, scratch, str(group)],
-                                 start_new_session=True,
-                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except OSError:
-        # Nothing can wait for the group: removing now may race a dying scanner, which is the lesser leak.
-        shutil.rmtree(scratch, ignore_errors=True)
-        return
-    with contextlib.suppress(subprocess.TimeoutExpired):
-        shell.wait(max(0, deadline - time.monotonic()))
+def _reap_group(group, deadline):
+    """Reap what is left of a killed group (Linux, where this process is a subreaper for it)."""
+    while time.monotonic() < deadline:
+        try:
+            pid, _ = os.waitpid(-group, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if not pid:
+            time.sleep(0.01)
+
+
+def _subreaper():
+    """On Linux, adopt orphaned descendants, so a killed recovery's scanners are reaped here and do not
+    pile up as zombies under a PID 1 that does not reap."""
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
 
 
 def _rows(rows):
@@ -465,77 +408,80 @@ def _rows(rows):
         and isinstance(row.get("advisory_summary", ""), str) for row in rows)
 
 
-def _result(path):
-    """The recovery result, if whole, small and of the expected shape. A scanner in the session can
-    write to this directory, so the file is checked data: JSON, never pickle, a regular file only (no
-    link, FIFO or device), and read no further than RESULT_LIMIT."""
-    try:
-        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        return None
-    with os.fdopen(descriptor, "rb") as stream:
-        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
-            return None
-        data = stream.read(RESULT_LIMIT + 1)
+def _result(data):
+    """The recovery result, if small and of the expected shape: JSON, checked, never code."""
     if len(data) > RESULT_LIMIT:
         print(f"cursor-review: a scanner recovery result over {RESULT_LIMIT} bytes was not read", file=sys.stderr)
         return None
     value = json.loads(data)
-    if value is None:
-        return None
-    if (not isinstance(value, dict) or not isinstance(value.get("profile"), str)
-            or not _rows(value.get("findings")) or not _rows(value.get("baseline"))):
+    if (not isinstance(value, dict) or not isinstance(value.get("profile"), str) or not _rows(value.get("findings"))
+            or not (value.get("baseline") is None or _rows(value.get("baseline")))):
         return None
     return value
 
 
-def bounded(work, args, deadline):
-    """work(*args) in a spawned child process, or None if it has not finished by the absolute deadline.
+def _read(fd, deadline):
+    """Everything written to fd until it closes, or None at the deadline or past RESULT_LIMIT."""
+    os.set_blocking(fd, False)
+    chunks, size = [], 0
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+            return None
+        try:
+            chunk = os.read(fd, 65536)
+        except BlockingIOError:
+            continue
+        if not chunk:
+            return b"".join(chunks)
+        chunks.append(chunk)
+        size += len(chunk)
+        if size > RESULT_LIMIT:
+            return b"".join(chunks)
 
-    The parent only waits for the child to exit, until REAP_SECONDS before the deadline. The child ends
-    its own process group when it is done; a child still running at the cutoff has the group killed,
-    the scanners and Git commands it started included. The result is read from a JSON file the child
-    renamed into place.
+
+def bounded(work, args, deadline):
+    """work(*args) in a spawned child process, or None if it has not answered by the absolute deadline.
+
+    Only small arguments go to the child, and its result comes back as raw bytes the reviewer reads with
+    a deadline. At REAP_SECONDS before the deadline, a child still running has its process group (the
+    scanners and Git commands it started included) killed, and the reviewer reaps it.
     """
-    if deadline - REAP_SECONDS - time.monotonic() <= 0:
+    cutoff = deadline - REAP_SECONDS
+    if cutoff - time.monotonic() <= 0:
         return None
-    child = scratch = None
+    _subreaper()
+    child = receive = send = None
     try:
         context = multiprocessing.get_context("spawn")
-        scratch = tempfile.mkdtemp(prefix="review-recovery-")
-        with open(os.path.join(scratch, "args.pickle"), "wb") as stream:
-            pickle.dump(args, stream)
-        child = context.Process(target=_bounded_child, daemon=True,
-                                args=(work, scratch, os.getpid(), deadline))
+        receive, send = context.Pipe(duplex=False)
+        child = context.Process(target=_bounded_child, daemon=True, args=(send, work, args, cutoff))
         child.start()
-        child.join(max(0, deadline - REAP_SECONDS - time.monotonic()))
-        if child.exitcode is None:
-            _end_session(child)
-            # Bounded by the deadline itself, so reading a small file is all that follows it.
-            child.join(max(0, min(REAP_SECONDS, deadline - CLEANUP_SECONDS - time.monotonic())))
-        return _result(os.path.join(scratch, "result.json"))
+        send.close()
+        data = _read(receive.fileno(), cutoff)
+        return None if data is None else _result(data)
     except (OSError, ValueError, TypeError, pickle.PickleError, AttributeError, RecursionError, AssertionError):
         # AssertionError: multiprocessing refuses to start a child from a daemonic process.
         return None
     finally:
         # Also on an interrupt, even one that came while the child was starting.
-        started = child is not None and child.pid is not None
-        if started and child.exitcode is None:
-            _end_session(child)
-            # Reaped if possible, so the group the cleaner waits on can empty; never past the deadline.
-            child.join(max(0, deadline - CLEANUP_SECONDS - time.monotonic()))
-        if scratch is not None:
-            if started:
-                _remove_later(scratch, child.pid, deadline)
-            else:
-                shutil.rmtree(scratch, ignore_errors=True)
+        if child is not None and child.pid is not None:
+            if child.exitcode is None:
+                _end_session(child)
+            child.join(max(0, deadline - time.monotonic()))
+            if child.exitcode is not None:
+                _reap_group(child.pid, deadline)
+                shutil.rmtree(_scratch(child.pid), ignore_errors=True)
+        for end in (receive, send):
+            if end is not None:
+                end.close()
 
 
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
     """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence.
 
     Profiled local scans are compared first, each with one base scan while the deadline has time left.
-    Then recoveries, each in a child process ended at its limit (see bounded): a local head scan without
+    Then recoveries, each in one child process ended at its limit (see bounded): a local head scan without
     a profile has its head and base rescanned, within RECOVERY_SECONDS; then a head whose profile moved
     before its base scan (an advisory refresh in between) has only the head rescanned against that base
     scan, with what is left of the deadline. A recovery that does not finish, or loses a head
@@ -603,14 +549,17 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
     for tool, path, check, file, old_path, root, base_scan in sorted(recoveries, key=lambda r: r[6] is not None):
         # With the base scan done, the head rescan may use what is left of the review's budget.
         limit = deadline if base_scan else min(deadline, time.monotonic() + RECOVERY_SECONDS)
-        result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache, check["findings"],
-                                   base_scan), limit)
-        # Checked here too: the result file is data a process in the recovery session could rewrite.
+        result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache,
+                                   base_scan and base_scan["profile"]), limit)
+        # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
         if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
                               - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
             continue
+        baseline = base_scan["findings"] if result["baseline"] is None and base_scan else result["baseline"]
+        if baseline is None:
+            continue
         check["findings"], check["profile"] = result["findings"], result["profile"]
-        label(tool, file, check, result["baseline"])
+        label(tool, file, check, baseline)
 
 
 def label(tool, file, check, baseline):

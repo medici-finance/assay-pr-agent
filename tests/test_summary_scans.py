@@ -31,8 +31,8 @@ def _note_child():
 
 
 def _stall(*args, **kwargs):
-    """The slow step: record that it was reached and the child's temporary root, start a grandchild
-    process as a scanner would, and wait on it."""
+    """The slow step: record that it was reached and the child's temporary directory, start a
+    grandchild process as a scanner would, and wait on it."""
     marker = Path(os.environ["RECOVERY_PID_FILE"])
     marker.with_suffix(".tmp-root").write_text(tempfile.gettempdir())
     # Like a scanner, it keeps writing temporary files until it is killed.
@@ -68,18 +68,30 @@ def recover_with_slow_scan(*args):
         return scanners.recover(*args)
 
 
-def recover_quickly(head_root, head, base_root, base, tool, path, old_path, cache, findings, base_scan=None):
+def recover_quickly(*args):
     _note_child()
-    return {"findings": [*findings, dict(rule="PYSEC-2", line=None, message="other 2.0")], "profile": "snapshot",
+    return {"findings": [dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0"),
+                         dict(rule="PYSEC-2", line=None, message="other 2.0")], "profile": "snapshot",
             "baseline": [dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")]}
 
 
 def recover_and_fail(*args):
-    # Starts a scanner-like process, then fails: the session must still end.
+    # Starts a scanner-like process, then fails: the group must still end.
     marker = Path(os.environ["RECOVERY_PID_FILE"])
     grandchild = subprocess.Popen(["sleep", "30"])
     marker.with_suffix(".grandchild").write_text(str(grandchild.pid))
     raise RuntimeError("unexpected")
+
+
+def recover_and_stall_mid_transfer(*args):
+    # The first bytes of a large result arrive, the rest never does.
+    real = os.write
+    patch.object(scanners.os, "write", side_effect=lambda fd, data: real(fd, bytes(data[:16])) and time.sleep(30)).start()
+    return {"findings": [dict(rule="R", line=None, message="m" * 100)] * 1000, "profile": "p", "baseline": []}
+
+
+def recover_too_much(*args):
+    return {"findings": [dict(rule="R", line=None, message="m" * 1000)] * 4000, "profile": "p", "baseline": []}
 
 
 def not_running(pid):
@@ -99,6 +111,11 @@ def not_running(pid):
     return not state or state.startswith("Z")
 
 
+def zombie_children():
+    rows = subprocess.run(["ps", "-A", "-o", "ppid=,stat="], capture_output=True, text=True).stdout.splitlines()
+    return sum(1 for row in rows if row.split()[:1] == [str(os.getpid())] and row.split()[1].startswith("Z"))
+
+
 def eventually(condition, seconds=3):
     end = time.monotonic() + seconds
     while time.monotonic() < end:
@@ -106,18 +123,6 @@ def eventually(condition, seconds=3):
             return True
         time.sleep(0.05)
     return condition()
-
-
-def recover_then_stall_before_exit(*args):
-    # The result is written in time, then the child hangs instead of ending its session: the parent
-    # must kill it at the cutoff and still read the result, a large one made of many findings.
-    patch.object(scanners.os, "killpg", side_effect=lambda *a: time.sleep(30)).start()
-    many = [dict(rule="PYSEC-%d" % n, line=None, message="package%d 1.0.0" % n) for n in range(5000)]
-    return {"findings": list(args[8]) + many, "profile": "snapshot", "baseline": []}
-
-
-def recover_too_much(*args):
-    return {"findings": list(args[8]), "profile": "snapshot", "baseline": [], "padding": "x" * (20 * 1024 * 1024)}
 
 
 class SummaryScannerTests(unittest.TestCase):
@@ -1012,40 +1017,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual([checks["osv-scanner", path]["comparison"] for path in (first, "b/requirements.txt", second)],
                          ["complete", "unavailable", "unavailable"])
 
-    def test_a_slow_recovery_step_never_outlasts_the_deadline(self):
-        for work in (recover_with_slow_hashing, recover_with_slow_git_read, recover_with_slow_scan):
-            with self.subTest(step=work.__name__):
-                advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-                lint = dict(rule="DL3007", line=1, message="pin it")
-                # The recovery reaches the real lockfile in the child, where one step is slow.
-                unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
-                profiled = dict(scanners.completed("hadolint", DOCKER, "local", [dict(lint)]), profile="snapshot")
-                files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in (LOCK, DOCKER)]
-                marker = self.root / (work.__name__ + ".pid")
-                base = dict(scanners.completed("hadolint", DOCKER, "local", []), profile="snapshot")
-                deadline = time.monotonic() + 8
-                with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), \
-                        patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                        patch.object(scanners, "recover", work), \
-                        patch.object(scanners, "local", return_value=base):
-                    scanners.compare_base({("osv-scanner", LOCK): unprofiled, ("hadolint", DOCKER): profiled},
-                                          files, self.root, self.root, self.head, self.root, deadline, head=self.head)
-                # Returned before the deadline, with the child killed and reaped.
-                self.assertLessEqual(time.monotonic(), deadline)
-                self.assertTrue(marker.with_suffix(".grandchild").exists(), "the slow step was not reached in time")
-                self.assertTrue(not_running(int(marker.read_text())))
-                # The scanner-like grandchild died with the child's process group, and the child's
-                # temporary files were removed once it was dead.
-                grandchild = int(marker.with_suffix(".grandchild").read_text())
-                self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the recovery")
-                scratch = Path(marker.with_suffix(".tmp-root").read_text())
-                self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
-                self.assertEqual(unprofiled["comparison"], "unavailable")
-                self.assertEqual(unprofiled["findings"], [advisory])
-                self.assertNotIn("profile", unprofiled)
-                # The profiled file was compared first, untouched by the slow recovery.
-                self.assertEqual(profiled["comparison"], "complete")
-
     def test_no_recovery_when_the_base_scan_has_no_profile(self):
         head = dict(scanners.completed("osv-scanner",LOCK,"local",[dict(rule="PYSEC-1",line=None,message="x 1")]),
                     profile="snapshot")
@@ -1057,16 +1028,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   time.monotonic()+15, head=self.head)
         self.assertEqual(head["comparison"], "unavailable")
 
-    def test_a_recovery_that_cannot_start_leaves_the_findings(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
-        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners.tempfile, "mkdtemp", side_effect=OSError("no space left")):
-            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
-                                  self.root, time.monotonic() + 30, head=self.head)
-        self.assertEqual((unprofiled["comparison"], unprofiled["findings"]), ("unavailable", [advisory]))
-
     def test_no_recovery_without_a_reachable_profile(self):
         unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(rule="PYSEC-1", line=None, message="x 1")])
         file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
@@ -1076,65 +1037,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
                                   self.root / "empty-db", time.monotonic() + 30, head=self.head)
         self.assertEqual(unprofiled["comparison"], "unavailable")
-
-    def test_a_recovery_ends_itself_when_the_reviewer_dies(self):
-        # A real reviewer process runs the recovery and is SIGKILLed mid-way, so nothing in it cleans
-        # up: the child's watchdog must notice, end its session and have the scratch directory removed.
-        marker = self.root / "orphan.pid"
-        tests = Path(__file__).resolve().parent
-        script = ("import sys, time; sys.path[:0] = [sys.argv[1], sys.argv[2]]\n"
-                  "import test_summary_scans as t\n"
-                  "from pathlib import Path\n"
-                  "from cursor_pr import scanners\n"
-                  "if __name__ == '__main__':\n"
-                  "    root = Path(sys.argv[3])\n"
-                  "    scanners.bounded(t.recover_with_slow_scan, (root, sys.argv[4], root, sys.argv[4], 'osv-scanner',\n"
-                  "                     t.LOCK, t.LOCK, root / 'db', []), time.monotonic() + 60)\n")
-        runner = self.root / "reviewer.py"
-        runner.write_text(script)
-        reviewer = subprocess.Popen([sys.executable, str(runner), str(tests), str(tests.parent / "src"), str(self.root),
-                                     self.head], env=dict(os.environ, RECOVERY_PID_FILE=str(marker)))
-        self.addCleanup(lambda: reviewer.poll() is None and reviewer.kill())
-        self.assertTrue(eventually(lambda: marker.with_suffix(".grandchild").exists(), 20), "the recovery never started")
-        grandchild = int(marker.with_suffix(".grandchild").read_text())
-        scratch = Path(marker.with_suffix(".tmp-root").read_text())
-        reviewer.kill()
-        reviewer.wait()
-        self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the reviewer")
-        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory outlived the reviewer")
-
-    def test_an_interrupted_wait_still_ends_the_session(self):
-        marker = self.root / "interrupt.pid"
-        real_join = scanners.multiprocessing.context.SpawnProcess.join
-        calls = []
-
-        def join(process, timeout=None):
-            if not calls:
-                calls.append(1)
-                eventually(lambda: marker.with_suffix(".grandchild").exists(), 20)
-                raise KeyboardInterrupt
-            return real_join(process, timeout)
-
-        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), \
-                patch.object(scanners.multiprocessing.context.SpawnProcess, "join", join):
-            with self.assertRaises(KeyboardInterrupt):
-                scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head, "osv-scanner",
-                                 LOCK, LOCK, self.root / "db", []), time.monotonic() + 60)
-        grandchild = int(marker.with_suffix(".grandchild").read_text())
-        self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the interrupt")
-        self.assertTrue(eventually(lambda: not_running(int(marker.read_text()))), "the child outlived the interrupt")
-        scratch = Path(marker.with_suffix(".tmp-root").read_text())
-        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
-
-    def test_a_given_base_scan_means_only_the_head_is_rescanned(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        moved = dict(scanners.completed("osv-scanner", LOCK, "local", [advisory]), profile="snapshot3")
-        base_scan = dict(scanners.completed("osv-scanner", LOCK, "local", [advisory]), profile="snapshot2")
-        with patch.object(scanners, "local", side_effect=[moved]) as scan:
-            result = scanners.recover(self.root, self.head, self.root, self.head, "osv-scanner", LOCK, LOCK,
-                                      self.root, [advisory], base_scan)
-        self.assertIsNone(result)
-        self.assertEqual(scan.call_count, 1)
 
     def test_scanners_keep_temporary_files_in_the_scan_directory(self):
         binary = self.root / "bin" / "hadolint"
@@ -1148,75 +1050,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         tmpdir, home = result["findings"][0]["message"].split(" ")
         self.assertEqual(tmpdir, home)
 
-    def test_a_large_finding_list_does_not_delay_the_start(self):
-        # Under spawn, start() writes the process arguments into a pipe the child reads only after its
-        # imports; a large argument would block the parent there, before any deadline applies.
-        many = [dict(rule="PYSEC-%d" % n, line=None, message="package%d 1.0.0 " % n + "x" * 200) for n in range(2000)]
-        unprofiled = scanners.completed("osv-scanner", LOCK, "local", many)
-        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        real_start = scanners.multiprocessing.context.SpawnProcess.start
-        sizes = []
-
-        def start(process):
-            sizes.append(len(pickle.dumps(process._args)))
-            return real_start(process)
-
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "recover", recover_quickly), \
-                patch.object(scanners.multiprocessing.context.SpawnProcess, "start", start):
-            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
-                                  self.root, time.monotonic() + 30, head=self.head)
-        self.assertEqual(unprofiled["comparison"], "complete")
-        self.assertLess(max(sizes), 4096)
-
-    def test_a_large_result_is_read_after_a_kill_at_the_cutoff(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
-        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        deadline = time.monotonic() + 5
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "recover", recover_then_stall_before_exit):
-            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
-                                  self.root, deadline, head=self.head)
-        self.assertLessEqual(time.monotonic(), deadline)
-        self.assertEqual(unprofiled["comparison"], "complete")
-        self.assertEqual(len(unprofiled["findings"]), 5001)
-
-    def test_an_oversized_result_is_not_read(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
-        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        deadline = time.monotonic() + 10
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "recover", recover_too_much):
-            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
-                                  self.root, deadline, head=self.head)
-        self.assertLessEqual(time.monotonic(), deadline)
-        self.assertEqual((unprofiled["comparison"], unprofiled["findings"]), ("unavailable", [advisory]))
-
-    def test_a_recovery_reuses_a_base_scan_of_the_same_snapshot(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        again = dict(scanners.completed("osv-scanner", LOCK, "local", [advisory]), profile="snapshot2")
-        base_scan = dict(scanners.completed("osv-scanner", LOCK, "local", [advisory]), profile="snapshot2")
-        with patch.object(scanners, "local", side_effect=[again]) as scan:
-            result = scanners.recover(self.root, self.head, self.root, self.head, "osv-scanner", LOCK, LOCK,
-                                      self.root, [advisory], base_scan)
-        self.assertEqual(scan.call_count, 1)
-        self.assertEqual(result["baseline"], [advisory])
-
-    def test_a_head_only_recovery_may_use_the_rest_of_the_budget(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        head = dict(scanners.completed("osv-scanner", LOCK, "local", [advisory]), profile="snapshot1")
-        base_scan = dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot2")
-        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        deadline = time.monotonic() + 120
-        with patch.object(scanners, "local", return_value=base_scan), \
-                patch.object(scanners, "bounded", return_value=None) as run:
-            scanners.compare_base({("osv-scanner", LOCK): head}, [file], self.root, self.root, self.head,
-                                  self.root, deadline, head=self.head)
-        self.assertEqual(run.call_args.args[2], deadline)
-        self.assertIs(run.call_args.args[1][-1], base_scan)
-
     def test_no_reachability_probe_after_the_deadline(self):
         unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(rule="PYSEC-1", line=None, message="x 1")])
         file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
@@ -1224,15 +1057,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
                                   self.root, time.monotonic() - 1, head=self.head)
         self.assertEqual(unprofiled["comparison"], "unavailable")
-
-    def test_a_forged_result_is_data_never_code(self):
-        scratch = self.root / "forged"
-        scratch.mkdir()
-        (scratch / "result.json").write_text(json.dumps({"profile": "p", "findings": [{"rule": 1}], "baseline": []}))
-        self.assertIsNone(scanners._result(str(scratch / "result.json")))
-        (scratch / "result.json").write_text("cos\nsystem\n(S'true'\ntR.")
-        with self.assertRaises(ValueError):
-            scanners._result(str(scratch / "result.json"))
 
     def test_capped_recoveries_run_before_head_only_ones(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
@@ -1258,42 +1082,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   self.root, time.monotonic() + 30)
         self.assertEqual(unprofiled["comparison"], "unavailable")
 
-    def test_a_failing_recovery_still_ends_its_session(self):
-        marker = self.root / "fail.pid"
-        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
-            self.assertIsNone(scanners.bounded(recover_and_fail, (), time.monotonic() + 20))
-        grandchild = int(marker.with_suffix(".grandchild").read_text())
-        self.assertTrue(eventually(lambda: not_running(grandchild)), "a failed recovery left its scanner running")
-
-    def test_a_result_must_be_a_small_regular_file_of_the_expected_shape(self):
-        scratch = self.root / "forged"
-        scratch.mkdir()
-        result = scratch / "result.json"
-        os.mkfifo(result)
-        started = time.monotonic()
-        self.assertIsNone(scanners._result(str(result)))  # No writer: a plain open would block.
-        self.assertLess(time.monotonic() - started, 1)
-        result.unlink()
-        result.symlink_to("/dev/zero")
-        with self.assertRaises(OSError):
-            scanners._result(str(result))
-        result.unlink()
-        row = dict(rule="R", message="m", line=None)
-        for rows, ok in (([row], True), ([dict(row, change="also reported on base")], False),
-                         ([dict(rule="R", message="m")], False), ([dict(row, line="1")], False)):
-            result.write_text(json.dumps({"profile": "p", "findings": rows, "baseline": []}))
-            self.assertEqual(scanners._result(str(result)) is not None, ok, rows)
-
-    def test_rows_scanners_produce_pass_the_result_check(self):
-        osv = {"results": [{"source": {"path": "./x"}, "packages": [{"package": {"name": "a", "version": "1"},
-               "vulnerabilities": [{"id": "PYSEC-1", "summary": "A flaw"}, {"id": "PYSEC-2"}]}]}]}
-        hadolint = [dict(file="./Dockerfile", code="DL3007", message="pin it", line=1)]
-        rows = [*scanners.native_report("osv-scanner", osv)["./x"],
-                *scanners.native_report("hadolint", hadolint)["./Dockerfile"]]
-        result = self.root / "result.json"
-        result.write_text(json.dumps({"profile": "p", "findings": rows, "baseline": rows}))
-        self.assertIsNotNone(scanners._result(str(result)))
-
     def test_a_result_that_drops_a_head_finding_is_not_used(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
         unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
@@ -1304,39 +1092,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
                                   self.root, time.monotonic() + 30, head=self.head)
         self.assertEqual((unprofiled["comparison"], unprofiled["findings"]), ("unavailable", [advisory]))
-
-    def test_a_refused_child_start_leaves_the_baseline_unavailable(self):
-        with patch.object(scanners.multiprocessing.context.SpawnProcess, "start",
-                          side_effect=AssertionError("daemonic processes are not allowed to have children")):
-            self.assertIsNone(scanners.bounded(recover_quickly, (), time.monotonic() + 30))
-
-    def test_a_fast_recovery_restores_the_comparison(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
-        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "recover", recover_quickly), \
-                patch.object(scanners, "local", side_effect=AssertionError("the parent never scans")):
-            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
-                                  self.root, time.monotonic() + 30, head=self.head)
-        self.assertEqual(unprofiled["comparison"], "complete")
-        self.assertEqual(unprofiled["profile"], "snapshot")
-        self.assertEqual([(r["rule"], r["change"]) for r in unprofiled["findings"]],
-                         [("PYSEC-1", "also reported on base"), ("PYSEC-2", "introduced")])
-
-    def test_a_recovery_keeps_every_head_occurrence_on_one_snapshot(self):
-        def lint(line):
-            return dict(rule="DL3008", line=line, message="pin versions")
-        head = [lint(1), lint(3)]
-        fewer = dict(scanners.completed("hadolint", DOCKER, "local", [lint(1)]), profile="p1")
-        same = dict(scanners.completed("hadolint", DOCKER, "local", head), profile="p1")
-        moved = dict(scanners.completed("hadolint", DOCKER, "local", []), profile="p2")
-        base = dict(scanners.completed("hadolint", DOCKER, "local", [lint(1)]), profile="p1")
-        args = (self.root, self.head, self.root, self.head, "hadolint", DOCKER, DOCKER, self.root, head)
-        for scans, expected in (([fewer], None), ([same, moved], None),
-                                ([same, base], {"findings": head, "profile": "p1", "baseline": [lint(1)]})):
-            with patch.object(scanners, "local", side_effect=scans):
-                self.assertEqual(scanners.recover(*args), expected)
 
     def test_a_review_passes_its_head_to_the_comparison(self):
         file = source.File(DOCKER, "@@ -1 +1 @@\n-FROM ubuntu:22.04\n+FROM ubuntu:latest\n", "modified")
@@ -1351,6 +1106,203 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             "--repo", str(self.root), "--cache-dir", str(self.root/"cache"), "--max-input-tokens", "6000"])
         cli.run_request(args)
         self.assertEqual(compare.call_args.kwargs["head"], self.head)
+
+    def _unprofiled(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        return advisory, scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
+
+    def _lockfile(self):
+        return source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+
+    def test_a_slow_recovery_step_never_outlasts_the_deadline(self):
+        for work in (recover_with_slow_hashing, recover_with_slow_git_read, recover_with_slow_scan):
+            with self.subTest(step=work.__name__):
+                advisory, unprofiled = self._unprofiled()
+                lint = dict(rule="DL3007", line=1, message="pin it")
+                profiled = dict(scanners.completed("hadolint", DOCKER, "local", [dict(lint)]), profile="snapshot")
+                files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in (LOCK, DOCKER)]
+                marker = self.root / (work.__name__ + ".pid")
+                base = dict(scanners.completed("hadolint", DOCKER, "local", []), profile="snapshot")
+                deadline = time.monotonic() + 8
+                with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), \
+                        patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                        patch.object(scanners, "recover", work), \
+                        patch.object(scanners, "local", return_value=base):
+                    scanners.compare_base({("osv-scanner", LOCK): unprofiled, ("hadolint", DOCKER): profiled},
+                                          files, self.root, self.root, self.head, self.root, deadline, head=self.head)
+                self.assertLessEqual(time.monotonic(), deadline)
+                self.assertTrue(marker.with_suffix(".grandchild").exists(), "the slow step was not reached in time")
+                self.assertTrue(not_running(int(marker.read_text())))
+                grandchild = int(marker.with_suffix(".grandchild").read_text())
+                self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the recovery")
+                scratch = Path(marker.with_suffix(".tmp-root").read_text())
+                self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
+                self.assertEqual((unprofiled["comparison"], unprofiled["findings"]), ("unavailable", [advisory]))
+                self.assertNotIn("profile", unprofiled)
+                self.assertEqual(profiled["comparison"], "complete")
+
+    def test_repeated_recoveries_leave_no_processes_behind(self):
+        marker = self.root / "repeat.pid"
+        before = zombie_children()
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
+            for _ in range(4):
+                self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
+                                  "osv-scanner", LOCK, LOCK, self.root / "db"), time.monotonic() + 3))
+                self.assertTrue(eventually(lambda: not_running(int(marker.with_suffix(".grandchild").read_text()))))
+        self.assertEqual(scanners.multiprocessing.active_children(), [])
+        self.assertEqual(zombie_children(), before)
+
+    def test_a_recovery_ends_itself_when_the_reviewer_dies(self):
+        # A real reviewer process runs the recovery and is SIGKILLed mid-way: the child's own timer ends
+        # its group at the limit and removes its directory.
+        marker = self.root / "orphan.pid"
+        tests = Path(__file__).resolve().parent
+        script = ("import sys, time; sys.path[:0] = [sys.argv[1], sys.argv[2]]\n"
+                  "import test_summary_scans as t\n"
+                  "from pathlib import Path\n"
+                  "from cursor_pr import scanners\n"
+                  "if __name__ == '__main__':\n"
+                  "    root = Path(sys.argv[3])\n"
+                  "    scanners.bounded(t.recover_with_slow_scan, (root, sys.argv[4], root, sys.argv[4], 'osv-scanner',\n"
+                  "                     t.LOCK, t.LOCK, root / 'db'), time.monotonic() + 5)\n")
+        runner = self.root / "reviewer.py"
+        runner.write_text(script)
+        reviewer = subprocess.Popen([sys.executable, str(runner), str(tests), str(tests.parent / "src"), str(self.root),
+                                     self.head], env=dict(os.environ, RECOVERY_PID_FILE=str(marker)))
+        self.addCleanup(lambda: reviewer.poll() is None and reviewer.kill())
+        self.assertTrue(eventually(lambda: marker.with_suffix(".grandchild").exists(), 4), "the recovery never started")
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        scratch = Path(marker.with_suffix(".tmp-root").read_text())
+        reviewer.kill()
+        reviewer.wait()
+        self.assertTrue(eventually(lambda: not_running(grandchild), 8), "the grandchild outlived its limit")
+        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory outlived the recovery")
+
+    def test_an_interrupted_wait_still_ends_the_group(self):
+        marker = self.root / "interrupt.pid"
+        real = scanners._read
+
+        def read(fd, deadline):
+            eventually(lambda: marker.with_suffix(".grandchild").exists(), 20)
+            raise KeyboardInterrupt
+
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), patch.object(scanners, "_read", read):
+            with self.assertRaises(KeyboardInterrupt):
+                scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head, "osv-scanner",
+                                 LOCK, LOCK, self.root / "db"), time.monotonic() + 60)
+        self.assertIs(scanners._read, real)
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the interrupt")
+        self.assertTrue(not_running(int(marker.read_text())), "the child outlived the interrupt")
+        scratch = Path(marker.with_suffix(".tmp-root").read_text())
+        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
+
+    def test_a_failing_recovery_still_ends_its_group(self):
+        marker = self.root / "fail.pid"
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
+            self.assertIsNone(scanners.bounded(recover_and_fail, (), time.monotonic() + 20))
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        self.assertTrue(eventually(lambda: not_running(grandchild)), "a failed recovery left its scanner running")
+
+    def test_a_result_stalled_mid_transfer_cannot_hold_the_review(self):
+        deadline = time.monotonic() + 4
+        self.assertIsNone(scanners.bounded(recover_and_stall_mid_transfer, (), deadline))
+        self.assertLessEqual(time.monotonic(), deadline)
+
+    def test_an_oversized_result_is_not_read(self):
+        deadline = time.monotonic() + 10
+        self.assertIsNone(scanners.bounded(recover_too_much, (), deadline))
+        self.assertLessEqual(time.monotonic(), deadline)
+
+    def test_only_small_arguments_cross_to_the_child(self):
+        real_start = scanners.multiprocessing.context.SpawnProcess.start
+        sizes = []
+
+        def start(process):
+            sizes.append(len(pickle.dumps(process._args[1:])))
+            return real_start(process)
+
+        many = [dict(rule="PYSEC-%d" % n, line=None, message="x" * 200) for n in range(2000)]
+        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                patch.object(scanners, "recover", recover_quickly), \
+                patch.object(scanners.multiprocessing.context.SpawnProcess, "start", start):
+            check = scanners.completed("osv-scanner", LOCK, "local", many)
+            scanners.compare_base({("osv-scanner", LOCK): check}, [self._lockfile()], self.root, self.root,
+                                  self.head, self.root, time.monotonic() + 30, head=self.head)
+        self.assertLess(max(sizes), 4096)
+
+    def test_the_reviewer_writes_nothing_before_the_recovery_starts(self):
+        # All handoff setup is in the child: the reviewer makes no directory and writes no file for it.
+        with patch.object(scanners.tempfile, "mkdtemp", side_effect=AssertionError("setup in the reviewer")), \
+                patch.object(scanners.pickle, "dump", side_effect=AssertionError("setup in the reviewer")):
+            result = scanners.bounded(recover_quickly, (), time.monotonic() + 30)
+        self.assertEqual(result["profile"], "snapshot")
+
+    def test_a_fast_recovery_restores_the_comparison(self):
+        advisory, unprofiled = self._unprofiled()
+        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                patch.object(scanners, "recover", recover_quickly), \
+                patch.object(scanners, "local", side_effect=AssertionError("the reviewer never scans")):
+            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
+                                  self.head, self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual(unprofiled["comparison"], "complete")
+        self.assertEqual(unprofiled["profile"], "snapshot")
+        self.assertEqual([(r["rule"], r["change"]) for r in unprofiled["findings"]],
+                         [("PYSEC-1", "also reported on base"), ("PYSEC-2", "introduced")])
+
+    def test_a_recovery_rescans_the_base_unless_the_saved_one_matches(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        head = dict(scanners.completed("osv-scanner", LOCK, "local", [advisory]), profile="snapshot3")
+        base = dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot3")
+        args = (self.root, self.head, self.root, self.head, "osv-scanner", LOCK, LOCK, self.root)
+        with patch.object(scanners, "local", side_effect=[head]) as scan:
+            self.assertEqual(scanners.recover(*args, "snapshot3")["baseline"], None)
+        self.assertEqual(scan.call_count, 1)
+        # The saved base scan is of an older snapshot: both revisions are scanned again.
+        with patch.object(scanners, "local", side_effect=[head, base]) as scan:
+            self.assertEqual(scanners.recover(*args, "snapshot2")["baseline"], [])
+        self.assertEqual(scan.call_count, 2)
+        with patch.object(scanners, "local", side_effect=[head, dict(base, profile="snapshot4")]):
+            self.assertIsNone(scanners.recover(*args, "snapshot2"))
+
+    def test_a_head_only_recovery_uses_the_saved_base_and_the_rest_of_the_budget(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        head = dict(scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)]), profile="snapshot1")
+        base_scan = dict(scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)]), profile="snapshot2")
+        deadline = time.monotonic() + 120
+        rescan = {"findings": [dict(advisory)], "profile": "snapshot2", "baseline": None}
+        with patch.object(scanners, "local", return_value=base_scan), \
+                patch.object(scanners, "bounded", return_value=rescan) as run:
+            scanners.compare_base({("osv-scanner", LOCK): head}, [self._lockfile()], self.root, self.root, self.head,
+                                  self.root, deadline, head=self.head)
+        self.assertEqual(run.call_args.args[2], deadline)
+        self.assertEqual(run.call_args.args[1][-1], "snapshot2")
+        self.assertEqual((head["comparison"], head["findings"][0]["change"]), ("complete", "also reported on base"))
+
+    def test_a_result_is_checked_data(self):
+        row = dict(rule="R", message="m", line=None)
+        for value, ok in (({"profile": "p", "findings": [row], "baseline": None}, True),
+                          ({"profile": "p", "findings": [row], "baseline": [row]}, True),
+                          ({"profile": "p", "findings": [dict(row, change="introduced")], "baseline": None}, False),
+                          ({"profile": "p", "findings": [dict(rule="R", message="m")], "baseline": None}, False),
+                          ({"profile": "p", "findings": [dict(row, line="1")], "baseline": None}, False),
+                          (None, False)):
+            self.assertEqual(scanners._result(json.dumps(value).encode()) is not None, ok, value)
+        with self.assertRaises(ValueError):
+            scanners._result(b"cos\nsystem\n(S'true'\ntR.")
+
+    def test_rows_scanners_produce_pass_the_result_check(self):
+        osv = {"results": [{"source": {"path": "./x"}, "packages": [{"package": {"name": "a", "version": "1"},
+               "vulnerabilities": [{"id": "PYSEC-1", "summary": "A flaw"}, {"id": "PYSEC-2"}]}]}]}
+        hadolint = [dict(file="./Dockerfile", code="DL3007", message="pin it", line=1)]
+        rows = [*scanners.native_report("osv-scanner", osv)["./x"],
+                *scanners.native_report("hadolint", hadolint)["./Dockerfile"]]
+        self.assertIsNotNone(scanners._result(json.dumps({"profile": "p", "findings": rows, "baseline": rows}).encode()))
+
+    def test_a_refused_child_start_leaves_the_baseline_unavailable(self):
+        with patch.object(scanners.multiprocessing.context.SpawnProcess, "start",
+                          side_effect=AssertionError("daemonic processes are not allowed to have children")):
+            self.assertIsNone(scanners.bounded(recover_quickly, (), time.monotonic() + 30))
 
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
