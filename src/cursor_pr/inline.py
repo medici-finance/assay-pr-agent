@@ -54,7 +54,9 @@ def comments(value, *, withheld=()):
     rows, seen, placed, left = [], set(), set(), 0
     for f in sorted(value["findings"], key=severity.rank):
         line = f["line"]
-        if not (safe_path(f["path"]) and type(line) is int and line > 0 and isinstance(f["title"], str) and f["title"].strip()
+        # An F1 finding whose path the forge cannot represent is reported only in the summary.
+        if not (f.get("anchored", True) and safe_path(f["path"]) and type(line) is int and line > 0
+                and isinstance(f["title"], str) and f["title"].strip()
                 and isinstance(f["message"], str) and f["message"].strip()):
             left += 1
             continue
