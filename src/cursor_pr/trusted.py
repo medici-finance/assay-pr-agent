@@ -32,8 +32,9 @@ FILE = "REVIEW_TRUSTED_FILE"
 # package has no such file beside it, and the current directory, which may be a reviewed checkout,
 # is never read.
 DEFAULT_FILE = Path(__file__).resolve().parents[2] / ".env"
-# A DNS name with at least one dot, so a bare forge name from an older list cannot pass for a host.
-HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+# A DNS name, lowercase. A single label (an internal GitLab called `git`, say) is allowed, except the
+# bare forge names an older list used, which parse() refuses with its own message.
+HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
 ENTRY = re.compile(rf"({HOST}):([A-Za-z0-9][A-Za-z0-9._-]{{0,254}}):([1-9][0-9]{{0,18}})")
 ASSIGNMENT = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)")
 # A .env larger than this is not a list someone keeps by hand.

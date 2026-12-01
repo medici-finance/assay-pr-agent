@@ -19,12 +19,13 @@ For a pull request the admission covers only the head it was given for, and the 
 printed: act on that commit only. That head is
   - the commit named in `/admit <full 40-character commit ID>`, or
   - the commit GitHub recorded for an `/admit` review, or
-  - for a plain `/admit` comment, the head GitHub's own records show on the pull request when the
-    comment was posted: the commit of the last force-push before it, or else a pull_request
-    workflow run GitHub started for the commit on this pull request's branch after the last of the
-    pull request's opening, reopening, head-branch restore and force-push, and before the comment.
-    Commit dates are never used: whoever makes a commit sets them. When no such record exists, the
-    admission is refused and the output says how to give one that binds.
+  - for a plain `/admit` comment, the commit a force-push before it left as the head, when no other
+    force-push came between. That is the only record GitHub keeps, per pull request and in its own
+    time, of which commit was the head at a given moment: an ordinary push records no event, and
+    commit dates are set by whoever makes the commit. Otherwise the plain `/admit` is refused, and
+    the output says to post `/admit <full 40-character commit ID>` or to submit `/admit` as a
+    review, which GitHub records against the head it was made on. A reopening or a deleted or
+    restored head branch after that force-push voids it.
 Every comment, review and event is read, page by page. The item's code is never fetched, built or
 run: every fact comes from GitHub's metadata through the gh CLI, with whatever account the caller
 has set for it.
@@ -87,7 +88,7 @@ CONNECTION = """query($owner: String!, $name: String!, $number: Int!, $endCursor
 }"""
 # One row per comment or review: who, when, what, and whether it was ever edited.
 ROW = ("{id: .author.databaseId, type: .author.__typename, at: .createdAt, edited: .lastEditedAt, "
-       "body: .body, commit: .commit.oid}")
+       "body: .body, commit: .commit.oid, state: .state}")
 USAGE = "usage: trusted.py check <host:login|host:id:N> | trusted.py item <owner/repo#N>"
 
 
@@ -114,7 +115,9 @@ def trusted_list():
 
 def gh(args, what):
     try:
-        result = subprocess.run(["gh", *args], capture_output=True, text=True, timeout=120)
+        # Pinned to github.com, whatever GH_HOST says: the IDs compared are github.com IDs.
+        result = subprocess.run(["gh", args[0], "--hostname", HOST, *args[1:]], capture_output=True, text=True,
+                                timeout=120)
     except (OSError, subprocess.TimeoutExpired) as err:
         raise Undecided(f"gh could not be run ({type(err).__name__})") from None
     if result.returncode != 0:
@@ -188,15 +191,13 @@ def comments(owner, name, number, field):
 
 
 def reviews(owner, name, number):
-    return connection(owner, name, number, "pullRequest", "reviews",
-                      "body createdAt lastEditedAt commit { oid }", "the reviews")
+    # Submitted reviews only: not a draft nobody else can see, nor one that was dismissed.
+    return [row for row in connection(owner, name, number, "pullRequest", "reviews",
+                                      "body createdAt: submittedAt lastEditedAt state commit { oid }", "the reviews")
+            if row.get("state") in ("COMMENTED", "APPROVED", "CHANGES_REQUESTED")]
 
 
-def head_runs(repo, head):
-    """When GitHub started workflow runs for the commit: its record of when the commit was pushed."""
-    return rows(["api", "--paginate", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100", "--jq",
-                 ".workflow_runs[] | {event: .event, branch: .head_branch, "
-                 "repository: .head_repository.full_name, at: .created_at}"], "the workflow runs")
+
 
 
 def admits(row, ids, after):
@@ -251,12 +252,13 @@ def item(entries, address):
         if command and row.get("commit") == head and command[1] in (None, head):
             return True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}"
     plain = [instant(row["at"]) for row, command in commands if command[1] is None]
-    if plain and head_at_any(repo, node, timeline, head, plain):
-        return True, (f"{address}: a trusted person admitted the pull request by {login} while this was "
-                      f"its head{at(head)}")
+    if plain and forced_head_at_any(timeline, head, plain):
+        return True, (f"{address}: a trusted person admitted the pull request by {login} while a force-push "
+                      f"had made this its head{at(head)}")
     if plain:
-        return False, (f"{address}: GitHub has no record that {head} was the head when /admit was posted; "
-                       f"the pull request by {login} is not admitted. Post `/admit {head}` or an /admit review")
+        return False, (f"{address}: GitHub keeps no record of which commit was the head when /admit was "
+                       f"posted; the pull request by {login} is not admitted. Post `/admit {head}` or submit "
+                       "/admit as a review")
     if commands:
         return False, (f"{address}: /admit after the last change names another commit than the head {head}; "
                        f"the pull request by {login} is not admitted")
@@ -264,31 +266,19 @@ def item(entries, address):
                    "has posted /admit since its last change")
 
 
-def head_at_any(repo, node, timeline, head, times):
-    """Whether GitHub's records show `head` as the pull request's head at one of these times.
+def forced_head_at_any(timeline, head, times):
+    """Whether, at one of these times, the last force-push before it had left `head` as the head.
 
-    The record is the last force-push before the time, when it left this head, or else a
-    pull_request workflow run for the head on the pull request's own branch, started after the last
-    opening, reopening, head-branch restore or force-push before the time, and before the time. A
-    run started earlier, even on the same branch, may belong to another pull request or to a head
-    the branch was moved away from, so it says nothing about this pull request at that time."""
+    A reopening or a deleted or restored head branch between that force-push and the time may have
+    moved the head without a force-push of its own, so it voids the record."""
     forced = sorted((instant(e["createdAt"]), (e.get("afterCommit") or {}).get("oid"))
                     for e in timeline if e.get("__typename") == "HeadRefForcePushedEvent")
-    resets = [instant(node.get("createdAt"))] + [instant(e["createdAt"]) for e in timeline if e.get("__typename") in
-                                                 ("ReopenedEvent", "HeadRefRestoredEvent", "HeadRefDeletedEvent")]
-    runs = None
-    branch = node.get("headRefName")
-    source = (node.get("headRepository") or {}).get("nameWithOwner")
+    resets = [instant(e["createdAt"]) for e in timeline
+              if e.get("__typename") in ("ReopenedEvent", "HeadRefDeletedEvent", "HeadRefRestoredEvent")]
     for moment in times:
         before = [event for event in forced if event[0] < moment]
-        if before and before[-1][1] == head:
-            return True
-        floor = max([t for t in resets if t < moment] + [event[0] for event in before])
-        if runs is None:
-            runs = head_runs(repo, head)
-        if any(floor < instant(r["at"]) < moment for r in runs
-               if r.get("event") in ("pull_request", "pull_request_target")
-               and source and r.get("repository") == source and r.get("branch") == branch):
+        if (before and before[-1][1] == head
+                and not any(before[-1][0] <= reset < moment for reset in resets)):
             return True
     return False
 
@@ -302,6 +292,9 @@ def main(argv):
         allowed, why = (check if argv[1] == "check" else item)(entries, argv[2])
     except (trusted.TrustError, Undecided, ValueError) as err:
         print(f"trusted: {err}", file=sys.stderr)
+        return 2
+    except Exception as err:  # noqa: BLE001  An answer GitHub gave in an unexpected shape decides nothing.
+        print(f"trusted: could not decide ({type(err).__name__})", file=sys.stderr)
         return 2
     print(("trusted: " if allowed else "not trusted: ") + why)
     return 0 if allowed else 1

@@ -51,7 +51,7 @@ class TrustedListTests(unittest.TestCase):
             trusted.Submitter("github.com", "octo-cat", 583231), trusted.Submitter("gitlab.example.com", "j.doe_2", 12)})
         for value in ("github.com:secret-login", "github.com:secret-login:0", "github.com:secret-login:-1",
                       "github.com:secret-login:12x", "github.com::1", "github.com:secret-login:1,",
-                      "github.com:secret login:1", f"github.com:secret-login:{2**63}", "localhost:secret-login:1",
+                      "github.com:secret login:1", f"github.com:secret-login:{2**63}", "gitlab_corp:secret-login:1",
                       "github.com:secret-login:1;gitlab.com:a:2", "GitHub.com:secret-login:1",
                       "github.com:8443:secret-login:1", "-github.com:secret-login:1"):
             with self.subTest(value=value), self.assertRaises(trusted.TrustError) as caught:
@@ -63,6 +63,8 @@ class TrustedListTests(unittest.TestCase):
                 trusted.parse(value)
         with self.assertRaisesRegex(trusted.TrustError, "more than once"):
             trusted.parse("github.com:a:1,github.com:b:1")
+        # A single-label host, such as an internal GitLab, is a host like any other.
+        self.assertEqual(trusted.parse("git:a:1"), {trusted.Submitter("git", "a", 1)})
         # The same number on two hosts is two accounts.
         self.assertEqual(len(trusted.parse("gitlab.com:a:1,gitlab.example.com:a:1")), 2)
 
@@ -180,8 +182,9 @@ class TrustedListTests(unittest.TestCase):
         # The image takes only what .dockerignore lets in; .env is not among it.
         self.assertNotIn("!.env", (ROOT / ".dockerignore").read_text())
         example = (ROOT / ".env.example").read_text()
-        value = trusted.dotenv_value(example)
-        self.assertTrue(trusted.parse(value))
+        # The placeholders do not parse, so a copy left unedited trusts nobody, not a stranger's ID.
+        with self.assertRaises(trusted.TrustError):
+            trusted.parse(trusted.dotenv_value(example))
 
 
 class DeploymentTests(unittest.TestCase):
@@ -294,7 +297,7 @@ class TrustedScriptTests(unittest.TestCase):
     def gh(self, argv, **options):
         self.calls.append(argv)
         joined = " ".join(argv)
-        kind = ("user" if argv[2].startswith("users/") else "runs" if "actions/runs" in joined
+        kind = ("user" if argv[4].startswith("users/") else "runs" if "actions/runs" in joined
                 else "events" if "timelineItems" in joined else "comments" if "comments(first" in joined
                 else "reviews" if "reviews(first" in joined else "meta")
         if self.failing == kind:
@@ -334,7 +337,7 @@ class TrustedScriptTests(unittest.TestCase):
             with self.subTest(login=login, answer=answer):
                 self.calls, self.answers["user"] = [], answer
                 self.assertEqual(self.run_script("check", f"github.com:{login}")[0], code)
-                self.assertEqual(self.calls, [["gh", "api", f"users/{login}", "--jq", ".id"]])
+                self.assertEqual(self.calls, [["gh", "api", "--hostname", "github.com", f"users/{login}", "--jq", ".id"]])
         self.answers["user"] = "not a number\n"
         self.assertEqual(self.run_script("check", "github.com:maintainer")[0], 2)
         self.failing = "user"
@@ -367,7 +370,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertEqual(code, 0, output)
         self.assertIn(f"is trusted; act only on head {HEAD}", output)
         self.assertEqual(len(self.calls), 1)
-        self.assertEqual(self.calls[0][:3], ["gh", "api", "graphql"])
+        self.assertEqual(self.calls[0][:5], ["gh", "api", "--hostname", "github.com", "graphql"])
         # Owner and name are strings even when they look like numbers or booleans to gh -F.
         self.assertEqual(self.calls[0][self.calls[0].index("owner=acme") - 1], "-f")
         self.assertEqual(self.calls[0][self.calls[0].index("name=api") - 1], "-f")
@@ -421,54 +424,60 @@ class TrustedScriptTests(unittest.TestCase):
     def test_an_admit_review_binds_to_the_commit_github_recorded_for_it(self):
         for commit, code in ((HEAD, 0), ("d" * 40, 1)):
             with self.subTest(commit=commit):
-                self.answers["reviews"] = [self.comment(self.LATE) | dict(commit=commit)]
+                self.answers["reviews"] = [self.comment(self.LATE) | dict(commit=commit, state="COMMENTED")]
                 self.assertEqual(self.item()[0], code)
-        for review in (self.comment(self.LATE, "LGTM") | dict(commit=HEAD),
-                       self.comment(self.LATE, edited=self.LATE) | dict(commit=HEAD),
-                       self.comment(self.LATE, kind="Bot") | dict(commit=HEAD)):
+        for review in (self.comment(self.LATE, "LGTM") | dict(commit=HEAD, state="APPROVED"),
+                       self.comment(self.LATE) | dict(commit=HEAD, state="PENDING"),
+                       self.comment(self.LATE) | dict(commit=HEAD, state="DISMISSED"),
+                       self.comment(self.LATE, edited=self.LATE) | dict(commit=HEAD, state="COMMENTED"),
+                       self.comment(self.LATE, kind="Bot") | dict(commit=HEAD, state="COMMENTED")):
             with self.subTest(review=review):
                 self.answers["reviews"] = [review]
                 self.assertEqual(self.item()[0], 1)
         reviews = next(call for call in self.calls if "reviews(first" in " ".join(call))
         self.assertIn("--paginate", reviews)
 
-    def test_a_plain_admit_binds_to_the_head_github_recorded_before_it(self):
+    def test_a_plain_admit_binds_only_to_a_head_a_force_push_recorded(self):
         self.answers["comments"] = [self.comment(self.LATE)]
-        run = dict(event="pull_request", branch="feature", repository="stranger/api", at="2026-11-02T10:00:00Z")
+        forced = dict(__typename="HeadRefForcePushedEvent", createdAt="2026-11-02T00:00:00Z", afterCommit=dict(oid=HEAD))
         cases = (
-            # No record of the head before the comment: refused, with how to bind one.
+            # An ordinary push leaves no record of when it happened: refused, with how to bind one.
             (dict(), 1, f"Post `/admit {HEAD}`"),
-            (dict(runs=[run]), 0, "while this was its head"),
-            # A record made after the comment: the commit was pushed after the admission.
-            (dict(runs=[run | dict(at="2026-11-04T00:00:00Z")]), 1, "no record"),
-            # Records of the commit on another branch, repository or pull request do not count.
-            (dict(runs=[run | dict(branch="other")]), 1, "no record"),
-            (dict(runs=[run | dict(repository="someone/api")]), 1, "no record"),
-            (dict(runs=[run | dict(event="push")]), 1, "no record"),
-            # A run from before this pull request was opened, reopened or had its branch restored may
-            # belong to another pull request from the same branch, at a head this one never had.
-            (dict(runs=[run | dict(at="2026-11-01T09:00:00Z")]), 1, "no record"),
-            (dict(runs=[run], events=[dict(__typename="ReopenedEvent", createdAt="2026-11-02T12:00:00Z")]),
-             1, "no record"),
-            (dict(runs=[run], events=[dict(__typename="HeadRefRestoredEvent", createdAt="2026-11-02T12:00:00Z")]),
-             1, "no record"),
-            (dict(runs=[run | dict(at="2026-11-02T13:00:00Z")],
-                  events=[dict(__typename="ReopenedEvent", createdAt="2026-11-02T12:00:00Z")]),
-             0, "while this was its head"),
-            # A force-push before the comment that left this head binds it.
-            (dict(events=[dict(__typename="HeadRefForcePushedEvent", createdAt="2026-11-02T00:00:00Z",
-                               afterCommit=dict(oid=HEAD))]), 0, "while this was its head"),
-            # A record from before a force-push to another commit: the head was pushed again after the admission.
-            (dict(runs=[run], events=[dict(__typename="HeadRefForcePushedEvent", createdAt="2026-11-02T12:00:00Z",
-                                           afterCommit=dict(oid="d" * 40))]), 1, "no record"),
+            (dict(events=[forced]), 0, "force-push had made this its head"),
+            (dict(events=[forced | dict(afterCommit=dict(oid="d" * 40))]), 1, "keeps no record"),
+            # A later force-push elsewhere, then an ordinary push back to this head, is not this record.
+            (dict(events=[forced, forced | dict(createdAt="2026-11-02T06:00:00Z", afterCommit=dict(oid="d" * 40))]),
+             1, "keeps no record"),
+            # A reopening or a deleted or restored branch after the force-push may have moved the head.
+            *[(dict(events=[forced, dict(__typename=kind, createdAt="2026-11-02T06:00:00Z")]), 1, "keeps no record")
+              for kind in ("ReopenedEvent", "HeadRefDeletedEvent", "HeadRefRestoredEvent")],
         )
         for answers, code, reason in cases:
             with self.subTest(answers=answers):
-                self.answers.update(dict(runs=[], events=[]) | answers)
+                self.answers.update(dict(events=[]) | answers)
                 code_, output = self.item()
                 self.assertEqual(code_, code, output)
                 self.assertIn(reason, output)
                 self.assertEqual(len(output.strip().splitlines()), 1)
+        # Workflow runs and check suites are never read: none of them says which pull request had the head.
+        self.assertFalse(any("actions/runs" in " ".join(call) or "check-suites" in " ".join(call)
+                             for call in self.calls))
+
+    def test_every_call_is_pinned_to_github_com(self):
+        self.answers["comments"] = [self.comment(self.LATE)]
+        with patch.dict(os.environ, {"GH_HOST": "ghe.example.com"}):
+            self.item()
+            self.run_script("check", "github.com:maintainer")
+        self.assertTrue(self.calls)
+        for call in self.calls:
+            self.assertEqual(call[1:4], ["api", "--hostname", "github.com"])
+
+    def test_an_answer_in_an_unexpected_shape_is_undecided(self):
+        self.answers["comments"] = [self.comment(self.LATE)]
+        self.answers["events"] = [None]
+        code, output = self.item()
+        self.assertEqual(code, 2)
+        self.assertIn("could not decide", output)
 
     def test_a_later_change_lapses_the_admission(self):
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
@@ -488,7 +497,7 @@ class TrustedScriptTests(unittest.TestCase):
 
     def test_an_item_that_cannot_be_read_is_undecided(self):
         self.answers["comments"] = [self.comment(self.LATE)]
-        for failing in ("meta", "events", "comments", "reviews", "runs"):
+        for failing in ("meta", "events", "comments", "reviews"):
             with self.subTest(failing=failing):
                 self.failing = failing
                 self.assertEqual(self.item()[0], 2)
