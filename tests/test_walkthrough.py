@@ -330,6 +330,14 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(code("a.py", ["    currency,", ") -> str:", '    """', "    class Doc:"]), [True] * 4)
         self.assertEqual(code("a.py", ["    render(", "        order,", "    ):", '    """', "class After:"]),
                          [True] * 5)
+        # A hunk that starts inside a docstring opened out of view, with an example header or prose ending in
+        # `:` above its closing quotes: those quotes, at the example's own indent, close the docstring, and
+        # the definition after them is code.
+        for example in (["Example:", "", "def render():  # example"], ["def render():"],
+                        ["    for each order (paid or", "    refunded):"]):
+            with self.subTest(example=example):
+                indent = example[-1][:len(example[-1]) - len(example[-1].lstrip())]
+                self.assertEqual(code("a.py", example + [indent + '"""', "class Real:"]), [True] * (len(example) + 2))
         # Prose of a docstring opened out of view, with an unbalanced `)` before its colon, is no header:
         # the quotes after it close that docstring, and the definition after them is code.
         self.assertEqual(code("a.py", ["    1) Load the order:", '    """', "class After:"]), [True, True, True])

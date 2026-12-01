@@ -152,7 +152,9 @@ def python_scan(lines):
     A block header may carry a trailing comment or be wrapped over several lines, as black writes a long
     signature, or continued with a backslash: its last line, `):` or `) -> str:`, ends it. A header counts
     only from its first line: a hunk that starts inside a signature shows none, and a bare `):` there may
-    as well be an example in a docstring that opened out of view.
+    as well be an example in a docstring that opened out of view. A docstring opens only where its quotes
+    are indented past the header's first line: in a docstring that opened out of view, an example header
+    and the closing quotes below it share one indent.
     """
     flags, state, header, pending, depth, indent = [], None, False, False, 0, 0
     for text in lines:
@@ -176,7 +178,9 @@ def python_scan(lines):
             if char in "\"'":
                 if text.startswith(char * 3, i):
                     before = text[:i].rstrip()
-                    if (not before and header) or OPENS_STRING.search(before):
+                    # A docstring is indented past its header; quotes at the header's own indent close a
+                    # string that opened out of view, with an example header or prose above them.
+                    if (not before and header and i > indent) or OPENS_STRING.search(before):
                         state = char * 3
                     i += 3
                     continue
