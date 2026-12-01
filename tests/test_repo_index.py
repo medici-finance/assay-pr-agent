@@ -668,20 +668,43 @@ class RepositoryIndexTest(unittest.TestCase):
                 self.assertNotEqual(index.database(), own)
                 self.assertEqual(index.lookup(self.cache, base, ["payable"]), [])
 
-    def test_databases_no_build_has_written_for_a_while_are_deleted(self):
+    def test_a_build_never_deletes_another_keys_database(self):
+        # An image still running may have it open, however old it looks.
         folder = self.cache / index.DATABASE_DIR
         folder.mkdir(parents=True)
-        old, recent = folder / "v1.sqlite3", folder / "v1-0000000000000000.sqlite3"
-        for file in (old, old.with_name(old.name + "-wal"), recent):
-            file.write_bytes(b"")
-        stale = index.time.time() - (index.STALE_DAYS + 1) * 86400
-        for file in (old, old.with_name(old.name + "-wal")):
-            os.utime(file, (stale, stale))
+        old = folder / "v1.sqlite3"
+        old.write_bytes(b"")
+        stale = index.time.time() - 365 * 86400
+        os.utime(old, (stale, stale))
         self.commit(**{"a.py": "def payable(): pass\n"})
         index.build(self.repo, "HEAD", self.cache)
-        self.assertEqual(sorted(p.name for p in folder.glob("*.sqlite3*") if not p.name.endswith(("-wal", "-shm"))),
-                         sorted([recent.name, index.database().name]))
-        self.assertFalse(old.with_name(old.name + "-wal").exists())
+        self.assertTrue(old.exists())
+
+    def test_cleanup_stops_at_its_deadline_and_keeps_what_it_released(self):
+        other = self.second_repository()
+        for n in range(3):
+            self.commit_in(other, **{"b.py": f"def refundable_{n}(): pass\n"})
+            index.build(other, "HEAD", self.cache, scheduled=True)
+        self.assertEqual(self.counts()["owners"], 2)
+        now, clock = index.time.monotonic(), [0]
+        real = index.drop_owners
+
+        def slow(*args):
+            real(*args)
+            clock[0] += 60
+
+        with patch.object(index, "drop_owners", slow), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]), \
+                self.assertRaises(index.IndexLimit):
+            index.reconcile(self.cache, [], now + 30)
+        # The first snapshot's release was committed; the path is kept for the next run.
+        self.assertEqual(self.counts()["owners"], 1)
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM scheduled").fetchone()[0], 1)
+        self.assertEqual(index.reconcile(self.cache, []), 1)
+        self.assertEqual(self.counts(), {"owners": 0, "files": 0, "blobs": 0, "postings": 0})
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM scheduled").fetchone()[0], 0)
 
     def test_no_build_starts_once_the_time_limit_is_spent(self):
         projects = self.repo.parent / "projects.json"

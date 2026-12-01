@@ -3,7 +3,7 @@ import argparse
 import hashlib
 import json
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import lru_cache
 import importlib
 import os
@@ -20,10 +20,10 @@ from .source import ReviewError, child_env, command_prefix, valid_sha
 # Bump LAYOUT when changing the database schema, and EXTRACTOR when changing extraction rules
 # or limits. Together with the Python version (its symbol tables and annotation rules) and the
 # grammar packages they name the database file, so a writer with other rules never reads or
-# overwrites this one. Files no build has written for STALE_DAYS are deleted.
+# overwrites this one. The index never deletes another key's file: an image still running may
+# have it open. An operator deletes the files of retired images.
 LAYOUT = "v1"
 EXTRACTOR = 2
-STALE_DAYS = 14
 DATABASE_DIR = Path("repository-index")
 GRAMMAR_PACKAGES = ("tree-sitter", "tree-sitter-go", "tree-sitter-java", "tree-sitter-javascript",
                     "tree-sitter-python", "tree-sitter-typescript")
@@ -300,23 +300,6 @@ def database():
     return DATABASE_DIR / f"{LAYOUT}-{digest}.sqlite3"
 
 
-def prune_databases(cache_dir):
-    """Delete other keys' databases that no build has written for STALE_DAYS. Never on a key
-    mismatch alone: images with different rules can share one cache."""
-    own = database().name
-    cutoff = time.time() - STALE_DAYS * 86400
-    for file in (Path(cache_dir) / DATABASE_DIR).glob("*.sqlite3"):
-        if file.name == own:
-            continue
-        parts = [file, file.with_name(file.name + "-wal"), file.with_name(file.name + "-shm")]
-        try:
-            if max(part.stat().st_mtime for part in parts if part.exists()) < cutoff:
-                for part in parts:
-                    part.unlink(missing_ok=True)
-        except (OSError, ValueError):
-            continue
-
-
 def index_blobs(db, objects, args, env, deadline=None):
     missing = {}
     total = 0
@@ -416,7 +399,6 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
                            AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
                                            revision IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 1)""",
                     (checkout,) * 4)
-    prune_databases(cache_dir)
     return commit, file_count, parsed
 
 
@@ -451,25 +433,47 @@ def release_checkouts(db, checkouts):
 
 def reconcile(cache_dir, configured, deadline=None):
     """Release the snapshots of scheduled checkouts that projects.json no longer lists.
-    Checkouts indexed only by an explicit `--repo` run are left alone."""
+    Checkouts indexed only by an explicit `--repo` run are left alone. Each snapshot is
+    released in its own transaction, so a run stopped by its deadline (IndexLimit) keeps
+    what it released, and the next run carries on: a path's row goes only with its last snapshot."""
     path = Path(cache_dir) / database()
     if not path.is_file():
         return 0
     keep = {os.fsencode(os.path.abspath(repo)) for repo in configured}
     wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
-    with closing(sqlite3.connect(path, timeout=wait)) as db, db:
-        try:
-            db.executescript(SCHEMA)
-            db.execute("BEGIN IMMEDIATE")
-        except sqlite3.OperationalError as error:
-            if deadline is None or "locked" not in str(error):
-                raise
-            raise IndexLimit("another build holds the cache") from error
+    with closing(sqlite3.connect(path, timeout=wait, isolation_level=None)) as db:
+        db.executescript(SCHEMA)
         gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
                 if where not in keep]
-        db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
-        release_checkouts(db, {checkout for _, checkout in gone})
+        for where, checkout in gone:
+            while True:
+                check_deadline(deadline)
+                with release_batch(db, deadline):
+                    shared = db.execute("SELECT 1 FROM scheduled WHERE checkout=? AND path!=?",
+                                        (checkout, where)).fetchone()
+                    row = None if shared else db.execute(
+                        "SELECT revision FROM owners WHERE checkout=? LIMIT 1", (checkout,)).fetchone()
+                    if row is None:
+                        db.execute("DELETE FROM scheduled WHERE path=?", (where,))
+                        break
+                    drop_owners(db, "checkout=? AND revision=?", (checkout, row[0]))
     return len(gone)
+
+
+@contextmanager
+def release_batch(db, deadline):
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as error:
+        if deadline is None or "locked" not in str(error):
+            raise
+        raise IndexLimit("another build holds the cache") from error
+    try:
+        yield
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    db.execute("COMMIT")
 
 
 def indexed_ancestor(cache_dir, checkout, revision):

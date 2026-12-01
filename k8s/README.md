@@ -744,5 +744,7 @@ the snapshot is marked partial. A review never uses a partial snapshot, and any 
 build of the same commit indexes it again.
 Each combination of extraction rules, Python version and grammar versions has its own
 database file under `repository-index/`, so images with different rules can share the cache
-without reading or overwriting each other's snapshots. A file no build has written for 14
-days is deleted.
+without reading or overwriting each other's snapshots. The index never deletes another
+version's file, since an image still running may have it open: once no image of that version
+runs, delete its files (and the `v1.sqlite3` of earlier builds) by hand. Releasing removed
+projects stops at the time limit and keeps what it has released; the next run finishes it.
