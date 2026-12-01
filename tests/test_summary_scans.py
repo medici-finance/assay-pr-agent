@@ -5,6 +5,7 @@ import os
 import pickle
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -1269,6 +1270,63 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertNotEqual(worker, process)
         self.assertNotEqual(parent_group, process)
         self.assertTrue(eventually(lambda: not left_in_group(process)))
+
+    def test_a_recovery_process_told_to_end_while_it_reaps_exits_at_once(self):
+        # Fails when SIGTERM, which a reviewer that exits sends and then waits on, starts the ending over:
+        # a group member that will not die would then hold the reviewer's exit for the whole reaping again.
+        marker = self.root / "reaping"
+        script = ("import os, sys, time; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "marker = sys.argv[2]\n"
+                  "def stuck(group, deadline):\n"
+                  "    open(marker, 'w').close()\n"
+                  "    time.sleep(8)  # A member that does not die.\n"
+                  "scanners._reap_group = stuck\n"
+                  "scanners._subreaper = lambda: None\n"
+                  "read, write = os.pipe()\n"
+                  "class Send:\n"
+                  "    fileno = staticmethod(lambda: write)\n"
+                  "    close = staticmethod(lambda: os.close(write))\n"
+                  "scanners._bounded_child(Send(), int, (), time.monotonic() + 60, marker + '.scratch', os.getppid())\n")
+        process = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                                    str(marker)], stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait(), process.stderr.close()))
+        self.assertTrue(eventually(marker.exists, 60), "the recovery's process never reaped")
+        told = time.monotonic()
+        process.terminate()
+        self.assertEqual(process.wait(30), 1)
+        self.assertLess(time.monotonic() - told, 3)
+
+    def test_a_recovery_ends_itself_when_the_reviewers_whole_group_is_killed(self):
+        # The recovery's own process is in the reviewer's group and dies with it here, as when the poller
+        # ends a supervisor's group at once: the worker sees it gone, ends the recovery's group and has
+        # the directory removed.
+        marker = self.root / "group.pid"
+        tests = Path(__file__).resolve().parent
+        runner = self.root / "grouped.py"
+        runner.write_text("import sys, time; sys.path[:0] = [sys.argv[1], sys.argv[2]]\n"
+                          "import test_summary_scans as t\n"
+                          "from pathlib import Path\n"
+                          "from cursor_pr import scanners\n"
+                          "if __name__ == '__main__':\n"
+                          "    root = Path(sys.argv[3])\n"
+                          "    scanners.bounded(t.recover_with_slow_scan, (root, sys.argv[4], root, sys.argv[4], 'osv-scanner',\n"
+                          "                     t.LOCK, t.LOCK, root / 'db'), time.monotonic() + 60)\n")
+        # A session, and so a group, of its own: the kill below must reach nothing of this test run.
+        reviewer = subprocess.Popen([sys.executable, str(runner), str(tests), str(tests.parent / "src"), str(self.root),
+                                     self.head], env=dict(os.environ, RECOVERY_PID_FILE=str(marker)),
+                                    start_new_session=True)
+        self.addCleanup(lambda: reviewer.poll() is None and reviewer.kill())
+        self.assertTrue(eventually(lambda: marker.with_suffix(".grandchild").exists(), 20), "the recovery never started")
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        self.addCleanup(lambda: not_running(grandchild) or os.kill(grandchild, 9))
+        scratch = Path(marker.with_suffix(".tmp-root").read_text())
+        self.assertEqual(os.getpgid(reviewer.pid), reviewer.pid)
+        self.assertNotEqual(reviewer.pid, os.getpgrp())
+        os.killpg(reviewer.pid, signal.SIGKILL)
+        reviewer.wait()
+        self.assertTrue(eventually(lambda: not_running(grandchild)), "the scanner outlived the reviewer's group")
+        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory outlived the recovery")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "orphans are adopted by a subreaper only on Linux")
     def test_an_orphan_of_a_base_scan_is_not_adopted_by_the_reviewer(self):

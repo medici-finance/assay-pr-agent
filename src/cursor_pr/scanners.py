@@ -389,12 +389,20 @@ def _reap_group(group, deadline):
             time.sleep(min(0.01, remaining))
 
 
+# Set in the recovery's own process once it has killed its group and only reaps it. A plain flag, not a
+# threading.Event: it is read in signal handlers, which must never wait for a lock the code they
+# interrupted holds.
+_ending = False
+
+
 def _end_group(group):
     """SIGKILL the recovery's group and exit. Its worker, a member, dies here. The recovery's own process
     is outside the group: it then reaps the group, GROUP_SECONDS at most, so that no zombie is left to
     a PID 1 that does not reap, and exits."""
+    global _ending
     with contextlib.suppress(OSError):
         os.killpg(group, signal.SIGKILL)
+    _ending = True  # Only after the kill: a signal before it starts the ending over, and so still kills.
     _reap_group(group, time.monotonic() + GROUP_SECONDS)
     os._exit(1)
 
@@ -402,6 +410,10 @@ def _end_group(group):
 def _abandoned(scratch, group):
     """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
     removes the scratch directory once the group is gone, then the group is ended."""
+    if _ending:
+        # Told again while it reaps a group it has already ended, as by SIGTERM from a reviewer that
+        # exits: nobody is kept waiting for the reaping.
+        os._exit(1)
     try:
         with contextlib.suppress(OSError):
             ready, told = os.pipe()
@@ -456,11 +468,14 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         worker = os.fork()
         if worker == 0:
             _recovery_work(send, work, args, scratch, group)
-        send.close()
-        # Back to the reviewer's group: a kill of the recovery's group no longer reaches this process. If
-        # that fails, it dies with the group and reaps nothing.
+        # Back to the reviewer's group, at once: a kill of the recovery's group no longer reaches this
+        # process. If that fails, or the kill comes before it, this process dies with the group and
+        # reaps nothing. So too where the reviewer's group cannot be named (it reads as 0 when its
+        # leader is outside this PID namespace): 0 names this process's own group, so the call changes
+        # nothing.
         with contextlib.suppress(OSError):
             os.setpgid(0, home)
+        send.close()
         # The reviewer handles its own interrupt, and ends the group; this process then reaps it.
         signal.signal(signal.SIGINT, signal.SIG_IGN)
         # SIGTERM too: multiprocessing sends it to a child still alive when the reviewer exits normally.
