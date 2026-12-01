@@ -77,6 +77,10 @@ LOCK_SECONDS = 1800
 RESERVE_SECONDS = 60
 
 
+class DeadBlob(Exception):
+    """A blob this build needs was retired while the build ran; the build starts over."""
+
+
 class IndexLimit(ReviewError):
     """A repository the index refuses by design: over a size limit or out of time."""
 
@@ -381,9 +385,10 @@ def index_blobs(db, objects, args, env, deadline=None):
                 total += len(rows)
                 if total > MAX_POSTINGS:
                     raise IndexLimit("Repository exceeds index postings limit")
-                # A blob parsed again may still have postings waiting to be deleted: drop them first.
-                if db.execute("DELETE FROM dead_blobs WHERE lang=? AND oid=?", (lang, oid)).rowcount:
-                    db.execute("DELETE FROM postings WHERE lang=? AND oid=?", (lang, oid))
+                # The build cleared this blob's queued postings before publishing; if another
+                # build has retired it since, start over rather than delete them here.
+                if db.execute("SELECT 1 FROM dead_blobs WHERE lang=? AND oid=?", (lang, oid)).fetchone():
+                    raise DeadBlob()
                 db.execute("INSERT INTO blobs VALUES(?,?,?)", (lang, oid, len(rows)))
                 db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
                                ((lang, oid, term, line, kind) for term, line, kind in sorted(rows)))
@@ -407,8 +412,31 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
     # Another build holds the write lock for its whole run: wait for it rather than fail.
     wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
     with closing(sqlite3.connect(path, timeout=wait)) as db:
-        with db:
-            commit, file_count, parsed = publish(db, repo, checkout, commit, args, env, scheduled, deadline)
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+        except sqlite3.OperationalError as error:
+            if deadline is None or "locked" not in str(error):
+                raise
+            raise IndexLimit("Repository index time limit reached waiting for the cache") from error
+        for attempt in range(3):
+            # Outside the publication: read the tree, and finish deleting the queued postings of
+            # any retired blob this commit needs, in bounded transactions. Running out of time
+            # here publishes nothing and keeps what was deleted.
+            db.isolation_level = None
+            plan = None
+            if needs_index(db, commit):
+                plan = inventory(commit, args, env, deadline)
+                revive(db, plan[1], deadline)
+            db.isolation_level = ""
+            try:
+                with db:
+                    commit, file_count, parsed = publish(db, repo, checkout, commit, args, env, scheduled,
+                                                         deadline, plan)
+                break
+            except DeadBlob:
+                if attempt == 2:
+                    raise ReviewError("Index cache changed during the build") from None
         # Deleting what expired is not part of the snapshot: it runs after the commit, in small
         # transactions, until done or the deadline. What is left, the next build or cleanup does.
         db.isolation_level = None
@@ -420,20 +448,42 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
     return commit, file_count, parsed
 
 
-def publish(db, repo, checkout, commit, args, env, scheduled, deadline):
-    """The build's one transaction: index the commit if needed, record its owner, apply retention."""
+def needs_index(db, commit):
+    return not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone() or \
+        db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone() is not None
+
+
+def revive(db, objects, deadline):
+    """Delete the queued postings of retired blobs among `objects`, POSTINGS_PER_STEP per
+    transaction, so the build can parse them again without deleting inside its publication."""
+    needed = [(lang, oid) for oid, langs in objects.items() for lang in langs]
+    for blob in needed:
+        while db.execute("SELECT 1 FROM dead_blobs WHERE lang=? AND oid=?", blob).fetchone():
+            check_deadline(deadline)
+            with release_batch(db, deadline):
+                delete_dead_postings(db, blob)
+
+
+def delete_dead_postings(db, blob):
+    gone = db.execute("""DELETE FROM postings WHERE (lang, oid, term, line, kind) IN
+                         (SELECT lang, oid, term, line, kind FROM postings WHERE lang=? AND oid=? LIMIT ?)""",
+                      (*blob, POSTINGS_PER_STEP)).rowcount
+    if gone < POSTINGS_PER_STEP:
+        db.execute("DELETE FROM dead_blobs WHERE lang=? AND oid=?", blob)
+
+
+def publish(db, repo, checkout, commit, args, env, scheduled, deadline, plan=None):
+    """The build's one transaction: index the commit if needed, record its owner, apply retention.
+    It never deletes postings: the build cleared what it needs beforehand (`revive`)."""
     try:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.executescript(SCHEMA)
         db.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as error:
         if deadline is None or "locked" not in str(error):
             raise
         raise IndexLimit("Repository index time limit reached waiting for the cache") from error
     parsed = 0
-    if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone() or \
-            db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone():
-        files, objects, unavailable = inventory(commit, args, env, deadline)
+    if needs_index(db, commit):
+        files, objects, unavailable = plan or inventory(commit, args, env, deadline)
         parsed = index_blobs(db, objects, args, env, deadline)
         old = set(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (commit,)))
         db.execute("DELETE FROM files WHERE revision=?", (commit,))
@@ -521,11 +571,7 @@ def drain_step(db):
     DRAIN_ROWS files of an expired snapshot. False when there is nothing left."""
     dead = db.execute("SELECT lang, oid FROM dead_blobs LIMIT 1").fetchone()
     if dead is not None:
-        gone = db.execute("""DELETE FROM postings WHERE (lang, oid, term, line, kind) IN
-                             (SELECT lang, oid, term, line, kind FROM postings WHERE lang=? AND oid=? LIMIT ?)""",
-                          (*dead, POSTINGS_PER_STEP)).rowcount
-        if gone < POSTINGS_PER_STEP:
-            db.execute("DELETE FROM dead_blobs WHERE lang=? AND oid=?", dead)
+        delete_dead_postings(db, dead)
         return True
     row = db.execute("SELECT revision FROM expired LIMIT 1").fetchone()
     if row is None:

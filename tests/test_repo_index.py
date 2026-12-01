@@ -1110,3 +1110,60 @@ class RepositoryIndexTest(unittest.TestCase):
             self.assertEqual(index.main(), 0)
         self.assertIn("released the snapshots of 1 checkouts", out.getvalue())
         self.assertIn("index cleanup deferred", out.getvalue())
+
+    def retire_with_postings(self, source):
+        """Index `source` as a.py, then retire its blob with its postings still queued."""
+        self.commit(**{"a.py": source})
+        index.build(self.repo, "HEAD", self.cache)
+        oid = self.git("rev-parse", "HEAD:a.py")
+        with closing(sqlite3.connect(self.cache / index.database())) as db, db:
+            db.execute("DELETE FROM owners")
+            db.execute("DELETE FROM files")
+            db.execute("DELETE FROM blobs")
+            db.execute("INSERT INTO dead_blobs VALUES('python', ?)", (oid,))
+        return oid
+
+    def test_a_build_clears_a_needed_retired_blob_before_publishing(self):
+        source = "".join(f"name_{n:04} = {n}\n" for n in range(1000))
+        self.retire_with_postings(source)
+        head = self.commit(**{"b.py": "x = 1\n"})
+        steps, real_delete, real_publish = [], index.delete_dead_postings, index.publish
+
+        def counted(db, blob):
+            before = db.execute("SELECT count(*) FROM postings").fetchone()[0]
+            real_delete(db, blob)
+            steps.append(before - db.execute("SELECT count(*) FROM postings").fetchone()[0])
+
+        def checked(db, *args):
+            # The publication itself never deletes postings: nothing is queued when it starts.
+            self.assertIsNone(db.execute("SELECT 1 FROM dead_blobs").fetchone())
+            return real_publish(db, *args)
+
+        with patch.object(index, "POSTINGS_PER_STEP", 100), patch.object(index, "delete_dead_postings", counted), \
+                patch.object(index, "publish", checked):
+            self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertLessEqual(max(steps), 100)
+        self.assertGreaterEqual(len(steps), 10)
+        self.assertEqual(index.lookup(self.cache, head, ["name_0999"]), [("a.py", 1000, "definition")])
+
+    def test_a_build_out_of_time_while_clearing_publishes_nothing_and_keeps_progress(self):
+        source = "".join(f"name_{n:04} = {n}\n" for n in range(1000))
+        self.retire_with_postings(source)
+        head = self.commit(**{"b.py": "x = 1\n"})
+        before = self.counts()["postings"]
+        now, clock = index.time.monotonic(), [0]
+        real = index.delete_dead_postings
+
+        def slow(db, blob):
+            real(db, blob)
+            clock[0] += 10
+
+        with patch.object(index, "POSTINGS_PER_STEP", 100), patch.object(index, "delete_dead_postings", slow), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]), self.assertRaises(index.IndexLimit):
+            index.build(self.repo, head, self.cache, deadline=now + 35)
+        self.assertEqual(index.lookup(self.cache, head, ["name_0999"]), [])
+        self.assertLess(self.counts()["postings"], before)  # committed steps are kept
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dead_blobs").fetchone()[0], 1)
+        self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["name_0999"]), [("a.py", 1000, "definition")])
