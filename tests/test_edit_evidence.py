@@ -180,6 +180,54 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertIn("Nearby guard app.py:", str(evidence))
         self.assertTrue(any("if not ready(data):" in item for item in evidence), evidence)
 
+    def test_one_missing_blob_does_not_stop_later_evidence(self):
+        base = self.commit({"app.ts": "export {};\n", "gone.ts": "export const gone = 1;\n",
+                            "good.ts": "export const ok = 1;\n"})
+        head = self.commit({"app.ts": 'import gone from "./gone";\nimport ok from "./good";\n'})
+        oid = self.git("rev-parse", f"{head}:gone.ts")
+        (self.repo/".git/objects"/oid[:2]/oid[2:]).unlink()
+        self.assertEqual(self.evidence(base, head), ["Import target good.ts:1: export const ok = 1;"])
+
+    def test_package_attribute_wins_over_a_submodule_of_the_same_name(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "VALUE = 1\ndef helper(): return 1\n",
+                            "pkg/helper.py": "OTHER = 2\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/__init__.py:2: def helper(): return 1"])
+
+    def test_package_reexport_still_shows_the_submodule_definition(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "from .helper import helper\n",
+                            "pkg/helper.py": "import os\ndef helper(): return 1\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:2: def helper(): return 1"])
+
+    def test_filesystem_path_call_is_not_a_route(self):
+        base = self.commit({"app.py": "pass\n", "settings.yaml": "dir: /var\n"})
+        head = self.commit({"app.py": 'target = os.path.join("/tmp", name)\nurl_for = 1 if x else "/tmp"\n',
+                            "settings.yaml": "dir: /tmp\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_route_signal_reads_a_quoted_key_and_a_call(self):
+        base = self.commit({"routes.json": '{"path": "/old"}\n', "app.js": "x\n"})
+        head = self.commit({"routes.json": '{"path": "/orders"}\n', "app.js": "router.get('/users', list)\n"})
+        files = local_change(self.repo, base, head).files
+        found = edit_evidence.signals(files, {"routes.json": {1: ""}, "app.js": {1: ""}})
+        self.assertIn(("route", "routes.json", "/orders", ""), found)
+        self.assertIn(("route", "app.js", "/users", ""), found)
+
+    def test_words_in_comments_are_not_declarations(self):
+        base = self.commit({
+            "lib.py": "def deliver(data):\n    # the fn returns early\n    if data is None:\n        return\n    return consume(data)\n",
+            "call.py": "deliver(payload)\n",
+        })
+        head = self.commit({"lib.py": "def deliver(data):\n    # the fn returns early\n    return consume(data)\n"})
+        self.assertEqual(edit_evidence.declaration("    # the fn returns early"), None)
+        self.assertEqual(edit_evidence.declaration('log("call function deliver")'), None)
+        self.assertEqual(edit_evidence.declaration("export async function deliver(x) {"), "deliver")
+        self.assertEqual(edit_evidence.declaration("func (s *Server) Handle(w http.ResponseWriter) {"), "Handle")
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertIn(("guard", "lib.py", "deliver", ""), edit_evidence.signals(files, anchors))
+
 
 if __name__ == "__main__":
     unittest.main()

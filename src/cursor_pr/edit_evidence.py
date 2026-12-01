@@ -23,10 +23,13 @@ PY_IMPORT = re.compile(r"^\s*(?:from\s+(?P<from>\.*[\w.]+)\s+import\s+(?P<name>\
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 IMPORT = re.compile(r'''(?:\bfrom\s*|^\s*import\s*|\brequire\(\s*)["'](\.{1,2}/[^"'\s\\]+)["']''')
 GUARD = re.compile(r"^\s*(?:if\b|unless\b|assert(?:\b|[A-Z])|guard\b|require\s*\(|raise\b|throw\b)")
-ROUTE = re.compile(r"""["'](/[A-Za-z0-9_.:/{}-]+)["']""")
-ROUTE_SITE = re.compile(r"\b(?:route|path|location|prefix|url|get|post|put|delete|patch|mapping)\b", re.I)
-CALLABLE = re.compile(r"\b(?:def|function|func|fn)\s+(?:\([^)]{0,100}\)\s*)?([a-zA-Z_]\w{1,80})\b")
-ARROW = re.compile(r"\b(?:let|const)\s+([A-Za-z_]\w{1,80})\s*=\s*(?:async\s*)?\([^)]*\)\s*=>")
+# The route word must introduce the string (route("/x"), "path": "/x", url = "/x"); os.path.join("/tmp") does not.
+ROUTE = re.compile(r"""\b(?:route|path|location|prefix|url|get|post|put|delete|patch|mapping)["']?\s*[(:=]\s*["']"""
+                   r"""(/[A-Za-z0-9_.:/{}-]+)["']""", re.I)
+# Declarations start their line, so a comment or string that mentions "the fn returns" is not one.
+MODIFIERS = r"^\s*(?:(?:export|default|async|static|public|private|protected|pub(?:\([^)]{0,40}\))?|unsafe)\s+)*"
+CALLABLE = re.compile(MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?([a-zA-Z_]\w{1,80})\b")
+ARROW = re.compile(MODIFIERS + r"(?:let|const)\s+([A-Za-z_]\w{1,80})\s*=\s*(?:async\s*)?\([^)]*\)\s*=>")
 IDENTIFIER = re.compile(r"[A-Za-z_]\w{1,80}")
 
 
@@ -35,8 +38,18 @@ def declaration(line):
     return match[1] if match else None
 
 
+def defining_line(content, hint):
+    """First line that exports or declares the imported name, matched as a whole word."""
+    if not hint:
+        return None
+    name = re.compile(r"(?<![\w$])" + re.escape(hint) + r"(?![\w$])")
+    assigned = re.compile(r"^(?:class\s+)?" + re.escape(hint) + r"\b\s*[=(:]")
+    return next((i for i, line in enumerate(content, 1) if name.search(line)
+                 and ("export" in line or declaration(line) == hint or assigned.match(line))), None)
+
+
 def import_paths(path, spec, hint=""):
-    """Candidate groups, most specific first. Only the first group with a match is used."""
+    """Candidate groups, most specific first."""
     if path.endswith(".py"):
         dots = len(spec) - len(spec.lstrip("."))
         module = spec[dots:].replace(".", "/")
@@ -100,8 +113,7 @@ def signals(files, anchors):
                         signal = ("import", file.path, match[1], hint)
                     elif file.path.endswith(".py") and (match := PY_IMPORT.search(text)):
                         signal = ("import", file.path, match["from"] or match["module"], match["name"] or "")
-                if (not signal and (line.is_added or line.is_removed) and ROUTE_SITE.search(text)
-                        and (match := ROUTE.search(text))):
+                if not signal and (line.is_added or line.is_removed) and (match := ROUTE.search(text)):
                     signal = ("route", file.path, match[1], "")
                 if signal and signal not in result:
                     result.append(signal)
@@ -206,22 +218,28 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     elif eligible(path):
                         yield path, number
     try:
-        for kind, path, term, hint in signals(files, anchors):
-            if len(output) >= MAX_PACKETS or time.monotonic() >= deadline:
-                break
+        found_signals = signals(files, anchors)
+    except (ReviewError, UnicodeError, ValueError):
+        return output
+    for kind, path, term, hint in found_signals:
+        if len(output) >= MAX_PACKETS or time.monotonic() >= deadline:
+            break
+        try:
             if kind == "import":
-                found = {}
+                # Each group is resolved separately. A group naming more than one file is ambiguous.
+                resolved = []
                 for group in import_paths(path, term, hint):
-                    if found := entries(tuple(group)):
-                        break
-                if len(found) == 1:
-                    target, oid = next(iter(found.items()))
-                    content = lines(oid)
-                    if content:
-                        name = re.compile(r"(?<![\w$])" + re.escape(hint) + r"(?![\w$])") if hint else None
-                        number = next((i for i, line in enumerate(content, 1)
-                                       if name and name.search(line) and ("export" in line or declaration(line) == hint)), 1)
-                        add("Import target", target, number, content[number-1] or "(blank)")
+                    found = entries(tuple(group))
+                    if len(found) == 1:
+                        target, oid = next(iter(found.items()))
+                        if content := lines(oid):
+                            resolved.append((target, content, defining_line(content, hint)))
+                # Python prefers an attribute the package defines over a submodule of the same name.
+                choice = next((item for item in reversed(resolved) if item[2]), resolved[0] if resolved else None)
+                if choice:
+                    target, content, number = choice
+                    number = number or 1
+                    add("Import target", target, number, content[number-1] or "(blank)")
             elif kind == "nearby guard":
                 oid = entries((path,)).get(path)
                 if oid:
@@ -249,8 +267,9 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                         if pattern.search(text) and (kind == "route" or not declaration(text)):
                             add("Route config" if kind == "route" else "Possible caller", target, number, text)
                             break
-    except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
-        pass  # A partial checkout or deadline leaves the original patch review available.
+        except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
+            # A missing object drops only this signal's evidence; the deadline still ends the loop above.
+            continue
     return output
 
 
