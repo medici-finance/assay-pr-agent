@@ -437,7 +437,7 @@ def owner(chain, base, head):
 
 
 def head_scope(chain, head):
-    """The head node matching a base def/class chain by name, or None when it is missing or repeated.
+    """The node of `head` matching a base def/class chain by name, or None when it is missing or repeated.
 
     Cached per chain on the head, so many guard-removing hunks in one file walk it once each."""
     key = tuple(scope.name for scope in chain)
@@ -468,7 +468,9 @@ def nearby_guard(guard, chain, block, base, head, start, end, at, shown):
     The block is the same def/class body found by name in the head, or for a guard inside an inner
     block (an if or a loop), the head block at the guard's column around where it was removed."""
     scope = head_scope(chain, head)
-    if scope is None:
+    # The base's own chain must be found by its names as well: of a getter and a setter of one name,
+    # the one the head keeps is not known to be the one that held the guard.
+    if scope is None or head_scope(chain, base) is not (chain[-1] if chain else base.tree):
         return None
     if block is (chain[-1].body if chain else base.tree.body):
         target = scope.body
@@ -992,10 +994,12 @@ def signals_of(file, parsed, shown, blobs, deadline):
             names = pending.setdefault(added[index], {}).setdefault((first, last), [])
             names.append((module, name))
     head_routes, base_routes = {}, {}
-    for line, route in routes(head):
-        head_routes.setdefault(line, []).append(route)
-    for line, route in routes(base) if base else ():
-        base_routes.setdefault(line, []).append(route)
+    for side, found in ((head, head_routes), (base, base_routes)):
+        if deadline is not None and time.monotonic() >= deadline:
+            yield None  # A walk cannot be interrupted, so the next one is not started late.
+            return
+        for line, route in routes(side) if side else ():
+            found.setdefault(line, []).append(route)
     base_guards = guards(base) if base and head.python else {}
     counts = (function_counts(base), function_counts(head)) if base_guards else None
     if deadline is not None and time.monotonic() >= deadline:

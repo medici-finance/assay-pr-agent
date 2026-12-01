@@ -1196,7 +1196,7 @@ class EditEvidenceTest(unittest.TestCase):
         with patch.object(edit_evidence, "find_scope", wraps=edit_evidence.find_scope) as found, \
              patch.object(edit_evidence, "MAX_SIGNALS", 10**6):
             edit_evidence.signals(files, anchors, self.blobs(base, head))
-        self.assertEqual(found.call_count, size)  # One walk per function, however many hunks.
+        self.assertEqual(found.call_count, 2 * size)  # Each function once in the head and once in the base.
 
     # Round 2 of the owner-requested review of revision 2.
 
@@ -1252,7 +1252,7 @@ class EditEvidenceTest(unittest.TestCase):
         _, anchors, _, _ = engine.pack(files, [])
         with patch.object(edit_evidence, "find_scope", wraps=edit_evidence.find_scope) as found:
             edit_evidence.signals(files, anchors, self.blobs(base, head))
-        self.assertEqual(found.call_count, 1)
+        self.assertEqual(found.call_count, 2)  # Once in the head and once in the base, for both hunks.
 
     def test_route_config_outside_the_path_scope_is_not_read(self):
         base = self.commit({"app.py": 'route("/previous")\n', "routes.yaml": "path: /orders\n"})
@@ -1754,6 +1754,34 @@ class EditEvidenceTest(unittest.TestCase):
                     blobs.entries(("app.py", path))
             ran.assert_not_called()
             self.assertIn("app.py", blobs.entries(("app.py",)))  # The side still answers.
+
+    def test_the_deadline_is_checked_between_the_walks_of_the_two_sides(self):
+        base = self.commit({"app.py": "pass\n"})
+        head = self.commit({"app.py": 'route("/orders")\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        walked, real = [], edit_evidence.routes
+
+        def routes(parsed):
+            walked.append(parsed)
+            return real(parsed)
+        clock = Mock(monotonic=lambda: 10 if walked else 0)  # The head's walk uses up the share.
+        with patch.object(edit_evidence, "time", clock), patch.object(edit_evidence, "routes", side_effect=routes):
+            self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head), deadline=5), [])
+        self.assertEqual(len(walked), 1)
+
+    def test_a_guard_of_the_surviving_def_of_two_of_one_name_is_not_a_nearby_guard(self):
+        getter = ("class Account:\n    @property\n    def balance(self):\n        if self.closed:\n            raise Closed()\n"
+                  "        a = 1\n        b = 2\n        c = 3\n        return self.amount\n")
+        setter = ("\n    @balance.setter\n    def balance(self, value):\n        if value < 0:\n            raise ValueError()\n"
+                  "        self.amount = value\n")
+        base = self.commit({"app.py": getter + setter})
+        head = self.commit({"app.py": getter})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertNotIn(4, anchors["app.py"])
+        # The setter and its check are gone; the getter's own check, above the hunk, does not replace it.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [])
 
 
 if __name__ == "__main__":
