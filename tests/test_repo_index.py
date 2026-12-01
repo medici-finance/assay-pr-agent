@@ -925,3 +925,30 @@ class RepositoryIndexTest(unittest.TestCase):
         with open(self.repo / ".git" / "config", "a") as config:
             config.write('[remote "bare"]\n\tpromisor\n')
         self.assertTrue(index.partial_clone(args, env))
+
+    def test_a_build_spends_little_time_on_cleanup_and_never_fails_on_it(self):
+        first = self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        for n in range(2):
+            self.commit(**{"a.py": f"def later_{n}(): pass\n"})
+            # A backlog is left for the daily cleanup, not drained in the build's own time.
+            with patch.object(index, "BUILD_DRAIN_SECONDS", 0):
+                index.build(self.repo, "HEAD", self.cache, deadline=index.time.monotonic() + 3000)
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT revision FROM expired").fetchall(), [(first,)])
+        # An expired snapshot is not served while its files wait to be deleted.
+        self.assertEqual(index.lookup(self.cache, first, ["payable"]), [])
+        head = self.commit(**{"a.py": "def refundable(): pass\n"})
+        with patch.object(index, "drain", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["refundable"]), [("a.py", 1, "definition")])
+        # With nothing left to do, a cleanup whose time is spent is not a failure.
+        self.assertEqual(index.reconcile(self.cache, [], None), 0)
+        self.assertEqual(index.reconcile(self.cache, [], index.time.monotonic() - 1), 0)
+
+    def test_a_git_config_timeout_is_a_refusal(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        with patch.object(index.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 10)), \
+                self.assertRaises(index.ReviewError):
+            index.partial_clone(args, env)

@@ -22,7 +22,7 @@ from .source import ReviewError, child_env, command_prefix, valid_sha
 # grammar packages they name the database file, so a writer with other rules never reads or
 # overwrites this one. The index never deletes another key's file: an image still running may
 # have it open. An operator deletes the files of retired images.
-LAYOUT = "v1"
+LAYOUT = "v2"
 EXTRACTOR = 2
 DATABASE_DIR = Path("repository-index")
 GRAMMAR_PACKAGES = ("tree-sitter", "tree-sitter-go", "tree-sitter-java", "tree-sitter-javascript",
@@ -65,6 +65,9 @@ MAX_BYTES = 256 * 1024 * 1024
 MAX_POSTINGS = 1_000_000
 # Files of expired snapshots deleted per cleanup transaction, so cleanup keeps its progress.
 DRAIN_ROWS = 500
+# A build spends at most this long deleting what expired, so a backlog cannot use up the time
+# meant for indexing; the daily cleanup after the builds does the rest.
+BUILD_DRAIN_SECONDS = 30
 LOOKUP_SECONDS = 0.25
 # How long a build waits for another build's write lock when it has no deadline of its own.
 LOCK_SECONDS = 1800
@@ -267,8 +270,12 @@ def partial_clone(args, env, deadline=None):
     """Whether Git is set up to leave blobs to a promisor remote. Git itself reads each
     `remote.*.promisor` as a boolean, so every spelling it accepts counts."""
     def git(*command):
-        return subprocess.run([*args, "config", *command], env=env, capture_output=True,
-                              timeout=git_seconds(10, deadline))
+        try:
+            return subprocess.run([*args, "config", *command], env=env, capture_output=True,
+                                  timeout=git_seconds(10, deadline))
+        except subprocess.TimeoutExpired:
+            check_deadline(deadline)
+            raise ReviewError("Git configuration unavailable") from None
     found = git("-z", "--name-only", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$")
     if found.returncode not in (0, 1):
         raise ReviewError("Git configuration unavailable")
@@ -389,7 +396,11 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
         # Deleting what expired is not part of the snapshot: it runs after the commit, in small
         # transactions, until done or the deadline. What is left, the next build or cleanup does.
         db.isolation_level = None
-        drain(db, deadline)
+        cap = time.monotonic() + BUILD_DRAIN_SECONDS
+        try:
+            drain(db, cap if deadline is None else min(deadline, cap))
+        except sqlite3.Error:
+            pass  # the snapshot is published; what is left, a later run deletes
     return commit, file_count, parsed
 
 
@@ -457,7 +468,6 @@ def drop_owners(db, where, params):
     for revision in revisions:
         if not db.execute("SELECT 1 FROM owners WHERE revision=?", (revision,)).fetchone():
             db.execute("INSERT OR IGNORE INTO expired VALUES(?)", (revision,))
-            db.execute("DELETE FROM partial WHERE revision=?", (revision,))
     return bool(revisions)
 
 
@@ -480,8 +490,8 @@ def drain(db, deadline=None):
                 if not drain_step(db):
                     return True
         except IndexLimit:
-            return False
-    return False
+            break
+    return not db.execute("SELECT 1 FROM expired LIMIT 1").fetchone()
 
 
 def drain_step(db):
@@ -493,6 +503,8 @@ def drain_step(db):
         db.execute("SELECT path, lang, oid FROM files WHERE revision=? LIMIT ?", (revision, DRAIN_ROWS)).fetchall()
     if not rows:  # owned again, or no files left
         db.execute("DELETE FROM expired WHERE revision=?", (revision,))
+        if not db.execute("SELECT 1 FROM owners WHERE revision=?", (revision,)).fetchone():
+            db.execute("DELETE FROM partial WHERE revision=?", (revision,))
         return True
     db.executemany("DELETE FROM files WHERE revision=? AND path=?", ((revision, path) for path, _, _ in rows))
     release_blobs(db, {(lang, oid) for _, lang, oid in rows})
@@ -519,7 +531,7 @@ def reconcile(cache_dir, configured, deadline=None):
             db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
             db.executemany("INSERT OR IGNORE INTO orphans VALUES(?)",
                            ((checkout,) for _, checkout in gone if checkout is not None))
-        while True:
+        while db.execute("SELECT 1 FROM orphans LIMIT 1").fetchone():
             check_deadline(deadline)
             with release_batch(db, deadline):
                 row = db.execute("SELECT checkout FROM orphans LIMIT 1").fetchone()
@@ -603,8 +615,9 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     hits = []
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
-            # A partial snapshot's misses would read as absent code.
-            if db.execute("SELECT 1 FROM partial WHERE revision=?", (revision,)).fetchone():
+            # A partial snapshot's misses would read as absent code; an expired one may be half deleted.
+            if db.execute("SELECT 1 FROM partial WHERE revision=? UNION ALL SELECT 1 FROM expired WHERE revision=?",
+                          (revision, revision)).fetchone():
                 return []
             end = time.monotonic() + LOOKUP_SECONDS
             deadline = end
