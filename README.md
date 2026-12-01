@@ -138,7 +138,7 @@ In `REVIEW_PROJECTS`, use `"managed": true` in place of a checkout path for a ma
 
 ## Request a review in a PR or MR
 
-Post a new comment containing just `/review` on an open GitHub PR or GitLab MR to use the project’s default review depth. Use `/review-regular`, `/review-mid` or `/review-max` to select a specific depth. See [Review tiers](#review-tiers). The service polls the configured projects every two minutes by default. It accepts new requests from the human accounts you configure and posts the result on the reviewed head. Setup takes GitHub or GitLab usernames and stores their numeric account IDs. A poll uses zero model tokens. Requests run one at a time with the selected tier’s budget and the shared cache.
+Post a new comment containing just `/review` on an open GitHub PR or GitLab MR to use the project’s default review depth. Use `/review-regular`, `/review-mid` or `/review-max` to select a specific depth. Installations with Assay F1 enabled also accept `/review-f1`. See [Review tiers](#review-tiers). The service polls the configured projects every two minutes by default. It accepts new requests from the human accounts you configure and posts the result on the reviewed head. Setup takes GitHub or GitLab usernames and stores their numeric account IDs. A poll uses zero model tokens. Requests run one at a time with the selected tier’s budget and the shared cache.
 
 The helper lists open changes on every cycle and reads their conversations, including changes with no new commits, but no longer all of them on every cycle. A change the poller has not read before is read at once. After that it is read again after the poll interval, and each complete read that finds nothing new and sees the same number of comments and the same newest comment doubles that wait, up to `REVIEW_POLL_IDLE_MAX_SECONDS` (900 seconds by default, set as an environment variable on the reviewer). A change whose comments changed since the previous read, or that just had a request, goes back to the poll interval. A value no larger than the poll interval turns this off: every change is read on every cycle, and the saved waits are dropped at that start. A new `/review` on a quiet change is picked up on the next cycle that reads it. The change is due within 15 minutes by default, and the time to detect the request also includes any time spent running the previous cycle, including queued reviews, and waiting for the next cycle to start. An incomplete read is repeated on the next cycle and never lengthens the wait. The schedule is stored in the state volume, so a restart keeps it. Each cycle logs how many changes it read and how many it left for later. Set `REVIEW_POLL_IDLE_MAX_SECONDS` equal to the poll interval to read every open change on every cycle, as before. The poller skips old commands, edits detectable from the forge timestamps, bot responses and ordinary messages. For GitLab, an otherwise eligible command gets a single [GitLab note lookup](https://docs.gitlab.com/api/notes/#retrieve-a-merge-request-note), using the configured GitLab reviewer credential and instance. Internal and system notes cannot start a review.
 
@@ -610,6 +610,23 @@ The model rates each finding's impact as `critical` for widespread loss or compr
 - Exit 0 means the requested full review/estimate completed, including a review with findings, unverified ones included. A review is `degraded` only when it covered less than was asked: a reviewable file the model did not review, a pass that failed or was skipped for the monthly allowance, a delivered tier below the requested one, or a verification pass that could not run or whose answer was rejected. Exit 2 means partial or degraded coverage, budget refusal, a model/tool error, a model answer whose findings were all dropped (`findings-dropped`) or a publication failure. Inspect `state`, `checks` and `findings` when using this in CI.
 
 ### Review tiers
+
+### Assay F1
+
+With the **Codex** provider and **login** authentication, choose **Yes** when the installer asks whether to enable
+`/review-f1`. The default for new and existing installations is **No**. You can change it later in **Settings →
+Timing and limits → Enable /review-f1**, or set `REVIEW_F1_ENABLED=1` in the reviewer environment.
+
+Post `/review-f1` on a configured PR or MR. For a local checkout with the reviewer's subscription login configured,
+run `cursor-review --f1 --base main --head HEAD` with `REVIEW_PROVIDER=codex` and `REVIEW_AUTH_MODE=login`.
+The reviewer uses the configured Codex model, defaulting to `gpt-6.2-sol`, with `xhigh` reasoning. General and
+Contracts independently read the diff and search base and head through a read-only Git navigator. The output combines
+their findings, validates cited ranges against the frozen head, and removes exact duplicates. Each pass can run
+for up to one hour. There is no configured input-token or finding-count budget. An installation or repository monthly
+input allowance precludes this mode because its input cannot be reserved in advance.
+
+The report records each pass and its provider-reported input, cached input and output tokens. Its prompt estimate
+covers only the initial instructions and metadata. A partial result identifies missing passes or unopened diffs.
 
 Set **Default review depth** for a repository on the setup settings page, or set `"default_tier": "mid"` in its project entry in `REVIEW_PROJECTS` or `projects.json`. The environment roster takes precedence over the saved roster. Valid depths are `regular`, `mid` and `max`. Existing entries without a default use `regular`. Comments keep the depth selected when they were queued.
 

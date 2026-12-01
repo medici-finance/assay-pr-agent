@@ -1,0 +1,138 @@
+import contextlib
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from types import SimpleNamespace
+from unittest.mock import patch
+
+from cursor_pr import cli, discovery, poll, settings, setup
+
+
+# A subscription CLI double. Drive the shipped navigator over stdio and inspect real Git
+# objects, without running the checkout or making a provider/forge request.
+CODEX = '''#!/usr/bin/env python3
+import json, os, pathlib, subprocess, sys
+if sys.argv[1:] == ["login", "status"]:
+    print("Logged in using ChatGPT")
+    sys.exit()
+assert "GH_TOKEN" not in os.environ and "OPENAI_API_KEY" not in os.environ
+assert not pathlib.Path(".git").exists()
+argv = sys.argv[1:]
+assert argv[argv.index("--model") + 1] == "gpt-6.2-sol"
+assert 'model_reasoning_effort="xhigh"' in argv and '--ignore-user-config' in argv
+prompt = sys.stdin.read()
+assert ("General regression review" in prompt) != ("Independent contract" in prompt)
+def config(name):
+    return json.loads(next(arg.split("=", 1)[1] for arg in argv if arg.startswith(name+"=")))
+requests = [{"jsonrpc":"2.0", "id":i, "method":"tools/call", "params":{"name":name,"arguments":args}}
+            for i, (name, args) in enumerate([("list_changed", {}), ("diff", {"path":"x.py"}),
+                ("read", {"tree":"base","path":"x.py"}), ("search", {"tree":"head","query":"new"})])]
+result = subprocess.run([config("mcp_servers.repo.command"), *config("mcp_servers.repo.args")],
+    input="".join(json.dumps(x)+chr(10) for x in requests), text=True, capture_output=True, check=True)
+data = [json.loads(x)["result"] for x in result.stdout.splitlines()]
+assert len(data)==4 and all(x["isError"] is False for x in data)
+assert "old" in data[2]["content"][0]["text"] and "new" in data[3]["content"][0]["text"]
+failed = pathlib.Path(os.environ["HOME"], "fail-contracts").exists() and "Independent contract" in prompt
+print(json.dumps({"type":"item.completed","item":{"type":"mcp_tool_call","server":"repo","tool":"diff",
+                  "status":"completed","arguments":{"path":"x.py"},"result":data[1]}}))
+print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":7}}))
+if failed:
+    sys.exit(1)
+finding = {"file":"x.py","start_line":1,"end_line":1,"message":"The caller breaks.","severity":"high"}
+pathlib.Path(argv[argv.index("--output-last-message")+1]).write_text(json.dumps(
+    {"findings":[finding, dict(finding, end_line=99)]}))
+'''
+
+
+class F1Tests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name)
+        self.repo = self.root / "repo"
+        self.repo.mkdir()
+        def git(*args):
+            return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
+                                            *args], cwd=self.repo, text=True).strip()
+        git("init", "-q")
+        (self.repo / "x.py").write_text("old\n")
+        git("add", ".")
+        git("commit", "-qm", "before")
+        self.base = git("rev-parse", "HEAD")
+        (self.repo / "x.py").write_text("new\n")
+        git("commit", "-qam", "after")
+        (self.repo / "x.py").write_text("uncommitted\n")
+        shim = self.root / "codex"
+        shim.write_text(CODEX)
+        shim.chmod(0o700)
+        self.enterContext(patch.dict(os.environ, {"PATH": str(self.root) + os.pathsep + os.environ["PATH"],
+                              "REVIEW_STATE_DIR": str(self.root / "state"), "REVIEW_LOGIN_DIR": str(self.root / "login"),
+                              "REVIEW_PROVIDER":"codex", "REVIEW_AUTH_MODE":"login", "GH_TOKEN":"fixture"}, clear=True))
+
+    def call(self, *options):
+        argv = ["cursor-review", "--f1", "--repo", str(self.repo), "--base", self.base, *options]
+        out, err = io.StringIO(), io.StringIO()
+        with patch("sys.argv", argv), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = cli.main()
+        return result, json.loads(out.getvalue()) if out.getvalue() else err.getvalue()
+
+    def test_default_off_and_explicit_requests(self):
+        self.assertIn("disabled", self.call()[1])
+        self.assertFalse((self.root / "login").exists())
+        now = datetime.now(timezone.utc)
+        project = SimpleNamespace(provider="gitlab", requesters={1}, requester_policy="allowlist")
+        note = dict(authorId=1, databaseId=2, body="/review-f1", createdAt=now.isoformat(), updatedAt=now.isoformat())
+        self.assertFalse(discovery.is_request(project, 1, note, now))
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        self.assertTrue(discovery.is_request(project, 1, note, now))
+        self.assertFalse(discovery.is_request(project, 1, dict(note, authorId=2), now))
+        self.assertEqual(poll.review_options(project, self.root, "f1"), ["--f1"])
+        os.environ["REVIEW_MONTHLY_INPUT_TOKENS"] = "100"
+        self.assertIn("monthly", self.call()[1])
+        del os.environ["REVIEW_MONTHLY_INPUT_TOKENS"]
+        self.assertIn("cannot be combined", self.call("--max-input-tokens", "100")[1])
+
+    def test_two_passes_union_and_receipt(self):
+        os.environ.update(REVIEW_F1_ENABLED="1", REVIEW_MAX_INPUT_TOKENS="1")
+        code, report = self.call()
+        self.assertEqual((code, report["state"]), (0, "reviewed"), report)
+        self.assertEqual(report["model_invocations"], 2)
+        self.assertEqual(report["model_usage"], dict(input_tokens=200, cached_input_tokens=40, output_tokens=14))
+        self.assertEqual([row["name"] for row in report["passes"]], ["general", "contracts"])
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(len(report["dropped"]), 2)
+        self.assertIsNone(report["max_input_tokens"])
+        with patch.object(cli, "post_comment") as posted:
+            cli.publish("acme/repo#1", report["head"], report)
+        self.assertIn("Assay F1", posted.call_args.args[3])
+        self.assertIn("200 input", posted.call_args.args[3])
+        self.assertIn("1 of 1 changed paths", posted.call_args.args[3])
+        self.assertEqual(self.call("--estimate")[1]["model_invocations"], 0)
+
+    def test_failed_second_pass_keeps_first_findings_and_both_costs(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        profile = self.root / "login/codex"
+        profile.mkdir(parents=True)
+        (profile / "fail-contracts").touch()
+        code, report = self.call()
+        self.assertEqual((code, report["state"]), (2, "partial"), report)
+        self.assertEqual([r["state"] for r in report["passes"]], ["called", "failed"])
+        self.assertEqual(len(report["findings"]), 1)
+        self.assertEqual(report["model_usage"]["output_tokens"], 14)
+
+    def test_settings_and_saved_setup(self):
+        field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
+        self.assertEqual(field["default"], "0")
+        config = {"projects": [], "secrets": {}, "settings": {}}
+        settings.edit_setting(config, self.root, self.root, field["name"], "1")
+        bundle = self.root / ".review-setup-fixture"
+        bundle.mkdir()
+        (bundle / "settings.json").write_text(json.dumps(config))
+        (self.root / "setup").symlink_to(bundle.name)
+        setup.apply_saved_setup(self.root)
+        self.assertEqual(os.environ[field["name"]], "1")

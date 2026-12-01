@@ -165,6 +165,8 @@ def build(report):
         "full_input_tokens": report.get("full_input_tokens"),
         "usage": usage_totals(decisive.get("model_usage", report.get("model_usage")) or {}),
         "coverage": {"reviewed": reviewed, "text": text, "percent": percent},
+        **({"diff_paths_opened": coverage["diff_paths_opened"], "changed": coverage["changed"]}
+           if "diff_paths_opened" in coverage else {}),
         "skipped": coverage.get("skipped", 0), "no_text": coverage.get("no_text", 0),
         "failed": coverage.get("failed", 0),
         "excluded": coverage.get("excluded", 0), "unavailable": coverage.get("unavailable", 0),
@@ -213,7 +215,10 @@ def render(receipt):
     elif receipt["state"] == "over-budget":
         head = "Receipt: over budget, no model call"
     limit = receipt["prompt_limit"] if receipt["state"] == "over-budget" else receipt["max_input_tokens"]
-    head += f". Prompt {receipt['estimated_input_tokens']:,} of {limit:,} estimated input tokens"
+    if limit is None:
+        head += ". No input-token budget"
+    else:
+        head += f". Prompt {receipt['estimated_input_tokens']:,} of {limit:,} estimated input tokens"
     # A budget refusal already reports the full estimate as its prompt size.
     full = receipt["full_input_tokens"]
     if receipt["state"] != "over-budget" and full is not None and full > receipt["first_prompt_limit"]:
@@ -224,7 +229,9 @@ def render(receipt):
     if usage:
         head += "; the CLI reported " + " and ".join(f"{usage[key]:,} {label}" for key, label in usage_labels if key in usage) + " tokens"
     coverage = receipt["coverage"]
-    if coverage["reviewed"] is None:
+    if "diff_paths_opened" in receipt:
+        foot = f"Coverage: opened diffs for {receipt['diff_paths_opened']} of {receipt['changed']} changed paths."
+    elif coverage["reviewed"] is None:
         foot = "Coverage: counts unavailable for this saved review."
     elif coverage["percent"] is None and receipt["unavailable"]:
         foot = "Coverage: no confirmed text files."

@@ -1,0 +1,325 @@
+"""Read-only stdio MCP server for one frozen pull request. Python stdlib only."""
+import argparse
+from contextlib import contextmanager
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+
+
+ROW_BYTES = 768
+GIT = shutil.which("git", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
+PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
+HUNK = re.compile(rb"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
+
+
+class InputError(ValueError):
+    pass
+
+
+def integer(description, minimum, maximum):
+    return dict(type="integer", description=description, minimum=minimum, maximum=maximum)
+
+
+PAGE = {"offset": integer("Number of results to skip. Defaults to zero.", 0, 2147483647),
+        "limit": integer("Maximum results in this page. Defaults to 40.", 1, 100)}
+LINES = {"start_line": integer("First line in this file or patch, starting at 1.", 1, 2147483647),
+         "limit": integer("Maximum lines in this page. Defaults to 50.", 1, 100),
+         "column": integer("First byte of each line to display, starting at 1. Use next_column to read long lines.", 1, 2147483647)}
+PATH = {"type": "string", "description": "Exact repository-relative path. No pathspecs or globs."}
+TREE = {"type": "string", "enum": ["head", "base", "diff_base"],
+        "description": "Frozen revision. Defaults to head. diff_base is the merge base."}
+
+
+def tool(name, description, properties, required=()):
+    return {"name": name, "description": description,
+            "inputSchema": {"type": "object", "properties": properties,
+                            "required": list(required), "additionalProperties": False},
+            "annotations": {"readOnlyHint": True, "destructiveHint": False,
+                            "idempotentHint": True, "openWorldHint": False}}
+
+
+TOOLS = {item["name"]: item for item in (
+    tool("list_changed", "Page through every change from the merge base to head. A rename is a deletion and addition.", PAGE),
+    tool("diff", "Read a changed path's unified diff. head_line and base_line are actual source line numbers. start_line indexes the PATCH, including its headers.", {"path": PATH, **LINES}, ["path"]),
+    tool("read", "Read numbered source lines from a regular tracked file at a frozen Git revision.", {"path": PATH, "tree": TREE, **LINES}, ["path"]),
+    tool("search", "Literal, case-sensitive search of tracked text at a frozen revision. Results have true source line numbers. Optional path restricts the search to an exact file or directory.", {"query":{"type":"string"}, "tree":TREE, "path":PATH, **PAGE}, ["query"]),
+)}
+
+
+def validate(name, arguments):
+    if name not in TOOLS or not isinstance(arguments, dict):
+        raise InputError("Unknown tool or invalid argument object")
+    shape = TOOLS[name]["inputSchema"]
+    if set(arguments) - shape["properties"].keys() or not set(shape["required"]) <= arguments.keys():
+        raise InputError("Required argument missing or unexpected argument")
+    for key, value in arguments.items():
+        rule = shape["properties"][key]
+        if rule["type"] == "integer":
+            if type(value) is not int or not rule["minimum"] <= value <= rule["maximum"]:
+                raise InputError(f"Invalid {key}")
+        elif not isinstance(value, str) or not value or "\0" in value:
+            raise InputError(f"Invalid {key}")
+        elif "enum" in rule and value not in rule["enum"]:
+            raise InputError(f"Invalid {key}")
+    if "path" in arguments:
+        parts = arguments["path"].split("/")
+        if any(p in ("", ".", "..") or p.lower() == ".git" for p in parts):
+            raise InputError("Use an exact repository-relative path")
+    if "query" in arguments and ("\n" in arguments["query"] or "\r" in arguments["query"] or len(arguments["query"]) > 512):
+        raise InputError("Use one literal search term of 1 to 512 characters")
+
+
+class Fields:
+    """Stream arbitrarily long delimited records while retaining only a bounded slice."""
+    def __init__(self, stream, initial=b""):
+        self.stream = stream
+        self.buffer = initial
+        self.eof = False
+
+    def field(self, delimiter, skip=0, take=ROW_BYTES):
+        size = 0
+        visible = bytearray()
+        prefix = bytearray()
+        while True:
+            if not self.buffer:
+                self.buffer = self.stream.read1(65536)
+                if not self.buffer:
+                    self.eof = True
+                    return (bytes(visible), size, bytes(prefix)) if size else None
+            position = self.buffer.find(delimiter)
+            segment = self.buffer if position < 0 else self.buffer[:position]
+            if len(prefix) < 160:
+                prefix.extend(segment[:160-len(prefix)])
+            if size < skip + take and size + len(segment) > skip:
+                visible.extend(segment[max(0, skip-size):skip+take-size])
+            size += len(segment)
+            if position >= 0:
+                self.buffer = self.buffer[position+1:]
+                return bytes(visible), size, bytes(prefix)
+            self.buffer = b""
+
+
+def revision(s):
+    if not re.fullmatch(r"(?:[a-fA-F0-9]{40}|[a-fA-F0-9]{64})", s):
+        raise InputError("The base and head must be full commit object IDs")
+    return s.lower()
+
+
+class Navigator:
+    def __init__(self, repo, base, head, scratch, target_repo=None, patch_base=None):
+        if not GIT:
+            raise InputError("Git is unavailable")
+        self.cwd = scratch
+        self.env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": scratch,
+                    "XDG_CONFIG_HOME": scratch, "GIT_CONFIG_NOSYSTEM": "1",
+                    "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
+                    "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
+                    "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0",
+                    "GIT_NO_REPLACE_OBJECTS": "1", "GIT_LITERAL_PATHSPECS": "1"}
+        self.command = [GIT, "--no-pager", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
+                        "-c", "core.hooksPath="+os.devnull, "-c", "protocol.allow=never",
+                        "-c", "color.ui=false", "-c", "submodule.recurse=false"]
+        if target_repo and Path(target_repo).resolve() != Path(repo).resolve():
+            objects = self.small("-C", str(target_repo), "rev-parse", "--path-format=absolute", "--git-path", "objects")
+            self.env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(objects.rstrip(b"\n"))
+        discovered = self.small("-C", str(Path(repo).resolve()), "rev-parse", "--absolute-git-dir")
+        self.command.extend(["--git-dir="+os.fsdecode(discovered.rstrip(b"\n"))])
+        self.trees = {"base": revision(base), "head": revision(head)}
+        for oid in self.trees.values():
+            if self.small("cat-file", "-t", oid).strip() != b"commit":
+                raise InputError("Base and head must both identify commits")
+        self.trees["diff_base"] = (revision(patch_base) if patch_base else
+                                   self.small("merge-base", self.trees["base"], self.trees["head"]).decode().strip())
+        self.env["GIT_ATTR_SOURCE"] = self.trees["head"]
+        raw = self.small("diff-tree", "-r", "--no-commit-id", "--no-renames", "--no-ext-diff",
+                         "--no-textconv", "--name-status", "-z", self.trees["diff_base"], self.trees["head"], "--")
+        parts = raw.split(b"\0")
+        self.changes = {os.fsdecode(p): status.decode("ascii") for status,p in zip(parts[::2],parts[1::2])}
+
+    def small(self, *args):
+        p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                           env=self.env, cwd=self.cwd, timeout=45)
+        if p.returncode:
+            raise InputError(f"Git could not read the requested frozen object ({p.returncode})")
+        return p.stdout
+
+    @contextmanager
+    def stream(self, args, *, binary_check=False, accepted=(0,)):
+        # grep can exit with the ordinary no-match code even when a blob was
+        # unavailable. Its diagnostic must not become evidence of absence.
+        with tempfile.TemporaryFile(dir=self.cwd) as diagnostics:
+            proc = subprocess.Popen(self.command+args, stdout=subprocess.PIPE, stderr=diagnostics,
+                                    env=self.env, cwd=self.cwd)
+            timer = threading.Timer(75, proc.kill)
+            timer.daemon = True
+            timer.start()
+            try:
+                initial = proc.stdout.read(8192) if binary_check else b""
+                if b"\0" in initial:
+                    raise InputError("Binary file; source lines are unavailable")
+                r = Fields(proc.stdout, initial)
+                yield r
+                if (r.eof and proc.wait() not in accepted) or os.fstat(diagnostics.fileno()).st_size:
+                    raise InputError("Git could not finish reading this frozen tree. An object may be missing.")
+            finally:
+                timer.cancel()
+                if proc.poll() is None:
+                    proc.kill()
+                proc.stdout.close()
+                proc.wait()
+
+    def resolve_file(self, tree, path):
+        record = self.small("ls-tree", "-z", "--full-tree", tree, "--", path).rstrip(b"\0")
+        metadata, _, found = record.partition(b"\t")
+        if not record or found != os.fsencode(path):
+            raise InputError("Path does not name a tracked file in this tree")
+        mode, kind, oid = metadata.split()
+        if kind != b"blob" or mode not in (b"100644", b"100755"):
+            raise InputError("Only regular tracked files can be read; symlinks and gitlinks are not followed")
+        return oid.decode("ascii")
+
+    def lines(self, name, args):
+        path, tree = args["path"], self.trees[args.get("tree","head")]
+        first, count, column = args.get("start_line",1), args.get("limit",50), args.get("column",1)
+        if name == "read":
+            cmd = ["cat-file", "blob", self.resolve_file(tree, path)]
+        else:
+            if path not in self.changes:
+                raise InputError("Path is outside the pull request diff")
+            cmd = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+                   "--no-relative", "--ignore-submodules=none", "--unified=3",
+                   self.trees["diff_base"], self.trees["head"], "--", path]
+        rows = []
+        n = 0
+        head = base = 0
+        head_left = base_left = 0
+        more = None
+        with self.stream(cmd, binary_check=name=="read") as reader:
+            while (item := reader.field(b"\n", column-1)) is not None:
+                piece, length, prefix = item
+                n += 1
+                if n >= first+count:
+                    more = n
+                    break
+                row = {"line":n}
+                if name == "diff":
+                    h = HUNK.match(prefix)
+                    if h:
+                        base, base_left = int(h[1]), int(h[2] or b"1")
+                        head, head_left = int(h[3]), int(h[4] or b"1")
+                    elif base_left or head_left:
+                        marker = prefix[:1]
+                        if head_left and marker in (b"+",b" "):
+                            row["head_line"] = head
+                            head += 1
+                            head_left -= 1
+                        if base_left and marker in (b"-",b" "):
+                            row["base_line"] = base
+                            base += 1
+                            base_left -= 1
+                if n >= first:
+                    row["text"] = piece.decode("utf-8","replace")
+                    if length > column-1+len(piece):
+                        row["next_column"] = column+len(piece)
+                    rows.append(row)
+        return {"path":path, "revisions":self.trees, "tree":args.get("tree","head") if name=="read" else "diff_base...head",
+                "rows":rows, "next_start_line":more}
+
+    def search(self, args):
+        tree = self.trees[args.get("tree","head")]
+        offset, limit = args.get("offset",0), args.get("limit",40)
+        cmd = ["grep","--threads=1","--no-color","--no-recurse-submodules","--no-textconv",
+               "-I","--full-name","-n","--column","-z","-F","-e",args["query"],tree,"--"]
+        if "path" in args:
+            cmd.append(args["path"])
+        matches = []
+        seen = 0
+        more = None
+        with self.stream(cmd, accepted=(0,1)) as reader:
+            while (p := reader.field(b"\0", take=65536)) is not None:
+                line = reader.field(b"\0", take=24)
+                col = reader.field(b"\0", take=24)
+                if not line or not col or not line[0].isdigit() or not col[0].isdigit():
+                    raise InputError("Incomplete Git search output")
+                context_from = max(1, int(col[0])-100)
+                hit = reader.field(b"\n", context_from-1)
+                if hit is None or not p[0].startswith(tree.encode()+b":") or len(p[0]) != p[1]:
+                    raise InputError("Incomplete Git search record")
+                if seen >= offset+limit:
+                    more = seen
+                    break
+                if seen >= offset:
+                    matches.append({"path":os.fsdecode(p[0][len(tree)+1:]), "line":int(line[0]),
+                                    "column":int(col[0]), "text_from_column":context_from,
+                                    "text":hit[0].decode("utf-8","replace")})
+                seen += 1
+        return {"revision":tree, "matches":matches, "next_offset":more}
+
+    def call(self, name, args):
+        validate(name, args)
+        if name == "list_changed":
+            start, limit = args.get("offset",0), args.get("limit",40)
+            paths = list(self.changes)[start:start+limit]
+            return {"revisions":self.trees, "total":len(self.changes),
+                    "changes":[{"path":p,"status":self.changes[p]} for p in paths],
+                    "next_offset":start+len(paths) if start+len(paths) < len(self.changes) else None}
+        if name == "search":
+            return self.search(args)
+        return self.lines(name,args)
+
+
+def reply(navigator, msg):
+    if not isinstance(msg,dict) or msg.get("jsonrpc") != "2.0":
+        return {"jsonrpc":"2.0","id":None,"error":{"code":-32600,"message":"Invalid request"}}
+    if "id" not in msg:
+        return None
+    ident, method, params = msg["id"], msg.get("method"), msg.get("params",{})
+    if not isinstance(params,dict):
+        return {"jsonrpc":"2.0","id":ident,"error":{"code":-32602,"message":"Expected an object"}}
+    if method == "initialize":
+        version=params.get("protocolVersion")
+        result={"protocolVersion":version if version in PROTOCOLS else PROTOCOLS[0],
+                "capabilities":{"tools":{"listChanged":False}},
+                "serverInfo":{"name":"frozen-pr-navigator","version":"1.0.0"}}
+    elif method == "ping":
+        result={}
+    elif method == "tools/list":
+        result={"tools":list(TOOLS.values())}
+    elif method == "tools/call":
+        try:
+            value=navigator.call(params.get("name"), params.get("arguments",{}))
+            result={"content":[{"type":"text","text":json.dumps(value, separators=(",",":"))}],"isError":False}
+        except (ValueError, TypeError, OSError, subprocess.SubprocessError) as error:
+            result={"content":[{"type":"text","text":str(error)}],"isError":True}
+    else:
+        return {"jsonrpc":"2.0","id":ident,"error":{"code":-32601,"message":"Method not found"}}
+    return {"jsonrpc":"2.0","id":ident,"result":result}
+
+
+def main():
+    parser=argparse.ArgumentParser()
+    parser.add_argument("--repo",required=True)
+    parser.add_argument("--base",required=True)
+    parser.add_argument("--head",required=True)
+    parser.add_argument("--target-repo")
+    parser.add_argument("--patch-base")
+    args=parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="pr-navigator-") as scratch:
+        nav=Navigator(args.repo,args.base,args.head,scratch,args.target_repo,args.patch_base)
+        for line in sys.stdin.buffer:
+            try:
+                result=reply(nav,json.loads(line))
+            except (ValueError,UnicodeError):
+                result={"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Invalid JSON"}}
+            if result is not None:
+                print(json.dumps(result,separators=(",",":")),flush=True)
+
+
+if __name__=="__main__":
+    main()
