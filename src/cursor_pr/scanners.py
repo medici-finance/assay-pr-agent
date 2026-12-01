@@ -186,6 +186,7 @@ def completed(tool, path, origin, findings):
 
 def local(root, head, tool, path, cache, *, timeout=90, offline=False):
     result = {"tool": tool, "path": path, "source": "local", "state": "could-not-check", "findings": []}
+    started = time.monotonic()
     try:
         if not safe_path(path):
             raise ValueError("Invalid input path")
@@ -242,9 +243,16 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
             if proc.returncode and not findings:
                 raise ValueError("Unclassified scanner exit")
         result = completed(tool, path, "local", findings)
-        if profile and profile == scan_cache.profile(tool, cache):
+        after = scan_cache.profile(tool, cache)
+        if profile and profile == after:
             result["profile"] = profile
             scan_cache.store(cached, findings)
+        elif refresh and after and (remaining := timeout - (time.monotonic() - started)) > 0:
+            # The refresh changed the archive. Scan again offline against the snapshot it left, so this
+            # result carries a profile the base scan can match.
+            again = local(root, head, tool, path, cache, timeout=remaining, offline=True)
+            if again["state"] == "complete" and again.get("profile"):
+                return again
         return result
     except READ_ERRORS:
         result["reason"] = "source, scanner or advisory database unavailable" if tool == "osv-scanner" else "source unavailable or scanner failed"
@@ -364,7 +372,7 @@ def with_description(finding, text):
 
 def summary(checks):
     lines = ["Static checks"]
-    introduced, unavailable, advisories, findings = [], [], [], []
+    introduced, introduced_advisories, unavailable, advisories, findings = [], [], [], [], []
     for check in checks:
         label = f"{check['tool']} ({check['source']})"
         if check["state"] != "complete":
@@ -374,10 +382,11 @@ def summary(checks):
             change = row.get("change") or ("baseline unavailable" if check.get("comparison") == "unavailable" else "")
             scope = f" [{change}]" if change else ""
             finding = f"{label}{scope} {location} — {row['rule']} {row['message']}"
-            if row.get("change") == "introduced":
-                introduced.append(with_description(finding, row.get("advisory_summary")))
-            elif check["tool"] == "osv-scanner":
-                advisories.append(with_description(finding, row.get("advisory_summary")))
+            if check["tool"] == "osv-scanner":
+                group = introduced_advisories if row.get("change") == "introduced" else advisories
+                group.append(with_description(finding, row.get("advisory_summary")))
+            elif row.get("change") == "introduced":
+                introduced.append(finding)
             else:
                 findings.append(finding)
     for tool in TOOLS:
@@ -387,7 +396,8 @@ def summary(checks):
             count = sum(len(c["findings"]) for c in group)
             incomplete = sum(c["state"] != "complete" for c in group)
             lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
-    entries = unavailable + introduced + advisories + findings
+    # Dependency advisories come before lint, as without a baseline; introduced rows lead each group.
+    entries = unavailable + introduced_advisories + advisories + introduced + findings
     for finding in entries[:30]:
         lines.append(f"- {fence(finding, ROW_LIMIT)}")
     if len(entries) > 30:

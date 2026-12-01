@@ -24,6 +24,14 @@ def file_digest(path):
     return _file_digest(path, (stat.st_dev, stat.st_ino, stat.st_size, stat.st_ctime_ns, stat.st_mtime_ns))
 
 
+# The code that runs a scanner and normalizes its report. A deployment that changes it starts a new cache.
+SOURCES = (Path(__file__).with_name("scanners.py"), Path(__file__))
+
+
+def _code_version(sources):
+    return digest([file_digest(path) for path in sources])
+
+
 def profile(tool, db):
     """The local runner supplies one file and built-in rules. CI profiles are unknown."""
     executable = shutil.which(tool)
@@ -36,7 +44,7 @@ def profile(tool, db):
                 archives.append((path.parent.name, file_digest(path)))
             if not archives:
                 return None
-        return digest(["isolated-scan-v1", tool, file_digest(Path(executable)), archives,
+        return digest(["isolated-scan-v1", _code_version(SOURCES), tool, file_digest(Path(executable)), archives,
                        os.getenv("REVIEW_WITHHELD_IDENTIFIERS", ""),
                        os.getenv("REVIEW_PRIVATE_REPOSITORIES", "")])
     except OSError:

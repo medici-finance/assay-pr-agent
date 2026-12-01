@@ -348,16 +348,80 @@ print('{"results":[]}')
         cache = self.root/"state"/"osv-db"
         with patch.dict(os.environ, {"PATH": str(binary.parent)+os.pathsep+os.environ["PATH"],
                                      "REVIEW_OSV_DOWNLOAD_DATABASES": "1"}):
+            # The first refresh downloads the archive; an offline scan of the same snapshot gives the profile.
             fresh = scanners.local(self.root,self.head,"osv-scanner",LOCK,cache)
             self.assertEqual(fresh["state"],"complete")
-            self.assertNotIn("profile", fresh)
+            self.assertTrue(fresh["profile"])
+            self.assertEqual(binary.with_suffix(".calls").read_text(),"11")
             stable = scanners.local(self.root,self.head,"osv-scanner",LOCK,cache)
-            self.assertTrue(stable["profile"])
+            self.assertEqual(stable["profile"], fresh["profile"])
             cached = scanners.local(self.root,self.head,"osv-scanner",LOCK,cache,offline=True)
             self.assertTrue(cached["cache_hit"])
             refreshed = scanners.local(self.root,self.head,"osv-scanner",LOCK,cache)
             self.assertFalse(refreshed.get("cache_hit"))
-            self.assertEqual(binary.with_suffix(".calls").read_text(),"111")
+            self.assertEqual(binary.with_suffix(".calls").read_text(),"1111")
+
+    def test_osv_refresh_that_updates_the_archive_still_compares_with_the_base(self):
+        binary = self.root/"bin"/"osv-scanner"
+        binary.parent.mkdir()
+        # Each refresh publishes a new archive; the advisory is reported on both revisions.
+        binary.write_text("""#!/usr/bin/env python3
+import json, os, sys, time
+from pathlib import Path
+db = Path(os.environ['OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY'])/'osv-scalibr'/'PyPI'/'all.zip'
+if '--download-offline-databases' in sys.argv:
+    db.parent.mkdir(parents=True, exist_ok=True)
+    db.write_bytes(str(time.time_ns()).encode())
+lock = sys.argv[sys.argv.index('--lockfile') + 1]
+print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"name":"fixturelib","version":"1.0.0"},
+    "vulnerabilities":[{"id":"PYSEC-1"}]}]}]}))
+""")
+        binary.chmod(0o700)
+        cache = self.root/"state"/"osv-db"
+        archive = cache/"osv-scalibr"/"PyPI"/"all.zip"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"yesterday")
+        lockfile = self.root/LOCK
+        lockfile.write_text("fixturelib==1.0.0\nother==2.0\n")
+        subprocess.run(["git","-C",str(self.root),"-c","user.name=Test","-c","user.email=t@example.org",
+                        "commit","-qam","bump"],check=True)
+        head = subprocess.check_output(["git","-C",str(self.root),"rev-parse","HEAD"],text=True).strip()
+        file = source.File(LOCK, "@@ -1 +1,2 @@\n fixturelib==1.0.0\n+other==2.0\n", "modified")
+        with patch.dict(os.environ, {"PATH": str(binary.parent)+os.pathsep+os.environ["PATH"],
+                                     "REVIEW_OSV_DOWNLOAD_DATABASES": "1"}):
+            check = scanners.local(self.root,head,"osv-scanner",LOCK,cache)
+            checks = {("osv-scanner",LOCK): check}
+            scanners.compare_base(checks,[file],self.root,self.root,self.head,cache,time.monotonic()+30)
+        self.assertEqual(check["comparison"],"complete")
+        self.assertEqual([r["change"] for r in check["findings"]],["also reported on base"])
+
+    def test_profile_changes_with_the_code_that_normalizes_reports(self):
+        sources = []
+        for name in ("scanners.py","scan_cache.py"):
+            sources.append(self.root/name)
+            sources[-1].write_text("# release 1\n")
+        with patch("shutil.which",return_value=shutil.which("git")), \
+                patch.object(scanners.scan_cache,"SOURCES",tuple(sources)):
+            old = scanners.scan_cache.profile("hadolint", self.root)
+            sources[0].write_text("# release 2 parses messages differently\n")
+            self.assertNotEqual(old, scanners.scan_cache.profile("hadolint", self.root))
+
+    def test_summary_keeps_dependency_advisories_ahead_of_new_lint(self):
+        lint = [dict(rule="DL3008",line=n,message="pin versions",change="introduced") for n in range(1,41)]
+        dockerfile = dict(scanners.completed("hadolint",DOCKER,"local",lint),comparison="complete")
+        advisory = dict(scanners.completed("osv-scanner",LOCK,"local",
+                        [dict(rule="PYSEC-1",line=None,message="fixturelib 1.0.0",change="also reported on base")]),
+                        comparison="complete")
+        new_advisory = dict(scanners.completed("osv-scanner","other/uv.lock","local",
+                            [dict(rule="PYSEC-2",line=None,message="other 2.0",change="introduced")]),
+                            comparison="complete")
+        lines = scanners.summary([dockerfile, advisory, new_advisory])
+        rows = [line for line in lines if line.startswith("- `")]
+        self.assertEqual(len(rows), 30)
+        self.assertIn("PYSEC-2", rows[0])
+        self.assertIn("PYSEC-1", rows[1])
+        self.assertIn("DL3008", rows[2])
+        self.assertEqual(lines[-1], "12 additional entries omitted.")
 
     def test_comparison_keeps_ambiguous_duplicates_and_hides_untrusted_prose_from_model(self):
         def lint(code, n):
