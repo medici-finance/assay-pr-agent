@@ -7,14 +7,23 @@ import subprocess
 import signal
 import sys
 import tempfile
+import time
 
-from . import engine, f1_navigator, monthly_budget, policy, providers, receipt, severity, supervise
+from . import (engine, f1_navigator, guidance_target, monthly_budget, policy, providers, receipt, review_rules,
+               severity, supervise)
 from .login import auth_mode, login_directory, login_env
 from .setup import saved_integer, state_dir
 from .source import ReviewError, valid_sha
 
 
 MODEL = "gpt-6.2-sol"
+# An anchor longer than this does not tie a finding to the change by containing a changed line;
+# the finding must name its cause.
+ANCHOR_TIE_LINES = 40
+# Patch shapes computed after the passes, for the coverage replay and for validating findings, share
+# one budget, which the poller's deadline includes. Once it is spent, a diff not yet shaped counts as
+# unread and cannot be cited by line.
+REPLAY_SECONDS = 600
 PASS_SECONDS = 3600
 SKILLS = {
     "general": """# General regression review
@@ -93,59 +102,91 @@ def inspect_events(stream, row):
     row["model_usage"] = turns[0]
 
 
-def file_level(navigator, path):
+def shape(navigator, path, budget=None):
+    """A path's patch shape, drawing on the shared shape budget when one is given. Once the budget is
+    spent, a shape not already known is unavailable and the path cannot be cited by line."""
+    if budget is None or path in navigator.shapes:
+        return navigator.patch_shape(path)
+    remaining = min(budget["seconds"], f1_navigator.SHAPE_SECONDS)
+    if remaining <= 0:
+        raise f1_navigator.InputError("The shape budget for this review is spent.")
+    started = time.monotonic()
+    try:
+        return navigator.patch_shape(path, seconds=f1_navigator.SHAPE_SECONDS
+                                     if remaining >= f1_navigator.SHAPE_SECONDS - 1 else remaining)
+    finally:
+        budget["seconds"] -= time.monotonic() - started
+
+
+def file_level(navigator, path, budget=None):
     """Whether the frozen diff changes path as a whole: deleted, its file mode or type changed, its
     content binary, or no head line to cite at all (an added empty file)."""
     return (isinstance(path, str) and path in navigator.changes and
-            (navigator.changes[path] == "D" or navigator.patch_shape(path)[2] or navigator.has_binary_side(path)
-             or not navigator.patch_shape(path)[1]))
+            # Facts that need no shape first, so a spent shape budget cannot hide them.
+            (navigator.changes[path] == "D" or navigator.has_binary_side(path) or shape(navigator, path, budget)[2]
+             or not shape(navigator, path, budget)[1]))
 
 
-def in_change(navigator, path, start, end):
+def in_change(navigator, path, start, end, budget=None):
     """Whether head lines start..end of path include a line the frozen diff adds or borders a removal."""
     if (type(start) is not int or type(end) is not int or not 1 <= start <= end or not isinstance(path, str)
             or path not in navigator.changes):
         return False
     if navigator.changes[path] == "D":
         return False  # A deleted file has no head lines; it is named as a cause with line 0.
-    heads = navigator.patch_shape(path)[1]
+    heads = shape(navigator, path, budget)[1]
     return any(start <= line <= end for line in heads)
 
 
-def validated(items, navigator):
+def validated(items, navigator, budget=None):
     # Unchanged lines may be the anchor (a caller's regression can surface in an unchanged callee),
     # but a finding must overlap a changed hunk itself or name the changed head line behind it.
+    # Inside F1 a path has one form, the navigator's escaped name; it is decoded only where a real
+    # path is needed. A finding whose path is not plain UTF-8 without a backslash is published
+    # unanchored: no forge ever receives an escaped name as a real path.
     findings, dropped = [], []
     for item in items:
         try:
             # A malformed item costs only itself, not the pass's other findings.
-            path, start, end = item["file"], item["start_line"], item["end_line"]
+            name, start, end = item["file"], item["start_line"], item["end_line"]
             message, level = item["message"].strip(), severity.normalized(item["severity"])
-            cause, cause_file = item.get("changed_line"), item.get("changed_file")
+            cause, cause_name = item.get("changed_line"), item.get("changed_file")
+            if not isinstance(name, str):
+                raise TypeError
         except (KeyError, TypeError, AttributeError, ValueError):
             dropped.append({"reason": "malformed finding"})
             continue
         try:
             if type(start) is not int or type(end) is not int or not 1 <= start <= end or not message:
                 raise ValueError
-            lines = navigator.call("read", {"path": path, "start_line": end, "limit": 1})
+            lines = navigator.call("read", {"path": name, "start_line": end, "limit": 1})
             if not lines["rows"]:
                 raise ValueError
+            path = navigator.real(name)
         except (ValueError, OSError, subprocess.SubprocessError):
             dropped.append({"reason": "invalid head anchor or message"})
             continue
+        # The cause and the anchor are checked apart: a lookup that fails for one, such as a shape the
+        # spent budget can no longer compute, does not hide what the other already proves.
+        tied = False
         try:
             # A deletion or a file-mode change has no head line: naming the file is the link.
-            tied = (in_change(navigator, path, start, end) or
-                    in_change(navigator, cause_file, cause, cause) or
-                    (type(cause) is int and cause == 0 and file_level(navigator, cause_file)))
+            cause_file = navigator.real(cause_name)
+            tied = (in_change(navigator, cause_file, cause, cause, budget) or
+                    (type(cause) is int and cause == 0 and file_level(navigator, cause_file, budget)))
         except (ValueError, OSError, subprocess.SubprocessError):
-            tied = False
+            pass
+        if not tied and end - start < ANCHOR_TIE_LINES:
+            try:
+                tied = in_change(navigator, path, start, end, budget)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                pass
         if not tied:
             dropped.append({"reason": "not tied to a changed hunk"})
             continue
-        findings.append(dict(path=path, line=start, end_line=end, message=message, title="Regression",
-                             severity=level, evidence="head-range"))
+        shown = navigator.shown(path)
+        findings.append(dict(path=shown, line=start, end_line=end, message=message, title="Regression",
+                             severity=level, evidence="head-range", **({} if shown == path else {"anchored": False})))
     return findings, dropped
 
 
@@ -157,8 +198,9 @@ def usage_sum(samples):
 
 
 def deadline():
-    """The poller's limit for one F1 review: both passes at their own limit, plus checkout and validation."""
-    return 2 * (PASS_SECONDS + supervise.GRACE_SECONDS + 10) + 900
+    """The poller's limit for one F1 review: both passes at their own limit, the shared coverage replay,
+    plus checkout and validation."""
+    return 2 * (PASS_SECONDS + supervise.GRACE_SECONDS + 10) + REPLAY_SECONDS + 900
 
 
 def run_provider(work, argv, prompt, env, events):
@@ -187,7 +229,7 @@ def run_provider(work, argv, prompt, env, events):
         os.close(life)
 
 
-def invoke(work, argv, prompt, env, row, navigator):
+def invoke(work, argv, prompt, env, row, navigator, opened=None, replay=None):
     # Each pass gets an empty working directory and a distinct transcript. Long navigator
     # responses go to a temporary file rather than accumulating in the poller's memory.
     (work / "schema.json").write_text(json.dumps(SCHEMA))
@@ -199,12 +241,19 @@ def invoke(work, argv, prompt, env, row, navigator):
             raise ReviewError("The F1 pass timed out.") from None
         finally:
             audit = work / "served.jsonl"
-            entries = [json.loads(line) for line in audit.read_text().splitlines()] if audit.exists() else []
-            row["diff_paths"] = sorted({entry["path"] for entry in entries if entry["complete"]})
+            entries = f1_navigator.receipts(audit.read_text()) if audit.exists() else []
+            replay = {"seconds": REPLAY_SECONDS} if replay is None else replay
+            started = time.monotonic()
+            complete, touched = f1_navigator.coverage(navigator, entries, seconds=min(replay["seconds"], REPLAY_SECONDS))
+            replay["seconds"] -= time.monotonic() - started
+            # Report lists use the navigator's reversible spelling, so no two files print the same.
+            row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
+            if opened is not None:
+                opened.update(complete)
         row["model_invocations"] = 1
         inspect_events(events, row)
         # A pass that read part of a diff keeps its answer; its unopened count marks the review partial.
-        if not entries:
+        if not touched:
             raise ReviewError("Codex did not read a frozen diff.")
         answer = work / "answer"
         if status or not answer.is_file() or answer.stat().st_size > 1024 * 1024:
@@ -213,11 +262,21 @@ def invoke(work, argv, prompt, env, row, navigator):
         items = response["findings"]
         if not isinstance(items, list) or type(response["evidence_complete"]) is not bool:
             raise ReviewError("Invalid F1 findings.")
-        findings, drops = validated(items, navigator)
+        findings, drops = validated(items, navigator, replay)
         return findings, drops, response["evidence_complete"]
 
 
-def run(args, change, checkout, target, *, before_call, note_models):
+def guidance(args, change, root, checkout, target, paths):
+    """The target commit's repository rules for the changed paths, from the same source and under the
+    same default-branch condition as the regular review, with their report."""
+    rules, report = review_rules.load(target, checkout, change.base, paths)
+    found = rules or report["omitted"] or report["unread_matching_rules"] or report["timed_out"]
+    if found and (reason := guidance_target.withheld(args, change, root)):
+        return [], review_rules.withheld(report, reason)
+    return [rule for rule in rules if rule.applies(paths)], report
+
+
+def run(args, change, checkout, target, *, before_call, note_models, root=None):
     if not valid_sha(change.base) or not valid_sha(change.head):
         raise ReviewError("Assay F1 requires both frozen commit IDs.")
     model = args.model if args.model and args.model != "auto" else MODEL
@@ -232,7 +291,14 @@ def run(args, change, checkout, target, *, before_call, note_models):
                       patch_base=patch_base, model=model, max_input_tokens=None, estimated_input_tokens=0,
                       model_invocations=0, model_usage=None, cache_hit=False, checks=[], findings=[], dropped=[],
                       omitted=[], passes=[], policy_findings=policy.findings(change.files))
+        rules, report["review_rules"] = guidance(args, change, root or checkout, checkout, target, paths)
+        rubric = RUBRIC
+        if rules:
+            rubric = RUBRIC.replace("Use only the repository navigator.",
+                                    "Use only the repository navigator and " + review_rules.TRUSTED_NAME + ".", 1)
+            rubric += review_rules.guided("", "", "", rules)
         seen = set()
+        replay = {"seconds": REPLAY_SECONDS}
         env = None
         if paths and not args.estimate:
             env = login_env("codex", login_directory(state_dir()))
@@ -242,7 +308,7 @@ def run(args, change, checkout, target, *, before_call, note_models):
         for name, skill in SKILLS.items():
             if not paths:
                 break
-            prompt = "\n\n".join((skill, RUBRIC, metadata))
+            prompt = "\n\n".join((skill, rubric, metadata))
             estimate = engine.tokens(prompt, model)
             row = dict(name=name, state="planned", model_invocations=0, estimated_input_tokens=estimate)
             report["passes"].append(row)
@@ -252,9 +318,10 @@ def run(args, change, checkout, target, *, before_call, note_models):
             before_call()
             work = Path(scratch, name)
             work.mkdir()
+            opened = set()
             try:
                 argv = command(work, model, checkout, target, change, patch_base)
-                findings, drops, complete = invoke(work, argv, prompt, env, row, navigator)
+                findings, drops, complete = invoke(work, argv, prompt, env, row, navigator, opened, replay)
                 report["findings"] = engine.merge_findings(report["findings"], findings)
                 report["dropped"].extend(drops)
                 row["state"] = "called" if complete else "incomplete-evidence"
@@ -262,7 +329,12 @@ def run(args, change, checkout, target, *, before_call, note_models):
             except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 row["state"] = "failed"
                 note_models(args, row, None)
-            opened = set(row.get("diff_paths", ())) & paths
+            if rules:
+                report["review_rules"]["passes"][name] = dict(
+                    applied=[rule.path for rule in rules], omitted=[],
+                    # A pass whose prompt reached the provider was sent its rules, even if it then failed.
+                    **({} if row["model_invocations"] else {"state": "not sent"}))
+            opened &= paths
             row["unopened"] = len(paths - opened)
             seen.update(opened)
         report["model_invocations"] = sum(row["model_invocations"] for row in report["passes"])
@@ -274,7 +346,7 @@ def run(args, change, checkout, target, *, before_call, note_models):
         if samples:
             report["model_usage"] = usage_sum(samples)
         report["coverage"] = dict(changed=len(paths), diff_paths_opened=len(seen))
-        report["omitted"] = sorted(paths - seen) if not args.estimate else []
+        report["omitted"] = sorted(navigator.shown(path) for path in paths - seen) if not args.estimate else []
         failed = sum(row["state"] == "failed" for row in report["passes"])
         if args.estimate:
             return dict(report, state="estimate"), 0

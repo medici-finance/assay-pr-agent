@@ -306,7 +306,8 @@ def existing_tests(repo, head, files):
 
 def is_review_summary(body):
     first, _, remainder = body.partition("\n")
-    if body.strip() == help_text().strip() or is_receipt(body):
+    # Either variant of the answer: one posted before F1 was switched on or off is still the reviewer's.
+    if body.strip() in (help_text(f1=True).strip(), help_text(f1=False).strip()) or is_receipt(body):
         # The answer to /help is the reviewer's own comment as well, and it is fixed text. Only the
         # whole of it matches: a pasted copy with a question added is discussion and is kept.
         return True

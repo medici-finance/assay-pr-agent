@@ -79,10 +79,11 @@ def retry_command(tier):
     return next((name for name, value in COMMANDS.items() if value == tier), "/review")
 
 
-def help_text():
-    """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it."""
-    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items()
-            if kind != "f1" or os.getenv("REVIEW_F1_ENABLED") == "1"]
+def help_text(f1=None):
+    """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it.
+    It lists /review-f1 only where F1 is enabled, or as f1 says."""
+    f1 = os.getenv("REVIEW_F1_ENABLED") == "1" if f1 is None else f1
+    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items() if kind != "f1" or f1]
     return "\n".join([HELP_HEADING, "", "Post a new comment that holds one of these commands and nothing else. "
                       "Only the accounts configured as requesters are answered.", "", *rows, "", ATTRIBUTION]) + "\n"
 
