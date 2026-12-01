@@ -305,18 +305,21 @@ RECOVERY_SECONDS = 30
 REAP_SECONDS = 0.25
 
 
-def recover(head_root, head, base_root, base, tool, path, old_path, cache, findings):
-    """Scan the head again offline, then its base, against one advisory snapshot. Runs in a child process.
+def recover(head_root, head, base_root, base, tool, path, old_path, cache, findings, base_scan=None):
+    """Scan the head again offline, and its base unless base_scan already read the same snapshot.
 
-    Returns the head findings, their profile and the baseline, or None. The rescan must report every
-    head occurrence, and both scans must share one profile (scanner, rules and archive fingerprint).
+    Runs in a child process. Returns the head findings, their profile and the baseline, or None. The
+    rescan must report every head occurrence, and both sides must share one profile (scanner, rules and
+    archive fingerprint).
     """
     again = local(head_root, head, tool, path, cache, offline=True)
     if (again["state"] != "complete" or not again.get("profile")
             or Counter((r["rule"], r["message"], r["line"]) for r in findings)
             - Counter((r["rule"], r["message"], r["line"]) for r in again["findings"])):
         return None
-    before = local(base_root, base, tool, old_path, cache, offline=True)
+    before = base_scan
+    if not before or before.get("profile") != again["profile"]:
+        before = local(base_root, base, tool, old_path, cache, offline=True)
     if before["state"] != "complete" or before.get("profile") != again["profile"]:
         return None
     return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
@@ -324,6 +327,8 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, findi
 
 # Waits for the recovery session to die, then removes its scratch directory.
 CLEANER = "import shutil, sys, time; time.sleep(1); shutil.rmtree(sys.argv[1], ignore_errors=True)"
+# Largest recovery result read back, in bytes.
+RESULT_LIMIT = 8 * 1024 * 1024
 
 
 def _watchdog(parent, deadline, scratch):
@@ -339,7 +344,7 @@ def _watchdog(parent, deadline, scratch):
     os.killpg(0, signal.SIGKILL)
 
 
-def _bounded_child(send, work, scratch, parent, deadline):
+def _bounded_child(work, scratch, parent, deadline):
     # A session of its own, so every scanner or Git process this starts can be killed with it. Temporary
     # files go to a directory that is removed, since a killed child cleans up nothing. time.monotonic
     # is system-wide, so the deadline means the same here as in the parent.
@@ -347,56 +352,56 @@ def _bounded_child(send, work, scratch, parent, deadline):
     os.environ["TMPDIR"] = scratch
     tempfile.tempdir = scratch
     threading.Thread(target=_watchdog, args=(parent, deadline, scratch), daemon=True).start()
-    try:
-        # The arguments come from a file, so starting this process never waits on a full pipe.
-        with open(os.path.join(scratch, "args.pickle"), "rb") as stream:
-            result = work(*pickle.load(stream))
-    except BaseException:
-        result = None
-    try:
-        send.send(result)
-    finally:
-        send.close()
+    # Arguments and result pass through files, never a pipe: neither side can block on the other.
+    with open(os.path.join(scratch, "args.pickle"), "rb") as stream:
+        result = work(*pickle.load(stream))
+    partial = os.path.join(scratch, "result.partial")
+    with open(partial, "wb") as stream:
+        pickle.dump(result, stream)
+    # Complete or absent: a child killed while writing leaves only the partial file.
+    os.replace(partial, os.path.join(scratch, "result.pickle"))
 
 
 def bounded(work, args, deadline):
-    """work(*args) in a spawned child process, or None if it has not answered by the absolute deadline.
+    """work(*args) in a spawned child process, or None if it has not finished by the absolute deadline.
 
-    The child's whole process group (the scanners and Git commands it started included) is killed then,
-    its temporary directory removed, and the caller waits at most REAP_SECONDS more to reap it.
+    The parent only waits for the child to exit, until REAP_SECONDS before the deadline. Then the
+    child's whole process group (the scanners and Git commands it started included) is killed, and its
+    result is read from a file it renamed into place, if any and not larger than RESULT_LIMIT.
     """
     if deadline - REAP_SECONDS - time.monotonic() <= 0:
         return None
-    child = receive = send = scratch = None
+    child = scratch = None
     try:
         context = multiprocessing.get_context("spawn")
-        receive, send = context.Pipe(duplex=False)
         scratch = tempfile.mkdtemp(prefix="review-recovery-")
         with open(os.path.join(scratch, "args.pickle"), "wb") as stream:
             pickle.dump(args, stream)
         process = context.Process(target=_bounded_child, daemon=True,
-                                  args=(send, work, scratch, os.getpid(), deadline))
+                                  args=(work, scratch, os.getpid(), deadline))
         process.start()
         child = process
-        send.close()
-        if receive.poll(max(0, deadline - REAP_SECONDS - time.monotonic())):
-            return receive.recv()
-        return None
+        child.join(max(0, deadline - REAP_SECONDS - time.monotonic()))
+        killed = child.is_alive()
+        try:
+            os.killpg(child.pid, signal.SIGKILL)
+        except OSError:
+            # The child had not yet started its own session, or has already left with it.
+            with contextlib.suppress(OSError):
+                child.kill()
+        # Bounded by the deadline itself, so reading a small file is all that follows it.
+        child.join(max(0, min(REAP_SECONDS, deadline - time.monotonic())))
+        result = os.path.join(scratch, "result.pickle")
+        if killed or not os.path.exists(result) or os.path.getsize(result) > RESULT_LIMIT:
+            return None
+        with open(result, "rb") as stream:
+            return pickle.load(stream)
     except (OSError, EOFError, ValueError, pickle.PickleError, AttributeError):
         return None
     finally:
-        if child is not None:
-            try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except OSError:
-                # The child had not yet started its own session, or has already left with it.
-                with contextlib.suppress(OSError):
-                    child.kill()
-            # Bounded by the deadline itself, so the directory removal below is all that follows it.
-            child.join(max(0, min(REAP_SECONDS, deadline - time.monotonic())))
-        for end in (receive, send):
-            if end is not None:
-                end.close()
+        if child is not None and child.is_alive():
+            with contextlib.suppress(OSError):
+                child.kill()
         if scratch is not None:
             shutil.rmtree(scratch, ignore_errors=True)
 
@@ -447,9 +452,10 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             baseline = []
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
             if not check.get("profile"):
-                # Only when a profile could be reached at all; this looks at no file contents.
-                if scan_cache.reachable(tool, cache):
-                    recoveries.append((tool, path, check, file, old_path, root))
+                # Only when a profile could be reached at all, and only while there is time: the probe
+                # reads no file contents, but it does touch the advisory store.
+                if deadline - time.monotonic() > 0 and scan_cache.reachable(tool, cache):
+                    recoveries.append((tool, path, check, file, old_path, root, None))
                 continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -460,18 +466,21 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             if before.get("profile") != check["profile"]:
                 # A base scan without a profile cannot be matched however often it runs.
                 if before.get("profile"):
-                    recoveries.append((tool, path, check, file, old_path, root))
+                    # The base is done: the recovery rescans only the head, if its snapshot matches.
+                    recoveries.append((tool, path, check, file, old_path, root, before))
                 continue
             baseline = before["findings"]
         else:
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
             continue
         label(tool, file, check, baseline)
-    for tool, path, check, file, old_path, root in recoveries:
+    for tool, path, check, file, old_path, root, base_scan in recoveries:
         if not head:
             break
-        result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache, check["findings"]),
-                         min(deadline, time.monotonic() + RECOVERY_SECONDS))
+        # With the base scan done, the head rescan may use what is left of the review's budget.
+        limit = deadline if base_scan else min(deadline, time.monotonic() + RECOVERY_SECONDS)
+        result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache, check["findings"],
+                                   base_scan), limit)
         if result is None:
             continue
         check["findings"], check["profile"] = result["findings"], result["profile"]
