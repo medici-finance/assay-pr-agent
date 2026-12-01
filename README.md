@@ -693,7 +693,7 @@ The request adds about a hundred input tokens to the first pass and stays within
 
 ### Monthly input allowances
 
-Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month. The poller refuses to start when `REVIEW_MONTHLY_INPUT_TOKENS` is set to anything but a whole number from 1 to 2^63-1 (`1e6` is refused; write `1000000`).
+Set `REVIEW_MONTHLY_INPUT_TOKENS` in the reviewer environment to cap estimated input tokens across each configured forge installation. An optional positive `monthly_input_tokens` on a project entry adds a repository allocation inside that limit. Keep one persistent reviewer state volume per set of installations. The allowance resets on the first day of each UTC month. The poller refuses to start when `REVIEW_MONTHLY_INPUT_TOKENS` is set to anything Python's `int()` does not read as an integer from 1 to 2^63-1 (`1e6` and `1.5` are refused; write `1000000`).
 
 Each fresh provider call reserves its full estimated prompt before it starts, within both applicable allowances. Cache hits use no new allowance. Interrupted or failed calls keep their reservation. The report identifies passes skipped for the monthly limit. The allowance measures estimated input tokens rather than provider invoices, and estimation requests make no reservation.
 
