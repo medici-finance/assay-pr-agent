@@ -167,10 +167,9 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 			*m = map[[32]byte]cached{} // simple bound: start over when full
 		}
 		(*m)[key] = cached{d, reason, a.clock().Add(ttl)}
-		// The decision supersedes whatever the other map held for this key.
-		if d == Allowed {
-			delete(a.refused, key)
-		} else {
+		// A refusal supersedes an allow another request cached while this review ran: allows
+		// are looked up first, so it would otherwise outlive the revocation it reflects.
+		if d != Allowed {
 			delete(a.cache, key)
 		}
 		a.mu.Unlock()

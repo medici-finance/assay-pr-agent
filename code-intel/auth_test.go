@@ -27,10 +27,14 @@ type stubKube struct {
 	calls         []string
 	lastSAR       subjectAccessReview
 	lastTR        tokenReview
+	during        func() // runs inside each review, standing in for a concurrent request
 }
 
 func (s *stubKube) Post(_ context.Context, path string, in, out any) error {
 	s.calls = append(s.calls, path)
+	if s.during != nil {
+		s.during()
+	}
 	switch v := in.(type) {
 	case *tokenReview:
 		s.lastTR = *v
@@ -220,14 +224,27 @@ func TestAnExpiredAllowDoesNotShadowANewerRefusal(t *testing.T) {
 	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden || len(k.calls) != calls {
 		t.Fatalf("%v; reviewed again (%d calls, was %d)", d, len(k.calls), calls)
 	}
-	// And the other way round: a refusal superseded by an allow is gone.
-	now = now.Add(6 * time.Second)
-	k.allowed = true
-	a.Authorize(context.Background(), "tok", "get", "r")
-	a.mu.Lock()
-	_, stale := a.refused[sha256.Sum256([]byte("get\x00r\x00tok"))]
-	a.mu.Unlock()
-	if stale {
-		t.Fatal("a superseded refusal is still cached")
+}
+
+func TestARefusalRemovesAnAllowCachedDuringItsReview(t *testing.T) {
+	// A request allowed before a revocation may finish while a later one is refused: the
+	// refusal replaces its allow, so the revocation is not answered from the cache for 30 s.
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}
+	a := newAuth(k)
+	key := sha256.Sum256([]byte("get\x00r\x00tok"))
+	k.during = func() {
+		a.mu.Lock()
+		if a.cache == nil {
+			a.cache = map[[32]byte]cached{}
+		}
+		a.cache[key] = cached{Allowed, reviewer, time.Now().Add(time.Minute)}
+		a.mu.Unlock()
+	}
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+		t.Fatal(d)
+	}
+	k.during = nil
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+		t.Fatalf("answered %v from an allow the refusal superseded", d)
 	}
 }
