@@ -1,0 +1,360 @@
+import io
+import os
+import json
+import sqlite3
+import sys
+import subprocess
+import tempfile
+import unittest
+from contextlib import closing
+from pathlib import Path
+from unittest.mock import patch
+
+import yaml
+
+from cursor_pr import repo_index as index
+
+
+class RepositoryIndexTest(unittest.TestCase):
+    def setUp(self):
+        area = tempfile.TemporaryDirectory()
+        self.addCleanup(area.cleanup)
+        self.repo = Path(area.name) / "repo"
+        self.repo.mkdir()
+        self.cache = Path(area.name) / "cache"
+        self.git("init", "-q")
+        self.git("config", "user.name", "Fixture")
+        self.git("config", "user.email", "fixture@example.test")
+
+    def git(self, *args):
+        return subprocess.check_output(["git", "-C", str(self.repo), *args]).decode().strip()
+
+    def commit(self, **files):
+        for name, data in files.items():
+            (self.repo / name).write_text(data)
+        self.git("add", ".")
+        self.git("commit", "-qm", "fixture")
+        return self.git("rev-parse", "HEAD")
+
+    def test_scoped_queries_and_reuse(self):
+        base = self.commit(**{"a.py": "from service import payout\ndef dispatch():\n    return payout()\n",
+                              "route.yaml": "route: dispatch\n"})
+        self.assertFalse(index.lookup(self.cache, base, ["dispatch"]))
+        self.assertFalse(self.cache.exists())
+        self.assertEqual(index.build(self.repo, "HEAD", self.cache), (base, 2, 2))
+        self.assertEqual(index.lookup(self.cache, base, ["dispatch"]),
+                         [("a.py", 2, "definition"), ("route.yaml", 1, "text")])
+        self.assertEqual(index.lookup(self.cache, base, ["payout"], kinds=["reference"]), [("a.py", 3, "reference")])
+        self.assertEqual(index.lookup(self.cache, base, ["payout"], kinds=["import"]), [("a.py", 1, "import")])
+        self.assertEqual(index.build(self.repo, base, self.cache)[2], 0)
+        head = self.commit(**{"route.yaml": "route: other_route\n"})
+        self.assertEqual(index.build(self.repo, head, self.cache)[2], 1)
+        self.assertEqual(index.lookup(self.cache, head, ["dispatch"]), [("a.py", 2, "definition")])
+        self.assertEqual(index.lookup(self.cache, base, ["dispatch"], kinds=["text"]), [("route.yaml", 1, "text")])
+        final = self.commit(**{"route.yaml": "route: final_route\n"})
+        index.build(self.repo, final, self.cache)
+        self.assertFalse(index.lookup(self.cache, base, ["dispatch"]))
+        with sqlite3.connect(self.cache/index.DATABASE) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM blobs").fetchone()[0], 3)
+
+    def test_indexed_ancestor_stays_on_this_repository_and_history(self):
+        base = self.commit(**{"app.py": "def execute(): pass"})
+        index.build(self.repo, base, self.cache)
+        self.git("checkout", "-qb", "side")
+        side = self.commit(**{"other.py": "def other(): pass"})
+        index.build(self.repo, side, self.cache)
+        self.git("checkout", "-q", "--detach", base)
+        head = self.commit(**{"config.yml": "action: execute"})
+        self.assertEqual(index.indexed_ancestor(self.cache, self.repo, head), base)
+        self.assertEqual(index.indexed_ancestor(self.cache, self.repo, side), side)
+        clone = self.repo.parent / "other_checkout"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone)], check=True, stderr=subprocess.DEVNULL)
+        self.assertIsNone(index.indexed_ancestor(self.cache, clone, head))
+
+    def test_reads_git_objects_and_rollback(self):
+        (self.repo/"linked.yaml").symlink_to(self.repo/"a.py")
+        old = self.commit(**{"a.py": "def saved(): pass"})
+        (self.repo/"a.py").write_text("def dirty(): pass")
+        self.assertEqual(index.build(self.repo, old, self.cache)[1], 1)
+        head = self.commit(**{"a.py": "def candidate(): pass"})
+        with patch.object(index, "MAX_POSTINGS", 0), self.assertRaises(index.ReviewError):
+            index.build(self.repo, head, self.cache)
+        self.assertFalse(index.lookup(self.cache, head, ["candidate"]))
+        self.assertEqual(index.lookup(self.cache, old, ["saved"]), [("a.py", 1, "definition")])
+
+    def test_cli_skips_operator_mounted_checkouts(self):
+        projects = self.repo.parent / "projects.json"
+        projects.write_text(json.dumps({"projects": [{"managed": False}]}))
+        argv = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache)]
+        with patch.object(sys, "argv", argv), patch.object(index, "build") as build:
+            self.assertEqual(index.main(), 0)
+            build.assert_not_called()
+        projects.write_text(json.dumps({"projects": [{"managed": True, "provider": "github",
+            "url": "https://github.com/example/demo", "requester_ids": [17]}]}))
+        with patch.object(sys, "argv", argv), patch.object(index, "build", return_value=("f" * 40, 5, 2)) as build, \
+                patch("sys.stdout", new_callable=io.StringIO):
+            self.assertEqual(index.main(), 0)
+            build.assert_called_once_with(Path("/repos/github/github.com/example/demo/current"), "HEAD", self.cache)
+
+    def test_schedule_uses_the_reviewers_persistent_storage(self):
+        root = Path(__file__).resolve().parents[1] / "k8s"
+        deployed = next(d for d in yaml.safe_load_all((root/"pr-agent.yaml").read_text()) if d["kind"]=="Deployment")
+        cron = yaml.safe_load((root/"repository-index.yaml").read_text())["spec"]
+        job = cron["jobTemplate"]["spec"]["template"]["spec"]
+        self.assertEqual(cron["concurrencyPolicy"], "Forbid")
+        self.assertFalse(job["automountServiceAccountToken"])
+        claims = {v["name"]:v["persistentVolumeClaim"]["claimName"] for v in job["volumes"] if "emptyDir" not in v}
+        self.assertEqual(claims, {"state":"pr-agent-state", "repos":"pr-agent-repos"})
+        selector = job["affinity"]["podAffinity"]["requiredDuringSchedulingIgnoredDuringExecution"][0]
+        self.assertEqual(selector["labelSelector"], deployed["spec"]["selector"])
+        self.assertEqual(selector["topologyKey"], "kubernetes.io/hostname")
+        mounts = {v["mountPath"]:v for v in job["containers"][0]["volumeMounts"]}
+        self.assertEqual(mounts["/cache"]["subPath"], "cache")
+        self.assertTrue(mounts["/repos"]["readOnly"])
+        self.assertTrue(mounts["/config/projects.json"]["readOnly"])
+
+    def test_index_job_has_writable_tmp_for_sqlite_temporary_files(self):
+        root = Path(__file__).resolve().parents[1] / "k8s"
+        job = yaml.safe_load((root/"repository-index.yaml").read_text())["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        container = job["containers"][0]
+        self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        mounts = {v["mountPath"]: v["name"] for v in container["volumeMounts"]}
+        volumes = {v["name"]: v for v in job["volumes"]}
+        self.assertIn("/tmp", mounts)
+        self.assertIn("emptyDir", volumes[mounts["/tmp"]])
+
+    def test_syntax_identifiers_match_whole_tokens(self):
+        values = index.postings("javascript", b"const $total = 1;\nlet total$net = 2;\nconst total = 3;\n"
+                                              b"class Box { #count = 0; }\n")
+        self.assertEqual({row for row in values if row[0] in {"total", "net", "count"}},
+                         {("total", 3, "definition")})
+
+    def test_non_ascii_bytes_are_not_word_boundaries(self):
+        values = index.postings("text", "résumé naïveté total_naïve total".encode())
+        self.assertEqual(values, {("total", 1, "text")})
+
+    def test_call_heavy_python_file_keeps_definitions(self):
+        data = b"def check(): pass\n" + b"check()\n" * index.MAX_RECORDS
+        values = index.postings("python", data)
+        self.assertIn(("check", 1, "definition"), values)
+        self.assertLessEqual(len(values), index.MAX_RECORDS)
+
+    def test_checkout_key_is_lossless_for_non_utf8_paths(self):
+        done = subprocess.CompletedProcess([], 0, stdout=b"/nonexistent-index-test/\xff/.git\n")
+        with patch.object(index.subprocess, "run", return_value=done):
+            key = index.repository_key(["git"], {})
+        self.assertEqual(key, b"/nonexistent-index-test/\xff/.git")
+        with closing(sqlite3.connect(":memory:")) as db:
+            db.executescript(index.SCHEMA)
+            db.execute("INSERT INTO owners(checkout,revision) VALUES(?,?)", (key, "f" * 40))
+            self.assertEqual(db.execute("SELECT revision FROM owners WHERE checkout=?", (key,)).fetchone(), ("f" * 40,))
+
+    def test_checkout_key_keeps_a_trailing_newline_in_the_path(self):
+        done = subprocess.CompletedProcess([], 0, stdout=b"/nonexistent-index-test/name\n\n")
+        with patch.object(index.subprocess, "run", return_value=done):
+            self.assertEqual(index.repository_key(["git"], {}), b"/nonexistent-index-test/name\n")
+
+    def test_javascript_var_in_a_top_level_block_is_a_definition(self):
+        values = index.postings("javascript", b"if (browser) { var payout = 1; let scoped = 2; }\n"
+                                              b"function run() { if (x) { var inner = 3; } }\n")
+        definitions = {term for term, _, kind in values if kind == "definition"}
+        self.assertIn("payout", definitions)
+        self.assertFalse({"scoped", "inner"} & definitions)
+
+    def test_non_utf8_checkout_directory_is_indexed(self):
+        odd = os.fsencode(self.repo.parent) + b"/odd\xff"
+        try:
+            os.mkdir(odd)
+        except OSError:
+            self.skipTest("file system requires UTF-8 names")
+        base = self.commit(**{"a.py": "def payable(): pass\n"})
+        repo = Path(os.fsdecode(odd)) / "clone"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(repo)], check=True, stderr=subprocess.DEVNULL)
+        self.assertEqual(index.build(repo, "HEAD", self.cache)[0], base)
+        self.assertEqual(index.indexed_ancestor(self.cache, repo, base), base)
+
+    def test_lookup_shares_the_limit_between_terms_and_ranks_definitions_first(self):
+        files = {f"a{n:02}.py": "from service import payout\nconfig = payout()\n" for n in range(30)}
+        files["z.py"] = "def payout(): pass\ndef validate_payout(): pass\n"
+        head = self.commit(**files)
+        index.build(self.repo, head, self.cache)
+        self.assertIn(("z.py", 2, "definition"), index.lookup(self.cache, head, ["config", "validate_payout"]))
+        self.assertIn(("z.py", 1, "definition"), index.lookup(self.cache, head, ["payout"]))
+        found = index.lookup(self.cache, head, ["config", "validate_payout"], limit=4)
+        self.assertEqual(found, sorted(found))
+        self.assertEqual(len(found), 4)
+        many = ["validate_payout"] + [f"aaa_{n:02}" for n in range(40)]
+        self.assertEqual(index.lookup(self.cache, head, many), [("z.py", 2, "definition")])
+
+    def test_python_module_and_class_assignments_are_definitions(self):
+        values = index.postings("python", b"TIMEOUT = 30\nfirst, second = 1, 2\nclass Config:\n    limit = 5\n"
+                                          b"def run():\n    local = 1\nobj.attr = 3\nif flag:\n    maybe = 1\n")
+        self.assertTrue({("TIMEOUT", 1, "definition"), ("first", 2, "definition"), ("second", 2, "definition"),
+                         ("limit", 4, "definition")} <= values)
+        for reference in (("local", 6), ("obj", 7), ("attr", 7), ("maybe", 9)):
+            self.assertIn((*reference, "reference"), values)
+
+    def test_python_caller_replaces_reference_at_the_same_place(self):
+        values = index.postings("python", b"def check(): pass\ncheck()\nhandler = check\n")
+        self.assertIn(("check", 2, "caller"), values)
+        self.assertNotIn(("check", 2, "reference"), values)
+        self.assertIn(("check", 3, "reference"), values)
+
+    def test_function_local_variables_are_not_definitions(self):
+        cases = {"javascript": b"const payout = 1;\nfunction run() {\n  const result = 2;\n  const f = () => { let other = 3; };\n}\n",
+                 "typescript": b"export const payout = 1;\nclass A { run(): void { const result = 2; let other = 3; } }\n",
+                 "go": b"package p\nvar payout = 1\nfunc run() {\n  var result = 2\n  f := func() { const other = 3 }\n}\n",
+                 "java": b"class A {\n  int payout = 1;\n  void run() { int result = 2; Runnable r = () -> { int other = 3; }; }\n}\n"}
+        for lang, data in cases.items():
+            with self.subTest(lang=lang):
+                definitions = {term for term, _, kind in index.postings(lang, data) if kind == "definition"}
+                self.assertIn("payout", definitions)
+                self.assertFalse({"result", "other"} & definitions)
+
+    def test_build_survives_worktree_replaced_during_the_build(self):
+        base = self.commit(**{"a.py": "def payable(): pass\n"})
+        worktree = self.repo.parent / "worktree"
+        self.git("worktree", "add", "-q", "--detach", str(worktree), base)
+        real = index.resolve
+
+        def resolve_then_remove(args, env, revision):
+            commit = real(args, env, revision)
+            subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(worktree)], check=True)
+            return commit
+
+        with patch.object(index, "resolve", resolve_then_remove):
+            self.assertEqual(index.build(worktree, "HEAD", self.cache)[:2], (base, 1))
+        self.assertEqual(index.lookup(self.cache, base, ["payable"]), [("a.py", 1, "definition")])
+
+    def test_lookup_skips_terms_that_are_not_ascii_text(self):
+        base = self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, base, self.cache)
+        self.assertEqual(index.lookup(self.cache, base, ["bad\udcff", "payable"]), [("a.py", 1, "definition")])
+
+    def test_late_definitions_survive_a_file_over_the_row_limit(self):
+        body = b"".join(b"    other_%05d(value_%05d)\n" % (n, n) for n in range(index.MAX_RECORDS))
+        values = index.postings("python", b"def run():\n" + body + b"def payable(): pass\n")
+        self.assertEqual(len(values), index.MAX_RECORDS)
+        self.assertIn(("run", 1, "definition"), values)
+        self.assertIn(("payable", index.MAX_RECORDS + 2, "definition"), values)
+
+    def test_blobless_clone_publishes_no_incomplete_snapshot(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        self.git("config", "uploadpack.allowFilter", "true")
+        clone = self.repo.parent / "blobless"
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.repo.as_uri(), str(clone)],
+                       check=True, stderr=subprocess.DEVNULL)
+        with self.assertRaises(index.ReviewError):
+            index.build(clone, "HEAD", self.cache)
+        if (self.cache / index.DATABASE).exists():
+            with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+                self.assertEqual(db.execute("SELECT count(*) FROM owners").fetchone()[0], 0)
+        # An unfetched blob at a path the index would skip anyway (an unsupported type) does not matter.
+        head = self.commit(**{"image.png": "x" * (index.MAX_FILE + 1)})
+        limited = self.repo.parent / "limited"
+        subprocess.run(["git", "clone", "-q", f"--filter=blob:limit={index.MAX_FILE}", "--no-checkout",
+                        self.repo.as_uri(), str(limited)], check=True, stderr=subprocess.DEVNULL)
+        self.assertEqual(index.build(limited, "HEAD", self.cache)[:2], (head, 1))
+
+    def test_cli_continues_after_any_error_in_one_repository(self):
+        argv = ["cursor-review-index", "--repo", str(self.repo), "--cache-dir", str(self.cache)]
+        with patch.object(sys, "argv", argv), patch.object(index, "build", side_effect=ValueError("bad")), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(index.main(), 1)
+        self.assertIn("index unavailable (ValueError)", out.getvalue())
+
+    def test_block_locals_bom_chained_assignment_and_typescript_module_files(self):
+        java = index.postings("java", b"class Box { int payout = 1; static { int count = 0; } { int other = 1; } }\n")
+        script = index.postings("javascript", b"class Box { static { const res = 1; } }\nfor (let idx = 0;;) {}\n"
+                                              b"if (flag) { const tmp = 1; }\nconst payout = 1;\n")
+        space = index.postings("typescript", b"namespace Api { export const payout = 1; }\n")
+        for values in (java, script, space):
+            definitions = {term for term, _, kind in values if kind == "definition"}
+            self.assertIn("payout", definitions)
+            self.assertFalse({"count", "other", "res", "idx", "tmp"} & definitions)
+        self.assertEqual(index.postings("text", b"\xef\xbb\xbfroute: dispatch\n"),
+                         {("route", 1, "text"), ("dispatch", 1, "text")})
+        self.assertTrue({("FIRST", 1, "definition"), ("SECOND", 1, "definition")} <=
+                        index.postings("python", b"FIRST = SECOND = None\n"))
+        head = self.commit(**{"api.mts": "export function payable() {}\n", "cjs.cts": "export function settle() {}\n"})
+        index.build(self.repo, head, self.cache)
+        self.assertEqual(index.lookup(self.cache, head, ["payable", "settle"], kinds=["definition"]),
+                         [("api.mts", 1, "definition"), ("cjs.cts", 1, "definition")])
+
+    def test_callers_over_the_row_limit_are_kept_in_file_order(self):
+        data = b"def check(): pass\n" + b"check()\n" * (index.MAX_RECORDS + 500)
+        values = index.postings("python", data)
+        callers = sorted(line for _, line, kind in values if kind == "caller")
+        self.assertEqual(callers, list(range(2, index.MAX_RECORDS + 1)))
+
+    def test_computed_method_key_is_a_reference(self):
+        values = index.postings("javascript", b"class Box { [methodKey]() {} }\n")
+        self.assertIn(("methodKey", 1, "reference"), values)
+        self.assertNotIn(("methodKey", 1, "definition"), values)
+
+    def test_python_caller_keeps_another_use_on_the_same_line(self):
+        values = index.postings("python", b"def check(): pass\nhandlers.append(check); check()\ncheck()\n")
+        self.assertTrue({("check", 2, "caller"), ("check", 2, "reference"), ("check", 3, "caller")} <= values)
+        self.assertNotIn(("check", 3, "reference"), values)
+
+    def test_destructured_and_dotted_names_are_definitions(self):
+        values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")
+        self.assertTrue({("payout", 1, "definition"), ("alias_name", 1, "definition"),
+                         ("deflt", 1, "definition")} <= values)
+        self.assertIn(("rename", 1, "reference"), values)
+        self.assertIn(("fallback_value", 1, "reference"), values)
+        self.assertIn(("Payable", 1, "definition"), index.postings("typescript", b"namespace Outer.Payable {}\n"))
+
+    def test_lookup_keeps_rare_terms_when_a_common_term_runs_out_of_time(self):
+        revision = "a" * 40
+        path = self.cache / index.DATABASE
+        path.parent.mkdir(parents=True)
+        with closing(sqlite3.connect(path)) as db, db:
+            db.executescript(index.SCHEMA)
+            db.executemany("INSERT INTO files VALUES(?,?,?,?)",
+                           ((revision, f"f{n}.py", "python", f"{n:040x}") for n in range(1000)))
+            db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
+                           (("python", f"{n:040x}", "self", line, "reference") for n in range(1000) for line in range(1, 101)))
+            db.execute("INSERT INTO postings VALUES('python',?,'zz_rare',9,'definition')", (f"{998:040x}",))
+            db.execute("INSERT INTO postings VALUES('python',?,'self',7,'definition')", (f"{999:040x}",))
+        ticks = iter(range(10**9))
+        with patch.object(index.time, "monotonic", lambda: next(ticks) / 1000):
+            self.assertIn(("f999.py", 7, "definition"), index.lookup(self.cache, revision, ["self"]))
+            found = index.lookup(self.cache, revision, ["self", "zz_rare"], kinds=["definition", "reference"])
+        # Each term's own location: `self` defined in f999.py, the rare term in f998.py.
+        self.assertIn(("f999.py", 7, "definition"), found)
+        self.assertIn(("f998.py", 9, "definition"), found)
+
+    def test_exact_identifier_and_multiline_import_anchors(self):
+        name = b"x" * 96
+        for language in ("text", "python"):
+            values = index.postings(language, name + b"y()")
+            self.assertFalse(any(term == name.decode() for term, _, _ in values))
+        values = index.postings("go", b"package client\nimport `first\nsecond`")
+        self.assertIn(("second", 3, "import"), values)
+        self.assertNotIn(("second", 2, "import"), values)
+
+    def test_grammars(self):
+        for lang, data in {"go": b"package main\nfunc Payable() {}",
+                           "java": b"class Test { public void Payable() {} }",
+                           "javascript": b"export function Payable() {}",
+                           "typescript": b"export function Payable(): void {}",
+                           "tsx": b"export function Payable() { return <p/> }"}.items():
+            with self.subTest(lang=lang):
+                self.assertTrue(any(s == "Payable" and k == "definition" for s, n, k in index.postings(lang, data)))
+
+    def test_declarations_beyond_functions_and_classes(self):
+        for lang, data in {"typescript": [b"abstract class Payable {}", b"function Payable(): void;",
+                                          b"interface Api { Payable(): void }",
+                                          b"abstract class Base { abstract Payable(): void }",
+                                          b"namespace Payable {}", b"module Payable {}",
+                                          b"class Box { public Payable = 1; }", b"interface Api { Payable: number }"],
+                           "javascript": [b"function* Payable() {}", b"class Box { Payable = 1; }"],
+                           "java": [b"record Payable(int amount) {}", b"@interface Payable {}",
+                                    b"enum Kind { Payable }"],
+                           "go": [b"package main\nconst Payable = 1", b"package main\nvar Other, Payable int",
+                                  b"package main\ntype Payable = Base", b"package main\ntype Api interface { Payable() }"]}.items():
+            for source in data:
+                with self.subTest(lang=lang, source=source):
+                    self.assertTrue(any(s == "Payable" and k == "definition"
+                                        for s, n, k in index.postings(lang, source)))
