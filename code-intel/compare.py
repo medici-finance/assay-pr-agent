@@ -160,9 +160,11 @@ def is_call(checkout, head, result, name):
     return at is not None and re.match(re.escape(name) + r"\s*\(", text[at:]) is not None
 
 
-# A function declaration at the start of a line: edit_evidence's rule for callables, and for
-# Java a method header (modifiers and a return type before the name, a body brace after).
-DECLARATION = re.compile(edit_evidence.MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?"
+# A function declaration at the start of a line: the line rule edit_evidence used for callables
+# before it read them with a parser, and for Java a method header (modifiers and a return type
+# before the name, a body brace after).
+MODIFIERS = r"^\s*(?:(?:export|default|async|static|public|private|protected|pub(?:\([^)]{0,40}\))?|unsafe)\s+)*"
+DECLARATION = re.compile(MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?"
                          r"([A-Za-z_]\w{1,80})\s*\(")
 JAVA_METHOD = re.compile(r"^\s*(?:(?:public|protected|private|static|final|abstract|synchronized|native|default)\s+)*"
                          r"(?:<[^>]{1,80}>\s+)?[\w<>\[\],.?]+\s+([A-Za-z_]\w{1,80})\s*\([^;]*$")
@@ -228,7 +230,7 @@ def compare_merge(args, ci, merge):
         timing["repo_index_error"] = str(error)
     timing["repo_index_build_s"] = time.monotonic() - start
     start = time.monotonic()
-    found = edit_evidence.signals(change.files, anchors)
+    found = edit_evidence.signals(change.files, anchors, edit_evidence.Blobs(checkout, change.patch_base, head))
     # The reviewer's answer to each signal on its own: select() with signals() returning just it.
     current = {}
     for signal in found:
@@ -272,12 +274,17 @@ def compare_merge(args, ci, merge):
                                    "scip": {"status": "not_asked", "locations": []},
                                    "current": [evidence_location(i)[1:] for i in current[signal]]}, 0))
         elif kind == "guard":
-            line = int(hint.split(":")[0])
-            # The current answer is recorded now, whatever SCIP answers: a guard SCIP cannot
-            # place still counts when the current evidence shows a caller.
-            ask({"type": "signal", "kind": "guard", "path": path, "line": line, "term": term,
-                 "current": [evidence_location(i)[1:] for i in current[signal]]},
-                {"kind": "enclosing", "path": path, "line": line})
+            # The signal names the function that lost a guard: SCIP is asked at its declaration
+            # in the head. The current answer is recorded now, whatever SCIP answers: a guard SCIP
+            # cannot place still counts when the current evidence shows a caller.
+            question = {"type": "signal", "kind": "guard", "path": path, "term": term,
+                        "current": [evidence_location(i)[1:] for i in current[signal]]}
+            text = head_lines(checkout, head, path)
+            line = next((n for n, t in enumerate(text, 1) if declared(path, t) == term), None)
+            if line:
+                ask({**question, "line": line}, {"kind": "enclosing", "path": path, "line": line})
+            else:
+                questions.append(({**question, "scip_enclosing": {"status": "not_asked"}}, 0))
         else:
             questions.append(({"type": "signal", "kind": kind, "path": path, "term": term,
                                "evidence": current[signal]}, 0))
@@ -334,8 +341,8 @@ def compare_merge(args, ci, merge):
         answer = answers[at:at + count]
         at += count
         question["merge"], question["head"] = merge, head
-        if question["type"] == "signal" and question["kind"] == "import" and "scip" in question:
-            pass  # not asked: already complete
+        if "scip" in question or "scip_enclosing" in question:
+            pass  # not asked (an import no added line names, a guard SCIP cannot place): complete
         elif question["type"] == "signal" and question["kind"] == "import":
             res = answer[0]["result"]
             question["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),

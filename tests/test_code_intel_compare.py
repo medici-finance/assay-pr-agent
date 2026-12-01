@@ -2,7 +2,11 @@
 import json
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
+import subprocess
+import tempfile
+from types import SimpleNamespace
 import unittest
+from unittest import mock
 
 SPEC = spec_from_file_location("code_intel_compare", Path(__file__).resolve().parent.parent / "code-intel" / "compare.py")
 compare = module_from_spec(SPEC)
@@ -108,6 +112,52 @@ class FunctionAroundTests(unittest.TestCase):
         java = ["class A {", "  public static int helper(int a) {", "    return compute(a);", "  }", "}"]
         self.assertEqual(compare.function_around(java, 3, "A.java"), "helper")
         self.assertIsNone(compare.function_around(["    return compute(a);"], 1, "A.java"))
+
+class MergeTests(unittest.TestCase):
+    """compare_merge and compare_calls on a real repository, with the index and code-intel stubbed."""
+
+    def setUp(self):
+        self.dir = tempfile.TemporaryDirectory()
+        self.addCleanup(self.dir.cleanup)
+        root = self.root = Path(self.dir.name)
+
+        def git(*args):
+            return subprocess.run(["git", "-C", str(root), "-c", "user.name=t", "-c", "user.email=t@e",
+                                   "-c", "commit.gpgsign=false", *args],
+                                  check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q", "-b", "main")
+        (root / "a.py").write_text("def helper(x):\n    if x is None:\n        return 0\n    return x\n")
+        git("add", "-A")
+        git("commit", "-qm", "base")
+        git("checkout", "-qb", "topic")
+        (root / "a.py").write_text("def helper(x):\n    return x\n\n\ndef user():\n    return helper(1)\n")
+        git("commit", "-qam", "head")
+        git("checkout", "-q", "main")
+        git("merge", "-q", "--no-ff", "-m", "merge", "topic")
+        self.merge = git("rev-parse", "HEAD")
+        self.args = SimpleNamespace(checkout=str(root), cache_dir=str(root / "cache"))
+        for name, value in (("build", None), ("lookup", [("a.py", 1, "def helper(x):")])):
+            patcher = mock.patch.object(compare.repo_index, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def code_intel(self, state):
+        ci = mock.Mock()
+        ci.index.return_value = {"state": state, "wall_seconds": 0, "indexers": []}
+        ci.query.side_effect = lambda sha, queries: ({"load_ms": 1}, [
+            {"ms": 1, "result": {"status": "ok", "symbol": "`a`/helper().", "results": [{"path": "a.py", "line": 1}]}}
+            for _ in queries])
+        return ci
+
+    def test_a_ready_head_is_compared(self):
+        rows, timing = compare.compare_merge(self.args, self.code_intel("ready"), self.merge)
+        definitions = [r for r in rows if r["type"] == "definition" and r["term"] == "helper"]
+        self.assertEqual(definitions[0]["scip"]["status"], "ok")
+        self.assertEqual(timing["scip"]["state"], "ready")
+        # The removed guard's signal names its function; SCIP is asked at its declaration.
+        guards = [r for r in rows if r.get("kind") == "guard"]
+        self.assertEqual([(g["term"], g["line"], g["scip_enclosing"]["status"]) for g in guards], [("helper", 1, "ok")])
+
 
 if __name__ == "__main__":
     unittest.main()
