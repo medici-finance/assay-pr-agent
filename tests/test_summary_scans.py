@@ -5,6 +5,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import threading
 import time
 import unittest
 from unittest.mock import patch
@@ -482,7 +483,9 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         again = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1"),advisory("PYSEC-2")]),
                      profile="snapshot2")
         file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        with patch.object(scanners,"local",side_effect=[base, again]) as scan:
+        # The installed scanner can reach a profile now.
+        with patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+                patch.object(scanners,"local",side_effect=[base, again]) as scan:
             scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
                                   time.monotonic()+15, head=self.head)
         self.assertEqual(scan.call_args.args[1], self.head)
@@ -663,12 +666,12 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         real = scanners.scan_cache.profile
         calls = []
 
-        def profile(tool, db):
+        def profile(tool, db, **options):
             calls.append(tool)
             if len(calls) == 3:
                 # Another review's refresh lands just before the offline retry starts.
                 archive.write_bytes(b"v2 without the advisory")
-            return real(tool, db)
+            return real(tool, db, **options)
 
         with patch.dict(os.environ, {"PATH": str(binary.parent)+os.pathsep+os.environ["PATH"],
                                      "REVIEW_OSV_DOWNLOAD_DATABASES": "1"}), \
@@ -734,6 +737,239 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,empty,self.root,
                               time.monotonic()-1)
         self.assertEqual(head["findings"][0]["change"], "introduced")
+
+    def test_a_fifo_hadolint_config_fails_without_blocking(self):
+        fifo = self.root / "config.fifo"
+        os.mkfifo(fifo)
+        outcome = []
+
+        def read():
+            try:
+                scanners.scan_cache.hadolint_config()
+            except OSError as error:
+                outcome.append(error)
+
+        with patch.dict(os.environ, {"REVIEW_HADOLINT_CONFIG": str(fifo)}):
+            reader = threading.Thread(target=read, daemon=True)
+            reader.start()
+            reader.join(5)
+            blocked = reader.is_alive()
+            if blocked:
+                # Release the blocked open so the thread can finish.
+                os.close(os.open(fifo, os.O_WRONLY | os.O_NONBLOCK))
+                reader.join(5)
+        self.assertFalse(blocked)
+        self.assertEqual(len(outcome), 1)
+
+    def test_the_fingerprinted_scanner_is_the_one_that_runs(self):
+        for name in ("bin", "other"):
+            binary = self.root / name / "hadolint"
+            binary.parent.mkdir()
+            binary.write_text("#!/usr/bin/env python3\nimport json, sys\n"
+                              "print(json.dumps([dict(file=sys.argv[-1], code=%r, message='m', line=1)]))\n" % name)
+            binary.chmod(0o700)
+        previous = os.getcwd()
+        os.chdir(self.root)
+        self.addCleanup(os.chdir, previous)
+        # A relative PATH entry is never searched: the reviewer's directory can be the change's checkout.
+        # The binary that is fingerprinted is the one that runs.
+        path = os.pathsep.join(("bin", "", ".", str(self.root / "other"), os.environ["PATH"]))
+        with patch.dict(os.environ, {"PATH": path}):
+            result = scanners.local(self.root, self.head, "hadolint", DOCKER, self.root / "state" / "osv-db")
+            fingerprinted = scanners.scan_cache.profile("hadolint", self.root / "state" / "osv-db")
+        self.assertEqual(result["state"], "complete")
+        self.assertEqual(result["findings"][0]["rule"], "other")
+        self.assertEqual(result["profile"], fingerprinted)
+        self.assertEqual(fingerprinted, scanners.scan_cache.profile(
+            "hadolint", self.root / "state" / "osv-db", program=str(self.root / "other" / "hadolint")))
+
+    def test_a_symlink_replaced_by_a_regular_file_has_an_empty_baseline(self):
+        (self.root / "link-target").write_text("FROM scratch\n")
+        dockerfile = self.root / DOCKER
+        dockerfile.unlink()
+        dockerfile.symlink_to(self.root / "link-target")
+        subprocess.run(["git","-C",str(self.root),"add","-A"],check=True)
+        subprocess.run(["git","-C",str(self.root),"-c","user.name=Test","-c","user.email=t@example.org",
+                        "commit","-qm","symlink"],check=True)
+        base = subprocess.check_output(["git","-C",str(self.root),"rev-parse","HEAD"],text=True).strip()
+        file = source.File(DOCKER, "@@ -1 +1 @@\n-/link-target\n+FROM ubuntu:latest\n", "modified")
+        head = dict(scanners.completed("hadolint",DOCKER,"local",[dict(rule="DL3007",line=1,message="m")]),
+                    profile="tool1")
+        with patch.object(scanners,"local",side_effect=AssertionError("a symlink is never scanned")):
+            scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,base,self.root,
+                                  time.monotonic()+15)
+        self.assertEqual(head["findings"][0]["change"], "introduced")
+
+    def test_a_head_scan_without_a_profile_is_rescanned_within_the_budget(self):
+        # The refresh retry ran out of its share of the 90 s, or another refresh raced it: the head has no
+        # profile. The comparison rescans it offline within the static-check deadline.
+        def advisory(name):
+            return dict(rule=name, line=None, message="fixturelib 1.0.0")
+        head = scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1"),advisory("PYSEC-2")])
+        again = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1"),advisory("PYSEC-2")]),
+                     profile="snapshot")
+        base = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1")]), profile="snapshot")
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        # The installed scanner can reach a profile now.
+        with patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+                patch.object(scanners,"local",side_effect=[again, base]) as scan:
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        self.assertEqual(scan.call_args_list[0].args[1], self.head)
+        self.assertEqual(head["comparison"], "complete")
+        self.assertEqual([(r["rule"], r["change"]) for r in head["findings"]],
+                         [("PYSEC-1","also reported on base"),("PYSEC-2","introduced")])
+
+    def test_a_ci_result_on_a_former_symlink_keeps_its_baseline_unavailable(self):
+        (self.root / "link-target").write_text("FROM scratch\n")
+        dockerfile = self.root / DOCKER
+        dockerfile.unlink()
+        dockerfile.symlink_to(self.root / "link-target")
+        subprocess.run(["git","-C",str(self.root),"add","-A"],check=True)
+        subprocess.run(["git","-C",str(self.root),"-c","user.name=Test","-c","user.email=t@example.org",
+                        "commit","-qm","symlink"],check=True)
+        base = subprocess.check_output(["git","-C",str(self.root),"rev-parse","HEAD"],text=True).strip()
+        file = source.File(DOCKER, "@@ -1 +1 @@\n-/link-target\n+FROM ubuntu:latest\n", "modified")
+        # A CI scanner on a real checkout follows the link, so its base findings are unknown.
+        head = scanners.completed("hadolint",DOCKER,"ci",[dict(rule="DL3007",line=1,message="m")])
+        scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,base,self.root,
+                              time.monotonic()+15)
+        self.assertEqual(head["comparison"], "unavailable")
+        self.assertNotIn("change", head["findings"][0])
+
+    def test_a_head_rescan_never_drops_one_of_several_occurrences(self):
+        def lint(line):
+            return dict(rule="DL3008", line=line, message="pin versions")
+        head = scanners.completed("hadolint",DOCKER,"local",[lint(1),lint(3)])
+        again = dict(scanners.completed("hadolint",DOCKER,"local",[lint(1)]), profile="tool2")
+        file = source.File(DOCKER, "@@ -1 +1 @@\n-FROM a\n+FROM b\n", "modified")
+        with patch.object(scanners.scan_cache, "profile", return_value="tool2"), \
+                patch.object(scanners,"local",side_effect=[again]) as scan:
+            scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        # The rescan ran and was refused because it lost the line-3 occurrence.
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(scan.call_args.args[1], self.head)
+        self.assertEqual([r["line"] for r in head["findings"]], [1, 3])
+        self.assertEqual(head["comparison"], "unavailable")
+
+    def test_no_rescan_starts_after_the_profile_lookup_spends_the_budget(self):
+        head = scanners.completed("osv-scanner",LOCK,"local",[dict(rule="PYSEC-1",line=None,message="x 1")])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+
+        def slow_profile(tool, db, **options):
+            # Hashing large advisory archives takes the rest of the budget.
+            time.sleep(0.4)
+            return "snapshot"
+
+        with patch.object(scanners.scan_cache, "profile", side_effect=slow_profile), \
+                patch.object(scanners,"local",side_effect=AssertionError("a scan started after the deadline")):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+0.2, head=self.head)
+        self.assertEqual(head["comparison"], "unavailable")
+
+    def test_a_directory_hadolint_config_leaks_no_descriptor(self):
+        def descriptors():
+            return len(os.listdir("/dev/fd"))
+        with patch.dict(os.environ, {"REVIEW_HADOLINT_CONFIG": str(self.root)}):
+            before = descriptors()
+            for _ in range(20):
+                with self.assertRaises(OSError):
+                    scanners.scan_cache.hadolint_config()
+            self.assertEqual(descriptors(), before)
+
+    def test_a_former_symlink_renamed_into_scope_has_an_empty_baseline(self):
+        (self.root / "ci").mkdir()
+        (self.root / "ci" / "check.yml").symlink_to(self.root / WORKFLOW)
+        subprocess.run(["git","-C",str(self.root),"add","-A"],check=True)
+        subprocess.run(["git","-C",str(self.root),"-c","user.name=Test","-c","user.email=t@example.org",
+                        "commit","-qm","symlink outside scope"],check=True)
+        base = subprocess.check_output(["git","-C",str(self.root),"rev-parse","HEAD"],text=True).strip()
+        file = source.File(WORKFLOW, "@@ -1 +1,2 @@\n on: push\n+jobs: {}\n", "renamed", previous="ci/check.yml")
+        head = dict(scanners.completed("zizmor",WORKFLOW,"local",[dict(rule="excessive-permissions",line=2,
+                    message="m")]), profile="tool1")
+        with patch.object(scanners,"local",side_effect=AssertionError("a symlink is never scanned")):
+            scanners.compare_base({("zizmor",WORKFLOW):head},[file],self.root,self.root,base,self.root,
+                                  time.monotonic()+15)
+        self.assertEqual(head["findings"][0]["change"], "introduced")
+
+    def test_no_head_rescan_without_a_profile_to_reach(self):
+        head = scanners.completed("osv-scanner",LOCK,"local",[dict(rule="PYSEC-1",line=None,message="x 1")])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners.scan_cache,"profile",return_value=None), \
+                patch.object(scanners,"local",side_effect=AssertionError("no rescan without a profile")):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        self.assertEqual(head["comparison"], "unavailable")
+
+    def test_a_head_rescan_is_kept_only_with_a_baseline(self):
+        def advisory(name):
+            return dict(rule=name, line=None, message="fixturelib 1.0.0")
+        head = scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1")])
+        again = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1"),advisory("PYSEC-2")]),
+                     profile="snapshot")
+        timed_out = scanners.completed("osv-scanner",LOCK,"local",[])
+        timed_out["state"] = "could-not-check"
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+                patch.object(scanners,"local",side_effect=[again, timed_out]):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        self.assertEqual([r["rule"] for r in head["findings"]], ["PYSEC-1"])
+        self.assertNotIn("profile", head)
+        self.assertEqual(head["comparison"], "unavailable")
+
+    def test_a_slow_recovery_does_not_cost_a_profiled_file_its_comparison(self):
+        def advisory(name):
+            return dict(rule=name, line=None, message="fixturelib 1.0.0")
+        early, later = "a/requirements.txt", LOCK
+        # The unprofiled lockfile sorts first; its recovery is slow.
+        unprofiled = scanners.completed("osv-scanner", early, "local", [advisory("PYSEC-1")])
+        profiled = dict(scanners.completed("osv-scanner", later, "local", [advisory("PYSEC-2")]), profile="snapshot")
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in (early, later)]
+        timeouts = {}
+
+        def scan(root, revision, tool, path, cache, *, timeout, offline):
+            timeouts.setdefault(path, []).append(timeout)
+            if path == early:
+                time.sleep(1.1)
+                return scanners.completed("osv-scanner", path, "local", [])
+            return dict(scanners.completed("osv-scanner", path, "local", []), profile="snapshot")
+
+        with patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+                patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "local", side_effect=scan), \
+                patch.object(scanners, "RECOVERY_SECONDS", 0.5, create=True):
+            scanners.compare_base({("osv-scanner", early): unprofiled, ("osv-scanner", later): profiled}, files,
+                                  self.root, self.root, self.head, self.root, time.monotonic() + 1.0, head=self.head)
+        self.assertEqual(profiled["comparison"], "complete")
+        self.assertEqual(unprofiled["comparison"], "unavailable")
+        self.assertLessEqual(max(timeouts[early]), 0.5)
+
+    def test_a_failed_fdopen_is_not_closed_twice(self):
+        config = self.root / "hadolint.yaml"
+        config.write_text("{}")
+        real = os.fdopen
+
+        def failing(descriptor, *args, **kwargs):
+            # fdopen took ownership, closed the descriptor and failed.
+            os.close(descriptor)
+            raise MemoryError("wrapper")
+
+        with patch.dict(os.environ, {"REVIEW_HADOLINT_CONFIG": str(config)}), \
+                patch.object(scanners.scan_cache.os, "fdopen", side_effect=failing):
+            with self.assertRaises(MemoryError):
+                scanners.scan_cache.hadolint_config()
+        self.assertIs(os.fdopen, real)
+
+    def test_no_profile_lookup_once_the_budget_is_spent(self):
+        head = scanners.completed("osv-scanner",LOCK,"local",[dict(rule="PYSEC-1",line=None,message="x 1")])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners.scan_cache, "profile", side_effect=AssertionError("archives hashed past the deadline")), \
+                patch.object(scanners,"local",side_effect=AssertionError("a scan started after the deadline")):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()-1, head=self.head)
+        self.assertEqual(head["comparison"], "unavailable")
 
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
