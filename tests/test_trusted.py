@@ -222,12 +222,24 @@ class TrustedListTests(unittest.TestCase):
 class DeploymentTests(unittest.TestCase):
     """The deployments pass the list to the poller without holding a value of their own."""
 
-    def test_compose_passes_the_variable_through_only_when_it_is_set(self):
+    def test_compose_has_no_list_and_the_opt_in_mounts_a_file_the_reviewer_validates(self):
         import yaml
-        reviewer = yaml.safe_load((ROOT / "compose.yaml").read_text())["services"]["reviewer"]
-        # A key without a value: Compose takes it from the shell or .env, and leaves it unset otherwise.
-        self.assertIn(trusted.NAME, reviewer["environment"])
-        self.assertIsNone(reviewer["environment"][trusted.NAME])
+        base = (ROOT / "compose.yaml").read_text()
+        self.assertNotIn(trusted.NAME, base)
+        self.assertNotIn(trusted.FILE, base)
+        overlay = yaml.safe_load((ROOT / "compose.trusted.yaml").read_text())
+        self.assertEqual(list(overlay["services"]), ["reviewer"])
+        reviewer = overlay["services"]["reviewer"]
+        # The value never passes through Compose interpolation, which takes the last duplicate: the
+        # reviewer reads the file itself and refuses a duplicated or malformed line.
+        self.assertNotIn(trusted.NAME, reviewer["environment"])
+        path = reviewer["environment"][trusted.FILE]
+        mount = next(v for v in reviewer["volumes"] if v["target"] == path)
+        self.assertEqual((mount["type"], mount["source"], mount["read_only"]), ("bind", "./trusted.env", True))
+        self.assertIs(mount["bind"]["create_host_path"], False)  # a missing file stops Compose, not trust
+        self.assertIn("trusted.env", (ROOT / ".gitignore").read_text().splitlines())
+        with self.assertRaisesRegex(trusted.TrustError, "more than once"):
+            trusted.dotenv_value("REVIEW_TRUSTED_SUBMITTERS=a:1@github.com\nREVIEW_TRUSTED_SUBMITTERS=b:2@github.com\n")
 
     def test_the_bundled_kubernetes_manifest_has_no_list_and_the_opt_in_mounts_one(self):
         import yaml
@@ -297,6 +309,11 @@ class RecipeTests(unittest.TestCase):
         comments = re.search(r"`(gh api --hostname github.com --paginate repos/<owner/repo>/issues/<N>/comments [^`]*)`", section)
         for field in (".user.id", ".user.type", ".created_at", ".updated_at"):
             self.assertIn(field, comments[1])
+
+    def test_loops_merge_only_what_a_trusted_author_wrote(self):
+        section = self.section("AGENTS.md", "## Trusted submitters")
+        self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
+        self.assertIn("`gh pr merge --match-head-commit <head>`", section)
 
     def test_the_kubernetes_recipe_stores_only_the_list_line_of_the_ignored_env(self):
         pattern = "'^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*='"
@@ -701,7 +718,7 @@ class TrustedScriptTests(unittest.TestCase):
         text = self.read(path)
         code, output = self.item()
         self.assertEqual(code, 0, output)
-        self.assertTrue(output.strip().endswith(f"act only on head {HEAD}; base main; digest {text}"))
+        self.assertTrue(output.strip().endswith(f"act only on head {HEAD}; base main; digest {text}; author trusted: yes"))
         for options, code in (([], 0), (["--expect-head", HEAD, "--expect-digest", text], 0),
                               (["--expect-head", "d" * 40], 1), (["--expect-digest", "0" * 64], 1),
                               (["--expect-digest", text, "--expect-head", "d" * 40], 1)):
@@ -739,6 +756,19 @@ class TrustedScriptTests(unittest.TestCase):
         code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text)
         self.assertEqual(code, 1)
         self.assertIn("read the item again", output)
+
+    def test_the_output_says_whether_the_author_or_an_admission_is_trusted(self):
+        self.pull(author=100)
+        self.assertTrue(self.item()[1].strip().endswith("author trusted: yes"))
+        self.pull()
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        self.assertTrue(self.item()[1].strip().endswith("author trusted: no, admitted"))
+        self.answers["comments"] = []
+        self.answers["reviews"] = [self.comment(self.LATE) | dict(commit=HEAD, state="COMMENTED")]
+        self.assertTrue(self.item()[1].strip().endswith("author trusted: no, admitted"))
+        self.issue()
+        self.answers["comments"] = [self.comment(self.LATE)]
+        self.assertTrue(self.item()[1].strip().endswith("author trusted: no, admitted"))
 
     def test_the_base_repository_is_the_one_github_resolved(self):
         # The address names a repository that was renamed; a fork now holds the old name.

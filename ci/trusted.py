@@ -13,8 +13,10 @@ login that changed hands is not trusted. `check id:<n>@<installation>` names an 
 a value without `id:` is always a login, even one made of digits. Accounts on other installations
 are named by ID.
 
-`item` prints, when it accepts, the snapshot it accepted: the head for a pull request and the
-digest of the title and body. A loop reads the item first, then passes what it read with
+`item` prints, when it accepts, the snapshot it accepted: the head and base for a pull request,
+the digest of the title and body, and `author trusted: yes` when the author is on the list or
+`author trusted: no, admitted` when a trusted person admitted the item. An admission grants
+automation, never a merge. A loop reads the item first, then passes what it read with
 `--expect-head` and `--expect-digest`; the answer is then 0 only if that is what was accepted, so
 an edit or a push between the read and the check, re-admitted or not, is refused. `digest` prints
 the digest of a file holding the item's JSON as `gh issue view N --json title,body` or `gh pr view
@@ -301,7 +303,8 @@ def decide(entries, address):
     timeline = events(owner, name, number, pull)
     history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
     if account_id(author) in ids and own and not edited_by_others(node, timeline, ids, history):
-        return True, f"{address}: the {kind} author {login} is trusted{at(head)}", node
+        author_line = f"{address}: the {kind} author {login} is trusted{at(head)}"
+        return True, author_line, node | {"standing": "author"}
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
     changed = max(instant(value) for value in changes if value is not None)
     field = "pullRequest" if pull else "issue"
@@ -309,15 +312,18 @@ def decide(entries, address):
                 if (command := admits(row, ids, changed))]
     if not pull:
         if any(command[1] is None for _, command in commands):
-            return True, f"{address}: a trusted person admitted the issue by {login} after its last change", node
+            return (True, f"{address}: a trusted person admitted the issue by {login} after its last change",
+                    node | {"standing": "admitted"})
         return False, (f"{address}: {why_not(author, ids, own=True)} and no trusted person has posted /admit "
                        "since its last change"), node
     if any(command[1] == head for _, command in commands):
-        return True, f"{address}: a trusted person admitted the pull request by {login} at its head{at(head)}", node
+        return (True, f"{address}: a trusted person admitted the pull request by {login} at its head{at(head)}",
+                node | {"standing": "admitted"})
     for row in reviews(owner, name, number):
         command = admits(row, ids, changed)
         if command and row.get("commit") == head and command[1] in (None, head):
-            return True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}", node
+            return (True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}",
+                    node | {"standing": "admitted"})
     # A plain /admit comment on a pull request names no commit, and GitHub records none for a comment,
     # so it admits nothing there: only a review (GitHub records its commit) or /admit <sha> binds a head.
     if any(command[1] is None for _, command in commands):
@@ -362,7 +368,10 @@ def item(entries, address, expect_head=None, expect_digest=None):
     if expect_digest is not None and expect_digest != text:
         return False, f"{address}: the title or body is not what you read; read the item again"
     base = f"; base {node.get('baseRefName')}" if head is not None else ""
-    return True, f"{why}{base}; digest {text}"
+    # Whether the author is on the list, not merely admitted: an admission grants automation, never a
+    # merge, so a loop merges only an item whose author is trusted (AGENTS.md).
+    standing = "yes" if node.get("standing") == "author" else "no, admitted"
+    return True, f"{why}{base}; digest {text}; author trusted: {standing}"
 
 
 def digest_file(path):
