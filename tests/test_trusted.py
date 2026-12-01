@@ -229,17 +229,18 @@ class TrustedScriptTests(unittest.TestCase):
         return code, out.getvalue() + err.getvalue(), calls
 
     def test_check_answers_by_id_and_looks_a_github_login_up(self):
-        for account, code in (("github:100", 0), ("github:200", 1), ("gitlab:200", 0), ("gitlab:100", 1)):
+        for account, code in (("github:id:100", 0), ("github:id:200", 1), ("gitlab:id:200", 0), ("gitlab:id:100", 1)):
             with self.subTest(account=account):
                 result, _, calls = self.run_script("check", account)
                 self.assertEqual(result, code)
                 self.assertEqual(calls, [])
         # A login is resolved to the ID it belongs to now: a login that changed hands is not trusted.
-        for answer, code in (("100\n", 0), ("555\n", 1)):
-            with self.subTest(answer=answer):
-                result, _, calls = self.run_script("check", "github:Maintainer", answer=answer)
+        # A bare value is a login even when it is all digits: a login can equal a trusted account's ID.
+        for login, answer, code in (("Maintainer", "100\n", 0), ("Maintainer", "555\n", 1), ("100", "555\n", 1)):
+            with self.subTest(login=login, answer=answer):
+                result, _, calls = self.run_script("check", f"github:{login}", answer=answer)
                 self.assertEqual(result, code)
-                self.assertEqual(calls, [["gh", "api", "users/Maintainer", "--jq", ".id"]])
+                self.assertEqual(calls, [["gh", "api", f"users/{login}", "--jq", ".id"]])
         for answer, returncode in (("", 1), ("not a number\n", 0)):
             with self.subTest(answer=answer):
                 self.assertEqual(self.run_script("check", "github:maintainer", answer=answer, returncode=returncode)[0], 2)
@@ -247,7 +248,7 @@ class TrustedScriptTests(unittest.TestCase):
     def test_the_script_refuses_anything_else(self):
         for argv in (["check"], ["check", "github:a", "extra"], ["check", "--provider=github"], ["--help"],
                      ["verify", "github:a"], ["check", "bitbucket:a"], ["check", "gitlab:other"], ["item", "acme/api"],
-                     ["check", "github:a/../b"]):
+                     ["check", "github:a/../b"], ["check", "github:id:0"], ["check", "github:id:x"]):
             with self.subTest(argv=argv):
                 code, _, calls = self.run_script(*argv)
                 self.assertEqual(code, 2)
@@ -264,12 +265,11 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertIn("no trusted list is configured", output)
 
-    def pull(self, author=7, comments=(), **changes):
+    def pull(self, comments=(), *, author=7, **changes):
         node = dict(__typename="PullRequest", author=dict(login="stranger", databaseId=author),
                     createdAt="2026-11-01T10:00:00Z", lastEditedAt=None, headRefOid=HEAD,
                     renamed=dict(nodes=[]), pushed=dict(nodes=[]),
-                    commits=dict(nodes=[dict(commit=dict(oid=HEAD, committedDate="2026-11-02T10:00:00Z",
-                                                         authoredDate="2026-11-02T09:00:00Z"))]),
+                    commits=dict(nodes=[dict(commit=dict(oid=HEAD))]),
                     comments=dict(nodes=list(comments)))
         return dict(data=dict(repository=dict(issueOrPullRequest=node | changes)))
 
@@ -280,8 +280,9 @@ class TrustedScriptTests(unittest.TestCase):
     def test_item_accepts_a_trusted_author_and_never_reads_the_code(self):
         code, output, calls = self.run_script("item", "acme/api#5", answer=self.pull(author=100))
         self.assertEqual(code, 0, output)
-        self.assertIn("is trusted", output)
+        self.assertIn(f"is trusted; act only on head {HEAD}", output)
         self.assertEqual(len(calls), 1)
+        self.assertNotIn("committedDate", calls[0][4])
         self.assertEqual(calls[0][:3], ["gh", "api", "graphql"])
         self.assertIn("number=5", calls[0])
 
@@ -297,7 +298,7 @@ class TrustedScriptTests(unittest.TestCase):
             ([self.comment(late)], 1, "does not name the full head commit"),
             ([self.comment(late, f"ok {HEAD}", account=7)], 1, "no trusted account"),
             ([self.comment(late, f"ok {HEAD}", account=200)], 1, "no trusted account"),  # GitLab ID
-            ([self.comment("2026-11-02T09:30:00Z", f"ok {HEAD}")], 1, "no trusted account"),
+            ([self.comment("2026-11-01T09:30:00Z", f"ok {HEAD}")], 1, "no trusted account"),
             ([dict(author=None, createdAt=late, body=HEAD)], 1, "no trusted account"),
         )
         for comments, code, reason in cases:
@@ -306,6 +307,12 @@ class TrustedScriptTests(unittest.TestCase):
                 self.assertEqual(result, code, output)
                 self.assertIn(reason, output)
                 self.assertEqual(len(output.strip().splitlines()), 1)
+        # A head commit dated in the future, by mistake or on purpose, does not keep the admission out.
+        future = self.pull([self.comment(late, f"ok {HEAD}")], commits=dict(nodes=[dict(commit=dict(
+            oid=HEAD, committedDate="2099-01-01T00:00:00Z", authoredDate="2099-01-01T00:00:00Z"))]))
+        self.assertEqual(self.run_script("item", "acme/api#5", answer=future)[0], 0)
+        result, output, _ = self.run_script("item", "acme/api#5", answer=self.pull([self.comment(late, f"ok {HEAD}")]))
+        self.assertIn(f"act only on head {HEAD}", output)
         admitted = [self.comment(late, f"ok {HEAD}")]
         for later in (dict(lastEditedAt="2026-11-04T00:00:00Z"),
                       dict(renamed=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")])),
