@@ -31,7 +31,10 @@ DECLARATIONS = {"function_definition", "class_definition", "function_declaration
                 "type_alias_declaration", "variable_declarator", "constructor_declaration", "enum_declaration",
                 "abstract_class_declaration", "function_signature", "method_signature",
                 "abstract_method_signature", "internal_module", "module", "generator_function_declaration",
-                "record_declaration", "annotation_type_declaration", "const_spec", "var_spec"}
+                "record_declaration", "annotation_type_declaration", "const_spec", "var_spec", "type_alias",
+                "method_elem", "field_definition", "public_field_definition", "property_signature", "enum_constant"}
+# Python assignments at module or class level declare their plain names.
+BINDING_TARGETS = {"identifier", "pattern_list", "tuple_pattern"}
 # `shorthand_property_identifier_pattern` is the name bound by `const {payout} = ...`.
 IDENTIFIERS = ("identifier", "identifier_pattern")
 IMPORTS = {"import_statement", "import_from_statement", "import_declaration", "import_spec",
@@ -67,10 +70,12 @@ def postings(language, data):
     syntax(language, data, result)
     if language == "python":
         # Calls fill what the syntax walk left, so a call-heavy file keeps its definitions.
-        for row in sorted(local_calls(data)):
+        # A caller row replaces the plain reference at the same place.
+        for term, line, kind in sorted(local_calls(data)):
+            result.discard((term, line, "reference"))
             if len(result) >= MAX_RECORDS:
                 break
-            result.add(row)
+            result.add((term, line, kind))
     return result
 
 
@@ -97,12 +102,26 @@ def syntax(language, data, result):
                     if len(result) == MAX_RECORDS:
                         return
         else:
-            declared = node.children_by_field_name("name") if name in DECLARATIONS else ()
+            declared = declared_names(language, node)
             # A declared name may be a pattern (`const {payout} = ...`) or dotted (`namespace A.B`):
             # its parts are definitions too, except a pattern's property keys and default values.
             stack.extend((child, in_import, child in declared or definition and
                           node.field_name_for_named_child(position) not in {"key", "right"})
                          for position, child in reversed(list(enumerate(node.named_children))))
+
+
+def declared_names(language, node):
+    if node.type in DECLARATIONS:
+        # A JavaScript class field names itself in `property`.
+        return node.children_by_field_name("name") or node.children_by_field_name("property")
+    if language == "python" and node.type == "assignment":
+        left, statement = node.child_by_field_name("left"), node.parent
+        scope = statement.parent if statement is not None and statement.type == "expression_statement" else None
+        if scope is not None and (scope.type == "module" or scope.type == "block" and
+                                  scope.parent is not None and scope.parent.type == "class_definition") and \
+                left.type in BINDING_TARGETS and all(c.type == "identifier" for c in left.named_children):
+            return [left]
+    return ()
 
 
 def local_git(repo):

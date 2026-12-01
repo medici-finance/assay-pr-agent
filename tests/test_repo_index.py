@@ -174,6 +174,20 @@ class RepositoryIndexTest(unittest.TestCase):
         many = ["validate_payout"] + [f"aaa_{n:02}" for n in range(40)]
         self.assertEqual(index.lookup(self.cache, head, many), [("z.py", 2, "definition")])
 
+    def test_python_module_and_class_assignments_are_definitions(self):
+        values = index.postings("python", b"TIMEOUT = 30\nfirst, second = 1, 2\nclass Config:\n    limit = 5\n"
+                                          b"def run():\n    local = 1\nobj.attr = 3\nif flag:\n    maybe = 1\n")
+        self.assertTrue({("TIMEOUT", 1, "definition"), ("first", 2, "definition"), ("second", 2, "definition"),
+                         ("limit", 4, "definition")} <= values)
+        for reference in (("local", 6), ("obj", 7), ("attr", 7), ("maybe", 9)):
+            self.assertIn((*reference, "reference"), values)
+
+    def test_python_caller_replaces_reference_at_the_same_place(self):
+        values = index.postings("python", b"def check(): pass\ncheck()\nhandler = check\n")
+        self.assertIn(("check", 2, "caller"), values)
+        self.assertNotIn(("check", 2, "reference"), values)
+        self.assertIn(("check", 3, "reference"), values)
+
     def test_destructured_and_dotted_names_are_definitions(self):
         values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")
         self.assertTrue({("payout", 1, "definition"), ("alias_name", 1, "definition"),
@@ -220,10 +234,13 @@ class RepositoryIndexTest(unittest.TestCase):
         for lang, data in {"typescript": [b"abstract class Payable {}", b"function Payable(): void;",
                                           b"interface Api { Payable(): void }",
                                           b"abstract class Base { abstract Payable(): void }",
-                                          b"namespace Payable {}", b"module Payable {}"],
-                           "javascript": [b"function* Payable() {}"],
-                           "java": [b"record Payable(int amount) {}", b"@interface Payable {}"],
-                           "go": [b"package main\nconst Payable = 1", b"package main\nvar Other, Payable int"]}.items():
+                                          b"namespace Payable {}", b"module Payable {}",
+                                          b"class Box { public Payable = 1; }", b"interface Api { Payable: number }"],
+                           "javascript": [b"function* Payable() {}", b"class Box { Payable = 1; }"],
+                           "java": [b"record Payable(int amount) {}", b"@interface Payable {}",
+                                    b"enum Kind { Payable }"],
+                           "go": [b"package main\nconst Payable = 1", b"package main\nvar Other, Payable int",
+                                  b"package main\ntype Payable = Base", b"package main\ntype Api interface { Payable() }"]}.items():
             for source in data:
                 with self.subTest(lang=lang, source=source):
                     self.assertTrue(any(s == "Payable" and k == "definition"

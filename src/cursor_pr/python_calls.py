@@ -3,6 +3,7 @@ import ast
 import re
 from collections import Counter
 import symtable
+import warnings
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.ClassDef)
@@ -32,12 +33,29 @@ def module_bindings(tree):
     return bindings
 
 
+def enclosing_parts(node):
+    """The parts of a nested scope that the enclosing scope evaluates, as it reaches the node."""
+    parts = list(getattr(node, "decorator_list", ()))
+    if getattr(node, "type_params", None):
+        return parts  # defaults and bases are then evaluated in an annotation scope
+    if isinstance(node, (*FUNCTIONS, ast.Lambda)):
+        parts += [*node.args.defaults, *filter(None, node.args.kw_defaults)]
+    elif isinstance(node, ast.ClassDef):
+        parts += [*node.bases, *(k.value for k in node.keywords)]
+    elif hasattr(node, "generators"):
+        parts.append(node.generators[0].iter)
+    return parts
+
+
 def local_calls(data):
     """Return source locations as lookup hints. Dynamic Python dispatch still needs review."""
     try:
         text = data.decode("utf-8-sig")
-        tree = ast.parse(text)
-        table = symtable.symtable(text, "<index>", "exec")
+        # Repository source is data: an invalid escape must not print a SyntaxWarning to the job log.
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            tree = ast.parse(text)
+            table = symtable.symtable(text, "<index>", "exec")
     except (SyntaxError, UnicodeError, ValueError, RecursionError):
         return set()
     # Where each definition ends. Module and class bodies run as the module loads, so a call
@@ -68,6 +86,8 @@ def local_calls(data):
         pending = list(scope.body)
         while pending:
             node = pending.pop()
+            if isinstance(node, (*SCOPES, *EXPRESSIONS_WITH_SCOPES, ast.TypeAlias)):
+                pending.extend(enclosing_parts(node))
             if isinstance(node, SCOPES):
                 child = children.get((node.name, node.lineno))
                 if child is not None and not node.type_params:

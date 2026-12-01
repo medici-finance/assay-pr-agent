@@ -1,4 +1,5 @@
 import unittest
+import warnings
 from unittest.mock import patch
 
 from cursor_pr import python_calls
@@ -62,6 +63,23 @@ class Late:
             found = local_calls(source)
         self.assertEqual(found, {("check", n, "caller") for n in range(2, 52)})
         self.assertEqual(scan.call_count, 1)
+
+    def test_parts_evaluated_by_the_enclosing_scope_are_callers(self):
+        source = b"""def check(): pass
+@register(check())
+def decorated(x=check(), *, y=check()): pass
+class Kind(base(check())): pass
+rows = [x for x in check()]
+callback = lambda z=check(): z
+"""
+        self.assertEqual(local_calls(source), {("check", n, "caller") for n in (2, 3, 4, 5, 6)})
+        self.assertEqual(local_calls(b"@register(check())\ndef decorated(): pass\ndef check(): pass\n"), set())
+
+    def test_invalid_escape_prints_no_warning(self):
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            local_calls(b'def check(): pass\npattern = "\\d"\ncheck()\n')
+        self.assertEqual(caught, [])
 
     def test_invalid_source_leaves_syntax_index_available(self):
         for data in (b"def broken(:", b"\xff", b"a\x00b"):
