@@ -692,13 +692,19 @@ run `cursor-review --f1 --base main --head HEAD` with `REVIEW_PROVIDER=codex` an
 The reviewer uses the configured Codex model, defaulting to `gpt-6.2-sol`, with `xhigh` reasoning. General and
 Contracts independently read the diff and search base and head through a read-only Git navigator. The output combines
 their findings, validates cited ranges against the frozen head, and removes exact duplicates. Each finding must
-cover an added head line, or one next to a removal, or name such a line, a deleted, binary, or mode- or type-changed file (with line 0) as its cause, so a
+cover an added head line, or one next to a removal, within an anchor of at most 40 lines, or name such a line, a deleted, binary, or mode- or type-changed file (with line 0) as its cause, so a
 pre-existing defect found by search in unchanged code is dropped. The navigator diffs and searches text as text whatever its
 Git attributes say, so a change cannot mark its own files `-diff` or binary to hide their diffs or search matches;
-only content with a NUL byte is treated as binary. A diff counts as opened for a pass only
+only content with a NUL byte in its first 8,000 bytes is treated as binary, the same test for diff, search and read. A file
+name that is not valid UTF-8, or that holds a backslash, is shown escaped (`\xe9` for such a byte, `\\` for a
+backslash) and accepted back in that form, so no two files ever print the same. A finding on such a file is
+reported in the summary only, without an inline comment or check annotation. A diff counts as opened for a pass only
 once that pass has received every added and removed line of it in full, including every slice of a long line in any order; a pass that read only part of the diffs keeps its
-findings and the review is marked partial. `/help` lists `/review-f1` only when it is enabled. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Each pass can run
-for up to one hour. There is no configured input-token or finding-count budget. An installation or repository monthly
+findings and the review is marked partial. `/help` lists `/review-f1` only when it is enabled. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Both passes receive the
+target commit's [repository review guidance](#repository-review-guidance) for the changed paths, under the same
+default-branch condition as other reviews, and the comment reports it. Each pass can run
+for up to one hour, and working out coverage after the passes shares one ten-minute budget; diffs it does not
+reach count as unread. There is no configured input-token or finding-count budget. An installation or repository monthly
 input allowance precludes this mode because its input cannot be reserved in advance.
 
 The report records each pass and its provider-reported input, cached input and output tokens. Its prompt estimate

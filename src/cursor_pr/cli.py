@@ -2015,7 +2015,7 @@ def execute_review(args, verification_resources):
             target = verification_resources.enter_context(target_checkout(root, checkout, project, change.base_ref,
                                                                          change.base))
         return f1.run(args, change, checkout, target, before_call=lambda: confirm_queued_writer(args),
-                      note_models=note_models)
+                      note_models=note_models, root=root)
 
     # A visual review reports no findings, so a cap that is set wrongly is not its problem.
     caps = {} if args.visual or args.security else max_findings(state_dir().resolve(), tier=args.tier, override=args.max_findings)

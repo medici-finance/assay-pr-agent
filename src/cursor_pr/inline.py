@@ -55,7 +55,9 @@ def comments(value, *, withheld=()):
     # The cap is the line-comment budget: a finding past it is in the summary and its follow-ups only.
     for f in sorted((f for f in value["findings"] if not f.get("beyond_cap")), key=severity.rank):
         line = f["line"]
-        if not (safe_path(f["path"]) and type(line) is int and line > 0 and isinstance(f["title"], str) and f["title"].strip()
+        # An F1 finding whose path the forge cannot represent is reported only in the summary.
+        if not (f.get("anchored", True) and safe_path(f["path"]) and type(line) is int and line > 0
+                and isinstance(f["title"], str) and f["title"].strip()
                 and isinstance(f["message"], str) and f["message"].strip()):
             left += 1
             continue
