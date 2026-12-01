@@ -458,6 +458,40 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual(post.call_count, 2, "the summary and the first follow-up only")
         self.assertEqual(report["follow_ups"]["state"], "failed")
 
+    def test_a_failed_eligibility_read_before_a_follow_up_leaves_the_summary_published(self):
+        report = self.report(6, 40, message="m" * 900)
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", self.head, report, before_post=lambda: {}["missing"])
+        self.assertEqual(post.call_count, 1)
+        self.assertEqual((report["follow_ups"]["state"], report["follow_ups"]["error"]), ("failed", "'missing'"))
+
+    def test_verification_rows_count_only_the_findings_past_the_cap_that_are_shown(self):
+        report = self.report(6, 3)
+        report["findings"][6]["message"] = "Mail admin@example.com for access."
+        report["findings"][8]["verification_summary"] = {"line": 9, "trigger": "A call.", "consequence": "A fault."}
+        report["findings"][8]["verification_status"] = "confirmed"
+        (body,) = self.posts(report)
+        self.assertIn("finding 2 past the cap", body)
+        self.assertNotIn("finding 3 past the cap", body)
+
+    def test_a_refused_finding_past_the_cap_gets_no_annotation(self):
+        report = dict(self.report(6, 3), head=self.head)
+        report["findings"][7]["message"] = "Mail admin@example.com for access."
+        body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
+        self.assertNotIn("admin@example.com", json.dumps(body))
+        self.assertEqual(len(body["output"]["annotations"]), 8)
+
+    def test_a_security_count_of_refused_findings_sits_in_the_kept_heading(self):
+        rows = [{"path": "app.py", "line": n, "end_line": n, "severity": "high", "rule": "Rule",
+                 "title": f"Finding {n}", "message": "Introduced here.", "uncertain": "none"} for n in range(1, 11)]
+        rows[9]["message"] = "Mail admin@example.com for access."
+        findings = [*rows[:8], *(dict(row, beyond_cap=True) for row in rows[8:])]
+        report = {"provider": "cursor", "state": "reviewed", "head": self.head, "findings": findings,
+                  "dropped": [], "omitted": [], "security": {"answered": True}}
+        text = "\n".join(security.comment(report))
+        self.assertIn("**Findings**\n\n1 more finding past the cap left out: they held text the forge does not "
+                      "publish.\n", text)
+
     def test_a_follow_up_is_the_reviewers_own_comment_not_discussion(self):
         from cursor_pr import context
         bodies = self.posts(self.report(6, 40, message="m" * 900))

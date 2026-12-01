@@ -1192,6 +1192,20 @@ class TierTests(unittest.TestCase):
         self.assertIn("2 more findings were not verified: verification checks only the findings each review "
                       "pass was asked for.", post.call_args.args[3])
 
+    def test_a_deep_repeat_raising_a_first_pass_finding_past_its_cap_is_verified(self):
+        os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="2")
+        kept = finding(41, "Kept") | {"severity": "medium"}
+        extra = finding(42, "Extra") | {"severity": "low"}
+        raised = dict(extra, severity="critical")
+        self.answers(review=answer(kept, extra), deep=answer(raised),
+                     verification=verified_answer(kept, raised))
+        code, report = self.check("--tier", "max")
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual([(f["title"], f["severity"], f["verification_status"], bool(f.get("beyond_cap")))
+                          for f in report["findings"]],
+                         [("Extra", "critical", "confirmed", False), ("Kept", "medium", "confirmed", False)])
+        self.assertNotIn("unchecked", report["verification"])
+
     def test_a_finding_verification_never_saw_takes_no_place_a_rejected_one_left(self):
         os.environ.update(REVIEW_MAX_FINDINGS_MID="1", REVIEW_MAX_FINDINGS_MAX="2")
         a = finding(41, "A") | {"severity": "high"}

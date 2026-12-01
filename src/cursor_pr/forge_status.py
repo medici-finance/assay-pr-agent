@@ -11,7 +11,7 @@ import httpx
 from . import severity
 from .receipt import attribution as footer_line
 from .gitlab_tls import client_options
-from .scanners import fence, safe_path
+from .scanners import fence, safe_path, withheld as refused
 from .source import ReviewError, check_publication, reviewer_token, withheld_identifiers
 
 log = logging.getLogger(__name__)
@@ -90,9 +90,16 @@ def annotation_rows(findings, withheld):
     return rows
 
 
+def annotated(findings):
+    """The model findings an annotation may carry. One past the cap whose text the forge helper refuses is left
+    out, as the comment leaves it out: the helper refuses the whole check for one such annotation."""
+    return [f for f in findings if not (f.get("beyond_cap") and any(
+        isinstance(f.get(key), str) and refused(f[key]) for key in ("path", "title", "message")))]
+
+
 def annotations(value, *, withheld=()):
     """Model annotations ranked and capped as they always were; policy findings take only the slots left over."""
-    rows = annotation_rows(value["findings"], withheld)[:ANNOTATIONS]
+    rows = annotation_rows(annotated(value["findings"]), withheld)[:ANNOTATIONS]
     spare = ANNOTATIONS - len(rows)
     return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 
@@ -118,11 +125,11 @@ def attribution(value):
 
 def limit_note(value):
     """Fixed text and counts, when the model findings with a line are more than GitHub's annotation limit."""
-    count = len(annotation_rows(value["findings"], ()))  # Those with a line an annotation can mark.
+    count = len(annotation_rows(annotated(value["findings"]), ()))  # Those with a line an annotation can mark.
     if count <= ANNOTATIONS:
         return ""
     return (f"\n\nAnnotations mark {ANNOTATIONS} of the {count} model findings with a line, the most severe "
-            "first; the review comment lists the others.")
+            "first; the JSON report and SARIF log list every finding.")
 
 
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):

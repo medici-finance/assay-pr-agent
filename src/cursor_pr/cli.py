@@ -1180,6 +1180,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     # None for a row holding text the forge helper refuses: it would make it refuse the whole comment.
     all_more_rows = [more_row(issue, withheld) for issue in past_cap]
     more_rows = [row for row in all_more_rows if row is not None]
+    shown_past_cap = [issue for issue, row in zip(past_cap, all_more_rows) if row is not None]
     cap = report.get("max_findings", len(capped))
     findings = [finding_line(issue, withheld=withheld) for issue in capped]
     if refused_more := len(all_more_rows) - len(more_rows):
@@ -1188,7 +1189,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                         "they held text the forge does not publish.")
     # A finding past the cap is named by its place among those, as its section and follow-ups count them.
     verification = [verification_line(issue, position) for position, issue in
-                    [*enumerate(capped, 1), *((f"{n} past the cap", issue) for n, issue in enumerate(past_cap, 1))]
+                    [*enumerate(capped, 1),
+                     *((f"{n} past the cap", issue) for n, issue in enumerate(shown_past_cap, 1))]
                     if "verification_summary" in issue]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
@@ -1329,13 +1331,13 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
 
 
 def planned_for_verification(pass_findings, cap):
-    """The keys of the findings each pass asked for: its `cap` most severe of those no earlier pass reported.
-    A pass's repeat of an earlier finding takes no place, as the passes were asked."""
-    planned, seen = set(), set()
+    """The keys of the findings each pass asked for: its `cap` most severe of those not already planned.
+    A pass's repeat of a planned finding takes no place, as the passes were asked; its repeat of one an
+    earlier pass found past that pass's cap competes as its own, so a severity it raises is verified."""
+    planned = set()
     for found in pass_findings:
-        new = [issue for issue in found if engine.finding_key(issue) not in seen]
+        new = [issue for issue in found if engine.finding_key(issue) not in planned]
         planned.update(engine.finding_key(issue) for issue in sorted(new, key=severity.rank)[:cap])
-        seen.update(engine.finding_key(issue) for issue in found)
     return planned
 
 
@@ -1366,7 +1368,7 @@ def post_follow_ups(project, number, head, state, heading, summary, rows, cap, *
                 before_post()
             post_comment(project, number, head, body, state)
             posted += 1
-    except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+    except Exception as err:  # noqa: BLE001  The summary is public: nothing here may undo its publication.
         print(f"cursor-review: follow-up comment {posted + 1} of {len(bodies)} was not posted: "
               f"{type(err).__name__}", file=sys.stderr)
         if report is not None:
@@ -2450,7 +2452,7 @@ def execute_review(args, verification_resources):
         report["verification"] = {"state": "unavailable", "before": before}
         comparison = context.verification_comparison(base_checkout, checkout, patch_base, change.head)
         planned = planned_for_verification(pass_findings, caps[first_tier])
-        if len(findings) > len(planned):
+        if any(engine.finding_key(issue) not in planned for issue in findings):
             # Verification is planned for the findings the passes asked for: its one call must copy back
             # every finding it keeps within its fixed time, and its context shrinks as findings are added.
             # Those are verified as before and the rest are shown unverified.

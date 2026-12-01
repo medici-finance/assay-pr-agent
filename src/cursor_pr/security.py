@@ -505,16 +505,16 @@ def comment(report, *, receipt_lines=(), attribution=True):
         body.append("No changed file has text the model can read.")
     findings = [finding_row(issue) for issue in report.get("findings", []) if not issue.get("beyond_cap")]
     more = more_rows(report)
-    if refused := sum(row is None for row in more):
-        # Counted with the findings: the follow-up comments could not carry them either.
-        findings.append(f"{refused} more finding{'s' if refused > 1 else ''} past the cap left out: "
-                        "they held text the forge does not publish.")
+    # In the section's heading, which is always kept: the follow-up comments could not carry them either.
+    refused = sum(row is None for row in more)
+    refusal = ([f"{refused} more finding{'s' if refused > 1 else ''} past the cap left out: "
+                "they held text the forge does not publish.", ""] if refused else [])
     # attribution=False: the plain line, which the retry keys are fitted with.
     footer = receipt.footer(receipt_lines, report.get("receipt") if attribution else None)
     sections = []  # (heading lines, rows): headings are always kept, rows only as room allows.
     if details.get("answered"):
         drops = Counter(item["reason"] for item in report.get("dropped", []))
-        sections.append((["", "**Findings**", ""], (findings or [
+        sections.append((["", "**Findings**", "", *refusal], (findings or [
             "No security findings in the reviewed scope. This is not a clean bill of health."]) + [
             f"Dropped {count} model finding{'s' if count > 1 else ''}: {reason}." for reason, count in sorted(drops.items())]))
     rows = details.get("candidates", [])
