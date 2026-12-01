@@ -905,5 +905,31 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual((omitted, "app.get" in prompt), (["web.py"], False))
         self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [])
 
+    def test_client_helpers_and_commented_arguments_are_read_as_calls(self):
+        base = self.commit({"web.ts": "export {};\n", "app.py": "pass\n", "x.ts": "export const a = 1;\n"})
+        head = self.commit({"web.ts": 'post("/orders", body);\nwhatsapp.post("/messages");\n'
+                                      'app.get(/* public */ "/users", h);\nconst x = require(/* keep */ "./x");\n',
+                            "app.py": 'post("/orders")\n@get("/items")\ndef items(): pass\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual([signal for signal in found if signal[0] == "route"],
+                         [("route", "app.py", "/items", ""), ("route", "web.ts", "/users", "")])
+        self.assertIn(("import", "web.ts", "./x", ""), found)
+
+    def test_overloaded_function_keeps_its_nearby_guard(self):
+        body = "".join(f"    step{i}(x)\n" for i in range(4))
+        base = self.commit({"lib.py": "from typing import overload\n@overload\ndef fetch(x: int) -> int: ...\n"
+                            "def fetch(x):\n    if not x:\n        return\n" + body + "    if x < 0:\n        raise ValueError\n"})
+        head = self.commit({"lib.py": "from typing import overload\n@overload\ndef fetch(x: int) -> int: ...\n"
+                            "def fetch(x):\n" + body + "    if x < 0:\n        raise ValueError\n"})
+        self.assertIn("Nearby guard lib.py:9: if x < 0:", self.evidence(base, head))
+
+    def test_a_src_module_file_shadows_a_root_package(self):
+        base = self.commit({"src/app.py": "pass\n", "src/utils.py": "def other(): pass\n",
+                            "utils/__init__.py": "\n", "utils/money.py": "def charge(a): pass\n"})
+        head = self.commit({"src/app.py": "from utils.money import charge\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
 if __name__ == "__main__":
     unittest.main()

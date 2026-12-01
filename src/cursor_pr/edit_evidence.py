@@ -37,7 +37,9 @@ ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mappin
 # A method call is a route only on a receiver named like a router or an app, or as a decorator, so
 # sftp.get("/var/log/app.log") and storage.delete("/tmp/x") are not routes.
 # A client named api (api.get("/orders") in front-end code) calls a route; it does not define one.
-ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?|fastify)$|(?:router|app)$")
+ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?|fastify|app|application)$|router$")
+# A bare call is a route only by these names, or as a decorator: post("/orders") is an imported client helper.
+BARE_ROUTES = {"route", "path", "Route"}
 IDENTIFIER = re.compile(r"[A-Za-z_]\w{1,80}")
 GUARDS = (ast.If, ast.Assert, ast.Raise)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -158,7 +160,8 @@ def imports(parsed):
             function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
             if function is None or function.type != "identifier" or parsed.node_text(function) != "require":
                 continue
-            spec = js_specifier(parsed, arguments.named_children[0] if arguments and arguments.named_children else None)
+            spec = js_specifier(parsed, next((item for item in arguments.named_children if item.type != "comment"), None)
+                                if arguments is not None else None)
             if spec is None:
                 continue
             # const { a, b: c } = require("./x") binds a and b; const api = require("./x") the whole module.
@@ -220,7 +223,9 @@ def import_paths(path, spec, hint=""):
             # shadows a root utils/money.py for `from utils.money import charge`.
             head = module.split("/")[0]
             names = list(dict.fromkeys((head, module)))
-            own = {root + form for root in [*roots, head, "src/" + head] for form in (".py", "/__init__.py")}
+            # The import's own package is not a shadow; a module file of the first component is.
+            own = ({root + form for root in roots for form in (".py", "/__init__.py")}
+                   | {root + "/__init__.py" for root in (head, "src/" + head)})
             parent, near = posixpath.dirname(path), []
             while parent and len(near) < 32:
                 near.extend(candidate for name in names for form in (".py", "/__init__.py")
@@ -389,7 +394,7 @@ def head_scope(chain, head):
     for scope in chain:
         kind = FUNCTIONS if isinstance(scope, FUNCTIONS) else ast.ClassDef
         matches = [item for item, inner, _ in statements(node) if not inner and isinstance(item, kind)
-                   and item.name == scope.name]
+                   and item.name == scope.name and not any(dotted_tail(d) == "overload" for d in item.decorator_list)]
         if len(matches) != 1:
             return None
         node = matches[0]
@@ -466,7 +471,7 @@ def routes(parsed):
                 continue
             function = node.func
             if isinstance(function, ast.Name):
-                named = function.id in ROUTE_CALLS
+                named = function.id in BARE_ROUTES or (function.id in ROUTE_CALLS and id(node) in decorators)
             else:
                 named = (isinstance(function, ast.Attribute) and function.attr in ROUTE_CALLS
                          and (id(node) in decorators or bool(ROUTE_RECEIVER.search(receiver(function.value)))))
@@ -479,14 +484,16 @@ def routes(parsed):
         function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
         if function is None or arguments is None or not arguments.named_children:
             continue
-        argument = arguments.named_children[0]
-        if argument.type not in ("string", "interpreted_string_literal", "raw_string_literal"):
+        argument = next((item for item in arguments.named_children if item.type != "comment"), None)
+        if argument is None or argument.type not in ("string", "interpreted_string_literal", "raw_string_literal"):
             continue
         value = parsed.node_text(argument)[1:-1]
         if not ROUTE_PATH.fullmatch(value):
             continue
+        decorated = node.parent is not None and node.parent.type == "decorator"
         if function.type == "identifier":
-            named = parsed.node_text(function) in ROUTE_CALLS
+            name = parsed.node_text(function)
+            named = name in BARE_ROUTES or (name in ROUTE_CALLS and decorated)
         elif function.type in ("member_expression", "selector_expression"):  # JS/TS, Go
             target = function.child_by_field_name("object") or function.child_by_field_name("operand")
             held = function.child_by_field_name("property") or function.child_by_field_name("field")
