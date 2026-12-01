@@ -124,7 +124,7 @@ func TestWorkerRefusesUnknownRepositoriesAndRefs(t *testing.T) {
 func TestWorkerLoopDrainsTheQueue(t *testing.T) {
 	repo, sha := gitRepo(t)
 	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "ok")}, 10*time.Second)
-	if err := store.Enqueue(repoName, sha, 4, time.Now()); err != nil {
+	if err := store.Enqueue(repoName, sha, 4, 1, time.Now()); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -174,7 +174,7 @@ func TestWorkerDoesNotRetryAHeadThatKilledIt(t *testing.T) {
 	os.MkdirAll(filepath.Join(leftover, "src"), 0o750)
 	// The previous worker died mid-run: status running, request still queued.
 	store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateRunning})
-	store.Enqueue(repoName, sha, 4, time.Now())
+	store.Enqueue(repoName, sha, 4, 1, time.Now())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
@@ -201,7 +201,7 @@ func TestWorkerDoesNotRetryAHeadThatKilledIt(t *testing.T) {
 func TestShutdownLeavesTheRequestToRunAgain(t *testing.T) {
 	repo, sha := gitRepo(t)
 	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "sleep")}, time.Minute)
-	store.Enqueue(repoName, sha, 4, time.Now())
+	store.Enqueue(repoName, sha, 4, 1, time.Now())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
@@ -231,7 +231,7 @@ func TestLeftoverEntryDoesNotRebuildAReadyHead(t *testing.T) {
 	repo, sha := gitRepo(t)
 	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "fail")}, 10*time.Second)
 	store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Indexers: []IndexerRun{{Language: "python", State: "ok", File: "python.scip"}}})
-	store.Enqueue(repoName, sha, 4, time.Now())
+	store.Enqueue(repoName, sha, 4, 1, time.Now())
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
@@ -275,5 +275,13 @@ func TestComplete(t *testing.T) {
 		complete(Status{State: StateReady, Indexers: []IndexerRun{{State: "ok"}, {State: "timeout"}}}) ||
 		complete(Status{State: StateFailed}) {
 		t.Fatal("complete")
+	}
+}
+
+func TestExitedWithCode(t *testing.T) {
+	err1 := exec.Command("/bin/sh", "-c", "exit 2").Run()
+	err2 := exec.Command("/bin/sh", "-c", "kill -9 $$").Run()
+	if !exitedWithCode(err1) || exitedWithCode(err2) || exitedWithCode(nil) {
+		t.Fatalf("%v %v", err1, err2)
 	}
 }

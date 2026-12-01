@@ -50,8 +50,8 @@ func TestQueueOrderAndJunk(t *testing.T) {
 	store := testStore(t)
 	other := strings.Repeat("a", 40)
 	now := time.Now()
-	store.Enqueue(repoName, other, 16, now.Add(time.Second))
-	store.Enqueue(repoName, sha1, 16, now)
+	store.Enqueue(repoName, other, 16, 1, now.Add(time.Second))
+	store.Enqueue(repoName, sha1, 16, 1, now)
 	os.WriteFile(filepath.Join(store.root, "queue", "junk.json"), []byte(`{"sha":"../../x"}`), 0o640)
 	req, path, ok := store.Next()
 	if !ok || req.SHA != sha1 {
@@ -74,8 +74,8 @@ func TestQueueFromAnotherToolset(t *testing.T) {
 	ts, _ := NewToolset([]Tool{{"python", "scip-python", "0.7.0"}})
 	cur := &Store{root: old.root, toolset: ts}
 	other, ready := strings.Repeat("a", 40), strings.Repeat("b", 40)
-	old.Enqueue(repoName, other, 8, time.Now())
-	old.Enqueue(repoName, ready, 8, time.Now())
+	old.Enqueue(repoName, other, 8, 1, time.Now())
+	old.Enqueue(repoName, ready, 8, 1, time.Now())
 	// The current toolset already indexed one of them: that head must not be rebuilt.
 	cur.WriteStatus(Status{Repo: repoName, SHA: ready, State: StateReady})
 	req, _, ok := cur.Next()
@@ -101,7 +101,7 @@ func TestQueuedStatusWithoutEntryIsNotQueued(t *testing.T) {
 	if st, _ := store.Status(repoName, sha1); st.State != StatusNotIndexed || st.Attempts != 1 {
 		t.Fatalf("%+v", st)
 	}
-	store.Enqueue(repoName, sha1, 4, time.Now())
+	store.Enqueue(repoName, sha1, 4, 1, time.Now())
 	if st, _ := store.Status(repoName, sha1); st.State != StateQueued {
 		t.Fatalf("%+v", st)
 	}
@@ -133,7 +133,7 @@ func TestRollbackKeepsAMovedRequest(t *testing.T) {
 	tsB, _ := NewToolset([]Tool{{"python", "scip-python", "0.7.0"}})
 	b := &Store{root: a.root, toolset: tsB}
 	// A accepted the request and shut down mid-run: its status says queued, its entry remains.
-	a.Enqueue(repoName, sha1, 8, time.Now())
+	a.Enqueue(repoName, sha1, 8, 1, time.Now())
 	a.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateQueued, Attempts: 0})
 	// B starts, moves the entry to its own queue, and is rolled back before it runs it.
 	if req, _, ok := b.Next(); !ok || req.SHA != sha1 {
@@ -150,7 +150,7 @@ func TestRollbackKeepsAMovedRequest(t *testing.T) {
 	// A head A already indexed is not moved back.
 	a.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady})
 	os.Remove(a.queuePath(repoName, sha1))
-	b.Enqueue(repoName, sha1, 8, time.Now())
+	b.Enqueue(repoName, sha1, 8, 1, time.Now())
 	if _, _, ok := a.Next(); ok {
 		t.Fatal("a ready head was queued again")
 	}
@@ -161,7 +161,7 @@ func TestRequeueLeavesAFailedHeadToItsGates(t *testing.T) {
 	tsB, _ := NewToolset([]Tool{{"python", "scip-python", "0.7.0"}})
 	b := &Store{root: a.root, toolset: tsB}
 	a.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Attempts: maxAttempts, Error: "real reason"})
-	b.Enqueue(repoName, sha1, 8, time.Now())
+	b.Enqueue(repoName, sha1, 8, 1, time.Now())
 	if _, _, ok := a.Next(); ok {
 		t.Fatal("a failed head was queued past its retry gates")
 	}
@@ -172,15 +172,50 @@ func TestRequeueLeavesAFailedHeadToItsGates(t *testing.T) {
 
 func TestOneRepositoryCannotFillTheQueue(t *testing.T) {
 	store := testStore(t)
+	// Four repositories configured, a 16-entry queue: each may hold 4.
 	for i := 0; i < 4; i++ {
-		if err := store.Enqueue(repoName, strings.Repeat(string(rune('a'+i)), 40), 16, time.Now()); err != nil {
+		if err := store.Enqueue(repoName, strings.Repeat(string(rune('a'+i)), 40), 16, 4, time.Now()); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := store.Enqueue(repoName, strings.Repeat("f", 40), 16, time.Now()); !errors.Is(err, errQueueFull) {
-		t.Fatalf("fifth entry for one repository of a 16-entry queue: %v", err)
+	if err := store.Enqueue(repoName, strings.Repeat("f", 40), 16, 4, time.Now()); !errors.Is(err, errRepoQueueFull) {
+		t.Fatalf("fifth entry for one repository: %v", err)
 	}
-	if err := store.Enqueue("github.com/o/other", sha1, 16, time.Now()); err != nil {
+	if err := store.Enqueue("github.com/o/other", sha1, 16, 4, time.Now()); err != nil {
 		t.Fatalf("another repository: %v", err)
+	}
+	// With one repository configured, its share is the whole queue.
+	one := testStore(t)
+	for i := 0; i < 8; i++ {
+		if err := one.Enqueue(repoName, strings.Repeat(string(rune('a'+i)), 40), 8, 1, time.Now()); err != nil {
+			t.Fatalf("entry %d: %v", i, err)
+		}
+	}
+}
+
+func TestNextAlternatesRepositories(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	store.Enqueue(repoName, strings.Repeat("a", 40), 16, 2, now)
+	store.Enqueue(repoName, strings.Repeat("b", 40), 16, 2, now.Add(time.Second))
+	store.Enqueue("github.com/o/other", strings.Repeat("c", 40), 16, 2, now.Add(2*time.Second))
+	var order []string
+	for {
+		req, path, ok := store.Next()
+		if !ok {
+			break
+		}
+		order = append(order, req.SHA[:1])
+		os.Remove(path)
+	}
+	if strings.Join(order, "") != "acb" {
+		t.Fatalf("order %v: the other repository waited behind both", order)
+	}
+}
+
+func TestUnknownFilteredLanguageIsRefused(t *testing.T) {
+	full, _ := NewToolset([]Tool{{"python", "scip-python", "0.6.8"}, {"go", "scip-go", "0.2.9"}}, "rt")
+	if _, err := filteredToolset(full, "python,rsut"); err == nil {
+		t.Fatal("a misspelled language was accepted")
 	}
 }

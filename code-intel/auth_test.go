@@ -181,20 +181,24 @@ func TestInClusterPostsWithTheCurrentToken(t *testing.T) {
 	}
 }
 
-func TestTokenReviewErrorIsAnOutage(t *testing.T) {
-	k := &stubKube{reviewError: "authentication backend unavailable"}
+func TestTokenReviewErrorsRefuseWithoutCaching(t *testing.T) {
+	// An expired or wrong-audience token, or a failing authentication backend: the API server
+	// reports it in status.error. 401, never access, and not cached.
+	k := &stubKube{reviewError: "token audiences [x] is invalid for the target audiences [code-intel]"}
 	a := newAuth(k)
-	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Unavailable {
-		t.Fatalf("got %v, want Unavailable", d)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Unauthenticated {
+		t.Fatalf("got %v, want Unauthenticated", d)
 	}
-	// Not cached: once the backend recovers, the same token is reviewed again and allowed.
 	k.reviewError, k.authenticated, k.audiences, k.username, k.allowed = "", true, []string{"code-intel"}, reviewer, true
 	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
-		t.Fatalf("got %v after recovery", d)
+		t.Fatalf("a refusal with an error was cached: %v", d)
 	}
-	// A plain "not authenticated" verdict, with no error, is a refusal.
+	// A plain "not authenticated" verdict, with no error, is a refusal and is cached.
 	k2 := &stubKube{}
-	if d, _ := newAuth(k2).Authorize(context.Background(), "tok", "get", "r"); d != Unauthenticated {
-		t.Fatalf("got %v", d)
+	a2 := newAuth(k2)
+	a2.Authorize(context.Background(), "tok", "get", "r")
+	a2.Authorize(context.Background(), "tok", "get", "r")
+	if len(k2.calls) != 1 {
+		t.Fatalf("calls %v", k2.calls)
 	}
 }

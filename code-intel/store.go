@@ -21,6 +21,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -173,6 +174,9 @@ type Request struct {
 type Store struct {
 	root    string
 	toolset *Toolset
+	// lastRepo is the repository Next returned last.
+	mu       sync.Mutex
+	lastRepo string
 }
 
 func repoID(name string) string {
@@ -246,10 +250,14 @@ func (s *Store) Status(repo, sha string) (Status, error) {
 	return Status{Repo: repo, SHA: sha, Toolset: s.toolset.ID(), State: StatusNotIndexed}, nil
 }
 
-var errQueueFull = errors.New("the index queue is full")
+var (
+	errQueueFull     = errors.New("the index queue is full")
+	errRepoQueueFull = errors.New("this repository's share of the index queue is full")
+)
 
-// Enqueue adds a request unless one is already waiting. It refuses beyond limit waiting requests, or a quarter of limit for one repository.
-func (s *Store) Enqueue(repo, sha string, limit int, now time.Time) error {
+// Enqueue adds a request unless one is already waiting. It refuses beyond limit waiting
+// requests, or beyond limit/repos for one repository.
+func (s *Store) Enqueue(repo, sha string, limit, repos int, now time.Time) error {
 	path := s.queuePath(repo, sha)
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -267,17 +275,24 @@ func (s *Store) Enqueue(repo, sha string, limit int, now time.Time) error {
 			}
 		}
 	}
-	// One repository may hold a quarter of the queue, so a caller allowed one repository
-	// cannot fill it for the others.
-	if perRepo := max(1, limit/4); waiting >= limit || mine >= perRepo {
+	if waiting >= limit {
 		return errQueueFull
+	}
+	// Each configured repository may hold its share of the queue, so a caller allowed one
+	// repository cannot fill it for the others; with one repository the share is all of it.
+	if mine >= max(1, limit/max(1, repos)) {
+		return errRepoQueueFull
 	}
 	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC()})
 	return writeAtomic(path, b)
 }
 
 // Next returns the oldest waiting request and its queue file.
-func (s *Store) Next() (Request, string, bool) { return s.next(false) }
+func (s *Store) Next() (Request, string, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.next(false)
+}
 
 func (s *Store) next(rescanned bool) (Request, string, bool) {
 	moved := false
@@ -288,6 +303,7 @@ func (s *Store) next(rescanned bool) (Request, string, bool) {
 	}
 	var best Request
 	var bestPath string
+	bestOther := false
 	suffix := "-" + s.toolset.ID() + ".json"
 	for _, e := range entries {
 		if filepath.Ext(e.Name()) != ".json" {
@@ -311,12 +327,18 @@ func (s *Store) next(rescanned bool) (Request, string, bool) {
 			os.Remove(p) // not one this service wrote
 			continue
 		}
-		if bestPath == "" || r.Requested.Before(best.Requested) {
-			best, bestPath = r, p
+		// Oldest first, but not the repository served last while another has a request
+		// waiting: one repository's long runs cannot hold the worker for all the others.
+		other := r.Repo != s.lastRepo
+		if bestPath == "" || other && !bestOther || other == bestOther && r.Requested.Before(best.Requested) {
+			best, bestPath, bestOther = r, p, other
 		}
 	}
 	if moved && !rescanned {
 		return s.next(true) // the moved entries are candidates too
+	}
+	if bestPath != "" {
+		s.lastRepo = best.Repo
 	}
 	return best, bestPath, bestPath != ""
 }

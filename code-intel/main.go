@@ -343,7 +343,11 @@ func filteredToolset(ts *Toolset, only string) (*Toolset, error) {
 	var tools []Tool
 	var names []string
 	for _, l := range strings.Split(only, ",") {
-		if t, ok := ts.Tool(strings.TrimSpace(l)); ok && !slices.Contains(names, t.Language) {
+		t, ok := ts.Tool(strings.TrimSpace(l))
+		if !ok {
+			return nil, fmt.Errorf("--languages: %q is not a language of the toolset", strings.TrimSpace(l))
+		}
+		if !slices.Contains(names, t.Language) {
 			tools = append(tools, t)
 			names = append(names, t.Language)
 		}

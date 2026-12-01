@@ -80,7 +80,8 @@ func skipped(root, p, name string) bool {
 	return skipAnywhere[name] || skipAtRoot[name] && filepath.Dir(p) == root
 }
 
-// maxModules bounds the Go modules and Cargo workspaces one snapshot is indexed as.
+// maxModules bounds the Go modules, and separately the Cargo workspaces, one snapshot is
+// indexed as.
 const maxModules = 64
 
 // Detect lists the units to index in a snapshot: one per language for Python, TypeScript and
@@ -134,9 +135,10 @@ func Detect(ctx context.Context, root string, over *[]Unit, available func(strin
 	}
 	// Beyond maxModules Go modules and Cargo workspaces, the rest are listed in over (the worker
 	// records them as failed) rather than failing every language of the head.
-	modules := 0
+	// Each language has its own cap, so many Go modules cannot crowd out a Cargo workspace.
+	modules := map[string]int{}
 	accept := func(u Unit) error {
-		if modules++; modules > maxModules {
+		if modules[u.Language]++; modules[u.Language] > maxModules {
 			*over = append(*over, u)
 		} else {
 			units = append(units, u)
@@ -183,6 +185,14 @@ func Detect(ctx context.Context, root string, over *[]Unit, available func(strin
 }
 
 // OutputName is the unit's file name in the head directory.
+// Label names the unit as status and answers do: the language, and ":dir" below the root.
+func (u Unit) Label() string {
+	if u.Dir == "." {
+		return u.Language
+	}
+	return u.Language + ":" + u.Dir
+}
+
 func (u Unit) OutputName() string {
 	if u.Dir == "." {
 		return u.Language + ".scip"

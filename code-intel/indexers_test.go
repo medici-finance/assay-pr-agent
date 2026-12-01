@@ -322,3 +322,20 @@ func TestJavaRefusesASpaceInTheScratchPath(t *testing.T) {
 		t.Fatal("accepted")
 	}
 }
+
+func TestEachLanguageHasItsOwnModuleCap(t *testing.T) {
+	root := t.TempDir()
+	var files []string
+	for i := 0; i < maxModules+5; i++ {
+		files = append(files, fmt.Sprintf("g%03d/go.mod", i))
+	}
+	write(t, root, append(files, "Cargo.toml")...)
+	var over []Unit
+	units, err := Detect(context.Background(), root, &over, func(string) bool { return true })
+	if err != nil || len(over) != 5 || units[len(units)-1] != (Unit{"rust", "."}) {
+		t.Fatalf("%d units, over %v, %v", len(units), over, err)
+	}
+	if (Unit{"rust", "."}).Label() != "rust" || (Unit{"go", "a/b"}).Label() != "go:a/b" {
+		t.Fatal("labels")
+	}
+}

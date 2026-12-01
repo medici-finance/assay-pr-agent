@@ -147,12 +147,12 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 		return c.decision, c.reason
 	}
 	a.mu.Unlock()
-	d, reason := a.review(ctx, token, verb, repo)
+	d, reason, cacheable := a.review(ctx, token, verb, repo)
 	ttl := a.Deny
 	if d == Allowed {
 		ttl = a.Allow
 	}
-	if d != Unavailable && ttl > 0 {
+	if d != Unavailable && cacheable && ttl > 0 {
 		a.mu.Lock()
 		// Refusals live in their own map, so a stream of bad tokens cannot flush the allows.
 		m := &a.cache
@@ -168,32 +168,33 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	return d, reason
 }
 
-func (a *KubeAuthorizer) review(ctx context.Context, token, verb, repo string) (Decision, string) {
+// review returns the decision, its reason, and whether it may be cached.
+func (a *KubeAuthorizer) review(ctx context.Context, token, verb, repo string) (Decision, string, bool) {
 	var tr tokenReview
 	tr.APIVersion, tr.Kind = "authentication.k8s.io/v1", "TokenReview"
 	tr.Spec.Token = token
 	tr.Spec.Audiences = []string{a.Audience}
 	if err := a.API.Post(ctx, "/apis/authentication.k8s.io/v1/tokenreviews", &tr, &tr); err != nil {
-		return Unavailable, "token review: " + err.Error()
+		return Unavailable, "token review: " + err.Error(), true
 	}
 	if !tr.Status.Authenticated {
 		if tr.Status.Error != "" {
-			// The authenticator reported an error rather than a verdict: a backend failure as
-			// far as this service can tell. 503, and not cached, so it ends when the backend
-			// recovers. (Some authenticators report a malformed token this way too; such a
-			// caller gets 503s, never access.)
-			return Unavailable, "token review error: " + tr.Status.Error
+			// The API server copies any authenticator error here: an expired or wrong-audience
+			// token, and an authentication backend that failed. Both refuse with 401, but such a
+			// refusal is not cached, so a backend that recovers is not answered from a stale
+			// refusal.
+			return Unauthenticated, "token review error: " + tr.Status.Error, false
 		}
-		return Unauthenticated, "token not authenticated"
+		return Unauthenticated, "token not authenticated", true
 	}
 	// The API server returns the audiences the token is valid for among those asked. An
 	// authenticator that ignores audiences returns none: refuse rather than assume.
 	if !contains(tr.Status.Audiences, a.Audience) {
-		return Unauthenticated, "token not issued for this service's audience"
+		return Unauthenticated, "token not issued for this service's audience", true
 	}
 	u := tr.Status.User
 	if u.Username == "" {
-		return Unauthenticated, "token review returned no user"
+		return Unauthenticated, "token review returned no user", true
 	}
 	var sar subjectAccessReview
 	sar.APIVersion, sar.Kind = "authorization.k8s.io/v1", "SubjectAccessReview"
@@ -201,12 +202,12 @@ func (a *KubeAuthorizer) review(ctx context.Context, token, verb, repo string) (
 	sar.Spec.ResourceAttributes = resourceAttributes{Namespace: a.Namespace, Verb: verb, Group: APIGroup,
 		Resource: Resource, Name: repo}
 	if err := a.API.Post(ctx, "/apis/authorization.k8s.io/v1/subjectaccessreviews", &sar, &sar); err != nil {
-		return Unavailable, "access review: " + err.Error()
+		return Unavailable, "access review: " + err.Error(), true
 	}
 	if !sar.Status.Allowed || sar.Status.Denied {
-		return Forbidden, fmt.Sprintf("%s may not %s %s", u.Username, verb, Resource)
+		return Forbidden, fmt.Sprintf("%s may not %s %s", u.Username, verb, Resource), true
 	}
-	return Allowed, u.Username
+	return Allowed, u.Username, true
 }
 
 func contains(list []string, s string) bool {

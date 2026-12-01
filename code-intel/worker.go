@@ -13,6 +13,7 @@ import (
 	"log"
 	"net/url"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime/debug"
 	"strings"
@@ -87,10 +88,19 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	for _, u := range units {
 		snap.Language = append(snap.Language, u.Language+":"+u.Dir)
 	}
+	// Units over the module cap: one failed entry per unit would make status.json (read on
+	// every query) and every answer's incomplete list grow with the repository. One entry per
+	// language says how many; their files answer not_indexed, since no index holds them.
+	overCount := map[string]int{}
 	for _, u := range over {
-		tool, _ := w.store.toolset.Tool(u.Language)
-		st.Indexers = append(st.Indexers, IndexerRun{Language: u.Language + ":" + u.Dir, Indexer: tool.Name,
-			Version: tool.Version, State: "failed", Error: fmt.Sprintf("over the limit of %d Go modules and Cargo workspaces", maxModules)})
+		overCount[u.Language]++
+	}
+	for _, lang := range []string{"go", "rust"} {
+		if n := overCount[lang]; n > 0 {
+			tool, _ := w.store.toolset.Tool(lang)
+			st.Indexers = append(st.Indexers, IndexerRun{Language: lang + ":(over the module limit)", Indexer: tool.Name,
+				Version: tool.Version, State: "failed", Error: fmt.Sprintf("%d more units, over the limit of %d", n, maxModules)})
+		}
 	}
 	head := w.store.HeadDir(req.Repo, req.SHA)
 	if err := os.MkdirAll(head, 0o750); err != nil {
@@ -110,11 +120,7 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 			// Out of time: the units already indexed stand, the rest are recorded as timed out.
 			for _, rest := range units[i:] {
 				tool, _ := w.store.toolset.Tool(rest.Language)
-				lang := rest.Language
-				if rest.Dir != "." {
-					lang += ":" + rest.Dir
-				}
-				st.Indexers = append(st.Indexers, IndexerRun{Language: lang, Indexer: tool.Name, Version: tool.Version,
+				st.Indexers = append(st.Indexers, IndexerRun{Language: rest.Label(), Indexer: tool.Name, Version: tool.Version,
 					State: "timeout", Error: "the commit's time limit was reached first"})
 			}
 			break
@@ -122,6 +128,12 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		tool, _ := w.store.toolset.Tool(u.Language)
 		work := filepath.Join(job, fmt.Sprintf("unit-%d", i))
 		out := filepath.Join(head, u.OutputName())
+		if total >= w.limits.MaxOutput || occurrences >= MaxOccurrences {
+			// Nothing left of the head's budget: running the indexer could only be thrown away.
+			st.Indexers = append(st.Indexers, IndexerRun{Language: u.Label(), Indexer: tool.Name, Version: tool.Version,
+				State: "failed", Error: "the head's size budget was spent by earlier units"})
+			continue
+		}
 		// The API loads a head's indexes together: each unit gets what the others left.
 		res := w.runUnit(ctx, u, tool, req, src, work, out, w.limits.MaxOutput-total, MaxOccurrences-occurrences)
 		total += res.Bytes
@@ -152,10 +164,7 @@ func suffix(s string) string {
 
 func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, src, work, out string, budget int64,
 	occurrenceBudget int) (res IndexerRun) {
-	res = IndexerRun{Language: u.Language, Indexer: tool.Name, Version: tool.Version}
-	if u.Dir != "." {
-		res.Language += ":" + u.Dir
-	}
+	res = IndexerRun{Language: u.Label(), Indexer: tool.Name, Version: tool.Version}
 	start := time.Now()
 	defer func() { res.Seconds = time.Since(start).Seconds() }()
 	// The indexer writes into scratch, not the index volume: a runaway output fills the
@@ -173,7 +182,7 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 	for _, s := range steps {
 		rss, err := run(uctx, s, logw)
 		res.PeakRSS = max(res.PeakRSS, rss)
-		if err != nil && uctx.Err() == nil && withGoFlag(&s, "-mod=vendor", "-mod=mod") {
+		if exitedWithCode(err) && uctx.Err() == nil && withGoFlag(&s, "-mod=vendor", "-mod=mod") {
 			// A vendor tree that does not match go.mod fails the whole module in vendor mode;
 			// without it the module's own packages still index.
 			w.logf("%s %s: vendor mode failed, retrying with -mod=mod", req.Repo, u.Language)
@@ -332,7 +341,7 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			}
 			continue
 		}
-		os.Remove(path)
+		removeOrWait(ctx, path, poll)
 	}
 }
 
@@ -399,4 +408,11 @@ func removeOrWait(ctx context.Context, path string, poll time.Duration) {
 		case <-time.After(poll):
 		}
 	}
+}
+
+// exitedWithCode reports a process that exited on its own with a non-zero status, as opposed
+// to one killed by a signal (out of memory, say): only the former is worth another mode.
+func exitedWithCode(err error) bool {
+	var exit *exec.ExitError
+	return errors.As(err, &exit) && exit.ExitCode() > 0
 }

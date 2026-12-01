@@ -208,7 +208,23 @@ func typedRange(b []byte, single bool) (Range, error) {
 	return Range(v), nil
 }
 
-func decodeOccurrence(b []byte) (Occurrence, error) {
+// interner keeps one copy of each symbol string of an index: occurrences repeat a few symbols
+// many times, and a copy per occurrence would multiply a head's memory.
+type interner map[string]string
+
+func (in interner) str(b []byte) (string, error) {
+	if len(b) > maxStringBytes {
+		return "", fmt.Errorf("%w: string of %d bytes", errMalformed, len(b))
+	}
+	if s, ok := in[string(b)]; ok { // no allocation for the lookup
+		return s, nil
+	}
+	s := string(b)
+	in[s] = s
+	return s, nil
+}
+
+func decodeOccurrence(b []byte, in interner) (Occurrence, error) {
 	var o Occurrence
 	var legacy, legacyEnclosing []int32
 	var typed, typedEnclosing bool
@@ -224,7 +240,7 @@ func decodeOccurrence(b []byte) (Occurrence, error) {
 				return o, err
 			}
 		case 2:
-			if o.Symbol, err = str(payload); err != nil {
+			if o.Symbol, err = in.str(payload); err != nil {
 				return o, err
 			}
 		case 3:
@@ -260,7 +276,7 @@ func decodeOccurrence(b []byte) (Occurrence, error) {
 
 // decodeDocument stops with an error once the document holds more than budget occurrences,
 // and with ctx's error, so one dense document cannot overshoot the head's budget.
-func decodeDocument(ctx context.Context, b []byte, budget int) (Document, error) {
+func decodeDocument(ctx context.Context, b []byte, budget int, in interner) (Document, error) {
 	var d Document
 	r := reader{b: b}
 	for !r.done() {
@@ -282,7 +298,7 @@ func decodeDocument(ctx context.Context, b []byte, budget int) (Document, error)
 					return d, err
 				}
 			}
-			o, err := decodeOccurrence(payload)
+			o, err := decodeOccurrence(payload, in)
 			if err != nil {
 				return d, err
 			}
@@ -338,6 +354,7 @@ func DecodeIndex(ctx context.Context, b []byte) (*Index, error) {
 
 // DecodeIndexLimit stops with an error once the index holds more than limit occurrences.
 func DecodeIndexLimit(ctx context.Context, b []byte, limit int) (*Index, error) {
+	in := interner{}
 	ix := &Index{}
 	r := reader{b: b}
 	for !r.done() {
@@ -354,7 +371,7 @@ func DecodeIndexLimit(ctx context.Context, b []byte, limit int) (*Index, error) 
 				return nil, err
 			}
 		case 2:
-			d, err := decodeDocument(ctx, payload, limit-ix.Occurrences)
+			d, err := decodeDocument(ctx, payload, limit-ix.Occurrences, in)
 			if err != nil {
 				if errors.Is(err, errTooManyOccurrences) {
 					return nil, fmt.Errorf("%w: over %d", errTooManyOccurrences, limit)

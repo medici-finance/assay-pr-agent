@@ -38,8 +38,8 @@ var DefaultAPIConfig = APIConfig{QueryTimeout: 2 * time.Second, LoadTimeout: 60 
 	MaxQueue: 64, MaxLoaded: 2, MaxLoadBytes: MaxIndexBytes}
 
 // MaxIndexBytes bounds the .scip bytes of one head: the worker refuses a larger index and the
-// API never loads more. Loading takes about 3.4 times the file size at its peak (a 147 MB Go
-// index: 496 MB resident, 0.9 s), so MaxLoaded (2) heads plus one load at this bound (about
+// API never loads more. Loading takes about 3 times the file size at its peak (a 147 MB Go
+// index: 446 MB resident, 0.5 s, with symbol strings shared), so MaxLoaded (2) heads plus one load at this bound (about
 // 550 MB each) fit under
 // the api container's GOMEMLIMIT (2400MiB of a 3Gi limit); typical heads are a few MB.
 const MaxIndexBytes = 160 << 20
@@ -67,6 +67,7 @@ type API struct {
 type failure struct {
 	at  time.Time
 	err error
+	ttl time.Duration
 }
 
 type loading struct {
@@ -190,10 +191,10 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	}
 	// not indexed, or failed long enough ago: (re)queue.
 	a.queue.Lock()
-	err = a.store.Enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, time.Now())
+	err = a.store.Enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
 	a.queue.Unlock()
 	if err != nil {
-		if errors.Is(err, errQueueFull) {
+		if errors.Is(err, errQueueFull) || errors.Is(err, errRepoQueueFull) {
 			errorJSON(w, http.StatusTooManyRequests, err.Error())
 			return
 		}
@@ -353,7 +354,7 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string
 	dir := a.store.HeadDir(repo, sha)
 	key := dir + "\x00" + st.Updated.String()
 	a.mu.Lock()
-	if f, failed := a.failures[key]; failed && time.Since(f.at) < failedLoad {
+	if f, failed := a.failures[key]; failed && time.Since(f.at) < f.ttl {
 		a.mu.Unlock()
 		return nil, st, "", f.err
 	}
@@ -383,7 +384,13 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string
 					a.failures = map[string]failure{}
 				}
 				// Not a deadline error any more: the caller is told not_indexed, not to retry.
-				a.failures[key] = failure{time.Now(), fmt.Errorf("loading the head: %v", err)}
+				// A load that ran out of time will most likely do so again: it waits longer
+				// before holding the only load slot for a whole LoadTimeout again.
+				ttl := failedLoad
+				if errors.Is(err, context.DeadlineExceeded) {
+					ttl = 10 * failedLoad
+				}
+				a.failures[key] = failure{time.Now(), fmt.Errorf("loading the head: %v", err), ttl}
 				a.drop(key)
 			} else {
 				a.touch(key)

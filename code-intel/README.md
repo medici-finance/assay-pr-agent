@@ -75,8 +75,9 @@ The service never falls back to a name search.
 The service's own ServiceAccount is bound to `system:auth-delegator` (create TokenReviews and
 SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) and 5 s
 (refusal), keyed by a hash of token, verb and repository, so a revoked token can work for up to
-30 s. An unreachable API server, or a TokenReview that reports an error instead of a verdict,
-refuses the request (503); outages are not cached.
+30 s. An unreachable API server refuses the request (503); outages are not cached. A TokenReview
+that refuses with an error (an expired or wrong-audience token, or a failing authentication
+backend) answers 401 and is not cached either.
 
 ## The sandbox
 
@@ -144,8 +145,10 @@ split a name into extra javac arguments in the `@argfile`).
 - **No eviction.** Old heads are never deleted from the index volume.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
-  killing the worker then stays failed. One repository may hold at most a quarter of the index
-  queue. Beyond 64 Go modules and Cargo workspaces, the rest are recorded as failed units.
+  killing the worker then stays failed. Each configured repository may hold its share of the
+  index queue (all of it when only one is configured), and the worker alternates between
+  repositories that have requests waiting. Beyond 64 Go modules, or 64 Cargo workspaces, the
+  rest are recorded as one failed unit per language.
 - **Shared object stores.** A checkout with `objects/info/alternates` is refused, but the
   commit need not be on a ref (pull request heads fetched by id are not). A checkout whose
   object store holds another repository's commits some other way (a worktree of a shared

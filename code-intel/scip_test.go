@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"testing"
+	"unsafe"
 )
 
 // A minimal protobuf writer for building SCIP fixtures.
@@ -185,10 +186,21 @@ func TestOccurrenceBudgetStopsInsideADocument(t *testing.T) {
 	if _, err := DecodeIndexLimit(context.Background(), b, 5); !errors.Is(err, errTooManyOccurrences) {
 		t.Fatalf("got %v", err)
 	}
-	if _, err := decodeDocument(context.Background(), pb(nil).str(1, "a.py").bytes(2, encodeOcc(occs[0])).bytes(2, encodeOcc(occs[1])), 1); !errors.Is(err, errTooManyOccurrences) {
+	if _, err := decodeDocument(context.Background(), pb(nil).str(1, "a.py").bytes(2, encodeOcc(occs[0])).bytes(2, encodeOcc(occs[1])), 1, interner{}); !errors.Is(err, errTooManyOccurrences) {
 		t.Fatalf("document: %v", err)
 	}
 	if ix, err := DecodeIndexLimit(context.Background(), b, 10); err != nil || ix.Occurrences != 10 {
 		t.Fatalf("%v %v", ix, err)
+	}
+}
+
+func TestSymbolsAreShared(t *testing.T) {
+	ix, err := DecodeIndex(context.Background(), demoIndex(true))
+	if err != nil {
+		t.Fatal(err)
+	}
+	a, b := ix.Documents[0].Occurrences[0].Symbol, ix.Documents[1].Occurrences[0].Symbol
+	if a != b || unsafe.StringData(a) != unsafe.StringData(b) {
+		t.Fatal("the same symbol was copied per occurrence")
 	}
 }
