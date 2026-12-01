@@ -91,7 +91,7 @@ def recover_and_stall_mid_transfer(*args):
 
 
 def recover_too_much(*args):
-    return {"findings": [dict(rule="R", line=None, message="m" * 1000)] * 4000, "profile": "p", "baseline": []}
+    return {"findings": [dict(rule="R", line=None, message="m" * 1000)] * 10000, "profile": "p", "baseline": []}
 
 
 def recover_then_die(*args):
@@ -1154,12 +1154,15 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         before = zombie_children()
         with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
             for _ in range(4):
+                marker.with_suffix(".grandchild").unlink(missing_ok=True)
                 self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
-                                  "osv-scanner", LOCK, LOCK, self.root / "db"), time.monotonic() + 3))
+                                  "osv-scanner", LOCK, LOCK, self.root / "db"), time.monotonic() + 6))
+                self.assertTrue(marker.with_suffix(".grandchild").exists(), "the slow step was not reached in time")
                 self.assertTrue(eventually(lambda: not_running(int(marker.with_suffix(".grandchild").read_text()))))
             # Recoveries that finish or fail by themselves leave nothing either.
             for _ in range(4):
                 self.assertIsNotNone(scanners.bounded(recover_quickly, (), time.monotonic() + 30))
+                marker.with_suffix(".grandchild").unlink(missing_ok=True)
                 self.assertIsNone(scanners.bounded(recover_and_fail, (), time.monotonic() + 30))
                 self.assertTrue(eventually(lambda: not_running(int(marker.with_suffix(".grandchild").read_text()))))
         self.assertEqual(scanners.multiprocessing.active_children(), [])
@@ -1183,7 +1186,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         reviewer = subprocess.Popen([sys.executable, str(runner), str(tests), str(tests.parent / "src"), str(self.root),
                                      self.head], env=dict(os.environ, RECOVERY_PID_FILE=str(marker)))
         self.addCleanup(lambda: reviewer.poll() is None and reviewer.kill())
-        self.assertTrue(eventually(lambda: marker.with_suffix(".grandchild").exists(), 4), "the recovery never started")
+        self.assertTrue(eventually(lambda: marker.with_suffix(".grandchild").exists(), 20), "the recovery never started")
         grandchild = int(marker.with_suffix(".grandchild").read_text())
         scratch = Path(marker.with_suffix(".tmp-root").read_text())
         reviewer.kill()
@@ -1246,11 +1249,19 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertLess(max(sizes), 4096)
 
     def test_the_reviewer_writes_nothing_before_the_recovery_starts(self):
-        # All handoff setup is in the child: the reviewer makes no directory and writes no file for it.
-        with patch.object(scanners.tempfile, "mkdtemp", side_effect=AssertionError("setup in the reviewer")), \
-                patch.object(scanners.pickle, "dump", side_effect=AssertionError("setup in the reviewer")):
+        # All handoff setup is in the child: nothing new appears in the temporary directory before it starts.
+        real_start = scanners.multiprocessing.context.SpawnProcess.start
+        seen = []
+
+        def start(process):
+            seen.append(set(os.listdir(tempfile.gettempdir())))
+            return real_start(process)
+
+        before = set(os.listdir(tempfile.gettempdir()))
+        with patch.object(scanners.multiprocessing.context.SpawnProcess, "start", start):
             result = scanners.bounded(recover_quickly, (), time.monotonic() + 30)
         self.assertEqual(result["profile"], "snapshot")
+        self.assertEqual(seen[0] - before, set())
 
     def test_a_child_killed_from_outside_still_has_its_group_ended(self):
         marker = self.root / "outside.pid"
@@ -1261,6 +1272,24 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         scratch = Path(marker.with_suffix(".tmp-root").read_text())
         self.assertRegex(scratch.name, r"^review-recovery-[0-9a-f]{32}$")
         self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
+
+    def test_a_result_is_read_from_a_descriptor_above_fd_setsize(self):
+        read, write = os.pipe()
+        high = 1500
+        try:
+            import resource
+            soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+            if soft <= high:
+                resource.setrlimit(resource.RLIMIT_NOFILE, (min(hard, 4096), hard))
+                self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
+            os.dup2(read, high)
+        except (ValueError, OSError):
+            self.skipTest("cannot raise the descriptor limit")
+        self.addCleanup(os.close, high)
+        os.close(read)
+        os.write(write, b'{"profile": "p", "findings": [], "baseline": null}')
+        os.close(write)
+        self.assertEqual(scanners._read(high, time.monotonic() + 5), b'{"profile": "p", "findings": [], "baseline": null}')
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()

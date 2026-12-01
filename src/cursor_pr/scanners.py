@@ -10,6 +10,7 @@ import pickle
 import re
 import secrets
 import select
+import selectors
 import shutil
 import signal
 import subprocess
@@ -310,7 +311,7 @@ REAP_SECONDS = 0.25
 # Of that, what is kept back for returning on time once the child is reaped.
 REAP_MARGIN = 0.05
 # Largest recovery result read back, in bytes of JSON.
-RESULT_LIMIT = 2 * 1024 * 1024
+RESULT_LIMIT = 8 * 1024 * 1024
 
 
 def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_profile=None):
@@ -371,13 +372,14 @@ def _kill_own_group():
 def _abandoned(scratch):
     """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
     removes the scratch directory once the group is gone, then the group is ended."""
+    group = os.getpgrp()  # Read now: once the group is killed, nothing names it any more.
     with contextlib.suppress(OSError):
         ready, told = os.pipe()
         if os.fork() == 0:
             try:
                 os.setsid()
                 os.write(told, b"x")  # Out of the group: the kill below cannot reach it now.
-                _remove_after_group(scratch, os.getpgid(os.getppid()))
+                _remove_after_group(scratch, group)
             finally:
                 os._exit(0)
         os.close(told)
@@ -419,8 +421,9 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         while view:
             view = view[os.write(send.fileno(), view):]
     finally:
-        # Done or failed. The scanners ran under subprocess.run, which waited for them, so nothing is
-        # writing to scratch now: remove it, then end the group and anything a scanner left behind.
+        # Done or failed: remove scratch, then end the group and anything a scanner left behind. A
+        # scanner helper that outlived a subprocess.run timeout may still write here; the reviewer
+        # removes the directory again once the group is gone.
         with contextlib.suppress(Exception):
             send.close()
         shutil.rmtree(scratch, ignore_errors=True)
@@ -483,20 +486,23 @@ def _read(fd, deadline):
     """Everything written to fd until it closes, or None at the deadline or past RESULT_LIMIT."""
     os.set_blocking(fd, False)
     chunks, size = [], 0
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
-            return None
-        try:
-            chunk = os.read(fd, 65536)
-        except BlockingIOError:
-            continue
-        if not chunk:
-            return b"".join(chunks)
-        chunks.append(chunk)
-        size += len(chunk)
-        if size > RESULT_LIMIT:
-            return b"".join(chunks)
+    # A selector, not select(): it has no limit on the descriptor's number.
+    with selectors.DefaultSelector() as selector:
+        selector.register(fd, selectors.EVENT_READ)
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not selector.select(remaining):
+                return None
+            try:
+                chunk = os.read(fd, 65536)
+            except BlockingIOError:
+                continue
+            if not chunk:
+                return b"".join(chunks)
+            chunks.append(chunk)
+            size += len(chunk)
+            if size > RESULT_LIMIT:
+                return b"".join(chunks)
 
 
 def bounded(work, args, deadline):
@@ -518,8 +524,8 @@ def bounded(work, args, deadline):
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
         child = context.Process(target=_bounded_child, daemon=True,
-                                # The child's own timer is for a reviewer that is gone: it fires only at
-                                # the deadline, after the reviewer would have killed the group itself.
+                                # The child's own timer fires at the deadline: a bound for a reviewer that
+                                # is alive but late. A reviewer that is gone is seen by its watch thread.
                                 args=(send, work, args, deadline, scratch, os.getpid()))
         child.start()
         send.close()
@@ -536,9 +542,11 @@ def bounded(work, args, deadline):
                 # the group whether the child is running or already dead, then reap.
                 if child._popen.returncode is None:
                     _end_session(child)
-                child.join(max(0, deadline - REAP_MARGIN - time.monotonic()))
+                # A stuck process (uninterruptible I/O) holds the review no longer than REAP_SECONDS.
+                reap = min(deadline - REAP_MARGIN, time.monotonic() + REAP_SECONDS)
+                child.join(max(0, reap - time.monotonic()))
                 if child.exitcode is not None:
-                    _reap_group(child.pid, deadline - REAP_MARGIN)
+                    _reap_group(child.pid, reap)
                 # Removed in the background once the group is gone: a dying scanner may still be writing,
                 # and a scanner can leave many files, while the review goes on now.
                 try:
