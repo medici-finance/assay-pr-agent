@@ -124,6 +124,7 @@ authorityKeyIdentifier=keyid
                     server.shutdown()
 
 
+@unittest.skipUnless(shutil.which("openssl"), "generates fixture certificates with openssl")
 class CertificateBundleTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
@@ -164,6 +165,9 @@ class CertificateBundleTests(unittest.TestCase):
         lines = self.pem["root"].splitlines()
         lines[1] = lines[1][:10] + " \t" + lines[1][10:]
         self.assertEqual(self.stored("\n".join(lines))[1], [self.der["root"]])
+
+    def test_blank_space_around_a_pasted_bundle_is_accepted(self):
+        self.assertEqual(self.stored("\n  \t" + self.pem["root"] + "  \n\n")[1], [self.der["root"]])
 
     def test_crlf_line_endings_are_accepted(self):
         value, loaded = self.stored(self.pem["root"].replace("\n", "\r\n"))

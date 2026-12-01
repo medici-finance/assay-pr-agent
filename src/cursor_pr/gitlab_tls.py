@@ -32,7 +32,8 @@ def certificates(pem):
     # Any other line that mentions a marker (a private key, a commented-out or indented certificate)
     # refuses the input.
     bodies, body = [], None
-    for line in pem.split("\n"):  # as OpenSSL reads PEM: str.splitlines() also breaks at \f, \u2028 and more
+    # Split on "\n" only, as OpenSSL reads PEM: str.splitlines() also breaks at \f, \u2028 and more.
+    for line in pem.strip().split("\n"):  # a pasted bundle may start with blank space, as main allowed
         text = line.rstrip(" \t\r")  # OpenSSL and Go see a marker only at the start of a line
         if body is None and text == "-----BEGIN CERTIFICATE-----":
             body = []
