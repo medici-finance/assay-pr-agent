@@ -759,7 +759,13 @@ class F1Tests(unittest.TestCase):
             # The server shows a search result; the parent has never shown that name.
             item = dict(file="other\\xe9.py", start_line=1, end_line=1, message="m", severity="high",
                         changed_file="caf\\xe9.py", changed_line=1)
-            findings = f1.validated([item], nav)[0]
+            original = nav.shown
+            def shown(path, register=True):
+                # The parent registers nothing: no git call or alias can come from a reported path.
+                self.assertFalse(register)
+                return original(path, register)
+            with patch.object(nav, "shown", shown):
+                findings = f1.validated([item], nav)[0]
             self.assertEqual([f["path"] for f in findings], ["other\\xe9.py"])
             json.dumps(findings, ensure_ascii=False).encode("utf-8")
 
@@ -852,6 +858,14 @@ class F1Tests(unittest.TestCase):
                 for _ in range(3):
                     with self.assertRaises(f1_navigator.InputError):
                         nav.patch_shape("x.py")
+                self.assertEqual(command.call_count, 1)
+            # A shape that outran a short replay deadline is not retried either.
+            with patch.object(nav, "diff_command", return_value=["diff", "--no-such-option"]) as command:
+                receipt = {"path": "x.py", "column": 1, "rows": [[1, None, True]]}
+                nav.shape_failures.clear()
+                f1_navigator.coverage(nav, [receipt], seconds=5)
+                with self.assertRaises(f1_navigator.InputError):
+                    nav.patch_shape("x.py")
                 self.assertEqual(command.call_count, 1)
             with patch.object(nav, "tracked", return_value=True) as tracked:
                 self.assertEqual(nav.real("a\\x41.py"), "a\\x41.py")

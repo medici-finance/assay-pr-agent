@@ -387,9 +387,9 @@ class Navigator:
                 proc.stdout.close()
                 proc.wait()
             if status or os.fstat(diagnostics.fileno()).st_size:
-                # A diff that failed or outran the full limit is not tried again by later findings.
-                if seconds >= SHAPE_SECONDS:
-                    self.shape_failures.add(path)
+                # A diff that failed or outran its limit is not tried again: each later attempt would
+                # cost as long again. The path then stays unopened and cannot be cited by line.
+                self.shape_failures.add(path)
                 raise InputError("Git could not finish reading this frozen diff.")
         # A patch without added or removed rows (binary, mode or type only) carries its change in
         # the header rows, so a pass must receive all of them.
@@ -423,7 +423,7 @@ class Navigator:
         more = self.next_row["line"] if self.next_row else None
         if more is None:
             self.close()
-        return {"path": self.shown(path), "revisions": self.trees, "tree": args.get("tree", "head") if name == "read" else "diff_base...head",
+        return {"path": self.shown(path, register=False), "revisions": self.trees, "tree": args.get("tree", "head") if name == "read" else "diff_base...head",
                 "rows": rows, "next_start_line": more}
 
     def search(self, args):
