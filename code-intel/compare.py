@@ -181,6 +181,13 @@ def declared(path, line):
     return None
 
 
+def module_function_line(lines, name):
+    """Line of the module-level Python function name: the only kind edit_evidence names in a
+    guard signal (a method or nested function of that name is not it)."""
+    pattern = re.compile(r"(?:async\s+)?def\s+" + re.escape(name) + r"\s*\(")
+    return next((n for n, text in enumerate(lines, 1) if pattern.match(text)), None)
+
+
 def function_around(lines, number, path=""):
     """Name of the nearest function declared at or above line number, indented no deeper than
     it: what the reviewer's own name-based lookup would ask about, independent of SCIP."""
@@ -288,8 +295,7 @@ def compare_merge(args, ci, merge):
             # cannot place still counts when the current evidence shows a caller.
             question = {"type": "signal", "kind": "guard", "path": path, "term": term,
                         "current": [evidence_location(i)[1:] for i in current[signal]]}
-            text = head_lines(checkout, head, path)
-            line = next((n for n, t in enumerate(text, 1) if declared(path, t) == term), None)
+            line = module_function_line(head_lines(checkout, head, path), term)
             if line:
                 ask({**question, "line": line}, {"kind": "enclosing", "path": path, "line": line})
             else:

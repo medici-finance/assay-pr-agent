@@ -118,6 +118,17 @@ class FunctionAroundTests(unittest.TestCase):
         self.assertEqual(compare.function_around(java, 3, "A.java"), "helper")
         self.assertIsNone(compare.function_around(["    return compute(a);"], 1, "A.java"))
 
+class GuardLineTests(unittest.TestCase):
+    def test_the_module_level_function_is_found(self):
+        # edit_evidence names a guard's function only when it is module level: a method or a
+        # nested function of the same name earlier in the file is not it.
+        lines = ["class A:", "    def check(self):", "        return 1", "", "def check(x):", "    return x",
+                 "async def f(y):", "    return y"]
+        self.assertEqual(compare.module_function_line(lines, "check"), 5)
+        self.assertEqual(compare.module_function_line(lines, "f"), 7)  # a one-letter name too
+        self.assertIsNone(compare.module_function_line(lines, "missing"))
+
+
 class MergeTests(unittest.TestCase):
     """compare_merge and compare_calls on a real repository, with the index and code-intel stubbed."""
 
