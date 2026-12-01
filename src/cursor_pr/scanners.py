@@ -308,6 +308,8 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
 RECOVERY_SECONDS = 30
 # Seconds reserved before a deadline to kill and reap a recovery child.
 REAP_SECONDS = 0.25
+# Seconds reserved, before that, for checking a result that arrived just in time.
+PARSE_SECONDS = 0.25
 # Of that, what is kept back for returning on time once the child is reaped.
 REAP_MARGIN = 0.05
 # Largest recovery result read back, in bytes of JSON.
@@ -373,19 +375,21 @@ def _abandoned(scratch):
     """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
     removes the scratch directory once the group is gone, then the group is ended."""
     group = os.getpgrp()  # Read now: once the group is killed, nothing names it any more.
-    with contextlib.suppress(OSError):
-        ready, told = os.pipe()
-        if os.fork() == 0:
-            try:
-                os.setsid()
-                os.write(told, b"x")  # Out of the group: the kill below cannot reach it now.
-                _remove_after_group(scratch, group)
-            finally:
-                os._exit(0)
-        os.close(told)
-        select.select([ready], [], [], 1)
-        os.close(ready)
-    _kill_own_group()
+    try:
+        with contextlib.suppress(OSError):
+            ready, told = os.pipe()
+            if os.fork() == 0:
+                try:
+                    os.setsid()
+                    os.write(told, b"x")  # Out of the group: the kill below cannot reach it now.
+                    _remove_after_group(scratch, group)
+                finally:
+                    os._exit(0)
+            os.close(told)
+            select.select([ready], [], [], 1)
+            os.close(ready)
+    finally:
+        _kill_own_group()
 
 
 def _bounded_child(send, work, args, limit, scratch, parent):
@@ -476,14 +480,18 @@ def _result(data):
         print(f"cursor-review: a scanner recovery result over {RESULT_LIMIT} bytes was not read", file=sys.stderr)
         return None
     value = json.loads(data)
+    if value is None:
+        return None  # The recovery found nothing to compare, or failed and said why.
     if (not isinstance(value, dict) or not isinstance(value.get("profile"), str) or not _rows(value.get("findings"))
             or "baseline" not in value or not (value["baseline"] is None or _rows(value["baseline"]))):
+        print("cursor-review: a scanner recovery result of an unexpected shape was not used", file=sys.stderr)
         return None
     return value
 
 
 def _read(fd, deadline):
-    """Everything written to fd until it closes, or None at the deadline or past RESULT_LIMIT."""
+    """Everything written to fd until it closes, or None at the deadline. Reading stops once more than
+    RESULT_LIMIT bytes arrived; the caller rejects such a result by its length."""
     os.set_blocking(fd, False)
     chunks, size = [], 0
     # A selector, not select(): it has no limit on the descriptor's number.
@@ -506,21 +514,22 @@ def _read(fd, deadline):
 
 
 def bounded(work, args, deadline):
-    """work(*args) in a spawned child process, or None if it has not answered by the absolute deadline.
+    """work(*args) in a spawned child process, or None; it returns before the absolute deadline.
 
-    Only small arguments go to the child, and its result comes back as raw bytes the reviewer reads with
-    a deadline. At REAP_SECONDS before the deadline, a child still running has its process group (the
-    scanners and Git commands it started included) killed, and the reviewer reaps it.
+    Only small arguments go to the child, and its result comes back as raw bytes the reviewer reads until
+    REAP_SECONDS + PARSE_SECONDS before the deadline (no child starts with less time than that left).
+    A child still running then has its process group (the scanners and Git commands it started included)
+    killed, and the reviewer reaps it.
     """
-    cutoff = deadline - REAP_SECONDS
+    cutoff = deadline - REAP_SECONDS - PARSE_SECONDS
     if cutoff - time.monotonic() <= 0:
         return None
-    _subreaper(True)
     child = receive = send = None
-    # Named here, without touching the disk, so the reviewer can remove it; unpredictable, so no other
-    # user of the temporary directory can claim it first.
-    scratch = os.path.join(tempfile.gettempdir(), "review-recovery-" + secrets.token_hex(16))
     try:
+        _subreaper(True)
+        # Named here, without touching the disk, so the reviewer can remove it; unpredictable, so no
+        # other user of the temporary directory can claim it first.
+        scratch = os.path.join(tempfile.gettempdir(), "review-recovery-" + secrets.token_hex(16))
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
         child = context.Process(target=_bounded_child, daemon=True,
@@ -638,7 +647,11 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
         if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
                               - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
             continue
-        baseline = base_scan["findings"] if result["baseline"] is None and base_scan else result["baseline"]
+        # Reuse the saved base scan only for the very snapshot the rescan read.
+        if result["baseline"] is None and base_scan and base_scan["profile"] == result["profile"]:
+            baseline = base_scan["findings"]
+        else:
+            baseline = result["baseline"]
         if baseline is None:
             continue
         check["findings"], check["profile"] = result["findings"], result["profile"]

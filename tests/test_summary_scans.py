@@ -86,7 +86,14 @@ def recover_and_fail(*args):
 def recover_and_stall_mid_transfer(*args):
     # The first bytes of a large result arrive, the rest never does.
     real = os.write
-    patch.object(scanners.os, "write", side_effect=lambda fd, data: real(fd, bytes(data[:16])) and time.sleep(30)).start()
+    marker = Path(os.environ["RECOVERY_PID_FILE"])
+
+    def stalled(fd, data):
+        written = real(fd, bytes(data[:16]))
+        marker.with_suffix(".sent").write_text(str(written))
+        time.sleep(30)
+
+    patch.object(scanners.os, "write", side_effect=stalled).start()
     return {"findings": [dict(rule="R", line=None, message="m" * 100)] * 1000, "profile": "p", "baseline": []}
 
 
@@ -120,8 +127,26 @@ def not_running(pid):
 
 
 def zombie_children():
+    me = str(os.getpid())
+    if Path("/proc/self").exists():
+        count = 0
+        for entry in Path("/proc").iterdir():
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            count += fields[0] == "Z" and fields[1] == me
+        return count
     rows = subprocess.run(["ps", "-A", "-o", "ppid=,stat="], capture_output=True, text=True).stdout.splitlines()
-    return sum(1 for row in rows if row.split()[:1] == [str(os.getpid())] and row.split()[1].startswith("Z"))
+    return sum(1 for row in rows if row.split()[:1] == [me] and row.split()[1].startswith("Z"))
+
+
+def _open(fd):
+    try:
+        os.fstat(fd)
+        return True
+    except OSError:
+        return False
 
 
 def eventually(condition, seconds=3):
@@ -1222,14 +1247,19 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertTrue(eventually(lambda: not_running(grandchild)), "a failed recovery left its scanner running")
 
     def test_a_result_stalled_mid_transfer_cannot_hold_the_review(self):
-        deadline = time.monotonic() + 4
-        self.assertIsNone(scanners.bounded(recover_and_stall_mid_transfer, (), deadline))
+        marker = self.root / "stall.pid"
+        deadline = time.monotonic() + 6
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
+            self.assertIsNone(scanners.bounded(recover_and_stall_mid_transfer, (), deadline))
         self.assertLessEqual(time.monotonic(), deadline)
+        self.assertEqual(marker.with_suffix(".sent").read_text(), "16")  # Part of the result did arrive.
 
     def test_an_oversized_result_is_not_read(self):
-        deadline = time.monotonic() + 10
-        self.assertIsNone(scanners.bounded(recover_too_much, (), deadline))
+        deadline = time.monotonic() + 20
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertIsNone(scanners.bounded(recover_too_much, (), deadline))
         self.assertLessEqual(time.monotonic(), deadline)
+        self.assertIn("recovery result over", stderr.getvalue())
 
     def test_only_small_arguments_cross_to_the_child(self):
         real_start = scanners.multiprocessing.context.SpawnProcess.start
@@ -1261,7 +1291,8 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         with patch.object(scanners.multiprocessing.context.SpawnProcess, "start", start):
             result = scanners.bounded(recover_quickly, (), time.monotonic() + 30)
         self.assertEqual(result["profile"], "snapshot")
-        self.assertEqual(seen[0] - before, set())
+        # Only entries of this kind count: other processes may use the shared directory meanwhile.
+        self.assertEqual({name for name in seen[0] - before if name.startswith("review-recovery-")}, set())
 
     def test_a_child_killed_from_outside_still_has_its_group_ended(self):
         marker = self.root / "outside.pid"
@@ -1275,7 +1306,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
 
     def test_a_result_is_read_from_a_descriptor_above_fd_setsize(self):
         read, write = os.pipe()
-        high = 1500
+        high = next(fd for fd in range(1500, 2000) if not _open(fd))
         try:
             import resource
             soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
@@ -1284,12 +1315,26 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 self.addCleanup(resource.setrlimit, resource.RLIMIT_NOFILE, (soft, hard))
             os.dup2(read, high)
         except (ValueError, OSError):
+            os.close(read)
+            os.close(write)
             self.skipTest("cannot raise the descriptor limit")
         self.addCleanup(os.close, high)
         os.close(read)
         os.write(write, b'{"profile": "p", "findings": [], "baseline": null}')
         os.close(write)
         self.assertEqual(scanners._read(high, time.monotonic() + 5), b'{"profile": "p", "findings": [], "baseline": null}')
+
+    def test_a_saved_base_is_reused_only_for_its_own_snapshot(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        head = dict(scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)]), profile="snapshot1")
+        base_scan = dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot2")
+        # A result that claims the saved base applies, for another snapshot, is not used.
+        rescan = {"findings": [dict(advisory)], "profile": "snapshot3", "baseline": None}
+        with patch.object(scanners, "local", return_value=base_scan), \
+                patch.object(scanners, "bounded", return_value=rescan):
+            scanners.compare_base({("osv-scanner", LOCK): head}, [self._lockfile()], self.root, self.root, self.head,
+                                  self.root, time.monotonic() + 60, head=self.head)
+        self.assertEqual((head["comparison"], head["profile"]), ("unavailable", "snapshot1"))
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()
