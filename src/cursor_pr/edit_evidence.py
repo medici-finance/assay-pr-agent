@@ -318,7 +318,9 @@ def mentions(parsed, name, skip=()):
                  or (isinstance(node, SCOPES) and node.name == name)
                  or (isinstance(node, ast.alias) and name in (node.name.split(".") + [node.asname]))
                  or (isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
-                 or (isinstance(node, ast.Constant) and node.value == name))
+                 or (isinstance(node, ast.Constant) and node.value == name)
+                 # from .helper import * can bind the name without spelling it.
+                 or (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)))
         if found:
             return True
     return False
@@ -355,7 +357,9 @@ def guards(parsed):
 
 
 def module_functions(parsed, name):
-    return [node for node in parsed.tree.body if isinstance(node, FUNCTIONS) and node.name == name]
+    """Module-level defs of that name; typing.overload stubs are not separate functions."""
+    return [node for node in parsed.tree.body if isinstance(node, FUNCTIONS) and node.name == name
+            and not any(dotted_tail(item) == "overload" for item in node.decorator_list)]
 
 
 def owner(chain, base, head):
@@ -542,6 +546,8 @@ class Blobs:
                         regular = mode in (b"100644", b"100755") and kind == b"blob" and int(size) <= context.MAX_BLOB
                         found[os.fsdecode(name)] = (root, oid.decode("ascii")) if regular else None
                 self.listed[key] = found
+                for path in paths:  # Each listed path is known on its own as well: no second ls-tree.
+                    self.listed.setdefault((side, (path,)), {path: found[path]} if path in found else {})
                 break
             else:
                 if error is not None:

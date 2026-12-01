@@ -847,5 +847,21 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.ts": 'import { OrderService } from "./x";\n'})
         self.assertEqual(self.evidence(base, head), ["Import target x.ts:2: export class OrderService {}"])
 
+    def test_overloads_star_reexports_and_one_listing_per_group(self):
+        base = self.commit({"lib.py": "from typing import overload\n@overload\ndef fetch(x: int) -> int: ...\n"
+                            "def fetch(x):\n    if not x:\n        return\n    return x\n",
+                            "app.py": "pass\n", "pkg/__init__.py": "from .helper import *\n",
+                            "pkg/helper.py": "def helper(): pass\n"})
+        head = self.commit({"lib.py": "from typing import overload\n@overload\ndef fetch(x: int) -> int: ...\n"
+                            "def fetch(x):\n    return x\n", "app.py": "from pkg import helper\n"})
+        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "fetch")])
+        self.assertEqual(self.evidence(base, head, "app.py"), [])
+        blobs = self.blobs(base, head)
+        with patch.object(blobs, "git", wraps=blobs.git) as git:
+            blobs.entries(("pkg/helper.py", "pkg/missing.py"))
+            blobs.parsed("pkg/helper.py")
+            self.assertEqual(blobs.entries(("pkg/missing.py",)), {})
+        self.assertEqual([call.args[1] for call in git.call_args_list], ["ls-tree", "cat-file"])
+
 if __name__ == "__main__":
     unittest.main()
