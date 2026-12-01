@@ -1922,7 +1922,9 @@ def execute_review(args, verification_resources):
     project = getattr(args, "managed_project", None)
     # The scanners cost no tokens, so they still check the files a delta review carries over.
     scanned = files + [f for f in all_files if f.path in carried]
-    wanted = scanners.inputs(scanned) if args.change else set()
+    native_evidence = (args.tier == "regular" and not args.visual and not args.security
+                       and os.getenv("REVIEW_NATIVE_SCAN_EVIDENCE") == "1")
+    wanted = scanners.inputs(scanned) if args.change or native_evidence else set()
     static = scanners.ci_results(args.expected_change_url, change.head, root, wanted, args.scanner_ci or {})
     missing = sorted(wanted - static.keys())
     with ExitStack() as stack:
@@ -1961,6 +1963,8 @@ def execute_review(args, verification_resources):
             else:
                 static[tool, path] = {"tool": tool, "path": path, "source": "local", "state": "could-not-check",
                                       "findings": [], "reason": "static check time budget exhausted"}
+        scanners.compare_base(static, scanned, checkout, base_checkout, patch_base, state_dir() / "osv-db", deadline,
+                              head=change.head)
         if automatic_checkout is not None:
             drifted = drift.check(base_checkout, change.head, change.base, files,
                                   head_repo=None if checkout == base_checkout else checkout)
@@ -2034,8 +2038,21 @@ def execute_review(args, verification_resources):
     if tier == "regular":
         regular_options = dict(title=change.title, description=change.description, advisories=advisories,
                                commit_messages=not args.change, description_truncated=change.description_truncated)
-    first_pack, estimated, full, dropped = fit(files, checks, limit, cap, rendered=rendered, scoped=scoped,
-                                              model=args.model, **regular_options)
+    fit_options = dict(rendered=rendered, scoped=scoped, model=args.model, **regular_options)
+    first_pack, estimated, full, dropped = fit(files, checks, limit, cap, **fit_options)
+    if native_evidence:
+        native = scanners.model_checks(static)
+        if native:
+            candidate, size, native_full, omitted = fit(files, [*checks, *native], limit, cap, **fit_options)
+            # Native hints only use spare room: with them the whole prompt, including the patch, author
+            # context and history, must still fit untrimmed, so they never displace anything.
+            ceiling = limit
+            if (args.retry_interrupted and not args.request and getattr(args, "expected_head", None) is None
+                    and 2 * estimated <= budget):
+                # run_pass admits a retry only if a second attempt fits what the first leaves: keep that room.
+                ceiling = min(limit, budget // 2)
+            if native_full <= ceiling and candidate[3] and candidate[1] == first_pack[1] and omitted == dropped:
+                first_pack, estimated, full = candidate, size, native_full
     prompt, anchors, unseen, has_text = first_pack
     plans = []
     fates = context.assemble(context.MID, raw, 0)[1] if tier != "regular" else []

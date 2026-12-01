@@ -1,19 +1,21 @@
-"""Summary-only scanners. Native reports never enter the model prompt or cache key."""
-from collections import defaultdict
+"""Native scanner summaries and opt-in, anchored rule IDs for Regular."""
+from collections import Counter, defaultdict
 import json
 import os
 from pathlib import Path, PurePosixPath
 import re
 import subprocess
 import tempfile
+import time
 from urllib.parse import unquote, urlsplit
 import zipfile
 import zlib
 
 import httpx
 
+from . import scan_cache
 from .artifacts import LIMIT, fetch_report
-from .source import ReviewError, git
+from .source import ReviewError, base_line, git, hunks
 
 TOOLS = ("hadolint", "zizmor", "osv-scanner")
 ADVISORY_SUMMARY_LIMIT = 300
@@ -182,8 +184,9 @@ def completed(tool, path, origin, findings):
     return {"tool": tool, "path": path, "source": origin, "state": "complete", "findings": findings}
 
 
-def local(root, head, tool, path, cache, *, timeout=90):
+def local(root, head, tool, path, cache, *, timeout=90, offline=False):
     result = {"tool": tool, "path": path, "source": "local", "state": "could-not-check", "findings": []}
+    started = time.monotonic()
     try:
         if not safe_path(path):
             raise ValueError("Invalid input path")
@@ -194,22 +197,41 @@ def local(root, head, tool, path, cache, *, timeout=90):
         spec = head + ":" + path
         if int(git(root, "cat-file", "-s", spec)) > LIMIT:
             raise ValueError("Input exceeds size limit")
+        refresh = tool == "osv-scanner" and not offline and os.getenv("REVIEW_OSV_DOWNLOAD_DATABASES", "1") == "1"
+        profile = scan_cache.profile(tool, cache)
+        fingerprint = scan_cache.digest([profile, path, tree.split(b"\t", 1)[0].split()[-1].decode()])
+        cached = cache.parent / "scanner-results" / fingerprint[:2] / (fingerprint + ".json")
+        if profile and not refresh:
+            rows = scan_cache.load(cached)
+            if rows is not None:
+                return dict(completed(tool, path, "local", rows), profile=profile, cache_hit=True)
         blob = git(root, "cat-file", "blob", spec)
         with tempfile.TemporaryDirectory(prefix="review-scan-") as tmp:
-            base = Path(tmp)
+            home = Path(tmp).resolve()
+            base = home / "src"
             target = base / path
             target.parent.mkdir(parents=True, exist_ok=True)
             target.write_bytes(blob)
-            env = {"PATH": os.environ["PATH"], "HOME": tmp}
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CONFIG_DIRS": tmp}
             if tool == "hadolint":
+                env = {"PATH": os.environ["PATH"], "HOME": tmp}
                 argv = [tool, "--format", "json", "--no-fail", "./" + path]
+                if os.getenv("REVIEW_HADOLINT_CONFIG"):
+                    # The operator's policy file; the profile carries its digest.
+                    config = home / "hadolint.yaml"
+                    try:
+                        config.write_bytes(scan_cache.hadolint_config())
+                    except OSError:
+                        result["reason"] = "REVIEW_HADOLINT_CONFIG is unreadable or over 64 KiB"
+                        return result
+                    argv[1:1] = ["--config", str(config)]
             elif tool == "zizmor":
                 argv = [tool, "--offline", "--no-exit-codes", "--format", "sarif", "./" + path]
             else:
                 cache.mkdir(parents=True, exist_ok=True)
                 env["OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY"] = str(cache.resolve())
                 argv = [tool, "scan", "source", "--offline", "--format", "json", "--lockfile", "./" + path]
-                if os.getenv("REVIEW_OSV_DOWNLOAD_DATABASES", "1") == "1":
+                if refresh:
                     argv.append("--download-offline-databases")
             with tempfile.TemporaryFile() as out:
                 proc = subprocess.run(argv, cwd=base, env=env, stdin=subprocess.DEVNULL, stdout=out,
@@ -227,10 +249,175 @@ def local(root, head, tool, path, cache, *, timeout=90):
                 findings.extend(rows)
             if proc.returncode and not findings:
                 raise ValueError("Unclassified scanner exit")
-        return completed(tool, path, "local", findings)
+            # Without --config, Hadolint discovers a configuration file on its own. Any file it could
+            # have read is part of the profile, and such a result is never stored under the plain key.
+            discovered = [] if tool != "hadolint" or "--config" in argv else [
+                (str(candidate.relative_to(home)), scan_cache.file_digest(candidate))
+                for candidate in scan_cache.hadolint_discovery(home, base) if candidate.is_file()]
+        result = completed(tool, path, "local", findings)
+        after = scan_cache.profile(tool, cache)
+        if profile and profile == after:
+            if discovered:
+                result["profile"] = scan_cache.digest([profile, discovered])
+            else:
+                result["profile"] = profile
+                scan_cache.store(cached, findings)
+        elif refresh and after and (remaining := timeout - (time.monotonic() - started)) > 0:
+            # The refresh changed the archive. Scan again offline against the snapshot it left, so this
+            # result carries a profile the base scan can match. The retry is used only if it read that
+            # same snapshot and kept every live finding; otherwise the live findings stand.
+            again = local(root, head, tool, path, cache, timeout=remaining, offline=True)
+            live = {(row["rule"], row["message"]) for row in findings}
+            if (again["state"] == "complete" and again.get("profile") == after
+                    and live <= {(row["rule"], row["message"]) for row in again["findings"]}):
+                return again
+        return result
     except READ_ERRORS:
         result["reason"] = "source, scanner or advisory database unavailable" if tool == "osv-scanner" else "source unavailable or scanner failed"
         return result
+
+
+def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
+    """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence."""
+    files = {file.path: file for file in files}
+    for (tool, path), check in sorted(checks.items()):
+        if check["state"] != "complete" or not check["findings"]:
+            continue
+        check["comparison"] = "unavailable"
+        file = files[path]
+        if not base:
+            continue
+        # A copy is a new path: its source still exists, so its findings are new occurrences.
+        copied = file.status in ("copied", "C")
+        old_path = path if copied else file.previous or path
+        if not safe_path(old_path) or (not file.previous and file.status in ("renamed", "R")):
+            continue
+        for root in dict.fromkeys((base_root, head_root)):
+            try:
+                # A tree lookup is cheap: an added, copied or renamed-in file is still classified after
+                # the deadline. Only a base scan needs the remaining budget.
+                entry = git(root, "ls-tree", "-z", "--full-tree", base, "--", old_path,
+                            timeout=max(2, deadline - time.monotonic()))
+                break
+            except READ_ERRORS:
+                continue
+        else:
+            continue
+        if not entry and ((file.status in ("added", "A") and not file.previous) or copied):
+            baseline = []
+        elif entry.startswith((b"100644 blob ", b"100755 blob ")) and file.previous and tool_for(old_path) != tool:
+            # Renamed into this scanner's scope from a path it does not check: nothing was reported before.
+            baseline = []
+        elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
+              and check.get("profile") and check["source"] == "local"):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                continue
+            before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
+            if before["state"] != "complete":
+                continue
+            if before.get("profile") != check["profile"]:
+                # Another scan refreshed an advisory archive since the head was scanned. Scan the head
+                # again offline, so both revisions are read against the same snapshot.
+                remaining = deadline - time.monotonic()
+                if not before.get("profile") or not head or remaining <= 0:
+                    continue
+                again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
+                if again["state"] != "complete" or again.get("profile") != before["profile"]:
+                    continue
+                # The rescan only aligns the snapshots: it never drops a finding the head scan reported.
+                if not ({(r["rule"], r["message"]) for r in check["findings"]}
+                        <= {(r["rule"], r["message"]) for r in again["findings"]}):
+                    continue
+                check["findings"], check["profile"] = again["findings"], again["profile"]
+            baseline = before["findings"]
+        else:
+            # A CI artifact attests the head, but does not identify its rule set or advisory DB.
+            continue
+        def identity(row):
+            # An advisory affecting the same dependency before and after a version bump is already present.
+            message = row["message"].rsplit(" ", 1)[0] if tool == "osv-scanner" else row["message"]
+            return row["rule"], message
+
+        pending = located(file, baseline, check["findings"], identity)
+        by_issue = Counter(identity(r) for r in baseline if pending is None or id(r) in pending)
+        head_counts = Counter(identity(r) for r in check["findings"] if "change" not in r)
+        for row in check["findings"]:
+            if "change" in row:
+                continue
+            issue = identity(row)
+            if issue not in by_issue:
+                row["change"] = "introduced"
+            elif head_counts[issue] > by_issue[issue]:
+                # At least one extra occurrence, but line numbers alone cannot identify it.
+                row["change"] = "increased count"
+            else:
+                row["change"] = "also reported on base"
+        check["comparison"] = "complete"
+
+
+def located(file, baseline, rows, identity):
+    """Pair head and base occurrences that the patch keeps on the same line or edits in place.
+
+    A line the patch leaves unchanged pairs with its base line. An edited line pairs within its change
+    region: the removed and added lines between two context lines. Paired head rows are marked as also
+    reported on base. Returns the ids of the base rows left to compare by count: only those without a
+    line. A line-anchored base occurrence the head does not report at the mapped line was fixed, and does
+    not account for one elsewhere. None when the patch cannot map lines; then every row is counted.
+    """
+    for row in rows:
+        row.pop("change", None)
+    if not file.patch or file.absent:
+        return None
+    try:
+        patch = hunks(file)
+        removed, added, region = {}, {}, 0
+        for hunk in patch:
+            region += 1
+            for line in hunk:
+                if line.is_context:
+                    region += 1
+                elif line.is_removed:
+                    removed[line.source_line_no] = region
+                elif line.is_added:
+                    added[line.target_line_no] = region
+        places, edited = defaultdict(list), defaultdict(list)
+        for row in baseline:
+            if type(row["line"]) is int:
+                if row["line"] in removed:
+                    edited[removed[row["line"]], identity(row)].append(row)
+                else:
+                    places[row["line"], identity(row)].append(row)
+        paired = set()
+        for row in rows:
+            if type(row["line"]) is not int or row["line"] < 1:
+                continue
+            if row["line"] in added:
+                candidates = edited[added[row["line"]], identity(row)]
+            else:
+                candidates = places[base_line(patch, row["line"]), identity(row)]
+            if candidates:
+                paired.add(id(candidates.pop(0)))
+                row["change"] = "also reported on base"
+    except (ReviewError, ValueError, TypeError, AttributeError, IndexError):
+        for row in rows:
+            row.pop("change", None)
+        return None
+    return {id(row) for row in baseline if id(row) not in paired and type(row["line"]) is not int}
+
+
+def model_checks(checks):
+    """Only local, introduced, line-anchored rule IDs; pack() applies the final shown-line mask."""
+    findings = []
+    for (tool, path), check in sorted(checks.items()):
+        if check["source"] != "local" or check.get("comparison") != "complete":
+            continue
+        for row in check["findings"]:
+            if (row.get("change") == "introduced" and type(row["line"]) is int and row["line"] > 0
+                    and re.fullmatch(r"[A-Za-z0-9_./-]{1,80}", row["rule"]) and not withheld(row["rule"])):
+                findings.append(dict(path=path, line=row["line"], rule=row["rule"],
+                                     message=f"{tool} reports this rule on the head only; check its impact."))
+    return [{"findings": findings}] if findings else []
 
 
 def fence(value, limit=None):
@@ -277,16 +464,22 @@ def with_description(finding, text):
 
 def summary(checks):
     lines = ["Static checks"]
-    unavailable, advisories, findings = [], [], []
+    introduced, introduced_advisories, unavailable, advisories, findings = [], [], [], [], []
+    new = ("introduced", "increased count")
     for check in checks:
         label = f"{check['tool']} ({check['source']})"
         if check["state"] != "complete":
             unavailable.append(f"{label} {check['path']} — could not check: {check['reason']}")
         for row in check["findings"]:
             location = check["path"] + (f":{row['line']}" if row["line"] else "")
-            finding = f"{label} {location} — {row['rule']} {row['message']}"
+            change = row.get("change") or ("baseline unavailable" if check.get("comparison") == "unavailable" else "")
+            scope = f" [{change}]" if change else ""
+            finding = f"{label}{scope} {location} — {row['rule']} {row['message']}"
             if check["tool"] == "osv-scanner":
-                advisories.append(with_description(finding, row.get("advisory_summary")))
+                group = introduced_advisories if row.get("change") in new else advisories
+                group.append(with_description(finding, row.get("advisory_summary")))
+            elif row.get("change") in new:
+                introduced.append(finding)
             else:
                 findings.append(finding)
     for tool in TOOLS:
@@ -296,7 +489,8 @@ def summary(checks):
             count = sum(len(c["findings"]) for c in group)
             incomplete = sum(c["state"] != "complete" for c in group)
             lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
-    entries = unavailable + advisories + findings
+    # Dependency advisories come before lint, as without a baseline; rows the head adds lead each group.
+    entries = unavailable + introduced_advisories + advisories + introduced + findings
     for finding in entries[:30]:
         lines.append(f"- {fence(finding, ROW_LIMIT)}")
     if len(entries) > 30:
