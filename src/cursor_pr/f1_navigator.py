@@ -197,25 +197,27 @@ class Navigator:
             raise InputError("Only regular tracked files can be read; symlinks and gitlinks are not followed")
         return oid.decode("ascii")
 
-    def has_binary_side(self, path):
-        """Whether either side of path holds a blob with a NUL byte in its first 8000 bytes, as Git judges
-        binary content. Decided here from the objects alone, so no attribute can change the answer."""
-        if path not in self.binary:
+    def blob_binary(self, tree, path):
+        """Whether path at tree is a blob with a NUL byte in its first 8000 bytes, as Git judges binary
+        content. Decided here from the object alone, so no attribute can change the answer."""
+        if (tree, path) not in self.binary:
             found = False
-            for tree in (self.trees["diff_base"], self.trees["head"]):
-                record = self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", path).rstrip(b"\0")
-                metadata, _, name = record.partition(b"\t")
-                if not record or name != os.fsencode(path) or metadata.split()[1] != b"blob":
-                    continue
+            record = self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", path).rstrip(b"\0")
+            metadata, _, name = record.partition(b"\t")
+            if record and name == os.fsencode(path) and metadata.split()[1] == b"blob":
                 with subprocess.Popen(self.command + ["cat-file", "blob", metadata.split()[2].decode("ascii")],
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
                                       cwd=self.cwd) as proc:
                     try:
-                        found = found or b"\0" in proc.stdout.read(8000)
+                        found = b"\0" in proc.stdout.read(8000)
                     finally:
                         proc.kill()
-            self.binary[path] = found
-        return self.binary[path]
+            self.binary[(tree, path)] = found
+        return self.binary[(tree, path)]
+
+    def has_binary_side(self, path):
+        """Whether either side of path's diff holds binary content."""
+        return any(self.blob_binary(self.trees[side], path) for side in ("diff_base", "head"))
 
     def close(self):
         if self.cursor is not None:
@@ -333,8 +335,10 @@ class Navigator:
     def search(self, args):
         tree = self.trees[args.get("tree","head")]
         offset, limit = args.get("offset",0), args.get("limit",40)
+        # --text: no "binary" or "-diff" attribute, from any source on any Git version, can hide a
+        # text match. Binary content is skipped by the same content test the diff uses.
         cmd = ["--literal-pathspecs", "grep","--threads=1","--no-color","--no-recurse-submodules","--no-textconv",
-               "-I","--full-name","-n","--column","-z","-F","-e",args["query"],tree,"--"]
+               "--text","--full-name","-n","--column","-z","-F","-e",args["query"],tree,"--"]
         if "path" in args:
             cmd.append(args["path"])
         matches = []
@@ -350,6 +354,8 @@ class Navigator:
                 hit = reader.field(b"\n", context_from-1)
                 if hit is None or not p[0].startswith(tree.encode()+b":") or len(p[0]) != p[1]:
                     raise InputError("Incomplete Git search record")
+                if self.blob_binary(tree, os.fsdecode(p[0][len(tree)+1:])):
+                    continue
                 if seen >= offset+limit:
                     more = seen
                     break

@@ -463,6 +463,38 @@ class F1Tests(unittest.TestCase):
             f1_navigator.serve(nav, [ask()], io.StringIO(), log)
             self.assertTrue(json.loads(log.read_text().splitlines()[-1])["complete"])
 
+    def test_attributes_never_hide_search_matches(self):
+        (self.repo / ".gitattributes").write_text("caller.py binary\n")
+        (self.repo / "caller.py").write_text("needle()\n")
+        (self.repo / "blob.bin").write_bytes(b"\0needle")
+        self.git("add", ".")
+        self.git("commit", "-qm", "hide caller")
+        head = self.git("rev-parse", "HEAD")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, head, str(self.root))) as nav:
+            nav.env["GIT_ATTR_SOURCE"] = head
+            matches = nav.call("search", {"query": "needle"})["matches"]
+            self.assertEqual([(m["path"], m["text"]) for m in matches], [("caller.py", "needle()")])
+
+    def test_binary_and_deleted_files_are_line_zero_causes(self):
+        (self.repo / "blob.bin").write_bytes(b"\0old")
+        (self.repo / "gone.py").write_text("a\nb\nc\n")
+        (self.repo / "y.py").write_text("caller\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "files")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "blob.bin").write_bytes(b"\0new")
+        self.git("rm", "-q", "gone.py")
+        self.git("add", "blob.bin")
+        self.git("commit", "-qm", "binary and deletion")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def kept(cause, line):
+                item = dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
+                            changed_file=cause, changed_line=line)
+                return len(f1.validated([item], nav)[0])
+            self.assertEqual([kept("blob.bin", 0), kept("blob.bin", 1), kept("gone.py", 0), kept("gone.py", 1),
+                              kept("gone.py", 2)], [1, 0, 1, 0, 0])
+
     def test_header_only_read_is_partial(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         profile = self.root / "login/codex"
