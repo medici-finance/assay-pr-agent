@@ -21,7 +21,7 @@ GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": 
 TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
         ".sh", ".md", ".txt", ".rs", ".rb", ".cs", ".kt", ".c", ".cpp", ".h", ".php"}
 IGNORE_DIRS = {".git", "node_modules", "vendor", "dist", "build", "__pycache__", ".venv", "target"}
-WORD = re.compile(rb"[A-Za-z_][A-Za-z_0-9]{2,95}")
+WORD = re.compile(rb"(?<![A-Za-z_0-9])[A-Za-z_][A-Za-z_0-9]{2,95}(?![A-Za-z_0-9])")
 DECLARATIONS = {"function_definition", "class_definition", "function_declaration", "method_declaration",
                 "class_declaration", "interface_declaration", "method_definition", "type_spec",
                 "type_alias_declaration", "variable_declarator", "constructor_declaration", "enum_declaration"}
@@ -65,11 +65,12 @@ def postings(language, data):
         in_import = in_import or (name in IMPORTS and
                                   (name != "export_statement" or node.child_by_field_name("source") is not None))
         if not node.named_child_count and (name.endswith("identifier") or in_import and "string" in name):
-            line = node.start_point.row + 1
-            for word in WORD.finditer(data, node.start_byte, node.end_byte):
-                result.add((word[0].decode(), line, "definition" if definition else "import" if in_import else "reference"))
-                if len(result) == MAX_RECORDS:
-                    break
+            kind = "definition" if definition else "import" if in_import else "reference"
+            for offset, line in enumerate(data[node.start_byte:node.end_byte].split(b"\n"), node.start_point.row + 1):
+                for word in WORD.finditer(line):
+                    result.add((word[0].decode(), offset, kind))
+                    if len(result) == MAX_RECORDS:
+                        return result
         else:
             declared = node.child_by_field_name("name") if name in DECLARATIONS else None
             stack.extend((child, in_import, child == declared) for child in reversed(node.named_children))
