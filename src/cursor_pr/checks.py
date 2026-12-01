@@ -37,13 +37,15 @@ def import_go_report(value, head, *, repository=None):
         raise ReviewError("Go analysis report repository does not match")
     if value.get("schema") != "go-analysis/v1" or value.get("source_sha") != head:
         raise ReviewError("Go analysis report schema or source SHA does not match")
+    incomplete = {"tool": "go-analysis", "state": "could-not-check", "findings": []}
+    # A failed or partial run is incomplete, whatever it left in its findings and coverage.
+    if value.get("state") != "complete" or value.get("errors") != []:
+        return incomplete
     coverage, rows = value.get("coverage"), value.get("findings")
     if (not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows)
             or not isinstance(coverage, list) or not all(isinstance(scan, dict) for scan in coverage)):
         return unreadable
-    incomplete = {"tool": "go-analysis", "state": "could-not-check", "findings": []}
-    if (value.get("state") != "complete" or value.get("errors") != []
-            or type(value.get("expected_scans")) is not int or len(coverage) != value["expected_scans"]
+    if (type(value.get("expected_scans")) is not int or len(coverage) != value["expected_scans"]
             or any(scan.get("state") != "complete" for scan in coverage)):
         return incomplete
     dispositions = ("existing", "new", "worsened", "resolved")

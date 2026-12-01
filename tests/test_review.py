@@ -309,6 +309,9 @@ class ReviewTest(unittest.TestCase):
             with self.subTest(malformed=malformed):
                 report.write_text(json.dumps(malformed))
                 self.assertEqual(cli.go_report(report, self.head), unchecked)
+        # A failed run that left no findings or coverage is incomplete, not malformed.
+        report.write_text(json.dumps(dict(value, state="failed", findings=None, coverage=None)))
+        self.assertEqual(cli.go_report(report, self.head), {k: v for k, v in unchecked.items() if k != "reason"})
         report.write_text(json.dumps(dict(value, findings=[no_line])))
         code, result = self.check("--base", self.base, "--go-report", str(report))
         self.assertIn(unchecked, result["checks"], result)
