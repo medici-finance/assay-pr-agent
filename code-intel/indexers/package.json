@@ -1,0 +1,9 @@
+{
+  "name": "code-intel-indexers",
+  "private": true,
+  "description": "The SCIP indexers the code-intel image runs. npm ci --ignore-scripts installs exactly package-lock.json.",
+  "dependencies": {
+    "@sourcegraph/scip-python": "0.6.8",
+    "@sourcegraph/scip-typescript": "0.6.2"
+  }
+}
