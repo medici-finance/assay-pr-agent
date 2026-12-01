@@ -708,6 +708,14 @@ class RealModeTests(unittest.TestCase):
         self.assertEqual(results["scorecard"]["regular"]["outcomes"], {"model-unavailable": 2})
 
 
+    def test_a_monthly_allowance_beyond_sqlite_stops_the_run_before_any_call(self):
+        os.environ[monthly_budget.ENV] = str(2**63)
+        code, _, err = run("run", "--suite", str(DEVELOPMENT), "--real", "--case", "regular-off-by-one", "--command",
+                           "regular", "--out", str(self.root / "out"), "--token-cap", "100000")
+        self.assertEqual((code, err), (2, f"review-bench: {monthly_budget.ENV} must be an integer from 1 to {2**63 - 1}\n"))
+        self.assertEqual(self.calls_made(), 0)
+
+
 class ScoringTests(unittest.TestCase):
     def test_a_finding_counts_once_near_its_defect(self):
         defects = [{"id": "D1", "path": "a.py", "lines": [10, 12]}, {"id": "D2", "path": "a.py", "lines": [40, 40]}]

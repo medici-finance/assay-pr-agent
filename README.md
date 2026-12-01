@@ -480,6 +480,8 @@ Mount the checkout for each project read-only and a writable volume at `/state` 
 | `REVIEW_WITHHELD_IDENTIFIERS` | Optional comma-separated identifiers to block in comments on internal and public projects. |
 | `REVIEW_PROJECTS` | JSON project list. Each entry has a forge, full HTTPS URL, checkout path, allowed human account IDs and optional `visibility` (`private` by default, `internal`, or `public`). Set the actual visibility to authorize posting on public or internal projects. |
 
+Interval settings, such as `REVIEW_POLL_SECONDS`, `REVIEW_POLL_IDLE_MAX_SECONDS`, `REVIEW_SYNC_SECONDS` and `REVIEW_QUALGEN_INTERVAL_SECONDS`, take at most 31536000 seconds (one year). Token counts, such as `REVIEW_MAX_INPUT_TOKENS` and `SHEPHERD_MAX_INPUT_TOKENS`, take at most 2^63-1, the largest integer SQLite stores. The settings page refuses a larger value, and a service started with one stops with a message naming the setting.
+
 Supply only the providers you use. Each container supports a GitHub App installation on github.com and one GitLab instance. The poller derives `GITLAB_API_BASE` from the configured GitLab projects. An explicit value must match their HTTPS instance and end in `/api/v4`.
 
 For example, this `review.env` uses both providers and reads the keys from a mounted secrets directory:

@@ -128,21 +128,23 @@ class InteractiveSetupTests(unittest.TestCase):
         self.assertEqual(setup.max_input_tokens(self.state), 5000)
         path = self.state/"setup/settings.json"
         document = json.loads(path.read_text())
-        for saved, expected in (("7000", 7000), (8000, 8000), (None, 6000), ("bad", None), (0, None), ("6_000", None)):
+        for saved, expected in (("7000", 7000), (8000, 8000), (None, 6000), ("bad", None), (0, None), ("6_000", None),
+                                (2**63, None), (str(2**63), None), ("9" * 5000, None)):
             document["settings"]["REVIEW_MAX_INPUT_TOKENS"] = saved
             path.write_text(json.dumps(document))
             if expected is None:
-                with self.assertRaisesRegex(ValueError, "REVIEW_MAX_INPUT_TOKENS must be a positive integer"):
+                with self.assertRaisesRegex(ValueError, "REVIEW_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807"):
                     setup.max_input_tokens(self.state)
             else:
                 self.assertEqual(setup.max_input_tokens(self.state), expected)
         document["settings"].pop("REVIEW_MAX_INPUT_TOKENS")
         path.write_text(json.dumps(document))
         self.assertEqual(setup.max_input_tokens(self.state), 6000)
-        for legacy, expected in (("9000", 9000), ("6_000", 6000), ("+6000", 6000), ("bad", None), ("-6000", None), ("6.0", None)):
+        for legacy, expected in (("9000", 9000), ("6_000", 6000), ("+6000", 6000), (str(2**63 - 1), 2**63 - 1),
+                                 (str(2**63), None), ("9" * 5000, None), ("bad", None), ("-6000", None), ("6.0", None)):
             os.environ["REVIEW_MAX_INPUT_TOKENS"] = legacy
             if expected is None:
-                with self.assertRaisesRegex(ValueError, "REVIEW_MAX_INPUT_TOKENS must be a positive integer"):
+                with self.assertRaisesRegex(ValueError, "REVIEW_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807"):
                     setup.max_input_tokens(self.state)
             else:
                 self.assertEqual(setup.max_input_tokens(self.state), expected)
@@ -154,14 +156,14 @@ class InteractiveSetupTests(unittest.TestCase):
         self.assertEqual(setup.visual_max_input_tokens(self.state), 9000)
         document["settings"]["REVIEW_VISUAL_MAX_INPUT_TOKENS"] = "6_000"
         path.write_text(json.dumps(document))
-        with self.assertRaisesRegex(ValueError, "REVIEW_VISUAL_MAX_INPUT_TOKENS must be a positive integer"):
+        with self.assertRaisesRegex(ValueError, "REVIEW_VISUAL_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807"):
             setup.visual_max_input_tokens(self.state)
         document["settings"].pop("REVIEW_VISUAL_MAX_INPUT_TOKENS")
         path.write_text(json.dumps(document))
         for legacy, expected in (("6_000", 6000), ("bad", None)):
             os.environ["REVIEW_VISUAL_MAX_INPUT_TOKENS"] = legacy
             if expected is None:
-                with self.assertRaisesRegex(ValueError, "REVIEW_VISUAL_MAX_INPUT_TOKENS must be a positive integer"):
+                with self.assertRaisesRegex(ValueError, "REVIEW_VISUAL_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807"):
                     setup.visual_max_input_tokens(self.state)
             else:
                 self.assertEqual(setup.visual_max_input_tokens(self.state), expected)
