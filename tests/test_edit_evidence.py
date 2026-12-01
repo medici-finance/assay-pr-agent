@@ -288,9 +288,43 @@ class EditEvidenceTest(unittest.TestCase):
                             "            pass\n" + body + "        return 1\n"})
         files = local_change(self.repo, nightly, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        self.assertIn(("guard", "svc.py", "", "12:8"), edit_evidence.signals(files, anchors))
+        self.assertIn(("guard", "svc.py", "", "9:8"), edit_evidence.signals(files, anchors))
         evidence = edit_evidence.select(self.repo, nightly, head, Path(cache_tmp.name), files, anchors)
         self.assertIn("Possible caller call.py:1: service.deliver(payload)", evidence)
+
+    def test_only_names_added_to_an_import_line_are_looked_up(self):
+        base = self.commit({"pkg/__init__.py": "\n", "pkg/a.py": "def a(): pass\n", "pkg/b.py": "def b(): pass\n",
+                            "pkg/c.py": "def c(): pass\n", "pkg/new.py": "def new(): pass\n",
+                            "pkg/use.py": "from . import a, b, c\nfrom . import (a,\n    b)\n"})
+        head = self.commit({"pkg/use.py": "from . import a, b, c, new\nfrom . import (a, new,\n    b)\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/new.py:1: def new(): pass"])
+
+    def test_call_or_nested_method_is_not_the_imported_definition(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "from .helper import helper\nhelper()\n"
+                            "class Box:\n    def helper(self): pass\n", "pkg/helper.py": "import os\ndef helper(): pass\n",
+                            "app.ts": "export {};\n", "api.ts": "export function load() { return save(); }\n"
+                            "export function save() {}\n"})
+        head = self.commit({"app.py": "from pkg import helper\n", "app.ts": 'import { save } from "./api";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:2: def helper(): pass",
+                                                     "Import target api.ts:2: export function save() {}"])
+
+    def test_renamed_function_guard_uses_the_new_name(self):
+        base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        return\n    return x\n"})
+        head = self.commit({"lib.py": "def fetch_all(x):\n    return x\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        found = [signal for signal in edit_evidence.signals(files, anchors) if signal[0] == "guard"]
+        self.assertEqual(found, [("guard", "lib.py", "fetch_all", "")])
+
+    def test_module_level_guard_is_not_given_to_the_header_function(self):
+        body = "".join(f"    x{i} = 1\n" for i in range(6))
+        base = self.commit({"main.py": "def run():\n    pass\n" + body + "if sys.version_info < (3, 10):\n"
+                            "    raise SystemExit\nrun()\n"})
+        head = self.commit({"main.py": "def run():\n    pass\n" + body + "run()\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertIn("def run", local_change(self.repo, base, head).files[0].patch)
+        self.assertNotIn(("guard", "main.py", "run", ""), edit_evidence.signals(files, anchors))
 
 
 if __name__ == "__main__":

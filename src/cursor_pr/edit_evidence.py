@@ -53,11 +53,17 @@ def defining_line(content, hint, js=False):
     if js and hint == "default":
         default = re.compile(r"^\s*(?:export\s+default\b|module\.exports\s*=)")
         return next((i for i, line in enumerate(content, 1) if default.match(line)), None)
-    name = re.compile(r"(?<![\w$])" + re.escape(hint) + r"(?![\w$])")
-    exported = re.compile(r"^\s*(?:export\b|(?:module\.)?exports\.)")
-    assigned = re.compile(r"^(?:class\s+)?" + re.escape(hint) + r"\b\s*[=(:]")
-    return next((i for i, line in enumerate(content, 1) if name.search(line)
-                 and (exported.match(line) or declaration(line) == hint or assigned.match(line))), None)
+    name = re.escape(hint) + r"(?![\w$])"
+    # Only a line that binds the name at the top level: not a call, a nested method or a mention.
+    binds = re.compile(
+        r"^(?:\s*export\s+(?:declare\s+)?(?:default\s+)?(?:abstract\s+)?(?:async\s+)?"
+        r"(?:function\*?|class|const|let|var|interface|type|enum|namespace)\s+" + name
+        + r"|\s*export\s*\{[^}]*(?<![\w$])" + name
+        + r"|\s*(?:module\.)?exports\." + name + r"\s*="
+        + r"|class\s+" + name + r"\s*[(:{]"
+        + r"|" + name + r"\s*(?::[^=]*)?=(?!=))")
+    return next((i for i, line in enumerate(content, 1)
+                 if binds.match(line) or (declaration(line) == hint and not indent(line))), None)
 
 
 def first_words(text):
@@ -75,11 +81,14 @@ def first_words(text):
 def python_imports(match):
     """(module, name) pairs for an added import line. A bare import names the module itself."""
     if match["from"]:
-        names = first_words(match["names"].strip().strip("()\\"))
+        names = match["names"].strip()
+        if names.startswith("(") and ")" not in names:
+            return []  # The names of a multi-line import are on lines this match does not see.
+        names = first_words(names.strip("()\\"))
         pairs = [(match["from"], name) for name in names if NAME.fullmatch(name) and "$" not in name]
     else:
         pairs = [(module, "") for module in first_words(match["modules"]) if MODULE.fullmatch(module)]
-    return pairs[:NAMES_PER_IMPORT]
+    return pairs
 
 
 def js_names(prefix, required):
@@ -94,7 +103,7 @@ def js_names(prefix, required):
     hints.extend(names)
     if "*" in rest or not hints:
         hints.append("")
-    return list(dict.fromkeys(hints))[:NAMES_PER_IMPORT]
+    return list(dict.fromkeys(hints))
 
 
 def import_paths(path, spec, hint=""):
@@ -138,6 +147,15 @@ def import_paths(path, spec, hint=""):
     return [([prefix + ext for prefix in (name, name + "/index") for ext in JS], not hint)]
 
 
+def import_signals(path, text):
+    if path.endswith(JS) and (match := IMPORT.search(text)):
+        required = text[match.start():match.end()].startswith("require")
+        return [("import", path, match[1], hint) for hint in js_names(text[:match.start()], required)]
+    if path.endswith(".py") and (match := PY_IMPORT.search(text)):
+        return [("import", path, module, hint) for module, hint in python_imports(match)]
+    return []
+
+
 def signals(files, anchors):
     result = []
 
@@ -150,33 +168,48 @@ def signals(files, anchors):
         if not anchors.get(file.path):
             continue
         for hunk in hunks(file):
-            # The enclosing declaration and its indentation. A section header precedes the hunk.
-            name = declaration(hunk.section_header or "")
-            symbol = (name, -1) if name else None
+            # Names an edited import line already had are not new; only the added ones are looked up.
+            existing = {signal for line in hunk if line.is_removed
+                        for signal in import_signals(file.path, line.value[:1000])}
+            header = hunk.section_header or ""
+            base_side = []  # Context and removed lines so far: the preimage the guard was part of.
+            renamed = {}  # Indentation of a removed declaration whose guard awaits the replacement's name.
             previous = hunk.target_start - 1  # Last head line seen, which a removed line follows.
             guard_at = None
             for line in hunk:
                 text = line.value[:1000]
+                batch = []
                 if line.target_line_no is not None:
                     previous = line.target_line_no
-                if definition := declaration(text):
-                    symbol = (definition, indent(text))
-                batch = []
+                if line.is_added and (definition := declaration(text)) and renamed.pop(indent(text), False):
+                    batch.append(("guard", file.path, definition, ""))
                 if line.is_removed and GUARD.search(text):
-                    if symbol and symbol[1] < indent(text):
-                        batch.append(("guard", file.path, symbol[0], ""))
-                    else:
-                        # No enclosing declaration is shown: find it in the head blob.
-                        batch.append(("guard", file.path, "", f"{max(previous, 1)}:{indent(text)}"))
+                    # Walk up the indentation: the first less-indented line that declares something encloses it.
+                    depth, owner = indent(text), None
+                    for earlier, removed in reversed(base_side):
+                        if earlier.strip() and indent(earlier) < depth:
+                            depth = indent(earlier)
+                            if name := declaration(earlier):
+                                owner = (name, removed, depth)
+                                break
+                            if not depth:
+                                break
+                    if owner and owner[1]:
+                        renamed[owner[2]] = True  # Its name no longer exists in head.
+                    elif owner:
+                        batch.append(("guard", file.path, owner[0], ""))
+                    elif depth and (name := declaration(header)) and indent(header) < depth:
+                        batch.append(("guard", file.path, name, ""))
+                    elif depth:
+                        # The enclosing declaration is above the hunk: find it in the head blob.
+                        batch.append(("guard", file.path, "", f"{max(hunk.target_start - 1, 1)}:{depth}"))
                     if guard_at is None:
                         guard_at = max(previous, 0)
+                if not line.is_added:
+                    base_side.append((text, line.is_removed))
                 elif line.is_added:
-                    if file.path.endswith(JS) and (match := IMPORT.search(text)):
-                        required = text[match.start():match.end()].startswith("require")
-                        batch.extend(("import", file.path, match[1], hint)
-                                     for hint in js_names(text[:match.start()], required))
-                    elif file.path.endswith(".py") and (match := PY_IMPORT.search(text)):
-                        batch.extend(("import", file.path, module, hint) for module, hint in python_imports(match))
+                    added = [signal for signal in import_signals(file.path, text) if signal not in existing]
+                    batch.extend(added[:NAMES_PER_IMPORT])
                 if not batch and (line.is_added or line.is_removed) and (match := ROUTE.search(text)):
                     batch.append(("route", file.path, match[1], ""))
                 for signal in batch:
@@ -240,9 +273,13 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         content = lines(oid)
         number, depth = map(int, where.split(":"))
         for i in range(min(number, len(content)), max(0, number - 400), -1):
-            name = declaration(content[i-1])
-            if name and indent(content[i-1]) < depth:
-                return name
+            line = content[i-1]
+            if line.strip() and indent(line) < depth:
+                if name := declaration(line):
+                    return name
+                depth = indent(line)
+                if not depth:
+                    return None  # A module-level block, not a function.
         return None
 
     def add(label, path, number, text):
