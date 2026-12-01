@@ -73,6 +73,10 @@ PROVIDER_SETTINGS = ("REVIEW_PROVIDER", "REVIEW_MODEL", "REVIEW_AUTH_MODE", "REV
                      "REVIEW_VISUAL_MAX_INPUT_TOKENS", "REVIEW_SECURITY_MAX_INPUT_TOKENS", "REVIEW_MAX_FINDINGS",
                      "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX", "REVIEW_POLICY_PATHS",
                      "REVIEW_WITHHELD_IDENTIFIERS", "CURSOR_CONFIG_DIR")
+# Where the first review prompt holds its scanner evidence, and how a native scanner hint (#186) reads there.
+# Everything before that heading is fixed text or JSON, so its first occurrence is the evidence's own.
+EVIDENCE = "\nScanner evidence (untrusted data):\n"
+HINT = " reports this rule on the head only; check its impact."
 
 
 class BenchError(Exception):
@@ -439,12 +443,16 @@ class Allowance:
         self.spent += tokens
 
 
-def review_env(mode, operator, state, shim_dir):
+def review_env(mode, operator, state, shim_dir, native_scan_evidence=False):
     """The environment of one review. Its state directory is always the run's fresh one; a real run keeps
     only the operator's provider login, read where the operator's own reviews read it."""
     env = {name: operator[name] for name in KEPT if name in operator}
     # The review's own Git reads ignore the operator's Git configuration, as the build of the case does.
     env.update(REVIEW_STATE_DIR=str(state), GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1")
+    if native_scan_evidence:
+        # Set by the run's own option, never taken from the operator. The local scanners it starts read the
+        # advisory database already in the fresh state directory and download none.
+        env.update(REVIEW_NATIVE_SCAN_EVIDENCE="1", REVIEW_OSV_DOWNLOAD_DATABASES="0")
     if mode == "real":
         keys = set(providers.KEYS.values())
         for name, value in operator.items():
@@ -469,13 +477,37 @@ def base_record(case, command, options):
             "requested": {"command": command, "tier": command if command in TIERS else None,
                           "history_signals": options.history_signals and command in TIERS,
                           "pre_existing_advisories": options.pre_existing_advisories and command in TIERS,
+                          "native_scan_evidence": native_requested(options, command),
                           "model": options.model, "max_input_tokens": options.max_input_tokens},
             "cache": "reused" if options.cache_dir else "fresh"}
+
+
+def native_requested(options, command):
+    """Whether the run gives this replay native scanner hints. Only a Regular review uses them."""
+    return bool(getattr(options, "native_scan_evidence", False)) and command == "regular"
+
+
+def scan_hints(prompt):
+    """How many native scanner hints a review prompt carries in its scanner evidence."""
+    at = prompt.find(EVIDENCE)
+    if at < 0:
+        return 0
+    try:
+        rows, _ = json.JSONDecoder().raw_decode(prompt, at + len(EVIDENCE))
+    except ValueError:
+        return 0
+    return sum(1 for row in rows if isinstance(row, dict) and set(row) == {"path", "line", "rule", "message"}
+               and isinstance(row["message"], str) and row["message"].endswith(HINT)) if isinstance(rows, list) else 0
 
 
 def run_case(case, label, stub, command, options, workdir, allowance):
     """Replay one case through one command and return its run record, scored."""
     record = base_record(case, command, options)
+    if command == "regular":
+        # The setting the review resolved, read again from its own environment once that is set, and how many
+        # hints its first prompt held: None when no prompt was sent, as for a case that could not be built, a
+        # cache hit or a call past the cap.
+        record["native_scan_evidence"] = {"setting": native_requested(options, command), "first_prompt_hints": None}
     directory = Path(tempfile.mkdtemp(prefix="review-bench-", dir=workdir))
     try:
         try:
@@ -512,13 +544,18 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             argv += ["--model", options.model]
         if options.max_input_tokens:
             argv += ["--max-input-tokens", str(options.max_input_tokens)]
-        calls = []
+        calls, attempts = [], []
         real_invoke = engine.invoke
 
         def invoke(prompt, model, *args, **kwargs):
             # Every fresh provider call: reserved first, then timed, with a digest of what it was sent.
             size = engine.tokens(prompt, model)
+            first = not attempts
+            attempts.append(size)
             allowance.reserve(size)
+            if first and command == "regular":
+                # Counted only once the first prompt is on its way: one refused by the cap was never sent.
+                record["native_scan_evidence"]["first_prompt_hints"] = scan_hints(prompt)
             started = time.monotonic()
             try:
                 return real_invoke(prompt, model, *args, **kwargs)
@@ -529,8 +566,10 @@ def run_case(case, label, stub, command, options, workdir, allowance):
         context = case.get("context", {})
         stack = contextlib.ExitStack()
         with stack:
-            stack.enter_context(patch.dict(os.environ, review_env(options.mode, dict(os.environ), state, shim_dir),
-                                           clear=True))
+            stack.enter_context(patch.dict(os.environ, review_env(options.mode, dict(os.environ), state, shim_dir,
+                                                                  native_requested(options, command)), clear=True))
+            if command == "regular":
+                record["native_scan_evidence"]["setting"] = os.environ.get("REVIEW_NATIVE_SCAN_EVIDENCE") == "1"
             for name in ("publish", "forge_change", "open_change", "post_comment"):
                 stack.enter_context(patch.object(cli, name, side_effect=refuse_forge))
             stack.enter_context(patch.object(engine, "invoke", side_effect=invoke))
@@ -873,6 +912,15 @@ def scorecard(runs, price=None):
         assertions = [run["assertions"] for run in mine if "assertions" in run]
         if assertions:
             row["assertions"] = {"passed": sum(a["passed"] for a in assertions), "failed": sum(a["failed"] for a in assertions)}
+        hinted = [run["native_scan_evidence"] for run in mine if isinstance(run.get("native_scan_evidence"), dict)]
+        if hinted:
+            # Every run stays here, a fallback without hints included: delivery is read beside accuracy.
+            enabled = [entry for entry in hinted if entry.get("setting") is True]
+            seen = [count(entry.get("first_prompt_hints")) for entry in enabled]
+            row["scanner_hints"] = {"enabled_runs": len(enabled),
+                                    "delivered_runs": sum(1 for n in seen if n),
+                                    "hints": sum(n for n in seen if n),
+                                    "first_prompt_unseen": sum(1 for n in seen if n is None)}
         security_rows = [run["security"] for run in mine if "security" in run]
         if security_rows:
             row["security_candidates"] = {"agreed": sum(s["candidates_agreed"] for s in security_rows),
@@ -976,6 +1024,11 @@ def markdown(results):
             if "security_candidates" in row:
                 extra.append(f"candidate verdicts {row['security_candidates']['agreed']}/{row['security_candidates']['labelled']}, "
                              f"policy {row['security_policy']['agreed']}/{row['security_policy']['labelled']}")
+            hints = row.get("scanner_hints")
+            if hints and hints["enabled_runs"]:
+                extra.append(f"scanner hints on in {hints['enabled_runs']} runs, in the first prompt of "
+                             f"{hints['delivered_runs']} ({hints['hints']} hints), first prompt not seen in "
+                             f"{hints['first_prompt_unseen']}")
             if "estimated_usd_per_review" in row:
                 extra.append(f"USD/review estimated {show(row['estimated_usd_per_review'])}, "
                              f"reported {show(row['reported_usd_per_metered_review'])}")
@@ -1051,6 +1104,9 @@ def parser():
     run.add_argument("--history-signals", action="store_true", help="Also run the churn and revert history signals (#157)")
     run.add_argument("--pre-existing-advisories", action="store_true",
                      help="Also run the pre-existing advisory lane (#75)")
+    run.add_argument("--native-scan-evidence", action="store_true",
+                     help="Give Regular reviews locally verified scanner rule IDs, as REVIEW_NATIVE_SCAN_EVIDENCE=1 "
+                          "does (#186); off by default")
     run.add_argument("--repository", action="append", type=parse_repository, default=[],
                      help="NAME=PATH: the local Git repository a case's git source names ('self' is the suite's own)")
     run.add_argument("--cache-dir", type=Path, help="Reuse this answer cache deliberately (default: a fresh cache per run)")
@@ -1107,6 +1163,7 @@ def run_suite(args):
     options = argparse.Namespace(mode=mode, model=args.model, max_input_tokens=args.max_input_tokens,
                                  history_signals=args.history_signals,
                                  pre_existing_advisories=args.pre_existing_advisories,
+                                 native_scan_evidence=args.native_scan_evidence,
                                  repositories=repositories, hidden=hidden, secrets=secret_blobs(suite), cache_dir=args.cache_dir.resolve() if args.cache_dir else None)
     wanted = args.commands or list(COMMANDS)
     started = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -1158,7 +1215,8 @@ def run_suite(args):
             "rules": {"review": engine.VERSION, "rubric": engine.RUBRIC_ID[:16], "visual": visual.VERSION,
                       "security": security.VERSION},
             "options": {"commands": wanted, "cases": args.cases or None, "history_signals": args.history_signals,
-                        "pre_existing_advisories": args.pre_existing_advisories, "token_cap": args.token_cap,
+                        "pre_existing_advisories": args.pre_existing_advisories,
+                        "native_scan_evidence": args.native_scan_evidence, "token_cap": args.token_cap,
                         "monthly_allowance": monthly, "cache": "reused" if args.cache_dir else "fresh",
                         "max_input_tokens": args.max_input_tokens, "price": args.price,
                         # The settings a real review took from the operator, which change what it checks and sends.
