@@ -1972,17 +1972,28 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         def recovery(work, args, limit, ended=None):
             return {"findings": [dict(row)], "profile": "snapshot", "baseline": [dict(row)]}
 
-        with patch.object(scanners, "bounded", side_effect=recovery), patch.object(scanners, "RESULT_BACKLOG", 2000):
+        with patch.object(scanners, "bounded", side_effect=recovery), patch.object(scanners, "RESULT_BACKLOG", 4000):
             lane = scanners._Lane(time.monotonic() + 30)
             for n in range(5):
                 lane.add(n, (n,))
             # All five finish before the base scans are done (results() is not yet asked for).
             self.assertTrue(eventually(lambda: len(lane.done) == 5, 10))
-            self.assertLessEqual(lane.held, 2000)
+            self.assertLessEqual(lane.held, 4000)
             taken = list(lane.results())
         self.assertEqual([job for job, _ in taken], [0, 1, 2, 3, 4])
         self.assertEqual([result is not None for _, result in taken], [True, True, False, False, False])
         self.assertEqual(lane.held, 0)
+
+    def test_a_result_of_many_short_rows_is_counted_at_what_it_costs(self):
+        # Fails when a row is counted by its text alone: a result of many short rows costs several times
+        # that once decoded, and the backlog would hold that much more than it says.
+        rows = [dict(rule="R%d" % n, line=n, message="m") for n in range(1000)]
+        result = scanners._result(json.dumps({"findings": rows, "profile": "p", "baseline": rows}).encode())
+        estimate = scanners._size(result)
+        gc.collect()
+        actual = sum(sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
+                     for row in result["findings"] + result["baseline"])
+        self.assertGreaterEqual(estimate, actual * 0.8)
 
     def test_a_single_result_over_the_backlog_is_still_kept(self):
         row = dict(rule="PYSEC-1", line=None, message="x" * 4000)

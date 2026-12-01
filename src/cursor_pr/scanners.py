@@ -325,9 +325,11 @@ PARSE_SECONDS = 0.25
 REAP_MARGIN = 0.05
 # Largest recovery result read back, in bytes of JSON.
 RESULT_LIMIT = 8 * 1024 * 1024
-# Most row text, in characters, of the recovery results a comparison holds before the reviewer takes them.
-# Past it, a further result is refused and its baseline stays unavailable; the first is always kept.
+# Most memory, as _size estimates it, of the recovery results a comparison holds before the reviewer takes
+# them. Past it, a further result is refused and its baseline stays unavailable; the first is always kept.
 RESULT_BACKLOG = RESULT_LIMIT
+# What a decoded row costs beyond its text: its dict, its string and number objects.
+ROW_BYTES = 400
 
 
 def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_profile=None):
@@ -707,10 +709,11 @@ def bounded(work, args, deadline, ended=None):
 
 
 def _size(result):
-    """The row text of a recovery result, in characters: what holding it costs, roughly in proportion."""
+    """What holding a decoded recovery result costs, roughly, in bytes: its row text and ROW_BYTES a row.
+    The rows were checked by _result: their values are strings."""
     if not isinstance(result, dict):
         return 0
-    return sum(len(row.get("rule", "")) + len(row.get("message", "")) + len(row.get("advisory_summary", "")) + 64
+    return sum(len(row.get("rule", "")) + len(row.get("message", "")) + len(row.get("advisory_summary", "")) + ROW_BYTES
                for rows in (result.get("findings"), result.get("baseline")) if isinstance(rows, list)
                for row in rows if isinstance(row, dict))
 
@@ -741,7 +744,7 @@ class _Lane:
         self.waiting, self.done = deque(), deque()
         self.closed = self.stopped = self.ended = False
         self.failure = self.thread = self.closed_at = None
-        self.held = 0  # Row text of the results in done (see _size).
+        self.held = 0  # What the results in done cost (see _size).
 
     def add(self, job, args):
         """Hand a recovery over: recover(*args), whose result results() yields with job."""
