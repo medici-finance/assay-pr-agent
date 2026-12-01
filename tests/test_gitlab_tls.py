@@ -171,14 +171,17 @@ class CertificateBundleTests(unittest.TestCase):
         two_in_one = ("-----BEGIN CERTIFICATE-----\n"
                       + base64.b64encode(self.der["root"] + self.der["intermediate"]).decode()
                       + "\n-----END CERTIFICATE-----")
-        trailing_bytes = ("-----BEGIN CERTIFICATE-----\n" + base64.b64encode(self.der["root"] + b"\0\0").decode()
-                          + "\n-----END CERTIFICATE-----")
+        def wrap(der):
+            return "-----BEGIN CERTIFICATE-----\n" + base64.b64encode(der).decode() + "\n-----END CERTIFICATE-----"
+        trailing_bytes = wrap(self.der["root"] + b"\0\0")
         for bundle in ("", "# only a comment\n", self.key, self.pem["root"] + self.key, self.key + self.pem["root"],
                        "-----BEGIN TRUSTED CERTIFICATE-----\n" + body + "\n-----END TRUSTED CERTIFICATE-----",
                        self.pem["root"] + "-----BEGIN CERTIFICATE-----\n" + body,
                        self.pem["root"] + "-----BEGIN CERTIFICATE-----\n" + body[:40] + "#\n-----END CERTIFICATE-----",
                        "-----BEGIN CERTIFICATE-----\n" + body[:-4] + "\n-----END CERTIFICATE-----",
                        garbage, self.pem["root"] + garbage, two_in_one, trailing_bytes,
+                       wrap(self.der["root"] + b"\x30"), wrap(self.der["root"] + b"\x30\x82"),
+                       "-----BEGIN CERTIFICATE-----\n \n-----END CERTIFICATE-----",
                        self.pem["root"] + "-----END CERTIFICATE-----\n"):
             with self.subTest(bundle=bundle[:60]), self.assertRaisesRegex(ValueError, "Expected PEM CERTIFICATE data"):
                 gitlab_tls.validate(gitlab_tls.CA, bundle)

@@ -36,6 +36,8 @@ def certificates(pem):
     for body in bodies:
         try:
             der = base64.b64decode("".join(body.split()), validate=True)
+            if sequence_length(der) != len(der):  # one DER certificate and no bytes after it
+                raise ValueError("Expected PEM CERTIFICATE data")
             single = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
             single.load_verify_locations(cadata=der)
         except (binascii.Error, ssl.SSLError):
@@ -44,6 +46,17 @@ def certificates(pem):
             raise ValueError("Expected PEM CERTIFICATE data")
         blocks.append(ssl.DER_cert_to_PEM_cert(der).strip())
     return "\n".join(blocks)
+
+
+def sequence_length(der):
+    if len(der) < 2 or der[0] != 0x30:
+        return None
+    if der[1] < 0x80:
+        return 2 + der[1]
+    size = der[1] & 0x7F
+    if not 0 < size <= 4 or len(der) < 2 + size:
+        return None
+    return 2 + size + int.from_bytes(der[2:2 + size], "big")
 
 
 def context(directory):
