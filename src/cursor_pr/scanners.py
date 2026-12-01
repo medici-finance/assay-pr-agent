@@ -305,14 +305,14 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-# Seconds a recovery has to itself (see _Lane): all a recovery of both revisions gets, and what one of
-# the head alone has had before it gives way to a recovery that is waiting.
+# Seconds a recovery of both revisions (see _Lane) may take, within the deadline.
 RECOVERY_SECONDS = 30
-# Seconds between two looks at whether a recovery was told to end early.
+# Seconds between two looks at whether a recovery was told to end, as when the review is interrupted.
 POLL_SECONDS = 0.05
 # Seconds a comparison that is abandoned waits for its running recovery to end its process group.
 STOP_SECONDS = 0.5
-# Seconds a reviewer that exits waits, in all, for the removals of recovery directories still running.
+# Seconds a reviewer that exits waits, in all, for a recovery still being ended and for the removals of
+# recovery directories still running.
 EXIT_SECONDS = 2
 # Seconds reserved before a deadline to kill and reap a recovery child.
 REAP_SECONDS = 0.25
@@ -529,8 +529,9 @@ def _read(fd, deadline, ended=None):
                 return b"".join(chunks)
 
 
-# Threads still removing a recovery's directory: a reviewer that exits waits for them, EXIT_SECONDS in all.
-_REMOVING = set()
+# Threads a reviewer that exits waits for, EXIT_SECONDS in all: a lane still ending its recovery, and the
+# removals of recovery directories still running.
+_FINISHING = set()
 
 
 def _remove_later(scratch, group):
@@ -540,29 +541,33 @@ def _remove_later(scratch, group):
         try:
             _remove_after_group(scratch, group)
         finally:
-            _REMOVING.discard(threading.current_thread())
+            _FINISHING.discard(threading.current_thread())
 
     thread = threading.Thread(target=remove, name="scanner-recovery-removal", daemon=True)
-    _REMOVING.add(thread)
+    _FINISHING.add(thread)
     try:
         thread.start()
     except RuntimeError:
-        # No thread to be had: removed here, after the kill. The caller is the recovery lane, not the
-        # reviewer's own thread.
-        _REMOVING.discard(thread)
-        shutil.rmtree(scratch, ignore_errors=True)
+        # No thread to be had, as when the reviewer is exiting: removed here, after the kill. The caller
+        # is the recovery lane, not the reviewer's own thread.
+        _FINISHING.discard(thread)
+        _remove_after_group(scratch, group)
 
 
-def _await_removals():
-    """At exit: the removals still running get EXIT_SECONDS in all to finish. The threads are daemons,
-    so one that is stuck (its group will not die, or the file system hangs) cannot hold the exit longer."""
+def _await_finishing():
+    """At exit: a lane still ending its recovery and the removals still running get EXIT_SECONDS in all.
+    The threads are daemons, so one that is stuck (a group that will not die, a file system that hangs)
+    cannot hold the exit longer."""
     end = time.monotonic() + EXIT_SECONDS
-    for thread in list(_REMOVING):
-        with contextlib.suppress(RuntimeError):  # Not started yet.
-            thread.join(max(0, end - time.monotonic()))
+    # Looked at again after each wait: a lane that ends its recovery hands its directory to a removal.
+    while (threads := list(_FINISHING)) and (remaining := end - time.monotonic()) > 0:
+        try:
+            threads[0].join(remaining)
+        except RuntimeError:
+            time.sleep(min(remaining, 0.01))  # Not started yet.
 
 
-atexit.register(_await_removals)
+atexit.register(_await_finishing)
 
 
 def bounded(work, args, deadline, ended=None):
@@ -623,73 +628,88 @@ def bounded(work, args, deadline, ended=None):
 class _Lane:
     """The recoveries of one comparison, beside its base scans.
 
-    One background thread runs them in the order they were found, each in a child process of its own
-    (see bounded), one at a time. The reviewer's own thread hands a recovery over and goes on with its
-    base scans; when those are done it waits for the lane, until the deadline at most. It runs no step
-    of a recovery, so no recovery can take time from a base scan or hold the review past the deadline,
-    and a recovery waits for no base scan, only for the recoveries found before it.
+    One background thread runs them in the order they are handed over, each in a child process of its
+    own (see bounded), one at a time: a recovery, once started, is never ended to make room for another.
+    The reviewer's own thread hands a recovery over and goes on with its base scans; when those are done
+    it takes the results as they come, until the deadline at most. It runs no step of a recovery, so no
+    recovery can take time from a base scan or hold the review past the deadline, and a recovery waits
+    for no base scan, only for the recoveries handed over before it. Base scans and recoveries all scan
+    offline: neither changes the advisory archive the other reads.
 
-    A recovery of both revisions has RECOVERY_SECONDS. One that scans the head alone, for a base scan
-    already made, may run until the deadline, but gives way once it has had RECOVERY_SECONDS and
-    another recovery waits.
+    A recovery of both revisions, for a head without a profile, has RECOVERY_SECONDS. One that scans the
+    head alone, for a base scan already made, may run until the deadline. The first kind is handed over
+    before any base scan starts (see _base_scans) and so runs first.
     """
 
     def __init__(self, deadline):
         self.deadline = deadline
         self.state = threading.Condition()
         self.waiting, self.done = deque(), []
-        self.closed = self.stopped = False
+        self.closed = self.stopped = self.ended = False
         self.failure = self.thread = None
 
     def add(self, job, args):
-        """Hand a recovery over: recover(*args), whose result results() returns with job."""
+        """Hand a recovery over: recover(*args), whose result results() yields with job."""
         if self.deadline - time.monotonic() <= 0:
             return
         with self.state:
             self.waiting.append((job, args))
-            self.state.notify()
+            self.state.notify_all()
         if self.thread is None:
             thread = threading.Thread(target=self._run, name="scanner-recoveries", daemon=True)
+            # A reviewer that exits waits for the lane to end its recovery and hand its directory on.
+            _FINISHING.add(thread)
             try:
                 thread.start()
             except RuntimeError:
+                _FINISHING.discard(thread)
                 return  # No thread to be had: the baselines stay unavailable.
             self.thread = thread
 
     def _run(self):
-        while True:
-            with self.state:
-                while not (self.waiting or self.closed or self.stopped):
-                    self.state.wait()
-                if self.stopped or not self.waiting:
-                    return
-                job, args = self.waiting.popleft()
-            started = time.monotonic()
-            # The last argument is the profile of a base scan already made, if there is one.
-            limit = self.deadline if args[-1] else min(self.deadline, started + RECOVERY_SECONDS)
-            try:
-                result = bounded(recover, args, limit, lambda: self.stopped or (
-                    bool(self.waiting) and time.monotonic() - started >= RECOVERY_SECONDS))
-            except Exception as error:
-                # A defect, not a recovery that failed: raised in the reviewer's thread by results().
+        try:
+            while True:
                 with self.state:
-                    self.failure = error
-                return
+                    while not (self.waiting or self.closed or self.stopped):
+                        self.state.wait()
+                    if self.stopped or not self.waiting:
+                        return
+                    job, args = self.waiting.popleft()
+                # The last argument is the profile of a base scan already made, if there is one.
+                limit = self.deadline if args[-1] else min(self.deadline, time.monotonic() + RECOVERY_SECONDS)
+                result = bounded(recover, args, limit, lambda: self.stopped)
+                with self.state:
+                    self.done.append((job, result))
+                    self.state.notify_all()
+        except Exception as error:
+            # A defect, not a recovery that failed: raised in the reviewer's thread by results().
             with self.state:
-                self.done.append((job, result))
+                self.failure = error
+        finally:
+            _FINISHING.discard(threading.current_thread())
+            with self.state:
+                self.ended = True
+                self.state.notify_all()
 
     def results(self):
-        """The base scans are done: wait for the recoveries, until the deadline at most, and return
-        each finished one's job and result."""
+        """The base scans are done: yield each recovery's job and result as it finishes, until none is
+        left or the deadline has come."""
         with self.state:
             self.closed = True
-            self.state.notify()
-        if self.thread is not None:
-            self.thread.join(max(0, self.deadline - time.monotonic()))
-        with self.state:
-            if self.failure is not None:
-                raise self.failure
-            return list(self.done)
+            self.state.notify_all()
+        taken = 0
+        while True:
+            with self.state:
+                while (taken == len(self.done) and self.thread is not None and not self.ended
+                       and (remaining := self.deadline - time.monotonic()) > 0):
+                    self.state.wait(remaining)
+                if self.failure is not None:
+                    raise self.failure
+                fresh = self.done[taken:]
+                taken += len(fresh)
+            if not fresh:
+                return
+            yield from fresh
 
     def stop(self):
         """Start no further recovery and end the one that runs. Waits for that only while the deadline
@@ -697,7 +717,7 @@ class _Lane:
         reviewer is gone."""
         with self.state:
             self.stopped = True
-            self.state.notify()
+            self.state.notify_all()
         if self.thread is not None:
             self.thread.join(max(0, min(STOP_SECONDS, self.deadline - time.monotonic())))
 
@@ -715,31 +735,33 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
     lane = _Lane(deadline)
     try:
         _base_scans(checks, files, head_root, base_root, base, cache, deadline, head, lane)
-        recovered = lane.results()
+        for (tool, file, check, base_scan), result in lane.results():
+            # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
+            if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
+                                  - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
+                continue
+            # Reuse the saved base scan only for the very snapshot the rescan read.
+            if result["baseline"] is None and base_scan and base_scan["profile"] == result["profile"]:
+                baseline = base_scan["findings"]
+            else:
+                baseline = result["baseline"]
+            if baseline is None:
+                continue
+            check["findings"], check["profile"] = result["findings"], result["profile"]
+            label(tool, file, check, baseline)
     finally:
         # However the comparison ends: an interrupt leaves no recovery running.
         lane.stop()
-    for (tool, file, check, base_scan), result in recovered:
-        # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
-        if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
-                              - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
-            continue
-        # Reuse the saved base scan only for the very snapshot the rescan read.
-        if result["baseline"] is None and base_scan and base_scan["profile"] == result["profile"]:
-            baseline = base_scan["findings"]
-        else:
-            baseline = result["baseline"]
-        if baseline is None:
-            continue
-        check["findings"], check["profile"] = result["findings"], result["profile"]
-        label(tool, file, check, baseline)
 
 
 def _base_scans(checks, files, head_root, base_root, base, cache, deadline, head, lane):
     """The reviewer's own pass: classify each check, scan the base of each profiled one, and hand every
     recovery to the lane without waiting for it."""
     files = {file.path: file for file in files}
-    for (tool, path), check in sorted(checks.items()):
+    # Local heads without a profile first: no base scan is needed to know they must be recovered, so their
+    # recoveries, the ones of both revisions, are handed over before any base scan starts.
+    for (tool, path), check in sorted(checks.items(), key=lambda item: (
+            item[1]["source"] != "local" or bool(item[1].get("profile")), item[0])):
         if check["state"] != "complete" or not check["findings"]:
             continue
         check["comparison"] = "unavailable"
@@ -773,7 +795,8 @@ def _base_scans(checks, files, head_root, base_root, base, cache, deadline, head
             baseline = []
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
             if not check.get("profile"):
-                # No base scan can match it: both revisions are recovered beside the scans that follow.
+                # No base scan can match it: both revisions are recovered beside the base scans that follow,
+                # which read the advisory archive offline as the recovery does.
                 # Only small arguments go over: paths, revisions and, below, the base scan's profile.
                 if head:
                     lane.add((tool, file, check, None), (head_root, head, root, base, tool, path, old_path, cache, None))

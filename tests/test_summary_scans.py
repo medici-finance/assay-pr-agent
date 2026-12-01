@@ -1450,33 +1450,89 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual((order, max(most)), (["p0/requirements.txt", "p1/requirements.txt", "p2/requirements.txt"], 1))
         self.assertEqual({check["comparison"] for check in checks.values()}, {"complete"})
 
-    def test_a_recovery_gives_way_only_to_one_that_waits(self):
+    def test_a_running_recovery_is_never_ended_to_make_room(self):
+        # Fails when a recovery is ended for one that waits: its work is lost though the budget had room.
         checks, files, base_scan = self._moved(2)
-        seen = {}
+        told = []
 
         def recovery(work, args, limit, ended=None):
-            started = time.monotonic()
-            # Runs for two seconds unless it is told to end.
-            while time.monotonic() - started < 2 and not ended():
-                time.sleep(0.01)
-            seen[args[5]] = (limit, time.monotonic() - started)
-            return None if ended() else {"findings": checks["osv-scanner", args[5]]["findings"],
-                                         "profile": "snapshot2", "baseline": None}
+            time.sleep(0.6)  # Longer than a recovery of both revisions may take, here.
+            told.append(ended())
+            return {"findings": checks["osv-scanner", args[5]]["findings"], "profile": "snapshot2", "baseline": None}
 
         deadline = time.monotonic() + 60
-        with patch.object(scanners, "RECOVERY_SECONDS", 0.5), \
+        with patch.object(scanners, "RECOVERY_SECONDS", 0.2), \
                 patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
-                patch.object(scanners, "bounded", side_effect=recovery), \
+                patch.object(scanners, "bounded", side_effect=recovery) as run, \
                 patch.object(scanners, "local", return_value=base_scan):
             scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, deadline, head=self.head)
-        first, second = seen["p0/requirements.txt"], seen["p1/requirements.txt"]
-        # With the base scan made, either may run until the deadline.
-        self.assertEqual((first[0], second[0]), (deadline, deadline))
-        # The first gave way to the second once it had had its time; the second, with none waiting, ran on.
-        self.assertGreaterEqual(first[1], 0.5)
-        self.assertLess(first[1], 1.5)
-        self.assertGreaterEqual(second[1], 2)
-        self.assertEqual([checks["osv-scanner", path]["comparison"] for path in sorted(seen)], ["unavailable", "complete"])
+        self.assertEqual(told, [False, False])
+        # With the base scan made, each may run until the deadline.
+        self.assertEqual([call.args[2] for call in run.call_args_list], [deadline, deadline])
+        self.assertEqual({check["comparison"] for check in checks.values()}, {"complete"})
+
+    def test_a_head_without_a_profile_is_handed_over_before_any_base_scan(self):
+        # Fails when it is handed over only at its turn: it sorts last here, behind a base scan.
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        profiled = dict(scanners.completed("hadolint", DOCKER, "local", [dict(advisory)]), profile="snapshot")
+        _, unprofiled = self._unprofiled()
+        files = [self._lockfile(), source.File(DOCKER, "@@ -1 +1 @@\n-a\n+b\n", "modified")]
+        recovering, seen = threading.Event(), []
+
+        def recovery(work, args, limit, ended=None):
+            recovering.set()
+
+        def base_scan(*args, **options):
+            seen.append(recovering.wait(10))  # The recovery is under way while the first base scan runs.
+            return dict(scanners.completed("hadolint", DOCKER, "local", []), profile="snapshot")
+
+        with patch.object(scanners, "bounded", side_effect=recovery), patch.object(scanners, "local", side_effect=base_scan):
+            scanners.compare_base({("hadolint", DOCKER): profiled, ("osv-scanner", LOCK): unprofiled}, files,
+                                  self.root, self.root, self.head, self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual(seen, [True])
+        self.assertEqual(profiled["comparison"], "complete")
+
+    def test_recoveries_of_both_revisions_run_before_head_only_ones(self):
+        # A slow head-only recovery, which may run until the deadline, never stands before a short one.
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        moved = dict(scanners.completed("osv-scanner", "a/requirements.txt", "local", [dict(advisory)]),
+                     profile="snapshot1")
+        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
+        base_scan = dict(scanners.completed("osv-scanner", "a/requirements.txt", "local", []), profile="snapshot2")
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in ("a/requirements.txt", LOCK)]
+        with patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "local", return_value=base_scan), \
+                patch.object(scanners, "bounded", return_value=None) as run:
+            scanners.compare_base({("osv-scanner", "a/requirements.txt"): moved, ("osv-scanner", LOCK): unprofiled},
+                                  files, self.root, self.root, self.head, self.root, time.monotonic() + 60,
+                                  head=self.head)
+        self.assertEqual([call.args[1][5] for call in run.call_args_list], [LOCK, "a/requirements.txt"])
+
+    def test_a_finished_recovery_is_applied_while_another_still_runs(self):
+        # Fails when results wait for the whole lane: the first is then applied only at the deadline.
+        checks, files, base_scan = self._moved(2)
+        labelled, real = [], scanners.label
+
+        def recovery(work, args, limit, ended=None):
+            if args[5] == "p0/requirements.txt":
+                return {"findings": checks["osv-scanner", args[5]]["findings"], "profile": "snapshot2", "baseline": None}
+            return stalled(work, args, limit, ended)
+
+        def label(tool, file, check, baseline):
+            labelled.append(time.monotonic())
+            return real(tool, file, check, baseline)
+
+        started = time.monotonic()
+        with patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "bounded", side_effect=recovery), \
+                patch.object(scanners, "label", side_effect=label), \
+                patch.object(scanners, "local", return_value=base_scan):
+            scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, started + 4, head=self.head)
+        self.assertLessEqual(time.monotonic(), started + 4)
+        self.assertEqual(len(labelled), 1)
+        self.assertLess(labelled[0] - started, 2)
+        self.assertEqual([checks["osv-scanner", "p%d/requirements.txt" % n]["comparison"] for n in range(2)],
+                         ["complete", "unavailable"])
 
     def test_a_recovery_of_both_revisions_has_its_own_bounded_time(self):
         _, unprofiled = self._unprofiled()
@@ -1623,28 +1679,50 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         release = threading.Event()
         self.addCleanup(release.set)
         with patch.object(scanners, "_remove_after_group", side_effect=lambda *args: release.wait(60)), \
-                patch.object(scanners, "EXIT_SECONDS", 0.3):
-            before = set(scanners._REMOVING)
-            scanners._remove_later(str(self.root / "review-recovery-none"), 2 ** 22 + 12345)
-            scanners._remove_later(str(self.root / "review-recovery-none"), 2 ** 22 + 12346)
-            self.assertEqual(len(scanners._REMOVING - before), 2)
+                patch.object(scanners, "EXIT_SECONDS", 1):
+            before = set(scanners._FINISHING)
+            for group in range(3):
+                scanners._remove_later(str(self.root / "review-recovery-none"), 2 ** 22 + 12345 + group)
+            self.assertEqual(len(scanners._FINISHING - before), 3)
             started = time.monotonic()
-            scanners._await_removals()
+            scanners._await_finishing()
             waited = time.monotonic() - started
             release.set()
-            self.assertTrue(eventually(lambda: not scanners._REMOVING - before))
-        # In all, not for each.
-        self.assertGreaterEqual(waited, 0.3)
-        self.assertLess(waited, 0.6 + 2)
+            self.assertTrue(eventually(lambda: not scanners._FINISHING - before))
+        # One second in all, not for each of the three.
+        self.assertGreaterEqual(waited, 1)
+        self.assertLess(waited, 2)
+
+    def test_a_reviewer_that_exits_waits_for_a_lane_still_ending_its_recovery(self):
+        # Fails when exit waits only for removals already handed over: here the comparison was abandoned
+        # and the lane has killed its recovery, but is still reaping it when the reviewer exits.
+        reviewer, marker = self._reviewer(
+            "real = scanners._reap_group\n"
+            "def slow(group, deadline):\n"
+            "    time.sleep(1.5)\n"
+            "    real(group, deadline)\n"
+            "scanners._reap_group = slow\n"
+            "scanners.recover = t.recover_with_slow_scan\n"
+            "lane = scanners._Lane(time.monotonic() + 120)\n"
+            "lane.add(None, (*work[1], None))\n"
+            "t.eventually(marker.with_suffix('.grandchild').exists, 60)\n"
+            "lane.stopped = True  # As stop() does, without its wait.\n"
+            "time.sleep(0.5)  # The lane has killed the recovery by now and is reaping it.\n")
+        self.assertEqual(reviewer.wait(90), 0)
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        self.addCleanup(lambda: not_running(grandchild) or os.kill(grandchild, 9))
+        self.assertTrue(eventually(lambda: not_running(grandchild)), "the scanner outlived the reviewer")
+        scratch = Path(marker.with_suffix(".tmp-root").read_text())
+        self.assertFalse(scratch.exists(), "the reviewer exited before the lane handed the directory on")
 
     def test_a_removal_with_no_thread_to_run_on_is_done_at_once(self):
         scratch = self.root / "review-recovery-left"
         scratch.mkdir()
-        before = set(scanners._REMOVING)
+        before = set(scanners._FINISHING)
         with patch.object(scanners.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
             scanners._remove_later(str(scratch), 2 ** 22 + 12345)
         self.assertFalse(scratch.exists())
-        self.assertFalse(scanners._REMOVING - before)
+        self.assertFalse(scanners._FINISHING - before)
 
     def test_a_reviewer_that_exits_beside_a_recovery_leaves_nothing_running(self):
         # A reviewer that exits normally while a recovery still runs: multiprocessing ends the child with
