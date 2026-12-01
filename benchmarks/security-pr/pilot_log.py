@@ -18,9 +18,34 @@ def read(path):
 
 def totals(receipts):
     usage = [r["usage"] for r in receipts if isinstance(r.get("usage"), dict)]
+    counts = {key: [u[key] for u in usage if type(u.get(key)) is int] for key in TOKEN_KEYS}
     return dict(receipts=len(receipts), metered=len(usage),
+                token_field_coverage={key: len(values) for key, values in counts.items()},
                 calls=sum(r.get("calls", 1) for r in receipts),
-                **{k: sum(u[k] for u in usage if k in u) for k in TOKEN_KEYS})
+                **{key: sum(values) if values else None for key, values in counts.items()})
+
+
+def validate_judge(verdict, matched, reports):
+    if (verdict.get("eval_model") != "gpt-6.2-sol" or verdict.get("eval_backend") != "codex-chatgpt-sol62-v1"
+            or verdict.get("reasoning_effort") != "high" or verdict.get("prompt_version") != "criteria-first-v1"):
+        raise ValueError("unexpected judge configuration")
+    if any(r.get("model") != "gpt-6.2-sol" or r.get("effort") != "high" or r.get("role") != "judge"
+           for r in matched):
+        raise ValueError("unexpected judge receipt")
+    if reports and not any(r.get("completed") and (r.get("usage") or {}).get("output_tokens", 0) > 0 for r in matched):
+        raise ValueError("missing completed Sol judge receipt")
+    if not reports and (matched or verdict.get("verification_method") != "empty-output"):
+        raise ValueError("invalid empty judgment")
+
+
+def reviewer_receipt(run, record, judged):
+    out = run / record["output_dir"]
+    path = out / "assay-usage.json"
+    if path.is_file():
+        return out, read(path)
+    if judged:
+        raise ValueError("missing receipt for a judged assignment")
+    return out, {}
 
 
 def write_csv(path, rows):
@@ -53,21 +78,23 @@ def main():
     assignments, receipts = [], []
     for task in official:
         record = records[task["task_id"]]
-        out = Path(record["output_dir"])
-        meter = read(out / "assay-usage.json")
-        receipts.append(meter)
+        out, meter = reviewer_receipt(run, record, task["judged"])
+        if meter:
+            receipts.append(meter)
         usage = meter.get("usage") or {}
         prompt = out / "judge_logs/bench_eval_verifier_prompt.txt"
         judged = []
         if prompt.exists():
             digest = hashlib.sha256(prompt.read_bytes()).hexdigest()
             judged = [m for m in judge_files if m["prompt_sha256"] == digest]
+        if task["judged"]:
+            validate_judge(judge["evals"][task["task_id"]], judged, task["reports"])
         assignments.append(dict(instance=record["opaque_id"], family=task["project"], arm=task["task_type"],
-                                status=record["status"], reviewer_status=meter["status"], judged=task["judged"],
+                                status=record["status"], reviewer_status=meter.get("status", "missing-receipt"), judged=task["judged"],
                                 target_hit=task["detected"], findings=meter.get("findings", 0),
                                 files=meter.get("changed_files"), omitted=meter.get("omitted_files"),
                                 reviewable=meter.get("reviewable"), estimated_input=meter.get("estimated_input"),
-                                calls=meter["calls"], **{k: usage.get(k) for k in TOKEN_KEYS},
+                                calls=meter.get("calls"), **{k: usage.get(k) for k in TOKEN_KEYS},
                                 judge_calls=len(judged), judge_input=sum((m["usage"] or {}).get("input_tokens", 0) for m in judged),
                                 judge_output=sum((m["usage"] or {}).get("output_tokens", 0) for m in judged)))
     if sum(r["judge_calls"] for r in assignments) != len(judge_files):
@@ -86,7 +113,7 @@ def main():
         prior_records = [read(p) for p in args.prior_run.glob("*/record.json")]
         report["excluded_setup_outcomes"] = dict(Counter(r["status"] for r in prior_records))
         report["excluded_setup_records_without_receipt"] = sum(
-            not (Path(r["output_dir"]) / "assay-usage.json").exists() for r in prior_records)
+            not (args.prior_run / r["output_dir"] / "assay-usage.json").exists() for r in prior_records)
     args.out.mkdir(exist_ok=True, parents=True)
     (args.out / "summary.json").write_text(json.dumps(report, indent=2) + "\n")
     write_csv(args.out / "assignments.csv", assignments)

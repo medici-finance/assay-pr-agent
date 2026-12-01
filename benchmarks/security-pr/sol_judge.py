@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import tempfile
 import time
@@ -16,7 +17,7 @@ MODEL = "gpt-6.2-sol"
 PILOT_SHA = "1261702185d7a1a197f1ea82856fc6c9db575b4f73f38018ba5940faec8a1db4"
 
 
-def main():
+def main(login_dir):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--roster", type=Path, required=True)
@@ -31,6 +32,11 @@ def main():
     receipts.mkdir(exist_ok=True)
     env = {k: os.environ[k] for k in ("HOME", "CODEX_HOME", "PATH", "LANG", "LC_ALL", "TMPDIR",
                                        "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY") if k in os.environ}
+    if explicit := os.environ.get("SECPRBENCH_CODEX_AUTH_FILE"):
+        private_copy = Path(login_dir) / "auth.json"
+        shutil.copyfile(Path(explicit).expanduser(), private_copy)
+        private_copy.chmod(0o600)
+        env["CODEX_HOME"] = login_dir
     status = subprocess.run(["codex", "login", "status"], env=env, capture_output=True, timeout=20)
     if status.returncode or b"logged in using chatgpt" not in (status.stdout + status.stderr).lower():
         parser.error("Sol judge requires ChatGPT subscription login")
@@ -77,4 +83,5 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    with tempfile.TemporaryDirectory(prefix="assay-judge-login-") as login_dir:
+        main(login_dir)

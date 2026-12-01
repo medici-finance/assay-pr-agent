@@ -48,6 +48,12 @@
   "reviewer": {
     "receipts": 28,
     "metered": 27,
+    "token_field_coverage": {
+      "input_tokens": 27,
+      "cached_input_tokens": 27,
+      "output_tokens": 27,
+      "reasoning_output_tokens": 27
+    },
     "calls": 27,
     "input_tokens": 424851,
     "cached_input_tokens": 135424,
@@ -57,6 +63,12 @@
   "judge": {
     "receipts": 20,
     "metered": 20,
+    "token_field_coverage": {
+      "input_tokens": 20,
+      "cached_input_tokens": 20,
+      "output_tokens": 20,
+      "reasoning_output_tokens": 20
+    },
     "calls": 20,
     "input_tokens": 336145,
     "cached_input_tokens": 54656,
@@ -68,6 +80,12 @@
   "excluded_setup_attempt": {
     "receipts": 8,
     "metered": 8,
+    "token_field_coverage": {
+      "input_tokens": 8,
+      "cached_input_tokens": 8,
+      "output_tokens": 8,
+      "reasoning_output_tokens": 8
+    },
     "calls": 8,
     "input_tokens": 118670,
     "cached_input_tokens": 67712,

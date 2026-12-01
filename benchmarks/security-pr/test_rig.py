@@ -105,7 +105,7 @@ else:
         self.assertEqual(self.invoke([ROW]).returncode, 0)
         hit = json.loads(self.out.read_bytes())["predictions"][0]
         extra = dict(hit, title="Unrelated claim")
-        self.out.write_text(json.dumps({"predictions": [hit, extra]}))
+        self.out.write_text(json.dumps({"predictions": [hit, extra, extra]}))
         tasks = [dict(project="fixture", task_id=str(i)) for i in range(2)]
         records = [dict(tasks[0], status="succeeded", output_dir="out",
                         findings_sha256=hashlib.sha256(self.out.read_bytes()).hexdigest()),

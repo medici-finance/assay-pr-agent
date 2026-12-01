@@ -21,10 +21,13 @@ The following commands consume subscription usage. Both roles require the model 
 python3 "$run/status.py"
 ```
 
-For a two-tier smoke, pass `0` to `run.py` and `--first` after the run directory to the matcher. Run `status.py` to see the paired denominator. Successful cases and matching judgments are checkpointed. Use a new run directory for an independent replicate. Differences in model outputs and CLI versions can change live results.
+For a two-tier smoke, pass `0` to `run.py` and `--first` after the run directory to the matcher. Run `status.py` to see the paired denominator. Successful cases and matching judgments are checkpointed. Within a PR the historical matcher retains earlier batches in the conversation, so its input can grow with the number of comparisons. The judge runs sequentially and records each returned turn’s usage under `judge-attempts/` before validating the mapping. Use a new run directory for an independent replicate. Differences in model outputs and CLI versions can change live results.
 
 ## Recorded results
 
 [Full Regular/Max report](results/results.md) · [Structured results](results/results.json) · [438 assignment receipts and per-severity counts](results/assignments.csv). Grounded precision counts matches to positive references among findings matched to a reviewed reference. Grounded recall counts positive reference defects covered. Unmatched predictions are recorded separately. Actual input includes the cached portion.
 
 [Frontier comparison snapshot](results/cost-quality.md) and [upstream PR-Agent comparison snapshot](results/comparison.md) capture separate ongoing trials at their recorded timestamps and denominators. They are historical comparisons; this entry point runs the completed Regular/Max baseline. [Cross-experiment ledgers](../run-ledger/README.md)
+
+
+After preparation, `python3 benchmarks/reviewbench-219/check_matcher.py "$run"` verifies cache reuse and failed-attempt metering with a stub judge. `python3 -m unittest discover -s benchmarks/reviewbench-219` runs the offline regression tests.

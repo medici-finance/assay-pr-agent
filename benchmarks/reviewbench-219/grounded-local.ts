@@ -30,6 +30,9 @@ async function ask(prompt:string):Promise<any> {
     child.stdin.end(prompt);
   });
   const result=JSON.parse(response);
+  save(path.join(root, "judge-attempts", crypto.randomUUID()+".json"), {
+    fingerprint, model: "gpt-6.2-sol", usage: result.usage
+  });
   return { ...result, cache };
 }
 async function grade(tier:string,key:string) {
@@ -84,7 +87,9 @@ for(;;){
     await pause(10000);
     continue;
   }
-  for(let i=0;i<ready.length;i+=3){
-    await Promise.all(ready.slice(i,i+3).map(async t=>{await grade(t.tier,t.key);console.log("Scored",t.tier,t.key);}));
+  // Serialize grading so two equivalent prompts share the accepted answer and receipt.
+  for (const t of ready) {
+    await grade(t.tier, t.key);
+    console.log("Scored", t.tier, t.key);
   }
 }

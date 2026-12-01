@@ -32,8 +32,8 @@ def score(run, register):
             raw = path.read_bytes()
             if hashlib.sha256(raw).hexdigest() != record["findings_sha256"]:
                 raise ValueError("prediction has changed since the run")
-            for p in json.loads(raw)["predictions"]:
-                verdict = label["verdicts"][digest(p)]  # Missing labels must fail.
+            for prediction_id in {digest(p) for p in json.loads(raw)["predictions"]}:
+                verdict = label["verdicts"][prediction_id]  # Missing labels must fail.
                 if verdict is None:
                     fp += 1
                 elif verdict not in refs:

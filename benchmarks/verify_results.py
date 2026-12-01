@@ -2,6 +2,7 @@
 import csv
 import json
 import math
+from statistics import mean
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent
@@ -45,6 +46,13 @@ def regular():
             f1 = 2 * p * r / (p + r) if p + r else 0
             for key, value in (("precision", p), ("recall", r), ("f1", f1)):
                 verify(value, scores["micro"][key], f"{tier}/{severity}/{key}")
+            macro_p = mean(int(row[f"{severity}_matchedTP"]) / int(row[f"{severity}_matched"])
+                           for row in selected if int(row[f"{severity}_matched"]))
+            macro_r = mean(int(row[f"{severity}_coveredTP"]) / int(row[f"{severity}_goldenTP"])
+                           for row in selected if int(row[f"{severity}_goldenTP"]))
+            macro_f1 = 2 * macro_p * macro_r / (macro_p + macro_r) if macro_p + macro_r else 0
+            for key, value in (("precision", macro_p), ("recall", macro_r), ("f1", macro_f1)):
+                verify(value, scores["macro"][key], f"{tier}/{severity}/macro/{key}")
         print(f"{tier}: 219 PRs, {published['grounded']['all']['micro']['f1']:.2%} grounded F1")
     if cohorts[0] != cohorts[1] or len(records) != 438:
         raise ValueError("Regular and Max must cover the same cases")
@@ -56,7 +64,7 @@ def security():
     summary = json.loads((path / "summary.json").read_bytes())
     ledger, = rows(path / "ledger.csv")
     positives = [r for r in records if r["arm"] == "buggy"]
-    if len(records) != 28 or len({r["instance"] for r in records}) != 28 or len(positives) != 14:
+    if len(records) != 28 or len({r["instance"] for r in records}) != 28 or len(positives) != 14 or sum(r["arm"] == "benign" for r in records) != 14:
         raise ValueError("unexpected security cohort")
     hits = sum(r["target_hit"] == "True" for r in positives)
     findings = total(records, "findings")
