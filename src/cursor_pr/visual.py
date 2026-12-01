@@ -26,11 +26,13 @@ composer.lock Package.resolved Podfile.lock flake.lock pubspec.lock mix.lock gra
 packages.lock.json yarn.lock bun.lock bun.lockb pnpm-lock.yaml package-lock.json npm-shrinkwrap.json
 deno.lock stack.yaml.lock renv.lock cabal.project.freeze""".split()
 
-# Extensions of hand-written code, in any case. No name rule may hide or reclassify one of these.
+# Extensions of hand-written code, in any case. No name rule may hide or reclassify one of these:
+# category() gives a file with one only a kind that is code (CODE), whatever its name or directory.
 SOURCE_EXTENSIONS = """py pyi pyx go rs js mjs cjs jsx ts tsx mts cts rb kt kts java scala groovy swift m mm
 c h cc cpp cxx hpp hh hxx cs fs vb php pl pm lua sh bash zsh ps1 r jl ex exs erl clj cljs dart elm hs ml
 nim zig sol vue svelte""".split()
 SOURCE = r"(?i:" + "|".join(SOURCE_EXTENSIONS) + r")"
+SOURCE_FILE = re.compile(r"\." + SOURCE + "$")
 
 
 # A project meta document such as README, LICENSE-MIT, LICENSE.Apache-2.0 or SECURITY.md. A source
@@ -56,8 +58,8 @@ CATEGORIES = (
     # content instead (see generated()): a name such as query_string.go or api.pb.go proves nothing.
     ("Generated", VENDORED, False),
     # A directory of fixtures holds data; hand-written code kept in one (Go's testdata packages,
-    # fixture factories) is still read.
-    ("Fixtures", r"(^|/)(fixtures?|testdata|test-data|__fixtures__|__snapshots__)/(?!.*\." + SOURCE + r"$)"
+    # fixture factories) is still read, as category() keeps every source file out of this kind.
+    ("Fixtures", r"(^|/)(fixtures?|testdata|test-data|__fixtures__|__snapshots__)/"
                  r"|\.(snap|shot|golden|fixture|har|pcapng?|pickle|pkl|npy|npz|parquet)$"
                  r"|\.(png|jpe?g|gif|webp|avif|bmp|ico|icns|svg|pdf|psd|ai|eps|woff2?|eot|ttf|otf|ttc"
                  r"|mp[34]|m4[av]|webm|wav|ogg|flac|aac|zip|gz|tgz|bz2|xz|7z|rar|tar|jar|war"
@@ -86,6 +88,10 @@ CATEGORIES = (
 # Every comment lists the kinds in this order: what to read, then tests, then everything else.
 DISPLAY = ("Logic", "Schema", "Tests", "Config & CI", "Docs", "Dependencies", "Generated", "Fixtures")
 READ = frozenset(label for label, _, read in CATEGORIES if read)
+# The kinds a source file may have: what its code is for (tests, migrations), or code a tool wrote
+# (vendored, or declared generated in its header). A doc/ or fixtures directory, or a name that starts
+# like Dockerfile or README, says nothing about a .py or .go file in it, so it stays Logic.
+CODE = frozenset(("Generated", "Tests", "Schema", "Logic"))
 # Counted in the map but never shown to the model: nothing in them is worth the budget.
 COUNTED_ONLY = frozenset(("Dependencies", "Generated", "Fixtures"))
 RULES = tuple((label, re.compile(pattern, re.I), read) for label, pattern, read in CATEGORIES)
@@ -197,7 +203,10 @@ def generated(path, patch="", status=""):
 
 
 def category(path, patch="", status=""):
+    code = SOURCE_FILE.search(path)
     for label, pattern, _ in RULES:
+        if code and label not in CODE:
+            continue
         if pattern.search(path) or label == "Generated" and generated(path, patch, status):
             return label
 
@@ -214,7 +223,7 @@ def narrated(path, patch="", status=""):
 
 def unknown_kind(f):
     """Whether a file is Logic only because no rule knows its name, and so is not known to be code."""
-    return category(f.path, f.patch, f.status) == "Logic" and not re.search(r"\." + SOURCE + "$", f.path)
+    return category(f.path, f.patch, f.status) == "Logic" and not SOURCE_FILE.search(f.path)
 
 
 def shows_hunks(f):
