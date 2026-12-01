@@ -328,7 +328,8 @@ print(json.dumps([dict(file=sys.argv[-1],code='DL3007',message='pin it',line=1)]
             archive.write_bytes(b"2026-01-01")
             old = scanners.scan_cache.profile("osv-scanner",db)
             self.assertTrue(old)
-            archive.write_bytes(b"2026-01-02")
+            # A different length changes the stat identity even where timestamps are coarse.
+            archive.write_bytes(b"2026-01-02 refreshed")
             self.assertNotEqual(old,scanners.scan_cache.profile("osv-scanner",db))
 
     def test_osv_refresh_never_reuses_an_offline_result(self):
