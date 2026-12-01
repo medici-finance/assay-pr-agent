@@ -34,7 +34,8 @@ def _stall(*args, **kwargs):
     process as a scanner would, and wait on it."""
     marker = Path(os.environ["RECOVERY_PID_FILE"])
     marker.with_suffix(".tmp-root").write_text(tempfile.gettempdir())
-    grandchild = subprocess.Popen(["sleep", "30"])
+    # Like a scanner, it keeps writing temporary files until it is killed.
+    grandchild = subprocess.Popen(["sh", "-c", 'while :; do : > "$TMPDIR/scan.$$.$RANDOM"; sleep 0.01; done'])
     marker.with_suffix(".grandchild").write_text(str(grandchild.pid))
     grandchild.wait()
 
@@ -54,10 +55,21 @@ def recover_with_slow_git_read(*args):
 
 def recover_with_slow_scan(*args):
     _note_child()
+    run = subprocess.run
+
+    def scanner_stalls(argv, *rest, **options):
+        # Only the scanner stalls; Git reads, which also use subprocess.run, go through.
+        return _stall() if argv[0] == "/bin/sh" else run(argv, *rest, **options)
+
     with patch.object(scanners.scan_cache, "executable", return_value="/bin/sh"), \
             patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
-            patch.object(scanners.subprocess, "run", side_effect=_stall):
+            patch.object(scanners.subprocess, "run", side_effect=scanner_stalls):
         return scanners.recover(*args)
+
+def recover_while_scratch_is_busy(*args):
+    # A removal inside the live session fails, as when a scanner keeps adding files while it runs.
+    with patch.object(scanners.shutil, "rmtree"):
+        return recover_with_slow_scan(*args)
 
 def recover_quickly(head_root, head, base_root, base, tool, path, old_path, cache, findings):
     _note_child()
@@ -1006,7 +1018,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), \
                 patch.object(scanners.os, "killpg"), \
                 patch.object(scanners.multiprocessing.context.SpawnProcess, "kill"):
-            self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
+            self.assertIsNone(scanners.bounded(recover_while_scratch_is_busy, (self.root, self.head, self.root, self.head,
                               "osv-scanner", LOCK, LOCK, self.root / "db", []), deadline))
         grandchild = int(marker.with_suffix(".grandchild").read_text())
         for _ in range(60):
@@ -1017,7 +1029,13 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             time.sleep(0.05)
         else:
             self.fail("the grandchild outlived the deadline")
-        self.assertFalse(Path(marker.with_suffix(".tmp-root").read_text()).exists())
+        scratch = Path(marker.with_suffix(".tmp-root").read_text())
+        for _ in range(60):
+            if not scratch.exists():
+                break
+            time.sleep(0.05)
+        else:
+            self.fail("the scratch directory outlived the recovery")
 
     def test_scanners_keep_temporary_files_in_the_scan_directory(self):
         binary = self.root / "bin" / "hadolint"

@@ -10,6 +10,7 @@ import re
 import shutil
 import signal
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -311,12 +312,20 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, findi
     return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
 
 
+# Waits for the recovery session to die, then removes its scratch directory.
+CLEANER = "import shutil, sys, time; time.sleep(1); shutil.rmtree(sys.argv[1], ignore_errors=True)"
+
+
 def _watchdog(parent, deadline, scratch):
     # The parent kills this session at the deadline. If the parent died first, or did not, the session
     # ends itself: nothing it started outlives the deadline or the reviewer.
     while os.getppid() == parent and time.monotonic() < deadline:
         time.sleep(0.1)
-    shutil.rmtree(scratch, ignore_errors=True)
+    # The scratch directory is removed after the session is dead, by a cleaner outside it: removed
+    # first, it could gain files from a scanner still writing there.
+    with contextlib.suppress(OSError):
+        subprocess.Popen([sys.executable, "-I", "-c", CLEANER, scratch], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
     os.killpg(0, signal.SIGKILL)
 
 
