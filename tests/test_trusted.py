@@ -285,19 +285,28 @@ class RecipeTests(unittest.TestCase):
         section = self.section("AGENTS.md", "## Trusted submitters")
         reads = re.findall(r"`(gh (?:pr|issue) view [^`]*)`", section)
         self.assertEqual(len(reads), 2)
+        # A file per item: loops that check items in parallel do not read each other's.
+        self.assertIn('`item="$(mktemp)"`', section)
         for read in reads:
             with self.subTest(read=read):
                 self.assertIn("--repo <owner/repo>", read)
-                self.assertTrue(read.endswith("> item.json"))
-        self.assertIn("digest item.json", section)
+                self.assertTrue(read.endswith('> "$item"'))
+        self.assertIn('digest "$item"', section)
+        # The comment read gives what the rule checks: the author's ID and type, and whether it was edited.
+        comments = re.search(r"`(gh api --paginate repos/<owner/repo>/issues/<N>/comments [^`]*)`", section)
+        for field in (".user.id", ".user.type", ".created_at", ".updated_at"):
+            self.assertIn(field, comments[1])
 
-    def test_the_kubernetes_recipe_reads_only_an_ignored_file(self):
-        section = self.section("README.md", "#### Trusted submitters")
-        sources = re.findall(r"--from-file=[\w.-]+=(\S+)", section)
-        self.assertEqual(sources, [".env"])
-        ignored = (ROOT / ".gitignore").read_text().splitlines()
-        for source in sources:
-            self.assertIn(source, ignored)
+    def test_the_kubernetes_recipe_stores_only_the_list_line_of_the_ignored_env(self):
+        recipe = "--from-literal=trusted.env=\"$(grep '^REVIEW_TRUSTED_SUBMITTERS=' .env)\""
+        for text in (self.section("README.md", "#### Trusted submitters"),
+                     (ROOT / "k8s" / "opt-in" / "trusted-submitters.yaml").read_text()):
+            with self.subTest(text=text[:40]):
+                self.assertNotIn("--from-file", text)
+                self.assertIn(recipe, text)
+        self.assertIn(".env", (ROOT / ".gitignore").read_text().splitlines())
+        # The line grep takes from a .env with other settings is one the reader accepts on its own.
+        self.assertEqual(trusted.dotenv_value("REVIEW_TRUSTED_SUBMITTERS=a:1@github.com"), "a:1@github.com")
 
 
 class ManualRequestTests(unittest.TestCase):
@@ -365,6 +374,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.calls = []
         self.failing = None
+        self.repository = "acme/api"
         self.answers = dict(user="100\n", comments=[], reviews=[], events=[], runs=[], edits=[])
         self.pull()
 
@@ -372,7 +382,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.answers["meta"] = dict(__typename="PullRequest", author=dict(__typename="User", login="stranger",
                                     databaseId=author), title="Fix the parser", body="It broke on “quotes”.",
                                     createdAt="2026-11-01T10:00:00Z", lastEditedAt=None,
-                                    headRefOid=HEAD, headRefName="feature",
+                                    headRefOid=HEAD, headRefName="feature", baseRefName="main",
                                     headRepository=dict(nameWithOwner="stranger/api")) | changes
 
     def issue(self, **changes):
@@ -393,7 +403,8 @@ class TrustedScriptTests(unittest.TestCase):
         if kind == "meta" and isinstance(answer, list):  # successive reads of a changing item
             answer = answer.pop(0) if len(answer) > 1 else answer[0]
         if kind == "meta":
-            text = json.dumps(dict(data=dict(repository=dict(issueOrPullRequest=answer))))
+            text = json.dumps(dict(data=dict(repository=dict(nameWithOwner=self.repository,
+                                                             issueOrPullRequest=answer))))
         elif isinstance(answer, str):
             text = answer
         else:
@@ -666,7 +677,7 @@ class TrustedScriptTests(unittest.TestCase):
         text = self.read(path)
         code, output = self.item()
         self.assertEqual(code, 0, output)
-        self.assertTrue(output.strip().endswith(f"act only on head {HEAD}; digest {text}"))
+        self.assertTrue(output.strip().endswith(f"act only on head {HEAD}; base main; digest {text}"))
         for options, code in (([], 0), (["--expect-head", HEAD, "--expect-digest", text], 0),
                               (["--expect-head", "d" * 40], 1), (["--expect-digest", "0" * 64], 1),
                               (["--expect-digest", text, "--expect-head", "d" * 40], 1)):
@@ -705,6 +716,16 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertIn("read the item again", output)
 
+    def test_the_base_repository_is_the_one_github_resolved(self):
+        # The address names a repository that was renamed; a fork now holds the old name.
+        self.pull(author=100, headRepository=dict(nameWithOwner="acme/api"))
+        self.repository = "acme-org/api"
+        self.assertEqual(self.item()[0], 1)
+        self.pull(author=100, headRepository=dict(nameWithOwner="acme-org/api"))
+        self.assertEqual(self.item()[0], 0)
+        self.repository = None
+        self.assertEqual(self.item()[0], 2)
+
     def test_an_edit_and_admission_while_the_item_is_being_checked_is_undecided(self):
         # The first read sees the old body. Before the comments are read, the author edits the body and a
         # trusted person admits the new text: the admission is newer than the change the first read saw.
@@ -721,6 +742,9 @@ class TrustedScriptTests(unittest.TestCase):
         first = dict(self.answers["meta"])
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
         self.answers["meta"] = [first, first | dict(headRefOid="d" * 40)]
+        self.assertEqual(self.item()[0], 2)
+        # Or retargeted between the reads.
+        self.answers["meta"] = [first, first | dict(baseRefName="release")]
         self.assertEqual(self.item()[0], 2)
         # Unchanged between the reads: accepted, and the item was read twice.
         self.answers["meta"] = [first, dict(first)]

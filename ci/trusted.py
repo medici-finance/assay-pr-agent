@@ -65,11 +65,12 @@ ADMIT = re.compile(r"/admit(?:[ \t]+([0-9a-f]{40}))?")
 AUTHOR = "author { __typename login ... on User { databaseId } ... on Bot { databaseId } }"
 META = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
+    nameWithOwner
     issueOrPullRequest(number: $number) {
       __typename
       ... on Issue { %(author)s title body createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
       ... on PullRequest {
-        %(author)s title body createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName headRepository { nameWithOwner }
+        %(author)s title body createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName baseRefName headRepository { nameWithOwner }
       }
     }
   }
@@ -190,12 +191,14 @@ def meta(owner, name, number):
     output = gh(["api", "graphql", "-f", f"query={META}", "-f", f"owner={owner}", "-f", f"name={name}",
                  "-F", f"number={number}"], "the item")
     try:
-        node = json.loads(output)["data"]["repository"]["issueOrPullRequest"]
+        repository = json.loads(output)["data"]["repository"]
+        node = repository["issueOrPullRequest"]
     except (ValueError, KeyError, TypeError):
         raise Undecided("gh returned an answer this script does not recognise") from None
     if not isinstance(node, dict):
         raise Undecided("no issue or pull request has that number")
-    return node
+    # The repository GitHub resolved, which a renamed or moved repository's old address does not name.
+    return node | {"repository": repository.get("nameWithOwner")}
 
 
 def events(owner, name, number, pull):
@@ -295,7 +298,10 @@ def decide(entries, address):
     # A trusted author vouches for a branch in the base repository or in their own fork. A branch in
     # someone else's fork can be pushed to by its owner, so it needs an admission like any other item.
     source = (node.get("headRepository") or {}).get("nameWithOwner") or ""
-    own = not pull or source.lower() == repo.lower() or source.split("/")[0].lower() == login.lower()
+    base_repository = (node.get("repository") or "").lower()
+    if not base_repository:
+        raise Undecided("GitHub did not name the repository")
+    own = not pull or source.lower() == base_repository or source.split("/")[0].lower() == login.lower()
     timeline = events(owner, name, number, pull)
     history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
     if account_id(author) in ids and own and not edited_by_others(node, timeline, ids, history):
@@ -332,8 +338,8 @@ def decide(entries, address):
 
 
 # What must not change between the first read of an item and the read after its admission evidence.
-SNAPSHOT = ("__typename", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "headRepository",
-            "author")
+SNAPSHOT = ("repository", "__typename", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "baseRefName",
+            "headRepository", "author")
 
 
 def digest(title, body):
@@ -360,7 +366,8 @@ def item(entries, address, expect_head=None, expect_digest=None):
         return False, f"{address}: the head is not {expect_head}, which you read; read the item again"
     if expect_digest is not None and expect_digest != text:
         return False, f"{address}: the title or body is not what you read; read the item again"
-    return True, f"{why}; digest {text}"
+    base = f"; base {node.get('baseRefName')}" if head is not None else ""
+    return True, f"{why}{base}; digest {text}"
 
 
 def digest_file(path):
