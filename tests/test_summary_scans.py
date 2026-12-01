@@ -1354,8 +1354,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                   "from cursor_pr import scanners\n"
                   "marker = sys.argv[2]\n"
                   "def slow(group, deadline):\n"
-                  "    open(marker + '.reaping', 'w').close()\n"
-                  "    time.sleep(2)  # A member that dies slowly, past the limit below.\n"
+                  "    time.sleep(3.5)  # A member that dies slowly, past the limit below.\n"
                   "    open(marker, 'w').close()\n"
                   "scanners._reap_group = slow\n"
                   "scanners._subreaper = lambda: None\n"
@@ -1363,16 +1362,19 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                   "class Send:\n"
                   "    fileno = staticmethod(lambda: write)\n"
                   "    close = staticmethod(lambda: os.close(write))\n"
-                  "scanners._bounded_child(Send(), time.sleep, (30,), time.monotonic() + 1.5, marker + '.scratch', os.getppid())\n")
+                  "limit = time.monotonic() + 3\n"
+                  "open(marker + '.limit', 'w').write(repr(limit))\n"
+                  "scanners._bounded_child(Send(), time.sleep, (30,), limit, marker + '.scratch', os.getppid())\n")
         process = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
                                     str(marker)], stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait(), process.stderr.close()))
         # The worker is in its sleep once the scratch directory exists; told to end before the limit.
         self.assertTrue(eventually(Path(str(marker) + ".scratch").exists, 60), "the worker never started")
+        # The monotonic clock is the system's: compared with the child's own limit.
+        if time.monotonic() > float(Path(str(marker) + ".limit").read_text()) - 0.5:
+            self.skipTest("the limit came too close for the SIGTERM to start the ending first")
         process.terminate()
         self.assertEqual(process.wait(30), 1)
-        if not Path(str(marker) + ".reaping").exists():
-            self.skipTest("the limit passed before the ending was started")
         self.assertTrue(marker.exists(), "the reaping was cut short at the limit")
 
     def test_the_removal_helper_holds_none_of_the_recoverys_descriptors(self):
