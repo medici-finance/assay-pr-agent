@@ -724,7 +724,8 @@ explicit runs do not evict it: at most four. The lookup can
 select the nearest available snapshot on a newer base's first-parent chain (up to 512
 commits), restricted to the same Git common directory. Run the command for
 a PR's base commit explicitly if it needs a different revision. When a project leaves
-`projects.json`, the next daily run deletes its snapshots and the blobs only they used.
+`projects.json`, or its path now holds another repository, the next daily run deletes the
+old snapshots and the blobs only they used.
 Checkouts indexed only by explicit `--repo` runs are not affected.
 
 The daily job shares `--time-limit` (3300 s, below the Job's deadline) between the

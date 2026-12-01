@@ -429,6 +429,10 @@ class RepositoryIndexTest(unittest.TestCase):
         configured.unlink()
         configured.symlink_to(other)
         index.build(configured, "HEAD", self.cache, scheduled=True)
+        # The build does not release the old repository inside its own transaction, where a
+        # large release could run past its deadline and roll the build back every day.
+        self.assertEqual(index.lookup(self.cache, old, ["payable"]), [("a.py", 1, "definition")])
+        index.reconcile(self.cache, [configured])
         self.assertFalse(index.lookup(self.cache, old, ["payable"]))
         self.assertEqual(index.lookup(self.cache, new, ["refundable"]), [("b.py", 1, "definition")])
 
@@ -697,14 +701,14 @@ class RepositoryIndexTest(unittest.TestCase):
                 patch.object(index.time, "monotonic", lambda: now + clock[0]), \
                 self.assertRaises(index.IndexLimit):
             index.reconcile(self.cache, [], now + 30)
-        # The first snapshot's release was committed; the path is kept for the next run.
+        # The first snapshot's release was committed; the checkout stays queued for the next run.
         self.assertEqual(self.counts()["owners"], 1)
         with closing(sqlite3.connect(self.cache / index.database())) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM scheduled").fetchone()[0], 1)
+            self.assertEqual(db.execute("SELECT count(*) FROM orphans").fetchone()[0], 1)
         self.assertEqual(index.reconcile(self.cache, []), 1)
         self.assertEqual(self.counts(), {"owners": 0, "files": 0, "blobs": 0, "postings": 0})
         with closing(sqlite3.connect(self.cache / index.database())) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM scheduled").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM orphans").fetchone()[0], 0)
 
     def test_no_build_starts_once_the_time_limit_is_spent(self):
         projects = self.repo.parent / "projects.json"
@@ -828,7 +832,9 @@ class RepositoryIndexTest(unittest.TestCase):
             index.reconcile(self.cache, [], now + 3000)
         waits = [int(s.split("=")[1]) for s in statements if s.startswith("PRAGMA busy_timeout")]
         # Each batch waits for the lock only as long as the run has left: 3000 s, then 2000 s, ...
-        self.assertEqual(waits[:2], [3_000_000, 2_000_000])
+        self.assertIn(2_000_000, waits)
+        self.assertEqual(waits, sorted(waits, reverse=True))
+        self.assertEqual(waits[0], 3_000_000)
 
     def test_cleanup_leaves_a_path_a_build_has_repointed(self):
         old = self.second_repository()
@@ -839,10 +845,12 @@ class RepositoryIndexTest(unittest.TestCase):
         new_key = index.repository_key(*index.local_git(self.repo.resolve()))
         real = index.drop_owners
 
+        where = os.fsencode(os.path.abspath(configured))
+
         def drop_then_repoint(db, *args):
             real(db, *args)
             # Meanwhile a scheduled build points the same path at another repository.
-            db.execute("UPDATE scheduled SET checkout=?", (new_key,))
+            db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,NULL)", (where, new_key))
 
         with patch.object(index, "drop_owners", drop_then_repoint):
             index.reconcile(self.cache, [])
@@ -876,3 +884,17 @@ class RepositoryIndexTest(unittest.TestCase):
             index.build(self.repo, "HEAD", self.cache)
         self.assertNotIsInstance(caught.exception, index.IndexLimit)
         self.assertEqual(self.counts()["owners"], 0)
+
+    def test_promisor_settings_are_read_as_git_reads_booleans(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        self.assertFalse(index.partial_clone(args, env))
+        for value in ("yes", "on", "1", "TRUE"):
+            with self.subTest(value=value):
+                self.git("config", "remote.my remote.promisor", value)
+                self.assertTrue(index.partial_clone(args, env))
+        self.git("config", "remote.my remote.promisor", "false")
+        self.assertFalse(index.partial_clone(args, env))
+        with open(self.repo / ".git" / "config", "a") as config:
+            config.write('[remote "bare"]\n\tpromisor\n')
+        self.assertTrue(index.partial_clone(args, env))

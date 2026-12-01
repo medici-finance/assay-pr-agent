@@ -263,12 +263,23 @@ def inventory(commit, args, env, deadline=None):
 
 def partial_clone(args, env, deadline=None):
     """Whether Git is set up to leave blobs to a promisor remote."""
-    found = subprocess.run([*args, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
+    found = subprocess.run([*args, "config", "-z", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
                            env=env, capture_output=True, timeout=git_seconds(10, deadline))
     if found.returncode not in (0, 1):
         raise ReviewError("Git configuration unavailable")
-    return any(name == b"extensions.partialclone" or value.strip().lower() == b"true"
-               for name, _, value in (line.partition(b" ") for line in found.stdout.splitlines()))
+    for entry in filter(None, found.stdout.split(b"\0")):
+        name, has_value, value = entry.partition(b"\n")  # -z: a bare key has no newline, and is true
+        if name == b"extensions.partialclone" or git_true(value if has_value else None):
+            return True
+    return False
+
+
+def git_true(value):
+    """Git's reading of a boolean setting; None is a key given without a value."""
+    if value is None:
+        return True
+    value = value.strip().lower()
+    return value in {b"true", b"yes", b"on"} or value.lstrip(b"-").isdigit() and int(value) != 0
 
 
 SCHEMA = """
@@ -287,6 +298,8 @@ CREATE INDEX IF NOT EXISTS term_kinds ON postings(term,kind,lang,oid);
 CREATE TABLE IF NOT EXISTS scheduled(path BLOB PRIMARY KEY, checkout BLOB, revision TEXT);
 -- Revisions indexed without some blobs (a partial clone). A later build indexes them again.
 CREATE TABLE IF NOT EXISTS partial(revision TEXT PRIMARY KEY) WITHOUT ROWID;
+-- Checkouts whose scheduled path went away or now holds another repository, still to release.
+CREATE TABLE IF NOT EXISTS orphans(checkout BLOB PRIMARY KEY);
 """
 
 
@@ -402,7 +415,9 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
             kept = commit if complete else before[1] if before is not None and before[0] == checkout else None
             db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, kept))
             if before is not None and before[0] != checkout:
-                release_checkouts(db, [before[0]], deadline)  # the path now holds another repository
+                # The path now holds another repository. The old one's snapshots are released by
+                # the run's cleanup, in batches, not inside this build's transaction.
+                db.execute("INSERT OR IGNORE INTO orphans VALUES(?)", (before[0],))
         # Keep the two latest complete snapshots, the scheduled one, and the latest partial one
         # while it is newer than every complete one (a later build may complete it): a partial
         # snapshot, which reviews never use, must not evict a complete one, nor outlive them.
@@ -447,18 +462,11 @@ def release_blobs(db, blobs, deadline=None):
             db.execute("DELETE FROM postings WHERE lang=? AND oid=?", (lang, oid))
 
 
-def release_checkouts(db, checkouts, deadline=None):
-    """Drop every snapshot of checkouts no scheduled path holds any more."""
-    for checkout in checkouts:
-        if not db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone():
-            drop_owners(db, "checkout=?", (checkout,), deadline)
-
-
 def reconcile(cache_dir, configured, deadline=None):
-    """Release the snapshots of scheduled checkouts that projects.json no longer lists.
-    Checkouts indexed only by an explicit `--repo` run are left alone. Each snapshot is
-    released in its own transaction, so a run stopped by its deadline (IndexLimit) keeps
-    what it released, and the next run carries on: a path's row goes only with its last snapshot."""
+    """Release the snapshots of scheduled checkouts that projects.json no longer lists, and
+    of checkouts a configured path no longer holds. Checkouts indexed only by an explicit
+    `--repo` run are left alone. Each snapshot is released in its own transaction, so a run
+    stopped by its deadline (IndexLimit) keeps what it released, and the next run carries on."""
     path = Path(cache_dir) / database()
     if not path.is_file():
         return 0
@@ -466,25 +474,30 @@ def reconcile(cache_dir, configured, deadline=None):
     wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
     with closing(sqlite3.connect(path, timeout=wait, isolation_level=None)) as db:
         db.executescript(SCHEMA)
-        gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
-                if where not in keep]
-        for where, checkout in gone:
-            while True:
-                check_deadline(deadline)
-                with release_batch(db, deadline):
-                    # A build may have repointed the path since `gone` was read: leave it then.
-                    now = db.execute("SELECT checkout FROM scheduled WHERE path=?", (where,)).fetchone()
-                    if now is None or now[0] != checkout:
-                        break
-                    shared = db.execute("SELECT 1 FROM scheduled WHERE checkout=? AND path!=?",
-                                        (checkout, where)).fetchone()
-                    row = None if shared else db.execute(
-                        "SELECT revision FROM owners WHERE checkout=? LIMIT 1", (checkout,)).fetchone()
-                    if row is None:
-                        db.execute("DELETE FROM scheduled WHERE path=?", (where,))
-                        break
-                    drop_owners(db, "checkout=? AND revision=?", (checkout, row[0]), deadline)
-    return len(gone)
+        released = 0
+        # Read and forget the paths in one transaction: a build cannot repoint one in between.
+        with release_batch(db, deadline):
+            gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
+                    if where not in keep]
+            db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
+            db.executemany("INSERT OR IGNORE INTO orphans VALUES(?)", ((checkout,) for _, checkout in gone))
+        while True:
+            check_deadline(deadline)
+            with release_batch(db, deadline):
+                row = db.execute("SELECT checkout FROM orphans LIMIT 1").fetchone()
+                if row is None:
+                    break
+                checkout, = row
+                # A scheduled path that holds it again keeps its snapshots.
+                held = db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone()
+                revision = None if held else db.execute(
+                    "SELECT revision FROM owners WHERE checkout=? LIMIT 1", (checkout,)).fetchone()
+                if revision is None:
+                    db.execute("DELETE FROM orphans WHERE checkout=?", (checkout,))
+                    released += not held
+                else:
+                    drop_owners(db, "checkout=? AND revision=?", (checkout, revision[0]), deadline)
+    return released
 
 
 @contextmanager
@@ -650,5 +663,5 @@ def main():
             print(f"index cleanup unavailable ({type(error).__name__})")
             return 1
         if released:
-            print(f"released the snapshots of {released} checkouts no longer configured")
+            print(f"released the snapshots of {released} checkouts no longer scheduled")
     return int(failed)
