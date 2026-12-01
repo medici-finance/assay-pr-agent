@@ -5,7 +5,7 @@ JavaScript and TypeScript. Each changed file is parsed once per side. A file tha
 gives no evidence; its patch is still reviewed as before."""
 import ast
 import builtins
-from bisect import bisect_left
+from bisect import bisect_left, bisect_right
 from collections import Counter
 from functools import lru_cache
 import os
@@ -482,7 +482,14 @@ def nearby_guard(guard, chain, block, base, head, start, end, at, shown):
             cache[id(scope), guard.col_offset] = list({id(holder): holder for item, inner, holder in statements(scope)
                                                        if not inner and item.col_offset == guard.col_offset}.values())
         blocks = cache[id(scope), guard.col_offset]
-        around = [holder for holder in blocks if holder[0].lineno - 1 <= at <= holder[-1].end_lineno]
+        if "code" not in head.__dict__:  # The lines that are neither blank nor a comment.
+            head.code = [number for number, line in enumerate(head.lines, 1)
+                         if line.strip() and not line.lstrip().startswith("#")]
+        # The guard stood between two lines of code. Its block starts no later than the second and
+        # ends no earlier than the first: blank and comment lines between do not end a block.
+        spot = bisect_right(head.code, at)
+        before, after = head.code[spot - 1] if spot else 0, head.code[spot] if spot < len(head.code) else at + 1
+        around = [holder for holder in blocks if holder[0].lineno <= after and before <= holder[-1].end_lineno]
         if not around:
             return None
         target = min(around, key=lambda holder: holder[-1].end_lineno - holder[0].lineno)

@@ -1809,6 +1809,34 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "from lib import calc\n" + text(edit_evidence.MAX_NESTING + 1)})
         self.assertEqual(self.evidence(base, head), [])  # Not even the import: the file is dropped.
 
+    def test_blank_and_comment_lines_at_the_edge_of_an_inner_block_do_not_hide_its_guard(self):
+        removed = "        if item.deleted:\n            continue\n"
+        # The removed guard was the block's first statement, and a blank or comment line follows it.
+        for gap in ("\n", "        # Deleted items are pushed as well.\n"):
+            body = ("def sync(items):\n" + "    a = 1\n" * 6 + "    for item in items:\n{}" + gap + "        push(item)\n"
+                    + "        b = 2\n" * 6 + "        if item.gone:\n            continue\n        c = 3\n")
+            base = self.commit({"app.py": body.format(removed)})
+            head = self.commit({"app.py": body.format("")})
+            self.assertEqual(self.evidence(base, head), ["Nearby guard app.py:17: if item.gone:"])
+        # It was the block's last statement, and a blank line stood before it.
+        body = ("def sync(items):\n    for item in items:\n        if item.gone:\n            continue\n" + "        b = 2\n" * 6
+                + "        push(item)\n\n{}    done()\n")
+        base = self.commit({"app.py": body.format(removed)})
+        head = self.commit({"app.py": body.format("")})
+        self.assertEqual(self.evidence(base, head), ["Nearby guard app.py:3: if item.gone:"])
+        # A line of code between is another block's header: the else branch is not where the guard was.
+        body = ("def sync(items):\n    for item in items:\n        if item.ready:\n" + "            b = 2\n" * 8
+                + "{}        else:\n" + "            # Not ready.\n" * 4 + "            if item.gone:\n                continue\n")
+        base = self.commit({"app.py": body.format("            if item.deleted:\n                continue\n")})
+        head = self.commit({"app.py": body.format("")})
+        self.assertEqual(self.evidence(base, head), [])
+        # Nor is a block that ended above the code before the guard.
+        body = ("def sync(items):\n    if items.ok:\n        if items.gone:\n            return\n" + "    a = 1\n" * 6
+                + "    for item in items:\n{}        push(item)\n" + "        b = 2\n" * 6)
+        base = self.commit({"app.py": body.format(removed)})
+        head = self.commit({"app.py": body.format("")})
+        self.assertEqual(self.evidence(base, head), [])
+
 
 if __name__ == "__main__":
     unittest.main()
