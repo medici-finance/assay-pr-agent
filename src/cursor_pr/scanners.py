@@ -8,12 +8,14 @@ import os
 from pathlib import Path, PurePosixPath
 import pickle
 import re
+import secrets
 import select
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import traceback
 from urllib.parse import unquote, urlsplit
@@ -305,6 +307,8 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
 RECOVERY_SECONDS = 30
 # Seconds reserved before a deadline to kill and reap a recovery child.
 REAP_SECONDS = 0.25
+# Of that, what is kept back for returning on time once the child is reaped.
+REAP_MARGIN = 0.05
 # Largest recovery result read back, in bytes of JSON.
 RESULT_LIMIT = 2 * 1024 * 1024
 
@@ -328,49 +332,78 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_
     return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
 
 
-def _scratch(pid):
-    return os.path.join(tempfile.gettempdir(), "review-recovery-%d" % pid)
+def _end_own_group(scratch):
+    """End this process's group: scanners, Git commands and this process. A forked helper outside the
+    group removes the scratch directory once the group is gone, so nothing still writing races it."""
+    group = os.getpgrp()
+    with contextlib.suppress(OSError):
+        ready, told = os.pipe()
+        if os.fork() == 0:
+            try:
+                os.setsid()
+                os.write(told, b"x")  # Out of the group: the kill below cannot reach it now.
+                _remove_after_group(scratch, group)
+            finally:
+                os._exit(0)
+        os.close(told)
+        select.select([ready], [], [], 1)
+        os.close(ready)
+    os.killpg(group, signal.SIGKILL)
 
 
-def _bounded_child(send, work, args, limit):
+def _bounded_child(send, work, args, limit, scratch, parent):
     """The recovery's only process apart from the scanners and Git commands it runs.
 
-    Its own process group, so the reviewer can end all of it at once; its own timer, so it also ends
-    itself at the limit if the reviewer cannot. Its temporary files go to a directory the reviewer
-    knows from its process ID and removes after it.
+    Its own process group, so the reviewer can end all of it at once. It ends that group itself when it
+    is done or fails, at its limit, or as soon as the reviewer is gone (a group kill of the review no
+    longer reaches it). Its temporary files go to an unpredictable directory the reviewer named.
     """
-    os.setpgid(0, 0)
-    scratch = _scratch(os.getpid())
-
-    def end(*_):
-        # At the limit: the reviewer kills the group itself unless it is gone, so clean up and go.
-        shutil.rmtree(scratch, ignore_errors=True)
-        os.killpg(0, signal.SIGKILL)
-
-    signal.signal(signal.SIGALRM, end)
-    signal.setitimer(signal.ITIMER_REAL, max(0.01, limit - time.monotonic()))
-    os.mkdir(scratch, 0o700)
-    os.environ["TMPDIR"] = scratch
-    tempfile.tempdir = scratch
     try:
-        data = json.dumps(work(*args)).encode()
-    except BaseException:
-        traceback.print_exc()
-        data = b"null"
+        os.setpgid(0, 0)
+        signal.signal(signal.SIGALRM, lambda *_: _end_own_group(scratch))
+        signal.setitimer(signal.ITIMER_REAL, max(0.01, limit - time.monotonic()))
+
+        def watch():
+            while os.getppid() == parent:
+                time.sleep(0.1)
+            _end_own_group(scratch)
+
+        threading.Thread(target=watch, daemon=True).start()
+        os.mkdir(scratch, 0o700)
+        os.environ["TMPDIR"] = scratch
+        tempfile.tempdir = scratch
+        try:
+            data = json.dumps(work(*args)).encode()
+        except Exception:
+            with contextlib.suppress(Exception):
+                traceback.print_exc()
+            data = b"null"
+        # Raw bytes, read by the reviewer with its own deadline; it never waits on a framed message.
+        view = memoryview(data)
+        while view:
+            view = view[os.write(send.fileno(), view):]
+        send.close()
     finally:
-        shutil.rmtree(scratch, ignore_errors=True)
-    # Raw bytes, read by the reviewer with its own deadline; it never waits on a framed message.
-    view = memoryview(data)
-    while view:
-        view = view[os.write(send.fileno(), view):]
-    send.close()
-    # Done or failed: end the group, this process and anything a scanner left behind.
-    os.killpg(0, signal.SIGKILL)
+        # Done or failed: end the group, this process and anything a scanner left behind.
+        _end_own_group(scratch)
+
+
+def _remove_after_group(scratch, group):
+    end = time.monotonic() + 10
+    while time.monotonic() < end:
+        try:
+            os.killpg(group, 0)
+        except ProcessLookupError:
+            break
+        except PermissionError:
+            pass
+        time.sleep(0.05)
+    shutil.rmtree(scratch, ignore_errors=True)
 
 
 def _end_session(child):
     """SIGKILL the child's process group, or the child if it has no group yet. Called only while the
-    child is not yet reaped, so its process ID cannot belong to anyone else."""
+    child is not yet reaped, so its process ID (and so its group ID) cannot belong to anyone else."""
     try:
         os.killpg(child.pid, signal.SIGKILL)
     except OSError:
@@ -383,21 +416,21 @@ def _end_session(child):
 
 def _reap_group(group, deadline):
     """Reap what is left of a killed group (Linux, where this process is a subreaper for it)."""
-    while time.monotonic() < deadline:
+    while (remaining := deadline - time.monotonic()) > 0:
         try:
             pid, _ = os.waitpid(-group, os.WNOHANG)
         except ChildProcessError:
             return
         if not pid:
-            time.sleep(0.01)
+            time.sleep(min(0.01, remaining))
 
 
-def _subreaper():
-    """On Linux, adopt orphaned descendants, so a killed recovery's scanners are reaped here and do not
-    pile up as zombies under a PID 1 that does not reap."""
+def _subreaper(on):
+    """On Linux, adopt orphaned descendants while a recovery runs, so its killed scanners are reaped here
+    and do not pile up as zombies under a PID 1 that does not reap."""
     if sys.platform.startswith("linux"):
         with contextlib.suppress(Exception):
-            ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
+            ctypes.CDLL(None, use_errno=True).prctl(36, int(on), 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
 
 
 def _rows(rows):
@@ -450,12 +483,18 @@ def bounded(work, args, deadline):
     cutoff = deadline - REAP_SECONDS
     if cutoff - time.monotonic() <= 0:
         return None
-    _subreaper()
+    _subreaper(True)
     child = receive = send = None
+    # Named here, without touching the disk, so the reviewer can remove it; unpredictable, so no other
+    # user of the temporary directory can claim it first.
+    scratch = os.path.join(tempfile.gettempdir(), "review-recovery-" + secrets.token_hex(16))
     try:
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
-        child = context.Process(target=_bounded_child, daemon=True, args=(send, work, args, cutoff))
+        child = context.Process(target=_bounded_child, daemon=True,
+                                # The child's own timer is for a reviewer that is gone: it fires only at
+                                # the deadline, after the reviewer would have killed the group itself.
+                                args=(send, work, args, deadline, scratch, os.getpid()))
         child.start()
         send.close()
         data = _read(receive.fileno(), cutoff)
@@ -466,12 +505,17 @@ def bounded(work, args, deadline):
     finally:
         # Also on an interrupt, even one that came while the child was starting.
         if child is not None and child.pid is not None:
-            if child.exitcode is None:
+            # Not yet reaped (returncode is set only by reaping), so the group ID is still held: kill the
+            # group whether the child is running or already dead, then reap.
+            if child._popen.returncode is None:
                 _end_session(child)
-            child.join(max(0, deadline - time.monotonic()))
+            child.join(max(0, deadline - REAP_MARGIN - time.monotonic()))
+            # Removed in the background once the group is gone: a dying scanner may still be writing,
+            # and a scanner can leave many files, while the review goes on now.
+            threading.Thread(target=_remove_after_group, args=(scratch, child.pid), daemon=True).start()
             if child.exitcode is not None:
-                _reap_group(child.pid, deadline)
-                shutil.rmtree(_scratch(child.pid), ignore_errors=True)
+                _reap_group(child.pid, deadline - REAP_MARGIN)
+        _subreaper(False)
         for end in (receive, send):
             if end is not None:
                 end.close()
@@ -483,8 +527,8 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
     Profiled local scans are compared first, each with one base scan while the deadline has time left.
     Then recoveries, each in one child process ended at its limit (see bounded): a local head scan without
     a profile has its head and base rescanned, within RECOVERY_SECONDS; then a head whose profile moved
-    before its base scan (an advisory refresh in between) has only the head rescanned against that base
-    scan, with what is left of the deadline. A recovery that does not finish, or loses a head
+    before its base scan (an advisory refresh in between) has the head rescanned, and the base as well
+    unless that base scan read the same archive, with what is left of the deadline. A recovery that does not finish, or loses a head
     occurrence, leaves the head's findings unchanged with the baseline unavailable.
     """
     files = {file.path: file for file in files}

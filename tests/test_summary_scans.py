@@ -94,6 +94,14 @@ def recover_too_much(*args):
     return {"findings": [dict(rule="R", line=None, message="m" * 1000)] * 4000, "profile": "p", "baseline": []}
 
 
+def recover_then_die(*args):
+    # Starts a scanner-like process, then the child is killed from outside before it can end its group.
+    marker = Path(os.environ["RECOVERY_PID_FILE"])
+    grandchild = subprocess.Popen(["sleep", "30"])
+    marker.with_suffix(".grandchild").write_text(str(grandchild.pid))
+    marker.with_suffix(".tmp-root").write_text(tempfile.gettempdir())
+    os.kill(os.getpid(), 9)
+
 def not_running(pid):
     """Gone, or a zombie left for a PID 1 that does not reap: either way it runs no more."""
     try:
@@ -1153,8 +1161,8 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(zombie_children(), before)
 
     def test_a_recovery_ends_itself_when_the_reviewer_dies(self):
-        # A real reviewer process runs the recovery and is SIGKILLed mid-way: the child's own timer ends
-        # its group at the limit and removes its directory.
+        # A real reviewer process runs the recovery and is SIGKILLed mid-way, as when the supervisor ends
+        # the review's group: the child sees its reviewer gone, ends its own group and removes its directory.
         marker = self.root / "orphan.pid"
         tests = Path(__file__).resolve().parent
         script = ("import sys, time; sys.path[:0] = [sys.argv[1], sys.argv[2]]\n"
@@ -1164,7 +1172,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                   "if __name__ == '__main__':\n"
                   "    root = Path(sys.argv[3])\n"
                   "    scanners.bounded(t.recover_with_slow_scan, (root, sys.argv[4], root, sys.argv[4], 'osv-scanner',\n"
-                  "                     t.LOCK, t.LOCK, root / 'db'), time.monotonic() + 5)\n")
+                  "                     t.LOCK, t.LOCK, root / 'db'), time.monotonic() + 60)\n")
         runner = self.root / "reviewer.py"
         runner.write_text(script)
         reviewer = subprocess.Popen([sys.executable, str(runner), str(tests), str(tests.parent / "src"), str(self.root),
@@ -1175,7 +1183,8 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         scratch = Path(marker.with_suffix(".tmp-root").read_text())
         reviewer.kill()
         reviewer.wait()
-        self.assertTrue(eventually(lambda: not_running(grandchild), 8), "the grandchild outlived its limit")
+        # Ended as soon as the reviewer is gone, long before the 60 s limit.
+        self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the reviewer")
         self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory outlived the recovery")
 
     def test_an_interrupted_wait_still_ends_the_group(self):
@@ -1237,6 +1246,16 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 patch.object(scanners.pickle, "dump", side_effect=AssertionError("setup in the reviewer")):
             result = scanners.bounded(recover_quickly, (), time.monotonic() + 30)
         self.assertEqual(result["profile"], "snapshot")
+
+    def test_a_child_killed_from_outside_still_has_its_group_ended(self):
+        marker = self.root / "outside.pid"
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
+            self.assertIsNone(scanners.bounded(recover_then_die, (), time.monotonic() + 20))
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        self.assertTrue(eventually(lambda: not_running(grandchild)), "the scanner outlived its killed recovery")
+        scratch = Path(marker.with_suffix(".tmp-root").read_text())
+        self.assertRegex(scratch.name, r"^review-recovery-[0-9a-f]{32}$")
+        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()
