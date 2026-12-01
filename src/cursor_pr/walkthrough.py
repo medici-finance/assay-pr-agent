@@ -13,16 +13,20 @@ state, exit code, check or line comment depends on it.
 from collections import Counter
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import tempfile
+import time
+import tokenize
 
 from . import visual
 from .scanners import fence, withheld
-from .source import hunks as parsed
+from .source import ReviewError, hunks as parsed, run, valid_sha
 
 VERSION = "walkthrough-1"
 MODES = ("off", "auto", "always")
@@ -34,6 +38,10 @@ FOLDED = visual.COUNTED_ONLY
 RANGES, AFTER = 4, 3
 # The JSON report keeps this many of the files a step follows, and their count.
 KEPT_AFTER = 20
+# Python files are read whole to tell their strings from their code. Reads that take READ_TIMEOUT seconds
+# in all leave the walkthrough out.
+# Each file read whole is at most MAX_READ bytes, and all files of one side at most READ_TOTAL.
+MAX_READ, READ_TOTAL, READ_TIMEOUT = 200_000, 4_000_000, 30
 # Over this many files to order, no walkthrough is made: a list that long is no reading order, and the
 # pairwise use check must stay cheap before the review's model call.
 MAX_FILES = 400
@@ -78,8 +86,11 @@ def atom_id(path, hunk):
     return (f"{path}@-{hunk.source_start},{hunk.source_length}+{hunk.target_start},{hunk.target_length}")
 
 
-def atoms(f):
-    """The hunks of one file's patch, each with its ID, head range and its added and removed lines."""
+def atoms(f, strings=None):
+    """The hunks of one file's patch, each with its ID, head range and its added and removed lines.
+
+    `strings` holds, for a Python file whose whole text was read, which lines of each side start inside a
+    string, as `{"head": [...], "base": [...]}`; a side that is missing is read from the hunk alone."""
     out = []
     for hunk in parsed(f):
         added = [line for line in hunk if line.is_added]
@@ -100,25 +111,187 @@ def atoms(f):
                     "near": near, "added": len(added), "removed": len(removed),
                     "text": [line.value.rstrip("\r\n") for line in (*added, *removed)],
                     # The changed lines that are code, not inside a string or comment, on their own side.
-                    "defines": code_lines(f.path, hunk),
+                    "defines": code_lines(f.path, hunk, strings),
                     # Unchanged lines the hunk shows: a use or import there still ties the change to another file.
                     "context": [line.value.rstrip("\r\n") for line in hunk if line.is_context]})
     return out
 
 
-def code_lines(path, hunk):
-    """The added and removed lines of a hunk that are code: each side is read with the lines it shows."""
+def code_lines(path, hunk, strings=None):
+    """The added and removed lines of a hunk that are code: each side is read with the lines it shows,
+    or, where the whole file of that side was read, with what Python's tokenizer said of it."""
     out = []
-    for changed, side in ((lambda line: line.is_added, lambda line: not line.is_removed),
-                          (lambda line: line.is_removed, lambda line: not line.is_added)):
+    for changed, side, known, number in (
+            (lambda line: line.is_added, lambda line: not line.is_removed, (strings or {}).get("head"),
+             lambda line: line.target_line_no),
+            (lambda line: line.is_removed, lambda line: not line.is_added, (strings or {}).get("base"),
+             lambda line: line.source_line_no)):
         rows = [line for line in hunk if side(line)]
-        flags = defining_lines(path, [line.value.rstrip("\r\n") for line in rows])
+        texts = [line.value.rstrip("\r\n") for line in rows]
+        # A `\\ No newline at end of file` marker has no line number and is no code.
+        if known is not None and all(number(line) is None or 0 < number(line) <= len(known) for line in rows):
+            flags = [number(line) is not None and not known[number(line) - 1] and not text.lstrip().startswith("#")
+                     for line, text in zip(rows, texts, strict=True)]
+        else:
+            flags = defining_lines(path, texts)
         out += [line.value.rstrip("\r\n") for line, code in zip(rows, flags, strict=True) if code and changed(line)]
     return out
 
 
 # A line that opens a Python block: a docstring's opening quotes follow one.
 HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b.*:\s*$")
+
+
+def python(path):
+    name = path.rsplit("/", 1)[-1].lower()
+    return (name.rsplit(".", 1)[-1] if "." in name else name) in ("py", "pyi", "pyx")
+
+
+def string_lines(text, shown):
+    """For each line of a whole Python file, whether it starts inside a string, or None.
+
+    Python's own tokenizer reads the file from its top, so a docstring after a wrapped or commented
+    header, or a hunk that begins inside a string, needs no guess. `shown` maps line numbers to the text
+    the patch shows there: a file that differs from it, or that does not tokenize, gives None, and its
+    hunks are read on their own as before.
+    """
+    lines = text.removesuffix("\n").split("\n") if text else []
+    if any(not 0 < number <= len(lines) or lines[number - 1].rstrip("\r") != value.rstrip("\r")
+           for number, value in shown.items()):
+        return None
+    inside, opened = [False] * len(lines), []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            name = tokenize.tok_name.get(token.type, "")
+            # f-strings (3.12) and t-strings (3.14) come as a start, middles and an end; others whole.
+            if name.endswith("STRING_START"):
+                opened.append(token.start[0])
+                continue
+            if token.type == tokenize.STRING:
+                first = token.start[0]
+            elif name.endswith("STRING_END") and opened:
+                first = opened.pop()
+            else:
+                continue
+            for row in range(first + 1, min(token.end[0], len(lines)) + 1):
+                inside[row - 1] = True
+    except Exception:  # Untrusted text: whatever the tokenizer makes of it, the hunks are read on their own.
+        return None
+    return inside
+
+
+def file_strings(f, hunks, whole):
+    """`atoms`' `strings` for one Python file, from the whole texts read for each of its sides."""
+    out = {}
+    for side, number, changed, path in (("head", "target_line_no", "is_added", f.path),
+                                        ("base", "source_line_no", "is_removed", f.previous or f.path)):
+        text = whole.get(side, {}).get(path)
+        if text is not None:
+            shown = {getattr(line, number): line.value.rstrip("\n")
+                     for hunk in hunks for line in hunk if getattr(line, changed) or line.is_context}
+            out[side] = string_lines(text, shown)
+    return out
+
+
+def wanted(files):
+    """The paths `read` is asked for, per side, in the files' order: the Python files whose definitions
+    can order others (schema and logic), none of them if the change has too many files to order."""
+    out, ordered = {"head": [], "base": []}, 0
+    for f in files:
+        if f.absent or not f.patch:
+            continue
+        kind = visual.category(f.path, f.patch, f.status)
+        if kind in FOLDED or visual.BOILERPLATE.search(f.path):
+            continue
+        ordered += 1
+        if kind not in visual.READ or not python(f.path):
+            continue
+        lines = [line for hunk in parsed(f) for line in hunk]
+        if any(line.is_added for line in lines):
+            out["head"].append(f.path)
+        if any(line.is_removed for line in lines):
+            out["base"].append(f.previous or f.path)
+    return out if ordered <= MAX_FILES else {"head": [], "base": []}
+
+
+def reader(checkout, head, base, base_roots=()):
+    """`plan`'s `read`: whole Python files from pinned commits in local checkouts.
+
+    `read(side, paths)` returns `{path: text}` for the paths it could read: the head from the review's
+    checkout, the base from `base_roots` and then the checkout. Only blobs up to MAX_READ are read, and
+    for each side no more than READ_TOTAL bytes in all, taken in the order asked, so the same change
+    always gets the same files. Each root is three git processes, without fetching. A root that is no
+    repository, or lacks the commit or the file, is passed over; any other git failure, or reads that
+    together take more than READ_TIMEOUT seconds, raises, and the walkthrough is left out rather than
+    made from fewer files.
+    """
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
+    deadline = []  # Set at the first read: a review that makes no walkthrough reads nothing.
+
+    def git(root, data, *args):
+        deadline[:] = deadline or [time.monotonic() + READ_TIMEOUT]
+        remaining = deadline[0] - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("git", READ_TIMEOUT)
+        return run(["git", "-C", str(root), *args], data=data, timeout=remaining, env=env)
+
+    def repository(root):
+        try:
+            git(root, None, "rev-parse", "--git-dir")
+            return True
+        except (ReviewError, OSError):
+            return False
+
+    def read(side, paths):
+        commit = head if side == "head" else base
+        roots = dict.fromkeys(str(root) for root in ((checkout,) if side == "head" else (*base_roots, checkout)) if root)
+        paths = [path for path in dict.fromkeys(paths) if "\n" not in path and "\0" not in path]
+        if not valid_sha(commit) or not paths:
+            return {}
+        # Where each path is and how large, from the first root that has it; then the budget, in order.
+        found, left = {}, paths
+        roots = [root for root in roots if repository(root)]
+        for root in roots:
+            # In a repository, a missing commit or path is a `missing` row: any failure is a real one.
+            rows = git(root, "".join(f"{commit}:{path}\n" for path in left).encode(), "cat-file",
+                       "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
+            missing = []
+            for path, row in zip(left, rows):
+                parts = row.split()
+                if row.endswith(" missing") or len(parts) != 3:
+                    missing.append(path)
+                elif parts[1] == "blob":
+                    found[path] = root, parts[0], int(parts[2])
+            left = missing
+            if not left:
+                break
+        chosen, used = {}, 0
+        for path in paths:
+            if path in found and found[path][2] <= MAX_READ and used + found[path][2] <= READ_TOTAL:
+                chosen[path], used = found[path], used + found[path][2]
+        out = {}
+        for root in roots:
+            wanted_here = [(path, oid) for path, (where, oid, _) in chosen.items() if where == root]
+            if not wanted_here:
+                continue
+            data, position = git(root, "".join(f"{oid}\n" for _, oid in wanted_here).encode(), "cat-file", "--batch"), 0
+            for path, oid in wanted_here:
+                header_end = data.index(b"\n", position)
+                header = data[position:header_end].split()
+                if len(header) != 3:
+                    position = header_end + 1  # Gone since it was found: read from the hunks alone.
+                    continue
+                size = int(header[2])
+                blob = data[header_end + 1:header_end + 1 + size]
+                position = header_end + 1 + size + 1
+                if b"\0" not in blob:
+                    try:
+                        out[path] = blob.decode("utf8")
+                    except UnicodeDecodeError:
+                        pass
+        return out
+
+    return read
 
 
 def defining_lines(path, lines):
@@ -128,9 +301,7 @@ def defining_lines(path, lines):
     language is read line by line, as before: tracking its strings, comments and regular expressions
     by hand was a lexer per language, so a definition inside a block comment there still counts.
     """
-    name = path.rsplit("/", 1)[-1].lower()
-    extension = name.rsplit(".", 1)[-1] if "." in name else name
-    if extension not in ("py", "pyi", "pyx"):
+    if not python(path):
         return [True] * len(lines)
     return [code and not text.lstrip().startswith("#") for text, code in zip(lines, python_scan(lines), strict=True)]
 
@@ -217,9 +388,14 @@ def symbols(lines):
     return names
 
 
-def plan(files, head="", base=""):
-    """The deterministic walkthrough of a change: steps in reading order, and its line accounting."""
+def plan(files, head="", base="", read=None):
+    """The deterministic walkthrough of a change: steps in reading order, and its line accounting.
+
+    `read(side, paths)` returns `{path: text}` for changed Python files read whole at the head (`"head"`)
+    or the base (`"base"`), to tell their strings from their code; a file it does not return is read from
+    its hunks alone. It is asked once per side, so the plan depends on the patch and those files only."""
     steps, folded, unavailable, unchanged, texts, shown, definers = [], [], [], [], {}, {}, {}
+    whole = {side: read(side, paths) if read and paths else {} for side, paths in wanted(files).items()}
     for f in files:
         kind = visual.category(f.path, f.patch, f.status)
         if f.absent:
@@ -230,7 +406,7 @@ def plan(files, head="", base=""):
             # Sent with no changed line: a rename, a mode change or an empty file.
             unchanged.append({"path": f.path, "previous": f.previous or "", "status": f.status})
             continue
-        pieces = atoms(f)
+        pieces = atoms(f, file_strings(f, list(parsed(f)), whole))
         row = {"path": f.path, "kind": kind, "deleted": visual.gone(f.status), "previous": f.previous or "",
                "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
                "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}
