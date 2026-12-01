@@ -19,7 +19,7 @@ import httpx
 from unidiff.errors import UnidiffParseError
 import yaml
 
-from . import (auto_preferences, claims, context, contracts, drift, engine, history, monthly_budget, outcomes, policy, providers, receipt,
+from . import (auto_preferences, claims, context, contracts, drift, edit_evidence, engine, history, monthly_budget, outcomes, policy, providers, receipt,
                requester_access, review_rules, sarif, scanners, setting_references, severity, usage)
 from .scanners import fence
 from .login import auth_mode, login_directory
@@ -2168,6 +2168,23 @@ def execute_review(args, verification_resources):
             rule_report["passes"][row["name"]] = applied
             planned += size - old_size
             guidance_tokens += size - old_size
+    regular_evidence = 0
+    if tier == "regular" and plans:
+        row, prompt, locations, blocks = plans[0]
+        ceiling = limit
+        retry = args.retry_interrupted and not args.request and expected_head is None
+        if retry and 2 * row["estimated_input_tokens"] <= budget:
+            # run_pass admits a retry only if a second attempt fits what the first leaves: keep that room.
+            ceiling = min(limit, budget // 2)
+        if row["estimated_input_tokens"] < ceiling:
+            # An explicit --path is the review's scope: evidence reads no file outside it, as context does not.
+            snippets = edit_evidence.select(checkout, patch_base, change.head, args.cache_dir, files, locations,
+                                            base_checkout=base_checkout,
+                                            overlay={path: lines for path, (_, lines) in rendered.items()},
+                                            allowed=selected if args.path else None)
+            prompt, row["estimated_input_tokens"], regular_evidence = edit_evidence.attach(
+                prompt, row["estimated_input_tokens"], ceiling, args.model, snippets)
+            plans[0] = row, prompt, locations, blocks
     counts["skipped"] = len(degraded) if plans else len(reviewable)
     unavailable = {f.path for f in files if f.patch_unavailable}
     omitted = sorted(unavailable | (paths - selected - carried))
@@ -2182,6 +2199,8 @@ def execute_review(args, verification_resources):
               "drift": drifted, "passes": passes, "context": list(context_fates.values()),
               "verification": {"state": "not-needed"}, "delivered": planned_tier, "max_findings": caps[tier],
               "severity_counts": None}
+    if regular_evidence:
+        report["regular_evidence_excerpts"] = regular_evidence
     if expected_head is not None and valid_sha(change.base) and valid_sha(patch_base):
         report["review_revisions"] = {"base": change.base, "preimage": patch_base}
     if delta is not None:
