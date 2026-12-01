@@ -59,8 +59,6 @@ NEARBY = 14
 BUDGET = 2
 # Modules one selection may read, at each side, to learn whether a route call's imported receiver is a router.
 MAX_HOPS = 4
-# Marks a group of import_paths() whose names veto the import as symbolic links or submodules only.
-LINKS = "links"
 
 
 class Parsed:
@@ -119,17 +117,16 @@ MAX_NESTING = 128
 def js_nodes(parsed):
     """(node, parent, scope, holders) for each JS/TS/Go node read here, in source order.
 
-    scope names the enclosing functions and classes, outermost first. An anonymous one has no name:
-    it is the number it has among the anonymous functions directly in its enclosing function, so two
-    callbacks side by side are two scopes, and an edit above them that adds no such function leaves
-    both as they were. holders are the ids of the enclosing nodes that can
+    scope names the enclosing functions and classes, outermost first ("" for an anonymous one, which
+    has no name, and no number that survives an edit above it: callbacks side by side are told apart
+    by how many of them hold an import, in signals_of). holders are the ids of the enclosing nodes that can
     declare a name, innermost first. Both are carried down one walk per file: tree-sitter's Node.parent
     searches from the root, so walking up from every node costs the nesting depth squared.
     A file nested deeper than MAX_NESTING raises ValueError, and gives no evidence."""
     if "nodes" not in parsed.__dict__:
-        rows, stack = [], [(parsed.tree.root_node, None, (), (), [0])]
+        rows, stack = [], [(parsed.tree.root_node, None, (), ())]
         while stack:
-            node, parent, scope, holders, unnamed = stack.pop()  # unnamed: how many the enclosing function holds so far
+            node, parent, scope, holders = stack.pop()
             kind = node.type
             if kind in JS_READ:
                 rows.append((node, parent, scope, holders))
@@ -137,16 +134,12 @@ def js_nodes(parsed):
                 name = node.child_by_field_name("name")
                 if name is None and parent is not None and parent.type == "variable_declarator":
                     name = parent.child_by_field_name("name")
-                if name is None:  # Popped in source order, so the count is the order they are written in.
-                    scope, unnamed[0] = scope + (unnamed[0],), unnamed[0] + 1
-                else:
-                    scope += (parsed.node_text(name),)
-                unnamed = [0]
+                scope += (parsed.node_text(name) if name is not None else "",)
             if kind in JS_HOLDERS:
                 if len(holders) >= MAX_NESTING:
                     raise ValueError("Source nested too deeply in " + parsed.path)
                 holders = (node.id,) + holders
-            stack.extend((child, node, scope, holders, unnamed) for child in reversed(node.named_children))
+            stack.extend((child, node, scope, holders) for child in reversed(node.named_children))
         parsed.nodes = rows
     return parsed.nodes
 
@@ -253,8 +246,7 @@ def import_paths(path, spec, hint=""):
     """Candidate groups, most specific first, each with whether it names the imported module itself.
 
     A group that does not name the module is shown only where it defines the imported name. A group
-    marked None vetoes the import when any of its files exists, and one marked LINKS when any of its
-    names is a symbolic link or a submodule."""
+    marked None vetoes the import when any of its files exists."""
     if path.endswith(".py"):
         dots = len(spec) - len(spec.lstrip("."))
         module = spec[dots:].replace(".", "/")
@@ -286,20 +278,13 @@ def import_paths(path, spec, hint=""):
             # The import's own package is not a shadow; a module file of the first component is.
             own = ({root + form for root in roots for form in (".py", "/__init__.py")}
                    | {root + "/__init__.py" for root in (head, "src/" + head)})
-            parent, near, bare = posixpath.dirname(path), [], []
+            parent, near = posixpath.dirname(path), []
             while parent and len(near) < 32:
                 near.extend(candidate for name in names for form in (".py", "/__init__.py")
                             if (candidate := posixpath.join(parent, name) + form) not in own)
-                bare.append(posixpath.join(parent, head))
                 parent = posixpath.dirname(parent)
             if near:
                 groups.append((near, None))
-            # The bare name there can be a symbolic link or a submodule, which Git lists nothing below:
-            # svc/utils -> ../real is the package real/. So can the one the module is looked for under,
-            # utils or src/utils. A directory the importer is in is neither.
-            bare = [name for name in (*bare, head, "src/" + head) if not path.startswith(name + "/")]
-            if bare:
-                groups.append((bare, LINKS))
         if hint:
             # from pkg import helper loads pkg/helper.py when the package does not define helper itself.
             groups.append(([name for root in roots for name in files(root, ("/" + hint + ".py", "/" + hint + "/__init__.py"))], True))
@@ -1111,7 +1096,7 @@ class Blobs:
                       if valid_sha(base) else []}
         self.deadline = deadline
         self.env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
-        self.listed, self.texts, self.parsed_files, self.failed, self.links = {}, {}, {}, {}, set()
+        self.listed, self.texts, self.parsed_files, self.failed = {}, {}, {}, {}
         self.hops = {}  # Module named by a route receiver's import -> (side, exported name) -> whether it is a router.
 
     def git(self, root, *args):
@@ -1140,18 +1125,13 @@ class Blobs:
                     if len(self.roots[side]) > 1:  # Do not ask that checkout again for every path.
                         self.roots[side] = [item for item in self.roots[side] if item[0] != root]
                     continue
-                found, wanted = {}, set(paths)
+                found = {}
                 for entry in data.split(b"\0"):
                     if entry:
                         meta, name = entry.split(b"\t", 1)
                         mode, kind, oid, size = meta.split()
-                        name = os.fsdecode(name)
-                        if name not in wanted:
-                            continue  # Git lists what is in a directory named beside a path below it.
                         regular = mode in (b"100644", b"100755") and kind == b"blob" and int(size) <= context.MAX_BLOB
-                        found[name] = (root, oid.decode("ascii")) if regular else None
-                        if mode in (b"120000", b"160000"):
-                            self.links.add((side, name))
+                        found[os.fsdecode(name)] = (root, oid.decode("ascii")) if regular else None
                 self.listed[key] = found
                 for path in paths:  # Each listed path is known on its own as well: no second ls-tree.
                     self.listed.setdefault((side, (path,)), {path: found[path]} if path in found else {})
@@ -1162,13 +1142,6 @@ class Blobs:
                     raise error
                 self.listed[key] = {}
         return self.listed[key]
-
-    def vetoing(self, paths, links=False, side="head"):
-        """Whether a module nearer than the one looked for may answer to its name: one of the listed
-        files exists or, with links, one of the listed names is a symbolic link or a submodule (a
-        directory of that name with no __init__.py, or a file without a suffix, is no module)."""
-        found = self.entries(tuple(paths), side)
-        return any((side, path) in self.links for path in found) if links else bool(found)
 
     def text(self, blob):
         """A blob's text, or None when it is binary or not UTF-8."""
@@ -1271,19 +1244,22 @@ def signals_of(file, parsed, shown, blobs, deadline, allowed=None):
     if deadline is not None and time.monotonic() >= deadline:
         yield None  # The parses above may have used the share.
         return
-    # Names the base already imported in the same scope are not new, wherever they were: a moved
-    # import is not looked up, but the same import added to another function is.
-    known = {(scope, module, name) for _, _, module, name, scope, _ in imports(base)} if base else set()
+    # A name is new where the head imports it more times in a scope than the base did, wherever they
+    # were: a moved import is not looked up, but the same import added to another function is. So is
+    # one added to a second callback of two side by side, which share a scope as they have no names.
+    known = Counter((scope, module, name) for _, _, module, name, scope, _ in imports(base)) if base else Counter()
+    imported_now = imports(head)
+    now = Counter((scope, module, name) for _, _, module, name, scope, _ in imported_now)
     # Each new import statement, keyed by its first added line: one bisect per statement, so a hunk of
     # thousands of imports is read in n log n, and the deadline is checked as it goes.
     added = sorted(line.target_line_no for hunk in parsed for line in hunk if line.is_added)
     pending = {}
-    for count, (first, last, module, name, scope, line) in enumerate(imports(head)):
+    for count, (first, last, module, name, scope, line) in enumerate(imported_now):
         if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
             yield None
             return
         # A name written on a line the prompt does not show (beyond the hunk's context) is not used.
-        if (scope, module, name) in known or line not in shown:
+        if now[scope, module, name] <= known[scope, module, name] or line not in shown:
             continue
         index = bisect_left(added, first)
         if index < len(added) and added[index] <= last:
@@ -1417,7 +1393,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         """Whether a module nearer the caller than the source answers to a name the source is imported by:
         services/b/app/config.py for a caller in services/b of app.config, when the function changed in
         services/a/app/config.py. How the caller came by the name is not asked: any such module hides it."""
-        whole, near, bare = source.removesuffix(".py").removesuffix("/__init__"), [], set()
+        whole, near = source.removesuffix(".py").removesuffix("/__init__"), []
         for stem in module_stems(source):
             root = whole[:-len(stem)].rstrip("/")  # The directory this name of the source starts from.
             parent = posixpath.dirname(target)
@@ -1425,12 +1401,10 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                 if parent == root:
                     break  # From here up the source is the nearest.
                 near.extend(posixpath.join(parent, stem) + form for form in (".py", "/__init__.py"))
-                bare.add(posixpath.join(parent, stem.split("/")[0]))  # As a symbolic link, it can be that package.
                 if not parent:
                     break
                 parent = posixpath.dirname(parent)
-        # A directory the caller is in is no link, and no other of these names is in another of them.
-        return blobs.vetoing(near) or blobs.vetoing(sorted(name for name in bare if not target.startswith(name + "/")), links=True)
+        return bool(entries(near))
 
     def related(kind, source, term):
         is_route = kind == "route"
@@ -1499,10 +1473,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                 # Each group is resolved separately. A group naming more than one file is ambiguous,
                 # and so is the whole import: pkg.py beside pkg/__init__.py leaves open what pkg is.
                 groups = import_paths(path, term, hint)
-                if any(blobs.vetoing(group, names_module is LINKS) for group, names_module in groups
-                       if names_module in (None, LINKS)):
+                if any(entries(group) for group, names_module in groups if names_module is None):
                     continue  # A nearer module of that name may be what loads.
-                groups = [group for group in groups if group[1] not in (None, LINKS)]  # These name the module looked for.
                 if any(len(entries(group)) > 1 for group, _ in groups):
                     continue
                 resolved = []

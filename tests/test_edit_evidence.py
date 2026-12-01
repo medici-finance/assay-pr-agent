@@ -1989,19 +1989,17 @@ class EditEvidenceTest(unittest.TestCase):
         modules = {"routes/cjs.js": "const api = express.Router();\nmodule.exports = api;\n",
                    "routes/esm.js": "export const api = express.Router();\nconst v2 = Router();\nexport default v2;\n",
                    "routes/named.js": "const r = Router();\nexports.api = r;\n",
-                   # A client under the same names, a re-export (a second hop) and a module the head does not have.
+                   # A client under the same names.
                    "routes/client.js": "const api = axios.create();\nmodule.exports = api;\nexport { api };\nexport default api;\n",
                    "routes/again.js": 'export { api } from "./esm";\n'}
         importers = {"web/a.js": 'const api = require("../routes/cjs");\n',
                      "web/b.js": 'import "../routes/again";\nimport { api } from "../routes/esm";\nimport v2 from "../routes/esm";\n',
                      "web/c.js": 'const { api: orders } = require("../routes/named");\n',
                      "web/d.js": 'const api = require("../routes/client");\nimport { api as other } from "../routes/client";\n',
-                     "web/e.js": 'import { api } from "../routes/again";\nimport gone from "../routes/gone";\n',
                      "web/f.js": 'import { api } from "../routes/esm";\nfunction load(api) { return 1; }\n',
                      "web/g.js": 'import router from "../routes/client";\n'}
         calls = {"web/a.js": 'api.get("/orders", h);\n', "web/b.js": 'api.post("/items", h);\nv2.get("/v2/items", h);\n',
                  "web/c.js": 'orders.get("/named", h);\n', "web/d.js": 'api.get("/users");\nother.get("/users");\n',
-                 "web/e.js": 'api.get("/again", h);\ngone.get("/gone", h);\n',
                  # A parameter of that name is not the import.
                  "web/f.js": 'function load(api) { return api.get("/mine"); }\n',
                  # A name like a router's is taken for one as before, whatever its module holds.
@@ -2013,14 +2011,24 @@ class EditEvidenceTest(unittest.TestCase):
         expected = [("route", "web/a.js", "/orders", ""), ("route", "web/b.js", "/items", ""),
                     ("route", "web/b.js", "/v2/items", ""), ("route", "web/c.js", "/named", ""),
                     ("route", "web/g.js", "/by-name", "")]
-        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), expected)
-        # The module is read at the side the call is on: a removed route call is found through the base,
-        # where routes/cjs.js still exported a router, and an added one through the head, where it does not.
-        without = self.commit({**importers, "routes/cjs.js": "module.exports = axios.create();\n"})
+        blobs = self.blobs(base, head)
+        self.assertEqual(edit_evidence.signals(files, anchors, blobs), expected)
+        # As many modules as one selection reads, and each was: none of the receivers above went unjudged.
+        self.assertEqual(sorted(blobs.hops), ["routes/cjs", "routes/client", "routes/esm", "routes/named"])
+        self.assertEqual(len(blobs.hops), edit_evidence.MAX_HOPS)
+        # The module is read at the side the call is on. A removed route call is found through the base,
+        # where routes/cjs.js still exported a router, though the head's exports a client.
+        client = "module.exports = axios.create();\n"
+        without = self.commit({**importers, "routes/cjs.js": client})
         self.assertEqual(edit_evidence.signals(*self.changed(head, without)), expected)
-        again = self.commit({"web/a.js": importers["web/a.js"] + calls["web/a.js"]})
-        self.assertEqual(edit_evidence.signals(*self.changed(without, again)), [])
-        self.commit({"routes/cjs.js": modules["routes/cjs.js"]})
+        # An added one is found through the head: not where the same commit makes the module a client,
+        # and where the same commit makes it a router.
+        restored = self.commit({"routes/cjs.js": modules["routes/cjs.js"]})
+        flipped = self.commit({"web/a.js": importers["web/a.js"] + calls["web/a.js"], "routes/cjs.js": client})
+        self.assertEqual(edit_evidence.signals(*self.changed(restored, flipped)), [])
+        self.assertEqual(edit_evidence.signals(*self.changed(self.commit({"web/a.js": importers["web/a.js"]}),
+                                                             self.commit({"web/a.js": importers["web/a.js"] + calls["web/a.js"],
+                                                                          "routes/cjs.js": modules["routes/cjs.js"]}))), expected[:1])
         # Under --path a module outside the selection is not read, so its receiver stays an unknown name.
         blobs = self.blobs(base, head)
         self.assertEqual(edit_evidence.signals(files, anchors, blobs, allowed={"web/a.js"}), [])
@@ -2031,6 +2039,18 @@ class EditEvidenceTest(unittest.TestCase):
         last = self.commit({"web/a.js": importers["web/a.js"] + 'api.get("/orders", h);\napi.get("/refunds", h);\n',
                             "gateway.yaml": "path: /refunds\n"})
         self.assertEqual(self.evidence(head, last, shown="web/a.js"), ["Route config gateway.yaml:1: path: /refunds"])
+        # In a selection of its own, so that each is looked for: a re-export is a second hop, and a
+        # module the head does not have is no router. Nor is one two files answer to.
+        further = {"web/e.js": 'import { api } from "../routes/again";\nimport gone from "../routes/gone";\n'
+                               'import two from "../routes/two";\n'}
+        before = self.commit({**further, "routes/two.js": modules["routes/cjs.js"], "routes/two.ts": modules["routes/cjs.js"]})
+        after = self.commit({"web/e.js": further["web/e.js"] + 'api.get("/again", h);\ngone.get("/gone", h);\ntwo.get("/two", h);\n'})
+        *change, blobs = self.changed(before, after)
+        with patch.object(edit_evidence, "exports_router", wraps=edit_evidence.exports_router) as read:
+            self.assertEqual(edit_evidence.signals(*change, blobs), [])
+        self.assertEqual([call.args[0].path for call in read.call_args_list], ["routes/again.js"])
+        self.assertEqual(blobs.hops, {"routes/again": {("head", "api"): False}, "routes/gone": {("head", "default"): False},
+                                      "routes/two": {("head", "default"): False}})
 
     def test_the_forms_a_module_exports_a_router_in(self):
         def exported(text, path="routes.js"):
@@ -2103,52 +2123,54 @@ class EditEvidenceTest(unittest.TestCase):
         _, anchors, _, _ = engine.pack(files, [])
         self.assertEqual(edit_evidence.signals(files, anchors, blobs), [("route", "web/more.js", "/more/1", "")])
 
-    def test_sibling_anonymous_callbacks_are_scopes_of_their_own(self):
+    def test_an_import_a_scope_holds_more_of_than_the_base_did_is_new(self):
         first = 'describe("a", () => {\n  const db = require("./db");\n  it("x", () => { db.x(); });\n});\n'
         second = 'describe("b", () => {\n%s  it("y", () => {});\n});\n'
+        require = '  const db = require("./db");\n'
+        target = ["Import target db.js:1: export const db = 1;"]
         base = self.commit({"db.js": "export const db = 1;\n", "t.js": first + second % ""})
-        head = self.commit({"t.js": first + second % '  const db = require("./db");\n'})
-        self.assertEqual(self.evidence(base, head), ["Import target db.js:1: export const db = 1;"])
-        # An edit above both, and a changed line that keeps its import, still make no import new.
-        later = self.commit({"t.js": "const top = 1;\n" + first + second % '  const db = require("./db"); // same\n'})
+        head = self.commit({"t.js": first + second % require})
+        self.assertEqual(self.evidence(base, head), target)  # The second callback's own, though the first has one.
+        # A callback added above both, and a changed line that keeps its import, make no import new:
+        # callbacks have no names, and no number that an edit above them leaves alone.
+        later = self.commit({"t.js": 'describe("z", () => {});\n' + first + second % '  const db = require("./db"); // same\n'})
         self.assertEqual(self.evidence(head, later), [])
+        # A callback added above one that has the import brings one more.
+        below = self.commit({"t.js": second % require})
+        above = self.commit({"t.js": first + second % require})
+        self.assertEqual(self.evidence(below, above), target)
+        # Moved from one callback to the other, there are as many as before.
+        moved = self.commit({"t.js": first.replace(require, "") + second % require})
+        self.assertEqual(self.evidence(below, moved), [])
+        self.assertEqual(self.evidence(moved, self.commit({"t.js": first + second % ""})), [])
         nested = edit_evidence.parse("n.js", 'f(() => { g(() => { require("./a"); }); g(function () { require("./b"); }); });\n'
                                              'f(() => { require("./c"); });\nfunction named() { h(() => { require("./d"); }); }\n')
         self.assertEqual([(module, scope) for _, _, module, _, scope, _ in edit_evidence.imports(nested)],
-                         [("./a", (0, 0)), ("./b", (0, 1)), ("./c", (1,)), ("./d", ("named", 0))])
+                         [("./a", ("", "")), ("./b", ("", "")), ("./c", ("",)), ("./d", ("named", ""))])
+        # Python scopes all have names; the count is the same rule there.
+        body = "def run(fast):\n    from lib import helper\n    helper()\n" + "    x = 1\n" * 8 + "{}    return 1\n"
+        base = self.commit({"lib.py": "def helper(): pass\n", "app.py": body.format("")})
+        head = self.commit({"app.py": body.format("    if fast:\n        from lib import helper\n")})
+        self.assertEqual(self.evidence(base, head), ["Import target lib.py:1: def helper(): pass"])
+        self.assertEqual(self.evidence(head, self.commit({"app.py": body.format("    from lib import helper  # again\n")})), [])
 
-    def test_a_symbolic_link_named_like_the_module_is_a_nearer_module(self):
-        base = self.commit({"svc/main.py": "pass\n", "tools/run.py": "pass\n", "tools/utils/notes.txt": "notes\n",
-                            "bin/job.py": "pass\n", "bin/utils": "#!/bin/sh\n", "utils.py": "def charge(): pass\n",
-                            "real/__init__.py": "def charge(): return 1\n"})
-        (self.repo/"svc/utils").symlink_to("../real")
-        head = self.commit({"svc/main.py": "from utils import charge\n"})
-        self.assertEqual(self.git("ls-files", "-s", "svc/utils").split()[0], "120000")
-        self.assertEqual(self.evidence(base, head), [])  # svc/utils is the package real/, which Git lists nothing below.
-        # So is one where the module itself is looked for: billing -> real is found before billing.py.
-        (self.repo/"billing").symlink_to("real")
-        linked = self.commit({"billing.py": "def charge(): pass\n", "main.py": "from billing import charge\n"})
-        self.assertEqual(self.evidence(head, linked), [])
-        head = linked
-        # A directory with no __init__.py and a file without a suffix are no modules.
-        again = self.commit({"tools/run.py": "from utils import charge\n", "bin/job.py": "from utils import charge\n"})
-        self.assertEqual(self.evidence(head, again), ["Import target utils.py:1: def charge(): pass"])
-        # Git lists what a directory holds when it is named beside a path below it: only what was asked for is kept.
-        blobs = self.blobs(head, again)
-        self.assertEqual(set(blobs.entries(("tools", "tools/missing.py", "svc", "svc/utils"))), {"svc/utils"})
-        self.assertTrue(blobs.vetoing(("svc/utils",), links=True))
-        self.assertFalse(blobs.vetoing(("tools/utils", "bin/utils", "utils.py"), links=True))
+    def test_a_symbolic_link_is_not_taken_for_a_module_by_its_name(self):
+        # What a link is depends on its target, which is not read: a link to the package looked for, and
+        # one to a shell script, hide nothing.
+        base = self.commit({"main.py": "pass\n", "src/utils/__init__.py": "", "src/utils/money.py": "def charge(): pass\n",
+                            "bin/job.py": "pass\n", "scripts/tools.sh": "#!/bin/sh\n", "tools.py": "def run(): pass\n"})
+        (self.repo/"utils").symlink_to("src/utils")
+        (self.repo/"bin/tools").symlink_to("../scripts/tools.sh")
+        head = self.commit({"main.py": "from utils.money import charge\n", "bin/job.py": "from tools import run\n"})
+        self.assertEqual([self.git("ls-files", "-s", name).split()[0] for name in ("utils", "bin/tools")], ["120000"] * 2)
+        self.assertEqual(self.evidence(base, head), ["Import target tools.py:1: def run(): pass",
+                                                     "Import target src/utils/money.py:1: def charge(): pass"])
         guarded = "def load(path):\n    if not path:\n        return\n    return read(path)\n"
-        base = self.commit({"services/a/app/config.py": guarded, "shared/app/config.py": "def load(path): pass\n",
-                            "services/a/y.py": "pass\n", "services/b/x.py": "pass\n"})
-        (self.repo/"services/b/app").symlink_to("../../shared/app")
-        caller = "from app.config import load\ncfg = load(name)\n"
-        head = self.commit({"services/a/app/config.py": "def load(path):\n    return read(path)\n", "services/b/x.py": caller})
-        self.assertEqual(self.evidence(base, head, shown="services/a/app/config.py"), [])
-        again = self.commit({"services/a/y.py": caller})
-        self.assertEqual(self.evidence(head, again), [])  # Nothing to look up: the guard change is not in this patch.
-        self.assertEqual(self.evidence(base, again, shown="services/a/app/config.py"),
-                         ["Possible caller services/a/y.py:2: cfg = load(name)"])
+        base = self.commit({"app/config.py": guarded, "docs/notes.md": "notes\n", "jobs/run.py": "pass\n"})
+        (self.repo/"jobs/app").symlink_to("../docs")
+        head = self.commit({"app/config.py": "def load(path):\n    return read(path)\n",
+                            "jobs/run.py": "from app.config import load\ncfg = load(name)\n"})
+        self.assertEqual(self.evidence(base, head, shown="app/config.py"), ["Possible caller jobs/run.py:2: cfg = load(name)"])
 
     def test_a_javascript_export_assigned_again_at_the_top_level_has_no_defining_line(self):
         def line(text, name="save"):
