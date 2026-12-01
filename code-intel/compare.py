@@ -147,17 +147,19 @@ def char_index(path, text, column):
     return len(prefix) if prefix == text[:len(prefix)] else None
 
 
-def is_call(checkout, head, result, name):
-    """Whether the reference is a call of name, inside a function: `name(` at the occurrence's
-    own column, not merely somewhere on its line."""
-    if not name or not result.get("enclosing"):
+def is_call(checkout, head, result):
+    """Whether the reference is a call, inside a function: an identifier then `(` at the
+    occurrence's own column, not merely somewhere on its line. The identifier is not compared
+    with the symbol's name: SCIP reports a call through an alias (`import helper as h`) as a
+    reference to the original."""
+    if not result.get("enclosing"):
         return False
     lines = head_lines(checkout, head, result["path"])
     if not 1 <= result["line"] <= len(lines):
         return False
     text = lines[result["line"] - 1]
     at = char_index(result["path"], text, result.get("column", 0))
-    return at is not None and re.match(re.escape(name) + r"\s*\(", text[at:]) is not None
+    return at is not None and re.match(r"[A-Za-z_$][\w$]*\s*\(", text[at:]) is not None
 
 
 # A function declaration at the start of a line: the line rule edit_evidence used for callables
@@ -377,9 +379,9 @@ def compare_merge(args, ci, merge):
             res = answer["result"]
             name = symbol_name(symbol)
             # References include imports and uses that are not calls (a function passed as a
-            # value); only those that read as a call of the name count as callers.
+            # value); only those that read as a call count as callers.
             calls = reference_rows({"results": [r for r in res.get("results") or []
-                                                 if is_call(checkout, head, r, name)]})
+                                                 if is_call(checkout, head, r)]})
             question["scip"] = {"status": res["status"], "symbol": symbol, "references": reference_rows(res),
                                 "calls": calls, "truncated": res.get("truncated", False), "ms": answer["ms"]}
             # The reviewer's own term stays in "term"; SCIP's name for the function is apart.

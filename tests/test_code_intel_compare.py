@@ -48,27 +48,32 @@ class CallTests(unittest.TestCase):
     def setUp(self):
         compare._lines.clear()
         compare._lines[("h", "a.py")] = ["from m import helper", "def f():", "    return helper(1)",
-                                         "def g():", "    use(helper)", "    x = use(helper) or helper()"]
+                                         "def g():", "    use(helper)", "    x = use(helper) or helper()",
+                                         "def k():", "    return h(1)"]
         compare._lines[("h", "b.go")] = ['func f() { s := "é"; helper() }']
 
     def ref(self, path, line, column, inside=True):
         return {"path": path, "line": line, "column": column, **({"enclosing": {"symbol": "f()."}} if inside else {})}
 
     def test_only_calls_at_the_occurrence_count(self):
-        self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 3, 12), "helper"))
-        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 1, 15, inside=False), "helper"))  # the import
-        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 5, 9), "helper"))  # passed as a value
+        self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 3, 12)))
+        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 1, 15, inside=False)))  # the import
+        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 5, 9)))  # passed as a value
         # Passed as a value, with a call of the same name elsewhere on the line: not a call here.
         line = compare._lines[("h", "a.py")][5]
-        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 6, line.index("helper") + 1), "helper"))
-        self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 6, line.rindex("helper") + 1), "helper"))
-        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 9, 1), "helper"))
+        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 6, line.index("helper") + 1)))
+        self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 6, line.rindex("helper") + 1)))
+        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 9, 1)))
+
+    def test_a_call_through_an_alias_counts(self):
+        # `from m import helper as h`: SCIP reports h(1) as a reference to helper itself.
+        self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 8, 12)))
 
     def test_column_in_the_indexers_encoding(self):
         line = compare._lines[("h", "b.go")][0]
         column = len(line[:line.index("helper")].encode("utf-8")) + 1  # é is two bytes
-        self.assertTrue(compare.is_call(None, "h", self.ref("b.go", 1, column), "helper"))
-        self.assertFalse(compare.is_call(None, "h", self.ref("b.go", 1, line.index("helper") + 1), "helper"))
+        self.assertTrue(compare.is_call(None, "h", self.ref("b.go", 1, column)))
+        self.assertFalse(compare.is_call(None, "h", self.ref("b.go", 1, line.index("helper") + 1)))
 
 
 class QueryOutputTests(unittest.TestCase):
