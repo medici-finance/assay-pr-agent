@@ -1963,7 +1963,8 @@ def execute_review(args, verification_resources):
             else:
                 static[tool, path] = {"tool": tool, "path": path, "source": "local", "state": "could-not-check",
                                       "findings": [], "reason": "static check time budget exhausted"}
-        scanners.compare_base(static, scanned, checkout, base_checkout, patch_base, state_dir() / "osv-db", deadline)
+        scanners.compare_base(static, scanned, checkout, base_checkout, patch_base, state_dir() / "osv-db", deadline,
+                              head=change.head)
         if automatic_checkout is not None:
             drifted = drift.check(base_checkout, change.head, change.base, files,
                                   head_repo=None if checkout == base_checkout else checkout)

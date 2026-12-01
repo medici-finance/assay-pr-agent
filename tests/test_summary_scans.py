@@ -22,6 +22,39 @@ LOCK = "deps/requirements.txt"
 SLUG = "org/repo"
 
 
+def _note_child():
+    marker = os.environ.get("RECOVERY_PID_FILE")
+    if marker:
+        Path(marker).write_text(str(os.getpid()))
+
+
+def recover_with_slow_hashing(*args):
+    _note_child()
+    with patch.object(scanners.scan_cache, "executable", return_value="/bin/sh"), \
+            patch.object(scanners.scan_cache, "profile", side_effect=lambda *a, **k: time.sleep(30)):
+        return scanners.recover(*args)
+
+
+def recover_with_slow_git_read(*args):
+    _note_child()
+    with patch.object(scanners, "git", side_effect=lambda *a, **k: time.sleep(30)):
+        return scanners.recover(*args)
+
+
+def recover_with_slow_scan(*args):
+    _note_child()
+    with patch.object(scanners.scan_cache, "executable", return_value="/bin/sh"), \
+            patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+            patch.object(scanners.subprocess, "run", side_effect=lambda *a, **k: time.sleep(30)):
+        return scanners.recover(*args)
+
+
+def recover_quickly(head_root, head, base_root, base, tool, path, old_path, cache, findings):
+    _note_child()
+    return {"findings": [*findings, dict(rule="PYSEC-2", line=None, message="other 2.0")], "profile": "snapshot",
+            "baseline": [dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")]}
+
+
 class SummaryScannerTests(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory()
@@ -835,7 +868,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         # A base revision distinct from the head, holding the same lockfile.
         base_revision = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
             "user.email=t@example.org", "commit-tree", "HEAD^{tree}", "-m", "base"], text=True).strip()
-        # Only the base is scanned; the head is never scanned again.
+        # Without the head revision there is no recovery: only the base is scanned.
         with patch.object(scanners,"local",side_effect=[base]) as scan:
             scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,base_revision,self.root,
                                   time.monotonic()+15)
@@ -884,23 +917,73 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual([checks["osv-scanner", path]["comparison"] for path in (first, "b/requirements.txt", second)],
                          ["complete", "unavailable", "unavailable"])
 
-    def test_a_review_never_rescans_an_unprofiled_head(self):
+    def test_a_slow_recovery_step_never_outlasts_the_deadline(self):
+        for work in (recover_with_slow_hashing, recover_with_slow_git_read, recover_with_slow_scan):
+            with self.subTest(step=work.__name__):
+                advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+                lint = dict(rule="DL3007", line=1, message="pin it")
+                # The recovery reaches the real lockfile in the child, where one step is slow.
+                unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
+                profiled = dict(scanners.completed("hadolint", DOCKER, "local", [dict(lint)]), profile="snapshot")
+                files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in (LOCK, DOCKER)]
+                marker = self.root / (work.__name__ + ".pid")
+                base = dict(scanners.completed("hadolint", DOCKER, "local", []), profile="snapshot")
+                deadline = time.monotonic() + 4
+                with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}), \
+                        patch.object(scanners, "recover", work), \
+                        patch.object(scanners, "local", return_value=base):
+                    scanners.compare_base({("osv-scanner", LOCK): unprofiled, ("hadolint", DOCKER): profiled},
+                                          files, self.root, self.root, self.head, self.root, deadline, head=self.head)
+                # Returned before the deadline, with the child killed and reaped.
+                self.assertLessEqual(time.monotonic(), deadline)
+                with self.assertRaises(ProcessLookupError):
+                    os.kill(int(marker.read_text()), 0)
+                self.assertEqual(unprofiled["comparison"], "unavailable")
+                self.assertEqual(unprofiled["findings"], [advisory])
+                self.assertNotIn("profile", unprofiled)
+                # The profiled file was compared first, untouched by the slow recovery.
+                self.assertEqual(profiled["comparison"], "complete")
+
+    def test_a_fast_recovery_restores_the_comparison(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners, "recover", recover_quickly), \
+                patch.object(scanners, "local", side_effect=AssertionError("the parent never scans")):
+            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
+                                  self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual(unprofiled["comparison"], "complete")
+        self.assertEqual(unprofiled["profile"], "snapshot")
+        self.assertEqual([(r["rule"], r["change"]) for r in unprofiled["findings"]],
+                         [("PYSEC-1", "also reported on base"), ("PYSEC-2", "introduced")])
+
+    def test_a_recovery_keeps_every_head_occurrence_on_one_snapshot(self):
+        def lint(line):
+            return dict(rule="DL3008", line=line, message="pin versions")
+        head = [lint(1), lint(3)]
+        fewer = dict(scanners.completed("hadolint", DOCKER, "local", [lint(1)]), profile="p1")
+        same = dict(scanners.completed("hadolint", DOCKER, "local", head), profile="p1")
+        moved = dict(scanners.completed("hadolint", DOCKER, "local", []), profile="p2")
+        base = dict(scanners.completed("hadolint", DOCKER, "local", [lint(1)]), profile="p1")
+        args = (self.root, self.head, self.root, self.head, "hadolint", DOCKER, DOCKER, self.root, head)
+        for scans, expected in (([fewer], None), ([same, moved], None),
+                                ([same, base], {"findings": head, "profile": "p1", "baseline": [lint(1)]})):
+            with patch.object(scanners, "local", side_effect=scans):
+                self.assertEqual(scanners.recover(*args), expected)
+
+    def test_a_review_passes_its_head_to_the_comparison(self):
         file = source.File(DOCKER, "@@ -1 +1 @@\n-FROM ubuntu:22.04\n+FROM ubuntu:latest\n", "modified")
         change = source.Change(self.head, [file], self.urls[0], patch_base=self.head)
-        unprofiled = scanners.completed("hadolint", DOCKER, "local", [dict(rule="DL3007", line=1, message="m")])
         self.start(patch.object(cli, "forge_change", return_value=change))
         self.start(patch.object(scanners, "ci_results", return_value={}))
         self.start(patch.object(cli, "scan_files", return_value=[]))
-        # A profile is reachable now, so a recovery rescan would have been tried.
-        self.start(patch.object(scanners.scan_cache, "profile", return_value="tool1"))
-        scan = self.start(patch.object(scanners, "local", return_value=unprofiled))
+        self.start(patch.object(scanners, "local", return_value=scanners.completed("hadolint", DOCKER, "local", [])))
+        compare = self.start(patch.object(scanners, "compare_base"))
         self.start(patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}))
         args = cli.parser().parse_args(["--change", SLUG+"#7", "--expected-change-url", self.urls[0],
             "--repo", str(self.root), "--cache-dir", str(self.root/"cache"), "--max-input-tokens", "6000"])
-        report, _ = cli.run_request(args)
-        # Only the head scan itself ran: no rescan of the head, and no base scan without a head profile.
-        self.assertEqual(scan.call_count, 1)
-        self.assertEqual([c["comparison"] for c in report["static_checks"] if c["path"] == DOCKER], ["unavailable"])
+        cli.run_request(args)
+        self.assertEqual(compare.call_args.kwargs["head"], self.head)
 
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()

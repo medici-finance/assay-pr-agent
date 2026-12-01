@@ -1,8 +1,10 @@
 """Native scanner summaries and opt-in, anchored rule IDs for Regular."""
 from collections import Counter, defaultdict
 import json
+import multiprocessing
 import os
 from pathlib import Path, PurePosixPath
+import pickle
 import re
 import subprocess
 import tempfile
@@ -281,15 +283,82 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-def compare_base(checks, files, head_root, base_root, base, cache, deadline):
+# Seconds one recovery (see compare_base) may take, within the static-check deadline.
+RECOVERY_SECONDS = 30
+# Seconds reserved before a deadline to kill and reap a recovery child.
+REAP_SECONDS = 0.25
+
+
+def recover(head_root, head, base_root, base, tool, path, old_path, cache, findings):
+    """Scan the head again offline, then its base, against one advisory snapshot. Runs in a child process.
+
+    Returns the head findings, their profile and the baseline, or None. The rescan must report every
+    head occurrence, and both scans must share one profile (scanner, rules and archive fingerprint).
+    """
+    again = local(head_root, head, tool, path, cache, offline=True)
+    if (again["state"] != "complete" or not again.get("profile")
+            or Counter((r["rule"], r["message"], r["line"]) for r in findings)
+            - Counter((r["rule"], r["message"], r["line"]) for r in again["findings"])):
+        return None
+    before = local(base_root, base, tool, old_path, cache, offline=True)
+    if before["state"] != "complete" or before.get("profile") != again["profile"]:
+        return None
+    return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
+
+
+def _bounded_child(send, work, args):
+    try:
+        result = work(*args)
+    except BaseException:
+        result = None
+    try:
+        send.send(result)
+    finally:
+        send.close()
+
+
+def bounded(work, args, deadline):
+    """work(*args) in a spawned child process, or None if it has not answered by the absolute deadline.
+
+    The child is killed and reaped then, so nothing it does (hashing, Git reads, scans) runs past the
+    deadline, and the caller never waits beyond it.
+    """
+    if deadline - REAP_SECONDS - time.monotonic() <= 0:
+        return None
+    context = multiprocessing.get_context("spawn")
+    receive, send = context.Pipe(duplex=False)
+    child = None
+    try:
+        process = context.Process(target=_bounded_child, args=(send, work, args), daemon=True)
+        process.start()
+        child = process
+        send.close()
+        if receive.poll(max(0, deadline - REAP_SECONDS - time.monotonic())):
+            return receive.recv()
+        return None
+    except (OSError, EOFError, ValueError, pickle.PickleError, AttributeError):
+        return None
+    finally:
+        if child is not None:
+            if child.is_alive():
+                child.kill()
+            child.join()
+        receive.close()
+        send.close()
+
+
+def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
     """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence.
 
-    The head is never scanned again here. A head scan without a profile, or one whose profile moved
-    before the base scan (an advisory refresh in between), keeps its findings with the baseline
-    unavailable; a later review compares it when no refresh lands between its scans. The only scan this
-    starts is the base scan, and only while the static-check deadline has time left.
+    Profiled local scans are compared first, each with one base scan while the deadline has time left.
+    A local head scan without a profile, or one whose profile moved before its base scan (an advisory
+    refresh in between), is recovered afterwards with what is left: `recover` rescans the head and its
+    base in a child process that is killed at the deadline or after RECOVERY_SECONDS. A recovery that
+    does not finish, or loses a head occurrence, leaves the head's findings unchanged with the baseline
+    unavailable.
     """
     files = {file.path: file for file in files}
+    recoveries = []
     for (tool, path), check in sorted(checks.items()):
         if check["state"] != "complete" or not check["findings"]:
             continue
@@ -322,39 +391,57 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline):
             # A symlink, submodule or directory on base, at this path or renamed from another: the local
             # scanners refuse anything but a regular file, so nothing was reported there before.
             baseline = []
-        elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
-              and check["source"] == "local" and check.get("profile")):
+        elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
+            if not check.get("profile"):
+                recoveries.append((tool, path, check, file, old_path, root))
+                continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 continue
             before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
-            if before["state"] != "complete" or before.get("profile") != check["profile"]:
+            if before["state"] != "complete":
+                continue
+            if before.get("profile") != check["profile"]:
+                recoveries.append((tool, path, check, file, old_path, root))
                 continue
             baseline = before["findings"]
         else:
-            # A CI artifact attests the head, but does not identify its rule set or advisory DB. A local
-            # head scan without a profile cannot be matched to a base scan either.
+            # A CI artifact attests the head, but does not identify its rule set or advisory DB.
             continue
-        def identity(row):
-            # An advisory affecting the same dependency before and after a version bump is already present.
-            message = row["message"].rsplit(" ", 1)[0] if tool == "osv-scanner" else row["message"]
-            return row["rule"], message
+        label(tool, file, check, baseline)
+    for tool, path, check, file, old_path, root in recoveries:
+        if not head:
+            break
+        result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache, check["findings"]),
+                         min(deadline, time.monotonic() + RECOVERY_SECONDS))
+        if result is None:
+            continue
+        check["findings"], check["profile"] = result["findings"], result["profile"]
+        label(tool, file, check, result["baseline"])
 
-        pending = located(file, baseline, check["findings"], identity)
-        by_issue = Counter(identity(r) for r in baseline if pending is None or id(r) in pending)
-        head_counts = Counter(identity(r) for r in check["findings"] if "change" not in r)
-        for row in check["findings"]:
-            if "change" in row:
-                continue
-            issue = identity(row)
-            if issue not in by_issue:
-                row["change"] = "introduced"
-            elif head_counts[issue] > by_issue[issue]:
-                # At least one extra occurrence, but line numbers alone cannot identify it.
-                row["change"] = "increased count"
-            else:
-                row["change"] = "also reported on base"
-        check["comparison"] = "complete"
+
+def label(tool, file, check, baseline):
+    """Mark each head finding against the baseline and the comparison complete."""
+    def identity(row):
+        # An advisory affecting the same dependency before and after a version bump is already present.
+        message = row["message"].rsplit(" ", 1)[0] if tool == "osv-scanner" else row["message"]
+        return row["rule"], message
+
+    pending = located(file, baseline, check["findings"], identity)
+    by_issue = Counter(identity(r) for r in baseline if pending is None or id(r) in pending)
+    head_counts = Counter(identity(r) for r in check["findings"] if "change" not in r)
+    for row in check["findings"]:
+        if "change" in row:
+            continue
+        issue = identity(row)
+        if issue not in by_issue:
+            row["change"] = "introduced"
+        elif head_counts[issue] > by_issue[issue]:
+            # At least one extra occurrence, but line numbers alone cannot identify it.
+            row["change"] = "increased count"
+        else:
+            row["change"] = "also reported on base"
+    check["comparison"] = "complete"
 
 
 def located(file, baseline, rows, identity):
