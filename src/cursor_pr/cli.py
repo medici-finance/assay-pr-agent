@@ -1124,7 +1124,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         request = report.get("diagnostic_request")
         intro.append(f"Rejection details for request {request}." if request is not None else "Rejection details.")
     if tier == "f1":
-        body.append("Assay F1: General and Contracts, with no input-token budget.")
+        body.append("Assay F1: General and Contracts, with no input-token budget. "
+                    "Static scanners and CI reports are not part of Assay F1.")
         for row in report["passes"]:
             missing = f" Unopened diffs: {row['unopened']}." if row.get("unopened") else ""
             body.append(f"{row['name'].capitalize()} pass: {row['state']}.{missing}")
@@ -3010,7 +3011,7 @@ def main():
                 if args.expected_change_url and args.expected_change_url != project.change_url(number):
                     raise ReviewError("Configured project and expected change URL differ")
                 args.expected_change_url = project.change_url(number)
-                if args.scanner_ci is None:
+                if args.scanner_ci is None and not args.f1:
                     args.scanner_ci = project.scanner_ci
                 if args.request:
                     # The row is this review's own only if it is for this change. Until that is

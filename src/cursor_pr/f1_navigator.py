@@ -150,6 +150,7 @@ class Navigator:
         parts = raw.split(b"\0")
         self.changes = {os.fsdecode(p): status.decode("ascii") for status,p in zip(parts[::2],parts[1::2])}
         self.paths = tuple(self.changes)
+        self.shapes = {}
 
     def small(self, *args):
         p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -240,6 +241,21 @@ class Navigator:
                 if more:
                     row["next_column"] = column + len(piece) - len(decoder.getstate()[0])
                 yield row
+
+    def patch_shape(self, path):
+        """Return the patch rows that add or remove a line, and the head line span of each hunk."""
+        if path not in self.shapes:
+            changed, spans = set(), []
+            for row in self.line_rows("diff", path, None, 1):
+                if ("head_line" in row) != ("base_line" in row):
+                    changed.add(row["line"])
+                elif "head_line" not in row and (h := HUNK.match(row["text"].encode())):
+                    start, count = int(h[3]), int(h[4] or b"1")
+                    # A deletion-only hunk "+N,0" sits after head line N.
+                    if count or start:
+                        spans.append((start, start + max(count, 1) - 1))
+            self.shapes[path] = (frozenset(changed), tuple(spans))
+        return self.shapes[path]
 
     def lines(self, name, args):
         path, tree = args["path"], self.trees[args.get("tree", "head")]
@@ -357,7 +373,9 @@ def main():
 
 
 def serve(nav, requests, output, diff_log):
-    served = set()
+    # A path counts as opened only once this pass has received every added and removed
+    # row of its patch. A diff without such rows (binary, mode-only) needs any non-empty row.
+    served, received = set(), {}
     for line in requests:
         try:
             message = json.loads(line)
@@ -373,10 +391,21 @@ def serve(nav, requests, output, diff_log):
             payload = result.get("result") or {}
             if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
                 page = json.loads(payload["content"][0]["text"])
-                if page["path"] not in served and any(row["text"] for row in page["rows"]):
+                path = page["path"]
+                rows = {row["line"] for row in page["rows"] if row["text"]}
+                if path in served or not rows:
+                    continue
+                try:
+                    changed, _ = nav.patch_shape(path)
+                except (ValueError, OSError, subprocess.SubprocessError):
+                    continue
+                got = received.setdefault(path, set())
+                got.update(rows & changed)
+                if len(got) == len(changed):
                     with open(diff_log, "a", encoding="utf-8") as log:
-                        log.write(json.dumps(page["path"]) + "\n")
-                    served.add(page["path"])
+                        log.write(json.dumps(path) + "\n")
+                    served.add(path)
+                    del received[path]
 
 
 if __name__=="__main__":

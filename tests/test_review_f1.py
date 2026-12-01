@@ -33,8 +33,9 @@ options = pathlib.Path(os.environ["HOME"])
 is_contracts = "Independent contract" in prompt
 path = "y.py" if is_contracts and (options / "split").exists() else "x.py"
 offset = 1000 if (options / "empty-read").exists() else 1
+window = {"limit": 1} if (options / "header-only").exists() else {}
 requests = [{"jsonrpc":"2.0", "id":i, "method":"tools/call", "params":{"name":name,"arguments":args}}
-            for i, (name, args) in enumerate([("list_changed", {}), ("diff", {"path":path,"start_line":offset}),
+            for i, (name, args) in enumerate([("list_changed", {}), ("diff", {"path":path,"start_line":offset,**window}),
                 ("read", {"tree":"base","path":"x.py"}), ("search", {"tree":"head","query":"new"})])]
 result = subprocess.run([config("mcp_servers.repo.command"), *config("mcp_servers.repo.args")],
     input="".join(json.dumps(x)+chr(10) for x in requests), text=True, capture_output=True, check=True)
@@ -49,7 +50,8 @@ if is_contracts and (options / "missing-usage").exists():
 print(json.dumps({"type":"turn.completed","usage":{"input_tokens":100,"cached_input_tokens":20,"output_tokens":7}}))
 if failed:
     sys.exit(1)
-finding = {"file":"x.py","start_line":1,"end_line":1,"message":"The caller breaks.","severity":"high"}
+finding = {"file":"x.py","start_line":1,"end_line":1,"message":"The caller breaks.","severity":"high",
+           "changed_file":"x.py","changed_line":1}
 pathlib.Path(argv[argv.index("--output-last-message")+1]).write_text(json.dumps(
     {"evidence_complete":not (options / "missing-evidence").exists(), "findings":[finding, dict(finding, end_line=99)]}))
 '''
@@ -271,6 +273,75 @@ class F1Tests(unittest.TestCase):
             self.assertIn("needle", hit["text"])
             self.assertNotIn("\ufffd", hit["text"])
             self.assertTrue(line.encode()[hit["text_from_column"] - 1:].startswith(hit["text"].encode()))
+
+    def test_scanner_ci_is_rejected_not_silently_dropped(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        self.assertIn("cannot be combined", self.call("--scanner-ci", "{}")[1])
+        code, report = self.call()
+        with patch.object(cli, "post_comment") as posted:
+            cli.publish("acme/repo#1", report["head"], report)
+        self.assertIn("Static scanners and CI reports are not part of Assay F1", posted.call_args.args[3])
+        # A project's saved CI report settings are not an explicit option and must not block /review-f1.
+        os.environ.update(CURSOR_REVIEW_POLLER_CHILD="1", REVIEW_FORGE_PROJECT=json.dumps(dict(
+            url="https://github.com/acme/repo", provider="github", checkout=str(self.repo), requester_ids=[1],
+            scanner_ci={"hadolint": {"producer": "lint.yml"}})))
+        argv = ["cursor-review", "--f1", "--repo", str(self.repo), "--change", "acme/repo#1"]
+        err = io.StringIO()
+        with (patch("sys.argv", argv), contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err),
+              patch.object(cli, "forge_change", side_effect=cli.ReviewError("reached the forge"))):
+            cli.main()
+        self.assertIn("reached the forge", err.getvalue())
+
+    def two_file_change(self):
+        source = [f"line {n}" for n in range(1, 21)]
+        (self.repo / "x.py").write_text("\n".join(source) + "\n")
+        (self.repo / "y.py").write_text("unchanged\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "files")
+        base = self.git("rev-parse", "HEAD")
+        source[2] = "changed"
+        source[17] = "changed again"
+        (self.repo / "x.py").write_text("\n".join(source) + "\n")
+        self.git("commit", "-qam", "two hunks")
+        return f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"), str(self.root))
+
+    def test_findings_must_be_tied_to_the_frozen_diff(self):
+        with contextlib.closing(self.two_file_change()) as nav:
+            def item(path, line, cause_path, cause_line):
+                return dict(file=path, start_line=line, end_line=line, message=f"{path}:{line}", severity="high",
+                            changed_file=cause_path, changed_line=cause_line)
+            findings, dropped = f1.validated([
+                item("x.py", 3, "x.py", 3),          # in a changed hunk
+                item("y.py", 1, "x.py", 18),         # unchanged callee, linked to a changed line
+                item("y.py", 1, "y.py", 1),          # pre-existing defect found by search
+                item("x.py", 10, "x.py", 10),        # unchanged line of a changed file
+                item("y.py", 1, "x.py", 10),         # link to an unchanged line
+                item("y.py", 1, "nope.py", 1),       # link outside the change
+            ], nav)
+            self.assertEqual([f["message"] for f in findings], ["x.py:3", "y.py:1"])
+            self.assertEqual(len(dropped), 4)
+            self.assertTrue(all("not tied" in d["reason"] for d in dropped))
+        self.assertIn("changed_line", f1.SCHEMA["properties"]["findings"]["items"]["required"])
+
+    def test_coverage_requires_every_changed_line_of_a_diff(self):
+        with contextlib.closing(self.two_file_change()) as nav:
+            log = self.root / "served"
+            def ask(**arguments):
+                call = {"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                        "params":{"name":"diff","arguments":dict(path="x.py", **arguments)}}
+                return json.dumps(call)
+            # Headers only, then the first hunk only: changed lines of the second hunk were never served.
+            f1_navigator.serve(nav, [ask(limit=1), ask(limit=12)], io.StringIO(), log)
+            self.assertFalse(log.exists())
+            f1_navigator.serve(nav, [ask(limit=12), ask(start_line=13)], io.StringIO(), log)
+            self.assertEqual(log.read_text().splitlines(), ['"x.py"'])
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        profile = self.root / "login/codex"
+        profile.mkdir(parents=True)
+        (profile / "header-only").touch()
+        code, report = self.call()
+        self.assertEqual((code, report["state"]), (2, "model-unavailable"))
+        self.assertEqual(report["coverage"]["diff_paths_opened"], 0)
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

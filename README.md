@@ -621,7 +621,10 @@ Post `/review-f1` on a configured PR or MR. For a local checkout with the review
 run `cursor-review --f1 --base main --head HEAD` with `REVIEW_PROVIDER=codex` and `REVIEW_AUTH_MODE=login`.
 The reviewer uses the configured Codex model, defaulting to `gpt-6.2-sol`, with `xhigh` reasoning. General and
 Contracts independently read the diff and search base and head through a read-only Git navigator. The output combines
-their findings, validates cited ranges against the frozen head, and removes exact duplicates. Each pass can run
+their findings, validates cited ranges against the frozen head, and removes exact duplicates. Each finding must
+overlap a changed hunk or name the changed head line that causes it, so a pre-existing defect found by search in
+unchanged code is dropped. A diff counts as opened for a pass only once that pass has received every added and
+removed line of it. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Each pass can run
 for up to one hour. There is no configured input-token or finding-count budget. An installation or repository monthly
 input allowance precludes this mode because its input cannot be reserved in advance.
 
