@@ -498,6 +498,91 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         shown = [line for line in scanners.summary([dockerfile]) if line.startswith("- `")]
         self.assertIn("DL3009", shown[0])
 
+    def test_a_fixed_occurrence_does_not_hide_one_added_elsewhere(self):
+        patch_text = "@@ -1,3 +1,4 @@\n FROM a\n-RUN bad\n RUN ok\n+RUN x\n+RUN bad2\n"
+        file = source.File(DOCKER, patch_text, "modified")
+        def lint(rule, line):
+            return dict(rule=rule, line=line, message="same message")
+        head = dict(scanners.completed("hadolint",DOCKER,"local",[lint("DL2",2),lint("DL1",4)]), profile="tool1")
+        base = dict(scanners.completed("hadolint",DOCKER,"local",[lint("DL1",2),lint("DL2",3)]), profile="tool1")
+        with patch.object(scanners,"local",return_value=base):
+            scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15)
+        # DL1 was fixed on base line 2 and added on head line 4; DL2 only moved with its unchanged line.
+        self.assertEqual([(r["rule"],r["change"]) for r in head["findings"]],
+                         [("DL2","also reported on base"),("DL1","introduced")])
+        self.assertEqual(scanners.model_checks({("hadolint",DOCKER):head})[0]["findings"][0]["rule"], "DL1")
+
+    def test_operator_hadolint_config_reaches_the_scan_and_the_profile(self):
+        binary = self.root / "bin" / "hadolint"
+        binary.parent.mkdir()
+        binary.write_text("""#!/usr/bin/env python3
+import json, sys
+config = open(sys.argv[sys.argv.index('--config') + 1]).read().strip()
+print(json.dumps([dict(file=sys.argv[-1],code='DL3026',message=config,line=1)]))
+""")
+        binary.chmod(0o700)
+        config = self.root / "hadolint.yaml"
+        config.write_text("trustedRegistries: [registry.example.org]\n")
+        cache = self.root / "state" / "osv-db"
+        with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"],
+                                     "REVIEW_HADOLINT_CONFIG": str(config)}):
+            first = scanners.local(self.root, self.head, "hadolint", DOCKER, cache)
+            self.assertEqual(first["findings"][0]["message"], "trustedRegistries: [registry.example.org]")
+            config.write_text("trustedRegistries: [registry.example.org, mirror.example.org]\n")
+            second = scanners.local(self.root, self.head, "hadolint", DOCKER, cache)
+            self.assertFalse(second.get("cache_hit"))
+            self.assertNotEqual(first["profile"], second["profile"])
+        with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"]}):
+            builtin = scanners.local(self.root, self.head, "hadolint", DOCKER, cache)
+        self.assertEqual(builtin["findings"][0]["message"], "{}")
+
+    def test_a_daily_sweep_prunes_shards_that_receive_no_writes(self):
+        results = self.root/"scanner-results"
+        quiet = results/"cd"
+        quiet.mkdir(parents=True)
+        stale = quiet/("cd"+"0"*62+".json")
+        stale.write_text("{}")
+        old = time.time() - scanners.scan_cache.RETENTION - 60
+        os.utime(stale, (old, old))
+        scanners.scan_cache.store(results/"ab"/("ab"+"2"*62+".json"), [])
+        self.assertFalse(stale.exists())
+        # The marker holds the next sweep off for a day.
+        stale.write_text("{}")
+        os.utime(stale, (old, old))
+        scanners.scan_cache.store(results/"ab"/("ab"+"3"*62+".json"), [])
+        self.assertTrue(stale.exists())
+
+    def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
+        base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
+        empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
+            "user.email=t@example.org", "commit-tree", base, "-m", "empty"], text=True).strip()
+        file = source.File(DOCKER, "@@ -0,0 +1 @@\n+FROM ubuntu:latest\n", "added")
+        change = source.Change(self.head, [file], self.urls[0], patch_base=empty)
+        result = scanners.completed("hadolint", DOCKER, "local", [dict(rule="DL9999", line=1, message="x")])
+        self.start(patch.object(cli, "forge_change", return_value=change))
+        self.start(patch.object(scanners, "ci_results", return_value={}))
+        self.start(patch.object(scanners, "local", return_value=result))
+        self.start(patch.object(cli, "scan_files", return_value=[]))
+        invoke = self.start(patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}))
+        args = cli.parser().parse_args(["--change", SLUG+"#7", "--expected-change-url", self.urls[0],
+            "--repo", str(self.root), "--cache-dir", str(self.root/"cache"), "--max-input-tokens", "6000"])
+        with patch.dict(os.environ, {"REVIEW_NATIVE_SCAN_EVIDENCE": "0"}):
+            original, _ = cli.run_request(args)
+        # The plain prompt takes exactly half the budget, so a retry still fits; the hints would not.
+        args.max_input_tokens = 2 * original["estimated_input_tokens"]
+        args.retry_interrupted = True
+        args.cache_dir = self.root/"cache-retry"
+        with patch.dict(os.environ, {"REVIEW_NATIVE_SCAN_EVIDENCE": "1"}):
+            retryable, _ = cli.run_request(args)
+        self.assertNotIn("DL9999", invoke.call_args.args[0])
+        self.assertLessEqual(2 * retryable["estimated_input_tokens"], args.max_input_tokens)
+        args.retry_interrupted = False
+        args.cache_dir = self.root/"cache-plain"
+        with patch.dict(os.environ, {"REVIEW_NATIVE_SCAN_EVIDENCE": "1"}):
+            cli.run_request(args)
+        self.assertIn("DL9999", invoke.call_args.args[0])
+
     def test_summary_keeps_dependency_advisories_ahead_of_new_lint(self):
         lint = [dict(rule="DL3008",line=n,message="pin versions",change="introduced") for n in range(1,41)]
         dockerfile = dict(scanners.completed("hadolint",DOCKER,"local",lint),comparison="complete")

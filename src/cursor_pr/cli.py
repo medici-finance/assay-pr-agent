@@ -2046,7 +2046,12 @@ def execute_review(args, verification_resources):
             candidate, size, native_full, omitted = fit(files, [*checks, *native], limit, cap, **fit_options)
             # Native hints only use spare room: with them the whole prompt, including the patch, author
             # context and history, must still fit untrimmed, so they never displace anything.
-            if native_full <= limit and candidate[3] and candidate[1] == first_pack[1] and omitted == dropped:
+            ceiling = limit
+            if (args.retry_interrupted and not args.request and getattr(args, "expected_head", None) is None
+                    and 2 * estimated <= budget):
+                # run_pass admits a retry only if a second attempt fits what the first leaves: keep that room.
+                ceiling = min(limit, budget // 2)
+            if native_full <= ceiling and candidate[3] and candidate[1] == first_pack[1] and omitted == dropped:
                 first_pack, estimated, full = candidate, size, native_full
     prompt, anchors, unseen, has_text = first_pack
     plans = []

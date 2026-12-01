@@ -12,6 +12,7 @@ import time
 # Entries orphaned by a new advisory archive or release are removed after this many seconds. A live one
 # removed with them is only scanned again.
 RETENTION = 30 * 86400
+SWEEP_INTERVAL = 86400
 
 
 def digest(value):
@@ -37,6 +38,22 @@ def _code_version(sources):
     return digest([file_digest(path) for path in sources])
 
 
+# Bound on an operator's Hadolint configuration file.
+CONFIG_LIMIT = 64 * 1024
+
+
+def hadolint_config():
+    """The configuration Hadolint runs with: the operator's REVIEW_HADOLINT_CONFIG, or built-in rules only."""
+    configured = os.getenv("REVIEW_HADOLINT_CONFIG", "")
+    if not configured:
+        return b"{}"
+    with Path(configured).open("rb") as stream:
+        data = stream.read(CONFIG_LIMIT + 1)
+    if len(data) > CONFIG_LIMIT:
+        raise OSError("Hadolint configuration exceeds size limit")
+    return data
+
+
 def profile(tool, db):
     """The local runner supplies one file and built-in rules. CI profiles are unknown."""
     executable = shutil.which(tool)
@@ -49,6 +66,8 @@ def profile(tool, db):
                 archives.append((path.parent.name, file_digest(path)))
             if not archives:
                 return None
+        elif tool == "hadolint":
+            archives.append(("hadolint-config", hashlib.sha256(hadolint_config()).hexdigest()))
         return digest(["isolated-scan-v1", _code_version(SOURCES), tool, file_digest(Path(executable)), archives,
                        os.getenv("REVIEW_WITHHELD_IDENTIFIERS", ""),
                        os.getenv("REVIEW_PRIVATE_REPOSITORIES", "")])
@@ -78,13 +97,24 @@ def store(path, findings):
             tmp = Path(stream.name)
             json.dump({"key": path.stem, "findings": findings}, stream)
         os.replace(tmp, path)
-        # Prune the shard just written to: every shard receives writes, so the whole cache stays bounded.
-        cutoff = time.time() - RETENTION
-        # A write cut off by a hard kill leaves a .tmp file behind; it expires the same way.
-        for entry in [*path.parent.glob("*.json"), *path.parent.glob("*.tmp")]:
-            with contextlib.suppress(OSError):
-                if entry.stat().st_mtime < cutoff:
-                    entry.unlink()
+        # Prune the shard just written to, and every shard at most once a day, tracked by a marker file.
+        now = time.time()
+        shards = [path.parent]
+        marker = path.parent.parent / ".swept"
+        try:
+            due = marker.stat().st_mtime < now - SWEEP_INTERVAL
+        except FileNotFoundError:
+            due = True
+        if due:
+            marker.touch()
+            os.utime(marker, (now, now))
+            shards = [entry for entry in path.parent.parent.iterdir() if entry.is_dir() and not entry.is_symlink()]
+        for shard in shards:
+            # A write cut off by a hard kill leaves a .tmp file behind; it expires the same way.
+            for entry in [*shard.glob("*.json"), *shard.glob("*.tmp")]:
+                with contextlib.suppress(OSError):
+                    if entry.stat().st_mtime < now - RETENTION:
+                        entry.unlink()
     except OSError:
         pass
     finally:

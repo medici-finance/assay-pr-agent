@@ -15,7 +15,7 @@ import httpx
 
 from . import scan_cache
 from .artifacts import LIMIT, fetch_report
-from .source import ReviewError, git
+from .source import ReviewError, base_line, git, hunks
 
 TOOLS = ("hadolint", "zizmor", "osv-scanner")
 ADVISORY_SUMMARY_LIMIT = 300
@@ -214,9 +214,10 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
             target.write_bytes(blob)
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CONFIG_DIRS": tmp}
             if tool == "hadolint":
-                # Ignore ambient system or user rules. This is the published built-in profile.
+                # Ignore ambient system or user rules: only the built-in rules or the operator's
+                # REVIEW_HADOLINT_CONFIG apply, and the profile carries that file's digest.
                 config = home / "hadolint.yaml"
-                config.write_text("{}")
+                config.write_bytes(scan_cache.hadolint_config())
                 argv = [tool, "--config", str(config), "--format", "json", "--no-fail", "./" + path]
             elif tool == "zizmor":
                 argv = [tool, "--offline", "--no-exit-codes", "--format", "sarif", "./" + path]
@@ -312,9 +313,12 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             message = row["message"].rsplit(" ", 1)[0] if tool == "osv-scanner" else row["message"]
             return row["rule"], message
 
-        by_issue = Counter(identity(r) for r in baseline)
-        head_counts = Counter(identity(r) for r in check["findings"])
+        pending = located(file, baseline, check["findings"], identity)
+        by_issue = Counter(identity(r) for r in baseline if pending is None or id(r) in pending)
+        head_counts = Counter(identity(r) for r in check["findings"] if "change" not in r)
         for row in check["findings"]:
+            if "change" in row:
+                continue
             issue = identity(row)
             if issue not in by_issue:
                 row["change"] = "introduced"
@@ -324,6 +328,38 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             else:
                 row["change"] = "also reported on base"
         check["comparison"] = "complete"
+
+
+def located(file, baseline, rows, identity):
+    """Pair head and base occurrences on lines the patch leaves unchanged.
+
+    Paired head rows are marked as also reported on base. Returns the ids of the base rows left to
+    compare by count, without those on lines the patch removed: a removed occurrence was fixed and does
+    not account for one elsewhere. None when the patch cannot map lines; then every row is counted.
+    """
+    for row in rows:
+        row.pop("change", None)
+    if not file.patch or file.absent:
+        return None
+    try:
+        patch = hunks(file)
+        removed = {line.source_line_no for hunk in patch for line in hunk if line.is_removed}
+        places = defaultdict(list)
+        for row in baseline:
+            if type(row["line"]) is int:
+                places[row["line"], identity(row)].append(row)
+        paired = set()
+        for row in rows:
+            if type(row["line"]) is int and row["line"] > 0:
+                old = base_line(patch, row["line"])
+                if old is not None and places[old, identity(row)]:
+                    paired.add(id(places[old, identity(row)].pop()))
+                    row["change"] = "also reported on base"
+    except (ReviewError, ValueError, TypeError, AttributeError, IndexError):
+        for row in rows:
+            row.pop("change", None)
+        return None
+    return {id(row) for row in baseline if id(row) not in paired and row["line"] not in removed}
 
 
 def model_checks(checks):
