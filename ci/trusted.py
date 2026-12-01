@@ -363,10 +363,8 @@ def item(entries, address, expect_head=None, expect_digest=None, author_trusted=
         return False, why
     pull = node.get("__typename") == "PullRequest"
     if author_trusted and not pull:
-        return False, f"{address}: an issue is never written to by a loop; --author-trusted is for pull requests"
-    if author_trusted and (expect_head is None or expect_digest is None):
-        # The gate for a write binds the snapshot the loop read, or it binds nothing.
-        return False, f"{address}: --author-trusted needs --expect-head and --expect-digest from your last check"
+        # A misuse, not a judgement of the item: exit 2, so a broken loop does not pass for a cautious one.
+        raise ValueError(f"{address} is an issue, which a loop never writes to; --author-trusted is for pull requests")
     # The item, its events, comments and reviews are separate reads. An edit or push between the
     # first and an admission read after it would pass for the text first read, so the item is read
     # again and must be the same: the snapshot judged is the snapshot reported.
@@ -419,6 +417,9 @@ def options(argv):
         rest = rest[2:]
     head, text = expected.get("--expect-head"), expected.get("--expect-digest")
     if (head is not None and not FULL_SHA.fullmatch(head)) or (text is not None and not DIGEST.fullmatch(text)):
+        return None
+    if expected.get("--author-trusted") and (head is None or text is None):
+        # The gate for a write binds the snapshot the loop read, or it binds nothing: refused as usage.
         return None
     return argv[2], head, text, bool(expected.get("--author-trusted"))
 
