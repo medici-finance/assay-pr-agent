@@ -95,6 +95,9 @@ def parse(value):
         if match[3].split("/", 1)[0].endswith(":443") or match[3] != installation("https://" + match[3]):
             raise TrustError(f"{NAME} entry {position} names its installation in a form other than "
                              "host[:port][/path], with no default port and no trailing slash")
+        if re.split(r"[:/]", match[3], maxsplit=1)[0] in ("github", "gitlab"):
+            raise TrustError(f"{NAME} entry {position} names a forge, not its installation: "
+                             "write its host, such as login:123@github.com")
         entries.append(Submitter(match[3], match[1], int(match[2])))
     ids = [(entry.installation, entry.id) for entry in entries]
     if len(set(ids)) != len(ids):

@@ -66,6 +66,10 @@ class TrustedListTests(unittest.TestCase):
                 trusted.parse(value)
         with self.assertRaisesRegex(trusted.TrustError, "more than once"):
             trusted.parse("a:1@github.com,b:1@github.com")
+        # A bare forge name is a typo for its host, not an installation.
+        for value in ("a:1@github", "a:1@gitlab:8443", "a:1@gitlab/x"):
+            with self.subTest(value=value), self.assertRaisesRegex(trusted.TrustError, "names a forge"):
+                trusted.parse(value)
         # A single-label host, such as an internal GitLab, is a host like any other.
         self.assertEqual(trusted.parse("a:1@git"), {trusted.Submitter("git", "a", 1)})
         # The same number on two installations is two accounts.
