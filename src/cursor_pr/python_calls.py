@@ -58,8 +58,8 @@ def local_calls(data):
             warnings.simplefilter("ignore")
             tree = ast.parse(text)
             table = symtable.symtable(text, "<index>", "exec")
-    except (SyntaxError, UnicodeError, ValueError, RecursionError):
-        return set()
+    except (SyntaxError, UnicodeError, ValueError, RecursionError, MemoryError):
+        return set()  # 3.12's parser raises MemoryError for source nested too deeply
     # A function named like a builtin is left out: any call that runs before its definition,
     # directly or through a helper, reaches the builtin. For any other name such a call
     # fails with NameError, so a call that runs at all reaches this function.

@@ -79,5 +79,5 @@ callback = lambda z=check(): z
         self.assertEqual(caught, [])
 
     def test_invalid_source_leaves_syntax_index_available(self):
-        for data in (b"def broken(:", b"\xff", b"a\x00b"):
+        for data in (b"def broken(:", b"\xff", b"a\x00b", b"def f(): pass\nx = " + b"-" * 7000 + b"1\nf()\n"):
             self.assertEqual(local_calls(data), set())

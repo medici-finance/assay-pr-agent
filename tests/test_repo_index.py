@@ -237,6 +237,12 @@ class RepositoryIndexTest(unittest.TestCase):
         if (self.cache / index.DATABASE).exists():
             with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
                 self.assertEqual(db.execute("SELECT count(*) FROM owners").fetchone()[0], 0)
+        # An unfetched blob at a path the index would skip anyway (an unsupported type) does not matter.
+        head = self.commit(**{"image.png": "x" * (index.MAX_FILE + 1)})
+        limited = self.repo.parent / "limited"
+        subprocess.run(["git", "clone", "-q", f"--filter=blob:limit={index.MAX_FILE}", "--no-checkout",
+                        self.repo.as_uri(), str(limited)], check=True, stderr=subprocess.DEVNULL)
+        self.assertEqual(index.build(limited, "HEAD", self.cache)[:2], (head, 1))
 
     def test_cli_continues_after_any_error_in_one_repository(self):
         argv = ["cursor-review-index", "--repo", str(self.repo), "--cache-dir", str(self.cache)]

@@ -173,11 +173,7 @@ def inventory(commit, args, env):
             continue
         meta, _, path_bytes = entry.partition(b"\t")
         mode, kind, oid, size = meta.split()
-        if mode in (b"100644", b"100755") and kind == b"blob" and not size.isdigit():
-            # A blobless partial clone reports an unfetched blob's size as `BAD`. Publish no
-            # snapshot of this commit rather than one that later builds would reuse incomplete.
-            raise ReviewError("Repository blobs are not available locally")
-        if mode not in (b"100644", b"100755") or kind != b"blob" or int(size) > MAX_FILE:
+        if mode not in (b"100644", b"100755") or kind != b"blob" or size.isdigit() and int(size) > MAX_FILE:
             continue
         try:
             path = path_bytes.decode()
@@ -194,6 +190,10 @@ def inventory(commit, args, env):
             lang = "text"
         if not path.isprintable():
             continue
+        if not size.isdigit():
+            # A partial clone reports an unfetched blob's size as `BAD`. Publish no snapshot of
+            # this commit rather than one that later builds would reuse with this file missing.
+            raise ReviewError("Repository blobs are not available locally")
         blob = oid.decode("ascii")
         files.append((commit, path, lang, blob))
         objects[blob][lang] = int(size)
