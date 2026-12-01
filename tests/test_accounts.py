@@ -7,13 +7,15 @@ from cursor_pr import accounts
 from cursor_pr.config import project_from
 
 
-def serve(status, payload):
+def serve(status, payload, headers=None):
     """Route accounts.httpx.get through a mock transport; return the recorded requests."""
     calls = []
 
     def handler(request):
         calls.append(request)
-        return httpx.Response(status, json=payload)
+        if isinstance(payload, str):
+            return httpx.Response(status, text=payload, headers=headers)
+        return httpx.Response(status, json=payload, headers=headers)
 
     client = httpx.Client(transport=httpx.MockTransport(handler))
     patcher = patch.object(accounts.httpx, "get",
@@ -51,7 +53,7 @@ class AccountTests(unittest.TestCase):
         with patch("builtins.input", side_effect=answers), patch("cursor_pr.config.notice") as notice:
             rows = prompt_config()["projects"]
         self.assertEqual(rows[0]["requester_ids"], [583231])
-        self.assertRegex(str(notice.call_args_list[0].args[0]), "^GitHub refused the username lookup .* Enter numeric IDs instead")
+        self.assertRegex(str(notice.call_args_list[0].args[0]), "^GitHub refused the username lookup\\. Enter numeric IDs instead")
 
     def test_runtime_config_still_requires_numeric_ids(self):
         row = dict(provider="github", url="https://github.com/org/repo", requester_ids=["alice"], managed=True)
@@ -91,8 +93,10 @@ class AccountTests(unittest.TestCase):
 
     def test_failed_lookups_are_not_reported_as_unknown_users(self):
         cases = [
-            ("github", 403, {"message": "API rate limit exceeded for 203.0.113.9."}, "GitHub refused the username lookup"),
-            ("github", 401, {"message": "Bad credentials"}, "GitHub refused the username lookup"),
+            ("github", 403, {"message": "API rate limit exceeded for 203.0.113.9."}, "GitHub is limiting requests",
+             {"X-RateLimit-Remaining": "0"}),
+            ("github", 403, {"message": "Forbidden"}, r"^GitHub refused the username lookup\. Enter"),
+            ("github", 401, {"message": "Bad credentials"}, r"^GitHub refused the username lookup\. Enter"),
             ("github", 429, {"message": "Too Many Requests"}, "GitHub is limiting requests"),
             ("github", 502, {"message": "Server Error"}, r"GitHub could not answer the username lookup \(HTTP 502\)"),
             ("github", 400, {"message": "Bad Request"}, r"GitHub could not answer the username lookup \(HTTP 400\)"),
@@ -101,11 +105,13 @@ class AccountTests(unittest.TestCase):
             ("gitlab", 429, {"message": "Retry later"}, "GitLab is limiting requests"),
             ("gitlab", 503, {"message": "Service Unavailable"}, r"GitLab could not answer the username lookup \(HTTP 503\)"),
             ("gitlab", 404, {"message": "404 Not Found"}, r"GitLab could not answer the username lookup \(HTTP 404\)"),
+            ("gitlab", 200, "<html>proxy sign-in</html>", "GitLab gave an unexpected answer"),
+            ("gitlab", 200, {"message": "not a list"}, "GitLab gave an unexpected answer"),
         ]
-        for forge, status, payload, message in cases:
-            with self.subTest(forge=forge, status=status):
+        for forge, status, payload, message, *headers in cases:
+            with self.subTest(forge=forge, status=status, payload=payload):
                 accounts.cache.clear()
-                _, stop = serve(status, payload)
+                _, stop = serve(status, payload, *headers)
                 self.addCleanup(stop)
                 with self.assertRaises(ValueError) as caught:
                     if forge == "github":

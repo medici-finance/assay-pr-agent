@@ -40,12 +40,14 @@ def body(response):
 def unanswered(forge, response):
     """Raise when the forge did not answer the lookup, so it is not mistaken for an unknown user."""
     status = response.status_code
-    if status in (401, 403):
-        reason = "the reviewer token was not accepted or lacks access" if forge == "GitLab" else \
-            "usually its hourly limit for unauthenticated requests"
-        raise ValueError(f"{forge} refused the username lookup ({reason}). {INSTEAD}")
-    if status == 429:
+    limited = response.headers.get("x-ratelimit-remaining") == "0"
+    if status == 429 or (status == 403 and limited):
         raise ValueError(f"{forge} is limiting requests, so the username lookup could not be done. {INSTEAD}")
+    if status in (401, 403):
+        reason = " (the reviewer token was not accepted or lacks access)" if forge == "GitLab" else ""
+        raise ValueError(f"{forge} refused the username lookup{reason}. {INSTEAD}")
+    if 200 <= status < 300:
+        raise ValueError(f"{forge} gave an unexpected answer to the username lookup. {INSTEAD}")
     raise ValueError(f"{forge} could not answer the username lookup (HTTP {status}). {INSTEAD}")
 
 
@@ -76,7 +78,9 @@ def gitlab_id(login, base, token, *, verify=True):
         if not response.is_success:
             unanswered("GitLab", response)
         users = body(response)
-        matches = [u for u in users if isinstance(u, dict) and str(u.get("username", "")).casefold() == login.casefold()] if isinstance(users, list) else []
+        if not isinstance(users, list):
+            unanswered("GitLab", response)
+        matches = [u for u in users if isinstance(u, dict) and str(u.get("username", "")).casefold() == login.casefold()] 
         if len(matches) != 1 or type(matches[0].get("id")) is not int:
             raise ValueError(f"GitLab has no user named {login!r} visible to the reviewer token")
         cache[key] = matches[0]["id"]
