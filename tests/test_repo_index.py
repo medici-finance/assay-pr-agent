@@ -111,6 +111,15 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertTrue(mounts["/repos"]["readOnly"])
         self.assertTrue(mounts["/config/projects.json"]["readOnly"])
 
+    def test_exact_identifier_and_multiline_import_anchors(self):
+        name = b"x" * 96
+        for language in ("text", "python"):
+            values = index.postings(language, name + b"y()")
+            self.assertFalse(any(term == name.decode() for term, _, _ in values))
+        values = index.postings("go", b"package client\nimport `first\nsecond`")
+        self.assertIn(("second", 3, "import"), values)
+        self.assertNotIn(("second", 2, "import"), values)
+
     def test_grammars(self):
         for lang, data in {"go": b"package main\nfunc Payable() {}",
                            "java": b"class Test { public void Payable() {} }",
