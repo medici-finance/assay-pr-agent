@@ -269,7 +269,9 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline):
         file = files[path]
         if not base or time.monotonic() >= deadline:
             continue
-        old_path = file.previous or path
+        # A copy is a new path: its source still exists, so its findings are new occurrences.
+        copied = file.status in ("copied", "C")
+        old_path = path if copied else file.previous or path
         if not safe_path(old_path) or (not file.previous and file.status in ("renamed", "R")):
             continue
         for root in dict.fromkeys((base_root, head_root)):
@@ -281,7 +283,7 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline):
                 continue
         else:
             continue
-        if not entry and file.status in ("added", "A") and not file.previous:
+        if not entry and ((file.status in ("added", "A") and not file.previous) or copied):
             baseline = []
         elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
               and check.get("profile") and check["source"] == "local"):

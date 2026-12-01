@@ -74,13 +74,14 @@ def store(path, findings):
     tmp = None
     try:
         path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w") as stream:
+        with tempfile.NamedTemporaryFile(dir=path.parent, delete=False, mode="w", suffix=".tmp") as stream:
             tmp = Path(stream.name)
             json.dump({"key": path.stem, "findings": findings}, stream)
         os.replace(tmp, path)
         # Prune the shard just written to: every shard receives writes, so the whole cache stays bounded.
         cutoff = time.time() - RETENTION
-        for entry in path.parent.glob("*.json"):
+        # A write cut off by a hard kill leaves a .tmp file behind; it expires the same way.
+        for entry in [*path.parent.glob("*.json"), *path.parent.glob("*.tmp")]:
             with contextlib.suppress(OSError):
                 if entry.stat().st_mtime < cutoff:
                     entry.unlink()

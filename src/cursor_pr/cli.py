@@ -2043,8 +2043,9 @@ def execute_review(args, verification_resources):
         native = scanners.model_checks(static)
         if native:
             candidate, size, native_full, omitted = fit(files, [*checks, *native], limit, cap, **fit_options)
-            # Native hints must not displace a patch that the original Regular plan could review.
-            if size <= limit and candidate[3] and candidate[1] == first_pack[1] and omitted == dropped:
+            # Native hints only use spare room: with them the whole prompt, including the patch, author
+            # context and history, must still fit untrimmed, so they never displace anything.
+            if native_full <= limit and candidate[3] and candidate[1] == first_pack[1] and omitted == dropped:
                 first_pack, estimated, full = candidate, size, native_full
     prompt, anchors, unseen, has_text = first_pack
     plans = []

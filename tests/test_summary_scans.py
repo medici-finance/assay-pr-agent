@@ -419,6 +419,60 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertTrue(recent.exists())
         self.assertEqual(scanners.scan_cache.load(shard/("ab"+"2"*62+".json")), [])
 
+    def test_findings_in_a_copied_file_count_as_introduced(self):
+        base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
+        empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
+            "user.email=t@example.org", "commit-tree", base, "-m", "empty"], text=True).strip()
+        copy = source.File(DOCKER, "@@ -0,0 +1 @@\n+FROM ubuntu:latest\n", "copied", previous="other/Dockerfile")
+        head = dict(scanners.completed("hadolint",DOCKER,"local",[dict(rule="DL3007",line=1,message="pin it")]),
+                    profile="tool1")
+        source_file = dict(scanners.completed("hadolint","other/Dockerfile","local",
+                           [dict(rule="DL3007",line=1,message="pin it")]), profile="tool1")
+        with patch.object(scanners,"local",return_value=source_file):
+            scanners.compare_base({("hadolint",DOCKER):head},[copy],self.root,self.root,empty,self.root,
+                                  time.monotonic()+15)
+        self.assertEqual(head["comparison"],"complete")
+        self.assertEqual(head["findings"][0]["change"],"introduced")
+
+    def test_storing_a_result_prunes_writes_cut_off_by_a_hard_kill(self):
+        shard = self.root/"scanner-results"/"ab"
+        shard.mkdir(parents=True)
+        leftover = shard/"tmpabc123.tmp"
+        leftover.write_text("{")
+        old = time.time() - scanners.scan_cache.RETENTION - 60
+        os.utime(leftover, (old, old))
+        scanners.scan_cache.store(shard/("ab"+"2"*62+".json"), [])
+        self.assertFalse(leftover.exists())
+        self.assertEqual([entry.suffix for entry in shard.iterdir()], [".json"])
+
+    def test_native_hints_never_displace_the_author_description(self):
+        base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
+        empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
+            "user.email=t@example.org", "commit-tree", base, "-m", "empty"], text=True).strip()
+        file = source.File(DOCKER, "@@ -0,0 +1 @@\n+FROM ubuntu:latest\n", "added")
+        description = "AUTHOR-CONTEXT-MARKER " + "the container must stay on the vendor base image. " * 20
+        change = source.Change(self.head, [file], self.urls[0], title="Pin base", description=description,
+                               patch_base=empty)
+        result = scanners.completed("hadolint", DOCKER, "local", [dict(rule="DL9999", line=1, message="x")])
+        self.start(patch.object(cli, "forge_change", return_value=change))
+        self.start(patch.object(scanners, "ci_results", return_value={}))
+        self.start(patch.object(scanners, "local", return_value=result))
+        self.start(patch.object(cli, "scan_files", return_value=[]))
+        invoke = self.start(patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}))
+        args = cli.parser().parse_args(["--change", SLUG+"#7", "--expected-change-url", self.urls[0],
+            "--repo", str(self.root), "--cache-dir", str(self.root/"cache"), "--max-input-tokens", "6000"])
+        with patch.dict(os.environ, {"REVIEW_NATIVE_SCAN_EVIDENCE": "0"}):
+            original, _ = cli.run_request(args)
+        self.assertIn("AUTHOR-CONTEXT-MARKER", invoke.call_args.args[0])
+        # At exactly the plain budget, the rule ID would fit only by dropping the description.
+        args.max_input_tokens = original["estimated_input_tokens"]
+        args.cache_dir = self.root/"cache-hints"
+        with patch.dict(os.environ, {"REVIEW_NATIVE_SCAN_EVIDENCE": "1"}):
+            cli.run_request(args)
+        prompt = invoke.call_args.args[0]
+        self.assertIn("AUTHOR-CONTEXT-MARKER", prompt)
+        self.assertNotIn("DL9999", prompt)
+
     def test_summary_keeps_dependency_advisories_ahead_of_new_lint(self):
         lint = [dict(rule="DL3008",line=n,message="pin versions",change="introduced") for n in range(1,41)]
         dockerfile = dict(scanners.completed("hadolint",DOCKER,"local",lint),comparison="complete")
