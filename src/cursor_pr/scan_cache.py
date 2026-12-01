@@ -90,6 +90,15 @@ def executable(tool):
     return shutil.which(tool, path=search) or None
 
 
+def reachable(tool, db):
+    """Whether profile() could succeed: the scanner is installed and, for OSV-Scanner, an advisory
+    archive exists. Nothing is hashed."""
+    try:
+        return bool(executable(tool)) and (tool != "osv-scanner" or any((db / "osv-scalibr").glob("*/all.zip")))
+    except OSError:
+        return False
+
+
 def profile(tool, db, *, program=None):
     """The local runner supplies one file and built-in rules. CI profiles are unknown."""
     program = program or executable(tool)
