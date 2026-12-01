@@ -148,6 +148,12 @@ def python(path):
     return (name.rsplit(".", 1)[-1] if "." in name else name) in ("py", "pyi", "pyx")
 
 
+def matches(lines, shown):
+    """Whether a file's lines are the ones the patch shows at their line numbers."""
+    return all(0 < number <= len(lines) and lines[number - 1].rstrip("\r") == value.rstrip("\r")
+               for number, value in shown.items())
+
+
 def string_lines(text, shown):
     """For each line of a whole Python file, whether it starts inside a string, or None.
 
@@ -157,8 +163,7 @@ def string_lines(text, shown):
     hunks are read on their own as before.
     """
     lines = text.removesuffix("\n").split("\n") if text else []
-    if any(not 0 < number <= len(lines) or lines[number - 1].rstrip("\r") != value.rstrip("\r")
-           for number, value in shown.items()):
+    if not matches(lines, shown):
         return None
     inside, opened = [False] * len(lines), []
     try:
@@ -204,21 +209,20 @@ def file_strings(f, hunks, whole):
     """`atoms`' `strings` for one Python file, from its whole head text.
 
     The base is not read: it is rebuilt from the head and the patch, so it depends on nothing else. A
-    deleted file's base is all its removed lines."""
+    deleted file's base is all its removed lines. A head that is not what the patch shows gives neither
+    side; a side that does not tokenize, or a base over MAX_READ, gives only that side up."""
     head = "" if visual.gone(f.status) else whole.get(f.path)
-    if head is None:
+    shown = {line.target_line_no: line.value.rstrip("\n")
+             for hunk in hunks for line in hunk if line.is_added or line.is_context}
+    if head is None or not matches(head.removesuffix("\n").split("\n") if head else [], shown):
         return {}
     out = {}
-    for side, number, changed, text in (("head", "target_line_no", "is_added", head),
-                                        ("base", "source_line_no", "is_removed", preimage(head, hunks))):
-        shown = {getattr(line, number): line.value.rstrip("\n")
-                 for hunk in hunks for line in hunk if getattr(line, changed) or line.is_context}
-        flags = string_lines(text, shown)
-        if flags is None:
-            # The base is rebuilt from the head: a head that is not what the patch shows gives no base either.
-            return {}
-        if any(getattr(line, changed) for hunk in hunks for line in hunk):
-            out[side] = flags
+    if any(line.is_added for hunk in hunks for line in hunk) and (flags := string_lines(head, shown)) is not None:
+        out["head"] = flags
+    if any(line.is_removed for hunk in hunks for line in hunk):
+        base = preimage(head, hunks)
+        if len(base.encode()) <= MAX_READ and (flags := string_lines(base, {})) is not None:
+            out["base"] = flags
     return out
 
 
@@ -226,24 +230,24 @@ def wanted(files, hunks):
     """The Python files whose definitions can order others (schema and logic), in the files' order: the
     head paths `read` is asked for, and the deleted files whose base is their patch, within the same
     limits as a read. None of them if the change has too many files to order."""
-    out, deleted, ordered, used = [], [], 0, 0
-    for f in files:
+    out, deleted, ordered, used = [], set(), 0, 0
+    for index, (f, patch) in enumerate(zip(files, hunks, strict=True)):
         if f.absent or not f.patch:
             continue
         kind = visual.category(f.path, f.patch, f.status)
         if kind in FOLDED or visual.BOILERPLATE.search(f.path):
             continue
         ordered += 1
-        if kind not in visual.READ or not python(f.path) or not hunks[f.path]:
+        if kind not in visual.READ or not python(f.path) or not patch:
             continue
         if not visual.gone(f.status):
             out.append(f.path)
             continue
-        size = sum(len(line.value.encode()) for hunk in hunks[f.path] for line in hunk if line.is_removed)
+        size = sum(len(line.value.encode()) for hunk in patch for line in hunk if line.is_removed)
         if size <= MAX_READ and used + size <= READ_TOTAL:
-            deleted.append(f.path)
+            deleted.add(index)
             used += size
-    return (out, deleted) if ordered <= MAX_FILES else ([], [])
+    return (out, deleted) if ordered <= MAX_FILES else ([], set())
 
 
 def reader(checkout, head):
@@ -267,9 +271,14 @@ def reader(checkout, head):
             raise subprocess.TimeoutExpired("git", READ_TIMEOUT)
         return run(["git", "-C", str(checkout), *args], data=data, timeout=remaining, env=env)
 
+    def repository(root):
+        # A `.git` in the checkout or a directory above it, as git itself would find.
+        here = Path(root).absolute()
+        return any(os.path.lexists(folder / ".git") for folder in (here, *here.parents))
+
     def read(paths):
         paths = [path for path in dict.fromkeys(paths) if "\n" not in path and "\0" not in path]
-        if not checkout or not valid_sha(head) or not paths or not os.path.lexists(os.path.join(checkout, ".git")):
+        if not checkout or not valid_sha(head) or not paths or not repository(checkout):
             return {}
         # In a repository, a missing commit or path is a `missing` row.
         try:
@@ -409,15 +418,17 @@ def plan(files, head="", base="", read=None):
     is read from its hunks alone. It is asked once, so the plan depends on the patch and those files only.
     If it fails, `Unread` is raised: no walkthrough is made from fewer files."""
     steps, folded, unavailable, unchanged, texts, shown, definers = [], [], [], [], {}, {}, {}
-    # Each patch is parsed once, for its atoms and its string flags alike.
-    hunks = {f.path: list(parsed(f)) for f in files if f.patch and not f.absent}
+    # Each patch is parsed once, for its atoms and its string flags alike. Kept by position: a type change
+    # can send a deleted and an added patch for one path.
+    hunks = [list(parsed(f)) if f.patch and not f.absent else [] for f in files]
     paths, deleted = wanted(files, hunks)
     paths = paths if read else []
     try:
         whole = read(paths) if paths else {}
     except Exception as err:
-        raise Unread(type(err).__name__, isinstance(err, subprocess.TimeoutExpired)) from err
-    for f in files:
+        # The error's own text (git's stderr, already redacted by `run`) says what to fix.
+        raise Unread(f"{type(err).__name__}: {str(err)[:300]}", isinstance(err, subprocess.TimeoutExpired)) from err
+    for index, f in enumerate(files):
         kind = visual.category(f.path, f.patch, f.status)
         if f.absent:
             # No patch from the forge: nothing to place, so it is named rather than counted.
@@ -428,8 +439,8 @@ def plan(files, head="", base="", read=None):
             unchanged.append({"path": f.path, "previous": f.previous or "", "status": f.status})
             continue
         # A deleted Python file needs no read, with or without a checkout: its patch holds its whole base.
-        known = f.path in paths or f.path in deleted
-        pieces = atoms(f, file_strings(f, hunks[f.path], whole) if known else None, hunks[f.path])
+        known = index in deleted or (f.path in paths and not visual.gone(f.status))
+        pieces = atoms(f, file_strings(f, hunks[index], whole) if known else None, hunks[index])
         row = {"path": f.path, "kind": kind, "deleted": visual.gone(f.status), "previous": f.previous or "",
                "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
                "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}
