@@ -47,7 +47,7 @@ class AccountTests(unittest.TestCase):
 
     def test_prompt_reasks_with_the_reason_when_github_refuses_the_lookup(self):
         from cursor_pr.config import prompt_config
-        _, stop = serve(403, {"message": "API rate limit exceeded"})
+        _, stop = serve(403, {"message": "Forbidden"})
         self.addCleanup(stop)
         answers = ["github", "https://github.com/org/repo", "/repos/x", "octocat", "583231", "", "n"]
         with patch("builtins.input", side_effect=answers), patch("cursor_pr.config.notice") as notice:
@@ -100,6 +100,7 @@ class AccountTests(unittest.TestCase):
             ("github", 403, {"message": "You have exceeded a secondary rate limit. Please wait a few minutes before you try again.",
                              "documentation_url": "https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"},
              "GitHub is limiting requests", {"X-RateLimit-Remaining": "4999"}),
+            ("github", 403, {"message": "API rate limit exceeded for 203.0.113.9."}, "GitHub is limiting requests"),
             ("github", 403, {"message": "Forbidden",
                              "documentation_url": "https://docs.github.com/rest/overview/rate-limits-for-the-rest-api#about-secondary-rate-limits"},
              "GitHub is limiting requests"),

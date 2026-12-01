@@ -43,7 +43,7 @@ def unanswered(forge, response):
     answer = body(response)
     text = " ".join(str(answer.get(k, "")) for k in ("message", "documentation_url")) if isinstance(answer, dict) else ""
     limited = (response.headers.get("x-ratelimit-remaining") == "0" or "retry-after" in response.headers
-               or "secondary rate limit" in text.lower() or "secondary-rate-limits" in text)
+               or "rate limit" in text.lower() or "rate-limit" in text)
     if status == 429 or (status == 403 and limited):
         raise ValueError(f"{forge} is limiting requests, so the username lookup could not be done. {INSTEAD}")
     if status in (401, 403):
