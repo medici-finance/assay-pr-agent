@@ -37,6 +37,7 @@ def _stall(*args, **kwargs):
     grandchild process as a scanner would, and wait on it."""
     marker = Path(os.environ["RECOVERY_PID_FILE"])
     marker.with_suffix(".tmp-root").write_text(tempfile.gettempdir())
+    marker.with_suffix(".group").write_text(str(os.getpgrp()))
     # Like a scanner, it keeps writing temporary files until it is killed.
     grandchild = subprocess.Popen(["sh", "-c", 'while :; do touch "$TMPDIR/scan.$$.$RANDOM" 2>/dev/null; sleep 0.01; done'])
     marker.with_suffix(".grandchild").write_text(str(grandchild.pid))
@@ -148,6 +149,21 @@ def not_running(pid):
     # No /proc (macOS): ask ps.
     state = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True).stdout.strip()
     return not state or state.startswith("Z")
+
+
+def left_in_group(group):
+    """Processes still in the group, in any state: a zombie nobody reaps counts."""
+    if Path("/proc/self").exists():
+        count = 0
+        for entry in Path("/proc").iterdir():
+            try:
+                fields = (entry / "stat").read_text().rsplit(")", 1)[1].split()
+            except (OSError, IndexError):
+                continue
+            count += fields[2] == str(group)
+        return count
+    rows = subprocess.run(["ps", "-A", "-o", "pgid="], capture_output=True, text=True).stdout.split()
+    return rows.count(str(group))
 
 
 def zombie_children():
@@ -1190,6 +1206,88 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(scanners.multiprocessing.active_children(), [])
         self.assertTrue(eventually(lambda: zombie_children() == before), "zombies were left behind")
 
+    # Who reaps a recovery's group. The recovery's own process does, from outside the group, as a
+    # subreaper on Linux; the reviewer adopts and reaps nothing but that one process.
+
+    def test_the_reviewer_never_makes_itself_a_subreaper(self):
+        # Fails when the reviewer adopts orphans for its recoveries: while a recovery runs it would also
+        # adopt what a base scan beside it leaves behind, and nobody reaps that.
+        marker = self.root / "adopt.pid"
+        with patch.object(scanners, "_subreaper") as subreaper, \
+                patch.object(scanners.ctypes, "CDLL") as library, \
+                patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
+            self.assertIsNotNone(scanners.bounded(recover_quickly, (), time.monotonic() + 30))
+            self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
+                              "osv-scanner", LOCK, LOCK, self.root / "db"), time.monotonic() + 6))
+        self.assertTrue(marker.with_suffix(".grandchild").exists(), "the slow step was not reached in time")
+        self.assertEqual((subreaper.call_count, library.call_count), (0, 0))
+
+    def test_a_killed_recovery_leaves_no_process_in_its_group_not_even_a_zombie(self):
+        # Where PID 1 does not reap (a container), this fails unless the recovery's own process outlives
+        # the kill and reaps the group, its scanners' orphans included. Elsewhere PID 1 reaps them anyway.
+        marker = self.root / "reaped.pid"
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
+            self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
+                              "osv-scanner", LOCK, LOCK, self.root / "db"), time.monotonic() + 6))
+        self.assertTrue(marker.with_suffix(".group").exists(), "the slow step was not reached in time")
+        group = int(marker.with_suffix(".group").read_text())
+        self.assertNotEqual(group, os.getpgrp())
+        self.assertTrue(eventually(lambda: not left_in_group(group)), "the group was not reaped")
+        self.assertEqual(scanners.multiprocessing.active_children(), [])
+
+    def test_the_recovery_process_adopts_for_itself_and_stays_outside_its_group(self):
+        # The recovery's own process, run here directly with the system call replaced: it asks to adopt
+        # orphans before it starts its worker, puts the worker in the group named by its own process ID,
+        # and leaves that group, so that a kill of the group does not reach it.
+        marker = self.root / "roles"
+        script = ("import os, sys, time; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "marker = sys.argv[2]\n"
+                  "def adopt():\n"
+                  "    open(marker + '.adopts', 'w').write('%d %d' % (os.getpid(), os.getpgrp()))\n"
+                  "scanners._subreaper = adopt\n"
+                  "def work():\n"
+                  "    adopted = os.path.exists(marker + '.adopts')\n"
+                  "    end = time.monotonic() + 10\n"
+                  "    while os.getpgid(os.getppid()) == os.getpgrp() and time.monotonic() < end:\n"
+                  "        time.sleep(0.01)\n"
+                  "    open(marker + '.worker', 'w').write('%d %d %d %d %d' % (\n"
+                  "        os.getpid(), os.getppid(), os.getpgrp(), os.getpgid(os.getppid()), adopted))\n"
+                  "read, write = os.pipe()\n"
+                  "class Send:\n"
+                  "    fileno = staticmethod(lambda: write)\n"
+                  "    close = staticmethod(lambda: os.close(write))\n"
+                  "scanners._bounded_child(Send(), work, (), time.monotonic() + 30, marker + '.scratch', os.getppid())\n")
+        done = subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                               str(marker)], capture_output=True, text=True, timeout=120)
+        # It exits by ending its group, with status 1, and not by an error.
+        self.assertEqual((done.returncode, "Traceback" in done.stderr), (1, False), done.stderr)
+        process, group = map(int, marker.with_suffix(".adopts").read_text().split())
+        worker, parent, worker_group, parent_group, adopted_first = map(int, marker.with_suffix(".worker").read_text().split())
+        self.assertEqual(process, group)  # Asked while it still led the group, before the worker.
+        self.assertEqual((parent, worker_group, adopted_first), (process, process, 1))
+        self.assertNotEqual(worker, process)
+        self.assertNotEqual(parent_group, process)
+        self.assertTrue(eventually(lambda: not left_in_group(process)))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "orphans are adopted by a subreaper only on Linux")
+    def test_an_orphan_of_a_base_scan_is_not_adopted_by_the_reviewer(self):
+        # A base scan's scanner that is killed at its timeout leaves its helper behind. While a recovery
+        # runs beside it, the reviewer must not become that helper's parent: it would never reap it.
+        reviewer, marker = self._reviewer(
+            "import subprocess\n"
+            "threading.Thread(target=scanners.bounded, args=(*work, time.monotonic() + 60), daemon=True).start()\n"
+            "t.eventually(marker.with_suffix('.grandchild').exists, 60)\n"
+            "helper = subprocess.run(['sh', '-c', 'sleep 30 >/dev/null 2>&1 & echo $!'], capture_output=True, text=True)\n"
+            "pid = int(helper.stdout)\n"
+            "time.sleep(0.5)\n"
+            "parent = Path('/proc/%d/stat' % pid).read_text().rsplit(')', 1)[1].split()[1]\n"
+            "marker.with_suffix('.orphan').write_text('%s %d' % (parent, os.getpid()))\n"
+            "os.kill(pid, 9)\n")
+        self.assertEqual(reviewer.wait(120), 0)
+        parent, reviewer_pid = map(int, marker.with_suffix(".orphan").read_text().split())
+        self.assertNotEqual(parent, reviewer_pid)
+
     def test_a_recovery_ends_itself_when_the_reviewer_dies(self):
         # A real reviewer process runs the recovery and is SIGKILLed mid-way, as when the supervisor ends
         # the review's group: the child sees its reviewer gone, ends its own group and removes its directory.
@@ -1798,7 +1896,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         """Start a reviewer process of its own: body runs with root, head and marker defined."""
         tests = Path(__file__).resolve().parent
         runner = self.root / "reviewer.py"
-        runner.write_text("import sys, threading, time; sys.path[:0] = [sys.argv[1], sys.argv[2]]\n"
+        runner.write_text("import os, sys, threading, time; sys.path[:0] = [sys.argv[1], sys.argv[2]]\n"
                           "import test_summary_scans as t\n"
                           "from pathlib import Path\n"
                           "from cursor_pr import scanners\n"
@@ -1847,19 +1945,19 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
 
     def test_a_reviewer_that_exits_waits_for_a_lane_still_ending_its_recovery(self):
         # Fails when exit waits only for removals already handed over: here the comparison was abandoned
-        # and the lane has killed its recovery, but is still reaping it when the reviewer exits.
+        # and the lane has killed its recovery, but is still ending it when the reviewer exits.
         reviewer, marker = self._reviewer(
-            "real = scanners._reap_group\n"
-            "def slow(group, deadline):\n"
+            "real = scanners._end_session\n"
+            "def slow(child):\n"
+            "    real(child)\n"
             "    time.sleep(1.5)\n"
-            "    real(group, deadline)\n"
-            "scanners._reap_group = slow\n"
+            "scanners._end_session = slow\n"
             "scanners.recover = t.recover_with_slow_scan\n"
             "lane = scanners._Lane(time.monotonic() + 120)\n"
             "lane.add(None, (*work[1], None))\n"
             "t.eventually(marker.with_suffix('.grandchild').exists, 60)\n"
             "lane.stopped = True  # As stop() does, without its wait.\n"
-            "time.sleep(0.5)  # The lane has killed the recovery by now and is reaping it.\n")
+            "time.sleep(0.5)  # The lane has killed the recovery by now and is still ending it.\n")
         self.assertEqual(reviewer.wait(90), 0)
         grandchild = int(marker.with_suffix(".grandchild").read_text())
         self.addCleanup(lambda: not_running(grandchild) or os.kill(grandchild, 9))
@@ -1890,6 +1988,9 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertTrue(eventually(lambda: not_running(grandchild)), "the scanner outlived the reviewer")
         scratch = Path(marker.with_suffix(".tmp-root").read_text())
         self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory outlived the recovery")
+        # Reaped as well, by the recovery's own process: where PID 1 does not reap, no zombie is left.
+        group = int(marker.with_suffix(".group").read_text())
+        self.assertTrue(eventually(lambda: not left_in_group(group)), "the group was not reaped")
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()
