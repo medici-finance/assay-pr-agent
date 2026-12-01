@@ -473,6 +473,30 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertIn("AUTHOR-CONTEXT-MARKER", prompt)
         self.assertNotIn("DL9999", prompt)
 
+    def test_a_refresh_between_head_and_base_scans_rescans_the_head(self):
+        def advisory(name):
+            return dict(rule=name, line=None, message="fixturelib 1.0.0")
+        head = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1")]), profile="snapshot1")
+        base = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1")]), profile="snapshot2")
+        again = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1"),advisory("PYSEC-2")]),
+                     profile="snapshot2")
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners,"local",side_effect=[base, again]) as scan:
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        self.assertEqual(scan.call_args.args[1], self.head)
+        self.assertEqual(head["comparison"],"complete")
+        self.assertEqual(head["profile"],"snapshot2")
+        self.assertEqual([(r["rule"],r["change"]) for r in head["findings"]],
+                         [("PYSEC-1","also reported on base"),("PYSEC-2","introduced")])
+
+    def test_summary_keeps_increased_counts_ahead_of_inherited_lint(self):
+        rows = [dict(rule="DL3008",line=n,message="pin versions",change="also reported on base") for n in range(1,36)]
+        rows.append(dict(rule="DL3009",line=40,message="clean apt lists",change="increased count"))
+        dockerfile = dict(scanners.completed("hadolint",DOCKER,"local",rows),comparison="complete")
+        shown = [line for line in scanners.summary([dockerfile]) if line.startswith("- `")]
+        self.assertIn("DL3009", shown[0])
+
     def test_summary_keeps_dependency_advisories_ahead_of_new_lint(self):
         lint = [dict(rule="DL3008",line=n,message="pin versions",change="introduced") for n in range(1,41)]
         dockerfile = dict(scanners.completed("hadolint",DOCKER,"local",lint),comparison="complete")

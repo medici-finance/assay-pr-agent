@@ -259,7 +259,7 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-def compare_base(checks, files, head_root, base_root, base, cache, deadline):
+def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
     """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence."""
     files = {file.path: file for file in files}
     for (tool, path), check in sorted(checks.items()):
@@ -291,8 +291,18 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline):
             if remaining <= 0:
                 continue
             before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
-            if before["state"] != "complete" or before.get("profile") != check["profile"]:
+            if before["state"] != "complete":
                 continue
+            if before.get("profile") != check["profile"]:
+                # Another scan refreshed an advisory archive since the head was scanned. Scan the head
+                # again offline, so both revisions are read against the same snapshot.
+                remaining = deadline - time.monotonic()
+                if not before.get("profile") or not head or remaining <= 0:
+                    continue
+                again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
+                if again["state"] != "complete" or again.get("profile") != before["profile"]:
+                    continue
+                check["findings"], check["profile"] = again["findings"], again["profile"]
             baseline = before["findings"]
         else:
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
@@ -375,6 +385,7 @@ def with_description(finding, text):
 def summary(checks):
     lines = ["Static checks"]
     introduced, introduced_advisories, unavailable, advisories, findings = [], [], [], [], []
+    new = ("introduced", "increased count")
     for check in checks:
         label = f"{check['tool']} ({check['source']})"
         if check["state"] != "complete":
@@ -385,9 +396,9 @@ def summary(checks):
             scope = f" [{change}]" if change else ""
             finding = f"{label}{scope} {location} — {row['rule']} {row['message']}"
             if check["tool"] == "osv-scanner":
-                group = introduced_advisories if row.get("change") == "introduced" else advisories
+                group = introduced_advisories if row.get("change") in new else advisories
                 group.append(with_description(finding, row.get("advisory_summary")))
-            elif row.get("change") == "introduced":
+            elif row.get("change") in new:
                 introduced.append(finding)
             else:
                 findings.append(finding)
@@ -398,7 +409,7 @@ def summary(checks):
             count = sum(len(c["findings"]) for c in group)
             incomplete = sum(c["state"] != "complete" for c in group)
             lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
-    # Dependency advisories come before lint, as without a baseline; introduced rows lead each group.
+    # Dependency advisories come before lint, as without a baseline; rows the head adds lead each group.
     entries = unavailable + introduced_advisories + advisories + introduced + findings
     for finding in entries[:30]:
         lines.append(f"- {fence(finding, ROW_LIMIT)}")
