@@ -224,10 +224,12 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn("pr-agent-trusted", text)
         kustomization = yaml.safe_load((ROOT / "k8s" / "kustomization.yaml").read_text())
         self.assertNotIn("patches", kustomization)
-        self.assertIn("#   - path: trusted-submitters.yaml", (ROOT / "k8s" / "kustomization.yaml").read_text())
+        self.assertIn("#   - path: opt-in/trusted-submitters.yaml", (ROOT / "k8s" / "kustomization.yaml").read_text())
+        # Not a manifest of its own in k8s/, which `kubectl apply -f k8s/` would apply as one.
+        self.assertFalse((ROOT / "k8s" / "trusted-submitters.yaml").exists())
         # The opt-in patch targets the bundled Deployment's reviewer and mounts the Secret as a file:
         # Kubernetes updates a mounted Secret in place, and the list is read at every check.
-        patch_ = yaml.safe_load((ROOT / "k8s" / "trusted-submitters.yaml").read_text())
+        patch_ = yaml.safe_load((ROOT / "k8s" / "opt-in" / "trusted-submitters.yaml").read_text())
         self.assertEqual((patch_["kind"], patch_["metadata"]), (base["kind"], {
             "name": base["metadata"]["name"], "namespace": base["metadata"]["namespace"]}))
         pod = patch_["spec"]["template"]["spec"]
@@ -241,9 +243,17 @@ class DeploymentTests(unittest.TestCase):
         self.assertEqual(path, mount["mountPath"] + "/trusted.env")
         volume = next(v for v in pod["volumes"] if v["name"] == mount["name"])
         self.assertEqual(volume["secret"]["secretName"], "pr-agent-trusted")
-        # The base's own volumes and mounts keep their names: the patch adds, it replaces nothing.
+        # Optional: without the Secret the pod still starts, and the missing file trusts nobody.
+        self.assertIs(volume["secret"]["optional"], True)
+        # Group-readable, for the non-root reviewer through the pod's fsGroup.
         base_pod = base["spec"]["template"]["spec"]
+        self.assertEqual(volume["secret"]["defaultMode"], 0o440)
+        self.assertEqual(base_pod["securityContext"]["fsGroup"], base_pod["securityContext"]["runAsGroup"])
+        # The patch adds a volume and a mount; it replaces none of the base's.
+        base_reviewer = next(c for c in base_pod["containers"] if c["name"] == "reviewer")
         self.assertNotIn(volume["name"], [v["name"] for v in base_pod["volumes"]])
+        self.assertNotIn(mount["name"], [m["name"] for m in base_reviewer["volumeMounts"]])
+        self.assertNotIn(mount["mountPath"], [m["mountPath"] for m in base_reviewer["volumeMounts"]])
 
 
 class ManualRequestTests(unittest.TestCase):

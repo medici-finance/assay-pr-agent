@@ -325,7 +325,7 @@ After a confirmed close, automatic reviews wait for a complete, verified read of
 
 #### Trusted submitters
 
-The trusted list is optional, and off unless you set it. It is one global filter on top of each project's own settings: `auto_review.contributors` and `requester_ids` keep working as before, and the list can only narrow which authors get automatic reviews. Agent loops working on this repository check the same list with `ci/trusted.py` before they act on an issue or pull request (see [AGENTS.md](AGENTS.md#trusted-submitters)). Without the list, nothing changes.
+The trusted list is optional, and off unless you set it. It is one global filter on top of each project's own settings. `requester_ids` is untouched. A project's `auto_review.contributors` list is narrowed to the trusted authors on its host. Only a project that lists no `contributors` takes the trusted list as its contributors, which is the one way the list starts automatic reviews, or subscriptions, where there were none. Agent loops working on this repository check the same list with `ci/trusted.py` before they act on an issue or pull request (see [AGENTS.md](AGENTS.md#trusted-submitters)). Without the list, nothing changes.
 
 The list is `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `host:login:numeric-id` entries, for example `github.com:octocat:583231,gitlab.example.com:jdoe:12`. The host is the forge host of the projects the entry applies to. An account ID means something only on its own host, so an entry for gitlab.com never trusts the account with the same ID on a self-hosted GitLab. Write the host in lowercase and without a port. An older entry that names the forge (`github:…`) is refused with a message saying what to write instead. The numeric ID is what the reviewer checks; the login is for the people who read the list.
 
@@ -347,15 +347,15 @@ Where the reviewer reads it:
 The list is read again at every check, so a change to the file takes effect at the next poll without a restart. A list set in the environment changes only when the process restarts.
 
 - **Compose:** Compose passes the variable to the `reviewer` service when your shell or the `.env` beside `compose.yaml` sets it. Restart the service after you change it. Compose does not pass `REVIEW_TRUSTED_FILE` or mount a file, so set the variable itself there.
-- **Kubernetes:** the bundled manifest does not use the list. To opt in, create the Secret, then enable the patch [`k8s/trusted-submitters.yaml`](k8s/trusted-submitters.yaml) by uncommenting its `patches` lines in `k8s/kustomization.yaml`, or by adding it to your own Kustomization, and apply:
+- **Kubernetes:** the bundled manifest does not use the list. To opt in, uncomment the `patches` lines in `k8s/kustomization.yaml`, which enable [`k8s/opt-in/trusted-submitters.yaml`](k8s/opt-in/trusted-submitters.yaml), apply, and create the Secret. With your own Kustomization, copy the patch into it instead, and set its namespace to yours.
 
   ```sh
+  kubectl apply -k k8s
   # trusted.env holds one line: REVIEW_TRUSTED_SUBMITTERS=github.com:octocat:583231
   kubectl -n pr-agent create secret generic pr-agent-trusted --from-file=trusted.env=trusted.env
-  kubectl apply -k k8s
   ```
 
-  The patch mounts the Secret as a file and points `REVIEW_TRUSTED_FILE` at it. Kubernetes updates a mounted Secret in place, so adding or removing an account takes effect within a minute or two, without a rollout. Once the patch is applied, a missing Secret means nobody is trusted for automatic reviews.
+  The patch mounts the Secret as a file and points `REVIEW_TRUSTED_FILE` at it. Kubernetes updates a mounted Secret in place, so adding or removing an account takes effect within a minute or two, without a rollout. Once the patch is applied, a missing Secret means nobody is trusted for automatic reviews, so create it right after. The filter lives in your deployment configuration: a redeploy from a tree without the patch, a fresh checkout for example, removes it again without notice. Keep the change where you keep your other site settings.
 
 #### Review only what changed since the last automatic review
 
