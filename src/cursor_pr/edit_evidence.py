@@ -57,7 +57,7 @@ BLOCK_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
 NEARBY = 14
 # Seconds for the whole selection; reading and parsing changed files may use all but 0.8 of them.
 BUDGET = 2
-# Modules one changed file may have read to learn whether a route call's imported receiver is a router.
+# Modules one selection may read, at each side, to learn whether a route call's imported receiver is a router.
 MAX_HOPS = 4
 # Marks a group of import_paths() whose names veto the import as symbolic links or submodules only.
 LINKS = "links"
@@ -295,8 +295,9 @@ def import_paths(path, spec, hint=""):
             if near:
                 groups.append((near, None))
             # The bare name there can be a symbolic link or a submodule, which Git lists nothing below:
-            # svc/utils -> ../real is the package real/. A directory the importer is in is neither.
-            bare = [name for name in bare if not path.startswith(name + "/")]
+            # svc/utils -> ../real is the package real/. So can the one the module is looked for under,
+            # utils or src/utils. A directory the importer is in is neither.
+            bare = [name for name in (*bare, head, "src/" + head) if not path.startswith(name + "/")]
             if bare:
                 groups.append((bare, LINKS))
         if hint:
@@ -361,7 +362,9 @@ def defining_line(parsed, hint):
             continue
         declaration = node.child_by_field_name("declaration")
         if declaration is not None and hint in js_declared(parsed, declaration):
-            return None if hint in js_reassigned(parsed) else export_line(node)
+            # A const cannot be assigned again, so its module is not walked for an assignment.
+            fixed = declaration.type == "lexical_declaration" and declaration.children[0].type == "const"
+            return None if not fixed and hint in js_reassigned(parsed) else export_line(node)
         # export { save }, export { impl as save } and export { impl as default } export that name;
         # export { save as persist } does not.
         for clause in node.named_children:
@@ -378,17 +381,17 @@ def js_reassigned(parsed):
     """The names a JS/TS module assigns again at its top level (save = wrap(save), count += 1, count++),
     in a block or not. An export of such a name is live: its declaration is not what an importer gets,
     as with a Python name bound twice. An assignment inside a function is not read: the name may be the
-    function's own, as with `global` in Python."""
+    function's own, as with `global` in Python. Nor is one inside an object or array literal, so a
+    module that is one large table of data is not walked through."""
     if "reassigned" not in parsed.__dict__:
         names, stack = set(), list(parsed.tree.root_node.named_children)
         while stack:
             node = stack.pop()
-            if node.type in JS_FUNCTIONS:
+            if node.type in JS_FUNCTIONS or node.type in ("object", "array"):
                 continue
             if node.type in ("assignment_expression", "augmented_assignment_expression", "update_expression"):
                 target = node.child_by_field_name("left") or node.child_by_field_name("argument")
-                if target is not None and target.type == "identifier":
-                    names.add(parsed.node_text(target))
+                names.update(js_pattern_names(parsed, target) if target is not None else ())  # save = b, [save, load] = pair
             stack.extend(node.named_children)
         parsed.reassigned = names
     return parsed.reassigned
@@ -836,11 +839,35 @@ def call_sites(parsed, name, source):
 
 # Routes -------------------------------------------------------------------------------------------
 
+def js_callee(value):
+    """What a call or a `new` makes its value with, or None for any other value."""
+    return (value.child_by_field_name("function") if value.type == "call_expression"
+            else value.child_by_field_name("constructor") if value.type == "new_expression" else None)
+
+
 def js_made(parsed, value):
-    """The last name of what a call or a `new` makes its value with: Router for express.Router()."""
-    callee = (value.child_by_field_name("function") if value.type == "call_expression"
-              else value.child_by_field_name("constructor") if value.type == "new_expression" else None)
+    """The last name of that: Router for express.Router()."""
+    callee = js_callee(value)
     return js_receiver(parsed, callee) if callee is not None else ""
+
+
+def js_pattern_names(parsed, pattern):
+    """The names a declaration, a parameter or a destructuring assignment binds: api for api, { api },
+    { v1: api }, [api], ...api and api = fallback. The fallback of a default is not one of them."""
+    names, stack = [], [pattern]
+    while stack:
+        node = stack.pop()
+        if node.type in ("identifier", "shorthand_property_identifier_pattern"):
+            names.append(parsed.node_text(node))
+        elif node.type.endswith("assignment_pattern"):  # api = fallback, and { api = fallback }
+            stack.append(node.child_by_field_name("left"))
+        elif node.type.endswith("parameter"):  # TypeScript: (app: App), (app?: App); the type binds nothing.
+            stack.append(node.child_by_field_name("pattern"))
+        elif node.type == "pair_pattern":
+            stack.append(node.child_by_field_name("value"))
+        elif node.type in ("object_pattern", "array_pattern", "rest_pattern"):
+            stack.extend(node.named_children)
+    return names
 
 
 def js_bindings(parsed):
@@ -849,6 +876,9 @@ def js_bindings(parsed):
     (False), or as something else (None: judged by its name). A name imported from a relative module
     maps to (specifier, exported name): "default", or "" for the whole of what require() returns."""
     found = {}
+
+    def bind(names, name, verdict):
+        names[name] = True if True in (names.get(name), verdict) else verdict
     for node, parent, _, holders in js_nodes(parsed):
         kind = node.type
         if kind == "import_statement":
@@ -870,28 +900,30 @@ def js_bindings(parsed):
             continue
         if kind == "variable_declarator":
             name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
-            if name is None or value is None:
+            if name is None:
                 continue
-            arguments = value.child_by_field_name("arguments") if value.type == "call_expression" else None
+            names = found.setdefault(holders[0], {})
+            arguments = value.child_by_field_name("arguments") if value is not None and value.type == "call_expression" else None
             spec = js_specifier(parsed, next((item for item in arguments.named_children if item.type != "comment"), None)
                                 ) if arguments is not None and js_made(parsed, value) == "require" else None
-            names = found.setdefault(holders[0], {})
-            if spec is not None and name.type == "object_pattern":  # const { api, routes: r } = require("./x")
-                for item in name.named_children:
+            if name.type != "identifier":
+                # A destructuring binds each of its names, which then is no outer name: judged by its own
+                # name, or, straight from require("./x"), the module's export of that key.
+                for local in js_pattern_names(parsed, name):
+                    bind(names, local, None)
+                for item in name.named_children if spec is not None and name.type == "object_pattern" else ():
                     if item.type == "shorthand_property_identifier_pattern":
                         names[parsed.node_text(item)] = (spec, parsed.node_text(item))
                     elif item.type == "pair_pattern" and item.child_by_field_name("value").type == "identifier":
                         names[parsed.node_text(item.child_by_field_name("value"))] = (
                             spec, parsed.node_text(item.child_by_field_name("key")))
-            if name.type != "identifier":
                 continue
-            made = js_made(parsed, value)
-            verdict = ((spec, "") if spec is not None else True if made in ROUTER_FACTORIES
-                       else False if value.type in ("object", "array") or CLIENT.search(made)
-                       or (made == "create" and parsed.node_text(value.child_by_field_name("function")).startswith("axios."))
-                       else None)
-            name = parsed.node_text(name)
-            names[name] = True if True in (names.get(name), verdict) else verdict
+            made = js_made(parsed, value) if value is not None else ""
+            bind(names, parsed.node_text(name), (
+                (spec, "") if spec is not None else None if value is None  # let api; declares it all the same.
+                else True if made in ROUTER_FACTORIES
+                else False if value.type in ("object", "array") or CLIENT.search(made)
+                or (made == "create" and parsed.node_text(js_callee(value)).startswith("axios.")) else None))
             continue
         # A parameter, a catch name or a loop variable shadows outer names: judged by its own name.
         if kind == "formal_parameters":  # Kept under the function; a function type holds no call to look it up.
@@ -903,28 +935,40 @@ def js_bindings(parsed):
         else:
             continue
         for item in items:
-            if item is not None and item.type.endswith("parameter"):  # TypeScript: (app: App), (app?: App)
-                item = item.child_by_field_name("pattern") or item
-            if item is not None and item.type == "identifier":
-                found.setdefault(holder, {})[parsed.node_text(item)] = None
+            for local in js_pattern_names(parsed, item) if item is not None else ():  # ({ api }), ([api]), (api = fallback)
+                found.setdefault(holder, {})[local] = None
     return found
+
+
+def js_routers(parsed):
+    """The names a JS/TS module's top level declares as an app or a router, exported or not:
+    const api = express.Router(). Only the top-level statements are read, not what is inside them."""
+    names = set()
+    for node in parsed.tree.root_node.named_children:
+        if node.type == "export_statement":
+            node = node.child_by_field_name("declaration") or node
+        for item in node.named_children if node.type in ("lexical_declaration", "variable_declaration") else ():
+            name, value = item.child_by_field_name("name"), item.child_by_field_name("value")
+            if (item.type == "variable_declarator" and name is not None and name.type == "identifier"
+                    and value is not None and js_made(parsed, value) in ROUTER_FACTORIES):
+                names.add(parsed.node_text(name))
+    return names
 
 
 def exports_router(parsed, name):
     """Whether a JS/TS module exports an app or a router under `name` ("default", or "" for what
     require() returns): the export is a call of a router factory (express.Router()), or a name the
-    module's top level binds to one. This is the one hop an imported route receiver is followed: a
-    re-export from a further module, or any other value, is not a router here."""
+    module's top level declares as one. This is the one hop an imported route receiver is followed: a
+    re-export from a further module, or any other value, is not a router here.
+    It costs the module's top-level statements, whatever they hold."""
     if parsed is None or parsed.python or parsed.go:
         return False
-    top = js_bindings(parsed).get(parsed.tree.root_node.id, {})
+    top = js_routers(parsed)
 
     def made(node):
         if node is None:
             return False
-        if node.type == "identifier":
-            return top.get(parsed.node_text(node)) is True
-        return js_made(parsed, node) in ROUTER_FACTORIES
+        return parsed.node_text(node) in top if node.type == "identifier" else js_made(parsed, node) in ROUTER_FACTORIES
     for node in parsed.tree.root_node.named_children:
         if node.type == "export_statement" and node.child_by_field_name("source") is None:
             if any(child.type == "default" for child in node.children):  # export default router
@@ -932,7 +976,7 @@ def exports_router(parsed, name):
                     return True
                 continue
             declaration = node.child_by_field_name("declaration")  # export const api = express.Router()
-            if declaration is not None and name in js_declared(parsed, declaration) and top.get(name) is True:
+            if declaration is not None and name in top and name in js_declared(parsed, declaration):
                 return True
             for clause in node.named_children:  # export { router as api }
                 for item in clause.named_children if clause.type == "export_clause" else ():
@@ -950,7 +994,7 @@ def exports_router(parsed, name):
                 if name in ("", "default") and made(right):
                     return True
                 for item in right.named_children if right is not None and right.type == "object" else ():  # = { api, v1: router }
-                    if item.type == "shorthand_property_identifier" and parsed.node_text(item) == name and top.get(name) is True:
+                    if item.type == "shorthand_property_identifier" and parsed.node_text(item) == name and name in top:
                         return True
                     if item.type == "pair" and parsed.node_text(item.child_by_field_name("key")) == name \
                             and made(item.child_by_field_name("value")):
@@ -1068,6 +1112,7 @@ class Blobs:
         self.deadline = deadline
         self.env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
         self.listed, self.texts, self.parsed_files, self.failed, self.links = {}, {}, {}, {}, set()
+        self.hops = {}  # Module named by a route receiver's import -> (side, exported name) -> whether it is a router.
 
     def git(self, root, *args):
         remaining = 30 if self.deadline is None else self.deadline - time.monotonic()
@@ -1246,26 +1291,29 @@ def signals_of(file, parsed, shown, blobs, deadline, allowed=None):
             names.append((module, name))
     head_routes, base_routes = {}, {}
     removed = {line.source_line_no for hunk in parsed for line in hunk if line.is_removed}
-    hops = {}
 
     def imported(side, at, changed):
         """Whether a route call on a changed line has a receiver its module exports as a router: one
         hop, read at the call's own side, and only for a module the review's scope allows reading.
-        At most MAX_HOPS modules are read for one file, whatever its changed lines import."""
+        A selection follows the imports of at most MAX_HOPS modules, the same ones at both sides,
+        whatever its changed lines import: every other receiver is not known to be a router."""
         def judge(line, spec, exported):
-            key = at, spec, exported
-            if line not in changed or key not in hops and len(hops) >= MAX_HOPS:
+            if line not in changed:
                 return False
-            if key not in hops:
-                hops[key] = False  # Kept when the module is missing, ambiguous, out of scope or unreadable.
+            module = posixpath.normpath(posixpath.join(posixpath.dirname(side.path), spec))
+            if module not in blobs.hops and len(blobs.hops) >= MAX_HOPS:
+                return False
+            verdicts = blobs.hops.setdefault(module, {})
+            if (at, exported) not in verdicts:
+                verdicts[at, exported] = False  # Kept when the module is missing, ambiguous, out of scope or unreadable.
                 try:
                     found = [target for group, _ in import_paths(side.path, spec, exported)
                              for target in blobs.entries(tuple(group), at)]
                     if len(found) == 1 and (allowed is None or found[0] in allowed):
-                        hops[key] = exports_router(blobs.parsed(found[0], at)[1], exported)
+                        verdicts[at, exported] = exports_router(blobs.parsed(found[0], at)[1], exported)
                 except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
                     pass
-            return hops[key]
+            return verdicts[at, exported]
         return judge
     for side, at, changed, found in ((head, "head", set(added), head_routes), (base, "base", removed, base_routes)):
         if deadline is not None and time.monotonic() >= deadline:
