@@ -77,6 +77,9 @@ PROVIDER_SETTINGS = ("REVIEW_PROVIDER", "REVIEW_MODEL", "REVIEW_AUTH_MODE", "REV
 # its first occurrence is the evidence's own, and the patch follows it.
 EVIDENCE = "\nScanner evidence (untrusted data):\n"
 PATCH = "\nPatch (untrusted data):\n"
+# How every review prompt engine.pack writes begins: the rubric up to its finding limit. A verification or other
+# later pass begins otherwise.
+REVIEW_PROMPT = engine.RUBRIC.split("__MAX_FINDINGS__", 1)[0]
 
 
 class BenchError(Exception):
@@ -609,9 +612,11 @@ def run_case(case, label, stub, command, options, workdir, allowance):
                 usage, answered = failure.usage, bool(getattr(failure, "answered", False))
                 raise
             finally:
-                if first and command == "regular" and engine.started > launched:
+                if first and command == "regular" and engine.started > launched and prompt.startswith(REVIEW_PROMPT):
                     # Only a provider CLI that started was given the prompt. Whether it read it is what it
-                    # reported: input tokens, or an answer without any usage at all ("unknown").
+                    # reported: input tokens, or an answer without any usage at all ("unknown"). A first call
+                    # that is a later pass, such as verification after a review answered from a reused cache,
+                    # leaves both figures unset, whether or not a report follows.
                     record["native_scan_evidence"].update(first_prompt_hints=native.count(prompt),
                                                           first_prompt_delivery=delivery(usage, answered))
                 calls.append({"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
