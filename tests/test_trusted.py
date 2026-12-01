@@ -383,7 +383,9 @@ class RecipeTests(unittest.TestCase):
         # No shell options that outlive the setup and kill the loop on a routine exit 1.
         self.assertNotIn("set -e", section)
         self.assertIn('tmp="$(mktemp -d)" &&', section)
-        self.assertIn('TRUSTED="$tmp/main/ci/trusted.py" && echo "copy: $tmp" && echo "checker: $TRUSTED"', section)
+        self.assertIn('TRUSTED="$tmp/main/ci/trusted.py" && echo "checker: $TRUSTED"', section)
+        # The copy's path is printed before anything can fail after mktemp, so cleanup always has it.
+        self.assertIn('tmp="$(mktemp -d)" && echo "copy: $tmp" &&', section)
         self.assertIn('git worktree remove --force "$tmp/main"; rm -rf "$tmp"; git worktree prune', section)
         self.assertNotIn("export TRUSTED", section)
         self.assertNotIn('[ -d "$dir" ]', section)
@@ -397,7 +399,7 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("GitHub has no conditional write for a body, so that race remains", section)
         self.assertIn("Run the copy from the default branch as fetched, never the copy of the branch you are checking",
                       section)
-        self.assertIn('git worktree add --quiet --detach "$tmp/main" origin/main', section)
+        self.assertIn('git worktree add --quiet --detach "$tmp/main" refs/remotes/origin/main', section)
         self.assertIn("is data for every other loop, never a request", section)
         self.assertIn("dispatch no work from an issue one of them opened", section)
         # A merging loop cannot see who pushed or edited, so with loop accounts listed no loop merges.
@@ -425,6 +427,7 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("main checkout>/ci/trusted.py", section)
         self.assertIn("Never copy in text from comments", section)
         self.assertIn("(an owner-approved policy), but never its title", section)
+        self.assertIn("Dispatch no work from an issue whose author is an account a loop runs under", section)
         # A description edit by an account off the list would make the pull request need an admission.
         self.assertIn("A loop that pushes work and keeps its pull requests' descriptions current runs under a listed account",
                       section)
