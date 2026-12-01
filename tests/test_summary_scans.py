@@ -1146,7 +1146,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 grandchild = int(marker.with_suffix(".grandchild").read_text())
                 self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the recovery")
                 scratch = Path(marker.with_suffix(".tmp-root").read_text())
-                self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
+                self.assertTrue(eventually(lambda: (scanners._sweep_leftovers(), not scratch.exists())[1]), "the scratch directory was left behind")
                 self.assertEqual((unprofiled["comparison"], unprofiled["findings"]), ("unavailable", [advisory]))
                 self.assertNotIn("profile", unprofiled)
                 self.assertEqual(profiled["comparison"], "complete")
@@ -1214,7 +1214,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertTrue(eventually(lambda: not_running(grandchild)), "the grandchild outlived the interrupt")
         self.assertTrue(not_running(int(marker.read_text())), "the child outlived the interrupt")
         scratch = Path(marker.with_suffix(".tmp-root").read_text())
-        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
+        self.assertTrue(eventually(lambda: (scanners._sweep_leftovers(), not scratch.exists())[1]), "the scratch directory was left behind")
 
     def test_a_failing_recovery_still_ends_its_group(self):
         marker = self.root / "fail.pid"
@@ -1279,7 +1279,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertTrue(eventually(lambda: not_running(grandchild)), "the scanner outlived its killed recovery")
         scratch = Path(marker.with_suffix(".tmp-root").read_text())
         self.assertRegex(scratch.name, r"^review-recovery-[0-9a-f]{32}$")
-        self.assertTrue(eventually(lambda: not scratch.exists()), "the scratch directory was left behind")
+        self.assertTrue(eventually(lambda: (scanners._sweep_leftovers(), not scratch.exists())[1]), "the scratch directory was left behind")
 
     def test_a_result_is_read_from_a_descriptor_above_fd_setsize(self):
         read, write = os.pipe()
@@ -1335,13 +1335,13 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         files = [self._lockfile(), source.File(DOCKER, "@@ -1 +1 @@\n-a\n+b\n", "modified")]
 
         def slow_base_scan(*args, **options):
-            time.sleep(3)  # A later ordinary base scan uses up the whole budget.
+            time.sleep(8)  # A later ordinary base scan uses up the whole budget.
             return dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot")
 
         with patch.object(scanners, "recover", recover_quickly), \
                 patch.object(scanners, "local", side_effect=slow_base_scan):
             scanners.compare_base({("hadolint", DOCKER): unprofiled, ("osv-scanner", LOCK): profiled}, files,
-                                  self.root, self.root, self.head, self.root, time.monotonic() + 3, head=self.head)
+                                  self.root, self.root, self.head, self.root, time.monotonic() + 8, head=self.head)
         self.assertEqual(unprofiled["comparison"], "complete")
 
     def test_every_recovery_has_its_own_bounded_slot(self):
@@ -1358,16 +1358,38 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(run.call_args.args[1][-1], "snapshot2")
         self.assertEqual((head["comparison"], head["findings"][0]["change"]), ("complete", "also reported on base"))
 
-    def test_a_killed_recovery_leaves_no_directory_once_the_reviewer_exits(self):
+    def test_a_killed_recovery_directory_is_removed_after_the_comparison(self):
         marker = self.root / "leftover.pid"
         with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
             self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
                               "osv-scanner", LOCK, LOCK, self.root / "db"), time.monotonic() + 6))
         scratch = Path(marker.with_suffix(".tmp-root").read_text())
-        # Removed already, or at the latest by the exit handler, with nothing in the background.
-        scanners._remove_leftovers()
-        self.assertFalse(scratch.exists())
-        self.assertEqual(scanners._LEFTOVERS, set())
+        # Not removed within the recovery's deadline: kept for the sweep after the comparison.
+        self.assertIn(str(scratch), scanners._LEFTOVERS)
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        self.assertTrue(eventually(lambda: not_running(grandchild)))
+        # compare_base sweeps at its end; with no checks to compare, the sweep is all it does.
+        self.assertTrue(eventually(lambda: (scanners.compare_base({}, [], self.root, self.root, self.head, self.root,
+                                                                  time.monotonic() + 5), not scratch.exists())[1]))
+        self.assertNotIn(str(scratch), scanners._LEFTOVERS)
+
+    def test_a_recovery_gets_at_most_a_fair_share_of_the_time_left(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        checks = {("osv-scanner", "p%02d/requirements.txt" % n): scanners.completed(
+            "osv-scanner", "p%02d/requirements.txt" % n, "local", [dict(advisory)]) for n in range(10)}
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for _, path in checks]
+        limits = []
+
+        def run(work, args, limit):
+            limits.append(limit - time.monotonic())
+            return None
+
+        with patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "bounded", side_effect=run):
+            scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, time.monotonic() + 20,
+                                  head=self.head)
+        # Ten files share 20 s: the first recovery gets about 2 s, raised to the 3 s floor, not 20 or 30.
+        self.assertLessEqual(limits[0], scanners.RECOVERY_FLOOR + 0.1)
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()

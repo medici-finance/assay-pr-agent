@@ -307,6 +307,8 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
 
 # Seconds a recovery without a base scan (see compare_base) may take, within the deadline.
 RECOVERY_SECONDS = 30
+# Seconds a recovery may have even when the fair share is smaller: less cannot start a child.
+RECOVERY_FLOOR = 3
 # Seconds reserved before a deadline to kill and reap a recovery child.
 REAP_SECONDS = 0.25
 # Seconds reserved, before that, for checking a result that arrived just in time.
@@ -517,15 +519,20 @@ def _read(fd, deadline):
                 return b"".join(chunks)
 
 
-# Scratch directories of killed recoveries not yet removed: removed at the latest when the reviewer exits.
-_LEFTOVERS = set()
+# Scratch directories of killed recoveries, by process group: removed after the comparison once the group is
+# gone, and when the reviewer exits normally whatever is left.
+_LEFTOVERS = {}
 
 
-@atexit.register
-def _remove_leftovers():
-    for scratch in list(_LEFTOVERS):
-        shutil.rmtree(scratch, ignore_errors=True)
-        _LEFTOVERS.discard(scratch)
+def _sweep_leftovers(everything=False):
+    for scratch, group in list(_LEFTOVERS.items()):
+        if everything or not _group_running(group):
+            shutil.rmtree(scratch, ignore_errors=True)
+            if not os.path.exists(scratch):
+                _LEFTOVERS.pop(scratch, None)
+
+
+atexit.register(_sweep_leftovers, True)
 
 
 def bounded(work, args, deadline):
@@ -571,13 +578,8 @@ def bounded(work, args, deadline):
                 child.join(max(0, reap - time.monotonic()))
                 if child.exitcode is not None:
                     _reap_group(child.pid, reap)
-                # Removed now, once the group is reaped. Whatever is left (a member still dying, or no
-                # time) is removed when the reviewer exits.
-                _LEFTOVERS.add(scratch)
-                if child.exitcode is not None and deadline - REAP_MARGIN - time.monotonic() > 0:
-                    shutil.rmtree(scratch, ignore_errors=True)
-                    if not os.path.exists(scratch):
-                        _LEFTOVERS.discard(scratch)
+                # Removed after the comparison, outside this call's deadline, once the group is gone.
+                _LEFTOVERS[scratch] = child.pid
         finally:
             _subreaper(False)
             for end in (receive, send):
@@ -596,10 +598,13 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
     the baseline unavailable.
     """
     files = {file.path: file for file in files}
-    for (tool, path), check in sorted(checks.items()):
+    pending = sorted(checks.items())
+    for index, ((tool, path), check) in enumerate(pending):
         if check["state"] != "complete" or not check["findings"]:
             continue
         check["comparison"] = "unavailable"
+        # A recovery gets at most a fair share of what is left, so it cannot starve the files after it.
+        share = (deadline - time.monotonic()) / (len(pending) - index)
         file = files[path]
         if not base:
             continue
@@ -630,7 +635,8 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             baseline = []
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
             if not check.get("profile"):
-                baseline = _recovered(check, head_root, head, root, base, tool, path, old_path, cache, None, deadline)
+                baseline = _recovered(check, head_root, head, root, base, tool, path, old_path, cache, None,
+                                      deadline, share)
                 if baseline is None:
                     continue
                 label(tool, file, check, baseline)
@@ -644,7 +650,7 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             if before.get("profile") != check["profile"]:
                 # A base scan without a profile cannot be matched however often it runs.
                 baseline = before.get("profile") and _recovered(check, head_root, head, root, base, tool, path,
-                                                                old_path, cache, before, deadline)
+                                                                old_path, cache, before, deadline, share)
                 if not isinstance(baseline, list):
                     continue
                 label(tool, file, check, baseline)
@@ -654,16 +660,19 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
             continue
         label(tool, file, check, baseline)
+    # Killed recoveries' directories, after every comparison: no deadline is spent on them.
+    _sweep_leftovers()
 
 
-def _recovered(check, head_root, head, base_root, base, tool, path, old_path, cache, base_scan, deadline):
-    """Recover a head scan that cannot be compared as it is, now, within RECOVERY_SECONDS: each recovery
-    gets its own bounded slot as soon as it is needed. Returns the baseline and updates the head check,
-    or None."""
+def _recovered(check, head_root, head, base_root, base, tool, path, old_path, cache, base_scan, deadline, share):
+    """Recover a head scan that cannot be compared as it is, as soon as that is found, in a bounded slot
+    of at most RECOVERY_SECONDS and the file's fair share of the time left (but no less than
+    RECOVERY_FLOOR, or what is left). Returns the baseline and updates the head check, or None."""
     if not head:
         return None
+    slot = min(RECOVERY_SECONDS, max(share, RECOVERY_FLOOR))
     result = bounded(recover, (head_root, head, base_root, base, tool, path, old_path, cache,
-                               base_scan and base_scan["profile"]), min(deadline, time.monotonic() + RECOVERY_SECONDS))
+                               base_scan and base_scan["profile"]), min(deadline, time.monotonic() + slot))
     # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
     if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
                           - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
