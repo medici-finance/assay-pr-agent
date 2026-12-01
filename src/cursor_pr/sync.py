@@ -118,12 +118,12 @@ def target_checkout(root, checkout, project, target_ref, target_sha):
 
 def main():
     state = state_dir().resolve()
+    marker = Path("/tmp/sync-ready")
+    marker.unlink(missing_ok=True)
     try:
         seconds = saved_integer(state, "REVIEW_SYNC_SECONDS", 120)
     except ValueError as err:
         raise SystemExit(f"Sync configuration: {err}") from None
-    marker = Path("/tmp/sync-ready")
-    marker.unlink(missing_ok=True)
     watch = ConfigurationWatch(state)
     apply_saved_setup(state, sync_only=True)
     projects = load_config(state)

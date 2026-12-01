@@ -805,12 +805,16 @@ class PollerLogTests(unittest.TestCase):
         for value in ("2m", "0", "-5", ""):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": value}), \
-                 patch.object(sync, "apply_saved_setup") as saved:
+                 patch.object(sync, "apply_saved_setup") as saved, \
+                 patch.object(sync, "Path", side_effect=lambda *a: Path(tmp, "ready")):
+                Path(tmp, "ready").touch()
                 with self.assertRaises(SystemExit) as stopped:
                     sync.main()
                 self.assertEqual(stopped.exception.code,
                                  "Sync configuration: REVIEW_SYNC_SECONDS must be a positive integer")
                 saved.assert_not_called()
+                # A stopped sync must not leave an earlier ready marker behind.
+                self.assertFalse(Path(tmp, "ready").exists())
 
     def test_sync_waits_the_configured_interval(self):
         waited = []

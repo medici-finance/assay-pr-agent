@@ -584,10 +584,12 @@ def main():
     if args.recheck and not all(positive(n) for n in args.recheck):
         parser.error("--recheck expects positive GitHub change and adoption comment IDs")
     state = state_dir()
-    try:
-        interval = saved_integer(state, "REVIEW_POLL_SECONDS", 120)
-    except ValueError as err:
-        parser.exit(2, f"Shepherd configuration: {err}\n")
+    if not (args.once or args.recheck):
+        # Only the continuous loop waits; a single poll or a recheck never reads the interval.
+        try:
+            interval = saved_integer(state, "REVIEW_POLL_SECONDS", 120)
+        except ValueError as err:
+            parser.exit(2, f"Shepherd configuration: {err}\n")
     directory = private_directory(os.environ["SHEPHERD_STATE_DIR"])
     project = load_config(state)[os.environ["SHEPHERD_PROJECT"]]
     prefix = os.environ["SHEPHERD_BRANCH_PREFIX"]

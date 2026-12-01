@@ -752,6 +752,19 @@ class StartupTests(unittest.TestCase):
                 self.assertEqual(err.getvalue(), "Shepherd configuration: REVIEW_POLL_SECONDS must be a positive integer\n")
                 state.assert_not_called()
 
+    def test_single_poll_and_recheck_do_not_read_the_poll_interval(self):
+        class Reached(Exception):
+            pass
+
+        for argv in (["--once"], ["--recheck", "12", "34"]):
+            with self.subTest(argv=argv), tempfile.TemporaryDirectory() as tmp, \
+                 patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "SHEPHERD_STATE_DIR": tmp,
+                                         "REVIEW_POLL_SECONDS": "2m"}), \
+                 patch("sys.argv", ["shepherd_worker", *argv]), \
+                 patch.object(shepherd_worker, "private_directory", side_effect=Reached):
+                with self.assertRaises(Reached):
+                    shepherd_worker.main()
+
 
 class ForgeTests(unittest.TestCase):
     def test_gitlab_verifies_head_pipeline_and_discussion_visibility(self):
