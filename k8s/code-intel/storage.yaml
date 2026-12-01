@@ -1,0 +1,25 @@
+# Indexes, by (repository, commit, indexer versions), and the request queue. The repository
+# checkouts are read from the reviewer's pr-agent-repos volume, read-only.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: code-intel-indexes
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+---
+# The repositories callers may name, and where their checkouts are on the repos volume. A
+# managed project's checkout is /repos/<provider>/<host>/<path>/current (k8s/README.md).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: code-intel-repos
+data:
+  repos.json: |
+    {"repos": [
+      {"name": "github.com/medici-finance/assay-pr-agent",
+       "checkout": "/repos/github/github.com/medici-finance/assay-pr-agent/current"}
+    ]}
