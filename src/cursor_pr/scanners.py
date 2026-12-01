@@ -635,9 +635,11 @@ class _Lane:
     own (see bounded), one at a time: a recovery, once started, is never ended to make room for another.
     The reviewer's own thread hands a recovery over and goes on with its base scans; when those are done
     it takes the results as they come, until the deadline at most. It runs no step of a recovery, so no
-    recovery can take time from a base scan or hold the review past the deadline, and a recovery waits
-    for no base scan, only for the recoveries handed over before it. Base scans and recoveries all scan
-    offline: neither changes the advisory archive the other reads.
+    recovery can hold a base scan up or hold the review past the deadline, and a recovery waits for no
+    base scan, only for the recoveries handed over before it. Base scans and recoveries all scan
+    offline: neither changes the advisory archive the other reads. What the two do share is the
+    machine: one recovery's scanner can run beside one base scan's, and where there is no processor
+    to spare for it, each is slowed by the other for as long as both run.
 
     A recovery of both revisions, for a head without a profile, has RECOVERY_SECONDS, counted from the
     end of the base scans if it started beside them: that long with no base scan beside it. One that

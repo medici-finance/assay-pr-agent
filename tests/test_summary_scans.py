@@ -1553,8 +1553,9 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
                                   self.head, self.root, deadline, head=self.head)
         # Not the deadline, which is two minutes away, and told in time to have ended within its 1.5 s:
-        # bounded stops reading REAP_SECONDS + PARSE_SECONDS before a limit.
-        self.assertGreaterEqual(ran[0][0], 1)
+        # bounded stops reading REAP_SECONDS + PARSE_SECONDS before a limit. The fake starts its clock a
+        # moment after the lane does, hence 0.9 for the second.
+        self.assertGreaterEqual(ran[0][0], 0.9)
         self.assertLess(ran[0][0], 1.5)
 
     def test_a_recovery_of_both_revisions_has_its_time_with_no_base_scan_beside_it(self):
@@ -1572,8 +1573,9 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 patch.object(scanners, "local", side_effect=base_scan):
             scanners.compare_base({("hadolint", DOCKER): unprofiled, ("osv-scanner", LOCK): profiled}, files,
                                   self.root, self.root, self.head, self.root, time.monotonic() + 120, head=self.head)
-        # The base scan's 1.5 s and then its own time, a second less the half that bounded keeps back.
-        self.assertGreaterEqual(ran[0][0], 2)
+        # The base scan's 1.5 s and then its own time, a second less the half that bounded keeps back:
+        # two seconds, give or take when the fake started its clock. Counted from its start, 1.5.
+        self.assertGreaterEqual(ran[0][0], 1.8)
         self.assertLess(ran[0][0], 5)
         self.assertEqual(profiled["comparison"], "complete")
 
