@@ -275,6 +275,16 @@ class RepositoryIndexTest(unittest.TestCase):
         callers = sorted(line for _, line, kind in values if kind == "caller")
         self.assertEqual(callers, list(range(2, index.MAX_RECORDS + 1)))
 
+    def test_computed_method_key_is_a_reference(self):
+        values = index.postings("javascript", b"class Box { [methodKey]() {} }\n")
+        self.assertIn(("methodKey", 1, "reference"), values)
+        self.assertNotIn(("methodKey", 1, "definition"), values)
+
+    def test_python_caller_keeps_another_use_on_the_same_line(self):
+        values = index.postings("python", b"def check(): pass\nhandlers.append(check); check()\ncheck()\n")
+        self.assertTrue({("check", 2, "caller"), ("check", 2, "reference"), ("check", 3, "caller")} <= values)
+        self.assertNotIn(("check", 3, "reference"), values)
+
     def test_destructured_and_dotted_names_are_definitions(self):
         values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")
         self.assertTrue({("payout", 1, "definition"), ("alias_name", 1, "definition"),

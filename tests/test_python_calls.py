@@ -48,6 +48,24 @@ def attr(obj):
     def test_only_names_the_index_can_look_up_are_targets(self):
         self.assertEqual(local_calls(b"def go(): pass\ndef run(): pass\ngo()\nrun()\n"), {("run", 4, "caller")})
 
+    def test_each_source_line_is_encoded_once(self):
+        encoded = []
+
+        class Line(str):
+            def encode(self, *args, **kwargs):
+                encoded.append(self)
+                return str.encode(self, *args, **kwargs)
+
+        real = python_calls.re.split
+        source = b"def check(): pass\n" + b"check(); " * 2000 + b"\n"
+        with patch.object(python_calls.re, "split", lambda *a, **k: [Line(v) for v in real(*a, **k)]):
+            self.assertEqual(local_calls(source), {("check", 2, "caller")})
+        self.assertLessEqual(len(encoded), source.count(b"\n") + 1)
+
+    def test_definition_must_be_spelled_as_its_name(self):
+        self.assertEqual(local_calls("def ｃｈｅｃｋ(): pass\ncheck()\n".encode()), set())
+        self.assertEqual(local_calls(b"async def check (): pass\ncheck()\n"), {("check", 2, "caller")})
+
     def test_caller_must_be_spelled_as_the_definition(self):
         source = "def check(): pass\nｃｈｅｃｋ()\ncheck()\n".encode()
         self.assertEqual(local_calls(source), {("check", 3, "caller")})
