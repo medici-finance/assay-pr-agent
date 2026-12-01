@@ -127,7 +127,7 @@ def validated(items, navigator):
             # A deletion or a file-mode change has no head line: naming the file is the link.
             tied = (in_change(navigator, path, start, end) or
                     in_change(navigator, item.get("changed_file"), cause, cause) or
-                    (type(cause) is int and file_level(navigator, item.get("changed_file"))))
+                    (type(cause) is int and cause == 0 and file_level(navigator, item.get("changed_file"))))
         except (ValueError, OSError, subprocess.SubprocessError):
             tied = False
         if not tied:

@@ -384,8 +384,9 @@ class F1Tests(unittest.TestCase):
             findings, dropped = f1.validated([item("x.py"), item("y.py")], nav)
             self.assertEqual([f["message"] for f in findings], ["x.py"])
             self.assertEqual(len(dropped), 1)
-            # A changed text file still needs a changed head line.
+            # A changed text file still needs a changed head line, and a file-level cause uses line 0.
             self.assertEqual(f1.validated([item("z.py")], nav)[0], [])
+            self.assertEqual(f1.validated([dict(item("x.py"), changed_line=10)], nav)[0], [])
 
     def test_header_only_read_is_partial(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
@@ -406,6 +407,10 @@ class F1Tests(unittest.TestCase):
         self.git("commit", "-qm", "hide")
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
                                                       str(self.root))) as nav:
+            self.assertIn("+newer", [row["text"] for row in nav.call("diff", {"path": "x.py"})["rows"]])
+            # Git before 2.40 ignores GIT_ATTR_SOURCE and reads the checkout's index, which holds the head.
+            del nav.env["GIT_ATTR_SOURCE"]
+            nav.shapes.clear()
             self.assertIn("+newer", [row["text"] for row in nav.call("diff", {"path": "x.py"})["rows"]])
 
     def test_failed_stream_is_not_resumed(self):
