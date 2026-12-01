@@ -1,0 +1,29 @@
+# Not applied by kustomization.yaml. A strategic-merge patch for the pr-agent Deployment
+# (../pr-agent.yaml) that lets the reviewer container call code-intel: it runs the pod as the
+# pr-agent ServiceAccount (rbac.yaml) and mounts a token for code-intel's audience only, into the
+# reviewer container only. The token cannot be used against the API server, and the API
+# server's own token stays unmounted (automountServiceAccountToken: false). The reviewer does
+# not call the service yet; this is for the comparison and for wiring it in later.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-agent
+  namespace: pr-agent
+spec:
+  template:
+    spec:
+      serviceAccountName: pr-agent
+      containers:
+        - name: reviewer
+          volumeMounts:
+            - name: code-intel-token
+              mountPath: /var/run/code-intel
+              readOnly: true
+      volumes:
+        - name: code-intel-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  audience: code-intel.assay.medici-finance.dev
+                  expirationSeconds: 3600
