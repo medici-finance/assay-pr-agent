@@ -159,7 +159,7 @@ def python_scan(lines):
     flags, state, header, pending, depth, indent = [], None, False, False, 0, 0
     for text in lines:
         flags.append(state is None)
-        i, cut, delta, closer = 0, len(text), 0, False
+        i, cut, delta, closers = 0, len(text), 0, 0
         while i < len(text):
             if state:
                 end = text.find(state, i)
@@ -183,7 +183,7 @@ def python_scan(lines):
                     if (not before and header and i > indent) or OPENS_STRING.search(before):
                         state = char * 3
                     else:
-                        closer = True
+                        closers += 1
                     i += 3
                     continue
                 i += 1
@@ -192,8 +192,9 @@ def python_scan(lines):
             i += 1
         # Blank and comment-only lines leave the last header in place: a docstring may follow them.
         code = text[:cut].rstrip()
-        if closer:
-            # Quotes that close a string out of view: what came before them was no header.
+        if closers % 2:
+            # Quotes that close a string out of view: what came before them was no header. A pair on one line,
+            # such as a one-line string argument inside a wrapped signature, closes nothing.
             pending = False
         if code.strip():
             # A keyword line inside an open header's brackets is indented past it; one that is not starts a

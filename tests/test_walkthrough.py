@@ -343,6 +343,12 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(code("a.py", ["if the order (the customer's) is paid", '"""', "    def render(self):",
                                        '        """', "        class Invoice:", '        """']),
                          [True, True, True, True, False, False])
+        # A one-line triple-quoted string inside a wrapped signature closes nothing; a raw triple-quoted default
+        # with a `#` in it is a string, not a comment.
+        for header in (["def render(", "    order: Annotated[", "        Order,", '        """The order.""",', "    ],",
+                        ") -> str:"], ['def strip(text, marker=r"""#"""):']):
+            with self.subTest(header=header):
+                self.assertEqual(code("a.py", header + doc)[len(header):], [True, False, False, True])
         # Prose of a docstring opened out of view, with an unbalanced `)` before its colon, is no header:
         # the quotes after it close that docstring, and the definition after them is code.
         self.assertEqual(code("a.py", ["    1) Load the order:", '    """', "class After:"]), [True, True, True])
