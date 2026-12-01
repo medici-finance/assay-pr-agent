@@ -28,11 +28,22 @@ with tempfile.TemporaryDirectory(prefix="reviewbench-judge-") as tmp:
           "--disable","shell_tool","--disable","unified_exec","--disable","multi_agent","--disable","apps",
           "-c",'approval_policy="never"',"-c",'web_search="disabled"',"-c",'model_reasoning_effort="low"',
           "--output-last-message",str(answer),"-"]
-    p=subprocess.run(args,input=query,env=env,cwd=tmp,text=True,capture_output=True,timeout=200)
-    if p.returncode or not answer.exists():
-        sys.exit("Subscription judge did not return an answer")
-    events=[json.loads(line) for line in p.stdout.splitlines() if line.startswith("{")]
-    turns=[e for e in events if e.get("type")=="turn.completed"]
-    if len(turns)!=1:
-        sys.exit("Expected one completed judge turn")
-    print(json.dumps({"answer":answer.read_text(),"usage":turns[0].get("usage")}))
+    try:
+        p = subprocess.run(args, input=query, env=env, cwd=tmp, text=True, capture_output=True, timeout=200)
+        stdout, failed = p.stdout, bool(p.returncode)
+    except subprocess.TimeoutExpired as exc:
+        stdout = (exc.stdout or b"")
+        if isinstance(stdout, bytes):
+            stdout = stdout.decode(errors="replace")
+        failed = True
+    turns = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "turn.completed":
+            turns.append(event)
+    failed = failed or len(turns) != 1 or not answer.is_file()
+    usage = turns[0].get("usage") if len(turns) == 1 else None
+    print(json.dumps({"answer": "" if failed else answer.read_text(), "usage": usage, "failed": failed}))

@@ -1,5 +1,6 @@
 """Recompute the two historical baselines from their compact, public assignment ledgers."""
 import csv
+import hashlib
 import json
 import math
 from statistics import mean
@@ -55,6 +56,9 @@ def regular():
             for key, value in (("precision", macro_p), ("recall", macro_r), ("f1", macro_f1)):
                 verify(value, scores["macro"][key], f"{tier}/{severity}/macro/{key}")
         print(f"{tier}: 219 PRs, {published['grounded']['all']['micro']['f1']:.2%} grounded F1")
+    identity = hashlib.sha256("\n".join(sorted(cohorts[0])).encode()).hexdigest()
+    if identity != "2244922973e75c87a0b5401f5ed5a9f16a7ad11898a6d359932129d47da83486":
+        raise ValueError("regular ledger differs from the frozen case identifiers")
     if cohorts[0] != cohorts[1] or len(records) != 438:
         raise ValueError("Regular and Max must cover the same cases")
 

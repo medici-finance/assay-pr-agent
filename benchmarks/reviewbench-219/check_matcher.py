@@ -1,4 +1,5 @@
-"""Run with python3 test_matcher.py PREPARED_RUN after prepare.sh. Uses a stub judge."""
+"""Run with python3 check_matcher.py PREPARED_RUN after prepare.sh. Uses a stub judge."""
+import fcntl
 import json
 from pathlib import Path
 import subprocess
@@ -19,19 +20,29 @@ with tempfile.TemporaryDirectory() as tmp:
         dest.mkdir(parents=True)
         (dest / (key + ".json")).write_text(json.dumps(candidate))
     fixture = run / "judge_call.py"
-    command = ["node", "--import", "tsx", "grounded-local.ts", str(run), "--first"]
-    def judge(answer):
-        result = json.dumps({"answer": answer, "usage": {"input_tokens": 100, "output_tokens": 10}})
+    (run / "judge-source").symlink_to(source, target_is_directory=True)
+    command = [sys.executable, str(Path(__file__).with_name("judge.py").resolve()), str(run), "--first"]
+    def judge(answer, failed=False):
+        result = json.dumps({"answer": answer, "failed": failed, "usage": {"input_tokens": 100, "output_tokens": 10}})
         fixture.write_text("import sys\nsys.stdin.read()\nprint(" + repr(result) + ")\n")
         return subprocess.run(command, cwd=source, capture_output=True)
     if judge("invalid response").returncode == 0 or len(list((run / "judge-attempts").glob("*.json"))) != 1:
         raise AssertionError("invalid metered reply must have its own receipt and fail scoring")
+    with (run / "judge.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if b"already using" not in judge("").stderr:
+            raise AssertionError("concurrent judges must fail before calling the model")
+    if judge("", failed=True).returncode == 0:
+        raise AssertionError("failed CLI turn must stop scoring")
+    receipts = [json.loads(p.read_text()) for p in (run / "judge-attempts").glob("*.json")]
+    if not any(row.get("failed") and row["usage"]["output_tokens"] == 10 for row in receipts):
+        raise AssertionError("metered CLI failure must survive a retry")
     good = json.dumps({"candidateFindings": [{"index": 0, "matchedGoldenIndices": []}]})
     completed = judge(good)
     if completed.returncode:
         raise RuntimeError(completed.stderr.decode()[-500:])
     accepted = len(list((run / "judge/gpt-6.2-sol").glob("*.json")))
     attempts = len(list((run / "judge-attempts").glob("*.json")))
-    if not accepted or attempts != accepted + 1:
+    if not accepted or attempts != accepted + 2:
         raise AssertionError("identical tier prompts must reuse accepted answers")
-    print(f"Validated {accepted} shared answer(s) and a separately metered rejected answer")
+    print(f"Validated {accepted} shared answer(s) and separate receipts for malformed and failed turns")

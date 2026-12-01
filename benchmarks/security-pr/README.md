@@ -88,7 +88,21 @@ The published benchmark uses a Claude judge. For the internal pilot use the foll
 set -e
 "$envdir/bin/python" "$rig/stage-dev.py" "$host" pilot
 "$bench" check --harness "$frozen/basic.yaml" --backend "$frozen/backend.yaml" --work-root "$work/sandbox" > "$work/check.json"
-"$bench" run --work-root "$work/sandbox" --roster "$frozen/pilot.json" --data-root "$host/data" --harness "$frozen/basic.yaml" --backend "$frozen/backend.yaml" --concurrency 3 --output "$work/basic-pilot"
+run_status=0
+"$bench" run --work-root "$work/sandbox" --roster "$frozen/pilot.json" --data-root "$host/data" --harness "$frozen/basic.yaml" --backend "$frozen/backend.yaml" --concurrency 3 --output "$work/basic-pilot" || run_status=$?
+if [ "$run_status" -ne 0 ]; then
+  # SecPRBench exits 1 even for a complete roster containing a failed assignment.
+  [ "$run_status" -eq 1 ] && [ -f "$work/basic-pilot/manifest.json" ] || exit "$run_status"
+  "$envdir/bin/python" - "$work/basic-pilot/manifest.json" <<'PYTHON'
+import json, sys
+from pathlib import Path
+tasks = json.loads(Path(sys.argv[1]).read_text())["tasks"]
+if len({task["task_id"] for task in tasks}) != 28 or len(tasks) != 28 or any(
+    task["status"] not in {"succeeded", "failed"} for task in tasks
+):
+    sys.exit("Incomplete pilot; check the reviewer log before judging")
+PYTHON
+fi
 "$envdir/bin/python" "$rig/sol_judge.py" "$work/basic-pilot" --roster "$frozen/pilot.json"
 "$envdir/bin/python" "$rig/pilot_log.py" "$work/basic-pilot" "$work/check.json" "$work/published"
 ```

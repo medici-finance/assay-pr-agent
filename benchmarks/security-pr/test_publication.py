@@ -26,14 +26,16 @@ class Publication(unittest.TestCase):
     def test_relative_and_missing_reviewer_receipt(self):
         with tempfile.TemporaryDirectory() as directory:
             run = Path(directory)
-            record = {"output_dir": "out"}
+            record = {"output_dir": "out", "opaque_id": "a"}
             out, result = reviewer_receipt(run, record, False)
             self.assertEqual((out, result), (run / "out", {}))
             with self.assertRaises(ValueError):
                 reviewer_receipt(run, record, True)
             out.mkdir()
-            (out / "assay-usage.json").write_text('{"calls": 1}')
-            self.assertEqual(reviewer_receipt(run, record, True)[1], {"calls": 1})
+            (out / "assay-usage.json").write_text('{"calls": 1, "instance_id": "a"}')
+            self.assertEqual(reviewer_receipt(run, record, True)[1]["calls"], 1)
+            with self.assertRaises(ValueError):
+                reviewer_receipt(run, dict(record, opaque_id="b"), True)
 
 
     def test_per_assignment_missing_usage(self):

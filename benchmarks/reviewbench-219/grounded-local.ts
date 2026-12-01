@@ -31,9 +31,10 @@ async function ask(prompt:string):Promise<any> {
   });
   const result=JSON.parse(response);
   save(path.join(root, "judge-attempts", crypto.randomUUID()+".json"), {
-    fingerprint, model: "gpt-6.2-sol", usage: result.usage,
+    fingerprint, model: "gpt-6.2-sol", usage: result.usage, failed: Boolean(result.failed),
     metering: ["input_tokens","output_tokens"].every(k=>Number.isInteger(result.usage?.[k])) ? "reported" : "incomplete"
   });
+  if (result.failed) throw Error("Codex judge failed; see attempt receipt");
   return { ...result, cache };
 }
 async function grade(tier:string,key:string) {
@@ -79,6 +80,9 @@ if (process.argv.includes("--check")) {
   console.log("Verified 219 frozen PR identities and golden references; no model calls.");
   process.exit(0);
 }
+const lockFd = Number(process.env.ASSAY_MATCH_LOCK_FD);
+if (!Number.isInteger(lockFd) || fs.fstatSync(lockFd).ino !== fs.statSync(path.join(root, "judge.lock")).ino)
+  throw Error("Start grading through judge.py so only one matcher can spend on this run");
 for(;;){
   const left=tasks.filter(t=>!fs.existsSync(path.join(root,t.tier,"grounded",t.key+".json")));
   if(!left.length) break;

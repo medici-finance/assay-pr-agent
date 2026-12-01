@@ -48,7 +48,10 @@ def reviewer_receipt(run, record, judged):
     out = run / record["output_dir"]
     path = out / "assay-usage.json"
     if path.is_file():
-        return out, read(path)
+        meter = read(path)
+        if meter["instance_id"] != record["opaque_id"]:
+            raise ValueError("receipt belongs to a different assignment")
+        return out, meter
     if judged:
         raise ValueError("missing receipt for a judged assignment")
     return out, {}
@@ -115,6 +118,8 @@ def main():
                  target_match_f1=2 * hits / (predictions + positives))
     report.update(proxy)
     if args.prior_run:
+        if args.prior_run.resolve() == run:
+            raise ValueError("excluded setup must be a separate run")
         prior_meta = read(args.prior_run / "manifest.json")
         if prior_meta["roster_sha256"] != PILOT_SHA or prior_meta["model"] != meta["model"]:
             raise ValueError("excluded setup run does not match the pilot")

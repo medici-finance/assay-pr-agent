@@ -82,14 +82,11 @@ try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit("a reviewer is already using this run directory")
-with ThreadPoolExecutor(max_workers=3) as pool:
-    futures = {pool.submit(review,i):i for i in indices}
-    for f in as_completed(futures):
-        try:
-            f.result()
-        except Exception as e:
-            stop.set()
-            print(f"Stopped at case {futures[f]}: {e}",file=sys.stderr,flush=True)
-            for other in futures:
-                other.cancel()
-            raise
+pool = ThreadPoolExecutor(max_workers=3)
+try:
+    futures = [pool.submit(review, i) for i in indices]
+    for future in as_completed(futures):
+        future.result()
+finally:
+    stop.set()
+    pool.shutdown(wait=True, cancel_futures=True)
