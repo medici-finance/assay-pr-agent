@@ -19,7 +19,9 @@ import os
 from pathlib import Path
 import re
 import sys
+import subprocess
 import tempfile
+import time
 import tokenize
 
 from . import visual
@@ -36,8 +38,8 @@ FOLDED = visual.COUNTED_ONLY
 RANGES, AFTER = 4, 3
 # The JSON report keeps this many of the files a step follows, and their count.
 KEPT_AFTER = 20
-# Python files are read whole to tell their strings from their code. A git read taking READ_TIMEOUT seconds
-# leaves the walkthrough out.
+# Python files are read whole to tell their strings from their code. Reads that take READ_TIMEOUT seconds
+# in all leave the walkthrough out.
 # Each file read whole is at most MAX_READ bytes, and all files of one side at most READ_TOTAL.
 MAX_READ, READ_TOTAL, READ_TIMEOUT = 200_000, 4_000_000, 30
 # Over this many files to order, no walkthrough is made: a list that long is no reading order, and the
@@ -126,8 +128,9 @@ def code_lines(path, hunk, strings=None):
              lambda line: line.source_line_no)):
         rows = [line for line in hunk if side(line)]
         texts = [line.value.rstrip("\r\n") for line in rows]
-        if known is not None and all(0 < number(line) <= len(known) for line in rows):
-            flags = [not known[number(line) - 1] and not text.lstrip().startswith("#")
+        # A `\\ No newline at end of file` marker has no line number and is no code.
+        if known is not None and all(number(line) is None or 0 < number(line) <= len(known) for line in rows):
+            flags = [number(line) is not None and not known[number(line) - 1] and not text.lstrip().startswith("#")
                      for line, text in zip(rows, texts, strict=True)]
         else:
             flags = defining_lines(path, texts)
@@ -217,13 +220,27 @@ def reader(checkout, head, base, base_roots=()):
     `read(side, paths)` returns `{path: text}` for the paths it could read: the head from the review's
     checkout, the base from `base_roots` and then the checkout. Only blobs up to MAX_READ are read, and
     for each side no more than READ_TOTAL bytes in all, taken in the order asked, so the same change
-    always gets the same files. Each side is two git processes, without fetching; a git command that
-    times out raises, and the walkthrough is then left out rather than made from fewer files.
+    always gets the same files. Each root is three git processes, without fetching. A root that is no
+    repository, or lacks the commit or the file, is passed over; any other git failure, or reads that
+    together take more than READ_TIMEOUT seconds, raises, and the walkthrough is left out rather than
+    made from fewer files.
     """
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
+    deadline = []  # Set at the first read: a review that makes no walkthrough reads nothing.
 
     def git(root, data, *args):
-        return run(["git", "-C", str(root), "cat-file", *args], data=data, timeout=READ_TIMEOUT, env=env)
+        deadline[:] = deadline or [time.monotonic() + READ_TIMEOUT]
+        remaining = deadline[0] - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired("git", READ_TIMEOUT)
+        return run(["git", "-C", str(root), *args], data=data, timeout=remaining, env=env)
+
+    def repository(root):
+        try:
+            git(root, None, "rev-parse", "--git-dir")
+            return True
+        except (ReviewError, OSError):
+            return False
 
     def read(side, paths):
         commit = head if side == "head" else base
@@ -233,19 +250,18 @@ def reader(checkout, head, base, base_roots=()):
             return {}
         # Where each path is and how large, from the first root that has it; then the budget, in order.
         found, left = {}, paths
+        roots = [root for root in roots if repository(root)]
         for root in roots:
-            try:
-                rows = git(root, "".join(f"{commit}:{path}\n" for path in left).encode(),
-                           "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
-            except (ReviewError, OSError, UnicodeDecodeError):
-                continue  # Not a repository, or no such commit here: the next root may have it.
+            # In a repository, a missing commit or path is a `missing` row: any failure is a real one.
+            rows = git(root, "".join(f"{commit}:{path}\n" for path in left).encode(), "cat-file",
+                       "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
             missing = []
             for path, row in zip(left, rows):
                 parts = row.split()
-                if len(parts) == 3 and parts[1] == "blob":
-                    found[path] = root, parts[0], int(parts[2])
-                elif len(parts) != 3:
+                if row.endswith(" missing") or len(parts) != 3:
                     missing.append(path)
+                elif parts[1] == "blob":
+                    found[path] = root, parts[0], int(parts[2])
             left = missing
             if not left:
                 break
@@ -258,7 +274,7 @@ def reader(checkout, head, base, base_roots=()):
             wanted_here = [(path, oid) for path, (where, oid, _) in chosen.items() if where == root]
             if not wanted_here:
                 continue
-            data, position = git(root, "".join(f"{oid}\n" for _, oid in wanted_here).encode(), "--batch"), 0
+            data, position = git(root, "".join(f"{oid}\n" for _, oid in wanted_here).encode(), "cat-file", "--batch"), 0
             for path, oid in wanted_here:
                 header_end = data.index(b"\n", position)
                 header = data[position:header_end].split()

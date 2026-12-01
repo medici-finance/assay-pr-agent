@@ -434,6 +434,8 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(lines("if x:\n    a = 1\n  b = 2\n", {}))
         # A lone carriage return inside a line moves no tokenizer row: the flags stay on their lines.
         self.assertEqual(lines('x = 1  # a\rb\ny = """\nclass A:\n"""\n', {}), [False, False, True, True])
+        # A file that starts with a byte-order mark tokenizes like any other.
+        self.assertEqual(lines('\ufeffx = """\nclass A:\n"""\n', {}), [False, True, True])
         # Template strings (3.14) and f-strings come in parts; the lines between them are inside.
         self.assertEqual(lines('y = f"""\n{x}\nclass A:\n"""\nclass B:\n', {}), [False, True, True, True, False])
 
@@ -516,6 +518,8 @@ class PlanTests(unittest.TestCase):
                  "second": {"a.py": ("1" * 40, b"x = 1\n"), "b.py": ("2" * 40, b"y = 2\n")}}
 
         def git(args, *, data=None, timeout=None, env=None):
+            if args[3] == "rev-parse":
+                return b".git\n"
             root, mode = args[2], args[4]
             held = blobs[Path(root).name]
             if mode.startswith("--batch-check"):
@@ -532,8 +536,47 @@ class PlanTests(unittest.TestCase):
             # a.py comes first and only the second root has it: it takes the budget, not b.py from the first.
             self.assertEqual(read("base", ["a.py", "b.py"]), {"a.py": "x = 1\n"})
 
+    def test_a_last_line_without_a_newline_is_read_with_the_whole_file(self):
+        f = File("src/a.py", "@@ -1,2 +1,2 @@\n x = 1\n-y = 2\n\\ No newline at end of file\n+class Ledger: pass\n"
+                             "\\ No newline at end of file\n", "modified")
+        user = File("src/use.py", added_patch(["Ledger()"]), "added")
+        read = lambda side, paths: {"src/a.py": "x = 1\nclass Ledger: pass" if side == "head" else "x = 1\ny = 2"}
+        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], ["src/a.py"])
+
+    def test_reader_looks_in_the_next_root_for_a_path_with_a_space(self):
+        def git(args, *, data=None, timeout=None, env=None):
+            if args[3] == "rev-parse":
+                return b".git\n"
+            if Path(args[2]).name == "first":
+                return b"".join(spec + b" missing\n" for spec in data.splitlines())
+            if args[4].startswith("--batch-check"):
+                return b"1111111111111111111111111111111111111111 blob 6\n"
+            return b"1111111111111111111111111111111111111111 blob 6\nx = 1\n\n"
+        with patch.object(walkthrough, "run", side_effect=git):
+            read = walkthrough.reader("/r/second", "c" * 40, "c" * 40, ("/r/first",))
+            self.assertEqual(read("base", ["app/my module.py"]), {"app/my module.py": "x = 1\n"})
+
+    def test_reader_raises_on_a_failure_in_the_checkout_and_on_its_time_limit(self):
+        def git(args, *, data=None, timeout=None, env=None):
+            if Path(args[2]).name == "first":
+                raise source.ReviewError("git rev-parse exited 128: not a git repository")
+            if args[3] == "rev-parse":
+                return b".git\n"
+            raise source.ReviewError("git cat-file exited 128: bad pack")
+        # A root that is no repository is passed over; a failure inside a repository leaves no reading.
+        with patch.object(walkthrough, "run", side_effect=git), self.assertRaises(source.ReviewError):
+            walkthrough.reader("/r/second", "c" * 40, "c" * 40, ("/r/first",))("base", ["a.py"])
+        clock = iter([0, 0, 0, 31])
+        ok = lambda args, *, data=None, timeout=None, env=None: b"1111111111111111111111111111111111111111 blob 1\n"
+        with patch.object(walkthrough, "run", side_effect=ok), \
+                patch.object(walkthrough.time, "monotonic", side_effect=lambda: next(clock)), \
+                self.assertRaises(subprocess.TimeoutExpired):
+            walkthrough.reader("/r", "c" * 40, "")("head", ["a.py"])
+
     def test_reader_skips_a_blob_gone_between_its_two_reads(self):
         def git(args, *, data=None, timeout=None, env=None):
+            if args[3] == "rev-parse":
+                return b".git\n"
             if args[4].startswith("--batch-check"):
                 return b"1111111111111111111111111111111111111111 blob 6\n2222222222222222222222222222222222222222 blob 6\n"
             return (b"1111111111111111111111111111111111111111 missing\n"
