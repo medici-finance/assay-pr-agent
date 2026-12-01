@@ -183,9 +183,11 @@ def declared(path, line):
 
 def module_function_line(lines, name):
     """Line of the module-level Python function name: the only kind edit_evidence names in a
-    guard signal (a method or nested function of that name is not it)."""
+    guard signal (a method or nested function of that name is not it). The last such def: the
+    signal is only given for a name with one module-level def apart from typing.overload stubs,
+    and those come before the implementation."""
     pattern = re.compile(r"(?:async\s+)?def\s+" + re.escape(name) + r"\s*\(")
-    return next((n for n, text in enumerate(lines, 1) if pattern.match(text)), None)
+    return max((n for n, text in enumerate(lines, 1) if pattern.match(text)), default=None)
 
 
 def function_around(lines, number, path=""):

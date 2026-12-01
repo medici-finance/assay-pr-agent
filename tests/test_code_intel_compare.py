@@ -132,6 +132,12 @@ class GuardLineTests(unittest.TestCase):
         self.assertEqual(compare.module_function_line(lines, "f"), 7)  # a one-letter name too
         self.assertIsNone(compare.module_function_line(lines, "missing"))
 
+    def test_the_implementation_after_overload_stubs(self):
+        # edit_evidence does not count typing.overload stubs, which come before the implementation.
+        lines = ["@overload", "def g(x: int) -> int: ...", "@overload", "def g(x: str) -> str: ...",
+                 "def g(x):", "    return x"]
+        self.assertEqual(compare.module_function_line(lines, "g"), 5)
+
 
 class MergeTests(unittest.TestCase):
     """compare_merge and compare_calls on a real repository, with the index and code-intel stubbed."""
