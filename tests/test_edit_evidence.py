@@ -27,10 +27,15 @@ class EditEvidenceTest(unittest.TestCase):
         self.git("commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD")
 
-    def evidence(self, base, head, selected=None):
+    def evidence(self, base, head, selected=None, shown=None):
         files = local_change(self.repo, base, head).files
         if selected:
             files = [f for f in files if f.path == selected]
+        if shown:
+            # Only `shown` fit the prompt; the other changed files reach evidence through the overlay.
+            overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+            _, anchors, _, _ = engine.pack([f for f in files if f.path == shown], [])
+            return edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors, overlay=overlay)
         _, anchors, _, _ = engine.pack(files, [])
         return edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors)
 
@@ -70,11 +75,18 @@ class EditEvidenceTest(unittest.TestCase):
                 return [("outdated.py", 1, "reference"), ("caller.py", 1, "reference")]
             return []
 
+        files = local_change(self.repo, base, head).files
+        overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+        # new.yaml did not fit the prompt: its changed line is evidence the model cannot otherwise see.
+        _, shown, _, _ = engine.pack([f for f in files if f.path != "new.yaml"], [])
         with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
-            evidence = self.evidence(base, head)
+            evidence = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, shown, overlay=overlay)
+            in_prompt = self.evidence(base, head)
         self.assertIn("Possible caller caller.py:1: deliver(payload)", evidence)
         self.assertIn("Route config new.yaml:1: prefix: /payments", evidence)
         self.assertNotIn("outdated.py", str(evidence))
+        # When new.yaml is in the prompt, its line is not repeated as evidence.
+        self.assertNotIn("new.yaml", str(in_prompt))
 
     def test_relative_python_import_shows_sibling_module(self):
         base = self.commit({"pkg/use.py": "pass\n", "pkg/__init__.py": "# Package\n",
@@ -85,7 +97,7 @@ class EditEvidenceTest(unittest.TestCase):
     def test_route_config_skips_a_longer_route_with_the_same_suffix(self):
         base = self.commit({"app.py": 'route("/previous")\n'})
         head = self.commit({"app.py": 'route("/orders")\n', "routes.yaml": "path: /old/orders\npath: /orders\n"})
-        self.assertEqual(self.evidence(base, head), ["Route config routes.yaml:2: path: /orders"])
+        self.assertEqual(self.evidence(base, head, shown="app.py"), ["Route config routes.yaml:2: path: /orders"])
 
     def test_nightly_snapshot_older_than_patch_base_locates_the_unchanged_caller(self):
         nightly = self.commit({
@@ -159,7 +171,7 @@ class EditEvidenceTest(unittest.TestCase):
         base = self.commit({"app.ts": "export {};\n",
                             "api.ts": "export const unsaved = 1;\nexport default function save() {}\n",
                             "util.ts": "export function transform() {}\nexport const ns = 1;\n"})
-        head = self.commit({"app.ts": 'import save from "./api";\nimport ns from "./util";\n'})
+        head = self.commit({"app.ts": 'import save from "./api";\nimport { ns } from "./util";\n'})
         self.assertEqual(self.evidence(base, head), ["Import target api.ts:2: export default function save() {}",
                                                      "Import target util.ts:2: export const ns = 1;"])
 
@@ -167,7 +179,7 @@ class EditEvidenceTest(unittest.TestCase):
         base = self.commit({"app.ts": "export {};\n", "good.ts": "export const ok = 1;\n"})
         (self.repo/"bad.ts").write_bytes(b"export const bad = '\xff';\n")
         base = self.commit({})
-        head = self.commit({"app.ts": 'import bad from "./bad";\nimport ok from "./good";\n'})
+        head = self.commit({"app.ts": 'import { bad } from "./bad";\nimport { ok } from "./good";\n'})
         self.assertEqual(self.evidence(base, head), ["Import target good.ts:1: export const ok = 1;"])
 
     def test_nearby_guard_is_found_just_below_a_long_hunk(self):
@@ -183,7 +195,7 @@ class EditEvidenceTest(unittest.TestCase):
     def test_one_missing_blob_does_not_stop_later_evidence(self):
         base = self.commit({"app.ts": "export {};\n", "gone.ts": "export const gone = 1;\n",
                             "good.ts": "export const ok = 1;\n"})
-        head = self.commit({"app.ts": 'import gone from "./gone";\nimport ok from "./good";\n'})
+        head = self.commit({"app.ts": 'import { gone } from "./gone";\nimport { ok } from "./good";\n'})
         oid = self.git("rev-parse", f"{head}:gone.ts")
         (self.repo/".git/objects"/oid[:2]/oid[2:]).unlink()
         self.assertEqual(self.evidence(base, head), ["Import target good.ts:1: export const ok = 1;"])
@@ -227,6 +239,58 @@ class EditEvidenceTest(unittest.TestCase):
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
         self.assertIn(("guard", "lib.py", "deliver", ""), edit_evidence.signals(files, anchors))
+
+    def test_each_name_of_a_multi_name_import_is_looked_up(self):
+        base = self.commit({"pkg/__init__.py": "\n", "pkg/use.py": "pass\n", "pkg/context.py": '"""Context."""\n',
+                            "pkg/index.py": "import os\ndef lookup(): pass\n", "web/app.ts": "export {};\n",
+                            "web/x.ts": "export const a = 1;\nexport function newThing() {}\n"})
+        head = self.commit({"pkg/use.py": "from . import context, index\nfrom .index import (lookup)\n",
+                            "web/app.ts": 'import { a, newThing } from "./x";\n'})
+        evidence = self.evidence(base, head)
+        self.assertIn("Import target pkg/index.py:1: import os", evidence)
+        self.assertIn("Import target pkg/index.py:2: def lookup(): pass", evidence)
+        self.assertIn("Import target web/x.ts:2: export function newThing() {}", evidence)
+
+    def test_import_of_an_undefined_name_shows_nothing(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": '"""Library."""\nimport os\n',
+                            "app.ts": "export {};\n", "api.ts": "export function save() {}\nexport default function other() {}\n"})
+        head = self.commit({"app.py": "from lib import missing\n", "app.ts": 'import save from "./api";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target api.ts:2: export default function other() {}"])
+
+    def test_comment_mentioning_export_is_not_a_definition(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "from .helper import helper  # re-export\n"
+                            "__all__ = ['exported', 'helper']\n", "pkg/helper.py": "import os\ndef helper(): pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:2: def helper(): pass"])
+
+    def test_sibling_import_prefers_the_package_definition(self):
+        base = self.commit({"pkg/use.py": "pass\n", "pkg/__init__.py": "def helper(): return 1\n",
+                            "pkg/other.py": "pass\n"})
+        head = self.commit({"pkg/use.py": "from . import helper\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/__init__.py:1: def helper(): return 1"])
+
+    def test_nearby_guard_stops_at_the_next_function(self):
+        base = self.commit({"app.py": "def first(data):\n    if not data:\n        return\n    use(data)\n"
+                            "    done(data)\n    end(data)\n\n\ndef second(other):\n    if not other:\n        raise ValueError\n"})
+        head = self.commit({"app.py": "def first(data):\n    use(data)\n    done(data)\n    end(data)\n\n\n"
+                            "def second(other):\n    if not other:\n        raise ValueError\n"})
+        self.assertNotIn("Nearby guard", str(self.evidence(base, head)))
+
+    def test_method_guard_finds_its_function_when_the_header_is_the_class(self):
+        body = "".join(f"        x{i} = 1\n" for i in range(8))
+        nightly = self.commit({"svc.py": "class Service:\n    def deliver(self, data):\n        def inner():\n"
+                               "            pass\n" + body + "        if not data:\n            return\n        return 1\n",
+                               "call.py": "service.deliver(payload)\n"})
+        cache_tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(cache_tmp.cleanup)
+        edit_evidence.repo_index.build(self.repo, nightly, Path(cache_tmp.name))
+        head = self.commit({"svc.py": "class Service:\n    def deliver(self, data):\n        def inner():\n"
+                            "            pass\n" + body + "        return 1\n"})
+        files = local_change(self.repo, nightly, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertIn(("guard", "svc.py", "", "12:8"), edit_evidence.signals(files, anchors))
+        evidence = edit_evidence.select(self.repo, nightly, head, Path(cache_tmp.name), files, anchors)
+        self.assertIn("Possible caller call.py:1: service.deliver(payload)", evidence)
 
 
 if __name__ == "__main__":
