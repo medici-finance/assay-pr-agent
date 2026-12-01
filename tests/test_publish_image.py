@@ -334,9 +334,10 @@ class WorkflowTests(unittest.TestCase):
         script = SCRIPT.read_text()
         archive = script[script.index("tar "):script.index("docker run -i")]
         self.assertRegex(archive, r"\s\.github/workflows\s", "the whole directory, not one file")
-        # tests/test_image_platforms.py and the emulation tests read these.
+        # tests/test_image_platforms.py, tests/test_trusted.py and the emulation tests read these.
         for path in ("Dockerfile", "laya-service/Dockerfile", "ci/install-emulation.sh", "ci/smoke-laya.sh",
-                     "compose.yaml", "compose.shepherd.yaml"):
+                     "compose.yaml", "compose.shepherd.yaml", "ci/trusted.py", ".gitignore", ".dockerignore",
+                     ".env.example", "AGENTS.md", "README.md", "compose.trusted.yaml"):
             self.assertRegex(archive, r"\s%s\s" % re.escape(path))
 
 

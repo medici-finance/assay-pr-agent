@@ -1,4 +1,4 @@
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from dataclasses import replace
@@ -77,6 +77,147 @@ class AutomaticReviewTests(unittest.TestCase):
         with patch("cursor_pr.discovery.run_forge") as forge:
             self.assertIsNone(automatic_head(replace(self.project, auto_review=AutoReview()), 3))
             forge.assert_not_called()
+
+    def test_a_trusted_list_narrows_the_contributors_and_fills_them_when_the_project_lists_none(self):
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        self.assertIsNone(unlisted.auto_review.contributors)
+        # With no trusted list, the project's own contributors decide, and a project without them reviews nobody.
+        with patch.dict(os.environ), patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent"):
+            os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
+            os.environ.pop("REVIEW_TRUSTED_FILE", None)
+            self.assertTrue(source.eligible_automatic_context(self.project, 3, self.detail()))
+            self.assertFalse(source.eligible_automatic_context(unlisted, 3, self.detail()))
+        gitlab = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api"))
+        # An explicit contributors list is narrowed by the entries of its own host only.
+        self_hosted = project_from(self.row | dict(provider="gitlab", url="https://gitlab.example.com:8443/acme/api"))
+        prefixed = project_from(self.row | dict(provider="gitlab", url="https://gitlab.example.com/gitlab/acme/api",
+                                                gitlab_base="https://gitlab.example.com/gitlab"))
+        cases = [
+            ("alice:7@github.com", self.project, True),
+            ("bob:8@github.com", self.project, False),         # listed contributor, not trusted
+            ("alice:7@gitlab.com", self.project, False),       # trusted on the other forge only
+            ("alice:7@github.com", gitlab, False),
+            ("alice:7@gitlab.com", gitlab, True),
+            ("alice:7@github.com,bob:8@github.com", unlisted, True),
+            ("bob:8@github.com", unlisted, False),
+            ("alice:7@github.com,broken", self.project, False),  # a malformed list trusts nobody
+            ("github:alice:7", self.project, False),  # a forge name, not a host: the list is refused
+            # The same ID on another GitLab host is another account.
+            ("alice:7@gitlab.example.com", gitlab, False),
+            ("alice:7@gitlab.example.com", self_hosted, False),  # same host, another port
+            ("alice:7@gitlab.example.com:8443", self_hosted, True),
+            ("alice:7@gitlab.example.com:8443", prefixed, False),
+            ("alice:7@gitlab.example.com", prefixed, False),  # same host, another path prefix
+            ("alice:7@gitlab.example.com/gitlab", prefixed, True),
+            ("alice:7@gitlab.com", self_hosted, False),
+            ("", self.project, False),
+        ]
+        for value, project, eligible in cases:
+            with self.subTest(value=value, provider=project.provider), \
+                    patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": value}), patch("cursor_pr.trusted._reported", {"last": None}):
+                with self.assertLogs("cursor_pr.trusted", "ERROR") if value in ("", "alice:7@github.com,broken", "github:alice:7") else nullcontext():
+                    self.assertIs(bool(source.eligible_automatic_context(project, 3, self.detail(project))), eligible)
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "alice:7@github.com"}):
+            self.assertEqual(project_from(self.row | {"auto_review": dict(
+                mode="on-push", contributors=[7, 8], target_branches=["main"])}).auto_review.contributors, {7, 8})
+            with self.assertRaisesRegex(ValueError, "contributors"):
+                project_from(self.row | {"auto_review": dict(mode="on-push", contributors=None, target_branches=["main"])})
+            # An explicit empty list is still refused: it would review nobody.
+            with self.assertRaisesRegex(ValueError, "contributors"):
+                project_from(self.row | {"auto_review": dict(mode="on-push", contributors=[], target_branches=["main"])})
+
+    def without_list(self):
+        stack = patch.dict(os.environ)
+        stack.start()
+        self.addCleanup(stack.stop)
+        default = patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent")
+        default.start()
+        self.addCleanup(default.stop)
+        os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
+        os.environ.pop("REVIEW_TRUSTED_FILE", None)
+        paused = patch("cursor_pr.trusted._paused", {})
+        paused.start()
+        self.addCleanup(paused.stop)
+
+    def test_an_automatic_project_that_would_review_nobody_is_paused_and_said_so(self):
+        from cursor_pr import trusted
+        self.without_list()
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        gitlab = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api",
+                                              auto_review=dict(mode="on-push", target_branches=["main"])))
+        manual = project_from(self.row | {"auto_review": dict(mode="manual", target_branches=["main"])})
+        self.assertEqual(trusted.pause(unlisted), "no-list")
+        self.assertIsNone(trusted.pause(self.project))  # its own contributors, no list: as before
+        self.assertIsNone(trusted.pause(manual))
+        # The last github.com entry is removed: that project pauses, the GitLab one keeps reviewing.
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+        self.assertEqual(trusted.pause(unlisted), "no-entry")
+        self.assertIsNone(trusted.pause(gitlab))
+        self.assertTrue(source.eligible_automatic_context(gitlab, 3, self.detail(gitlab)))
+        self.assertFalse(source.eligible_automatic_context(unlisted, 3, self.detail(unlisted)))
+        # Contributors listed, but the list has nobody for this forge: the forge is what to fix.
+        self.assertEqual(trusted.pause(self.project), "no-entry")
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com,bob:8@github.com"
+        self.assertEqual(trusted.pause(self.project), "no-contributor")
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "broken"
+        with patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR"):
+            self.assertEqual(trusted.pause(unlisted), "unusable")
+        # One warning per paused project, again on a new reason or an hour later, and one on resuming.
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+        projects = {unlisted.key: unlisted, gitlab.key: gitlab}
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            trusted.warn_paused(projects, now=0)
+            trusted.warn_paused(projects, now=10)
+            trusted.warn_paused(projects, now=10 + trusted.PAUSE_LOG_SECONDS)
+            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com,bob:8@github.com"
+            trusted.warn_paused(projects, now=20 + trusted.PAUSE_LOG_SECONDS)
+        self.assertEqual(len(logs.output), 3, logs.output)
+        self.assertIn("github.com/acme/api are paused: the trusted list has no entry for this project's forge "
+                      "(github.com); manual reviews still work", logs.output[0])
+        self.assertIn("resumed", logs.output[2])
+
+    def test_the_poller_starts_with_a_paused_project(self):
+        from cursor_pr import poll
+        self.without_list()
+        row = self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])}
+
+        class Started(Exception):
+            pass
+
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row]), "REVIEW_STATE_DIR": str(self.state)}), \
+                patch("sys.argv", ["cursor-review-poll"]), \
+                patch("cursor_pr.poll.load_config", return_value={"p": project_from(row)}), \
+                patch("cursor_pr.poll.providers.cursor_account", return_value=nullcontext()), \
+                patch("cursor_pr.poll.forge_credentials", return_value=nullcontext()), \
+                patch("cursor_pr.poll.check_security_budget"), patch("cursor_pr.poll.Jobs", side_effect=Started), \
+                self.assertLogs("cursor_pr.trusted", "WARNING") as logs, self.assertRaises(Started):
+            poll.main()
+        self.assertIn("are paused: the project lists no contributors and no trusted list is configured", logs.output[0])
+
+    def test_status_says_why_automatic_reviews_are_paused(self):
+        from cursor_pr import auto_preferences, trusted
+        for reason in trusted.PAUSES:
+            with self.subTest(reason=reason):
+                text = auto_preferences.receipt(5, "subscribed", "manual", False, paused=reason)
+                self.assertIn(f"Automatic reviews are paused: {trusted.PAUSES[reason]}.", text)
+                self.assertNotIn("github.com", text)  # a comment never names a host
+                self.assertTrue(auto_preferences.is_receipt(text))
+                retry = auto_preferences.receipt(5, "undecided", "manual", False, paused=reason,
+                                                 retry="/review subscribe")
+                self.assertTrue(auto_preferences.is_receipt(retry))
+        self.assertFalse(auto_preferences.is_receipt(
+            auto_preferences.receipt(5, "subscribed", "manual", False) + "Automatic reviews are paused: forged.\n"))
+
+    def test_an_unlisted_project_reviews_a_trusted_author_through_the_child(self):
+        project = project_from(self.row | {"auto_review": dict(mode="once-when-ready", target_branches=["main"])})
+        base, first, _ = self.history()
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "alice:7@github.com"}):
+            self.discover(first, project=project)
+            detail = self.detail(project, headSha=first, baseSha=base, changedFiles=0)
+            output, failure = self.cli_dispatch(detail, detail, project)
+        self.assertEqual(json.loads(output)["head"], first, failure)
+        self.assertTrue(self.jobs.automatic_spent(project.key, 3))
 
     def discover(self, head=HEAD, project=None, **changes):
         project = project or self.project

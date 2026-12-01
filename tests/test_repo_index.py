@@ -1204,3 +1204,82 @@ class RepositoryIndexTest(unittest.TestCase):
             with self.assertRaises(AssertionError):
                 index.build(self.repo, head, self.cache)
         self.assertEqual(len(calls), 2)  # restarted before parsing
+
+    def test_revive_never_deletes_the_postings_of_a_blob_republished_meanwhile(self):
+        oid = self.retire_with_postings("def payable(): pass\n")
+        with closing(sqlite3.connect(self.cache / index.database(), isolation_level=None)) as db:
+            real = index.check_deadline
+            calls = []
+
+            def republish_first(deadline):
+                if not calls:
+                    # Between revive's look at the marker and its lock, another build clears the
+                    # marker and publishes the blob again with fresh postings.
+                    other = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute("DELETE FROM dead_blobs")
+                    other.execute("DELETE FROM postings")
+                    other.execute("INSERT INTO blobs VALUES('python', ?, 1)", (oid,))
+                    other.execute("INSERT INTO postings VALUES('python', ?, 'payable', 1, 'definition')", (oid,))
+                    other.execute("COMMIT")
+                    other.close()
+                calls.append(1)
+                return real(deadline)
+
+            with patch.object(index, "check_deadline", republish_first):
+                index.revive(db, {oid: {"python": 20}}, None)
+            self.assertEqual(db.execute("SELECT term FROM postings").fetchall(), [("payable",)])
+            # A marker left on a blob that is in use again is dropped, and nothing is deleted.
+            db.execute("INSERT INTO dead_blobs VALUES('python', ?)", (oid,))
+            with index.release_batch(db, None):
+                index.delete_dead_postings(db, ("python", oid))
+            self.assertEqual(db.execute("SELECT term FROM postings").fetchall(), [("payable",)])
+            self.assertIsNone(db.execute("SELECT 1 FROM dead_blobs").fetchone())
+
+    def test_the_publication_waits_for_the_lock_only_for_the_time_left(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        now, clock, statements = index.time.monotonic(), [0], []
+        real_inventory, real_connect = index.inventory, sqlite3.connect
+
+        def slow_inventory(*args):
+            clock[0] += 600  # reading the tree takes most of the time
+            return real_inventory(*args)
+
+        def traced(*args, **kwargs):
+            db = real_connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(index, "inventory", slow_inventory), patch.object(index.sqlite3, "connect", traced), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]):
+            index.build(self.repo, "HEAD", self.cache, deadline=now + 1000)
+        # The publication's transaction: the last BEGIN IMMEDIATE before its files are written.
+        first_insert = next(n for n, sql in enumerate(statements) if sql.startswith("INSERT INTO files"))
+        begin = max(n for n, sql in enumerate(statements[:first_insert]) if sql == "BEGIN IMMEDIATE")
+        waits = [int(s.split("=")[1]) for s in statements[:begin] if s.startswith("PRAGMA busy_timeout")]
+        self.assertEqual(waits[-1], 400_000)  # 1000 s less the 600 s spent, not the wait set at connect
+
+    def test_a_build_racing_another_revival_still_publishes_the_blob_once(self):
+        oid = self.retire_with_postings("def payable(): pass\n")
+        head = self.commit(**{"b.py": "x = 1\n"})
+        real = index.release_batch
+        calls = []
+
+        def racing(db, deadline):
+            if not calls:  # revive has read the marker; another build republishes before this one locks
+                other = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("DELETE FROM dead_blobs")
+                other.execute("DELETE FROM postings")
+                other.execute("INSERT INTO blobs VALUES('python', ?, 1)", (oid,))
+                other.execute("INSERT INTO postings VALUES('python', ?, 'payable', 1, 'definition')", (oid,))
+                other.execute("COMMIT")
+                other.close()
+            calls.append(1)
+            return real(db, deadline)
+
+        with patch.object(index, "release_batch", racing):
+            self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["payable"]), [("a.py", 1, "definition")])
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM postings WHERE term='payable'").fetchone()[0], 1)
