@@ -435,8 +435,8 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
                                                          deadline, plan)
                 break
             except DeadBlob:
-                if attempt == 2:
-                    raise ReviewError("Index cache changed during the build") from None
+                if attempt == 2:  # a cleanup keeps retiring what this commit needs: try next run
+                    raise IndexLimit("Index cache changed during the build") from None
         # Deleting what expired is not part of the snapshot: it runs after the commit, in small
         # transactions, until done or the deadline. What is left, the next build or cleanup does.
         db.isolation_level = None
@@ -475,6 +475,8 @@ def delete_dead_postings(db, blob):
 def publish(db, repo, checkout, commit, args, env, scheduled, deadline, plan=None):
     """The build's one transaction: index the commit if needed, record its owner, apply retention.
     It never deletes postings: the build cleared what it needs beforehand (`revive`)."""
+    if deadline is not None:  # wait for the lock only as long as the build has left
+        db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.001) * 1000)}")
     try:
         db.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as error:
@@ -484,6 +486,10 @@ def publish(db, repo, checkout, commit, args, env, scheduled, deadline, plan=Non
     parsed = 0
     if needs_index(db, commit):
         files, objects, unavailable = plan or inventory(commit, args, env, deadline)
+        # Retired since `revive`? Start over before parsing anything under the lock.
+        if any(db.execute("SELECT 1 FROM dead_blobs WHERE lang=? AND oid=?", (lang, oid)).fetchone()
+               for oid, langs in objects.items() for lang in langs):
+            raise DeadBlob()
         parsed = index_blobs(db, objects, args, env, deadline)
         old = set(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (commit,)))
         db.execute("DELETE FROM files WHERE revision=?", (commit,))
@@ -621,23 +627,36 @@ def reconcile(cache_dir, configured, deadline=None):
                 gone = unconfigured()
                 db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
                 queue_orphans(db, [checkout for _, checkout in gone if checkout is not None])
-        while db.execute("SELECT 1 FROM orphans LIMIT 1").fetchone():
-            check_deadline(deadline)
-            with release_batch(db, deadline):
-                row = db.execute("SELECT checkout, seq FROM orphans LIMIT 1").fetchone()
-                if row is None:
-                    break
-                checkout, cutoff = row
-                # A scheduled path that holds it again keeps its snapshots, and so does a snapshot
-                # an explicit run built after the checkout was queued.
-                if not db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone():
-                    released += drop_owners(db, "checkout=? AND seq<=?", (checkout, cutoff))
-                db.execute("DELETE FROM orphans WHERE checkout=?", (checkout,))
+        try:
+            release_orphans(db, deadline, counted := [])
+        except IndexLimit as stopped:
+            stopped.released = len(counted)  # committed already: still worth reporting
+            raise
+        released = len(counted)
         if not drain(db, deadline):
             stopped = IndexLimit("the rest is released by the next run")
-            stopped.released = released  # committed already: still worth reporting
+            stopped.released = released
             raise stopped
     return released
+
+
+def release_orphans(db, deadline, counted):
+    """Release queued checkouts, one per transaction; append each one that had snapshots."""
+    while db.execute("SELECT 1 FROM orphans LIMIT 1").fetchone():
+        check_deadline(deadline)
+        with release_batch(db, deadline):
+            row = db.execute("SELECT checkout, seq FROM orphans LIMIT 1").fetchone()
+            if row is None:
+                break
+            checkout, cutoff = row
+            # A scheduled path that holds it again keeps its snapshots, and so does a snapshot
+            # an explicit run built after the checkout was queued.
+            dropped = False
+            if not db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone():
+                dropped = drop_owners(db, "checkout=? AND seq<=?", (checkout, cutoff))
+            db.execute("DELETE FROM orphans WHERE checkout=?", (checkout,))
+        if dropped:
+            counted.append(checkout)  # only once its transaction has committed
 
 
 @contextmanager

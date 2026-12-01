@@ -1167,3 +1167,40 @@ class RepositoryIndexTest(unittest.TestCase):
             self.assertEqual(db.execute("SELECT count(*) FROM dead_blobs").fetchone()[0], 1)
         self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
         self.assertEqual(index.lookup(self.cache, head, ["name_0999"]), [("a.py", 1000, "definition")])
+
+    def test_a_cleanup_stopped_between_orphans_reports_what_it_released(self):
+        for name in ("first", "second"):
+            other = self.second_repository(name)
+            self.commit_in(other, **{"b.py": f"def {name}_refund(): pass\n"})
+            index.build(other, "HEAD", self.cache, scheduled=True)
+        now, clock = index.time.monotonic(), [0]
+        real = index.drop_owners
+
+        def slow(*args):
+            dropped = real(*args)
+            clock[0] += 1000  # the first release commits; then the time is spent
+            return dropped
+
+        with patch.object(index, "drop_owners", slow), patch.object(index.time, "monotonic", lambda: now + clock[0]), \
+                self.assertRaises(index.IndexLimit) as stopped:
+            index.reconcile(self.cache, [], now + 100)
+        self.assertEqual(stopped.exception.released, 1)
+
+    def test_a_build_restarts_rather_than_parse_a_blob_retired_meanwhile(self):
+        oid = self.retire_with_postings("def payable(): pass\n")
+        head = self.commit(**{"b.py": "x = 1\n"})
+        real = index.publish
+        calls = []
+
+        def retire_again(db, *args):
+            calls.append(1)
+            if len(calls) == 1:  # a cleanup retires the blob between revive and publication
+                db.execute("INSERT OR IGNORE INTO dead_blobs VALUES('python', ?)", (oid,))
+                db.commit()
+            return real(db, *args)
+
+        with patch.object(index, "publish", retire_again), patch.object(index, "index_blobs") as parse:
+            parse.side_effect = AssertionError("parsed under the lock while the blob was retired")
+            with self.assertRaises(AssertionError):
+                index.build(self.repo, head, self.cache)
+        self.assertEqual(len(calls), 2)  # restarted before parsing
