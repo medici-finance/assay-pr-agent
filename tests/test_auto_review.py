@@ -126,6 +126,39 @@ class AutomaticReviewTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "contributors"):
                 project_from(self.row | {"auto_review": dict(mode="on-push", contributors=[], target_branches=["main"])})
 
+    def test_an_automatic_project_without_contributors_needs_a_trusted_list(self):
+        from cursor_pr import trusted
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        manual = project_from(self.row | {"auto_review": dict(mode="manual", target_branches=["main"])})
+        with patch.dict(os.environ), patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent"):
+            os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
+            os.environ.pop("REVIEW_TRUSTED_FILE", None)
+            # Refused at load, as before the list existed: it would otherwise review nobody, silently.
+            with self.assertRaisesRegex(ValueError, "needs contributors, or a trusted list"):
+                trusted.require_list({unlisted.key: unlisted})
+            trusted.require_list({self.project.key: self.project, manual.key: manual})
+            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@github.com"
+            trusted.require_list({unlisted.key: unlisted})
+            # A list that is set but broken is a list: it trusts nobody, and the log says why.
+            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "broken"
+            with patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR"):
+                trusted.require_list({unlisted.key: unlisted})
+
+    def test_the_poller_refuses_that_configuration_at_startup(self):
+        from cursor_pr import poll
+        row = self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])}
+        env = {"REVIEW_PROJECTS": json.dumps([row]), "REVIEW_STATE_DIR": str(self.state)}
+        with patch.dict(os.environ, env), patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent"), \
+                patch("sys.argv", ["cursor-review-poll"]), patch("cursor_pr.poll.load_config",
+                                                                  return_value={"p": project_from(row)}), \
+                redirect_stderr(io.StringIO()) as err:
+            os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
+            os.environ.pop("REVIEW_TRUSTED_FILE", None)
+            with self.assertRaises(SystemExit) as exit_:
+                poll.main()
+        self.assertEqual(exit_.exception.code, 2)
+        self.assertIn("needs contributors, or a trusted list", err.getvalue())
+
     def test_an_unlisted_project_reviews_a_trusted_author_through_the_child(self):
         project = project_from(self.row | {"auto_review": dict(mode="once-when-ready", target_branches=["main"])})
         base, first, _ = self.history()

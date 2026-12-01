@@ -24,19 +24,14 @@ without spaces and without escaping non-ASCII characters.
 `item` (github.com) accepts an issue or pull request whose author is trusted (for a pull request,
 from a branch in the base repository or in the author's own fork), or one a trusted
 person admitted with a comment that is exactly `/admit`, never edited, posted after the item's last
-change: its creation or reopening, a body edit, a title change, and for a pull request a
+change: its creation, closing or reopening, a body edit, a title change, and for a pull request a
 force-push, a deleted or restored head branch, or a new base branch. A bot's comment never admits.
 For a pull request the admission covers only the head it was given for, and the accepted head is
-printed: act on that commit only. That head is
-  - the commit named in `/admit <full 40-character commit ID>`, or
-  - the commit GitHub recorded for an `/admit` review, or
-  - for a plain `/admit` comment, the commit a force-push before it left as the head, when no other
-    force-push came between. That is the only record GitHub keeps, per pull request and in its own
-    time, of which commit was the head at a given moment: an ordinary push records no event, and
-    commit dates are set by whoever makes the commit. Otherwise the plain `/admit` is refused, and
-    the output says to post `/admit <full 40-character commit ID>` or to submit `/admit` as a
-    review, which GitHub records against the head it was made on. A reopening or a deleted or
-    restored head branch after that force-push voids it.
+printed: act on that commit only. That head is the commit named in `/admit <full 40-character
+commit ID>`, or the commit GitHub recorded for an `/admit` review. A plain `/admit` comment admits an
+issue but never a pull request: GitHub records no commit for a comment, and an ordinary push records
+no event, so nothing can say which head such a comment saw. A close or a reopen after the
+admission lapses it, as any other change does.
 Every comment, review and event is read, page by page. The item's code is never fetched, built or
 run: every fact comes from GitHub's metadata through the gh CLI, with whatever account the caller
 has set for it.
@@ -68,9 +63,9 @@ META = """query($owner: String!, $name: String!, $number: Int!) {
     nameWithOwner
     issueOrPullRequest(number: $number) {
       __typename
-      ... on Issue { %(author)s title body createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
+      ... on Issue { %(author)s title body state createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
       ... on PullRequest {
-        %(author)s title body createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName baseRefName headRepository { nameWithOwner }
+        %(author)s title body state createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName baseRefName headRepository { nameWithOwner }
       }
     }
   }
@@ -84,6 +79,7 @@ EVENTS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: St
           __typename
           ... on RenamedTitleEvent { createdAt actor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
           ... on ReopenedEvent { createdAt }
+          ... on ClosedEvent { createdAt }
           %(more)s
         }
       }
@@ -203,7 +199,7 @@ def meta(owner, name, number):
 
 def events(owner, name, number, pull):
     field = "pullRequest" if pull else "issue"
-    types = "RENAMED_TITLE_EVENT, REOPENED_EVENT" + (
+    types = "RENAMED_TITLE_EVENT, REOPENED_EVENT, CLOSED_EVENT" + (
         ", HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT,"
         " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT"
         if pull else "")
@@ -322,14 +318,11 @@ def decide(entries, address):
         command = admits(row, ids, changed)
         if command and row.get("commit") == head and command[1] in (None, head):
             return True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}", node
-    plain = [instant(row["at"]) for row, command in commands if command[1] is None]
-    if plain and forced_head_at_any(timeline, head, plain):
-        return True, (f"{address}: a trusted person admitted the pull request by {login} while a force-push "
-                      f"had made this its head{at(head)}"), node
-    if plain:
-        return False, (f"{address}: GitHub keeps no record of which commit was the head when /admit was "
-                       f"posted; the pull request by {login} is not admitted. Post `/admit {head}` or submit "
-                       "/admit as a review"), node
+    # A plain /admit comment on a pull request names no commit, and GitHub records none for a comment,
+    # so it admits nothing there: only a review (GitHub records its commit) or /admit <sha> binds a head.
+    if any(command[1] is None for _, command in commands):
+        return False, (f"{address}: a plain /admit comment cannot say which commit it admits; the pull "
+                       f"request by {login} is not admitted. Submit /admit as a review, or post `/admit {head}`"), node
     if commands:
         return False, (f"{address}: /admit after the last change names another commit than the head {head}; "
                        f"the pull request by {login} is not admitted"), node
@@ -338,7 +331,7 @@ def decide(entries, address):
 
 
 # What must not change between the first read of an item and the read after its admission evidence.
-SNAPSHOT = ("repository", "__typename", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "baseRefName",
+SNAPSHOT = ("repository", "__typename", "state", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "baseRefName",
             "headRepository", "author")
 
 
@@ -396,24 +389,6 @@ def options(argv):
     if (head is not None and not FULL_SHA.fullmatch(head)) or (text is not None and not DIGEST.fullmatch(text)):
         return None
     return argv[2], head, text
-
-
-def forced_head_at_any(timeline, head, times):
-    """Whether, at one of these times, the last force-push before it had left `head` as the head.
-
-    A reopening or a deleted or restored head branch between that force-push and the time may have
-    moved the head without a force-push of its own, so it voids the record."""
-    # Sorted by time alone: pushes in the same second keep the order GitHub lists them in.
-    forced = sorted(((instant(e["createdAt"]), (e.get("afterCommit") or {}).get("oid"))
-                     for e in timeline if e.get("__typename") == "HeadRefForcePushedEvent"), key=lambda event: event[0])
-    resets = [instant(e["createdAt"]) for e in timeline
-              if e.get("__typename") in ("ReopenedEvent", "HeadRefDeletedEvent", "HeadRefRestoredEvent")]
-    for moment in times:
-        before = [event for event in forced if event[0] < moment]
-        if (before and before[-1][1] == head
-                and not any(before[-1][0] <= reset < moment for reset in resets)):
-            return True
-    return False
 
 
 def main(argv):

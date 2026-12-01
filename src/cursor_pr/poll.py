@@ -28,7 +28,7 @@ from .shepherd_settings import SettingsUnavailable, locked_settings
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
                         refresh_shepherd_commands, retry_command, writer_reads)
-from . import discovery
+from . import discovery, trusted
 from .forge_status import review_outcome
 from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
@@ -1462,6 +1462,7 @@ def main():
             monthly_budget.installation_cap()
             mine_seconds = history.interval()
             projects = load_config(state)
+            trusted.require_list(projects)
             stack.enter_context(providers.cursor_account())
             stack.enter_context(forge_credentials(projects))
         except (ValueError, KeyError, TypeError, EOFError, OSError, subprocess.TimeoutExpired) as err:

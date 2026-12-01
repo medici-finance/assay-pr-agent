@@ -210,3 +210,14 @@ def automatic_contributors(project, environ=None):
     if trusted is None:
         return listed or frozenset()
     return trusted if listed is None else listed & trusted
+
+
+def require_list(projects, environ=None):
+    """Refuse, as a configuration error, a project in an automatic mode that lists no contributors
+    while no trusted list is configured: it would review nobody, without a word."""
+    if submitters(environ) is not None:
+        return
+    for key, project in projects.items():
+        if project.auto_review.mode != "manual" and project.auto_review.contributors is None:
+            raise ValueError(f"{key}: auto_review mode {project.auto_review.mode} needs contributors, "
+                             f"or a trusted list in {NAME}")

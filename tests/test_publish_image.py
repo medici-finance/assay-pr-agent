@@ -337,7 +337,7 @@ class WorkflowTests(unittest.TestCase):
         # tests/test_image_platforms.py, tests/test_trusted.py and the emulation tests read these.
         for path in ("Dockerfile", "laya-service/Dockerfile", "ci/install-emulation.sh", "ci/smoke-laya.sh",
                      "compose.yaml", "compose.shepherd.yaml", "ci/trusted.py", ".gitignore", ".dockerignore",
-                     ".env.example"):
+                     ".env.example", "AGENTS.md", "README.md"):
             self.assertRegex(archive, r"\s%s\s" % re.escape(path))
 
 

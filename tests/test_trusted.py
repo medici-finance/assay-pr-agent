@@ -283,17 +283,18 @@ class RecipeTests(unittest.TestCase):
 
     def test_every_read_in_the_loop_recipe_goes_to_the_file_the_digest_reads(self):
         section = self.section("AGENTS.md", "## Trusted submitters")
-        reads = re.findall(r"`(gh (?:pr|issue) view [^`]*)`", section)
+        reads = re.findall(r"`((?:GH_HOST=github.com )?gh (?:pr|issue) view [^`]*)`", section)
         self.assertEqual(len(reads), 2)
         # A file per item: loops that check items in parallel do not read each other's.
         self.assertIn('`item="$(mktemp)"`', section)
         for read in reads:
             with self.subTest(read=read):
+                self.assertTrue(read.startswith("GH_HOST=github.com gh "), read)
                 self.assertIn("--repo <owner/repo>", read)
                 self.assertTrue(read.endswith('> "$item"'))
         self.assertIn('digest "$item"', section)
         # The comment read gives what the rule checks: the author's ID and type, and whether it was edited.
-        comments = re.search(r"`(gh api --paginate repos/<owner/repo>/issues/<N>/comments [^`]*)`", section)
+        comments = re.search(r"`(gh api --hostname github.com --paginate repos/<owner/repo>/issues/<N>/comments [^`]*)`", section)
         for field in (".user.id", ".user.type", ".created_at", ".updated_at"):
             self.assertIn(field, comments[1])
 
@@ -596,35 +597,40 @@ class TrustedScriptTests(unittest.TestCase):
         reviews = next(call for call in self.calls if "reviews(first" in " ".join(call))
         self.assertIn("--paginate", reviews)
 
-    def test_a_plain_admit_binds_only_to_a_head_a_force_push_recorded(self):
+    def test_a_plain_admit_comment_never_admits_a_pull_request(self):
         self.answers["comments"] = [self.comment(self.LATE)]
+        # Not even right after a force-push to this head: a comment carries no commit.
         forced = dict(__typename="HeadRefForcePushedEvent", createdAt="2026-11-02T00:00:00Z", afterCommit=dict(oid=HEAD))
-        cases = (
-            # An ordinary push leaves no record of when it happened: refused, with how to bind one.
-            (dict(), 1, f"Post `/admit {HEAD}`"),
-            (dict(events=[forced]), 0, "force-push had made this its head"),
-            (dict(events=[forced | dict(afterCommit=dict(oid="d" * 40))]), 1, "keeps no record"),
-            # A later force-push elsewhere, then an ordinary push back to this head, is not this record.
-            (dict(events=[forced, forced | dict(createdAt="2026-11-02T06:00:00Z", afterCommit=dict(oid="d" * 40))]),
-             1, "keeps no record"),
-            # Two force-pushes in the same second: the later one GitHub lists is the head, and a push
-            # whose commit is gone (no afterCommit) is no record of this head.
-            (dict(events=[forced | dict(afterCommit=dict(oid="f" * 40)), forced]), 0, "force-push had made"),
-            (dict(events=[forced, forced | dict(afterCommit=None)]), 1, "keeps no record"),
-            # A reopening or a deleted or restored branch after the force-push may have moved the head.
-            *[(dict(events=[forced, dict(__typename=kind, createdAt="2026-11-02T06:00:00Z")]), 1, "keeps no record")
-              for kind in ("ReopenedEvent", "HeadRefDeletedEvent", "HeadRefRestoredEvent")],
-        )
-        for answers, code, reason in cases:
-            with self.subTest(answers=answers):
-                self.answers.update(dict(events=[]) | answers)
-                code_, output = self.item()
-                self.assertEqual(code_, code, output)
-                self.assertIn(reason, output)
+        for events in ([], [forced]):
+            with self.subTest(events=events):
+                self.answers["events"] = events
+                code, output = self.item()
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"Submit /admit as a review, or post `/admit {HEAD}`", output)
                 self.assertEqual(len(output.strip().splitlines()), 1)
+        # The same person's review, which GitHub records against the head, does admit it.
+        self.answers["reviews"] = [self.comment(self.LATE) | dict(commit=HEAD, state="COMMENTED")]
+        self.assertEqual(self.item()[0], 0)
         # Workflow runs and check suites are never read: none of them says which pull request had the head.
         self.assertFalse(any("actions/runs" in " ".join(call) or "check-suites" in " ".join(call)
                              for call in self.calls))
+
+    def test_a_close_or_reopen_after_the_admission_lapses_it(self):
+        later = "2026-11-04T00:00:00Z"
+        self.issue()
+        self.answers["comments"] = [self.comment(self.LATE)]
+        self.assertEqual(self.item()[0], 0)
+        for kind in ("ClosedEvent", "ReopenedEvent"):
+            with self.subTest(kind=kind):
+                self.answers["events"] = [dict(__typename=kind, createdAt=later)]
+                self.assertEqual(self.item()[0], 1)
+        events = " ".join(next(call for call in self.calls if "timelineItems" in " ".join(call)))
+        self.assertIn("CLOSED_EVENT", events)
+        # Closed or reopened between the two reads of one check: the state is part of the snapshot.
+        self.answers["events"] = []
+        first = dict(self.answers["meta"], state="OPEN")
+        self.answers["meta"] = [first, first | dict(state="CLOSED")]
+        self.assertEqual(self.item()[0], 2)
 
     def test_every_call_is_pinned_to_github_com(self):
         self.answers["comments"] = [self.comment(self.LATE)]
@@ -634,6 +640,13 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertTrue(self.calls)
         for call in self.calls:
             self.assertEqual(call[1:4], ["api", "--hostname", "github.com"])
+        # An account on another installation is compared only with that installation's entries, and
+        # never looked up through gh, whatever host gh would choose.
+        with patch.dict(os.environ, {"GH_HOST": "ghe.example.com"}):
+            self.calls = []
+            self.assertEqual(self.run_script("check", "maintainer@ghe.example.com")[0], 2)
+            self.assertEqual(self.run_script("check", "id:100@ghe.example.com")[0], 1)
+            self.assertEqual(self.calls, [])
 
     def test_an_answer_in_an_unexpected_shape_is_undecided(self):
         self.answers["comments"] = [self.comment(self.LATE)]

@@ -337,11 +337,12 @@ The list is `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `login:numeri
 With a list:
 
 - An automatic review also requires the change author to be on it for the project's installation, and this holds for subscribed changes too.
-- A project that omits `contributors` from `auto_review` takes the trusted list for its installation as its contributors. A project that lists them reviews only those that are also trusted on its installation, so the list never widens a project's own contributors. Without a list, a project without `contributors` gets no automatic reviews, as before.
+- A project that omits `contributors` from `auto_review` takes the trusted list for its installation as its contributors. A project that lists them reviews only those that are also trusted on its installation, so the list never widens a project's own contributors. Without a list, a project without `contributors` gets no automatic reviews and no subscriptions, as before.
 - A list that is set but cannot be used trusts nobody, and automatic reviews stop until it is fixed. That covers a named file that is missing, unreadable or does not set the variable, an empty value and a malformed entry. The log says what is wrong, without quoting the entries, when the problem appears and again when it is fixed.
 - The list follows the change's author, not the author of each commit on the branch. Anyone who can push to a pull request's branch already has write access to the base repository, which trusts them, or to the author's fork, which is the author's own responsibility.
 - Manual requests are not affected. Listed requesters can still ask for `/review`, `/review-mid`, `/review-max`, `/security-review` and `/visual-review` on any author's change, and an author outside `requester_ids` still cannot start one.
-- For an agent loop, a trusted person admits an untrusted issue with a comment that is exactly `/admit`. A pull request is admitted for one head commit, with `/admit <full commit ID>` or an `/admit` review. A later change lapses the admission.
+- For an agent loop, a trusted person admits an untrusted issue with a comment that is exactly `/admit`. A pull request is admitted for one head commit only: submit `/admit` as a review, which GitHub records against the head, or comment `/admit <full commit ID>`. A plain `/admit` comment does not admit a pull request. A later change, closing or reopening included, lapses the admission.
+- An automatic mode (`on-push`, `once-when-ready`) on a project that omits `contributors` needs a trusted list. Without one, the reviewer refuses the configuration at startup, as it did before the list existed.
 
 Where the reviewer reads it:
 
