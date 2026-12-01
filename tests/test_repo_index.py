@@ -57,7 +57,7 @@ class RepositoryIndexTest(unittest.TestCase):
         final = self.commit(**{"route.yaml": "route: final_route\n"})
         index.build(self.repo, final, self.cache)
         self.assertFalse(index.lookup(self.cache, base, ["dispatch"]))
-        with sqlite3.connect(self.cache/index.DATABASE) as db:
+        with sqlite3.connect(self.cache/index.database()) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM blobs").fetchone()[0], 3)
 
     def test_indexed_ancestor_stays_on_this_repository_and_history(self):
@@ -223,8 +223,8 @@ class RepositoryIndexTest(unittest.TestCase):
         self.git("worktree", "add", "-q", "--detach", str(worktree), base)
         real = index.resolve
 
-        def resolve_then_remove(args, env, revision):
-            commit = real(args, env, revision)
+        def resolve_then_remove(args, env, revision, *rest):
+            commit = real(args, env, revision, *rest)
             subprocess.run(["git", "-C", str(self.repo), "worktree", "remove", "--force", str(worktree)], check=True)
             return commit
 
@@ -252,7 +252,7 @@ class RepositoryIndexTest(unittest.TestCase):
                        check=True, stderr=subprocess.DEVNULL)
         # Unfetched blobs, even one over the size limit, are left out; the index never fetches.
         self.assertEqual(index.build(clone, "HEAD", self.cache), (base, 0, 0))
-        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
             self.assertEqual(db.execute("SELECT revision FROM partial").fetchall(), [(base,)])
         # Its misses would read as absent code, so the review never picks a partial snapshot.
         self.assertIsNone(index.indexed_ancestor(self.cache, clone, base))
@@ -260,7 +260,7 @@ class RepositoryIndexTest(unittest.TestCase):
         # A build of the same commit where its blobs are present completes the snapshot.
         self.assertEqual(index.build(self.repo, base, self.cache), (base, 1, 1))
         self.assertEqual(index.lookup(self.cache, base, ["payable"]), [("a.py", 1, "definition")])
-        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
             self.assertFalse(db.execute("SELECT revision FROM partial").fetchall())
         # An unfetched blob at a path the index would skip anyway (an unsupported type) does not matter.
         head = self.commit(**{"image.png": "x" * (index.MAX_FILE + 1)})
@@ -320,11 +320,10 @@ class RepositoryIndexTest(unittest.TestCase):
 
     def test_lookup_keeps_rare_terms_when_a_common_term_runs_out_of_time(self):
         revision = "a" * 40
-        path = self.cache / index.DATABASE
+        path = self.cache / index.database()
         path.parent.mkdir(parents=True)
         with closing(sqlite3.connect(path)) as db, db:
             db.executescript(index.SCHEMA)
-            db.execute("INSERT INTO meta VALUES('extractor', ?)", (index.extractor_key(),))
             db.executemany("INSERT INTO files VALUES(?,?,?,?)",
                            ((revision, f"f{n}.py", "python", f"{n:040x}") for n in range(1000)))
             db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
@@ -389,7 +388,7 @@ class RepositoryIndexTest(unittest.TestCase):
         return subprocess.check_output(["git", "-C", str(repo), "rev-parse", "HEAD"]).decode().strip()
 
     def counts(self):
-        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db:
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
             return {table: db.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
                     for table in ("owners", "files", "blobs", "postings")}
 
@@ -452,7 +451,7 @@ class RepositoryIndexTest(unittest.TestCase):
             self.assertEqual(index.reconcile(self.cache, [self.repo]), 1)
         self.assertEqual(self.counts()["owners"], 2)
         plans = []
-        with closing(real(self.cache / index.DATABASE)) as db:
+        with closing(real(self.cache / index.database())) as db:
             for statement in statements:
                 if statement.lstrip().upper().startswith(("SELECT", "DELETE")):
                     plans += [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + statement)]
@@ -535,7 +534,7 @@ class RepositoryIndexTest(unittest.TestCase):
             waits.append(timeout)
             return real(*args, timeout=timeout, **kwargs)
 
-        holder = real(self.cache / index.DATABASE, isolation_level=None, check_same_thread=False)
+        holder = real(self.cache / index.database(), isolation_level=None, check_same_thread=False)
         holder.execute("BEGIN IMMEDIATE")
         timer = threading.Timer(0.5, holder.execute, ("COMMIT",))
         timer.start()
@@ -576,7 +575,7 @@ class RepositoryIndexTest(unittest.TestCase):
     def test_indexed_ancestor_reads_a_cache_without_the_newer_tables(self):
         base = self.commit(**{"a.py": "def payable(): pass\n"})
         index.build(self.repo, base, self.cache)
-        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db, db:
+        with closing(sqlite3.connect(self.cache / index.database())) as db, db:
             db.execute("DROP TABLE partial")
             db.execute("DROP TABLE scheduled")
         self.assertEqual(index.indexed_ancestor(self.cache, self.repo, base), base)
@@ -610,7 +609,7 @@ class RepositoryIndexTest(unittest.TestCase):
         self.commit(**{"a.py": "def payable(): pass\n"})
         index.build(self.repo, "HEAD", self.cache)
         head = self.commit(**{"a.py": "def refundable(): pass\n"})
-        holder = sqlite3.connect(self.cache / index.DATABASE, isolation_level=None)
+        holder = sqlite3.connect(self.cache / index.database(), isolation_level=None)
         self.addCleanup(holder.close)
         holder.execute("BEGIN IMMEDIATE")
         with self.assertRaises(index.IndexLimit):
@@ -630,7 +629,7 @@ class RepositoryIndexTest(unittest.TestCase):
     def test_cleanup_held_up_by_another_build_does_not_fail_the_scheduled_run(self):
         self.commit(**{"a.py": "def payable(): pass\n"})
         index.build(self.repo, "HEAD", self.cache, scheduled=True)
-        holder = sqlite3.connect(self.cache / index.DATABASE, isolation_level=None)
+        holder = sqlite3.connect(self.cache / index.database(), isolation_level=None)
         self.addCleanup(holder.close)
         holder.execute("BEGIN IMMEDIATE")
         with self.assertRaises(index.IndexLimit):
@@ -643,40 +642,81 @@ class RepositoryIndexTest(unittest.TestCase):
             self.assertEqual(index.main(), 0)
         self.assertIn("index cleanup deferred", out.getvalue())
 
-    def test_a_change_of_extraction_rules_indexes_again(self):
+    def test_writers_with_other_extraction_rules_keep_their_own_cache(self):
         base = self.commit(**{"a.py": "def payable(): pass\n"})
         self.assertEqual(index.build(self.repo, base, self.cache, scheduled=True)[2], 1)
-        with patch.object(index, "EXTRACTOR", index.EXTRACTOR + 1):
+        other = patch.object(index, "EXTRACTOR", index.EXTRACTOR + 1)
+        with other:
             # Rows built by other rules are never served.
             self.assertIsNone(index.indexed_ancestor(self.cache, self.repo, base))
             self.assertEqual(index.lookup(self.cache, base, ["payable"]), [])
-            # The next build discards them and parses every blob again.
             self.assertEqual(index.build(self.repo, base, self.cache, scheduled=True), (base, 1, 1))
+        # Alternating writers each keep their own snapshot; neither wipes the other.
+        for _ in range(2):
+            self.assertEqual(index.build(self.repo, base, self.cache, scheduled=True), (base, 1, 0))
             self.assertEqual(index.lookup(self.cache, base, ["payable"]), [("a.py", 1, "definition")])
-            self.assertEqual(index.indexed_ancestor(self.cache, self.repo, base), base)
-            self.assertEqual(index.reconcile(self.cache, []), 1)
-        self.assertEqual(self.counts(), {"owners": 0, "files": 0, "blobs": 0, "postings": 0})
+            with other:
+                self.assertEqual(index.build(self.repo, base, self.cache, scheduled=True), (base, 1, 0))
+                self.assertEqual(index.indexed_ancestor(self.cache, self.repo, base), base)
+        self.assertEqual(len(list((self.cache / index.DATABASE_DIR).glob("*.sqlite3"))), 2)
         # A new Python version or grammar package is another key too.
-        base = self.commit(**{"a.py": "def refundable(): pass\n"})
-        index.build(self.repo, base, self.cache)
         self.assertIn(";3.", index.extractor_key())
-        for package in ("version_info", "tree-sitter-python"):
-            with self.subTest(package=package):
-                if package == "version_info":
-                    change = patch.object(index.sys, "version_info", (3, 99, 0))
-                else:
-                    change = patch.object(index, "GRAMMAR_PACKAGES", index.GRAMMAR_PACKAGES + ("not-a-grammar",))
-                with change:
-                    self.assertEqual(index.lookup(self.cache, base, ["refundable"]), [])
+        own = index.database()
+        for change in (patch.object(index.sys, "version_info", (3, 99, 0)),
+                       patch.object(index, "GRAMMAR_PACKAGES", index.GRAMMAR_PACKAGES + ("not-a-grammar",))):
+            with self.subTest(change=change), change:
+                self.assertNotEqual(index.database(), own)
+                self.assertEqual(index.lookup(self.cache, base, ["payable"]), [])
 
-    def test_a_cache_from_before_extraction_versions_is_not_served(self):
-        base = self.commit(**{"a.py": "def payable(): pass\n"})
-        index.build(self.repo, base, self.cache)
-        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db, db:
-            db.execute("DROP TABLE meta")
-        self.assertIsNone(index.indexed_ancestor(self.cache, self.repo, base))
-        self.assertEqual(index.lookup(self.cache, base, ["payable"]), [])
-        self.assertEqual(index.build(self.repo, base, self.cache)[2], 1)
+    def test_databases_no_build_has_written_for_a_while_are_deleted(self):
+        folder = self.cache / index.DATABASE_DIR
+        folder.mkdir(parents=True)
+        old, recent = folder / "v1.sqlite3", folder / "v1-0000000000000000.sqlite3"
+        for file in (old, old.with_name(old.name + "-wal"), recent):
+            file.write_bytes(b"")
+        stale = index.time.time() - (index.STALE_DAYS + 1) * 86400
+        for file in (old, old.with_name(old.name + "-wal")):
+            os.utime(file, (stale, stale))
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        self.assertEqual(sorted(p.name for p in folder.glob("*.sqlite3*") if not p.name.endswith(("-wal", "-shm"))),
+                         sorted([recent.name, index.database().name]))
+        self.assertFalse(old.with_name(old.name + "-wal").exists())
+
+    def test_no_build_starts_once_the_time_limit_is_spent(self):
+        projects = self.repo.parent / "projects.json"
+        projects.write_text(json.dumps({"projects": [
+            {"managed": True, "provider": "github", "url": f"https://github.com/example/{name}", "requester_ids": [17]}
+            for name in ("first", "second")]}))
+        argv = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache),
+                "--time-limit", "10"]
+        now = index.time.monotonic()
+        clock = [0]
+        calls = []
+
+        def build(repo, revision, cache, *, scheduled, deadline):
+            calls.append(repo)
+            clock[0] = 20
+            raise index.IndexLimit("Repository index time limit reached")
+
+        with patch.object(sys, "argv", argv), patch.object(index, "build", build), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(index.main(), 0)
+        self.assertEqual(len(calls), 1)
+        self.assertIn("second/current: index skipped (time limit reached)", out.getvalue())
+        # Resolving the revision is cut to the time left too.
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        seen = []
+
+        def run(args, **kwargs):
+            if "rev-parse" in args and "--verify" in args:
+                seen.append(kwargs["timeout"])
+            return REAL_RUN(args, **kwargs)
+
+        with patch.object(index.subprocess, "run", run):
+            index.build(self.repo, "HEAD", self.cache, deadline=index.time.monotonic() + 3)
+        self.assertLessEqual(seen[0], 3)
 
     def test_git_calls_are_cut_to_the_time_left(self):
         self.commit(**{"a.py": "def payable(): pass\n"})

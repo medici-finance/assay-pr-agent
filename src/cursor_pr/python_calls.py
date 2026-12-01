@@ -73,6 +73,18 @@ def inner_parts(node):
     return list(node.body)
 
 
+def scope_kind(scope):
+    """'class', 'comprehension' or 'function', for an AST node or its symbol table. Only a
+    comprehension's table has the implicit `.0` iterator parameter."""
+    if isinstance(scope, symtable.SymbolTable):
+        if scope.get_type() == "class":
+            return "class"
+        return "comprehension" if ".0" in scope.get_identifiers() else "function"
+    if isinstance(scope, ast.ClassDef):
+        return "class"
+    return "comprehension" if isinstance(scope, COMPREHENSIONS) else "function"
+
+
 def comprehension_targets(node):
     return {name.id for generator in node.generators for name in ast.walk(generator.target)
             if isinstance(name, ast.Name)}
@@ -137,7 +149,9 @@ def call_counts(data):
                 pending.extend((part, shadowed) for part in enclosing_parts(node, eager))
             if isinstance(node, (*SCOPES, *EXPRESSIONS_WITH_SCOPES)):
                 key = node.name if isinstance(node, SCOPES) else TABLE_NAMES[type(node)]
-                tables = children.get((key, node.lineno), [])
+                # `def genexpr(x=(i for i in y))` gives two tables the same name and line: keep
+                # the ones of this node's kind.
+                tables = [t for t in children.get((key, node.lineno), []) if scope_kind(t) == scope_kind(node)]
                 if len(tables) == 1 and not getattr(node, "type_params", None):
                     scopes.append((node, tables[0]))
                 elif not tables and isinstance(node, COMPREHENSIONS):

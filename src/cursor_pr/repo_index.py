@@ -1,5 +1,6 @@
 """Build and query local, commit-specific source indexes without executing repository code."""
 import argparse
+import hashlib
 import json
 from collections import Counter, defaultdict
 from contextlib import closing
@@ -16,12 +17,14 @@ import time
 from .python_calls import call_counts
 from .source import ReviewError, child_env, command_prefix, valid_sha
 
-# Bump the cache namespace when changing the database layout.
-DATABASE = Path("repository-index/v1.sqlite3")
-# Bump when extraction rules or limits change. The grammar packages and the Python version
-# (its symbol tables and annotation rules) are part of the key too. A cache built under another
-# key is not read, and the next build discards it and indexes again.
+# Bump LAYOUT when changing the database schema, and EXTRACTOR when changing extraction rules
+# or limits. Together with the Python version (its symbol tables and annotation rules) and the
+# grammar packages they name the database file, so a writer with other rules never reads or
+# overwrites this one. Files no build has written for STALE_DAYS are deleted.
+LAYOUT = "v1"
 EXTRACTOR = 2
+STALE_DAYS = 14
+DATABASE_DIR = Path("repository-index")
 GRAMMAR_PACKAGES = ("tree-sitter", "tree-sitter-go", "tree-sitter-java", "tree-sitter-javascript",
                     "tree-sitter-python", "tree-sitter-typescript")
 GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
@@ -186,9 +189,14 @@ def repository_key(args, env):
     return os.fsencode(Path(os.fsdecode(common.removesuffix(b"\n"))).resolve())  # a name may end in "\n"
 
 
-def resolve(args, env, revision):
-    commit = subprocess.run([*args, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
-                            env=env, capture_output=True, check=True, timeout=30).stdout.decode().strip()
+def resolve(args, env, revision, deadline=None):
+    try:
+        commit = subprocess.run([*args, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
+                                env=env, capture_output=True, check=True,
+                                timeout=git_seconds(30, deadline)).stdout.decode().strip()
+    except subprocess.TimeoutExpired:
+        check_deadline(deadline)
+        raise
     if not valid_sha(commit):
         raise ReviewError("Git returned an invalid commit")
     return commit
@@ -266,39 +274,47 @@ CREATE INDEX IF NOT EXISTS term_kinds ON postings(term,kind,lang,oid);
 CREATE TABLE IF NOT EXISTS scheduled(path BLOB PRIMARY KEY, checkout BLOB, revision TEXT);
 -- Revisions indexed without some blobs (a partial clone). A later build indexes them again.
 CREATE TABLE IF NOT EXISTS partial(revision TEXT PRIMARY KEY) WITHOUT ROWID;
--- `extractor`: the extractor_key() that built every row.
-CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY, value TEXT) WITHOUT ROWID;
 """
 
 
-def extractor_key():
+@lru_cache(maxsize=4)
+def package_versions(names):
     from importlib.metadata import PackageNotFoundError, version
-
-    def installed(name):
+    found = []
+    for name in names:
         try:
-            return version(name)
+            found.append(f"{name}={version(name)}")
         except PackageNotFoundError:
-            return "-"
+            found.append(f"{name}=-")
+    return tuple(found)
+
+
+def extractor_key():
     python = "{}.{}".format(*sys.version_info[:2])
-    return ";".join([str(EXTRACTOR), python, *(f"{name}={installed(name)}" for name in GRAMMAR_PACKAGES)])
+    return ";".join([LAYOUT, str(EXTRACTOR), python, *package_versions(GRAMMAR_PACKAGES)])
 
 
-def current(db):
-    """Whether the cache was built by this version's extraction rules. A cache from before the
-    `meta` table raises sqlite3.Error, which readers treat as a miss."""
-    row = db.execute("SELECT value FROM meta WHERE key='extractor'").fetchone()
-    return row is not None and row[0] == extractor_key()
+def database():
+    """This extractor key's database, relative to the cache directory."""
+    digest = hashlib.sha256(extractor_key().encode()).hexdigest()[:16]
+    return DATABASE_DIR / f"{LAYOUT}-{digest}.sqlite3"
 
 
-def discard_stale(db):
-    """Drop every snapshot and parsed blob built by other extraction rules. The scheduled paths
-    are kept, so removed projects can still be released."""
-    if current(db):
-        return
-    for table in ("owners", "files", "blobs", "postings", "partial"):
-        db.execute(f"DELETE FROM {table}")
-    db.execute("UPDATE scheduled SET revision=NULL")
-    db.execute("INSERT OR REPLACE INTO meta VALUES('extractor', ?)", (extractor_key(),))
+def prune_databases(cache_dir):
+    """Delete other keys' databases that no build has written for STALE_DAYS. Never on a key
+    mismatch alone: images with different rules can share one cache."""
+    own = database().name
+    cutoff = time.time() - STALE_DAYS * 86400
+    for file in (Path(cache_dir) / DATABASE_DIR).glob("*.sqlite3"):
+        if file.name == own:
+            continue
+        parts = [file, file.with_name(file.name + "-wal"), file.with_name(file.name + "-shm")]
+        try:
+            if max(part.stat().st_mtime for part in parts if part.exists()) < cutoff:
+                for part in parts:
+                    part.unlink(missing_ok=True)
+        except (OSError, ValueError):
+            continue
 
 
 def index_blobs(db, objects, args, env, deadline=None):
@@ -348,11 +364,12 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
     for a scheduled build, the revision the schedule last built. `deadline` is a monotonic time."""
     args, env = local_git(Path(repo).resolve(strict=True))
     checkout = repository_key(args, env)
-    commit = resolve(args, env, revision)
+    check_deadline(deadline)
+    commit = resolve(args, env, revision, deadline)
     # git-sync can replace and delete this worktree while the build runs. The commit is
     # resolved; read its objects through the stable common Git directory.
     args = ["git", "--no-replace-objects", "--git-dir=" + os.fsdecode(checkout)]
-    path = Path(cache_dir) / DATABASE
+    path = Path(cache_dir) / database()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     # Another build holds the write lock for its whole run: wait for it rather than fail.
     wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
@@ -365,7 +382,6 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
             if deadline is None or "locked" not in str(error):
                 raise
             raise IndexLimit("Repository index time limit reached waiting for the cache") from error
-        discard_stale(db)
         parsed = 0
         if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone() or \
                 db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone():
@@ -400,6 +416,7 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
                            AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
                                            revision IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 1)""",
                     (checkout,) * 4)
+    prune_databases(cache_dir)
     return commit, file_count, parsed
 
 
@@ -435,7 +452,7 @@ def release_checkouts(db, checkouts):
 def reconcile(cache_dir, configured, deadline=None):
     """Release the snapshots of scheduled checkouts that projects.json no longer lists.
     Checkouts indexed only by an explicit `--repo` run are left alone."""
-    path = Path(cache_dir) / DATABASE
+    path = Path(cache_dir) / database()
     if not path.is_file():
         return 0
     keep = {os.fsencode(os.path.abspath(repo)) for repo in configured}
@@ -459,7 +476,7 @@ def indexed_ancestor(cache_dir, checkout, revision):
     """Nearest indexed commit on this checkout's first-parent chain (up to 512 commits)."""
     if not valid_sha(revision):
         return None
-    path = Path(cache_dir) / DATABASE
+    path = Path(cache_dir) / database()
     if not path.is_file():
         return None
     try:
@@ -467,8 +484,6 @@ def indexed_ancestor(cache_dir, checkout, revision):
         owner = repository_key(args, env)
         uri = path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
-            if not current(db):
-                return None  # built by other extraction rules
             # Retention bounds these: the two latest plus the scheduled job's revision. A partial
             # snapshot (a partial clone's unfetched files left out) is never chosen: its misses
             # would read as absent code.
@@ -502,13 +517,13 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     query = """SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
                ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term=? AND p.kind=?
                ORDER BY f.path, p.line LIMIT ?"""
-    uri = (Path(cache_dir) / DATABASE).resolve().as_uri() + "?mode=ro"
+    uri = (Path(cache_dir) / database()).resolve().as_uri() + "?mode=ro"
     cap = min(limit, 256)
     hits = []
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
-            # Built by other rules, or partial: a partial snapshot's misses would read as absent code.
-            if not current(db) or db.execute("SELECT 1 FROM partial WHERE revision=?", (revision,)).fetchone():
+            # A partial snapshot's misses would read as absent code.
+            if db.execute("SELECT 1 FROM partial WHERE revision=?", (revision,)).fetchone():
                 return []
             end = time.monotonic() + LOOKUP_SECONDS
             deadline = end
@@ -570,7 +585,11 @@ def main():
             extra["scheduled"] = True
         if end is not None:
             # One slow repository must leave time for the ones after it.
-            share = max(end - time.monotonic(), 0)
+            share = end - time.monotonic()
+            if share <= 0:
+                print(f"{shown}: index skipped (time limit reached)")
+                failed = failed or not scheduled
+                continue
             extra["deadline"] = time.monotonic() + max(share - RESERVE_SECONDS * (left - 1), share / left)
         try:
             commit, files, parsed = build(repo, options.revision, options.cache_dir, **extra)

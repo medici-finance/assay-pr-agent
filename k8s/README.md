@@ -729,7 +729,8 @@ Checkouts indexed only by explicit `--repo` runs are not affected.
 
 The daily job shares `--time-limit` (3300 s, below the Job's deadline) between the
 repositories, keeping a minute for each one still to come where time allows, so one large
-repository cannot use up the run. A repository over the limits, out of time or not yet
+repository cannot use up the run. Once the time is spent, the remaining repositories are
+logged as skipped. A repository over the limits, out of time or not yet
 cloned is reported in the log and does not fail the Job; any other error does. A second
 build waits for the first to release the cache rather than failing: up to 30 minutes for an
 explicit run, and until its share of the time limit runs out in the daily job.
@@ -741,5 +742,7 @@ If a snapshot cannot be completed, the last published snapshots remain available
 In a partial clone, blobs Git has not fetched are left out (the index never fetches), and
 the snapshot is marked partial. A review never uses a partial snapshot, and any later
 build of the same commit indexes it again.
-The cache records the extraction rules, Python version and grammar versions that built it. Reviews do not read a
-cache built by other rules, and the next build discards it and indexes again.
+Each combination of extraction rules, Python version and grammar versions has its own
+database file under `repository-index/`, so images with different rules can share the cache
+without reading or overwriting each other's snapshots. A file no build has written for 14
+days is deleted.

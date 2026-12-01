@@ -132,3 +132,8 @@ nested = [[check() for b in a] for a in items]
         self.assertEqual(local_calls(lazy), set())
         with patch.object(python_calls.sys, "version_info", (3, 14)):
             self.assertEqual(local_calls(source), set())
+
+    def test_a_function_named_like_a_scope_table_is_told_apart_from_it(self):
+        source = b"def check(): pass\ndef genexpr(value=(item for item in items)): return check()\n" \
+                 b"class lambda_box: pass\ndef listcomp(v=[x for x in y]): return check()\n"
+        self.assertEqual(local_calls(source), {("check", 2, "caller"), ("check", 4, "caller")})
