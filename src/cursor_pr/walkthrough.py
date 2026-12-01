@@ -86,13 +86,14 @@ def atom_id(path, hunk):
     return (f"{path}@-{hunk.source_start},{hunk.source_length}+{hunk.target_start},{hunk.target_length}")
 
 
-def atoms(f, strings=None):
+def atoms(f, strings=None, hunks=None):
     """The hunks of one file's patch, each with its ID, head range and its added and removed lines.
 
     `strings` holds, for a Python file whose whole text was read, which lines of each side start inside a
-    string, as `{"head": [...], "base": [...]}`; a side that is missing is read from the hunk alone."""
+    string, as `{"head": [...], "base": [...]}`; a side that is missing is read from the hunk alone.
+    `hunks` is the file's parsed patch, when the caller has it already."""
     out = []
-    for hunk in parsed(f):
+    for hunk in parsed(f) if hunks is None else hunks:
         added = [line for line in hunk if line.is_added]
         removed = [line for line in hunk if line.is_removed]
         head = [line.target_line_no for line in added]
@@ -180,23 +181,42 @@ def string_lines(text, shown):
     return inside
 
 
+class Unread(Exception):
+    """The whole files could not be read: no walkthrough is made from fewer of them."""
+
+
+def preimage(text, hunks):
+    """The base text of a file, rebuilt from its head text and its whole patch."""
+    lines, out, at = text.removesuffix("\n").split("\n") if text else [], [], 0
+    for hunk in hunks:
+        start = hunk.target_start if hunk.target_length == 0 else hunk.target_start - 1
+        out += lines[at:start] + [line.value.rstrip("\n") for line in hunk if line.is_context or line.is_removed]
+        at = start + hunk.target_length
+    return "\n".join(out + lines[at:]) + "\n"
+
+
 def file_strings(f, hunks, whole):
-    """`atoms`' `strings` for one Python file, from the whole texts read for each of its sides."""
+    """`atoms`' `strings` for one Python file, from its whole head text.
+
+    The base is not read: it is rebuilt from the head and the patch, so it depends on nothing else. A
+    deleted file's base is all its removed lines."""
+    head = "" if visual.gone(f.status) else whole.get(f.path)
+    if head is None:
+        return {}
     out = {}
-    for side, number, changed, path in (("head", "target_line_no", "is_added", f.path),
-                                        ("base", "source_line_no", "is_removed", f.previous or f.path)):
-        text = whole.get(side, {}).get(path)
-        if text is not None:
+    for side, number, changed, text in (("head", "target_line_no", "is_added", head),
+                                        ("base", "source_line_no", "is_removed", preimage(head, hunks))):
+        if any(getattr(line, changed) for hunk in hunks for line in hunk):
             shown = {getattr(line, number): line.value.rstrip("\n")
                      for hunk in hunks for line in hunk if getattr(line, changed) or line.is_context}
             out[side] = string_lines(text, shown)
     return out
 
 
-def wanted(files):
-    """The paths `read` is asked for, per side, in the files' order: the Python files whose definitions
-    can order others (schema and logic), none of them if the change has too many files to order."""
-    out, ordered = {"head": [], "base": []}, 0
+def wanted(files, hunks):
+    """The head paths `read` is asked for, in the files' order: the Python files whose definitions can
+    order others (schema and logic), none of them if the change has too many files to order."""
+    out, ordered = [], 0
     for f in files:
         if f.absent or not f.patch:
             continue
@@ -204,91 +224,74 @@ def wanted(files):
         if kind in FOLDED or visual.BOILERPLATE.search(f.path):
             continue
         ordered += 1
-        if kind not in visual.READ or not python(f.path):
-            continue
-        lines = [line for hunk in parsed(f) for line in hunk]
-        if any(line.is_added for line in lines):
-            out["head"].append(f.path)
-        if any(line.is_removed for line in lines):
-            out["base"].append(f.previous or f.path)
-    return out if ordered <= MAX_FILES else {"head": [], "base": []}
+        if kind in visual.READ and python(f.path) and not visual.gone(f.status) and hunks[f.path]:
+            out.append(f.path)
+    return out if ordered <= MAX_FILES else []
 
 
-def reader(checkout, head, base, base_roots=()):
-    """`plan`'s `read`: whole Python files from pinned commits in local checkouts.
+# What git says of a directory that is no repository, as opposed to one it refuses or cannot read.
+NOT_A_REPOSITORY = re.compile(r"not a git repository", re.I)
 
-    `read(side, paths)` returns `{path: text}` for the paths it could read: the head from the review's
-    checkout, the base from `base_roots` and then the checkout. Only blobs up to MAX_READ are read, and
-    for each side no more than READ_TOTAL bytes in all, taken in the order asked, so the same change
-    always gets the same files. Each root is three git processes, without fetching. A root that is no
-    repository, or lacks the commit or the file, is passed over; any other git failure, or reads that
-    together take more than READ_TIMEOUT seconds, raises, and the walkthrough is left out rather than
-    made from fewer files.
+
+def reader(checkout, head):
+    """`plan`'s `read`: whole Python files at the head commit, from the review's checkout.
+
+    `read(paths)` returns `{path: text}` for the paths it could read. Only blobs up to MAX_READ are read,
+    and no more than READ_TOTAL bytes in all, taken in the order asked, so the same change always gets the
+    same files. It takes three git processes, without fetching. A checkout that is no repository, or
+    lacks the commit or the file, gives nothing; any other git failure, or reads that together take more
+    than READ_TIMEOUT seconds, raises, and the walkthrough is left out rather than made from fewer files.
     """
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
     deadline = []  # Set at the first read: a review that makes no walkthrough reads nothing.
 
-    def git(root, data, *args):
+    def git(data, *args):
         deadline[:] = deadline or [time.monotonic() + READ_TIMEOUT]
         remaining = deadline[0] - time.monotonic()
         if remaining <= 0:
             raise subprocess.TimeoutExpired("git", READ_TIMEOUT)
-        return run(["git", "-C", str(root), *args], data=data, timeout=remaining, env=env)
+        return run(["git", "-C", str(checkout), *args], data=data, timeout=remaining, env=env)
 
-    def repository(root):
-        try:
-            git(root, None, "rev-parse", "--git-dir")
-            return True
-        except (ReviewError, OSError):
-            return False
-
-    def read(side, paths):
-        commit = head if side == "head" else base
-        roots = dict.fromkeys(str(root) for root in ((checkout,) if side == "head" else (*base_roots, checkout)) if root)
+    def read(paths):
         paths = [path for path in dict.fromkeys(paths) if "\n" not in path and "\0" not in path]
-        if not valid_sha(commit) or not paths:
+        if not checkout or not valid_sha(head) or not paths:
             return {}
-        # Where each path is and how large, from the first root that has it; then the budget, in order.
-        found, left = {}, paths
-        roots = [root for root in roots if repository(root)]
-        for root in roots:
-            # In a repository, a missing commit or path is a `missing` row: any failure is a real one.
-            rows = git(root, "".join(f"{commit}:{path}\n" for path in left).encode(), "cat-file",
-                       "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
-            missing = []
-            for path, row in zip(left, rows):
-                parts = row.split()
-                if row.endswith(" missing") or len(parts) != 3:
-                    missing.append(path)
-                elif parts[1] == "blob":
-                    found[path] = root, parts[0], int(parts[2])
-            left = missing
-            if not left:
-                break
+        try:
+            git(None, "rev-parse", "--git-dir")
+        except ReviewError as err:
+            # Only a directory git calls no repository is passed over: a refusal (`safe.directory`), a
+            # corrupt configuration or any other failure is raised.
+            if NOT_A_REPOSITORY.search(str(err)):
+                return {}
+            raise
+        # In a repository, a missing commit or path is a `missing` row.
+        rows = git("".join(f"{head}:{path}\n" for path in paths).encode(), "cat-file",
+                   "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
         chosen, used = {}, 0
-        for path in paths:
-            if path in found and found[path][2] <= MAX_READ and used + found[path][2] <= READ_TOTAL:
-                chosen[path], used = found[path], used + found[path][2]
-        out = {}
-        for root in roots:
-            wanted_here = [(path, oid) for path, (where, oid, _) in chosen.items() if where == root]
-            if not wanted_here:
+        for path, row in zip(paths, rows):
+            parts = row.split()
+            if row.endswith(" missing") or len(parts) != 3 or parts[1] != "blob":
                 continue
-            data, position = git(root, "".join(f"{oid}\n" for _, oid in wanted_here).encode(), "cat-file", "--batch"), 0
-            for path, oid in wanted_here:
-                header_end = data.index(b"\n", position)
-                header = data[position:header_end].split()
-                if len(header) != 3:
-                    position = header_end + 1  # Gone since it was found: read from the hunks alone.
-                    continue
-                size = int(header[2])
-                blob = data[header_end + 1:header_end + 1 + size]
-                position = header_end + 1 + size + 1
-                if b"\0" not in blob:
-                    try:
-                        out[path] = blob.decode("utf8")
-                    except UnicodeDecodeError:
-                        pass
+            if int(parts[2]) <= MAX_READ and used + int(parts[2]) <= READ_TOTAL:
+                chosen[path], used = parts[0], used + int(parts[2])
+        out = {}
+        if not chosen:
+            return out
+        data, position = git("".join(f"{oid}\n" for oid in chosen.values()).encode(), "cat-file", "--batch"), 0
+        for path in chosen:
+            header_end = data.index(b"\n", position)
+            header = data[position:header_end].split()
+            if len(header) != 3:
+                position = header_end + 1  # Gone since it was found: read from the hunks alone.
+                continue
+            size = int(header[2])
+            blob = data[header_end + 1:header_end + 1 + size]
+            position = header_end + 1 + size + 1
+            if b"\0" not in blob:
+                try:
+                    out[path] = blob.decode("utf8")
+                except UnicodeDecodeError:
+                    pass
         return out
 
     return read
@@ -391,11 +394,18 @@ def symbols(lines):
 def plan(files, head="", base="", read=None):
     """The deterministic walkthrough of a change: steps in reading order, and its line accounting.
 
-    `read(side, paths)` returns `{path: text}` for changed Python files read whole at the head (`"head"`)
-    or the base (`"base"`), to tell their strings from their code; a file it does not return is read from
-    its hunks alone. It is asked once per side, so the plan depends on the patch and those files only."""
+    `read(paths)` returns `{path: text}` for changed Python files read whole at the head, to tell their
+    strings from their code; their base is rebuilt from the head and the patch. A file it does not return
+    is read from its hunks alone. It is asked once, so the plan depends on the patch and those files only.
+    If it fails, `Unread` is raised: no walkthrough is made from fewer files."""
     steps, folded, unavailable, unchanged, texts, shown, definers = [], [], [], [], {}, {}, {}
-    whole = {side: read(side, paths) if read and paths else {} for side, paths in wanted(files).items()}
+    # Each patch is parsed once, for its atoms and its string flags alike.
+    hunks = {f.path: list(parsed(f)) for f in files if f.patch and not f.absent}
+    paths = wanted(files, hunks) if read else []
+    try:
+        whole = read(paths) if paths else {}
+    except Exception as err:
+        raise Unread(type(err).__name__) from err
     for f in files:
         kind = visual.category(f.path, f.patch, f.status)
         if f.absent:
@@ -406,7 +416,9 @@ def plan(files, head="", base="", read=None):
             # Sent with no changed line: a rename, a mode change or an empty file.
             unchanged.append({"path": f.path, "previous": f.previous or "", "status": f.status})
             continue
-        pieces = atoms(f, file_strings(f, list(parsed(f)), whole))
+        # A deleted Python file needs no read: its patch holds its whole base.
+        known = f.path in paths or (read and python(f.path) and visual.gone(f.status))
+        pieces = atoms(f, file_strings(f, hunks[f.path], whole) if known else None, hunks[f.path])
         row = {"path": f.path, "kind": kind, "deleted": visual.gone(f.status), "previous": f.previous or "",
                "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
                "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}

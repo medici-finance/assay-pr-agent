@@ -28,17 +28,17 @@ def records(directory):
     """The files a review left in the record directory, apart from the writers' shared lock."""
     return sorted(path.name for path in Path(directory).iterdir() if path.name != ".lock")
 ATOMS = walkthrough.atoms
+PARSED = walkthrough.parsed
 
 
 def added_patch(lines):
     return f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
 
 
-def whole(head, base=None):
-    """A `plan` reader over whole files given as lists of lines; it leaves out a file it does not hold."""
-    def read(side, paths):
-        files = head if side == "head" else base or {}
-        return {path: "\n".join(files[path]) + "\n" for path in paths if path in files}
+def whole(head):
+    """A `plan` reader over whole head files given as lists of lines; it leaves out a file it does not hold."""
+    def read(paths):
+        return {path: "\n".join(head[path]) + "\n" for path in paths if path in head}
     return read
 
 
@@ -407,7 +407,7 @@ class PlanTests(unittest.TestCase):
                              + "".join(f" {line}\n" for line in shown[:-2])
                              + "".join(f"+{line}\n" for line in shown[-2:]), "modified")
                     user = File("src/use.py", added_patch(["Real()"]), "added")
-                    read = whole({"src/notes.py": lines}, base={"src/notes.py": lines[:-2]})
+                    read = whole({"src/notes.py": lines})
                     plan = walkthrough.plan([f, user], HEAD, OTHER, read)
                     self.assertEqual(plan["steps"][-1]["after"], ["src/notes.py"])
         # And an example inside a docstring the hunk starts in defines nothing.
@@ -449,26 +449,42 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(walkthrough.plan([f, user], HEAD, "", stale)["steps"][-1]["after"], ["app/format.py"])
         calls = []
         walkthrough.plan([File("app/a.ts", added_patch(["export class Ledger {}"]), "added")], HEAD, "",
-                         lambda side, paths: calls.append(paths) or {})
+                         lambda paths: calls.append(paths) or {})
         self.assertEqual(calls, [])
         # A reader that fails leaves no walkthrough rather than one read from fewer files.
-        def broken(side, paths):
+        def broken(paths):
             raise subprocess.TimeoutExpired("git", 30)
-        with self.assertRaises(subprocess.TimeoutExpired):
+        with self.assertRaises(walkthrough.Unread):
             walkthrough.plan([f, user], HEAD, "", broken)
 
-    def test_removed_lines_are_read_against_the_base_file(self):
+    def test_removed_lines_are_read_against_the_base_rebuilt_from_the_head(self):
+        # Only the head is read; the base is the head with the patch taken back, so a base checkout that
+        # lacks the base commit, or holds it only sometimes, changes nothing.
+        asked = []
+
+        def head_only(files):
+            def read(paths):
+                asked.append(list(paths))
+                return {path: "\n".join(files[path]) + "\n" for path in paths if path in files}
+            return read
         base = ['"""Notes.', "def demo(", "    x,", "):", '"""', "class Gone:", "    pass"]
         f = File("src/old.py", "@@ -6,2 +5,0 @@\n-class Gone:\n-    pass\n", "modified")
         user = File("src/use.py", added_patch(["Gone()"]), "added")
-        read = whole({"src/old.py": base[:5]}, base={"src/old.py": base})
-        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], ["src/old.py"])
+        plan = walkthrough.plan([f, user], HEAD, OTHER, head_only({"src/old.py": base[:5]}))
+        self.assertEqual(plan["steps"][-1]["after"], ["src/old.py"])
         inside = ['"""Notes.', "class Gone:", "    pass", '"""']
-        f = File("src/old.py", "@@ -2,2 +1,0 @@\n-class Gone:\n-    pass\n", "modified")
-        read = whole({"src/old.py": [inside[0], inside[3]]}, base={"src/old.py": inside})
-        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], [])
+        f = File("src/old.py", "@@ -1,4 +1,2 @@\n \"\"\"Notes.\n-class Gone:\n-    pass\n \"\"\"\n", "modified")
+        plan = walkthrough.plan([f, user], HEAD, OTHER, head_only({"src/old.py": [inside[0], inside[3]]}))
+        self.assertEqual(plan["steps"][-1]["after"], [])
+        # A deleted file's base is its removed lines: its docstring is a string, though nothing is read.
+        gone = File("src/old.py", "@@ -1,4 +0,0 @@\n" + "".join(f"-{line}\n" for line in inside), "removed")
+        self.assertEqual(walkthrough.plan([gone, user], HEAD, OTHER, head_only({}))["steps"][-1]["after"], [])
+        # The deleted file is never asked for; nothing asks for a base.
+        self.assertEqual(asked, [["src/old.py", "src/use.py"], ["src/old.py", "src/use.py"], ["src/use.py"]])
+        self.assertEqual(walkthrough.preimage("a\nB\nc\n", list(source.hunks(File(
+            "x.py", "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -9,0 +10,1 @@\n+late\n", "modified")))), "a\nb\nc\n")
 
-    def test_reader_reads_regular_blobs_at_pinned_commits(self):
+    def test_reader_reads_regular_blobs_at_the_head(self):
         with tempfile.TemporaryDirectory() as tmp:
             def git(*args):
                 return subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True,
@@ -477,101 +493,59 @@ class PlanTests(unittest.TestCase):
             git("config", "user.email", "t@example.com")
             git("config", "user.name", "t")
             git("config", "commit.gpgsign", "false")
-            Path(tmp, "a.py").write_text("x = 1\n")
-            git("add", ".")
-            git("commit", "-qm", "base")
-            base = git("rev-parse", "HEAD")
             Path(tmp, "a.py").write_text("x = 2\n")
+            Path(tmp, "my module.py").write_text("z = 4\n")
             Path(tmp, "big.py").write_text("#" * (walkthrough.MAX_READ + 1))
             Path(tmp, "bin.py").write_bytes(b"\0")
+            Path(tmp, "c.py").write_text("y = 3\n")
             git("add", ".")
             git("commit", "-qm", "head")
             head = git("rev-parse", "HEAD")
-            read = walkthrough.reader(tmp, head, base)
-            self.assertEqual(read("head", ["a.py", "big.py", "bin.py", "none.py", "a.py"]), {"a.py": "x = 2\n"})
-            self.assertEqual(read("base", ["a.py", "none.py"]), {"a.py": "x = 1\n"})
-            # A base missing from the first root, or a root that is no repository, is read from the checkout.
-            for roots in ((Path(tmp) / "nowhere",), (None,)):
-                self.assertEqual(walkthrough.reader(tmp, head, base, roots)("base", ["a.py"]), {"a.py": "x = 1\n"})
-            self.assertEqual(walkthrough.reader(tmp, "not-a-sha", base)("head", ["a.py"]), {})
-            self.assertEqual(walkthrough.reader(None, head, base)("head", ["a.py"]), {})
-            # The files of one side share one byte budget, taken in the order asked.
-            Path(tmp, "c.py").write_text("y = 3\n")
-            git("add", ".")
-            git("commit", "-qm", "more")
-            head = git("rev-parse", "HEAD")
+            read = walkthrough.reader(tmp, head)
+            self.assertEqual(read(["a.py", "big.py", "bin.py", "no ne.py", "my module.py", "a.py"]),
+                             {"a.py": "x = 2\n", "my module.py": "z = 4\n"})
+            self.assertEqual(walkthrough.reader(tmp, "not-a-sha")(["a.py"]), {})
+            self.assertEqual(walkthrough.reader(None, head)(["a.py"]), {})
+            # A directory that is no repository gives nothing, read through the real git.
+            with tempfile.TemporaryDirectory() as plain:
+                self.assertEqual(walkthrough.reader(plain, head)(["a.py"]), {})
+            # The files share one byte budget, taken in the order asked.
             with patch.object(walkthrough, "READ_TOTAL", 7):
-                read = walkthrough.reader(tmp, head, base)
-                self.assertEqual(read("head", ["c.py", "a.py"]), {"c.py": "y = 3\n"})
-                self.assertEqual(read("head", ["a.py", "c.py"]), {"a.py": "x = 2\n"})
+                self.assertEqual(walkthrough.reader(tmp, head)(["c.py", "a.py"]), {"c.py": "y = 3\n"})
+                self.assertEqual(walkthrough.reader(tmp, head)(["a.py", "c.py"]), {"a.py": "x = 2\n"})
             # A git read that times out is not taken for a missing file, through the real `run` too.
-            with patch.object(walkthrough, "run", side_effect=subprocess.TimeoutExpired("git", 30)), \
-                    self.assertRaises(subprocess.TimeoutExpired):
-                walkthrough.reader(tmp, head, base)("head", ["a.py"])
             with patch.object(source.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 30)), \
                     self.assertRaises(subprocess.TimeoutExpired):
-                walkthrough.reader(tmp, head, base)("head", ["a.py"])
+                walkthrough.reader(tmp, head)(["a.py"])
 
-    def test_reader_charges_the_budget_in_the_order_asked_whichever_root_holds_a_file(self):
-        sha = "c" * 40
-        blobs = {"first": {"b.py": ("2" * 40, b"y = 2\n")},
-                 "second": {"a.py": ("1" * 40, b"x = 1\n"), "b.py": ("2" * 40, b"y = 2\n")}}
+    def test_reader_raises_when_git_refuses_or_fails_in_a_repository(self):
+        for reason in ("fatal: detected dubious ownership in repository at '/r'",
+                       "fatal: bad config line 1 in file .git/config"):
+            def git(args, *, data=None, timeout=None, env=None, reason=reason):
+                raise source.ReviewError(f"git rev-parse exited 128: {reason}")
+            with self.subTest(reason=reason), patch.object(walkthrough, "run", side_effect=git), \
+                    self.assertRaises(source.ReviewError):
+                walkthrough.reader("/r", "c" * 40)(["a.py"])
 
-        def git(args, *, data=None, timeout=None, env=None):
-            if args[3] == "rev-parse":
-                return b".git\n"
-            root, mode = args[2], args[4]
-            held = blobs[Path(root).name]
-            if mode.startswith("--batch-check"):
-                rows = []
-                for spec in data.decode().splitlines():
-                    path = spec.split(":", 1)[1]
-                    rows.append(f"{held[path][0]} blob {len(held[path][1])}" if path in held else f"{spec} missing")
-                return ("\n".join(rows) + "\n").encode()
-            by_oid = {oid: text for oid, text in held.values()}
-            return b"".join(f"{oid} blob {len(by_oid[oid])}\n".encode() + by_oid[oid] + b"\n"
-                            for oid in data.decode().split())
-        with patch.object(walkthrough, "run", side_effect=git), patch.object(walkthrough, "READ_TOTAL", 6):
-            read = walkthrough.reader("/r/second", sha, sha, ("/r/first",))
-            # a.py comes first and only the second root has it: it takes the budget, not b.py from the first.
-            self.assertEqual(read("base", ["a.py", "b.py"]), {"a.py": "x = 1\n"})
-
-    def test_a_last_line_without_a_newline_is_read_with_the_whole_file(self):
-        f = File("src/a.py", "@@ -1,2 +1,2 @@\n x = 1\n-y = 2\n\\ No newline at end of file\n+class Ledger: pass\n"
-                             "\\ No newline at end of file\n", "modified")
-        user = File("src/use.py", added_patch(["Ledger()"]), "added")
-        read = lambda side, paths: {"src/a.py": "x = 1\nclass Ledger: pass" if side == "head" else "x = 1\ny = 2"}
-        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], ["src/a.py"])
-
-    def test_reader_looks_in_the_next_root_for_a_path_with_a_space(self):
-        def git(args, *, data=None, timeout=None, env=None):
-            if args[3] == "rev-parse":
-                return b".git\n"
-            if Path(args[2]).name == "first":
-                return b"".join(spec + b" missing\n" for spec in data.splitlines())
-            if args[4].startswith("--batch-check"):
-                return b"1111111111111111111111111111111111111111 blob 6\n"
-            return b"1111111111111111111111111111111111111111 blob 6\nx = 1\n\n"
-        with patch.object(walkthrough, "run", side_effect=git):
-            read = walkthrough.reader("/r/second", "c" * 40, "c" * 40, ("/r/first",))
-            self.assertEqual(read("base", ["app/my module.py"]), {"app/my module.py": "x = 1\n"})
-
-    def test_reader_raises_on_a_failure_in_the_checkout_and_on_its_time_limit(self):
-        def git(args, *, data=None, timeout=None, env=None):
-            if Path(args[2]).name == "first":
-                raise source.ReviewError("git rev-parse exited 128: not a git repository")
+        def bad_pack(args, *, data=None, timeout=None, env=None):
             if args[3] == "rev-parse":
                 return b".git\n"
             raise source.ReviewError("git cat-file exited 128: bad pack")
-        # A root that is no repository is passed over; a failure inside a repository leaves no reading.
-        with patch.object(walkthrough, "run", side_effect=git), self.assertRaises(source.ReviewError):
-            walkthrough.reader("/r/second", "c" * 40, "c" * 40, ("/r/first",))("base", ["a.py"])
+        with patch.object(walkthrough, "run", side_effect=bad_pack), self.assertRaises(source.ReviewError):
+            walkthrough.reader("/r", "c" * 40)(["a.py"])
         clock = iter([0, 0, 0, 31])
         ok = lambda args, *, data=None, timeout=None, env=None: b"1111111111111111111111111111111111111111 blob 1\n"
         with patch.object(walkthrough, "run", side_effect=ok), \
                 patch.object(walkthrough.time, "monotonic", side_effect=lambda: next(clock)), \
                 self.assertRaises(subprocess.TimeoutExpired):
-            walkthrough.reader("/r", "c" * 40, "")("head", ["a.py"])
+            walkthrough.reader("/r", "c" * 40)(["a.py"])
+
+    def test_a_last_line_without_a_newline_is_read_with_the_whole_file(self):
+        f = File("src/a.py", "@@ -1,2 +1,2 @@\n x = 1\n-y = 2\n\\ No newline at end of file\n+class Ledger: pass\n"
+                             "\\ No newline at end of file\n", "modified")
+        user = File("src/use.py", added_patch(["Ledger()"]), "added")
+        read = lambda paths: {"src/a.py": "x = 1\nclass Ledger: pass"}
+        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], ["src/a.py"])
 
     def test_reader_skips_a_blob_gone_between_its_two_reads(self):
         def git(args, *, data=None, timeout=None, env=None):
@@ -582,24 +556,37 @@ class PlanTests(unittest.TestCase):
             return (b"1111111111111111111111111111111111111111 missing\n"
                     b"2222222222222222222222222222222222222222 blob 6\ny = 2\n\n")
         with patch.object(walkthrough, "run", side_effect=git):
-            self.assertEqual(walkthrough.reader("/r", "c" * 40, "")("head", ["a.py", "b.py"]), {"b.py": "y = 2\n"})
+            self.assertEqual(walkthrough.reader("/r", "c" * 40)(["a.py", "b.py"]), {"b.py": "y = 2\n"})
 
     def test_only_files_to_order_are_read_and_none_past_the_file_limit(self):
         asked = []
 
-        def read(side, paths):
-            asked.append((side, list(paths)))
+        def read(paths):
+            asked.append(list(paths))
             return {}
         generated = File("src/app/schema_pb2.py", added_patch(["# @generated", "class Generated: pass"]), "added")
         walkthrough.plan([STORE, TEST, generated, DOCS], HEAD, "", read)
-        self.assertEqual(asked, [("head", ["src/app/store.py"])])
+        self.assertEqual(asked, [["src/app/store.py"]])
         asked.clear()
         with patch.object(walkthrough, "MAX_FILES", 1), self.assertRaises(ValueError):
             walkthrough.plan([STORE, API], HEAD, "", read)
         self.assertEqual(asked, [])
 
+    def test_each_patch_is_parsed_once(self):
+        # The deployed review of #220: a TypeScript file was parsed for string flags it never gets.
+        calls = []
+
+        def counted(f):
+            calls.append(f.path)
+            return PARSED(f)
+        ts = File("app/a.ts", added_patch(["export class Ledger {}"]), "added")
+        with patch.object(walkthrough, "parsed", side_effect=counted):
+            walkthrough.plan([ts, STORE, API], HEAD, "", whole({"src/app/store.py": ["import os", "def save_record(x):",
+                                                                  "    return x", "", "def other():"]}))
+        self.assertEqual(sorted(calls), ["app/a.ts", "src/app/api.py", "src/app/store.py"])
+
     def test_a_walkthrough_that_misplaces_a_line_is_refused(self):
-        with patch.object(walkthrough, "atoms", side_effect=lambda f, strings=None: ATOMS(f) * 2), \
+        with patch.object(walkthrough, "atoms", side_effect=lambda f, strings=None, hunks=None: ATOMS(f) * 2), \
                 self.assertRaisesRegex(ValueError, "exactly once"):
             walkthrough.plan([STORE], HEAD)
 
@@ -890,15 +877,28 @@ class RequestTests(unittest.TestCase):
 
         def reader(*args):
             made.append(args)
-            return lambda side, paths: asked.append((side, paths)) or {}
+            return lambda paths: asked.append(sorted(paths)) or {}
         with patch.object(walkthrough, "reader", side_effect=reader):
             result, _, _, _ = self.review("always")
         self.assertIn("walkthrough", result)
         self.assertEqual([(Path(args[0]).resolve(), args[1]) for args in made], [(self.tmp.resolve(), HEAD)])
-        # Only the Python files whose definitions order others are read, each side that has changed lines.
-        self.assertEqual(sorted((side, sorted(paths)) for side, paths in asked),
-                         [("base", ["src/app/api.py", "src/app/old.py"]),
-                          ("head", ["src/app/api.py", "src/app/store.py"])])
+        # Only the head of the Python files whose definitions order others is read, once; a deleted file
+        # has no head.
+        self.assertEqual(asked, [["src/app/api.py", "src/app/store.py"]])
+
+    def test_files_that_could_not_be_read_leave_the_offer_for_the_next_review(self):
+        def reader(*args):
+            def read(paths):
+                raise subprocess.TimeoutExpired("git", 30)
+            return read
+        with patch.object(walkthrough, "reader", side_effect=reader):
+            unread, _, posts, _ = self.review("always")
+        self.assertNotIn("walkthrough", unread)
+        self.assertNotIn("Suggested reading order", posts[0])
+        # The next review, at a later head, is still offered it.
+        later, _, later_posts, _ = self.review("always", OTHER)
+        self.assertIn("walkthrough", later)
+        self.assertIn("Suggested reading order", later_posts[0])
 
     def test_a_routine_first_review_in_auto_mode_ends_the_offer(self):
         result, _, posts, _ = self.review("auto", HEAD, [STORE])
