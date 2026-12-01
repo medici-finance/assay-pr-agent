@@ -564,7 +564,9 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
             continue
         try:
             # A shape started near the deadline gets only the time left, so the replay stays bounded.
-            changed = nav.patch_shape(path, seconds=max(remaining, 0.001))[0]
+            # The first shape of a replay gets the full limit, so a diff that outruns it is cached.
+            budget = SHAPE_SECONDS if remaining >= SHAPE_SECONDS - 1 else max(remaining, 0.001)
+            changed = nav.patch_shape(path, seconds=budget)[0]
         except (ValueError, OSError, subprocess.SubprocessError):
             continue
         if credit(progress.setdefault(path, {}), changed, rows, column):

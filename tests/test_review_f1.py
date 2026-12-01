@@ -871,6 +871,22 @@ class F1Tests(unittest.TestCase):
                     nav.patch_shape("x.py", seconds=0.2)
             self.assertEqual(nav.shape_failures, {"x.py"})
 
+    def test_reported_paths_name_the_real_file_when_they_can(self):
+        self.assertEqual(f1.reported("dir\\file.py"), "dir\\file.py")
+        self.assertEqual(f1.reported(os.fsdecode(b"caf\xe9.py")), "caf\\xe9.py")
+        with contextlib.closing(self.two_file_change()) as nav:
+            item = dict(file="x.py", start_line=3, end_line=3, message="m", severity="high",
+                        changed_file="src\\util.py", changed_line=7)
+            self.assertEqual(len(f1.validated([item], nav)[0]), 1)
+            calls = []
+            def shape(path, seconds=f1_navigator.SHAPE_SECONDS):
+                calls.append(seconds)
+                return (frozenset(), frozenset(), False)
+            nav.shapes.clear()
+            with patch.object(nav, "patch_shape", shape):
+                f1_navigator.coverage(nav, [{"path": "x.py", "column": 1, "rows": [[1, None, True]]}])
+            self.assertEqual(calls, [f1_navigator.SHAPE_SECONDS])
+
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
         self.assertEqual(field["default"], "0")

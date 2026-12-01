@@ -116,6 +116,16 @@ def in_change(navigator, path, start, end):
     return any(start <= line <= end for line in heads)
 
 
+def reported(path):
+    """A path as the report names it: the real path when it is valid UTF-8, which a forge can anchor,
+    otherwise the navigator's escaped form."""
+    try:
+        path.encode("utf-8")
+        return path
+    except UnicodeEncodeError:
+        return f1_navigator.Navigator.shown(path)
+
+
 def validated(items, navigator):
     # Unchanged lines may be the anchor (a caller's regression can surface in an unchanged callee),
     # but a finding must overlap a changed hunk itself or name the changed head line behind it.
@@ -125,7 +135,7 @@ def validated(items, navigator):
             # A malformed item costs only itself, not the pass's other findings.
             path, start, end = navigator.real(item["file"]), item["start_line"], item["end_line"]
             message, level = item["message"].strip(), severity.normalized(item["severity"])
-            cause, cause_file = item.get("changed_line"), navigator.real(item.get("changed_file"))
+            cause = item.get("changed_line")
         except (KeyError, TypeError, AttributeError, ValueError, OSError, subprocess.SubprocessError):
             dropped.append({"reason": "malformed finding"})
             continue
@@ -139,6 +149,11 @@ def validated(items, navigator):
             dropped.append({"reason": "invalid head anchor or message"})
             continue
         try:
+            # An unreadable cause name only loses the cause: the anchor may tie the finding by itself.
+            cause_file = navigator.real(item.get("changed_file"))
+        except (ValueError, OSError, subprocess.SubprocessError):
+            cause_file = None
+        try:
             # A deletion or a file-mode change has no head line: naming the file is the link.
             short = type(start) is int and type(end) is int and end - start < ANCHOR_TIE_LINES
             tied = ((short and in_change(navigator, path, start, end)) or
@@ -149,7 +164,7 @@ def validated(items, navigator):
         if not tied:
             dropped.append({"reason": "not tied to a changed hunk"})
             continue
-        findings.append(dict(path=navigator.shown(path), line=start, end_line=end, message=message, title="Regression",
+        findings.append(dict(path=reported(path), line=start, end_line=end, message=message, title="Regression",
                              severity=level, evidence="head-range"))
     return findings, dropped
 
@@ -192,7 +207,7 @@ def run_provider(work, argv, prompt, env, events):
         os.close(life)
 
 
-def invoke(work, argv, prompt, env, row, navigator):
+def invoke(work, argv, prompt, env, row, navigator, opened=None):
     # Each pass gets an empty working directory and a distinct transcript. Long navigator
     # responses go to a temporary file rather than accumulating in the poller's memory.
     (work / "schema.json").write_text(json.dumps(SCHEMA))
@@ -206,7 +221,9 @@ def invoke(work, argv, prompt, env, row, navigator):
             audit = work / "served.jsonl"
             entries = f1_navigator.receipts(audit.read_text()) if audit.exists() else []
             complete, touched = f1_navigator.coverage(navigator, entries)
-            row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
+            row["diff_paths"] = sorted(reported(path) for path in complete)
+            if opened is not None:
+                opened.update(complete)
         row["model_invocations"] = 1
         inspect_events(events, row)
         # A pass that read part of a diff keeps its answer; its unopened count marks the review partial.
@@ -274,9 +291,10 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
             before_call()
             work = Path(scratch, name)
             work.mkdir()
+            opened = set()
             try:
                 argv = command(work, model, checkout, target, change, patch_base)
-                findings, drops, complete = invoke(work, argv, prompt, env, row, navigator)
+                findings, drops, complete = invoke(work, argv, prompt, env, row, navigator, opened)
                 report["findings"] = engine.merge_findings(report["findings"], findings)
                 report["dropped"].extend(drops)
                 row["state"] = "called" if complete else "incomplete-evidence"
@@ -289,7 +307,7 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
                     applied=[rule.path for rule in rules], omitted=[],
                     # A pass whose prompt reached the provider was sent its rules, even if it then failed.
                     **({} if row["model_invocations"] else {"state": "not sent"}))
-            opened = {navigator.real(path) for path in row.get("diff_paths", ())} & paths
+            opened &= paths
             row["unopened"] = len(paths - opened)
             seen.update(opened)
         report["model_invocations"] = sum(row["model_invocations"] for row in report["passes"])
@@ -301,7 +319,7 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
         if samples:
             report["model_usage"] = usage_sum(samples)
         report["coverage"] = dict(changed=len(paths), diff_paths_opened=len(seen))
-        report["omitted"] = sorted(navigator.shown(path) for path in paths - seen) if not args.estimate else []
+        report["omitted"] = sorted(reported(path) for path in paths - seen) if not args.estimate else []
         failed = sum(row["state"] == "failed" for row in report["passes"])
         if args.estimate:
             return dict(report, state="estimate"), 0
