@@ -1,8 +1,9 @@
 """Build and query local, commit-specific source indexes without executing repository code."""
 import argparse
+import hashlib
 import json
 from collections import Counter, defaultdict
-from contextlib import closing
+from contextlib import closing, contextmanager
 from functools import lru_cache
 import importlib
 import os
@@ -10,13 +11,22 @@ from pathlib import Path
 import re
 import sqlite3
 import subprocess
+import sys
 import time
 
 from .python_calls import call_counts
 from .source import ReviewError, child_env, command_prefix, valid_sha
 
-# Bump the cache namespace when changing grammars, extraction rules or limits.
-DATABASE = Path("repository-index/v1.sqlite3")
+# Bump LAYOUT when changing the database schema, and EXTRACTOR when changing extraction rules
+# or limits. Together with the Python version (its symbol tables and annotation rules) and the
+# grammar packages they name the database file, so a writer with other rules never reads or
+# overwrites this one. The index never deletes another key's file: an image still running may
+# have it open. An operator deletes the files of retired images.
+LAYOUT = "v1"
+EXTRACTOR = 2
+DATABASE_DIR = Path("repository-index")
+GRAMMAR_PACKAGES = ("tree-sitter", "tree-sitter-go", "tree-sitter-java", "tree-sitter-javascript",
+                    "tree-sitter-python", "tree-sitter-typescript")
 GRAMMARS = {".py": "python", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
             ".cjs": "javascript", ".ts": "typescript", ".mts": "typescript", ".cts": "typescript", ".tsx": "tsx", ".go": "go", ".java": "java"}
 TEXT = {".conf", ".cfg", ".ini", ".json", ".yaml", ".yml", ".toml", ".properties", ".xml", ".tf",
@@ -32,8 +42,9 @@ DECLARATIONS = {"function_definition", "class_definition", "function_declaration
                 "abstract_class_declaration", "function_signature", "method_signature",
                 "abstract_method_signature", "internal_module", "module", "generator_function_declaration",
                 "record_declaration", "annotation_type_declaration", "const_spec", "var_spec", "type_alias",
-                "method_elem", "field_definition", "public_field_definition", "property_signature", "enum_constant"}
-# Variables declared inside a function body are locals, not definitions other code can use.
+                "method_elem", "field_definition", "public_field_definition", "property_signature", "enum_constant",
+                "field_declaration", "enum_body", "enum_assignment", "type_alias_statement"}
+# Names declared inside a function body are locals, not definitions other code can use.
 VARIABLES = {"variable_declarator", "const_spec", "var_spec"}
 FUNCTION_BODIES = {"function_definition", "lambda", "function_declaration", "function_expression", "function",
                    "arrow_function", "method_definition", "generator_function_declaration", "generator_function",
@@ -53,6 +64,14 @@ MAX_RECORDS = 8192
 MAX_BYTES = 256 * 1024 * 1024
 MAX_POSTINGS = 1_000_000
 LOOKUP_SECONDS = 0.25
+# How long a build waits for another build's write lock when it has no deadline of its own.
+LOCK_SECONDS = 1800
+# With a time limit, each repository still to come keeps this much time for itself.
+RESERVE_SECONDS = 60
+
+
+class IndexLimit(ReviewError):
+    """A repository the index refuses by design: over a size limit or out of time."""
 
 
 @lru_cache(maxsize=len(GRAMMARS))
@@ -120,24 +139,29 @@ def syntax(language, data):
                     result[word[0].decode(), offset, kind] = None
         else:
             block_local = local == 2 or local == 1 and node.parent is not None and node.parent.type != "variable_declaration"
-            declared = () if block_local and name in VARIABLES else declared_names(language, node)
+            # Inside a function body, nested functions, classes and type aliases are locals too.
+            declared = () if local == 2 or block_local and name in VARIABLES else declared_names(language, node)
             if name == "computed_property_name":
                 # `[methodKey]() {}` names its method with an expression: its parts are references.
                 definition, declared = False, ()
-            # A namespace body holds exported declarations, not block locals.
+            # A namespace body (and TypeScript's `declare global {}`) holds declarations, not block locals.
             local = max(local, 2 if name in FUNCTION_BODIES else 1 if name in BLOCKS or name == "statement_block" and
-                        node.parent is not None and node.parent.type not in {"internal_module", "module"} else 0)
+                        node.parent is not None and
+                        node.parent.type not in {"internal_module", "module", "ambient_declaration"} else 0)
             # A declared name may be a pattern (`const {payout} = ...`) or dotted (`namespace A.B`):
             # its parts are definitions too, except a pattern's property keys and default values.
-            stack.extend((child, in_import, child in declared or definition and
+            # A generic alias's type parameters (`type Pay[T] = ...`) are not definitions.
+            stack.extend((child, in_import, child in declared or definition and child.type != "type_parameter" and
                           node.field_name_for_named_child(position) not in {"key", "right"}, local)
                          for position, child in reversed(list(enumerate(node.named_children))))
     return result, uses
 
 
 def declared_names(language, node):
+    if node.type == "type_alias_statement":  # Python's `type Payable = int`
+        return node.children_by_field_name("left")
     if node.type in DECLARATIONS:
-        # A JavaScript class field names itself in `property`.
+        # A JavaScript class field names itself in `property`; a TypeScript enum body names its members.
         return node.children_by_field_name("name") or node.children_by_field_name("property")
     if language == "python" and node.type == "assignment":
         left, statement = node.child_by_field_name("left"), node.parent
@@ -165,20 +189,40 @@ def repository_key(args, env):
     return os.fsencode(Path(os.fsdecode(common.removesuffix(b"\n"))).resolve())  # a name may end in "\n"
 
 
-def resolve(args, env, revision):
-    commit = subprocess.run([*args, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
-                            env=env, capture_output=True, check=True, timeout=30).stdout.decode().strip()
+def resolve(args, env, revision, deadline=None):
+    try:
+        commit = subprocess.run([*args, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
+                                env=env, capture_output=True, check=True,
+                                timeout=git_seconds(30, deadline)).stdout.decode().strip()
+    except subprocess.TimeoutExpired:
+        check_deadline(deadline)
+        raise
     if not valid_sha(commit):
         raise ReviewError("Git returned an invalid commit")
     return commit
 
 
-def inventory(commit, args, env):
-    raw = command_prefix([*args, "ls-tree", "-r", "-z", "-l", commit], MAX_TREE + 1, timeout=90, env=env)
-    if raw is None or len(raw) > MAX_TREE:
-        raise ReviewError("Repository tree unavailable or exceeds index size limit")
+def git_seconds(limit, deadline):
+    """A Git call's timeout: its own limit, cut to the time the build has left."""
+    return limit if deadline is None else min(limit, max(deadline - time.monotonic(), 0.1))
+
+
+def check_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise IndexLimit("Repository index time limit reached")
+
+
+def inventory(commit, args, env, deadline=None):
+    raw = command_prefix([*args, "ls-tree", "-r", "-z", "-l", commit], MAX_TREE + 1,
+                         timeout=git_seconds(90, deadline), env=env)
+    if raw is None:
+        check_deadline(deadline)
+        raise ReviewError("Repository tree unavailable")
+    if len(raw) > MAX_TREE:
+        raise IndexLimit("Repository tree exceeds index size limit")
     files = []
     objects = defaultdict(dict)
+    unavailable = 0
     for entry in raw.split(b"\0"):
         if not entry:
             continue
@@ -202,15 +246,16 @@ def inventory(commit, args, env):
         if not path.isprintable():
             continue
         if not size.isdigit():
-            # A partial clone reports an unfetched blob's size as `BAD`. Publish no snapshot of
-            # this commit rather than one that later builds would reuse with this file missing.
-            raise ReviewError("Repository blobs are not available locally")
+            # A partial clone reports an unfetched blob's size as `BAD`. The index never fetches:
+            # leave the file out and record the snapshot as partial, so a later build redoes it.
+            unavailable += 1
+            continue
         blob = oid.decode("ascii")
         files.append((commit, path, lang, blob))
         objects[blob][lang] = int(size)
     if len(files) > 25000 or sum(sum(v.values()) for v in objects.values()) > MAX_BYTES:
-        raise ReviewError("Indexable source exceeds repository index limit")
-    return files, objects
+        raise IndexLimit("Indexable source exceeds repository index limit")
+    return files, objects, unavailable
 
 
 SCHEMA = """
@@ -225,10 +270,37 @@ CREATE TABLE IF NOT EXISTS blobs(lang TEXT, oid TEXT, count INTEGER, PRIMARY KEY
 CREATE TABLE IF NOT EXISTS postings(lang TEXT, oid TEXT, term TEXT, line INTEGER, kind TEXT,
                                     PRIMARY KEY(lang,oid,term,line,kind)) WITHOUT ROWID;
 CREATE INDEX IF NOT EXISTS term_kinds ON postings(term,kind,lang,oid);
+-- The checkouts the scheduled job indexes, by configured path, with the revision it last built.
+CREATE TABLE IF NOT EXISTS scheduled(path BLOB PRIMARY KEY, checkout BLOB, revision TEXT);
+-- Revisions indexed without some blobs (a partial clone). A later build indexes them again.
+CREATE TABLE IF NOT EXISTS partial(revision TEXT PRIMARY KEY) WITHOUT ROWID;
 """
 
 
-def index_blobs(db, objects, args, env):
+@lru_cache(maxsize=4)
+def package_versions(names):
+    from importlib.metadata import PackageNotFoundError, version
+    found = []
+    for name in names:
+        try:
+            found.append(f"{name}={version(name)}")
+        except PackageNotFoundError:
+            found.append(f"{name}=-")
+    return tuple(found)
+
+
+def extractor_key():
+    python = "{}.{}".format(*sys.version_info[:2])
+    return ";".join([LAYOUT, str(EXTRACTOR), python, *package_versions(GRAMMAR_PACKAGES)])
+
+
+def database():
+    """This extractor key's database, relative to the cache directory."""
+    digest = hashlib.sha256(extractor_key().encode()).hexdigest()[:16]
+    return DATABASE_DIR / f"{LAYOUT}-{digest}.sqlite3"
+
+
+def index_blobs(db, objects, args, env, deadline=None):
     missing = {}
     total = 0
     for oid, modes in objects.items():
@@ -240,9 +312,14 @@ def index_blobs(db, objects, args, env):
                 total += count[0]
     new = list(missing)
     for pos in range(0, len(new), 32):
+        check_deadline(deadline)
         group = new[pos:pos + 32]
-        proc = subprocess.run([*args, "cat-file", "--batch"], env=env, timeout=60, check=True,
-                              input=("\n".join(group) + "\n").encode(), capture_output=True)
+        try:
+            proc = subprocess.run([*args, "cat-file", "--batch"], env=env, timeout=git_seconds(60, deadline),
+                                  check=True, input=("\n".join(group) + "\n").encode(), capture_output=True)
+        except subprocess.TimeoutExpired:
+            check_deadline(deadline)
+            raise
         offset = 0
         for oid in group:
             size = next(iter(objects[oid].values()))
@@ -256,50 +333,160 @@ def index_blobs(db, objects, args, env):
                 rows = postings(lang, data)
                 total += len(rows)
                 if total > MAX_POSTINGS:
-                    raise ReviewError("Repository exceeds index postings limit")
+                    raise IndexLimit("Repository exceeds index postings limit")
                 db.execute("INSERT INTO blobs VALUES(?,?,?)", (lang, oid, len(rows)))
                 db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
                                ((lang, oid, term, line, kind) for term, line, kind in sorted(rows)))
     if total > MAX_POSTINGS:
-        raise ReviewError("Repository exceeds index postings limit")
+        raise IndexLimit("Repository exceeds index postings limit")
     return len(new)
 
 
-def build(repo, revision, cache_dir):
-    """Publish a whole snapshot transactionally. Keep the two latest revisions per checkout."""
+def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
+    """Publish a whole snapshot transactionally. Keep the two latest revisions per checkout and,
+    for a scheduled build, the revision the schedule last built. `deadline` is a monotonic time."""
     args, env = local_git(Path(repo).resolve(strict=True))
     checkout = repository_key(args, env)
-    commit = resolve(args, env, revision)
+    check_deadline(deadline)
+    commit = resolve(args, env, revision, deadline)
     # git-sync can replace and delete this worktree while the build runs. The commit is
     # resolved; read its objects through the stable common Git directory.
     args = ["git", "--no-replace-objects", "--git-dir=" + os.fsdecode(checkout)]
-    path = Path(cache_dir) / DATABASE
+    path = Path(cache_dir) / database()
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with closing(sqlite3.connect(path, timeout=60)) as db, db:
-        db.execute("PRAGMA journal_mode=WAL")
-        db.executescript(SCHEMA)
-        db.execute("BEGIN IMMEDIATE")
+    # Another build holds the write lock for its whole run: wait for it rather than fail.
+    wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
+    with closing(sqlite3.connect(path, timeout=wait)) as db, db:
+        try:
+            db.execute("PRAGMA journal_mode=WAL")
+            db.executescript(SCHEMA)
+            db.execute("BEGIN IMMEDIATE")
+        except sqlite3.OperationalError as error:
+            if deadline is None or "locked" not in str(error):
+                raise
+            raise IndexLimit("Repository index time limit reached waiting for the cache") from error
         parsed = 0
-        if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone():
-            files, objects = inventory(commit, args, env)
-            parsed = index_blobs(db, objects, args, env)
+        if not db.execute("SELECT 1 FROM owners WHERE revision=?", (commit,)).fetchone() or \
+                db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone():
+            files, objects, unavailable = inventory(commit, args, env, deadline)
+            parsed = index_blobs(db, objects, args, env, deadline)
+            old = set(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (commit,)))
+            db.execute("DELETE FROM files WHERE revision=?", (commit,))
             db.executemany("INSERT INTO files VALUES(?,?,?,?)", files)
+            db.execute("INSERT OR IGNORE INTO partial VALUES(?)" if unavailable else
+                       "DELETE FROM partial WHERE revision=?", (commit,))
+            release_blobs(db, old)
+        # Nothing is published past the deadline: the transaction rolls back.
+        check_deadline(deadline)
         file_count, = db.execute("SELECT count(*) FROM files WHERE revision=?", (commit,)).fetchone()
         db.execute("INSERT OR REPLACE INTO owners(checkout,revision) VALUES(?,?)", (checkout, commit))
-        expired = db.execute("""DELETE FROM owners WHERE checkout=? AND seq NOT IN
-                      (SELECT seq FROM owners WHERE checkout=? ORDER BY seq DESC LIMIT 2)""", (checkout, checkout))
-        if expired.rowcount:
-            db.execute("DELETE FROM files WHERE revision NOT IN (SELECT revision FROM owners)")
-            db.execute("DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.lang=blobs.lang AND files.oid=blobs.oid)")
-            db.execute("DELETE FROM postings WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE blobs.lang=postings.lang AND blobs.oid=postings.oid)")
+        complete = not db.execute("SELECT 1 FROM partial WHERE revision=?", (commit,)).fetchone()
+        if scheduled:
+            # Record which checkout the path holds even for a partial build, so it can be released;
+            # only a complete snapshot becomes the protected scheduled revision.
+            where = os.fsencode(os.path.abspath(repo))
+            before = db.execute("SELECT checkout, revision FROM scheduled WHERE path=?", (where,)).fetchone()
+            kept = commit if complete else before[1] if before is not None and before[0] == checkout else None
+            db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, kept))
+            if before is not None and before[0] != checkout:
+                release_checkouts(db, [before[0]])  # the configured path now holds another repository
+        # Keep the two latest complete snapshots, the scheduled one, and the latest partial one
+        # while it is newer than every complete one (a later build may complete it): a partial
+        # snapshot, which reviews never use, must not evict a complete one, nor outlive them.
+        drop_owners(db, """checkout=? AND revision NOT IN (SELECT revision FROM scheduled WHERE checkout=? AND
+                                                            revision IS NOT NULL)
+                           AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
+                                           revision NOT IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 2)
+                           AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
+                                           revision IN (SELECT revision FROM partial) AND
+                                           seq > (SELECT coalesce(max(seq), 0) FROM owners WHERE checkout=? AND
+                                                  revision NOT IN (SELECT revision FROM partial))
+                                           ORDER BY seq DESC LIMIT 1)""",
+                    (checkout,) * 5)
     return commit, file_count, parsed
+
+
+def drop_owners(db, where, params):
+    revisions = {r for r, in db.execute("SELECT revision FROM owners WHERE " + where, params)}
+    db.execute("DELETE FROM owners WHERE " + where, params)
+    blobs = set()
+    for revision in revisions:
+        if db.execute("SELECT 1 FROM owners WHERE revision=?", (revision,)).fetchone():
+            continue  # another checkout holds the same commit
+        blobs.update(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (revision,)))
+        db.execute("DELETE FROM files WHERE revision=?", (revision,))
+        db.execute("DELETE FROM partial WHERE revision=?", (revision,))
+    release_blobs(db, blobs)
+
+
+def release_blobs(db, blobs):
+    """Delete the parsed blobs no snapshot uses. Every statement is keyed by revision or blob,
+    so the cost follows what is released, not the size of the cache."""
+    for lang, oid in blobs:
+        if not db.execute("SELECT 1 FROM files WHERE lang=? AND oid=?", (lang, oid)).fetchone():
+            db.execute("DELETE FROM blobs WHERE lang=? AND oid=?", (lang, oid))
+            db.execute("DELETE FROM postings WHERE lang=? AND oid=?", (lang, oid))
+
+
+def release_checkouts(db, checkouts):
+    """Drop every snapshot of checkouts no scheduled path holds any more."""
+    for checkout in checkouts:
+        if not db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone():
+            drop_owners(db, "checkout=?", (checkout,))
+
+
+def reconcile(cache_dir, configured, deadline=None):
+    """Release the snapshots of scheduled checkouts that projects.json no longer lists.
+    Checkouts indexed only by an explicit `--repo` run are left alone. Each snapshot is
+    released in its own transaction, so a run stopped by its deadline (IndexLimit) keeps
+    what it released, and the next run carries on: a path's row goes only with its last snapshot."""
+    path = Path(cache_dir) / database()
+    if not path.is_file():
+        return 0
+    keep = {os.fsencode(os.path.abspath(repo)) for repo in configured}
+    wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
+    with closing(sqlite3.connect(path, timeout=wait, isolation_level=None)) as db:
+        db.executescript(SCHEMA)
+        gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
+                if where not in keep]
+        for where, checkout in gone:
+            while True:
+                check_deadline(deadline)
+                with release_batch(db, deadline):
+                    shared = db.execute("SELECT 1 FROM scheduled WHERE checkout=? AND path!=?",
+                                        (checkout, where)).fetchone()
+                    row = None if shared else db.execute(
+                        "SELECT revision FROM owners WHERE checkout=? LIMIT 1", (checkout,)).fetchone()
+                    if row is None:
+                        db.execute("DELETE FROM scheduled WHERE path=?", (where,))
+                        break
+                    drop_owners(db, "checkout=? AND revision=?", (checkout, row[0]))
+    return len(gone)
+
+
+@contextmanager
+def release_batch(db, deadline):
+    if deadline is not None:  # wait for the lock only as long as the run has left
+        db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.001) * 1000)}")
+    try:
+        db.execute("BEGIN IMMEDIATE")
+    except sqlite3.OperationalError as error:
+        if deadline is None or "locked" not in str(error):
+            raise
+        raise IndexLimit("another build holds the cache") from error
+    try:
+        yield
+    except BaseException:
+        db.execute("ROLLBACK")
+        raise
+    db.execute("COMMIT")
 
 
 def indexed_ancestor(cache_dir, checkout, revision):
     """Nearest indexed commit on this checkout's first-parent chain (up to 512 commits)."""
     if not valid_sha(revision):
         return None
-    path = Path(cache_dir) / DATABASE
+    path = Path(cache_dir) / database()
     if not path.is_file():
         return None
     try:
@@ -307,8 +494,13 @@ def indexed_ancestor(cache_dir, checkout, revision):
         owner = repository_key(args, env)
         uri = path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
-            revisions = {r for r, in db.execute(
-                "SELECT revision FROM owners WHERE checkout=? ORDER BY seq DESC LIMIT 2", (owner,))}
+            # Retention bounds these: the two latest plus the scheduled job's revision. A partial
+            # snapshot (a partial clone's unfetched files left out) is never chosen: its misses
+            # would read as absent code.
+            revisions = {r for r, in db.execute("SELECT revision FROM owners WHERE checkout=?", (owner,))}
+            # A cache written before partial snapshots were recorded has no such table yet.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='partial'").fetchone():
+                revisions -= {r for r, in db.execute("SELECT revision FROM partial")}
         if revision in revisions:
             return revision
         if revisions:
@@ -335,11 +527,14 @@ def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):
     query = """SELECT DISTINCT f.path,p.line,p.kind FROM postings p JOIN files f
                ON f.lang=p.lang AND f.oid=p.oid WHERE f.revision=? AND p.term=? AND p.kind=?
                ORDER BY f.path, p.line LIMIT ?"""
-    uri = (Path(cache_dir) / DATABASE).resolve().as_uri() + "?mode=ro"
+    uri = (Path(cache_dir) / database()).resolve().as_uri() + "?mode=ro"
     cap = min(limit, 256)
     hits = []
     try:
         with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
+            # A partial snapshot's misses would read as absent code.
+            if db.execute("SELECT 1 FROM partial WHERE revision=?", (revision,)).fetchone():
+                return []
             end = time.monotonic() + LOOKUP_SECONDS
             deadline = end
             db.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
@@ -381,7 +576,9 @@ def main():
     sources.add_argument("--projects", type=Path, help="reviewer's projects.json; index managed checkouts")
     cli.add_argument("--revision", default="HEAD", help="local base revision (default: synced HEAD)")
     cli.add_argument("--cache-dir", type=Path, required=True, help="the same cache directory passed to cursor-review")
+    cli.add_argument("--time-limit", type=float, help="seconds for the whole run, shared between repositories")
     options = cli.parse_args()
+    scheduled = options.repo is None
     if options.repo:
         repos = [options.repo]
     else:
@@ -389,13 +586,46 @@ def main():
         rows = json.loads(options.projects.read_text())["projects"]
         managed = [r for r in rows if r.get("managed") is True]
         repos = [p.checkout for p in parse_projects(managed).values()] if managed else []
+    end = None if options.time_limit is None else time.monotonic() + options.time_limit
     failed = False
-    for repo in repos:
+    for left, repo in zip(range(len(repos), 0, -1), repos):
         shown = str(repo).encode("utf-8", "backslashreplace").decode()
+        extra = {}
+        if scheduled:
+            extra["scheduled"] = True
+        if end is not None:
+            # One slow repository must leave time for the ones after it.
+            share = end - time.monotonic()
+            if share <= 0:
+                print(f"{shown}: index skipped (time limit reached)")
+                failed = failed or not scheduled
+                continue
+            extra["deadline"] = time.monotonic() + max(share - RESERVE_SECONDS * (left - 1), share / left)
         try:
-            commit, files, parsed = build(repo, options.revision, options.cache_dir)
+            commit, files, parsed = build(repo, options.revision, options.cache_dir, **extra)
             print(f"{shown}: {commit} ({files} files, {parsed} new blobs)")
+        except IndexLimit as error:
+            # A scheduled run expects some refusals: a repository over the limits or out of
+            # time. They are reported, and do not fail the daily Job.
+            print(f"{shown}: index unavailable ({error})")
+            failed = failed or not scheduled
+        except FileNotFoundError as error:
+            # Not cloned yet is expected too. A missing `git` is not: it fails the Job.
+            missing = not os.path.exists(repo)  # a `current` link may point at nothing yet
+            print(f"{shown}: index unavailable ({'checkout not found' if missing else type(error).__name__})")
+            failed = failed or not (scheduled and missing)
         except Exception as error:  # one repository must never stop the others
             print(f"{shown}: index unavailable ({type(error).__name__})")
             failed = True
+    if scheduled:
+        try:
+            released = reconcile(options.cache_dir, repos, None if end is None else end + RESERVE_SECONDS)
+        except IndexLimit as error:  # the next daily run releases them
+            print(f"index cleanup deferred ({error})")
+            return int(failed)
+        except (OSError, sqlite3.Error) as error:
+            print(f"index cleanup unavailable ({type(error).__name__})")
+            return 1
+        if released:
+            print(f"released the snapshots of {released} checkouts no longer configured")
     return int(failed)
