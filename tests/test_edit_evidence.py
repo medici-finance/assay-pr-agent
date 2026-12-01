@@ -836,7 +836,7 @@ class EditEvidenceTest(unittest.TestCase):
                             "other.py": "pass\n"})
         head = self.commit({"config.py": "def load(path):\n    return read(path)\n",
                             "other.py": "".join(f"loader{i} = {i}\n" for i in range(edit_evidence.MAX_CANDIDATES + 2)) + "cfg = config.load(name)\n"})
-        self.assertIn("Possible caller other.py:15: cfg = config.load(name)", self.evidence(base, head, shown="config.py"))
+        self.assertIn(f"Possible caller other.py:{edit_evidence.MAX_CANDIDATES + 3}: cfg = config.load(name)", self.evidence(base, head, shown="config.py"))
 
     def test_client_calls_annotations_and_a_bom_are_read_as_python_does(self):
         base = self.commit({"app.py": "pass\n", "lib.py": "from typing import Callable\nhelper: Callable\n",
@@ -859,8 +859,8 @@ class EditEvidenceTest(unittest.TestCase):
                             "app.py": 'route("/v1/orders")\n',
                             "routes.yaml": "".join(f"orders{i}: v1\n" for i in range(edit_evidence.MAX_CANDIDATES + 2)) + "path: /v1/orders\n"})
         evidence = self.evidence(base, head, shown="config.py")
-        self.assertIn("Possible caller other.py:15: cfg = config.load(name)", evidence)
-        self.assertEqual(self.evidence(base, head, shown="app.py")[-1:], ["Route config routes.yaml:15: path: /v1/orders"])
+        self.assertIn(f"Possible caller other.py:{edit_evidence.MAX_CANDIDATES + 3}: cfg = config.load(name)", evidence)
+        self.assertEqual(self.evidence(base, head, shown="app.py")[-1:], [f"Route config routes.yaml:{edit_evidence.MAX_CANDIDATES + 3}: path: /v1/orders"])
 
     def test_a_decorated_export_shows_its_export_line(self):
         base = self.commit({"app.ts": "export {};\n", "x.ts": "@Injectable()\nexport class OrderService {}\n"})
@@ -1327,9 +1327,11 @@ class EditEvidenceTest(unittest.TestCase):
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
         blobs = edit_evidence.Blobs(self.repo, "0" * 40, head)
-        with patch.object(blobs, "git", wraps=blobs.git) as git:
+        with patch.object(blobs, "git", wraps=blobs.git) as git, \
+                patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed:
             self.assertEqual(edit_evidence.signals(files, anchors, blobs), [])
         self.assertEqual(sum(1 for call in git.call_args_list if "0" * 40 in call.args), 1)
+        parsed.assert_not_called()  # Without its base, a changed file's head is not read either.
 
     def test_git_reads_during_signals_keep_to_their_share_of_the_budget(self):
         base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
@@ -1616,14 +1618,15 @@ class EditEvidenceTest(unittest.TestCase):
 
     def test_git_is_given_what_is_left_of_the_deadline(self):
         base = self.commit({"app.py": "pass\n"})
-        blobs = edit_evidence.Blobs(self.repo, base, base, deadline=edit_evidence.time.monotonic() + 5)
-        with patch.object(edit_evidence, "run", wraps=edit_evidence.run) as ran:
+        blobs = edit_evidence.Blobs(self.repo, base, base, deadline=1000)
+        with patch.object(edit_evidence, "time", Mock(monotonic=lambda: 400)), \
+                patch.object(edit_evidence, "run", wraps=edit_evidence.run) as ran:
             self.assertIn("app.py", blobs.entries(("app.py",)))
-            blobs.deadline = edit_evidence.time.monotonic()
+            blobs.deadline = 400
             with self.assertRaises(TimeoutError):
                 blobs.entries(("lib.py",))
         self.assertEqual(ran.call_count, 1)
-        self.assertTrue(0 < ran.call_args.kwargs["timeout"] <= 5, ran.call_args.kwargs)
+        self.assertEqual(ran.call_args.kwargs["timeout"], 600)
 
     def test_a_name_bound_conditionally_at_module_level_has_no_defining_line(self):
         def line(text):
@@ -1650,15 +1653,19 @@ class EditEvidenceTest(unittest.TestCase):
     def test_a_left_out_file_that_does_not_name_the_function_is_not_read(self):
         base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
                             "uses.py": "pass\n", **{f"other{i}.py": "pass\n" for i in range(5)}})
+        # reloaded and download hold the letters of load, and do not spell it.
         head = self.commit({"config.py": "def load(path):\n    return read(path)\n", "uses.py": "cfg = config.load(name)\n",
-                            **{f"other{i}.py": f"x = {i}\n" for i in range(5)}})
+                            **{f"other{i}.py": f"reloaded = download({i})\n" for i in range(5)}})
         files = local_change(self.repo, base, head).files
         overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
         _, anchors, _, _ = engine.pack([f for f in files if f.path == "config.py"], [])
-        with patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed:
+        with patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed, \
+                patch.object(edit_evidence, "run", wraps=edit_evidence.run) as ran:
             evidence = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors, overlay=overlay)
         self.assertEqual(evidence, ["Possible caller uses.py:1: cfg = config.load(name)"])
         self.assertEqual(sorted(call.args[0] for call in parsed.call_args_list), ["config.py", "config.py", "uses.py"])
+        self.assertTrue(ran.call_count)
+        self.assertNotIn("other0.py", str(ran.call_args_list))  # Not listed either.
 
     def test_a_module_shown_by_its_first_line_is_not_parsed(self):
         base = self.commit({"app.py": "pass\n", "models.py": "import os\n"})
@@ -1693,6 +1700,60 @@ class EditEvidenceTest(unittest.TestCase):
         last = self.commit({"src/config.py": "def load(path):\n    return read(path)\n",
                             "scripts/run.py": "from config import load\ncfg = load(name)\n"})
         self.assertEqual(self.evidence(again, last, shown="src/config.py"), [])
+
+    def test_a_module_of_the_same_name_farther_from_the_caller_than_the_source_hides_nothing(self):
+        guarded = "def load(path):\n    if not path:\n        return\n    return read(path)\n"
+        base = self.commit({"backend/app/config.py": guarded, "app/config.py": "def load(path): pass\n",
+                            "backend/y.py": "pass\n", "backend/app/views/z.py": "pass\n"})
+        # backend/app/config.py is the first app.config above both callers; the one at the root is farther.
+        head = self.commit({"backend/app/config.py": "def load(path):\n    return read(path)\n",
+                            "backend/y.py": "from app.config import load\ncfg = load(name)\n"})
+        self.assertEqual(self.evidence(base, head, shown="backend/app/config.py"),
+                         ["Possible caller backend/y.py:2: cfg = load(name)"])
+        last = self.commit({"backend/y.py": "pass\n", "backend/app/views/z.py": "from ..config import load\ncfg = load(name)\n"})
+        self.assertEqual(self.evidence(base, last, shown="backend/app/config.py"),
+                         ["Possible caller backend/app/views/z.py:2: cfg = load(name)"])
+
+    def test_a_relative_import_above_the_repository_and_a_builtin_root_are_not_the_source(self):
+        def calls(text, source, name="load", path="main.py"):
+            return edit_evidence.call_lines(edit_evidence.parse(path, text), name, source)
+        self.assertEqual(calls("from .config import load\nload()\n", "config.py"), {2})
+        self.assertEqual(calls("from ..config import load\nload()\n", "config.py"), set())
+        self.assertEqual(calls("from ....config import load\nload()\n", "a/config.py", path="a/b/m.py"), set())
+        self.assertEqual(calls("from ..config import *\nload()\n", "config.py"), set())  # It may bind anything.
+        self.assertEqual(calls("dict.fromkeys(keys)\nutils.dict.fromkeys(keys)\n", "utils/dict.py", name="fromkeys"), {2})
+
+    def test_the_head_scope_of_a_deeply_nested_guard_is_found_in_one_walk(self):
+        depth = 30
+        text = "".join("    " * i + f"def f{i}(x):\n" for i in range(depth)) + "    " * depth + "assert x\n"
+        base, head = edit_evidence.parse("app.py", text), edit_evidence.parse("app.py", text)
+        _, chain, _ = edit_evidence.guards(base)[depth + 1]
+        self.assertEqual(len(chain), depth)
+        with patch.object(edit_evidence, "statements", wraps=edit_evidence.statements) as walks:
+            self.assertEqual(edit_evidence.head_scope(chain, head).name, f"f{depth - 1}")
+            self.assertEqual(edit_evidence.head_scope(chain[:3], head).name, "f2")
+        self.assertEqual(walks.call_count, 1)  # Not one walk of the subtree for each level of the chain.
+
+    def test_a_function_below_a_dot_directory_still_has_its_caller(self):
+        guarded = "def publish(tag):\n    if not tag:\n        return\n    return push(tag)\n"
+        base = self.commit({".github/scripts/release.py": guarded, "src.py": guarded, "tools/x.py": "pass\n"})
+        head = self.commit({".github/scripts/release.py": "def publish(tag):\n    return push(tag)\n",
+                            "tools/x.py": "publish(tag)\n"})
+        # .github is a directory, not the start of a dotted name: no path asked of git begins with a slash.
+        self.assertEqual(self.evidence(base, head, shown=".github/scripts/release.py"), ["Possible caller tools/x.py:1: publish(tag)"])
+        last = self.commit({"src.py": "def publish(tag):\n    return push(tag)\n", "tools/x.py": "publish(tag)  # again\n"})
+        self.assertEqual(self.evidence(head, last, shown="src.py"), ["Possible caller tools/x.py:1: publish(tag)  # again"])
+        self.assertEqual(edit_evidence.module_stems("src.py"), {"src"})
+
+    def test_a_path_outside_the_tree_is_refused_before_git_and_fails_alone(self):
+        head = self.commit({"app.py": "pass\n"})
+        blobs = self.blobs(head, head)
+        with patch.object(edit_evidence, "run", wraps=edit_evidence.run) as ran:
+            for path in ("/app.py", "../app.py", "pkg/../../app.py", ""):
+                with self.assertRaises(ValueError):
+                    blobs.entries(("app.py", path))
+            ran.assert_not_called()
+            self.assertIn("app.py", blobs.entries(("app.py",)))  # The side still answers.
 
 
 if __name__ == "__main__":

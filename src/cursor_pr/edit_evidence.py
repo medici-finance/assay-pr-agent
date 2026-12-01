@@ -448,15 +448,14 @@ def head_scope(chain, head):
 
 
 def find_scope(chain, head):
+    if "defs" not in head.__dict__:  # The defs and classes directly in each scope, by name: one walk per head.
+        head.defs = {}
+        for item, outer, _ in statements(head.tree):
+            if isinstance(item, SCOPES) and not any(dotted_tail(d) == "overload" for d in item.decorator_list):
+                head.defs.setdefault((id(outer[-1] if outer else head.tree), item.name), []).append(item)
     node = head.tree
-    index = head.__dict__.setdefault("defs", {})
     for scope in chain:
-        if id(node) not in index:  # The defs and classes directly in each scope, by name, listed once per head.
-            index[id(node)] = {}
-            for item, inner, _ in statements(node):
-                if not inner and isinstance(item, SCOPES) and not any(dotted_tail(d) == "overload" for d in item.decorator_list):
-                    index[id(node)].setdefault(item.name, []).append(item)
-        matches = index[id(node)].get(scope.name, ())
+        matches = head.defs.get((id(node), scope.name), ())
         if len(matches) != 1:
             return None
         node = matches[0]
@@ -591,17 +590,23 @@ def resolve(envs, name):
     return next((env[name] for env in envs if name in env), None)
 
 
-def module_names(path):
-    """The dotted names a repository module can be imported by: its whole path, that path below a
-    leading src/, or any tail of two or more parts (backend/app/config.py as app.config). Any other
-    one-part tail (config) could be any module."""
+def module_stems(path):
+    """The paths, less their suffix, a repository module can be imported by: its whole path, that
+    path below a leading src/, or any tail of two or more parts (backend/app/config.py as
+    app/config). Any other one-part tail (config) could be any module."""
     parts = path.removesuffix(".py").removesuffix("/__init__").split("/")
-    return ({".".join(parts), ".".join(parts[parts[0] == "src":])}
-            | {".".join(parts[start:]) for start in range(1, len(parts) - 1)})
+    return ({"/".join(parts), "/".join(parts[parts[0] == "src":])}
+            | {"/".join(parts[start:]) for start in range(1, len(parts) - 1)}) - {""}
+
+
+def module_names(path):
+    """The dotted names of those paths."""
+    return {stem.replace("/", ".") for stem in module_stems(path)}
 
 
 def imported_module(alias, importer, parents):
-    """The full module an import alias binds: `import a.b` binds a, `from .x import y` binds x.y."""
+    """The full module an import alias binds: `import a.b` binds a, `from .x import y` binds x.y.
+    None for a relative import that leaves the repository."""
     statement = parents.get(id(alias))
     if isinstance(statement, ast.Import):
         return alias.name if alias.asname else alias.name.split(".")[0]
@@ -609,7 +614,9 @@ def imported_module(alias, importer, parents):
         base = statement.module or ""
         if statement.level:
             package = posixpath.dirname(importer).split("/") if posixpath.dirname(importer) else []
-            package = package[:len(package) - (statement.level - 1)] if statement.level > 1 else package
+            if statement.level - 1 > len(package):
+                return None  # More dots than the importer has directories: no module of the repository.
+            package = package[:len(package) - (statement.level - 1)]
             base = ".".join(part for part in [*package, *([base] if base else [])])
         return (base + "." if base else "") + alias.name
     return None
@@ -631,7 +638,7 @@ def call_lines(parsed, name, source):
         importing = [node for node in ast.walk(parsed.tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
         parents = {id(alias): node for node in importing for alias in node.names}
         # ast accepts a star import anywhere, and one in a try or an if is still at module level.
-        starred = {imported_module(node.names[0], parsed.path, parents).removesuffix(".*")
+        starred = {(imported_module(node.names[0], parsed.path, parents) or "").removesuffix(".*")
                    for node in importing if node.names[0].name == "*"}
         parsed.calls = (parents, starred, {id(node) for node in parsed.tree.body},
                         [(node, envs) for node, envs in with_scopes(parsed.tree) if isinstance(node, ast.Call)])
@@ -676,8 +683,9 @@ def call_lines(parsed, name, source):
                 root = root.value
             bindings = resolve(envs, root.id)
             rest = "".join("." + part for part in reversed(chain))
-            # Unbound, the chain is ours by its module's name; self and cls are parameters, so bound.
-            if ours(bindings, rest) if bindings is not None else not stars:
+            # Unbound, the chain is ours by its module's name (self and cls are parameters, so bound),
+            # unless it starts at a builtin: dict.fromkeys() is not a call into utils/dict.py.
+            if ours(bindings, rest) if bindings is not None else not hasattr(builtins, root.id) and not stars:
                 found.add(function.end_lineno)
     return found
 
@@ -832,6 +840,8 @@ class Blobs:
         key = (side, tuple(paths))
         if not paths:
             return {}  # ls-tree with no path would list the whole root.
+        if any(not path or path.startswith("/") or ".." in path.split("/") for path in paths):
+            raise ValueError("Not a path in the tree")  # Git would fail, and that reads as a missing revision.
         if key not in self.listed:
             if side in self.failed:
                 raise self.failed[side]  # Asked once. Nothing on that side is then read as absent.
@@ -944,16 +954,16 @@ def signals(files, anchors, blobs, deadline=None, allowed=None):
 def signals_of(file, parsed, shown, blobs, deadline):
     """One file's signals in patch order. Yields None when the deadline passes."""
     path = file.path
-    _, head = blobs.parsed(path, "head")
-    if head is None:
-        return  # Missing, unreadable or unparsed: no evidence for this file.
     base = None
     if file.status not in ("added", "A"):  # An added file has no base, and the checkout may lack that commit.
         _, base = blobs.parsed(base_path(file), "base")
         if base is None:
             # No patch base, or the file is missing from it, unreadable or unparsed: nothing says which
-            # names and guards the file had.
+            # names and guards the file had, and its head is not read.
             return
+    _, head = blobs.parsed(path, "head")
+    if head is None:
+        return  # Missing, unreadable or unparsed: no evidence for this file.
     if any(head.lines[line.target_line_no - 1:line.target_line_no] != [line.value.removesuffix("\n")]
            for hunk in parsed for line in hunk if line.target_line_no is not None):
         return  # The head blob is not this patch's postimage.
@@ -1079,23 +1089,28 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         return callers[target, term, source]
 
     def shadowed(target, source):
-        """Whether a module nearer the caller answers to a name the source is imported by: services/b/app/config.py
-        for a caller in services/b of app.config, when the function changed in services/a/app/config.py."""
-        names = [name.replace(".", "/") for name in module_names(source)]
-        parent, near = posixpath.dirname(target), []
-        for _ in range(32):
-            near.extend(posixpath.join(parent, name) + form for name in names for form in (".py", "/__init__.py"))
-            if not parent:
-                break
-            parent = posixpath.dirname(parent)
-        return any(path != source for path in entries(near))
+        """Whether a module nearer the caller than the source answers to a name the source is imported by:
+        services/b/app/config.py for a caller in services/b of app.config, when the function changed in
+        services/a/app/config.py. How the caller came by the name is not asked: any such module hides it."""
+        whole, near = source.removesuffix(".py").removesuffix("/__init__"), []
+        for stem in module_stems(source):
+            root = whole[:-len(stem)].rstrip("/")  # The directory this name of the source starts from.
+            parent = posixpath.dirname(target)
+            for _ in range(32):
+                if parent == root:
+                    break  # From here up the source is the nearest.
+                near.extend(posixpath.join(parent, stem) + form for form in (".py", "/__init__.py"))
+                if not parent:
+                    break
+                parent = posixpath.dirname(parent)
+        return bool(entries(near))
 
     def related(kind, source, term):
         is_route = kind == "route"
         words = IDENTIFIER.findall(term) if is_route else [term]
         if not words:
             return
-        pattern = reference_pattern(term) if is_route else None
+        pattern = reference_pattern(term) if is_route else re.compile(r"(?<!\w)" + re.escape(term) + r"(?!\w)")
         seen = set()
 
         def fresh(path, number):
@@ -1122,8 +1137,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     return  # A lockfile of a million lines is not read to its end.
                 # Checked as it would be shown, so lines that only mention the name take no candidate slot.
                 # A file is read and parsed only once one of its changed lines spells the function's name.
-                if (number in added and (pattern.search(text) if is_route
-                                         else term in text and number in calls(path, term, source)[0])
+                if (number in added and pattern.search(text) and (is_route or number in calls(path, term, source)[0])
                         and fresh(path, number)):
                     yield path, number
         terms = [max(words, key=len)]
