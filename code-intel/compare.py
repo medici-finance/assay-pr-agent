@@ -159,7 +159,7 @@ def is_call(checkout, head, result):
         return False
     text = lines[result["line"] - 1]
     at = char_index(result["path"], text, result.get("column", 0))
-    return at is not None and re.match(r"[A-Za-z_$][\w$]*\s*\(", text[at:]) is not None
+    return at is not None and re.match(r"(?:[^\W\d]|\$)[\w$]*\s*\(", text[at:]) is not None
 
 
 # A function declaration at the start of a line: the line rule edit_evidence used for callables

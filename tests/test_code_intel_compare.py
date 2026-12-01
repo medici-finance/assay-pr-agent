@@ -69,6 +69,10 @@ class CallTests(unittest.TestCase):
         # `from m import helper as h`: SCIP reports h(1) as a reference to helper itself.
         self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 8, 12)))
 
+    def test_a_name_that_starts_with_a_non_ascii_letter(self):
+        compare._lines[("h", "u.py")] = ["def k():", "    return \u00e9tat(1)"]
+        self.assertTrue(compare.is_call(None, "h", self.ref("u.py", 2, 12)))
+
     def test_column_in_the_indexers_encoding(self):
         line = compare._lines[("h", "b.go")][0]
         column = len(line[:line.index("helper")].encode("utf-8")) + 1  # é is two bytes
