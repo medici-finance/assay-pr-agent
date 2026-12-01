@@ -388,6 +388,57 @@ class F1Tests(unittest.TestCase):
             self.assertEqual(f1.validated([item("z.py")], nav)[0], [])
             self.assertEqual(f1.validated([dict(item("x.py"), changed_line=10)], nav)[0], [])
 
+    def test_attributes_never_hide_text_and_binary_stays_binary(self):
+        (self.repo / ".gitattributes").write_text("x.py -diff\n")
+        (self.repo / "x.py").write_text("newer\n")
+        (self.repo / "blob.bin").write_bytes(b"\0old")
+        self.git("add", ".")
+        self.git("commit", "-qm", "hide")
+        head = self.git("rev-parse", "HEAD")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, head, str(self.root))) as nav:
+            # Whatever source Git takes attributes from, here the reviewed head itself.
+            nav.env["GIT_ATTR_SOURCE"] = head
+            self.assertIn("+newer", [row["text"] for row in nav.call("diff", {"path": "x.py"})["rows"]])
+            texts = [row["text"] for row in nav.call("diff", {"path": "blob.bin"})["rows"]]
+            self.assertTrue(any(text.startswith("Binary files") for text in texts), texts)
+
+    def test_file_type_change_can_be_named_as_the_cause(self):
+        (self.repo / "y.py").write_text("import x\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "caller")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "x.py").unlink()
+        (self.repo / "x.py").symlink_to("elsewhere.py")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "symlink")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            item = dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="x.py", changed_line=0)
+            self.assertEqual(len(f1.validated([item], nav)[0]), 1)
+            self.assertTrue(nav.patch_shape("x.py")[2])
+
+    def test_slices_in_any_order_complete_a_row(self):
+        (self.repo / "x.py").write_text("a" * 2000 + "\n")
+        self.git("commit", "-qam", "long line")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            row = next(r for r in nav.call("diff", {"path": "x.py"})["rows"] if r["text"].startswith("+a"))
+            columns, column = [], 1
+            while column:
+                columns.append(column)
+                page = nav.call("diff", {"path": "x.py", "start_line": row["line"], "limit": 1, "column": column})
+                column = page["rows"][0].get("next_column")
+            self.assertGreaterEqual(len(columns), 3)
+            def ask(**arguments):
+                return json.dumps({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                                   "params":{"name":"diff","arguments":dict(path="x.py", **arguments)}})
+            # Everything at column 1, then the tail, then the middle slices.
+            order = [ask()] + [ask(start_line=row["line"], limit=1, column=c) for c in columns[:0:-1]]
+            log = self.root / "served"
+            f1_navigator.serve(nav, order, io.StringIO(), log)
+            self.assertTrue(json.loads(log.read_text().splitlines()[-1])["complete"])
+
     def test_header_only_read_is_partial(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         profile = self.root / "login/codex"

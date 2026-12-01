@@ -153,6 +153,7 @@ class Navigator:
         self.changes = {os.fsdecode(p): status.decode("ascii") for status,p in zip(parts[::2],parts[1::2])}
         self.paths = tuple(self.changes)
         self.shapes = {}
+        self.binary = {}
 
     def small(self, *args):
         p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
@@ -196,6 +197,26 @@ class Navigator:
             raise InputError("Only regular tracked files can be read; symlinks and gitlinks are not followed")
         return oid.decode("ascii")
 
+    def has_binary_side(self, path):
+        """Whether either side of path holds a blob with a NUL byte in its first 8000 bytes, as Git judges
+        binary content. Decided here from the objects alone, so no attribute can change the answer."""
+        if path not in self.binary:
+            found = False
+            for tree in (self.trees["diff_base"], self.trees["head"]):
+                record = self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", path).rstrip(b"\0")
+                metadata, _, name = record.partition(b"\t")
+                if not record or name != os.fsencode(path) or metadata.split()[1] != b"blob":
+                    continue
+                with subprocess.Popen(self.command + ["cat-file", "blob", metadata.split()[2].decode("ascii")],
+                                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
+                                      cwd=self.cwd) as proc:
+                    try:
+                        found = found or b"\0" in proc.stdout.read(8000)
+                    finally:
+                        proc.kill()
+            self.binary[path] = found
+        return self.binary[path]
+
     def close(self):
         if self.cursor is not None:
             self.cursor.close()
@@ -210,7 +231,10 @@ class Navigator:
             # A Git literal path also selects descendants. Exclude them so a file-to-directory
             # replacement produces one patch per inventory entry, including metacharacter paths.
             escaped = re.sub(r"([\\?*\[\]])", r"\\\1", path)
-            cmd = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
+            # --text keeps a "-diff" or "binary" attribute, from any source on any Git version, from
+            # replacing changed text with a summary. Only content that is actually binary gets one.
+            text = [] if self.has_binary_side(path) else ["--text"]
+            cmd = ["diff", *text, "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
                    "--no-relative", "--ignore-submodules=none", "--unified=3",
                    self.trees["diff_base"], self.trees["head"], "--", f":(top,literal){path}",
                    f":(top,exclude,glob){escaped}/**"]
@@ -265,8 +289,11 @@ class Navigator:
                     # "+N,0" places a deletion after head line N; otherwise the hunk starts at line N.
                     following = int(h[3]) + (h[4] == b"0")
                     in_hunks = True
-                elif not in_hunks and row["text"].startswith("old mode "):
-                    mode = True
+                elif row["text"].startswith("diff --git "):
+                    in_hunks = False
+                elif not in_hunks and row["text"].startswith(("old mode ", "deleted file mode ")):
+                    # A mode change, or one side of a file-type change (regular file, symlink, gitlink).
+                    mode = mode or row["text"].startswith("old mode ") or self.changes[path] == "T"
             self.shapes[path] = (frozenset(rows), frozenset(heads), mode)
         return self.shapes[path]
 
@@ -394,17 +421,26 @@ def main():
 def credit(progress, changed, rows, column):
     """Record the bytes of changed rows one diff page delivered; return whether every row is whole.
 
-    A row is whole once slices starting at its first byte reach its end, each beginning no later than
-    the end of what was already delivered. A diff without changed rows (binary, mode-only) needs any
-    non-empty row."""
+    Each row keeps the union of the byte ranges delivered for it, in any order. A slice without
+    next_column reaches the end of its row. A row is whole once the union covers it from its first
+    byte to its end. A diff without changed rows (binary, mode-only) needs any non-empty row."""
     if not changed:
         return any(row["text"] for row in rows)
     for row in rows:
         line = row["line"]
-        covered = progress.get(line, 0)
-        if line not in changed or covered is True or column > covered + 1:
+        if line not in changed or progress.get(line) is True:
             continue
-        progress[line] = max(covered, row["next_column"] - 1) if "next_column" in row else True
+        end = row["next_column"] - 1 if "next_column" in row else float("inf")
+        ranges = progress.get(line, [])
+        if end >= column:
+            ranges = sorted([*ranges, (column, end)])
+        merged = []
+        for start, stop in ranges:
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], stop))
+            else:
+                merged.append((start, stop))
+        progress[line] = True if merged and merged[0] == (1, float("inf")) else merged
     return sum(value is True for value in progress.values()) == len(changed)
 
 

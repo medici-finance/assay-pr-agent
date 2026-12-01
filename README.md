@@ -640,10 +640,11 @@ run `cursor-review --f1 --base main --head HEAD` with `REVIEW_PROVIDER=codex` an
 The reviewer uses the configured Codex model, defaulting to `gpt-6.2-sol`, with `xhigh` reasoning. General and
 Contracts independently read the diff and search base and head through a read-only Git navigator. The output combines
 their findings, validates cited ranges against the frozen head, and removes exact duplicates. Each finding must
-cover an added head line, or one next to a removal, or name such a line, a deleted file or a file whose mode changed as its cause, so a
-pre-existing defect found by search in unchanged code is dropped. Git attributes from the reviewed trees are
-ignored, so a change cannot mark its own files binary to hide their diffs. A diff counts as opened for a pass only
-once that pass has received every added and removed line of it in full, including every slice of a long line; a pass that read only part of the diffs keeps its
+cover an added head line, or one next to a removal, or name such a line, a deleted file or a file whose mode or type changed as its cause, so a
+pre-existing defect found by search in unchanged code is dropped. The navigator diffs text as text whatever its Git
+attributes say, so a change cannot mark its own files `-diff` or binary to hide their diffs; only content with a NUL
+byte gets a binary summary. A diff counts as opened for a pass only
+once that pass has received every added and removed line of it in full, including every slice of a long line in any order; a pass that read only part of the diffs keeps its
 findings and the review is marked partial. `/help` lists `/review-f1` only when it is enabled. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Each pass can run
 for up to one hour. There is no configured input-token or finding-count budget. An installation or repository monthly
 input allowance precludes this mode because its input cannot be reserved in advance.
