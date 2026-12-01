@@ -4,6 +4,7 @@ import logging
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
@@ -122,7 +123,11 @@ def main():
     marker.unlink(missing_ok=True)
     watch = ConfigurationWatch(state)
     apply_saved_setup(state, sync_only=True)
-    projects = load_config(state)
+    try:
+        projects = load_config(state)
+    except ValueError as err:
+        print(f"Sync configuration: {err}", file=sys.stderr)
+        return 2
     seconds = int(os.getenv("REVIEW_SYNC_SECONDS", "120"))
     if seconds < 1:
         raise ValueError("REVIEW_SYNC_SECONDS must be positive")

@@ -68,7 +68,10 @@ def gitlab_id(login, base, token, *, verify=True):
 
 def shape(rows):
     """Rows with usernames replaced by a placeholder ID, for validation before lookup."""
-    return [{**row, "requester_ids": [1 if isinstance(i, str) else i for i in row["requester_ids"]]} for row in rows]
+    if not isinstance(rows, list):
+        return rows  # parse_projects names what is wrong with the shape.
+    return [{**row, "requester_ids": [1 if isinstance(i, str) else i for i in row["requester_ids"]]}
+            if isinstance(row, dict) and isinstance(row.get("requester_ids"), list) else row for row in rows]
 
 
 def pending(rows):

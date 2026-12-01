@@ -10,8 +10,9 @@ from pathlib import Path
 import re
 import sqlite3
 import ssl
+import sys
 
-from .config import DEFAULT_MAX_INPUT_TOKENS, parse_projects
+from .config import DEFAULT_MAX_INPUT_TOKENS, check_rows, parse_projects
 from .shepherd_client import NOT_COMMITTED, recovery_receipt
 from .shepherd_evidence import complete_review, corroborated_review, open_policy_findings
 from .shepherd_queue import ShepherdQueue
@@ -261,9 +262,13 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    rows = json.loads(os.environ["REVIEW_PROJECTS"])
-    # Bootstrap only the forge addresses and human identities. The ledger service has no checkout.
-    projects = parse_projects([row | {"managed": True} for row in rows])
+    try:
+        rows = check_rows(json.loads(os.environ["REVIEW_PROJECTS"]))
+        # Bootstrap only the forge addresses and human identities. The ledger service has no checkout.
+        projects = parse_projects([row | {"managed": True} for row in rows])
+    except ValueError as err:
+        print(f"Handoff configuration: {err}", file=sys.stderr)
+        return 2
     base = int(os.getenv("REVIEW_MAX_INPUT_TOKENS", DEFAULT_MAX_INPUT_TOKENS))
     service = Service(ShepherdQueue(os.environ["SHEPHERD_STATE_DIR"]), projects, base,
                       int(os.getenv("SHEPHERD_MAX_INPUT_TOKENS", 5 * base)),
@@ -279,4 +284,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
