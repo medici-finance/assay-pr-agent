@@ -253,9 +253,22 @@ def inventory(commit, args, env, deadline=None):
         blob = oid.decode("ascii")
         files.append((commit, path, lang, blob))
         objects[blob][lang] = int(size)
+    if unavailable and not partial_clone(args, env, deadline):
+        # Only a partial clone may lack blobs by design. Elsewhere it is corruption: fail.
+        raise ReviewError("Repository blobs are missing")
     if len(files) > 25000 or sum(sum(v.values()) for v in objects.values()) > MAX_BYTES:
         raise IndexLimit("Indexable source exceeds repository index limit")
     return files, objects, unavailable
+
+
+def partial_clone(args, env, deadline=None):
+    """Whether Git is set up to leave blobs to a promisor remote."""
+    found = subprocess.run([*args, "config", "--get-regexp", r"^(extensions\.partialclone|remote\..*\.promisor)$"],
+                           env=env, capture_output=True, timeout=git_seconds(10, deadline))
+    if found.returncode not in (0, 1):
+        raise ReviewError("Git configuration unavailable")
+    return any(name == b"extensions.partialclone" or value.strip().lower() == b"true"
+               for name, _, value in (line.partition(b" ") for line in found.stdout.splitlines()))
 
 
 SCHEMA = """
@@ -375,7 +388,7 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
             db.executemany("INSERT INTO files VALUES(?,?,?,?)", files)
             db.execute("INSERT OR IGNORE INTO partial VALUES(?)" if unavailable else
                        "DELETE FROM partial WHERE revision=?", (commit,))
-            release_blobs(db, old)
+            release_blobs(db, old, deadline)
         # Nothing is published past the deadline: the transaction rolls back.
         check_deadline(deadline)
         file_count, = db.execute("SELECT count(*) FROM files WHERE revision=?", (commit,)).fetchone()
@@ -389,7 +402,7 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
             kept = commit if complete else before[1] if before is not None and before[0] == checkout else None
             db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, kept))
             if before is not None and before[0] != checkout:
-                release_checkouts(db, [before[0]])  # the configured path now holds another repository
+                release_checkouts(db, [before[0]], deadline)  # the path now holds another repository
         # Keep the two latest complete snapshots, the scheduled one, and the latest partial one
         # while it is newer than every complete one (a later build may complete it): a partial
         # snapshot, which reviews never use, must not evict a complete one, nor outlive them.
@@ -402,37 +415,43 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
                                            seq > (SELECT coalesce(max(seq), 0) FROM owners WHERE checkout=? AND
                                                   revision NOT IN (SELECT revision FROM partial))
                                            ORDER BY seq DESC LIMIT 1)""",
-                    (checkout,) * 5)
+                    (checkout,) * 5, deadline)
+        check_deadline(deadline)  # pruning, too, must end before the deadline, or nothing commits
     return commit, file_count, parsed
 
 
-def drop_owners(db, where, params):
+def drop_owners(db, where, params, deadline=None):
+    """Release these owners' snapshots. Past the deadline it raises IndexLimit, and the
+    caller's transaction rolls back."""
     revisions = {r for r, in db.execute("SELECT revision FROM owners WHERE " + where, params)}
     db.execute("DELETE FROM owners WHERE " + where, params)
     blobs = set()
     for revision in revisions:
+        check_deadline(deadline)
         if db.execute("SELECT 1 FROM owners WHERE revision=?", (revision,)).fetchone():
             continue  # another checkout holds the same commit
         blobs.update(db.execute("SELECT DISTINCT lang, oid FROM files WHERE revision=?", (revision,)))
         db.execute("DELETE FROM files WHERE revision=?", (revision,))
         db.execute("DELETE FROM partial WHERE revision=?", (revision,))
-    release_blobs(db, blobs)
+    release_blobs(db, blobs, deadline)
 
 
-def release_blobs(db, blobs):
+def release_blobs(db, blobs, deadline=None):
     """Delete the parsed blobs no snapshot uses. Every statement is keyed by revision or blob,
     so the cost follows what is released, not the size of the cache."""
-    for lang, oid in blobs:
+    for position, (lang, oid) in enumerate(blobs):
+        if position % 64 == 0:
+            check_deadline(deadline)
         if not db.execute("SELECT 1 FROM files WHERE lang=? AND oid=?", (lang, oid)).fetchone():
             db.execute("DELETE FROM blobs WHERE lang=? AND oid=?", (lang, oid))
             db.execute("DELETE FROM postings WHERE lang=? AND oid=?", (lang, oid))
 
 
-def release_checkouts(db, checkouts):
+def release_checkouts(db, checkouts, deadline=None):
     """Drop every snapshot of checkouts no scheduled path holds any more."""
     for checkout in checkouts:
         if not db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone():
-            drop_owners(db, "checkout=?", (checkout,))
+            drop_owners(db, "checkout=?", (checkout,), deadline)
 
 
 def reconcile(cache_dir, configured, deadline=None):
@@ -453,6 +472,10 @@ def reconcile(cache_dir, configured, deadline=None):
             while True:
                 check_deadline(deadline)
                 with release_batch(db, deadline):
+                    # A build may have repointed the path since `gone` was read: leave it then.
+                    now = db.execute("SELECT checkout FROM scheduled WHERE path=?", (where,)).fetchone()
+                    if now is None or now[0] != checkout:
+                        break
                     shared = db.execute("SELECT 1 FROM scheduled WHERE checkout=? AND path!=?",
                                         (checkout, where)).fetchone()
                     row = None if shared else db.execute(
@@ -460,7 +483,7 @@ def reconcile(cache_dir, configured, deadline=None):
                     if row is None:
                         db.execute("DELETE FROM scheduled WHERE path=?", (where,))
                         break
-                    drop_owners(db, "checkout=? AND revision=?", (checkout, row[0]))
+                    drop_owners(db, "checkout=? AND revision=?", (checkout, row[0]), deadline)
     return len(gone)
 
 

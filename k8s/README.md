@@ -741,7 +741,8 @@ a snapshot to 25,000 eligible paths, 256 MiB of source and one million locations
 If a snapshot cannot be completed, the last published snapshots remain available.
 In a partial clone, blobs Git has not fetched are left out (the index never fetches), and
 the snapshot is marked partial. A review never uses a partial snapshot, and any later
-build of the same commit indexes it again.
+build of the same commit indexes it again. A missing blob in a repository that is not a
+partial clone is corruption, and that build fails.
 Each combination of extraction rules, Python version and grammar versions has its own
 database file under `repository-index/`, so images with different rules can share the cache
 without reading or overwriting each other's snapshots. The index never deletes another

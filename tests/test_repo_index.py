@@ -829,3 +829,50 @@ class RepositoryIndexTest(unittest.TestCase):
         waits = [int(s.split("=")[1]) for s in statements if s.startswith("PRAGMA busy_timeout")]
         # Each batch waits for the lock only as long as the run has left: 3000 s, then 2000 s, ...
         self.assertEqual(waits[:2], [3_000_000, 2_000_000])
+
+    def test_cleanup_leaves_a_path_a_build_has_repointed(self):
+        old = self.second_repository()
+        self.commit_in(old, **{"b.py": "def refundable(): pass\n"})
+        configured = self.repo.parent / "current"
+        configured.symlink_to(old)
+        index.build(configured, "HEAD", self.cache, scheduled=True)
+        new_key = index.repository_key(*index.local_git(self.repo.resolve()))
+        real = index.drop_owners
+
+        def drop_then_repoint(db, *args):
+            real(db, *args)
+            # Meanwhile a scheduled build points the same path at another repository.
+            db.execute("UPDATE scheduled SET checkout=?", (new_key,))
+
+        with patch.object(index, "drop_owners", drop_then_repoint):
+            index.reconcile(self.cache, [])
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT checkout FROM scheduled").fetchall(), [(new_key,)])
+
+    def test_pruning_past_the_deadline_publishes_nothing(self):
+        for n in range(2):
+            self.commit(**{"a.py": f"def payable_{n}(): pass\n"})
+            index.build(self.repo, "HEAD", self.cache)
+        head = self.commit(**{"a.py": "def refundable(): pass\n"})
+        now, clock = index.time.monotonic(), [0]
+        real = index.release_blobs
+
+        def slow(*args):
+            clock[0] += 60  # releasing the expired snapshot runs past the deadline
+            return real(*args)
+
+        with patch.object(index, "release_blobs", slow), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]), \
+                self.assertRaises(index.IndexLimit):
+            index.build(self.repo, head, self.cache, deadline=now + 90)
+        self.assertEqual(index.lookup(self.cache, head, ["refundable"]), [])
+        self.assertEqual(self.counts()["owners"], 2)
+
+    def test_a_missing_blob_outside_a_partial_clone_fails_the_build(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        oid = self.git("rev-parse", "HEAD:a.py")
+        (self.repo / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+        with self.assertRaises(index.ReviewError) as caught:
+            index.build(self.repo, "HEAD", self.cache)
+        self.assertNotIsInstance(caught.exception, index.IndexLimit)
+        self.assertEqual(self.counts()["owners"], 0)
