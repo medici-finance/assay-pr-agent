@@ -54,6 +54,49 @@ def triple_quotes(text):
     return text.count('"""') + text.count("'''")
 
 
+TRIPLE = re.compile(r'''"""|\'\'\'|#''')
+
+
+def string_starts(content):
+    """For each line, whether it starts inside a triple-quoted string, reading the file from its top.
+
+    The quote that opened a string is the only one that closes it, so a \'\'\' inside a \"\"\" docstring
+    does not count, and a quote after # outside a string is a comment."""
+    states, open_ = [], None
+    for line in content:
+        states.append(open_ is not None)
+        position = 0
+        while True:
+            if open_:
+                end = line.find(open_, position)
+                if end < 0:
+                    break
+                open_, position = None, end + 3
+            elif (match := TRIPLE.search(line, position)) and match[0] != "#":
+                open_, position = match[0], match.end()
+            else:
+                break
+    return states
+
+
+def in_code(text, position):
+    """Whether a position on a Python line is code: not after a comment mark and not inside a quote."""
+    quote, index = None, 0
+    while index < position:
+        char = text[index]
+        if quote:
+            if char == "\\":
+                index += 1
+            elif char == quote:
+                quote = None
+        elif char in "\"'":
+            quote = char
+        elif char == "#":
+            return False
+        index += 1
+    return quote is None
+
+
 def structural(text):
     """Whether a line's indentation says which block it is in: not blank, a comment or a closing bracket.
 
@@ -102,11 +145,16 @@ def python_imports(match):
         names = match["names"].strip()
         if (names.startswith("(") and ")" not in names) or names.endswith("\\"):
             return []  # The names of a multi-line import are on lines this match does not see.
-        names = first_words(names.strip("()\\"))
-        pairs = [(match["from"], name) for name in names if NAME.fullmatch(name) and "$" not in name]
+        items = [item.split() for item in names.strip("()\\").split(",") if item.strip()]
+        valid = lambda words: NAME.fullmatch(words[0]) and "$" not in words[0]
     else:
-        pairs = [(module, "") for module in first_words(match["modules"]) if MODULE.fullmatch(module)]
-    return pairs
+        items = [item.split() for item in match["modules"].split(",") if item.strip()]
+        valid = lambda words: MODULE.fullmatch(words[0])
+    # Each item is NAME or NAME as ALIAS: prose such as "import errors are reported" is not an import.
+    if not items or not all(valid(words) and (len(words) == 1 or (len(words) == 3 and words[1] == "as"))
+                            for words in items):
+        return []
+    return [(match["from"], words[0]) if match["from"] else (words[0], "") for words in items]
 
 
 def js_names(prefix, required):
@@ -143,6 +191,13 @@ def import_paths(path, spec, hint=""):
         def files(root, forms):
             return [(posixpath.normpath(root + form) if root != "." else form.lstrip("/")) for form in forms]
         groups = []
+        if "/" in module:
+            # import pkg.helper fails when pkg.py, a module file, is what pkg loads: show nothing then.
+            parts = module.split("/")
+            prefixes = ["/".join(parts[:end]) for end in range(1, len(parts))]
+            groups.append(([root + ".py" for prefix in prefixes
+                            for root in ([posixpath.normpath(posixpath.join(package, prefix))] if dots
+                                         else [prefix, "src/" + prefix])], None))
         if not dots and module:
             # The import path is unknown. A module of that name beside the importer or in one of its
             # ancestors could be what loads instead (or a stdlib module it shadows): show nothing then.
@@ -190,6 +245,8 @@ def partial_import(path, text):
 
 
 def import_signals(path, text):
+    if path.endswith(JS) and text.lstrip().startswith(("//", "/*", "*")):
+        return []  # A commented-out require or import.
     if path.endswith(JS) and (match := IMPORT.search(text)):
         required = text[match.start():match.end()].startswith("require")
         if partial_import(path, text):
@@ -243,7 +300,7 @@ def signals(files, anchors, deadline=None):
                     window = base_side[-400:] if depth else []
                     quotes = 0  # Triple quotes between this line and the guard: odd means inside a string.
                     for earlier, removed in reversed(window):
-                        inside, quotes = quotes % 2, quotes + triple_quotes(earlier)
+                        inside, quotes = quotes % 2 or triple_quotes(earlier) % 2, quotes + triple_quotes(earlier)
                         if not inside and structural(earlier) and indent(earlier) < depth:
                             depth = indent(earlier)
                             if name := declaration(earlier):
@@ -257,7 +314,7 @@ def signals(files, anchors, deadline=None):
                         # Only a module-level function: a method or a nested function is called through a
                         # receiver or a closure that a name search cannot tell apart from others.
                         if not owner[2] and (not owner[1] or owner[0] in head_names):
-                            batch.append(("guard", file.path, owner[0], ""))
+                            batch.append(("guard", file.path, owner[0], f"{max(previous, 1)}:{indent(text)}"))
                     elif depth and len(window) == len(base_side):
                         # The enclosing declaration is above the hunk, unchanged: read it from the head
                         # blob. The hunk header is not used: Git takes it from the preimage.
@@ -335,6 +392,10 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
 
     output = []
 
+    @lru_cache(maxsize=16)
+    def strings(oid):
+        return string_starts(lines(oid))
+
     def readable(path):
         # Existence is checked everywhere, so a file outside --path can still make a case ambiguous;
         # only reading and showing content is limited to the scope.
@@ -345,13 +406,11 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         oid = entries((path,)).get(path)
         if not oid or not readable(path):
             return None
-        content = lines(oid)
+        content, inside = lines(oid), strings(oid)
         number, depth = map(int, where.split(":"))
-        quotes = 0
         for i in range(min(number, len(content)), max(0, number - 400), -1):
             line = content[i-1]
-            inside, quotes = quotes % 2, quotes + triple_quotes(line)
-            if not inside and structural(line) and indent(line) < depth:
+            if not inside[i-1] and structural(line) and indent(line) < depth:
                 if name := declaration(line):
                     return name, indent(line)  # The caller keeps only a module-level function.
                 depth = indent(line)
@@ -384,6 +443,14 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         if not words:
             return
         needle = reference_pattern(kind, term, source)
+        seen = set()
+
+        def fresh(path, number):
+            # The same location from several revisions or groups is one candidate.
+            if (path, number) in seen:
+                return False
+            seen.add((path, number))
+            return True
 
         def eligible(path):
             # A Python function's callers are Python: a call of the same name in another language or a doc is not one.
@@ -393,7 +460,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             if eligible(path) and locations:
                 for number, text in locations.items():
                     # A line the prompt already shows would take the slot of one it cannot see.
-                    if number in locations.added and number not in anchors.get(path, ()) and needle.search(text):
+                    if (number in locations.added and number not in anchors.get(path, ()) and needle.search(text)
+                            and fresh(path, number)):
                         yield path, number
         terms = [max(words, key=len)]
         broad = ("text",) if is_route else ("reference", "text")
@@ -404,9 +472,9 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     return
                 for path, number, _ in repo_index.lookup(cache_dir, rev, terms, kinds=group):
                     if group == ("caller",):
-                        if path == source and number not in anchors[source]:
+                        if path == source and number not in anchors[source] and fresh(path, number):
                             yield path, number
-                    elif eligible(path) and number not in anchors.get(path, ()):
+                    elif eligible(path) and number not in anchors.get(path, ()) and fresh(path, number):
                         yield path, number
     try:
         found_signals = signals(files, anchors, deadline)
@@ -416,11 +484,20 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         if len(output) >= MAX_PACKETS or time.monotonic() >= deadline:
             break
         try:
-            if kind == "guard" and not term:
-                owner = enclosing(path, hint)
-                if not owner or owner[1]:
-                    continue  # Not found, or a method or nested function.
-                term = owner[0]
+            if kind == "guard":
+                oid = entries((path,)).get(path)
+                if not oid or not readable(path):
+                    continue
+                at = int(hint.split(":")[0])
+                inside = strings(oid)
+                # A removed "guard" that sat inside a triple-quoted string (a code template) is text.
+                if inside and inside[min(at, len(inside) - 1)]:
+                    continue
+                if not term:
+                    owner = enclosing(path, hint)
+                    if not owner or owner[1]:
+                        continue  # Not found, or a method or nested function.
+                    term = owner[0]
             if kind == "import":
                 # Each group is resolved separately. A group naming more than one file is ambiguous.
                 resolved = []
@@ -444,7 +521,10 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                 # (even a conditional binding or a re-export can rebind it). Show neither.
                 if (len(resolved) > 1 and resolved[0][3] and not path.endswith(JS)
                         and any(not item[3] and (not item[0].endswith("__init__.py") or item[1] is None or any(
-                            re.search(r"\b" + re.escape(hint) + r"\b", line) for line in item[1]))
+                            re.search(r"\b" + re.escape(hint) + r"\b", line)
+                            # The importer's own new lines (from . import helper in pkg/__init__.py) do not count.
+                            for number, line in enumerate(item[1], 1)
+                            if not (item[0] == path and number in getattr(anchors.get(path), "added", ()))))
                                 for item in resolved[1:])):
                     continue
                 # Without a definition, only the imported module itself is worth its first line.
@@ -474,7 +554,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                         # Only a guard at the removed one's own level: a deeper one sits in another block,
                         # such as the body of the function above a module-level guard.
                         if (number not in anchors[path] and GUARD.search(content[number-1])
-                                and indent(content[number-1]) == depth):
+                                and indent(content[number-1]) == depth and not strings(oid)[number-1]):
                             add("Nearby guard", path, number, content[number-1])
                             break
             else:
@@ -491,10 +571,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     if 1 <= number <= len(content):
                         text = content[number-1]
                         match = pattern.search(text)
-                        if match and kind != "route" and (declaration(text) or "#" in text[:match.start()]
-                                                          or text[:match.start()].count('"') % 2
-                                                          or text[:match.start()].count("'") % 2
-                                                          or sum(map(triple_quotes, content[:number-1])) % 2):
+                        if match and kind != "route" and (declaration(text) or not in_code(text, match.start())
+                                                          or strings(oid)[number-1]):
                             continue  # A definition, or a mention in a comment, a string or a docstring.
                         if match:
                             add("Route config" if kind == "route" else "Possible caller", target, number, text)

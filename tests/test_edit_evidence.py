@@ -238,7 +238,7 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(edit_evidence.declaration("func (s *Server) Handle(w http.ResponseWriter) {"), "Handle")
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        self.assertIn(("guard", "lib.py", "deliver", ""), edit_evidence.signals(files, anchors))
+        self.assertIn(("guard", "lib.py", "deliver"), [signal[:3] for signal in edit_evidence.signals(files, anchors)])
 
     def test_each_name_of_a_multi_name_import_is_looked_up(self):
         base = self.commit({"pkg/__init__.py": "\n", "pkg/use.py": "pass\n", "pkg/context.py": '"""Context."""\n',
@@ -313,7 +313,7 @@ class EditEvidenceTest(unittest.TestCase):
     def guards(self, base, head):
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        return [signal for signal in edit_evidence.signals(files, anchors) if signal[0] == "guard"]
+        return [signal[:3] for signal in edit_evidence.signals(files, anchors) if signal[0] == "guard"]
 
     def test_renamed_function_guard_gives_no_callers(self):
         base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        return\n    return x\n"})
@@ -323,7 +323,7 @@ class EditEvidenceTest(unittest.TestCase):
     def test_signature_change_keeps_the_guard_and_takes_no_later_function(self):
         base = self.commit({"lib.py": 'def fetch(x):\n    """Doc."""\n    if not x:\n        return\n    return x\n'})
         head = self.commit({"lib.py": 'def fetch(x, y):\n    """Doc."""\n    return x\n\n\ndef helper():\n    pass\n'})
-        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "fetch", "")])
+        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "fetch")])
 
     def test_guard_in_a_renamed_function_is_not_given_to_a_later_one(self):
         base = self.commit({"lib.py": "def old(x):\n    if not x:\n        return\n    return x\n"})
@@ -338,7 +338,7 @@ class EditEvidenceTest(unittest.TestCase):
         headers = [h.section_header for f in files for h in edit_evidence.hunks(f)]
         self.assertTrue(any("def old" in header for header in headers), headers)
         found = self.guards(base, head)
-        self.assertNotIn(("guard", "lib.py", "old", ""), found)
+        self.assertNotIn(("guard", "lib.py", "old"), found)
         self.assertEqual([signal[2] for signal in found], [""])  # Resolved from the head blob, as new().
 
     def test_guards_are_followed_in_python_only(self):
@@ -373,7 +373,7 @@ class EditEvidenceTest(unittest.TestCase):
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
         self.assertIn("def run", local_change(self.repo, base, head).files[0].patch)
-        self.assertNotIn(("guard", "main.py", "run", ""), edit_evidence.signals(files, anchors))
+        self.assertNotIn(("guard", "main.py", "run"), [signal[:3] for signal in edit_evidence.signals(files, anchors)])
 
     def test_nearby_guard_skips_the_previous_function(self):
         base = self.commit({"app.py": "def first(other):\n    if not other:\n        raise ValueError\n\n\n"
@@ -445,7 +445,7 @@ class EditEvidenceTest(unittest.TestCase):
     def test_wrapped_signature_still_encloses_the_guard(self):
         base = self.commit({"lib.py": "def deliver(\n    data,\n) -> None:\n    if not data:\n        return\n    use(data)\n"})
         head = self.commit({"lib.py": "def deliver(\n    data,\n) -> None:\n    use(data)\n"})
-        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "deliver", "")])
+        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "deliver")])
 
     def test_import_target_already_in_the_prompt_is_not_repeated(self):
         base = self.commit({"app.py": "pass\n", "lib.py": "def calculate(): return 1\n"})
@@ -611,6 +611,68 @@ class EditEvidenceTest(unittest.TestCase):
             evidence = self.evidence(base, head)
         self.assertEqual([item for item in evidence if item.startswith("Possible caller")],
                          ["Possible caller other.py:6: cfg = config.load(name)"])
+
+    def test_guard_inside_a_code_template_is_text(self):
+        base = self.commit({"gen.py": 'TEMPLATE = """\ndef handler(event):\n    if not event:\n        return\n'
+                            '    run(event)\n"""\n', "use.py": "handler(e)\n"})
+        head = self.commit({"gen.py": 'TEMPLATE = """\ndef handler(event):\n    run(event)\n"""\n'})
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("use.py", 1, "reference")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            self.assertEqual(self.evidence(base, head), [])
+
+    def test_dedented_string_end_does_not_cut_the_owner_walk(self):
+        base = self.commit({"db.py": 'def fetch(rows):\n    sql = dedent("""\nSELECT 1\n""")\n    if not rows:\n'
+                            "        return\n    run(sql)\n"})
+        head = self.commit({"db.py": 'def fetch(rows):\n    sql = dedent("""\nSELECT 1\n""")\n    run(sql)\n',
+                            "use.py": "fetch(rows)\n"})
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("use.py", 1, "reference")] if "fetch" in terms else []
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            files = [f for f in local_change(self.repo, base, head).files if f.path == "db.py"]
+            _, anchors, _, _ = engine.pack(files, [])
+            evidence = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors)
+        self.assertIn("Possible caller use.py:1: fetch(rows)", evidence)
+
+    def test_dotted_import_through_a_module_file_shows_nothing(self):
+        base = self.commit({"app.py": "pass\n", "pkg.py": "VALUE = 1\n", "pkg/helper.py": "def fetch(): pass\n"})
+        head = self.commit({"app.py": "from pkg.helper import fetch\nimport pkg.helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_package_importing_its_own_submodule_shows_it(self):
+        base = self.commit({"pkg/__init__.py": "VALUE = 1\n", "pkg/helper.py": "def fetch(): pass\n"})
+        head = self.commit({"pkg/__init__.py": "VALUE = 1\nfrom . import helper\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:1: def fetch(): pass"])
+
+    def test_caller_checks_read_python_strings_exactly(self):
+        self.assertTrue(edit_evidence.in_code('msg = "can\'t" + load(path)', 17))
+        self.assertFalse(edit_evidence.in_code('note = "call load(path)"', 13))
+        self.assertFalse(edit_evidence.in_code("x = 1  # load(path)", 9))
+        self.assertEqual(edit_evidence.string_starts(['def f():', '    """Doc with \'\'\' inside."""', 'load(x)']),
+                         [False, False, False])
+        self.assertEqual(edit_evidence.string_starts(['x = """', "it's \'\'\'", '"""', 'load(x)']),
+                         [False, True, True, False])
+
+    def test_repeated_locations_count_once(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "".join(f"# load(path) {i}\n" for i in range(6)) + "cfg = config.load(name)\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n"})
+
+        def lookup(cache, revision, terms, *, kinds):
+            # The head index lists only the mentions; the base index lists them again and the real call.
+            last = 7 if revision == head else 8
+            return [("other.py", number, "reference") for number in range(1, last)]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            evidence = self.evidence(base, head)
+        self.assertIn("Possible caller other.py:7: cfg = config.load(name)", evidence)
+
+    def test_commented_require_and_prose_imports_are_not_imports(self):
+        self.assertEqual(edit_evidence.import_signals("a.js", '// const legacy = require("./legacy")'), [])
+        self.assertEqual(edit_evidence.import_signals("a.py", "    import errors are reported below"), [])
+        self.assertEqual(edit_evidence.import_signals("a.py", "import os.path as osp, sys"),
+                         [("import", "a.py", "os.path", ""), ("import", "a.py", "sys", "")])
 
 
 if __name__ == "__main__":
