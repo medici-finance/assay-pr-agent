@@ -47,8 +47,9 @@ MAX_CALLERS = 3
 
 def git(checkout, *args):
     # errors="replace": a source file in another encoding must not stop the run.
+    # surrogateescape keeps each invalid byte one character, so columns still line up.
     return subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True).stdout.decode(
-        "utf-8", errors="replace")
+        "utf-8", errors="surrogateescape")
 
 
 def symbol_name(symbol):
@@ -77,10 +78,18 @@ class CodeIntel:
         args = [self.binary, "query", "--data", str(self.data), "--repo", self.repo, "--sha", sha]
         if self.languages:
             args += ["--languages", self.languages]  # a filtered index is stored apart
-        out = subprocess.run(args,
-                             input=lines, check=True, capture_output=True, text=True).stdout.splitlines()
-        load = json.loads(out[0])
-        return load, [json.loads(line) for line in out[1:]]
+        out = subprocess.run(args, input=lines, check=True, capture_output=True, text=True).stdout
+        # One record per "\n" (splitlines would also split at U+0085 or U+2028 inside a path),
+        # and a record that does not parse is marked, not allowed to stop the batch.
+        records = [line for line in out.split("\n") if line.strip()]
+        load = json.loads(records[0])
+        answers = []
+        for line in records[1:]:
+            try:
+                answers.append(json.loads(line))
+            except json.JSONDecodeError:
+                answers.append({"ms": 0, "result": {"status": "unparsable"}})
+        return load, answers
 
 
 # Each indexer counts columns in its own position encoding: UTF-8 bytes (scip-go,
@@ -88,12 +97,16 @@ class CodeIntel:
 UTF8 = (".go", ".rs")
 
 
+def _encoded(path, text):
+    # surrogateescape: an invalid byte the indexer saw as one byte stays one byte (UTF-8) here.
+    return (text.encode("utf-8", errors="surrogateescape") if path.endswith(UTF8)
+            else text.encode("utf-16-le", errors="surrogatepass"))
+
+
 def encoded_column(path, text, index):
     """One-based column of text[index] in the position encoding of path's indexer."""
-    before = text[:index]
-    if path.endswith(UTF8):
-        return len(before.encode("utf-8")) + 1
-    return len(before.encode("utf-16-le")) // 2 + 1
+    size = len(_encoded(path, text[:index]))
+    return (size if path.endswith(UTF8) else size // 2) + 1
 
 
 def column(path, text, name):
@@ -119,14 +132,19 @@ def head_lines(checkout, head, path):
 
 
 def char_index(path, text, column):
-    """Index in text of a one-based column in path's indexer encoding; None past the end."""
-    utf8 = path.endswith(UTF8)
-    units = 0
-    for i, char in enumerate(text):
-        if units == column - 1:
-            return i
-        units += len(char.encode("utf-8")) if utf8 else len(char.encode("utf-16-le")) // 2
-    return len(text) if units == column - 1 else None
+    """Index in text of a one-based column in path's indexer encoding; None if no character
+    starts there. Converted in one pass of the codec, not character by character."""
+    unit = 1 if path.endswith(UTF8) else 2
+    data = _encoded(path, text)
+    offset = (column - 1) * unit
+    if column < 1 or offset > len(data):
+        return None
+    try:
+        prefix = data[:offset].decode("utf-8", errors="surrogateescape") if unit == 1 else \
+            data[:offset].decode("utf-16-le", errors="surrogatepass")
+    except UnicodeDecodeError:
+        return None  # the column falls inside a character
+    return len(prefix) if prefix == text[:len(prefix)] else None
 
 
 def is_call(checkout, head, result, name):
@@ -192,6 +210,7 @@ def evidence_location(item):
 
 
 def compare_merge(args, ci, merge):
+    _lines.clear()  # file lines are cached per merge only
     checkout = Path(args.checkout)
     parents = git(checkout, "rev-list", "--parents", "-n1", merge).split()
     if len(parents) != 3:
@@ -293,7 +312,12 @@ def compare_merge(args, ci, merge):
             # The current answer does not depend on SCIP: the function name is read from the
             # head file, and its caller lookup is recorded whatever SCIP answers.
             text = head_lines(checkout, head, f.path)
-            name = next((n for number in added if (n := function_around(text, number, f.path))), None)
+            found = next(((number, n) for number in added if (n := function_around(text, number, f.path))), None)
+            # Both sides are asked about the same line: the first added line inside a function
+            # by the name rule, else every added line for SCIP alone.
+            if found:
+                added = [found[0]]
+            name = found[1] if found else None
             question = {"type": "callers", "path": f.path, "lines": added, "current_function": name}
             if name:
                 start = time.monotonic()
@@ -351,7 +375,8 @@ def compare_merge(args, ci, merge):
                                                  if is_call(checkout, head, r, name)]})
             question["scip"] = {"status": res["status"], "symbol": symbol, "references": reference_rows(res),
                                 "calls": calls, "truncated": res.get("truncated", False), "ms": answer["ms"]}
-            question["term"] = name
+            # The reviewer's own term stays in "term"; SCIP's name for the function is apart.
+            question["scip_function"] = name
     return rows, timing
 
 
@@ -373,8 +398,12 @@ def compare_calls(args, ci, sha, count):
                                    for r in status.get("indexers", [])]}
     if status["state"] != "ready":
         return [], timing
+    # The directories the worker skips (code-intel/indexers.go): anywhere, or only at the top.
+    anywhere = {".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", "testdata"}
+    at_top = {"dist", "build", "target", "vendor", "third_party"}
     paths = [p for p in git(checkout, "ls-tree", "-r", "-z", "--name-only", sha).split("\0")
-             if Path(p).suffix in SOURCE and not any(part in ("vendor", "node_modules", "testdata") for part in p.split("/"))]
+             if Path(p).suffix in SOURCE and not any(part in anywhere for part in p.split("/")[:-1])
+             and p.split("/")[0] not in at_top]
     # One call site from each of `count` files, so one large file cannot dominate the sample.
     rng = random.Random(235)
     chosen = []
@@ -385,7 +414,8 @@ def compare_calls(args, ci, sha, count):
         # split("\n"): indexers count lines by newline only, not by form feed or U+2028.
         text = git(checkout, "show", f"{sha}:{path}").split("\n")
         for number, line in enumerate(text, 1):
-            if line.lstrip().startswith(("#", "//", "*", "/*")):
+            # A minified or generated line holds thousands of calls and costs a copy per call.
+            if len(line) > 4000 or line.lstrip().startswith(("#", "//", "*", "/*")):
                 continue
             for match in CALL.finditer(line):
                 if match[1] not in SKIP and not re.match(r"\s*(?:def|func|function|fn|class|pub fn)\b", line[:match.start(1)]):

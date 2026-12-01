@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -31,7 +30,7 @@ func TestDetect(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "a.py", "web/app.ts", "node_modules/x/y.java", "svc/go.mod", "tools/desk/go.mod",
 		"svc/testdata/mod/go.mod", "crates/Cargo.toml", "crates/inner/Cargo.toml", "other/Cargo.toml")
-	units, err := Detect(context.Background(), root, func(string) bool { return true })
+	units, err := Detect(context.Background(), root, nil, func(string) bool { return true })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -40,7 +39,7 @@ func TestDetect(t *testing.T) {
 	if !reflect.DeepEqual(units, want) {
 		t.Fatalf("got %v", units)
 	}
-	units, _ = Detect(context.Background(), root, func(l string) bool { return l == "go" })
+	units, _ = Detect(context.Background(), root, nil, func(l string) bool { return l == "go" })
 	if len(units) != 2 {
 		t.Fatalf("filter: %v", units)
 	}
@@ -220,7 +219,7 @@ func TestGoUsesAVendorTree(t *testing.T) {
 func TestDetectsStubOnlyPython(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "types/api.pyi")
-	if units, _ := Detect(context.Background(), root, func(string) bool { return true }); len(units) != 1 || units[0].Language != "python" {
+	if units, _ := Detect(context.Background(), root, nil, func(string) bool { return true }); len(units) != 1 || units[0].Language != "python" {
 		t.Fatalf("%v", units)
 	}
 }
@@ -228,7 +227,7 @@ func TestDetectsStubOnlyPython(t *testing.T) {
 func TestVendoredCodeIsNoUnit(t *testing.T) {
 	root := t.TempDir()
 	write(t, root, "go.mod", "vendor/example.com/dep/go.mod", "third_party/rust/x/Cargo.toml", "crates/app/Cargo.toml")
-	units, _ := Detect(context.Background(), root, func(string) bool { return true })
+	units, _ := Detect(context.Background(), root, nil, func(string) bool { return true })
 	if !reflect.DeepEqual(units, []Unit{{"go", "."}, {"rust", "crates/app"}}) {
 		t.Fatalf("%v", units)
 	}
@@ -284,8 +283,10 @@ func TestManyCargoManifests(t *testing.T) {
 	}
 	write(t, root, files...)
 	start := time.Now()
-	if _, err := Detect(context.Background(), root, func(string) bool { return true }); !errors.Is(err, errSnapshotLimit) {
-		t.Fatalf("got %v", err)
+	var over []Unit
+	units, err := Detect(context.Background(), root, &over, func(string) bool { return true })
+	if err != nil || len(units) != maxModules || len(over) != 2000-maxModules {
+		t.Fatalf("%d units, %d over, %v", len(units), len(over), err)
 	}
 	if time.Since(start) > 10*time.Second {
 		t.Fatal("too slow")
@@ -294,13 +295,30 @@ func TestManyCargoManifests(t *testing.T) {
 	// being taken for nested in "a".
 	root = t.TempDir()
 	write(t, root, append(files, "crates/Cargo.toml", "a/Cargo.toml", "a/x/Cargo.toml", "a-b/Cargo.toml")...)
-	units, err := Detect(context.Background(), root, func(l string) bool { return l == "rust" })
+	units, err = Detect(context.Background(), root, nil, func(l string) bool { return l == "rust" })
 	if err != nil || !reflect.DeepEqual(units, []Unit{{"rust", "a"}, {"rust", "a-b"}, {"rust", "crates"}}) {
 		t.Fatalf("%v %v", units, err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if _, err := Detect(ctx, root, func(string) bool { return true }); err == nil {
+	if _, err := Detect(ctx, root, nil, func(string) bool { return true }); err == nil {
 		t.Fatal("ignored a cancelled request")
+	}
+}
+
+func TestRootWorkspaceComesFirst(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "Cargo.toml", "-macros/Cargo.toml", "+x/Cargo.toml")
+	units, _ := Detect(context.Background(), root, nil, func(l string) bool { return l == "rust" })
+	if !reflect.DeepEqual(units, []Unit{{"rust", "."}}) {
+		t.Fatalf("%v", units)
+	}
+}
+
+func TestJavaRefusesASpaceInTheScratchPath(t *testing.T) {
+	src, work := filepath.Join(t.TempDir(), "my src"), t.TempDir()
+	write(t, src, "A.java")
+	if _, err := plan(Unit{"java", "."}, testTools, Limits{MemoryMB: 1, MaxJavaFiles: 10}, "r", sha1, src, work, "o"); err == nil {
+		t.Fatal("accepted")
 	}
 }

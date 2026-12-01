@@ -1,4 +1,5 @@
 """code-intel/compare.py (spike tooling): columns sent to the service use each indexer's encoding."""
+import json
 from importlib.util import module_from_spec, spec_from_file_location
 from pathlib import Path
 import unittest
@@ -64,6 +65,33 @@ class CallTests(unittest.TestCase):
         column = len(line[:line.index("helper")].encode("utf-8")) + 1  # é is two bytes
         self.assertTrue(compare.is_call(None, "h", self.ref("b.go", 1, column), "helper"))
         self.assertFalse(compare.is_call(None, "h", self.ref("b.go", 1, line.index("helper") + 1), "helper"))
+
+
+class QueryOutputTests(unittest.TestCase):
+    def test_records_split_on_newlines_only_and_bad_ones_are_marked(self):
+        from unittest import mock
+        ci = compare.CodeIntel("bin", "data", "r", "scratch", "")
+        path = "odd\u0085name\u2028.py"
+        out = "\n".join([json.dumps({"load_ms": 1}), json.dumps({"ms": 1, "result": {"status": "ok", "results": [
+            {"path": path, "line": 1}]}}), "{broken", ""])
+        with mock.patch.object(compare.subprocess, "run", return_value=mock.Mock(stdout=out)):
+            load, answers = ci.query("sha", [{}, {}])
+        self.assertEqual(load, {"load_ms": 1})
+        self.assertEqual(answers[0]["result"]["results"][0]["path"], path)
+        self.assertEqual(answers[1]["result"]["status"], "unparsable")
+
+
+class CharIndexTests(unittest.TestCase):
+    def test_round_trip(self):
+        for path in ("a.go", "a.py"):
+            text = 'x = "é😀" + helper()'
+            column = compare.encoded_column(path, text, text.index("helper"))
+            self.assertEqual(compare.char_index(path, text, column), text.index("helper"))
+
+    def test_invalid_bytes_count_once_in_utf8(self):
+        text = b'f(); /* caf\xe9 */ helper()'.decode("utf-8", errors="surrogateescape")
+        byte_column = b'f(); /* caf\xe9 */ helper()'.index(b"helper") + 1
+        self.assertEqual(compare.char_index("a.go", text, byte_column), text.index("helper"))
 
 
 class FunctionAroundTests(unittest.TestCase):

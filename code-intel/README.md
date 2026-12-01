@@ -75,7 +75,8 @@ The service never falls back to a name search.
 The service's own ServiceAccount is bound to `system:auth-delegator` (create TokenReviews and
 SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) and 5 s
 (refusal), keyed by a hash of token, verb and repository, so a revoked token can work for up to
-30 s. An unreachable API server refuses the request (503); outages are not cached.
+30 s. An unreachable API server, or a TokenReview that reports an error instead of a verdict,
+refuses the request (503); outages are not cached.
 
 ## The sandbox
 
@@ -143,7 +144,16 @@ split a name into extra javac arguments in the `@argfile`).
 - **No eviction.** Old heads are never deleted from the index volume.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
-  killing the worker then stays failed.
+  killing the worker then stays failed. One repository may hold at most a quarter of the index
+  queue. Beyond 64 Go modules and Cargo workspaces, the rest are recorded as failed units.
+- **Shared object stores.** A checkout with `objects/info/alternates` is refused, but the
+  commit need not be on a ref (pull request heads fetched by id are not). A checkout whose
+  object store holds another repository's commits some other way (a worktree of a shared
+  mirror, a fetch from another remote) could be asked to index such a commit under its own name.
+- **A stray `.js` file** anywhere outside the skipped directories adds a whole-repository
+  TypeScript unit (`--infer-tsconfig`), which can spend its 900 s limit on minified bundles.
+- **Memory under churn.** An evicted head stays in memory while a query that already holds it
+  finishes (up to the 2 s deadline), on top of `MaxLoaded` heads and one load.
 - **Rust.** Only the outermost Cargo.toml of a tree is indexed, so crates below a root crate that
   are not workspace members (`fuzz/`, `benches/`) are not.
 

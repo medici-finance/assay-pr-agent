@@ -21,6 +21,8 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -242,7 +244,7 @@ func indexLocal(args []string) error {
 		// stored apart and never replaces (or deletes files of) the full index of the commit.
 		w.only = map[string]bool{}
 		for _, l := range strings.Split(*only, ",") {
-			w.only[l] = true
+			w.only[strings.TrimSpace(l)] = true
 		}
 		if store.toolset, err = filteredToolset(store.toolset, *only); err != nil {
 			return err
@@ -339,12 +341,18 @@ func queryLocal(args []string) error {
 // indexes live apart from the commit's full index.
 func filteredToolset(ts *Toolset, only string) (*Toolset, error) {
 	var tools []Tool
+	var names []string
 	for _, l := range strings.Split(only, ",") {
-		if t, ok := ts.Tool(l); ok {
+		if t, ok := ts.Tool(strings.TrimSpace(l)); ok && !slices.Contains(names, t.Language) {
 			tools = append(tools, t)
+			names = append(names, t.Language)
 		}
 	}
-	return NewToolset(tools, ts.Runtime, "only:"+only)
+	if len(tools) == 0 {
+		return nil, fmt.Errorf("--languages %q names no language of the toolset", only)
+	}
+	sort.Strings(names) // "go,python" and "python, go" are one filtered toolset
+	return NewToolset(tools, ts.Runtime, "only:"+strings.Join(names, ","))
 }
 
 // absolute resolves a path from the environment against the working directory at start.

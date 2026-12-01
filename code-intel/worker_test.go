@@ -269,3 +269,11 @@ func TestRelativeScratchIsResolved(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 }
+
+func TestComplete(t *testing.T) {
+	if !complete(Status{State: StateReady, Indexers: []IndexerRun{{State: "ok"}}}) ||
+		complete(Status{State: StateReady, Indexers: []IndexerRun{{State: "ok"}, {State: "timeout"}}}) ||
+		complete(Status{State: StateFailed}) {
+		t.Fatal("complete")
+	}
+}

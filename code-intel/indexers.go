@@ -86,7 +86,10 @@ const maxModules = 64
 // Detect lists the units to index in a snapshot: one per language for Python, TypeScript and
 // Java, one per Go module (every go.mod: a nested module is not part of its parent), and one per
 // outermost Cargo.toml (a workspace covers the crates below it).
-func Detect(ctx context.Context, root string, available func(string) bool) ([]Unit, error) {
+func Detect(ctx context.Context, root string, over *[]Unit, available func(string) bool) ([]Unit, error) {
+	if over == nil {
+		over = new([]Unit)
+	}
 	found := map[string]bool{}
 	var goMods, cargo []string
 	walked := 0
@@ -129,12 +132,15 @@ func Detect(ctx context.Context, root string, available func(string) bool) ([]Un
 			units = append(units, Unit{lang, "."})
 		}
 	}
+	// Beyond maxModules Go modules and Cargo workspaces, the rest are listed in over (the worker
+	// records them as failed) rather than failing every language of the head.
 	modules := 0
 	accept := func(u Unit) error {
 		if modules++; modules > maxModules {
-			return fmt.Errorf("%w: more than %d Go modules or Cargo workspaces", errSnapshotLimit, maxModules)
+			*over = append(*over, u)
+		} else {
+			units = append(units, u)
 		}
-		units = append(units, u)
 		return ctx.Err()
 	}
 	if available("go") {
@@ -152,7 +158,17 @@ func Detect(ctx context.Context, root string, available func(string) bool) ([]Un
 		sort.Slice(cargo, func(i, j int) bool {
 			return strings.ReplaceAll(cargo[i], "/", "\x00") < strings.ReplaceAll(cargo[j], "/", "\x00")
 		})
+		// The root workspace covers everything; it is taken first whatever sorts before ".".
 		last := ""
+		for _, d := range cargo {
+			if d == "." {
+				last = "."
+				if err := accept(Unit{"rust", "."}); err != nil {
+					return nil, err
+				}
+				break
+			}
+		}
 		for _, d := range cargo {
 			if last != "" && (last == "." || strings.HasPrefix(d, last+"/")) {
 				continue
@@ -289,6 +305,10 @@ func plan(u Unit, t Tools, lim Limits, repo, sha, src, work, out string) ([]step
 		}
 		if err := os.WriteFile(argfile, []byte(strings.Join(quoted, "\n")), 0o640); err != nil {
 			return nil, err
+		}
+		if strings.ContainsAny(src+work, " \t") {
+			// javac splits the -Xplugin argument on spaces; no quoting is possible.
+			return nil, errors.New("the scratch path holds a space, which the javac plugin options cannot carry")
 		}
 		target := filepath.Join(work, "targetroot")
 		classes := filepath.Join(work, "classes")

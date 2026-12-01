@@ -248,8 +248,8 @@ func (s *Store) Status(repo, sha string) (Status, error) {
 
 var errQueueFull = errors.New("the index queue is full")
 
-// Enqueue adds a request unless one is already waiting. It refuses beyond max waiting requests.
-func (s *Store) Enqueue(repo, sha string, max int, now time.Time) error {
+// Enqueue adds a request unless one is already waiting. It refuses beyond limit waiting requests, or a quarter of limit for one repository.
+func (s *Store) Enqueue(repo, sha string, limit int, now time.Time) error {
 	path := s.queuePath(repo, sha)
 	if _, err := os.Stat(path); err == nil {
 		return nil
@@ -258,13 +258,18 @@ func (s *Store) Enqueue(repo, sha string, max int, now time.Time) error {
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	waiting := 0
+	waiting, mine := 0, 0
 	for _, e := range entries {
 		if filepath.Ext(e.Name()) == ".json" {
 			waiting++
+			if strings.HasPrefix(e.Name(), repoID(repo)+"-") {
+				mine++
+			}
 		}
 	}
-	if waiting >= max {
+	// One repository may hold a quarter of the queue, so a caller allowed one repository
+	// cannot fill it for the others.
+	if perRepo := max(1, limit/4); waiting >= limit || mine >= perRepo {
 		return errQueueFull
 	}
 	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC()})
@@ -328,7 +333,7 @@ func (s *Store) requeue(path string) {
 		os.Remove(path)
 		return
 	}
-	// Dropped only when this toolset has indexed the head, or already has an entry for it.
+	// Dropped only when this toolset has indexed (or failed) the head, or already has an entry.
 	// Anything else, a status left by a run that stopped (queued with no entry, failed,
 	// running), is moved: an accepted request is never discarded silently.
 	st, err := s.Status(r.Repo, r.SHA)
@@ -336,7 +341,9 @@ func (s *Store) requeue(path string) {
 		return // left for the next scan
 	}
 	_, queuedErr := os.Stat(s.queuePath(r.Repo, r.SHA))
-	if st.State != StateReady && queuedErr != nil {
+	// Failed under this toolset is an explicit answer too: moving the request would skip the
+	// retry gates (failedRetry, maxAttempts) and overwrite the failure's reason.
+	if st.State != StateReady && st.State != StateFailed && queuedErr != nil {
 		b, _ = json.Marshal(r) // keeps its place: Requested is unchanged
 		if writeAtomic(s.queuePath(r.Repo, r.SHA), b) != nil {
 			return // the old entry stays, so the request is not lost

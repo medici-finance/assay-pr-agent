@@ -15,6 +15,7 @@ import (
 
 // stubKube answers reviews the way the API server would, from fixed fields.
 type stubKube struct {
+	reviewError   string
 	authenticated bool
 	audiences     []string
 	username      string
@@ -37,6 +38,7 @@ func (s *stubKube) Post(_ context.Context, path string, in, out any) error {
 		}
 		o := out.(*tokenReview)
 		o.Status.Authenticated = s.authenticated
+		o.Status.Error = s.reviewError
 		o.Status.Audiences = s.audiences
 		o.Status.User = UserInfo{Username: s.username, UID: "uid-1", Groups: []string{"system:serviceaccounts"},
 			Extra: map[string][]string{"authentication.kubernetes.io/pod-name": {"pr-agent-0"}}}
@@ -176,5 +178,23 @@ func TestInClusterPostsWithTheCurrentToken(t *testing.T) {
 	}
 	if len(seen) != 2 || seen[0] != "Bearer service-1" || seen[1] != "Bearer service-2" {
 		t.Fatalf("tokens sent %v", seen)
+	}
+}
+
+func TestTokenReviewErrorIsAnOutage(t *testing.T) {
+	k := &stubKube{reviewError: "authentication backend unavailable"}
+	a := newAuth(k)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Unavailable {
+		t.Fatalf("got %v, want Unavailable", d)
+	}
+	// Not cached: once the backend recovers, the same token is reviewed again and allowed.
+	k.reviewError, k.authenticated, k.audiences, k.username, k.allowed = "", true, []string{"code-intel"}, reviewer, true
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatalf("got %v after recovery", d)
+	}
+	// A plain "not authenticated" verdict, with no error, is a refusal.
+	k2 := &stubKube{}
+	if d, _ := newAuth(k2).Authorize(context.Background(), "tok", "get", "r"); d != Unauthenticated {
+		t.Fatalf("got %v", d)
 	}
 }

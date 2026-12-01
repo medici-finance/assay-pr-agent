@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
@@ -75,7 +76,8 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	if err != nil {
 		return fail(fmt.Errorf("snapshot: %w", err))
 	}
-	units, err := Detect(ctx, src, func(lang string) bool {
+	var over []Unit
+	units, err := Detect(ctx, src, &over, func(lang string) bool {
 		_, ok := w.store.toolset.Tool(lang)
 		return ok && (w.only == nil || w.only[lang])
 	})
@@ -84,6 +86,11 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	}
 	for _, u := range units {
 		snap.Language = append(snap.Language, u.Language+":"+u.Dir)
+	}
+	for _, u := range over {
+		tool, _ := w.store.toolset.Tool(u.Language)
+		st.Indexers = append(st.Indexers, IndexerRun{Language: u.Language + ":" + u.Dir, Indexer: tool.Name,
+			Version: tool.Version, State: "failed", Error: fmt.Sprintf("over the limit of %d Go modules and Cargo workspaces", maxModules)})
 	}
 	head := w.store.HeadDir(req.Repo, req.SHA)
 	if err := os.MkdirAll(head, 0o750); err != nil {
@@ -285,7 +292,7 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		// A head still marked running was being indexed when the worker died, most likely
 		// killed for memory. Running it again would kill it again and block the queue.
 		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && st.State == StateReady {
-			os.Remove(path) // already indexed: a leftover entry must not rebuild it
+			removeOrWait(ctx, path, poll) // already indexed: a leftover entry must not rebuild it
 			continue
 		}
 		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && (st.State == StateRunning ||
@@ -300,11 +307,11 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 				}
 				continue
 			}
-			os.Remove(path)
+			removeOrWait(ctx, path, poll)
 			continue
 		}
 		st := w.Index(ctx, req)
-		if ctx.Err() != nil {
+		if ctx.Err() != nil && !complete(st) {
 			// Shutting down: the request stays queued and runs again. Its status says queued,
 			// keeping the attempt count, so the next worker neither takes it for a run that
 			// killed the worker nor retries it past maxAttempts.
@@ -366,4 +373,30 @@ func withGoFlag(s *step, from, to string) bool {
 		}
 	}
 	return false
+}
+
+// complete reports whether a run finished whole: ready with every unit indexed. Such a run
+// stands even when a shutdown arrives just after it.
+func complete(st Status) bool {
+	if st.State != StateReady {
+		return false
+	}
+	for _, r := range st.Indexers {
+		if r.State != "ok" {
+			return false
+		}
+	}
+	return true
+}
+
+// removeOrWait removes a queue entry; if it cannot, it waits a poll interval so the loop does
+// not spin on an entry it keeps picking up.
+func removeOrWait(ctx context.Context, path string, poll time.Duration) {
+	if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("queue entry %s: %v", filepath.Base(path), err)
+		select {
+		case <-ctx.Done():
+		case <-time.After(poll):
+		}
+	}
 }

@@ -177,6 +177,13 @@ func (a *KubeAuthorizer) review(ctx context.Context, token, verb, repo string) (
 		return Unavailable, "token review: " + err.Error()
 	}
 	if !tr.Status.Authenticated {
+		if tr.Status.Error != "" {
+			// The authenticator reported an error rather than a verdict: a backend failure as
+			// far as this service can tell. 503, and not cached, so it ends when the backend
+			// recovers. (Some authenticators report a malformed token this way too; such a
+			// caller gets 503s, never access.)
+			return Unavailable, "token review error: " + tr.Status.Error
+		}
 		return Unauthenticated, "token not authenticated"
 	}
 	// The API server returns the audiences the token is valid for among those asked. An
