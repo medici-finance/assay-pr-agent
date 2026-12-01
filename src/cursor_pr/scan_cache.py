@@ -55,9 +55,14 @@ def hadolint_config():
         return b"{}"
     # Nonblocking, so a FIFO cannot stall the review before any scanner timeout applies.
     descriptor = os.open(configured, os.O_RDONLY | os.O_NONBLOCK)
-    with os.fdopen(descriptor, "rb") as stream:
+    try:
         if not stat.S_ISREG(os.fstat(descriptor).st_mode):
             raise OSError("Hadolint configuration is not a regular file")
+        stream = os.fdopen(descriptor, "rb")
+    except BaseException:
+        os.close(descriptor)
+        raise
+    with stream:
         data = stream.read(CONFIG_LIMIT + 1)
     if len(data) > CONFIG_LIMIT:
         raise OSError("Hadolint configuration exceeds size limit")

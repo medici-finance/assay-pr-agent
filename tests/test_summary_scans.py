@@ -811,6 +811,45 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual([(r["rule"], r["change"]) for r in head["findings"]],
                          [("PYSEC-1","also reported on base"),("PYSEC-2","introduced")])
 
+    def test_a_ci_result_on_a_former_symlink_keeps_its_baseline_unavailable(self):
+        (self.root / "link-target").write_text("FROM scratch\n")
+        dockerfile = self.root / DOCKER
+        dockerfile.unlink()
+        dockerfile.symlink_to(self.root / "link-target")
+        subprocess.run(["git","-C",str(self.root),"add","-A"],check=True)
+        subprocess.run(["git","-C",str(self.root),"-c","user.name=Test","-c","user.email=t@example.org",
+                        "commit","-qm","symlink"],check=True)
+        base = subprocess.check_output(["git","-C",str(self.root),"rev-parse","HEAD"],text=True).strip()
+        file = source.File(DOCKER, "@@ -1 +1 @@\n-/link-target\n+FROM ubuntu:latest\n", "modified")
+        # A CI scanner on a real checkout follows the link, so its base findings are unknown.
+        head = scanners.completed("hadolint",DOCKER,"ci",[dict(rule="DL3007",line=1,message="m")])
+        scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,base,self.root,
+                              time.monotonic()+15)
+        self.assertEqual(head["comparison"], "unavailable")
+        self.assertNotIn("change", head["findings"][0])
+
+    def test_a_head_rescan_never_drops_one_of_several_occurrences(self):
+        def lint(line):
+            return dict(rule="DL3008", line=line, message="pin versions")
+        head = scanners.completed("hadolint",DOCKER,"local",[lint(1),lint(3)])
+        again = dict(scanners.completed("hadolint",DOCKER,"local",[lint(1)]), profile="tool2")
+        file = source.File(DOCKER, "@@ -1 +1 @@\n-FROM a\n+FROM b\n", "modified")
+        with patch.object(scanners,"local",side_effect=[again]):
+            scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        self.assertEqual([r["line"] for r in head["findings"]], [1, 3])
+        self.assertEqual(head["comparison"], "unavailable")
+
+    def test_a_directory_hadolint_config_leaks_no_descriptor(self):
+        def descriptors():
+            return len(os.listdir("/dev/fd"))
+        with patch.dict(os.environ, {"REVIEW_HADOLINT_CONFIG": str(self.root)}):
+            before = descriptors()
+            for _ in range(20):
+                with self.assertRaises(OSError):
+                    scanners.scan_cache.hadolint_config()
+            self.assertEqual(descriptors(), before)
+
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
         empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",

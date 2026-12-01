@@ -312,7 +312,8 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and file.previous and tool_for(old_path) != tool:
             # Renamed into this scanner's scope from a path it does not check: nothing was reported before.
             baseline = []
-        elif entry and not entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool:
+        elif (entry and not entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
+              and check["source"] == "local"):
             # A symlink, submodule or directory on base: the local scanners refuse anything but a regular
             # file, so nothing was reported there before.
             baseline = []
@@ -327,8 +328,8 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
                 again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
                 if (again["state"] != "complete" or not again.get("profile")
                         or (expected and again["profile"] != expected)
-                        or not ({(r["rule"], r["message"]) for r in check["findings"]}
-                                <= {(r["rule"], r["message"]) for r in again["findings"]})):
+                        or Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
+                        - Counter((r["rule"], r["message"], r["line"]) for r in again["findings"])):
                     return False
                 check["findings"], check["profile"] = again["findings"], again["profile"]
                 return True
