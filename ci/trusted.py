@@ -51,9 +51,9 @@ META = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
     issueOrPullRequest(number: $number) {
       __typename
-      ... on Issue { %(author)s createdAt lastEditedAt }
+      ... on Issue { %(author)s createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
       ... on PullRequest {
-        %(author)s createdAt lastEditedAt headRefOid headRefName headRepository { nameWithOwner }
+        %(author)s createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName headRepository { nameWithOwner }
       }
     }
   }
@@ -65,7 +65,7 @@ EVENTS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: St
         pageInfo { hasNextPage endCursor }
         nodes {
           __typename
-          ... on RenamedTitleEvent { createdAt }
+          ... on RenamedTitleEvent { createdAt actor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
           ... on ReopenedEvent { createdAt }
           %(more)s
         }
@@ -75,6 +75,7 @@ EVENTS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: St
 }"""
 PULL_EVENTS = """... on HeadRefForcePushedEvent { createdAt afterCommit { oid } }
           ... on BaseRefChangedEvent { createdAt }
+          ... on AutomaticBaseChangeSucceededEvent { createdAt }
           ... on HeadRefDeletedEvent { createdAt }
           ... on HeadRefRestoredEvent { createdAt }"""
 CONNECTION = """query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
@@ -171,7 +172,8 @@ def meta(owner, name, number):
 def events(owner, name, number, pull):
     field = "pullRequest" if pull else "issue"
     types = "RENAMED_TITLE_EVENT, REOPENED_EVENT" + (
-        ", HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT"
+        ", HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT,"
+        " HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT"
         if pull else "")
     query = EVENTS % {"field": field, "types": types, "more": PULL_EVENTS if pull else ""}
     return rows(["api", "graphql", "--paginate", "-f", f"query={query}", "-f", f"owner={owner}",
@@ -212,6 +214,24 @@ def admits(row, ids, after):
     return ADMIT.fullmatch((row.get("body") or "").strip())
 
 
+def edited_by_others(node, timeline, ids):
+    """Whether someone not on the list last edited the body, or renamed the title. Anyone with write
+    access can do either, so the text is no longer only what the trusted author wrote."""
+    if node.get("lastEditedAt") is not None and account_id(node.get("editor")) not in ids:
+        return True
+    return any(e.get("__typename") == "RenamedTitleEvent" and account_id(e.get("actor")) not in ids
+               for e in timeline)
+
+
+def why_not(author, ids, own):
+    login = author.get("login") or "a deleted account"
+    if account_id(author) not in ids:
+        return f"the author {login} is not trusted"
+    if not own:
+        return f"the author {login} is trusted, but the branch is in someone else's fork"
+    return f"the author {login} is trusted, but someone not on the list edited its text"
+
+
 def at(head):
     return "" if head is None else f"; act only on head {head}"
 
@@ -237,9 +257,9 @@ def item(entries, address):
     # someone else's fork can be pushed to by its owner, so it needs an admission like any other item.
     source = (node.get("headRepository") or {}).get("nameWithOwner") or ""
     own = not pull or source.lower() == repo.lower() or source.split("/")[0].lower() == login.lower()
-    if account_id(author) in ids and own:
-        return True, f"{address}: the {kind} author {login} is trusted{at(head)}"
     timeline = events(owner, name, number, pull)
+    if account_id(author) in ids and own and not edited_by_others(node, timeline, ids):
+        return True, f"{address}: the {kind} author {login} is trusted{at(head)}"
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
     changed = max(instant(value) for value in changes if value is not None)
     field = "pullRequest" if pull else "issue"
@@ -248,8 +268,8 @@ def item(entries, address):
     if not pull:
         if any(command[1] is None for _, command in commands):
             return True, f"{address}: a trusted person admitted the issue by {login} after its last change"
-        return False, (f"{address}: the issue author {login} is not trusted and no trusted person "
-                       "has posted /admit since its last change")
+        return False, (f"{address}: {why_not(author, ids, own=True)} and no trusted person has posted /admit "
+                       "since its last change")
     if any(command[1] == head for _, command in commands):
         return True, f"{address}: a trusted person admitted the pull request by {login} at its head{at(head)}"
     for row in reviews(owner, name, number):
@@ -267,8 +287,8 @@ def item(entries, address):
     if commands:
         return False, (f"{address}: /admit after the last change names another commit than the head {head}; "
                        f"the pull request by {login} is not admitted")
-    return False, (f"{address}: the pull request author {login} is not trusted and no trusted person "
-                   "has posted /admit since its last change")
+    return False, (f"{address}: {why_not(author, ids, own)} and no trusted person has posted /admit "
+                   "since its last change")
 
 
 def forced_head_at_any(timeline, head, times):

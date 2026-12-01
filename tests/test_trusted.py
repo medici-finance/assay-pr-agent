@@ -139,7 +139,10 @@ class TrustedListTests(unittest.TestCase):
                 # Only a newline ends a line: a form feed or U+2028 stays inside the value, which is malformed.
                 ("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\u2028github.com:b:2\n", frozenset()),
                 ("OTHER=x\fREVIEW_TRUSTED_SUBMITTERS=github.com:a:1\n", None),
-                ("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\r\n", {1})):
+                ("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\r\n", {1}),
+                ("REVIEW_TRUSTED_SUBMITTERS+=github.com:a:1\n", frozenset()),
+                ("REVIEW_TRUSTED_SUBMITTERS.=github.com:a:1\n", frozenset()),
+                ("REVIEW_TRUSTED_SUBMITTERS_NOTE=x\n", None)):
             with self.subTest(text=text), patch("cursor_pr.trusted._reported", {"last": None}), \
                     self.assertLogs("cursor_pr.trusted", "ERROR") if expected == frozenset() else contextlib.nullcontext():
                 path.write_text(text)
@@ -373,18 +376,40 @@ class TrustedScriptTests(unittest.TestCase):
         code, output = self.item()
         self.assertEqual(code, 0, output)
         self.assertIn(f"is trusted; act only on head {HEAD}", output)
-        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.calls), 2)  # the item and its events, nothing of its code
         self.assertEqual(self.calls[0][:5], ["gh", "api", "--hostname", "github.com", "graphql"])
         # Owner and name are strings even when they look like numbers or booleans to gh -F.
         self.assertEqual(self.calls[0][self.calls[0].index("owner=acme") - 1], "-f")
         self.assertEqual(self.calls[0][self.calls[0].index("name=api") - 1], "-f")
         self.assertIn("number=5", self.calls[0])
 
+    def test_a_trusted_authors_item_edited_by_someone_off_the_list_needs_an_admission(self):
+        for meta, events, code in (
+                (dict(lastEditedAt="2026-11-02T00:00:00Z", editor=dict(databaseId=100)), [], 0),
+                (dict(lastEditedAt="2026-11-02T00:00:00Z", editor=dict(databaseId=7)), [], 1),
+                (dict(lastEditedAt="2026-11-02T00:00:00Z", editor=None), [], 1),
+                (dict(), [dict(__typename="RenamedTitleEvent", createdAt="2026-11-02T00:00:00Z",
+                               actor=dict(databaseId=100))], 0),
+                (dict(), [dict(__typename="RenamedTitleEvent", createdAt="2026-11-02T00:00:00Z",
+                               actor=dict(databaseId=7))], 1)):
+            with self.subTest(meta=meta, events=events):
+                self.pull(author=100, **meta)
+                self.answers["events"] = events
+                code_, output = self.item()
+                self.assertEqual(code_, code, output)
+                if code:
+                    self.assertIn("someone not on the list edited its text", output)
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        self.assertEqual(self.item()[0], 0)
+
     def test_a_trusted_authors_pull_request_from_someone_elses_fork_needs_an_admission(self):
         for source, code in (("stranger/api", 0), ("Stranger/api", 0), ("acme/api", 0), ("someone/api", 1), (None, 1)):
             with self.subTest(source=source):
                 self.pull(author=100, headRepository=source and dict(nameWithOwner=source))
-                self.assertEqual(self.item()[0], code)
+                code_, output = self.item()
+                self.assertEqual(code_, code)
+                if code:
+                    self.assertIn("is trusted, but the branch is in someone else's fork", output)
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
         self.assertEqual(self.item()[0], 0)
 
@@ -419,6 +444,19 @@ class TrustedScriptTests(unittest.TestCase):
         # The admission is the first of more than a hundred later comments.
         self.answers["comments"] = [self.comment(self.LATE)] + [self.comment(self.LATE, "noise", account=7)] * 150
         self.assertEqual(self.item()[0], 0)
+        events_query = " ".join(next(call for call in self.calls if "timelineItems" in " ".join(call)))
+        for kind in ("RENAMED_TITLE_EVENT", "REOPENED_EVENT"):
+            self.assertIn(kind, events_query)
+        self.pull()
+        self.calls = []
+        self.item()
+        events_query = " ".join(next(call for call in self.calls if "timelineItems" in " ".join(call)))
+        for kind in ("HEAD_REF_FORCE_PUSHED_EVENT", "BASE_REF_CHANGED_EVENT", "AUTOMATIC_BASE_CHANGE_SUCCEEDED_EVENT",
+                     "HEAD_REF_DELETED_EVENT", "HEAD_REF_RESTORED_EVENT", "RENAMED_TITLE_EVENT", "REOPENED_EVENT"):
+            self.assertIn(kind, events_query)
+        self.issue()
+        self.calls = []
+        self.item()
         for marker in ("comments(first", "timelineItems"):
             call = next(call for call in self.calls if marker in " ".join(call))
             self.assertIn("--paginate", call)
@@ -504,6 +542,7 @@ class TrustedScriptTests(unittest.TestCase):
                        dict(events=[dict(__typename="HeadRefForcePushedEvent", createdAt=later,
                                          afterCommit=dict(oid=HEAD))]),
                        dict(events=[dict(__typename="BaseRefChangedEvent", createdAt=later)]),
+                       dict(events=[dict(__typename="AutomaticBaseChangeSucceededEvent", createdAt=later)]),
                        dict(events=[dict(__typename="HeadRefDeletedEvent", createdAt=later)]),
                        dict(events=[dict(__typename="HeadRefRestoredEvent", createdAt=later)])):
             with self.subTest(change=change):
