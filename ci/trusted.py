@@ -331,6 +331,11 @@ def decide(entries, address):
                    "since its last change"), node
 
 
+# What must not change between the first read of an item and the read after its admission evidence.
+SNAPSHOT = ("__typename", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "headRepository",
+            "author")
+
+
 def digest(title, body):
     """The digest of an item's text: sha256 of the UTF-8 JSON array [title, body], compact."""
     text = json.dumps([title or "", body or ""], ensure_ascii=False, separators=(",", ":"))
@@ -340,10 +345,17 @@ def digest(title, body):
 def item(entries, address, expect_head=None, expect_digest=None):
     """decide(), bound to the snapshot it judged: the head and the digest of the title and body."""
     allowed, why, node = decide(entries, address)
-    head = node.get("headRefOid") if node.get("__typename") == "PullRequest" else None
-    text = digest(node.get("title"), node.get("body"))
     if not allowed:
         return False, why
+    # The item, its events, comments and reviews are separate reads. An edit or push between the
+    # first and an admission read after it would pass for the text first read, so the item is read
+    # again and must be the same: the snapshot judged is the snapshot reported.
+    match = ITEM.fullmatch(address)
+    again = meta(match[1], match[2], int(match[3]))
+    if any(again.get(key) != node.get(key) for key in SNAPSHOT):
+        raise Undecided(f"{address} changed while it was being checked; read it again")
+    head = node.get("headRefOid") if node.get("__typename") == "PullRequest" else None
+    text = digest(node.get("title"), node.get("body"))
     if expect_head is not None and expect_head != head:
         return False, f"{address}: the head is not {expect_head}, which you read; read the item again"
     if expect_digest is not None and expect_digest != text:

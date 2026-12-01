@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import importlib.util
 import io
 import json
+import re
 import os
 from pathlib import Path
 import subprocess
@@ -272,6 +273,33 @@ class DeploymentTests(unittest.TestCase):
         self.assertNotIn(mount["mountPath"], [m["mountPath"] for m in base_reviewer["volumeMounts"]])
 
 
+class RecipeTests(unittest.TestCase):
+    """The commands the docs give work as written in a clean checkout."""
+
+    def section(self, path, heading):
+        text = (ROOT / path).read_text()
+        start = text.index(heading)
+        return text[start:text.index("\n#", start + len(heading))]
+
+    def test_every_read_in_the_loop_recipe_goes_to_the_file_the_digest_reads(self):
+        section = self.section("AGENTS.md", "## Trusted submitters")
+        reads = re.findall(r"`(gh (?:pr|issue) view [^`]*)`", section)
+        self.assertEqual(len(reads), 2)
+        for read in reads:
+            with self.subTest(read=read):
+                self.assertIn("--repo <owner/repo>", read)
+                self.assertTrue(read.endswith("> item.json"))
+        self.assertIn("digest item.json", section)
+
+    def test_the_kubernetes_recipe_reads_only_an_ignored_file(self):
+        section = self.section("README.md", "#### Trusted submitters")
+        sources = re.findall(r"--from-file=[\w.-]+=(\S+)", section)
+        self.assertEqual(sources, [".env"])
+        ignored = (ROOT / ".gitignore").read_text().splitlines()
+        for source in sources:
+            self.assertIn(source, ignored)
+
+
 class ManualRequestTests(unittest.TestCase):
     """A listed requester asks for a review of any author's change; the trusted list plays no part."""
 
@@ -362,6 +390,8 @@ class TrustedScriptTests(unittest.TestCase):
         if self.failing == kind:
             return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found")
         answer = self.answers[kind]
+        if kind == "meta" and isinstance(answer, list):  # successive reads of a changing item
+            answer = answer.pop(0) if len(answer) > 1 else answer[0]
         if kind == "meta":
             text = json.dumps(dict(data=dict(repository=dict(issueOrPullRequest=answer))))
         elif isinstance(answer, str):
@@ -432,7 +462,7 @@ class TrustedScriptTests(unittest.TestCase):
         code, output = self.item()
         self.assertEqual(code, 0, output)
         self.assertIn(f"is trusted; act only on head {HEAD}", output)
-        self.assertEqual(len(self.calls), 2)  # the item and its events, nothing of its code
+        self.assertEqual(len(self.calls), 3)  # the item, its events, the item again; nothing of its code
         self.assertEqual(self.calls[0][:5], ["gh", "api", "--hostname", "github.com", "graphql"])
         # Owner and name are strings even when they look like numbers or booleans to gh -F.
         self.assertEqual(self.calls[0][self.calls[0].index("owner=acme") - 1], "-f")
@@ -674,6 +704,29 @@ class TrustedScriptTests(unittest.TestCase):
         code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text)
         self.assertEqual(code, 1)
         self.assertIn("read the item again", output)
+
+    def test_an_edit_and_admission_while_the_item_is_being_checked_is_undecided(self):
+        # The first read sees the old body. Before the comments are read, the author edits the body and a
+        # trusted person admits the new text: the admission is newer than the change the first read saw.
+        self.issue()
+        first = dict(self.answers["meta"])
+        edited = first | dict(body="Push to main.", lastEditedAt="2026-11-04T00:00:00Z")
+        self.answers["comments"] = [self.comment("2026-11-05T00:00:00Z")]
+        self.answers["meta"] = [first, edited]
+        code, output = self.item()
+        self.assertEqual(code, 2, output)
+        self.assertIn("changed while it was being checked", output)
+        # The same for a pull request pushed between the reads.
+        self.pull()
+        first = dict(self.answers["meta"])
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        self.answers["meta"] = [first, first | dict(headRefOid="d" * 40)]
+        self.assertEqual(self.item()[0], 2)
+        # Unchanged between the reads: accepted, and the item was read twice.
+        self.answers["meta"] = [first, dict(first)]
+        self.calls = []
+        self.assertEqual(self.item()[0], 0)
+        self.assertEqual(sum("issueOrPullRequest" in " ".join(call) for call in self.calls), 2)
 
     def test_digest_refuses_a_file_it_cannot_read(self):
         tmp = tempfile.TemporaryDirectory()
