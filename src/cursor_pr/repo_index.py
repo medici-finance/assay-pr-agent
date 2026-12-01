@@ -285,10 +285,12 @@ def partial_clone(args, env, deadline=None):
         return True
     if extension.returncode != 1:
         raise ReviewError("Git configuration unavailable")
-    found = git("-z", "--name-only", "--get-regexp", r"^remote\..*\.promisor$")
+    found = git("-z", "--name-only", "--get-regexp", r"^remote\..*\.(promisor|partialclonefilter)$")
     if found.returncode not in (0, 1):
         raise ReviewError("Git configuration unavailable")
     for name in set(filter(None, found.stdout.split(b"\0"))):
+        if name.endswith(b".partialclonefilter"):
+            return True  # Git makes a remote with a partial-clone filter a promisor too
         # Every entry, not only the last: Git registers a promisor if any of them is true.
         values = git("--type=bool", "--get-all", os.fsdecode(name))
         if values.returncode == 0 and b"true" in values.stdout.split():
@@ -586,7 +588,9 @@ def reconcile(cache_dir, configured, deadline=None):
                     released += drop_owners(db, "checkout=? AND seq<=?", (checkout, cutoff))
                 db.execute("DELETE FROM orphans WHERE checkout=?", (checkout,))
         if not drain(db, deadline):
-            raise IndexLimit("the rest is released by the next run")
+            stopped = IndexLimit("the rest is released by the next run")
+            stopped.released = released  # committed already: still worth reporting
+            raise stopped
     return released
 
 
@@ -751,6 +755,8 @@ def main():
         try:
             released = reconcile(options.cache_dir, repos, None if end is None else end + RESERVE_SECONDS)
         except IndexLimit as error:  # the next daily run releases them
+            if getattr(error, "released", 0):
+                print(f"released the snapshots of {error.released} checkouts no longer scheduled")
             print(f"index cleanup deferred ({error})")
             return int(failed)
         except (OSError, sqlite3.Error) as error:

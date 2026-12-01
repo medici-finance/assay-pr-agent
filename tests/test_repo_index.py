@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import re
 import sqlite3
 import sys
 import subprocess
@@ -461,8 +462,8 @@ class RepositoryIndexTest(unittest.TestCase):
                     plans += [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + statement)]
         self.assertTrue(any("postings" in plan for plan in plans))
         # The queues (`expired`, `dead_blobs`) are read one row at a time; the large tables never scanned.
-        self.assertFalse([plan for plan in plans if plan.startswith("SCAN") and
-                          plan.split()[1] in ("postings", "blobs", "files")])
+        # SQLite before 3.36 writes `SCAN TABLE postings`.
+        self.assertFalse([plan for plan in plans if re.match(r"SCAN (TABLE )?(postings|blobs|files)\b", plan)])
 
     def test_explicit_base_runs_keep_the_scheduled_snapshot(self):
         daily = self.commit(**{"a.py": "def payable(): pass\n"})
@@ -1081,3 +1082,31 @@ class RepositoryIndexTest(unittest.TestCase):
         index.build(self.repo, head, self.cache)
         self.assertEqual(index.lookup(self.cache, head, ["payable", "CONSTANT"]),
                          [("a.py", 1, "definition"), ("a.py", 2, "definition")])
+
+    def test_a_partial_clone_filter_makes_a_promisor(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        self.git("config", "remote.origin.partialclonefilter", "blob:none")
+        self.assertTrue(index.partial_clone(args, env))
+
+    def test_a_cleanup_stopped_by_time_still_reports_what_it_released(self):
+        other = self.second_repository()
+        self.commit_in(other, **{f"m{n}.py": f"def refundable_{n}(): pass\n" for n in range(3)})
+        index.build(other, "HEAD", self.cache, scheduled=True)
+        projects = self.repo.parent / "projects.json"
+        projects.write_text(json.dumps({"projects": []}))
+        argv = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache), "--time-limit", "100"]
+        now, clock = index.time.monotonic(), [0]
+        real = index.drop_owners
+
+        def slow(*args):
+            dropped = real(*args)
+            clock[0] += 1000  # the release is committed; the time is then spent
+            return dropped
+
+        with patch.object(sys, "argv", argv), patch.object(index, "RESERVE_SECONDS", 0), \
+                patch.object(index, "drop_owners", slow), patch.object(index.time, "monotonic", lambda: now + clock[0]), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(index.main(), 0)
+        self.assertIn("released the snapshots of 1 checkouts", out.getvalue())
+        self.assertIn("index cleanup deferred", out.getvalue())
