@@ -88,23 +88,30 @@ class AutomaticReviewTests(unittest.TestCase):
             self.assertTrue(source.eligible_automatic_context(self.project, 3, self.detail()))
             self.assertFalse(source.eligible_automatic_context(unlisted, 3, self.detail()))
         gitlab = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api"))
+        # An explicit contributors list is narrowed by the entries of its own host only.
+        self_hosted = project_from(self.row | dict(provider="gitlab", url="https://gitlab.example.com:8443/acme/api"))
         cases = [
-            ("github:alice:7", self.project, True),
-            ("github:bob:8", self.project, False),         # listed contributor, not trusted
-            ("gitlab:alice:7", self.project, False),       # trusted on the other forge only
-            ("github:alice:7", gitlab, False),
-            ("gitlab:alice:7", gitlab, True),
-            ("github:alice:7,github:bob:8", unlisted, True),
-            ("github:bob:8", unlisted, False),
-            ("github:alice:7,broken", self.project, False),  # a malformed list trusts nobody
+            ("github.com:alice:7", self.project, True),
+            ("github.com:bob:8", self.project, False),         # listed contributor, not trusted
+            ("gitlab.com:alice:7", self.project, False),       # trusted on the other forge only
+            ("github.com:alice:7", gitlab, False),
+            ("gitlab.com:alice:7", gitlab, True),
+            ("github.com:alice:7,github.com:bob:8", unlisted, True),
+            ("github.com:bob:8", unlisted, False),
+            ("github.com:alice:7,broken", self.project, False),  # a malformed list trusts nobody
+            ("github:alice:7", self.project, False),  # a forge name, not a host: the list is refused
+            # The same ID on another GitLab host is another account.
+            ("gitlab.example.com:alice:7", gitlab, False),
+            ("gitlab.example.com:alice:7", self_hosted, True),
+            ("gitlab.com:alice:7", self_hosted, False),
             ("", self.project, False),
         ]
         for value, project, eligible in cases:
             with self.subTest(value=value, provider=project.provider), \
-                    patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": value}), patch("cursor_pr.trusted._reported", set()):
-                with self.assertLogs("cursor_pr.trusted", "ERROR") if value in ("", "github:alice:7,broken") else nullcontext():
+                    patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": value}), patch("cursor_pr.trusted._reported", {"last": None}):
+                with self.assertLogs("cursor_pr.trusted", "ERROR") if value in ("", "github.com:alice:7,broken", "github:alice:7") else nullcontext():
                     self.assertIs(bool(source.eligible_automatic_context(project, 3, self.detail(project))), eligible)
-        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github:alice:7"}):
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github.com:alice:7"}):
             self.assertEqual(project_from(self.row | {"auto_review": dict(
                 mode="on-push", contributors=[7, 8], target_branches=["main"])}).auto_review.contributors, {7, 8})
             with self.assertRaisesRegex(ValueError, "contributors"):
@@ -116,7 +123,7 @@ class AutomaticReviewTests(unittest.TestCase):
     def test_an_unlisted_project_reviews_a_trusted_author_through_the_child(self):
         project = project_from(self.row | {"auto_review": dict(mode="once-when-ready", target_branches=["main"])})
         base, first, _ = self.history()
-        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github:alice:7"}):
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "github.com:alice:7"}):
             self.discover(first, project=project)
             detail = self.detail(project, headSha=first, baseSha=base, changedFiles=0)
             output, failure = self.cli_dispatch(detail, detail, project)

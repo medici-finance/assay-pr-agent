@@ -1,15 +1,20 @@
 """The operator's local list of trusted submitters, which automatic reviews and agent loops check.
 
-REVIEW_TRUSTED_SUBMITTERS is a comma-separated list of provider:login:numeric-id entries, for
-example ``github:octocat:583231,gitlab:jdoe:12``. The numeric ID is what is checked; the login is
-for people reading the list and for tools that only know a login. The process environment wins;
+REVIEW_TRUSTED_SUBMITTERS is a comma-separated list of host:login:numeric-id entries, for example
+``github.com:octocat:583231,gitlab.example.com:jdoe:12``. An account ID means something only on its
+own forge host, so an entry applies only to projects on that host. The numeric ID is what is
+checked; the login is for people reading the list and for tools that only know a login. The
+process environment wins;
 otherwise the variable is read from the file named by REVIEW_TRUSTED_FILE (an absolute path), or
 from the .env file at the root of a source checkout. The list is operator-side: it is never part
 of the repository tree.
 
 An absent list leaves behaviour as it was. A list that is configured but cannot be used (an
 unreadable file, a malformed entry) trusts nobody: a failure can only narrow what automation does,
-never widen it. The problem is logged once, without the entries.
+never widen it. The problem is logged once each time it appears, without the entries.
+
+The list is read again on every check, so an edit to the file, or a mounted Secret that Kubernetes
+updates, takes effect at the next poll without a restart.
 
 Only the standard library is used, so ci/trusted.py can load this module without the package's
 dependencies.
@@ -19,21 +24,24 @@ import logging
 import os
 from pathlib import Path
 import re
+from urllib.parse import urlsplit
 
 NAME = "REVIEW_TRUSTED_SUBMITTERS"
 FILE = "REVIEW_TRUSTED_FILE"
-PROVIDERS = ("github", "gitlab")
 # The .env of a source checkout: src/cursor_pr/trusted.py -> the repository root. An installed
 # package has no such file beside it, and the current directory, which may be a reviewed checkout,
 # is never read.
 DEFAULT_FILE = Path(__file__).resolve().parents[2] / ".env"
-ENTRY = re.compile(r"(github|gitlab):([A-Za-z0-9][A-Za-z0-9._-]{0,254}):([1-9][0-9]{0,18})")
+# A DNS name with at least one dot, so a bare forge name from an older list cannot pass for a host.
+HOST = r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?"
+ENTRY = re.compile(rf"({HOST}):([A-Za-z0-9][A-Za-z0-9._-]{{0,254}}):([1-9][0-9]{{0,18}})")
 ASSIGNMENT = re.compile(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*=(.*)")
 # A .env larger than this is not a list someone keeps by hand.
 MAX_FILE_BYTES = 1 << 20
 
 log = logging.getLogger(__name__)
-_reported = set()
+# The problem last logged, so it is logged once while it lasts and again if it comes back.
+_reported = {"last": None}
 
 
 class TrustError(ValueError):
@@ -42,7 +50,7 @@ class TrustError(ValueError):
 
 @dataclass(frozen=True)
 class Submitter:
-    provider: str
+    host: str
     login: str
     id: int
 
@@ -52,12 +60,14 @@ def parse(value):
     entries = []
     for position, item in enumerate(value.split(","), 1):
         item = item.strip()
+        if item.split(":", 1)[0] in ("github", "gitlab"):
+            raise TrustError(f"{NAME} entry {position} names a forge, not its host: "
+                             "write host:login:numeric-id, such as github.com:login:123")
         match = ENTRY.fullmatch(item)
         if not match or not int(match[3]) < 2**63:
-            raise TrustError(f"{NAME} entry {position} is not provider:login:numeric-id "
-                             f"with provider {' or '.join(PROVIDERS)}")
+            raise TrustError(f"{NAME} entry {position} is not host:login:numeric-id with a lowercase host")
         entries.append(Submitter(match[1], match[2], int(match[3])))
-    ids = [(entry.provider, entry.id) for entry in entries]
+    ids = [(entry.host, entry.id) for entry in entries]
     if len(set(ids)) != len(ids):
         raise TrustError(f"{NAME} lists one account more than once")
     return frozenset(entries)
@@ -131,28 +141,33 @@ def submitters(environ=None):
     """The trusted submitters, or None when no list is configured. A list that cannot be used is
     logged once and trusts nobody."""
     try:
-        return load(environ)
+        entries = load(environ)
     except TrustError as err:
         message = f"{err}; nobody is trusted for automatic reviews until it is fixed"
-        if message not in _reported:
-            _reported.add(message)
+        if _reported["last"] != message:
+            _reported["last"] = message
             log.error("%s", message)
         return frozenset()
+    if _reported["last"] is not None:
+        _reported["last"] = None
+        log.warning("%s can be used again", NAME)
+    return entries
 
 
-def ids(provider, environ=None):
-    """The trusted numeric account IDs of one forge, or None when no list is configured."""
+def ids(host, environ=None):
+    """The trusted numeric account IDs on one forge host, or None when no list is configured."""
     entries = submitters(environ)
-    return None if entries is None else frozenset(e.id for e in entries if e.provider == provider)
+    host = (host or "").lower()
+    return None if entries is None else frozenset(e.id for e in entries if host and e.host == host)
 
 
 def automatic_contributors(project, environ=None):
     """The authors whose changes this project reviews automatically.
 
     The project's own contributors list, narrowed to the trusted list when one is configured. A
-    project that lists no contributors takes the trusted list of its forge; with neither, nobody."""
+    project that lists no contributors takes the trusted list of its forge host; with neither, nobody."""
     listed = project.auto_review.contributors
-    trusted = ids(project.provider, environ)
+    trusted = ids(urlsplit(project.url).hostname, environ)
     if trusted is None:
         return listed or frozenset()
     return trusted if listed is None else listed & trusted

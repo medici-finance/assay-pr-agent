@@ -42,73 +42,106 @@ class TrustedListTests(unittest.TestCase):
         default = patch("cursor_pr.trusted.DEFAULT_FILE", self.dir / ".env")
         default.start()
         self.addCleanup(default.stop)
-        reported = patch("cursor_pr.trusted._reported", set())
+        reported = patch("cursor_pr.trusted._reported", {"last": None})
         reported.start()
         self.addCleanup(reported.stop)
 
     def test_entries_are_parsed_strictly_and_errors_never_quote_them(self):
-        self.assertEqual(trusted.parse(" github:octo-cat:583231 , gitlab:j.doe_2:12"), {
-            trusted.Submitter("github", "octo-cat", 583231), trusted.Submitter("gitlab", "j.doe_2", 12)})
-        for value in ("github:secret-login", "bitbucket:secret-login:1", "github:secret-login:0",
-                      "github:secret-login:-1", "github:secret-login:12x", "github::1", "github:secret-login:1,",
-                      "github:secret login:1", f"github:secret-login:{2**63}", "github:secret-login:1;gitlab:a:2"):
+        self.assertEqual(trusted.parse(" github.com:octo-cat:583231 , gitlab.example.com:j.doe_2:12"), {
+            trusted.Submitter("github.com", "octo-cat", 583231), trusted.Submitter("gitlab.example.com", "j.doe_2", 12)})
+        for value in ("github.com:secret-login", "github.com:secret-login:0", "github.com:secret-login:-1",
+                      "github.com:secret-login:12x", "github.com::1", "github.com:secret-login:1,",
+                      "github.com:secret login:1", f"github.com:secret-login:{2**63}", "localhost:secret-login:1",
+                      "github.com:secret-login:1;gitlab.com:a:2", "GitHub.com:secret-login:1",
+                      "github.com:8443:secret-login:1", "-github.com:secret-login:1"):
             with self.subTest(value=value), self.assertRaises(trusted.TrustError) as caught:
                 trusted.parse(value)
             self.assertNotIn("secret", str(caught.exception))
+        # The format before hosts named the forge: refused, with what to write instead.
+        for value in ("github:secret-login:1", "gitlab.com:a:2,gitlab:secret-login:1"):
+            with self.subTest(value=value), self.assertRaisesRegex(trusted.TrustError, "names a forge, not its host"):
+                trusted.parse(value)
         with self.assertRaisesRegex(trusted.TrustError, "more than once"):
-            trusted.parse("github:a:1,github:b:1")
-        # The same number on the two forges is two accounts.
-        self.assertEqual(len(trusted.parse("github:a:1,gitlab:a:1")), 2)
+            trusted.parse("github.com:a:1,github.com:b:1")
+        # The same number on two hosts is two accounts.
+        self.assertEqual(len(trusted.parse("gitlab.com:a:1,gitlab.example.com:a:1")), 2)
+
+    def test_an_entry_applies_only_on_its_own_host(self):
+        with patch.dict(os.environ, {trusted.NAME: "gitlab.com:a:1,gitlab.example.com:b:2,github.com:c:3"}):
+            self.assertEqual(trusted.ids("gitlab.com"), {1})
+            self.assertEqual(trusted.ids("gitlab.example.com"), {2})
+            self.assertEqual(trusted.ids("GitHub.com"), {3})
+            self.assertEqual(trusted.ids("ghe.example.com"), frozenset())
+            self.assertEqual(trusted.ids(None), frozenset())
+
+    def test_a_changed_file_takes_effect_at_the_next_check(self):
+        # A Kubernetes Secret mounted as a file is updated in place; no restart is needed.
+        named = self.dir / "trusted.env"
+        named.write_text("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1,github.com:b:2\n")
+        with patch.dict(os.environ, {trusted.FILE: str(named)}):
+            self.assertEqual(trusted.ids("github.com"), {1, 2})
+            named.write_text("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\n")
+            self.assertEqual(trusted.ids("github.com"), {1})
+            # A file that breaks is logged; once fixed, that is logged too, and a second break again.
+            with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+                named.write_text("REVIEW_TRUSTED_SUBMITTERS=broken\n")
+                self.assertEqual(trusted.ids("github.com"), frozenset())
+                self.assertEqual(trusted.ids("github.com"), frozenset())
+                named.write_text("REVIEW_TRUSTED_SUBMITTERS=github.com:b:2\n")
+                self.assertEqual(trusted.ids("github.com"), {2})
+                named.unlink()
+                self.assertEqual(trusted.ids("github.com"), frozenset())
+            self.assertEqual([line.split(":", 1)[0] for line in logs.output], ["ERROR", "WARNING", "ERROR"])
 
     def test_no_list_keeps_the_old_behaviour_and_a_broken_one_trusts_nobody(self):
         self.assertIsNone(trusted.submitters())
-        self.assertIsNone(trusted.ids("github"))
-        for value in ("", " ", "github:a:1,nonsense"):
+        self.assertIsNone(trusted.ids("github.com"))
+        for value in ("", " ", "github.com:a:1,nonsense"):
             with self.subTest(value=value), patch.dict(os.environ, {trusted.NAME: value}), \
-                    patch("cursor_pr.trusted._reported", set()), self.assertLogs("cursor_pr.trusted", "ERROR") as logs:
-                self.assertEqual(trusted.ids("github"), frozenset())
-                self.assertEqual(trusted.ids("github"), frozenset())
+                    patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR") as logs:
+                self.assertEqual(trusted.ids("github.com"), frozenset())
+                self.assertEqual(trusted.ids("github.com"), frozenset())
             # One line, once, naming the problem and not the entries.
             self.assertEqual(len(logs.output), 1)
             self.assertIn("nobody is trusted", logs.output[0])
-            self.assertNotIn("github:a:1", logs.output[0])
+            self.assertNotIn("github.com:a:1", logs.output[0])
 
     def test_the_environment_wins_over_the_file(self):
-        (self.dir / ".env").write_text("OTHER=1\nREVIEW_TRUSTED_SUBMITTERS=github:file:1\n")
-        self.assertEqual(trusted.ids("github"), {1})
-        with patch.dict(os.environ, {trusted.NAME: "github:env:2"}):
-            self.assertEqual(trusted.ids("github"), {2})
+        (self.dir / ".env").write_text("OTHER=1\nREVIEW_TRUSTED_SUBMITTERS=github.com:file:1\n")
+        self.assertEqual(trusted.ids("github.com"), {1})
+        with patch.dict(os.environ, {trusted.NAME: "github.com:env:2"}):
+            self.assertEqual(trusted.ids("github.com"), {2})
 
     def test_the_dotenv_file_is_read_strictly_for_its_own_line_only(self):
         path = self.dir / ".env"
         for text, expected in (
-                ("# a comment\nexport REVIEW_TRUSTED_SUBMITTERS='github:a:1,gitlab:b:2'\nOTHER=x y $z\n", {1}),
-                ('REVIEW_TRUSTED_SUBMITTERS = "github:a:1"\n', {1}),
-                ("OTHER=1\n# REVIEW_TRUSTED_SUBMITTERS=github:a:1\n", None),
-                ("REVIEW_TRUSTED_SUBMITTERS=github:a:1\nREVIEW_TRUSTED_SUBMITTERS=github:b:2\n", frozenset()),
-                ("REVIEW_TRUSTED_SUBMITTERS='github:a:1\n", frozenset()),
-                ("REVIEW_TRUSTED_SUBMITTERS=github:a:1 # trailing comment\n", frozenset()),
+                ("# a comment\nexport REVIEW_TRUSTED_SUBMITTERS='github.com:a:1,gitlab.com:b:2'\nOTHER=x y $z\n", {1}),
+                ('REVIEW_TRUSTED_SUBMITTERS = "github.com:a:1"\n', {1}),
+                ("OTHER=1\n# REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\n", None),
+                ("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\nREVIEW_TRUSTED_SUBMITTERS=github.com:b:2\n", frozenset()),
+                ("REVIEW_TRUSTED_SUBMITTERS='github.com:a:1\n", frozenset()),
+                ("REVIEW_TRUSTED_SUBMITTERS=github.com:a:1 # trailing comment\n", frozenset()),
                 ("REVIEW_TRUSTED_SUBMITTERS=$LIST\n", frozenset()),
                 ("REVIEW_TRUSTED_SUBMITTERS\n", frozenset()),
-                ("\ufeffREVIEW_TRUSTED_SUBMITTERS=github:a:1\n", {1}),
-                ("REVIEW_TRUSTED_SUBMITTERS: github:a:1\n", frozenset()),
-                ("export\tREVIEW_TRUSTED_SUBMITTERS github:a:1\n", frozenset()),
+                ("\ufeffREVIEW_TRUSTED_SUBMITTERS=github.com:a:1\n", {1}),
+                ("REVIEW_TRUSTED_SUBMITTERS: github.com:a:1\n", frozenset()),
+                ("export\tREVIEW_TRUSTED_SUBMITTERS github.com:a:1\n", frozenset()),
                 # Another variable whose name or value contains this one's is not this one.
-                ("OLD_REVIEW_TRUSTED_SUBMITTERS=github:a:1\nNOTE=see REVIEW_TRUSTED_SUBMITTERS\n", None),
+                ("OLD_REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\nNOTE=see REVIEW_TRUSTED_SUBMITTERS\n", None),
                 ("REVIEW_TRUSTED_SUBMITTERS=\n", frozenset())):
-            with self.subTest(text=text), patch("cursor_pr.trusted._reported", set()), \
+            with self.subTest(text=text), patch("cursor_pr.trusted._reported", {"last": None}), \
                     self.assertLogs("cursor_pr.trusted", "ERROR") if expected == frozenset() else contextlib.nullcontext():
                 path.write_text(text)
-                self.assertEqual(trusted.ids("github"), expected)
-        path.write_bytes(b"REVIEW_TRUSTED_SUBMITTERS=github:a:1\n\xff\n")
+                self.assertEqual(trusted.ids("github.com"), expected)
+        path.write_bytes(b"REVIEW_TRUSTED_SUBMITTERS=github.com:a:1\n\xff\n")
         with self.assertLogs("cursor_pr.trusted", "ERROR"):
-            self.assertEqual(trusted.ids("github"), frozenset())
+            self.assertEqual(trusted.ids("github.com"), frozenset())
 
     def test_a_named_file_must_be_absolute_present_and_readable(self):
         named = self.dir / "trusted.env"
-        named.write_text("REVIEW_TRUSTED_SUBMITTERS=github:a:5\n")
+        named.write_text("REVIEW_TRUSTED_SUBMITTERS=github.com:a:5\n")
         with patch.dict(os.environ, {trusted.FILE: str(named)}):
-            self.assertEqual(trusted.ids("github"), {5})
+            self.assertEqual(trusted.ids("github.com"), {5})
         for value, problem in (("trusted.env", "absolute"), (str(self.dir / "missing.env"), "does not exist"),
                                (str(self.dir), "cannot be read")):
             with self.subTest(value=value), patch.dict(os.environ, {trusted.FILE: value}), \
@@ -120,7 +153,7 @@ class TrustedListTests(unittest.TestCase):
     def test_the_current_directory_is_never_read(self):
         # The poller runs review children inside a checkout of the reviewed change.
         (self.dir / "checkout").mkdir()
-        (self.dir / "checkout" / ".env").write_text("REVIEW_TRUSTED_SUBMITTERS=github:intruder:66\n")
+        (self.dir / "checkout" / ".env").write_text("REVIEW_TRUSTED_SUBMITTERS=github.com:intruder:66\n")
         cwd = os.getcwd()
         os.chdir(self.dir / "checkout")
         self.addCleanup(os.chdir, cwd)
@@ -148,15 +181,22 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn(trusted.NAME, reviewer["environment"])
         self.assertIsNone(reviewer["environment"][trusted.NAME])
 
-    def test_kubernetes_reads_the_variable_from_an_optional_secret(self):
+    def test_kubernetes_reads_the_list_from_a_mounted_secret_file(self):
         import yaml
         documents = [d for d in yaml.safe_load_all((ROOT / "k8s" / "pr-agent.yaml").read_text()) if d]
-        containers = [c for d in documents if d.get("kind") in ("Deployment", "StatefulSet")
-                      for c in d["spec"]["template"]["spec"]["containers"]]
-        reviewer = next(c for c in containers if c["name"] == "reviewer")
-        entry = next(e for e in reviewer["env"] if e["name"] == trusted.NAME)
-        self.assertEqual(entry, {"name": trusted.NAME, "valueFrom": {"secretKeyRef": {
-            "name": "pr-agent-trusted", "key": "submitters", "optional": True}}})
+        pod = next(d["spec"]["template"]["spec"] for d in documents if d.get("kind") in ("Deployment", "StatefulSet")
+                   and any(c["name"] == "reviewer" for c in d["spec"]["template"]["spec"]["containers"]))
+        reviewer = next(c for c in pod["containers"] if c["name"] == "reviewer")
+        # A file, not an environment variable: Kubernetes updates a mounted Secret in place, and the
+        # list is read at every check, so a removal takes effect without a rollout.
+        self.assertNotIn(trusted.NAME, [e["name"] for e in reviewer["env"]])
+        path = next(e["value"] for e in reviewer["env"] if e["name"] == trusted.FILE)
+        mount = next(m for m in reviewer["volumeMounts"] if path.startswith(m["mountPath"] + "/"))
+        self.assertTrue(mount["readOnly"])
+        self.assertNotIn("subPath", mount)  # a subPath mount is never updated
+        volume = next(v for v in pod["volumes"] if v["name"] == mount["name"])
+        self.assertEqual(volume["secret"]["secretName"], "pr-agent-trusted")
+        self.assertEqual(path, mount["mountPath"] + "/trusted.env")
 
 
 class ManualRequestTests(unittest.TestCase):
@@ -187,7 +227,7 @@ class ManualRequestTests(unittest.TestCase):
             return change
 
         reviews = []
-        with patch.dict(os.environ, {trusted.NAME: "github:bob:8"}), \
+        with patch.dict(os.environ, {trusted.NAME: "github.com:bob:8"}), \
                 patch("cursor_pr.discovery.run_forge", side_effect=forge), \
                 patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
                 patch("cursor_pr.poll.post_comment"):
@@ -213,139 +253,218 @@ class ManualRequestTests(unittest.TestCase):
 
 
 class TrustedScriptTests(unittest.TestCase):
+    """ci/trusted.py with gh stubbed: every fact comes from GitHub's metadata, never the item's code."""
+
+    LATE = "2026-11-03T10:00:00Z"
+
     def setUp(self):
         self.script = load_script()
-        self.env = patch.dict(os.environ, {trusted.NAME: "github:Maintainer:100,gitlab:other:200"})
+        self.env = patch.dict(os.environ, {trusted.NAME: "github.com:Maintainer:100,gitlab.example.com:other:200"})
         self.env.start()
         self.addCleanup(self.env.stop)
+        self.calls = []
+        self.failing = None
+        self.answers = dict(user="100\n", comments=[], reviews=[], events=[], runs=[], suites=[])
+        self.pull()
 
-    def run_script(self, *args, answer=None, returncode=0, stderr=""):
-        calls = []
+    def pull(self, author=7, **changes):
+        self.answers["meta"] = dict(__typename="PullRequest", author=dict(__typename="User", login="stranger",
+                                    databaseId=author), createdAt="2026-11-01T10:00:00Z", lastEditedAt=None,
+                                    headRefOid=HEAD, headRefName="feature",
+                                    headRepository=dict(nameWithOwner="stranger/api")) | changes
 
-        def gh(argv, **options):
-            calls.append(argv)
-            return subprocess.CompletedProcess(argv, returncode, answer if isinstance(answer, str) else json.dumps(answer),
-                                               stderr)
+    def issue(self, **changes):
+        self.answers["meta"] = dict(__typename="Issue", author=dict(__typename="User", login="stranger",
+                                    databaseId=7), createdAt="2026-11-01T10:00:00Z",
+                                    lastEditedAt="2026-11-02T10:00:00Z") | changes
 
-        out, err = io.StringIO(), io.StringIO()
-        with patch.object(self.script.subprocess, "run", side_effect=gh), \
-                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+    def gh(self, argv, **options):
+        self.calls.append(argv)
+        joined = " ".join(argv)
+        kind = ("user" if argv[2].startswith("users/") else "comments" if "/comments" in joined
+                else "reviews" if "/reviews" in joined else "runs" if "actions/runs" in joined
+                else "suites" if "check-suites" in joined else "events" if "--paginate" in argv else "meta")
+        if self.failing == kind:
+            return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found")
+        answer = self.answers[kind]
+        if kind == "meta":
+            text = json.dumps(dict(data=dict(repository=dict(issueOrPullRequest=answer))))
+        elif isinstance(answer, str):
+            text = answer
+        else:
+            text = "".join(json.dumps(row) + "\n" for row in answer)
+        return subprocess.CompletedProcess(argv, 0, text, "")
+
+    def run_script(self, *args):
+        out = io.StringIO()
+        with patch.object(self.script.subprocess, "run", side_effect=self.gh), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             code = self.script.main(["trusted.py", *args])
-        return code, out.getvalue() + err.getvalue(), calls
+        return code, out.getvalue()
+
+    def item(self):
+        return self.run_script("item", "acme/api#5")
+
+    @staticmethod
+    def comment(at, body="/admit", account=100, kind="User"):
+        return dict(id=account, type=kind, at=at, body=body)
 
     def test_check_answers_by_id_and_looks_a_github_login_up(self):
-        for account, code in (("github:id:100", 0), ("github:id:200", 1), ("gitlab:id:200", 0), ("gitlab:id:100", 1)):
+        for account, code in (("github.com:id:100", 0), ("github.com:id:200", 1), ("gitlab.example.com:id:200", 0),
+                              ("gitlab.com:id:200", 1), ("gitlab.example.com:id:100", 1)):
             with self.subTest(account=account):
-                result, _, calls = self.run_script("check", account)
-                self.assertEqual(result, code)
-                self.assertEqual(calls, [])
-        # A login is resolved to the ID it belongs to now: a login that changed hands is not trusted.
-        # A bare value is a login even when it is all digits: a login can equal a trusted account's ID.
+                self.calls = []
+                self.assertEqual(self.run_script("check", account)[0], code)
+                self.assertEqual(self.calls, [])
+        # A login is resolved to the ID it belongs to now, even one made of digits.
         for login, answer, code in (("Maintainer", "100\n", 0), ("Maintainer", "555\n", 1), ("100", "555\n", 1)):
             with self.subTest(login=login, answer=answer):
-                result, _, calls = self.run_script("check", f"github:{login}", answer=answer)
-                self.assertEqual(result, code)
-                self.assertEqual(calls, [["gh", "api", f"users/{login}", "--jq", ".id"]])
-        for answer, returncode in (("", 1), ("not a number\n", 0)):
-            with self.subTest(answer=answer):
-                self.assertEqual(self.run_script("check", "github:maintainer", answer=answer, returncode=returncode)[0], 2)
+                self.calls, self.answers["user"] = [], answer
+                self.assertEqual(self.run_script("check", f"github.com:{login}")[0], code)
+                self.assertEqual(self.calls, [["gh", "api", f"users/{login}", "--jq", ".id"]])
+        self.answers["user"] = "not a number\n"
+        self.assertEqual(self.run_script("check", "github.com:maintainer")[0], 2)
+        self.failing = "user"
+        self.assertEqual(self.run_script("check", "github.com:maintainer")[0], 2)
 
     def test_the_script_refuses_anything_else(self):
-        for argv in (["check"], ["check", "github:a", "extra"], ["check", "--provider=github"], ["--help"],
-                     ["verify", "github:a"], ["check", "bitbucket:a"], ["check", "gitlab:other"], ["item", "acme/api"],
-                     ["check", "github:a/../b"], ["check", "github:id:0"], ["check", "github:id:x"]):
+        for argv in (["check"], ["check", "github.com:a", "extra"], ["check", "--provider=github"], ["--help"],
+                     ["verify", "github.com:a"], ["check", "github:a"], ["check", "gitlab.example.com:other"],
+                     ["item", "acme/api"], ["check", "github.com:a/../b"], ["check", "github.com:id:0"],
+                     ["check", "github.com:id:x"]):
             with self.subTest(argv=argv):
-                code, _, calls = self.run_script(*argv)
-                self.assertEqual(code, 2)
-                self.assertEqual(calls, [])
+                self.calls = []
+                self.assertEqual(self.run_script(*argv)[0], 2)
+                self.assertEqual(self.calls, [])
 
     def test_a_missing_or_broken_list_is_a_configuration_error(self):
-        with patch.dict(os.environ, {trusted.NAME: "github:a"}):
-            code, output, _ = self.run_script("check", "github:a")
+        with patch.dict(os.environ, {trusted.NAME: "github:a:1"}):
+            code, output = self.run_script("check", "github.com:id:1")
         self.assertEqual(code, 2)
-        self.assertNotIn("github:a ", output)
+        self.assertIn("names a forge, not its host", output)
         with patch.dict(os.environ), patch("cursor_pr.trusted.DEFAULT_FILE", Path("/nonexistent/.env")):
             del os.environ[trusted.NAME]
-            code, output, _ = self.run_script("check", "github:a")
+            code, output = self.run_script("check", "github.com:id:1")
         self.assertEqual(code, 2)
         self.assertIn("no trusted list is configured", output)
 
-    def pull(self, comments=(), *, author=7, **changes):
-        node = dict(__typename="PullRequest", author=dict(login="stranger", databaseId=author),
-                    createdAt="2026-11-01T10:00:00Z", lastEditedAt=None, headRefOid=HEAD,
-                    renamed=dict(nodes=[]), pushed=dict(nodes=[]),
-                    commits=dict(nodes=[dict(commit=dict(oid=HEAD))]),
-                    comments=dict(nodes=list(comments)))
-        return dict(data=dict(repository=dict(issueOrPullRequest=node | changes)))
-
-    @staticmethod
-    def comment(at, body="Admitted.", account=100, kind="User"):
-        return dict(author=dict(__typename=kind, login="maintainer", databaseId=account), createdAt=at, body=body)
-
-    def test_item_accepts_a_trusted_author_and_never_reads_the_code(self):
-        code, output, calls = self.run_script("item", "acme/api#5", answer=self.pull(author=100))
+    def test_a_trusted_author_is_accepted_at_the_head_and_the_code_is_never_read(self):
+        self.pull(author=100)
+        code, output = self.item()
         self.assertEqual(code, 0, output)
         self.assertIn(f"is trusted; act only on head {HEAD}", output)
-        self.assertEqual(len(calls), 1)
-        self.assertNotIn("committedDate", calls[0][4])
-        self.assertEqual(calls[0][:3], ["gh", "api", "graphql"])
-        self.assertIn("number=5", calls[0])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(self.calls[0][:3], ["gh", "api", "graphql"])
         # Owner and name are strings even when they look like numbers or booleans to gh -F.
-        self.assertEqual(calls[0][calls[0].index("owner=acme") - 1], "-f")
-        self.assertEqual(calls[0][calls[0].index("name=api") - 1], "-f")
+        self.assertEqual(self.calls[0][self.calls[0].index("owner=acme") - 1], "-f")
+        self.assertEqual(self.calls[0][self.calls[0].index("name=api") - 1], "-f")
+        self.assertIn("number=5", self.calls[0])
 
-    def test_a_pull_request_is_admitted_by_a_later_trusted_comment_naming_its_head(self):
-        late = "2026-11-03T10:00:00Z"
-        cases = (
-            ([], 1, "no trusted account"),
-            ([self.comment(late, f"ok to run at {HEAD}")], 0, "admitted"),
-            # A short prefix can be matched by a new commit made for the purpose.
-            ([self.comment(late, f"ok {HEAD[:7]}")], 1, "does not name the full head commit"),
-            ([self.comment(late, f"ok {HEAD}0")], 1, "does not name the full head commit"),
-            # Commit dates are set by the committer, so a time alone does not bind the admission to the code.
-            ([self.comment(late)], 1, "does not name the full head commit"),
-            ([self.comment(late, f"ok {HEAD}", account=7)], 1, "no trusted account"),
-            ([self.comment(late, f"ok {HEAD}", account=200)], 1, "no trusted account"),  # GitLab ID
-            ([self.comment("2026-11-01T09:30:00Z", f"ok {HEAD}")], 1, "no trusted account"),
-            ([dict(author=None, createdAt=late, body=HEAD)], 1, "no trusted account"),
-            # A trusted bot quoting the commit, such as a review or CI report, admits nothing.
-            ([self.comment(late, f"Review of {HEAD}", kind="Bot")], 1, "no trusted account"),
-        )
-        for comments, code, reason in cases:
+    def test_only_an_exact_admit_from_a_trusted_person_after_the_last_change_admits_an_issue(self):
+        self.issue()
+        for comments, code in (
+                ([], 1),
+                ([self.comment(self.LATE)], 0),
+                ([self.comment(self.LATE, "  /admit\n")], 0),
+                ([self.comment(self.LATE, "Thanks, this looks fine")], 1),   # any other comment
+                ([self.comment(self.LATE, "/admit please")], 1),
+                ([self.comment(self.LATE, "> /admit")], 1),
+                ([self.comment(self.LATE, account=7)], 1),                 # the author
+                ([self.comment(self.LATE, account=200)], 1),               # an ID trusted on another host
+                ([self.comment(self.LATE, kind="Bot")], 1),
+                ([self.comment("2026-11-02T09:00:00Z")], 1)):              # before the body edit
             with self.subTest(comments=comments):
-                result, output, _ = self.run_script("item", "acme/api#5", answer=self.pull(comments=comments))
-                self.assertEqual(result, code, output)
+                self.answers["comments"] = comments
+                code_, output = self.item()
+                self.assertEqual(code_, code, output)
+                self.assertEqual(len(output.strip().splitlines()), 1)
+        self.answers["comments"] = [self.comment(self.LATE)]
+        self.answers["events"] = [dict(__typename="RenamedTitleEvent", createdAt="2026-11-04T00:00:00Z")]
+        self.assertEqual(self.item()[0], 1)
+
+    def test_every_page_of_comments_is_read(self):
+        self.issue()
+        # The admission is the first of more than a hundred later comments.
+        self.answers["comments"] = [self.comment(self.LATE)] + [self.comment(self.LATE, "noise", account=7)] * 150
+        self.assertEqual(self.item()[0], 0)
+        comments = next(call for call in self.calls if any("/comments" in arg for arg in call))
+        self.assertIn("--paginate", comments)
+        events = next(call for call in self.calls if "graphql" in call and "--paginate" in call)
+        self.assertIn("$endCursor", next(arg for arg in events if arg.startswith("query=")))
+
+    def test_an_admit_naming_the_full_head_admits_that_head_only(self):
+        for body, code in ((f"/admit {HEAD}", 0), (f"/admit {HEAD[:7]}", 1), (f"/admit {'d' * 40}", 1)):
+            with self.subTest(body=body):
+                self.answers["comments"] = [self.comment(self.LATE, body)]
+                code_, output = self.item()
+                self.assertEqual(code_, code, output)
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        self.assertIn(f"act only on head {HEAD}", self.item()[1])
+
+    def test_an_admit_review_binds_to_the_commit_github_recorded_for_it(self):
+        for commit, code in ((HEAD, 0), ("d" * 40, 1)):
+            with self.subTest(commit=commit):
+                self.answers["reviews"] = [self.comment(self.LATE) | dict(commit=commit)]
+                self.assertEqual(self.item()[0], code)
+        self.answers["reviews"] = [self.comment(self.LATE, "LGTM") | dict(commit=HEAD)]
+        self.assertEqual(self.item()[0], 1)
+
+    def test_a_plain_admit_binds_to_the_head_github_recorded_before_it(self):
+        self.answers["comments"] = [self.comment(self.LATE)]
+        run = dict(event="pull_request", branch="feature", repository="stranger/api", at="2026-11-02T10:00:00Z")
+        cases = (
+            # No record of the head before the comment: refused, with how to bind one.
+            (dict(), 1, f"Post `/admit {HEAD}`"),
+            (dict(runs=[run]), 0, "while this was its head"),
+            (dict(suites=[dict(at="2026-11-02T10:00:00Z", pulls=[5])]), 0, "while this was its head"),
+            # A record made after the comment: the commit was pushed after the admission.
+            (dict(runs=[run | dict(at="2026-11-04T00:00:00Z")]), 1, "no record"),
+            # Records of the commit on another branch, repository or pull request do not count.
+            (dict(runs=[run | dict(branch="other")]), 1, "no record"),
+            (dict(runs=[run | dict(repository="someone/api")]), 1, "no record"),
+            (dict(runs=[run | dict(event="push")]), 1, "no record"),
+            (dict(suites=[dict(at="2026-11-02T10:00:00Z", pulls=[6])]), 1, "no record"),
+            (dict(suites=[dict(at="2026-11-02T10:00:00Z", pulls=[])]), 1, "no record"),
+            # A force-push before the comment that left this head binds it.
+            (dict(events=[dict(__typename="HeadRefForcePushedEvent", createdAt="2026-11-02T00:00:00Z",
+                               afterCommit=dict(oid=HEAD))]), 0, "while this was its head"),
+            # A record from before a force-push to another commit: the head was pushed again after the admission.
+            (dict(runs=[run], events=[dict(__typename="HeadRefForcePushedEvent", createdAt="2026-11-02T12:00:00Z",
+                                           afterCommit=dict(oid="d" * 40))]), 1, "no record"),
+        )
+        for answers, code, reason in cases:
+            with self.subTest(answers=answers):
+                self.answers.update(dict(runs=[], suites=[], events=[]) | answers)
+                code_, output = self.item()
+                self.assertEqual(code_, code, output)
                 self.assertIn(reason, output)
                 self.assertEqual(len(output.strip().splitlines()), 1)
-        # A head commit dated in the future, by mistake or on purpose, does not keep the admission out.
-        future = self.pull([self.comment(late, f"ok {HEAD}")], commits=dict(nodes=[dict(commit=dict(
-            oid=HEAD, committedDate="2099-01-01T00:00:00Z", authoredDate="2099-01-01T00:00:00Z"))]))
-        self.assertEqual(self.run_script("item", "acme/api#5", answer=future)[0], 0)
-        result, output, _ = self.run_script("item", "acme/api#5", answer=self.pull([self.comment(late, f"ok {HEAD}")]))
-        self.assertIn(f"act only on head {HEAD}", output)
-        admitted = [self.comment(late, f"ok {HEAD}")]
-        for later in (dict(lastEditedAt="2026-11-04T00:00:00Z"),
-                      dict(renamed=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")])),
-                      dict(pushed=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")])),
-                      dict(retargeted=dict(nodes=[dict(createdAt="2026-11-04T00:00:00Z")]))):
-            with self.subTest(later=later):
-                self.assertEqual(self.run_script("item", "acme/api#5", answer=self.pull(admitted, **later))[0], 1)
 
-    def test_an_issue_is_admitted_by_a_trusted_comment_after_its_last_edit(self):
-        issue = dict(__typename="Issue", author=dict(login="stranger", databaseId=7),
-                     createdAt="2026-11-01T10:00:00Z", lastEditedAt="2026-11-02T10:00:00Z",
-                     renamed=dict(nodes=[]), comments=dict(nodes=[self.comment("2026-11-03T10:00:00Z")]))
-        answer = dict(data=dict(repository=dict(issueOrPullRequest=issue)))
-        self.assertEqual(self.run_script("item", "acme/api#5", answer=answer)[0], 0)
-        issue["lastEditedAt"] = "2026-11-04T10:00:00Z"
-        self.assertEqual(self.run_script("item", "acme/api#5", answer=answer)[0], 1)
+    def test_a_later_change_lapses_the_admission(self):
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        self.assertEqual(self.item()[0], 0)
+        later = "2026-11-04T00:00:00Z"
+        for change in (dict(meta=dict(lastEditedAt=later)),
+                       dict(events=[dict(__typename="RenamedTitleEvent", createdAt=later)]),
+                       dict(events=[dict(__typename="HeadRefForcePushedEvent", createdAt=later,
+                                         afterCommit=dict(oid=HEAD))]),
+                       dict(events=[dict(__typename="BaseRefChangedEvent", createdAt=later)])):
+            with self.subTest(change=change):
+                self.pull(**change.get("meta", {}))
+                self.answers["events"] = change.get("events", [])
+                self.assertEqual(self.item()[0], 1)
 
     def test_an_item_that_cannot_be_read_is_undecided(self):
-        for answer, returncode in ((None, 1), ({"data": {"repository": {"issueOrPullRequest": None}}}, 0),
-                                   ({"errors": []}, 0), (self.pull(headRefOid="d" * 39), 0), (self.pull(headRefOid=None), 0)):
-            with self.subTest(answer=answer):
-                self.assertEqual(self.run_script("item", "acme/api#5", answer=answer, returncode=returncode,
-                                                 stderr="gh: Not Found")[0], 2)
+        self.answers["comments"] = [self.comment(self.LATE)]
+        for failing in ("meta", "events", "comments", "reviews", "runs", "suites"):
+            with self.subTest(failing=failing):
+                self.failing = failing
+                self.assertEqual(self.item()[0], 2)
+        self.failing = None
+        for meta in (None, dict(__typename="PullRequest", headRefOid="d" * 39)):
+            with self.subTest(meta=meta):
+                self.answers["meta"] = meta
+                self.assertEqual(self.item()[0], 2)
 
 
 if __name__ == "__main__":
