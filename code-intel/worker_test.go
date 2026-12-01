@@ -249,3 +249,23 @@ func TestLeftoverEntryDoesNotRebuildAReadyHead(t *testing.T) {
 		t.Fatalf("a ready head was rebuilt: %+v", st)
 	}
 }
+
+func TestRelativeScratchIsResolved(t *testing.T) {
+	repo, sha := gitRepo(t)
+	dir := t.TempDir()
+	t.Chdir(dir)
+	os.Mkdir("scratch", 0o750)
+	t.Setenv("CODE_INTEL_SCRATCH", "scratch")
+	w, err := newWorker(testStore(t), Repos{repoName: {Name: repoName, Checkout: repo}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(w.scratch) {
+		t.Fatalf("scratch %q", w.scratch)
+	}
+	w.tools = Tools{ScipPython: stubTool(t, "ok")}
+	w.logf = t.Logf
+	if st := w.Index(context.Background(), Request{Repo: repoName, SHA: sha}); st.State != StateReady {
+		t.Fatalf("%+v", st)
+	}
+}

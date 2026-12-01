@@ -317,7 +317,7 @@ func (s *Store) next(rescanned bool) (Request, string, bool) {
 }
 
 // requeue moves a request another toolset queued to this toolset's queue, unless this toolset
-// already has a status for that head, and removes the old entry.
+// has already indexed that head, and removes the old entry.
 func (s *Store) requeue(path string) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -328,9 +328,15 @@ func (s *Store) requeue(path string) {
 		os.Remove(path)
 		return
 	}
-	_, statusErr := os.Stat(filepath.Join(s.HeadDir(r.Repo, r.SHA), "status.json"))
+	// Dropped only when this toolset has indexed the head, or already has an entry for it.
+	// Anything else, a status left by a run that stopped (queued with no entry, failed,
+	// running), is moved: an accepted request is never discarded silently.
+	st, err := s.Status(r.Repo, r.SHA)
+	if err != nil {
+		return // left for the next scan
+	}
 	_, queuedErr := os.Stat(s.queuePath(r.Repo, r.SHA))
-	if statusErr != nil && queuedErr != nil {
+	if st.State != StateReady && queuedErr != nil {
 		b, _ = json.Marshal(r) // keeps its place: Requested is unchanged
 		if writeAtomic(s.queuePath(r.Repo, r.SHA), b) != nil {
 			return // the old entry stays, so the request is not lost

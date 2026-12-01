@@ -86,12 +86,16 @@ const maxModules = 64
 // Detect lists the units to index in a snapshot: one per language for Python, TypeScript and
 // Java, one per Go module (every go.mod: a nested module is not part of its parent), and one per
 // outermost Cargo.toml (a workspace covers the crates below it).
-func Detect(root string, available func(string) bool) ([]Unit, error) {
+func Detect(ctx context.Context, root string, available func(string) bool) ([]Unit, error) {
 	found := map[string]bool{}
 	var goMods, cargo []string
+	walked := 0
 	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if walked++; walked%1024 == 0 && ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if d.IsDir() {
 			if skipped(root, p, d.Name()) || p != root && d.Name() == "testdata" {
@@ -125,30 +129,39 @@ func Detect(root string, available func(string) bool) ([]Unit, error) {
 			units = append(units, Unit{lang, "."})
 		}
 	}
+	modules := 0
+	accept := func(u Unit) error {
+		if modules++; modules > maxModules {
+			return fmt.Errorf("%w: more than %d Go modules or Cargo workspaces", errSnapshotLimit, maxModules)
+		}
+		units = append(units, u)
+		return ctx.Err()
+	}
 	if available("go") {
 		sort.Strings(goMods)
 		for _, d := range goMods {
-			units = append(units, Unit{"go", d})
+			if err := accept(Unit{"go", d}); err != nil {
+				return nil, err
+			}
 		}
 	}
 	if available("rust") {
-		sort.Strings(cargo)
-		var outer []string
+		// Sorted with "/" lowest, a directory's descendants follow it directly ("a", "a/b",
+		// "a/c", then "a-b"): one comparison with the last root kept tells whether a candidate is
+		// nested, so many Cargo.toml files cost a sort, not every pair.
+		sort.Slice(cargo, func(i, j int) bool {
+			return strings.ReplaceAll(cargo[i], "/", "\x00") < strings.ReplaceAll(cargo[j], "/", "\x00")
+		})
+		last := ""
 		for _, d := range cargo {
-			nested := false
-			for _, o := range outer {
-				if o == "." || strings.HasPrefix(d, o+"/") {
-					nested = true
-				}
+			if last != "" && (last == "." || strings.HasPrefix(d, last+"/")) {
+				continue
 			}
-			if !nested {
-				outer = append(outer, d)
-				units = append(units, Unit{"rust", d})
+			last = d
+			if err := accept(Unit{"rust", d}); err != nil {
+				return nil, err
 			}
 		}
-	}
-	if len(units) > maxModules+3 {
-		return nil, fmt.Errorf("%w: more than %d Go modules or Cargo workspaces", errSnapshotLimit, maxModules)
 	}
 	return units, nil
 }

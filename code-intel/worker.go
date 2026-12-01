@@ -75,7 +75,7 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	if err != nil {
 		return fail(fmt.Errorf("snapshot: %w", err))
 	}
-	units, err := Detect(src, func(lang string) bool {
+	units, err := Detect(ctx, src, func(lang string) bool {
 		_, ok := w.store.toolset.Tool(lang)
 		return ok && (w.only == nil || w.only[lang])
 	})

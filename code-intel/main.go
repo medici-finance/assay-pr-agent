@@ -20,6 +20,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"syscall"
@@ -103,7 +104,7 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 		store: store, repos: repos, tools: toolsFromEnv(),
 		limits:   Limits{Timeout: timeout, MemoryMB: mem, MaxOutput: MaxIndexBytes, MaxJavaFiles: javaFiles},
 		snapshot: DefaultSnapshotLimits,
-		scratch:  env("CODE_INTEL_SCRATCH", "/scratch"),
+		scratch:  absolute(env("CODE_INTEL_SCRATCH", "/scratch")),
 		total:    total,
 		logf:     log.Printf,
 	}, nil
@@ -231,7 +232,11 @@ func indexLocal(args []string) error {
 	if err != nil {
 		return err
 	}
-	w.scratch = *scratch
+	// Indexers run with the snapshot as their working directory: every path handed to them must
+	// be absolute, so a relative --scratch is resolved now.
+	if w.scratch, err = filepath.Abs(*scratch); err != nil {
+		return err
+	}
 	if *only != "" {
 		// A filtered run is another index: it gets a toolset of just those languages, so it is
 		// stored apart and never replaces (or deletes files of) the full index of the commit.
@@ -340,4 +345,12 @@ func filteredToolset(ts *Toolset, only string) (*Toolset, error) {
 		}
 	}
 	return NewToolset(tools, ts.Runtime, "only:"+only)
+}
+
+// absolute resolves a path from the environment against the working directory at start.
+func absolute(p string) string {
+	if a, err := filepath.Abs(p); err == nil {
+		return a
+	}
+	return p
 }

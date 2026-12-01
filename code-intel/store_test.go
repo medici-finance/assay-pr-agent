@@ -117,3 +117,31 @@ func TestFilteredRunsAreStoredApart(t *testing.T) {
 		t.Fatal("a python-only run would overwrite the full index")
 	}
 }
+
+func TestRollbackKeepsAMovedRequest(t *testing.T) {
+	a := testStore(t)
+	tsB, _ := NewToolset([]Tool{{"python", "scip-python", "0.7.0"}})
+	b := &Store{root: a.root, toolset: tsB}
+	// A accepted the request and shut down mid-run: its status says queued, its entry remains.
+	a.Enqueue(repoName, sha1, 8, time.Now())
+	a.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateQueued, Attempts: 0})
+	// B starts, moves the entry to its own queue, and is rolled back before it runs it.
+	if req, _, ok := b.Next(); !ok || req.SHA != sha1 {
+		t.Fatalf("B: %+v %v", req, ok)
+	}
+	// A again: its stale "queued" status must not make it drop B's entry.
+	req, _, ok := a.Next()
+	if !ok || req.SHA != sha1 {
+		t.Fatalf("A lost the request: %+v %v", req, ok)
+	}
+	if st, _ := a.Status(repoName, sha1); st.State != StateQueued {
+		t.Fatalf("%+v", st)
+	}
+	// A head A already indexed is not moved back.
+	a.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady})
+	os.Remove(a.queuePath(repoName, sha1))
+	b.Enqueue(repoName, sha1, 8, time.Now())
+	if _, _, ok := a.Next(); ok {
+		t.Fatal("a ready head was queued again")
+	}
+}

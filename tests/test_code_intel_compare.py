@@ -43,15 +43,43 @@ class CallTests(unittest.TestCase):
     def setUp(self):
         compare._lines.clear()
         compare._lines[("h", "a.py")] = ["from m import helper", "def f():", "    return helper(1)",
-                                         "def g():", "    use(helper)"]
+                                         "def g():", "    use(helper)", "    x = use(helper) or helper()"]
+        compare._lines[("h", "b.go")] = ['func f() { s := "é"; helper() }']
 
-    def test_only_calls_inside_a_function_count(self):
-        inside = {"enclosing": {"symbol": "f()."}}
-        self.assertTrue(compare.is_call(None, "h", {"path": "a.py", "line": 3, **inside}, "helper"))
-        self.assertFalse(compare.is_call(None, "h", {"path": "a.py", "line": 1}, "helper"))  # the import
-        self.assertFalse(compare.is_call(None, "h", {"path": "a.py", "line": 5, **inside}, "helper"))  # passed as a value
-        self.assertFalse(compare.is_call(None, "h", {"path": "a.py", "line": 9, **inside}, "helper"))
+    def ref(self, path, line, column, inside=True):
+        return {"path": path, "line": line, "column": column, **({"enclosing": {"symbol": "f()."}} if inside else {})}
 
+    def test_only_calls_at_the_occurrence_count(self):
+        self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 3, 12), "helper"))
+        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 1, 15, inside=False), "helper"))  # the import
+        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 5, 9), "helper"))  # passed as a value
+        # Passed as a value, with a call of the same name elsewhere on the line: not a call here.
+        line = compare._lines[("h", "a.py")][5]
+        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 6, line.index("helper") + 1), "helper"))
+        self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 6, line.rindex("helper") + 1), "helper"))
+        self.assertFalse(compare.is_call(None, "h", self.ref("a.py", 9, 1), "helper"))
+
+    def test_column_in_the_indexers_encoding(self):
+        line = compare._lines[("h", "b.go")][0]
+        column = len(line[:line.index("helper")].encode("utf-8")) + 1  # é is two bytes
+        self.assertTrue(compare.is_call(None, "h", self.ref("b.go", 1, column), "helper"))
+        self.assertFalse(compare.is_call(None, "h", self.ref("b.go", 1, line.index("helper") + 1), "helper"))
+
+
+class FunctionAroundTests(unittest.TestCase):
+    def test_python_and_go(self):
+        py = ["import os", "", "def outer(a):", "    if a:", "        return a", "", "x = 1"]
+        self.assertEqual(compare.function_around(py, 5), "outer")
+        self.assertIsNone(compare.function_around(py, 7))
+        go = ["package m", "", "func (r *Reg) handle(id string) *Handle {", "\treturn nil", "}"]
+        self.assertEqual(compare.function_around(go, 4), "handle")
+
+    def test_classes_and_statements_are_not_functions(self):
+        py = ["class Test(unittest.TestCase):", "    x = run(1)"]
+        self.assertIsNone(compare.function_around(py, 2, "t.py"))
+        java = ["class A {", "  public static int helper(int a) {", "    return compute(a);", "  }", "}"]
+        self.assertEqual(compare.function_around(java, 3, "A.java"), "helper")
+        self.assertIsNone(compare.function_around(["    return compute(a);"], 1, "A.java"))
 
 if __name__ == "__main__":
     unittest.main()

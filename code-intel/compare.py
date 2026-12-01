@@ -108,21 +108,74 @@ def locations(result):
 _lines = {}
 
 
-def is_call(checkout, head, result, name):
-    """Whether the reference reads as a call of name, inside a function: `name(` at its column."""
-    if not name or not result.get("enclosing"):
-        return False
-    key = (head, result["path"])
+def head_lines(checkout, head, path):
+    key = (head, path)
     if key not in _lines:
         try:
-            _lines[key] = git(checkout, "show", f"{head}:{result['path']}").split("\n")
+            _lines[key] = git(checkout, "show", f"{head}:{path}").split("\n")
         except subprocess.CalledProcessError:
             _lines[key] = []
-    lines = _lines[key]
+    return _lines[key]
+
+
+def char_index(path, text, column):
+    """Index in text of a one-based column in path's indexer encoding; None past the end."""
+    utf8 = path.endswith(UTF8)
+    units = 0
+    for i, char in enumerate(text):
+        if units == column - 1:
+            return i
+        units += len(char.encode("utf-8")) if utf8 else len(char.encode("utf-16-le")) // 2
+    return len(text) if units == column - 1 else None
+
+
+def is_call(checkout, head, result, name):
+    """Whether the reference is a call of name, inside a function: `name(` at the occurrence's
+    own column, not merely somewhere on its line."""
+    if not name or not result.get("enclosing"):
+        return False
+    lines = head_lines(checkout, head, result["path"])
     if not 1 <= result["line"] <= len(lines):
         return False
     text = lines[result["line"] - 1]
-    return re.search(r"(?<![\w$])" + re.escape(name) + r"\s*\(", text) is not None
+    at = char_index(result["path"], text, result.get("column", 0))
+    return at is not None and re.match(re.escape(name) + r"\s*\(", text[at:]) is not None
+
+
+# A function declaration at the start of a line: edit_evidence's rule for callables, and for
+# Java a method header (modifiers and a return type before the name, a body brace after).
+DECLARATION = re.compile(edit_evidence.MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?"
+                         r"([A-Za-z_]\w{1,80})\s*\(")
+JAVA_METHOD = re.compile(r"^\s*(?:(?:public|protected|private|static|final|abstract|synchronized|native|default)\s+)*"
+                         r"(?:<[^>]{1,80}>\s+)?[\w<>\[\],.?]+\s+([A-Za-z_]\w{1,80})\s*\([^;]*$")
+NOT_A_TYPE = {"return", "new", "throw", "else", "case", "yield", "await", "class", "interface", "enum", "record"}
+
+
+def declared(path, line):
+    if match := DECLARATION.match(line):
+        return match[1]
+    if path.endswith(".java") and (match := JAVA_METHOD.match(line)) and line.split()[0] not in NOT_A_TYPE:
+        return match[1]
+    return None
+
+
+def function_around(lines, number, path=""):
+    """Name of the nearest function declared at or above line number, indented no deeper than
+    it: what the reviewer's own name-based lookup would ask about, independent of SCIP."""
+    if not 1 <= number <= len(lines):
+        return None
+    depth = len(lines[number - 1]) - len(lines[number - 1].lstrip())
+    for i in range(number, max(0, number - 400), -1):
+        line = lines[i - 1]
+        if not line.strip():
+            continue
+        indent = len(line) - len(line.lstrip())
+        name = declared(path, line)
+        if name and (i == number or indent < depth) and name not in SKIP:
+            return name
+        if indent < depth:
+            depth = indent
+    return None
 
 
 def reference_rows(result):
@@ -237,8 +290,17 @@ def compare_merge(args, ci, merge):
             continue
         added = sorted(lines.added)[:20]
         if added:
-            ask({"type": "callers", "path": f.path, "lines": added},
-                *({"kind": "enclosing", "path": f.path, "line": number} for number in added))
+            # The current answer does not depend on SCIP: the function name is read from the
+            # head file, and its caller lookup is recorded whatever SCIP answers.
+            text = head_lines(checkout, head, f.path)
+            name = next((n for number in added if (n := function_around(text, number, f.path))), None)
+            question = {"type": "callers", "path": f.path, "lines": added, "current_function": name}
+            if name:
+                start = time.monotonic()
+                hits = repo_index.lookup(args.cache_dir, head, [name], kinds=("caller",))
+                question["current"] = {"locations": sorted({(p, n) for p, n, _ in hits}),
+                                       "ms": (time.monotonic() - start) * 1000}
+            ask(question, *({"kind": "enclosing", "path": f.path, "line": number} for number in added))
 
     load, answers = ci.query(head, queries)
     timing["scip_load_ms"] = load["load_ms"]
@@ -290,11 +352,6 @@ def compare_merge(args, ci, merge):
             question["scip"] = {"status": res["status"], "symbol": symbol, "references": reference_rows(res),
                                 "calls": calls, "truncated": res.get("truncated", False), "ms": answer["ms"]}
             question["term"] = name
-            if question.get("kind") != "guard" and name:
-                start = time.monotonic()
-                hits = repo_index.lookup(args.cache_dir, head, [name], kinds=("caller",))
-                question["current"] = {"locations": sorted({(p, n) for p, n, _ in hits}),
-                                       "ms": (time.monotonic() - start) * 1000}
     return rows, timing
 
 
