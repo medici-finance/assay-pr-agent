@@ -460,8 +460,9 @@ class RepositoryIndexTest(unittest.TestCase):
                 if statement.lstrip().upper().startswith(("SELECT", "DELETE")):
                     plans += [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + statement)]
         self.assertTrue(any("postings" in plan for plan in plans))
+        # The queues (`expired`, `dead_blobs`) are read one row at a time; the large tables never scanned.
         self.assertFalse([plan for plan in plans if plan.startswith("SCAN") and
-                          any(table in plan for table in ("postings", "blobs", "files"))])
+                          plan.split()[1] in ("postings", "blobs", "files")])
 
     def test_explicit_base_runs_keep_the_scheduled_snapshot(self):
         daily = self.commit(**{"a.py": "def payable(): pass\n"})
@@ -1027,3 +1028,56 @@ class RepositoryIndexTest(unittest.TestCase):
         holder.execute("BEGIN IMMEDIATE")
         with closing(sqlite3.connect(self.cache / index.database(), timeout=0.5, isolation_level=None)) as db:
             self.assertTrue(index.drain(db))
+
+    def test_each_cleanup_step_deletes_a_bounded_number_of_postings(self):
+        names = " ".join(f"name_{n:05}" for n in range(3000))
+        self.commit(**{"words.txt": names + "\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        for n in range(2):
+            self.commit(**{"words.txt": f"other_{n}\n"})
+            with patch.object(index, "BUILD_DRAIN_SECONDS", 0):
+                index.build(self.repo, "HEAD", self.cache)
+        self.assertGreater(self.counts()["postings"], 3000)
+        steps = []
+        real = index.drain_step
+
+        def counted(db):
+            before = db.execute("SELECT count(*) FROM postings").fetchone()[0]
+            more = real(db)
+            steps.append(before - db.execute("SELECT count(*) FROM postings").fetchone()[0])
+            return more
+
+        with patch.object(index, "POSTINGS_PER_STEP", 100), patch.object(index, "drain_step", counted):
+            self.assertEqual(index.reconcile(self.cache, []), 0)
+        self.assertLessEqual(max(steps), 100)
+        self.assertGreaterEqual(len(steps), 30)
+        self.assertEqual(self.counts()["postings"], 2)
+        # A blob parsed again while its old postings wait is indexed afresh.
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dead_blobs").fetchone()[0], 0)
+
+    def test_an_idle_cleanup_does_not_wait_behind_a_build(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        holder = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")  # a build holds the write lock
+        started = index.time.monotonic()
+        self.assertEqual(index.reconcile(self.cache, [self.repo], started + 60), 0)
+        self.assertLess(index.time.monotonic() - started, 10)
+
+    def test_a_retired_blob_parsed_again_is_indexed_afresh(self):
+        self.commit(**{"a.py": "def payable(): pass\nCONSTANT = 1\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        oid = self.git("rev-parse", "HEAD:a.py")
+        with closing(sqlite3.connect(self.cache / index.database())) as db, db:
+            # Retired, with one of its postings already deleted and the other still waiting.
+            db.execute("DELETE FROM owners")
+            db.execute("DELETE FROM files")
+            db.execute("DELETE FROM blobs")
+            db.execute("INSERT INTO dead_blobs VALUES('python', ?)", (oid,))
+            db.execute("DELETE FROM postings WHERE term='CONSTANT'")
+        head = self.commit(**{"b.py": "x = 1\n"})
+        index.build(self.repo, head, self.cache)
+        self.assertEqual(index.lookup(self.cache, head, ["payable", "CONSTANT"]),
+                         [("a.py", 1, "definition"), ("a.py", 2, "definition")])

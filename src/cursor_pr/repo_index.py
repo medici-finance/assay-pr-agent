@@ -68,6 +68,8 @@ DRAIN_ROWS = 500
 # A build spends at most this long deleting what expired, so a backlog cannot use up the time
 # meant for indexing; the daily cleanup after the builds does the rest.
 BUILD_DRAIN_SECONDS = 30
+# Postings deleted per cleanup transaction, so the write lock is held only briefly.
+POSTINGS_PER_STEP = 20000
 LOOKUP_SECONDS = 0.25
 # How long a build waits for another build's write lock when it has no deadline of its own.
 LOCK_SECONDS = 1800
@@ -315,6 +317,8 @@ CREATE TABLE IF NOT EXISTS partial(revision TEXT PRIMARY KEY) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS orphans(checkout BLOB PRIMARY KEY, seq INTEGER NOT NULL);
 -- Revisions no checkout owns any more, whose files and unused blobs are still to delete.
 CREATE TABLE IF NOT EXISTS expired(revision TEXT PRIMARY KEY) WITHOUT ROWID;
+-- Blobs no snapshot uses, whose postings are still to delete, POSTINGS_PER_STEP at a time.
+CREATE TABLE IF NOT EXISTS dead_blobs(lang TEXT, oid TEXT, PRIMARY KEY(lang, oid)) WITHOUT ROWID;
 """
 
 
@@ -375,6 +379,9 @@ def index_blobs(db, objects, args, env, deadline=None):
                 total += len(rows)
                 if total > MAX_POSTINGS:
                     raise IndexLimit("Repository exceeds index postings limit")
+                # A blob parsed again may still have postings waiting to be deleted: drop them first.
+                if db.execute("DELETE FROM dead_blobs WHERE lang=? AND oid=?", (lang, oid)).rowcount:
+                    db.execute("DELETE FROM postings WHERE lang=? AND oid=?", (lang, oid))
                 db.execute("INSERT INTO blobs VALUES(?,?,?)", (lang, oid, len(rows)))
                 db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
                                ((lang, oid, term, line, kind) for term, line, kind in sorted(rows)))
@@ -479,12 +486,12 @@ def drop_owners(db, where, params):
 
 
 def release_blobs(db, blobs):
-    """Delete the parsed blobs no snapshot uses. Every statement is keyed by revision or blob,
-    so the cost follows what is released, not the size of the cache."""
+    """Retire the parsed blobs no snapshot uses: their `blobs` row goes now, so no build reuses
+    them, and their postings are queued for `drain`. Every statement is keyed by blob."""
     for lang, oid in blobs:
         if not db.execute("SELECT 1 FROM files WHERE lang=? AND oid=?", (lang, oid)).fetchone():
-            db.execute("DELETE FROM blobs WHERE lang=? AND oid=?", (lang, oid))
-            db.execute("DELETE FROM postings WHERE lang=? AND oid=?", (lang, oid))
+            if db.execute("DELETE FROM blobs WHERE lang=? AND oid=?", (lang, oid)).rowcount:
+                db.execute("INSERT OR IGNORE INTO dead_blobs VALUES(?,?)", (lang, oid))
 
 
 def drain(db, deadline=None):
@@ -492,7 +499,7 @@ def drain(db, deadline=None):
     used. Each step commits, so stopping at the deadline or on a busy cache keeps what was
     done. Returns whether everything expired is gone. `db` must be in autocommit mode."""
     while deadline is None or time.monotonic() < deadline:
-        if not db.execute("SELECT 1 FROM expired LIMIT 1").fetchone():
+        if not pending(db):
             return True  # nothing to do: never wait for the write lock
         try:
             with release_batch(db, deadline):
@@ -500,10 +507,24 @@ def drain(db, deadline=None):
                     return True
         except IndexLimit:
             break
-    return not db.execute("SELECT 1 FROM expired LIMIT 1").fetchone()
+    return not pending(db)
+
+
+def pending(db):
+    return db.execute("SELECT 1 FROM expired UNION ALL SELECT 1 FROM dead_blobs LIMIT 1").fetchone() is not None
 
 
 def drain_step(db):
+    """One small step: up to POSTINGS_PER_STEP postings of a retired blob, or else up to
+    DRAIN_ROWS files of an expired snapshot. False when there is nothing left."""
+    dead = db.execute("SELECT lang, oid FROM dead_blobs LIMIT 1").fetchone()
+    if dead is not None:
+        gone = db.execute("""DELETE FROM postings WHERE (lang, oid, term, line, kind) IN
+                             (SELECT lang, oid, term, line, kind FROM postings WHERE lang=? AND oid=? LIMIT ?)""",
+                          (*dead, POSTINGS_PER_STEP)).rowcount
+        if gone < POSTINGS_PER_STEP:
+            db.execute("DELETE FROM dead_blobs WHERE lang=? AND oid=?", dead)
+        return True
     row = db.execute("SELECT revision FROM expired LIMIT 1").fetchone()
     if row is None:
         return False
@@ -538,14 +559,20 @@ def reconcile(cache_dir, configured, deadline=None):
     keep = {os.fsencode(os.path.abspath(repo)) for repo in configured}
     wait = LOCK_SECONDS if deadline is None else max(deadline - time.monotonic(), 1)
     with closing(sqlite3.connect(path, timeout=wait, isolation_level=None)) as db:
-        db.executescript(SCHEMA)
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='dead_blobs'").fetchone():
+            db.executescript(SCHEMA)  # creating tables takes the write lock: only when missing
         released = 0
-        # Read and forget the paths in one transaction: a build cannot repoint one in between.
-        with release_batch(db, deadline):
-            gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
+
+        def unconfigured():
+            return [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
                     if where not in keep]
-            db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
-            queue_orphans(db, [checkout for _, checkout in gone if checkout is not None])
+        # Look first without the write lock: an idle cleanup must not wait behind a build.
+        if unconfigured():
+            # Read again and forget the paths in one transaction: a build cannot repoint one in between.
+            with release_batch(db, deadline):
+                gone = unconfigured()
+                db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
+                queue_orphans(db, [checkout for _, checkout in gone if checkout is not None])
         while db.execute("SELECT 1 FROM orphans LIMIT 1").fetchone():
             check_deadline(deadline)
             with release_batch(db, deadline):
