@@ -10,6 +10,7 @@ import time
 from . import context, repo_index
 from .engine import tokens
 from .source import ReviewError, hunks, run, valid_sha
+from .vendor.patch import one_line
 
 # Keep lookup and retokenization bounded even when a PR replaces thousands of imports.
 MAX_SIGNALS = 18
@@ -34,10 +35,16 @@ def declaration(line):
     return match[1] if match else None
 
 
-def import_paths(path, spec):
+def import_paths(path, spec, hint=""):
     if path.endswith(".py"):
         dots = len(spec) - len(spec.lstrip("."))
         module = spec[dots:].replace(".", "/")
+        if dots and not module:
+            if not hint:
+                return []
+            # from . import helper can load a sibling module. The package initializer alone
+            # cannot establish where that attribute came from.
+            module = hint
         if dots:
             parent = posixpath.dirname(path)
             root = posixpath.normpath(posixpath.join(parent, *([".."] * (dots-1)), module))
@@ -104,7 +111,7 @@ def signals(files, anchors):
 
 def reference_pattern(kind, term):
     if kind == "route":
-        return re.compile(re.escape(term) + r"(?![\w/-])")
+        return re.compile(r"(?<![\w/.-])" + re.escape(term) + r"(?![\w/.-])")
     return re.compile(r"\b" + re.escape(term) + r"\s*\(")
 
 
@@ -142,7 +149,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
 
     def add(label, path, number, text):
         if text.strip() and not any(ord(char) < 32 for char in path):
-            item = f"{label} {path}:{number}: {text.strip()[:MAX_LINE]}"
+            item = f"{label} {one_line(path)}:{number}: {one_line(text.strip()[:MAX_LINE])}"
             if item not in output:
                 output.append(item)
 
@@ -192,7 +199,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             if len(output) >= MAX_PACKETS or time.monotonic() >= deadline:
                 break
             if kind == "import":
-                paths = import_paths(path, term)
+                paths = import_paths(path, term, hint)
                 found = entries(tuple(paths)) if paths else {}
                 if len(found) == 1:
                     target, oid = next(iter(found.items()))
@@ -233,9 +240,17 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
 
 def attach(prompt, estimate, limit, model, snippets):
     """Fit whole snippets after the patch without changing its anchors or removing other evidence."""
+    if not snippets:
+        return prompt, estimate, 0
+    # Expand only pack()'s trusted allowlist. Source after the patch delimiter is untrusted.
+    prefix, marker, rest = prompt.partition("\nUse only the supplied ")
+    sources, ending, rest = rest.partition(" and scanner evidence.")
+    if not marker or not ending or "\n" in sources:
+        return prompt, estimate, 0
+    amended = prefix + marker + sources + ", scanner evidence, and related head code." + rest
     chosen = 0
     for snippet in snippets:
-        candidate = prompt + (HEADER if not chosen else "") + "\n" + snippet
+        candidate = (prompt if chosen else amended + HEADER) + "\n" + snippet
         size = tokens(candidate, model)
         if size <= limit:
             prompt, estimate = candidate, size

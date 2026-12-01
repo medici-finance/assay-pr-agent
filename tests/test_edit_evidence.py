@@ -76,6 +76,17 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertIn("Route config new.yaml:1: prefix: /payments", evidence)
         self.assertNotIn("outdated.py", str(evidence))
 
+    def test_relative_python_import_shows_sibling_module(self):
+        base = self.commit({"pkg/use.py": "pass\n", "pkg/__init__.py": "# Package\n",
+                            "pkg/helper.py": "def fetch(): pass\n"})
+        head = self.commit({"pkg/use.py": "from . import helper\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:1: def fetch(): pass"])
+
+    def test_route_config_skips_a_longer_route_with_the_same_suffix(self):
+        base = self.commit({"app.py": 'route("/previous")\n'})
+        head = self.commit({"app.py": 'route("/orders")\n', "routes.yaml": "path: /old/orders\npath: /orders\n"})
+        self.assertEqual(self.evidence(base, head), ["Route config routes.yaml:2: path: /orders"])
+
     def test_nightly_snapshot_older_than_patch_base_locates_the_unchanged_caller(self):
         nightly = self.commit({
             "lib.py": "def deliver(data):\n    if data is None:\n        return\n    return consume(data)\n",
@@ -121,6 +132,8 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertLessEqual(used, 6000)
         self.assertEqual(list(anchors), ["app.py"])
         self.assertIn(evidence[0], prompt)
+        trusted_sources = prompt.split("\nUse only the supplied ", 1)[1].split("Do not use tools.", 1)[0]
+        self.assertIn(", scanner evidence, and related head code.", trusted_sources)
 
 
 if __name__ == "__main__":
