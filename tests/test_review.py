@@ -294,6 +294,25 @@ class ReviewTest(unittest.TestCase):
             report.write_text(json.dumps(dict(value, **mismatched)))
             self.assertEqual(cli.go_report(report, self.head)["state"], "could-not-check")
 
+    def test_malformed_go_report_is_could_not_check(self):
+        report = self.root/"go.json"
+        row = dict(path="example.go", line=4, rule="unused", analyzer="lint", disposition="new")
+        value = dict(schema="go-analysis/v1", source_sha=self.head, state="complete", errors=[],
+                     coverage=[{"state": "complete"}], expected_scans=1, findings=[row],
+                     totals=dict(new=1, worsened=0, existing=0, resolved=0), gate="fail", exit_code=1)
+        unchecked = {"tool": "go-analysis", "state": "could-not-check", "findings": [],
+                     "reason": "Could not read a valid Go analysis report"}
+        no_line = {k: v for k, v in row.items() if k != "line"}
+        for malformed in [[value], "report", dict(value, findings=["x"]), dict(value, findings=[no_line]),
+                          dict(value, findings=[dict(row, disposition=["new"])]), dict(value, findings={"x": 1}),
+                          dict(value, coverage=["s"])]:
+            with self.subTest(malformed=malformed):
+                report.write_text(json.dumps(malformed))
+                self.assertEqual(cli.go_report(report, self.head), unchecked)
+        report.write_text(json.dumps(dict(value, findings=[no_line])))
+        code, result = self.check("--base", self.base, "--go-report", str(report))
+        self.assertIn(unchecked, result["checks"], result)
+
     def test_ci_refs(self):
         event = self.root/"event"
         event.write_text(json.dumps({"pull_request":{"head":{"sha":self.head},"base":{"sha":self.base}}}))
