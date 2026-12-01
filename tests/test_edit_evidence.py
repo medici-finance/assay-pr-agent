@@ -367,7 +367,9 @@ class EditEvidenceTest(unittest.TestCase):
                             "d.ts": "function save() {}\nexport { load, save };\n"})
         head = self.commit({"app.ts": 'import { save } from "./a";\nimport { save } from "./b";\n'
                             'import { save } from "./c";\nimport { save } from "./d";\n'})
-        self.assertEqual(self.evidence(base, head), ["Import target d.ts:2: export { load, save };"])
+        # c.ts exports save under that name (an alias of persist): the parser reads the exported name.
+        self.assertEqual(self.evidence(base, head), ["Import target c.ts:2: export { persist as save };",
+                                                     "Import target d.ts:2: export { load, save };"])
 
     def test_module_level_guard_is_not_given_to_the_header_function(self):
         body = "".join(f"    x{i} = 1\n" for i in range(6))
@@ -1054,7 +1056,7 @@ class EditEvidenceTest(unittest.TestCase):
 
     # Round 1 of the owner-requested review of revision 2.
 
-    def test_a_missing_base_or_a_head_that_is_not_the_postimage_gives_no_evidence(self):
+    def test_a_missing_base_or_shown_lines_that_do_not_match_the_head_give_no_evidence(self):
         base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
         head = self.commit({"app.py": "from lib import calc\n"})
         files = local_change(self.repo, base, head).files
@@ -1065,7 +1067,7 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(empty, head)), [])
         moved = self.commit({"app.py": "from lib import calc\nx = 1\n"})
         self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, moved)),
-                         [("import", "app.py", "lib", "calc")])  # Line 1 still matches.
+                         [("import", "app.py", "lib", "calc")])  # The shown line still matches: only those are checked.
         shifted = self.commit({"app.py": "x = 1\nfrom lib import calc\n"})
         self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, shifted)), [])
 
@@ -1137,7 +1139,8 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(routes("c.ts", '@Controller()\nclass C {\n  @Get("/users")\n  list() {}\n}\n'), [(3, "/users")])
         self.assertEqual(routes("m.go", 'package m\n\nfunc f() { http.Get("/x"); client.Get("/y") }\n'), [])
         self.assertEqual(routes("t.py", 'class T:\n    def test(self):\n        self.app.get("/users")\n'), [])
-        self.assertEqual(routes("a.py", 'def make():\n    api = Flask(__name__)\n    api.get("/x")\napi.get("/y")\n'), [])
+        # An app made inside a factory is an app there; the module-level api is unbound and not named like one.
+        self.assertEqual(routes("a.py", 'def make():\n    api = Flask(__name__)\n    api.get("/x")\napi.get("/y")\n'), [(3, "/x")])
 
     def test_a_git_failure_inside_selection_gives_no_evidence_and_no_error(self):
         base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
@@ -1161,6 +1164,84 @@ class EditEvidenceTest(unittest.TestCase):
              patch.object(edit_evidence, "MAX_SIGNALS", 10**6):
             edit_evidence.signals(files, anchors, self.blobs(base, head))
         self.assertEqual(found.call_count, size)  # One walk per function, however many hunks.
+
+    # Round 2 of the owner-requested review of revision 2.
+
+    def test_bare_and_dotted_calls_follow_python_scopes(self):
+        def calls(text, source="config.py", path="x.py", name="load"):
+            return edit_evidence.call_lines(edit_evidence.parse(path, text), name, source)
+        self.assertEqual(calls("def run(items, load):\n    load(items)\n"), set())  # A parameter.
+        self.assertEqual(calls("load = make()\nload(1)\n"), set())  # A module assignment.
+        self.assertEqual(calls("def f():\n    load = make()\n    load(1)\nload(2)\n"), {4})  # A local only there.
+        self.assertEqual(calls("open(path)\n", source="storage.py", name="open"), set())  # The builtin.
+        self.assertEqual(calls("from storage import open\nopen(path)\n", source="storage.py", name="open"), {2})
+        self.assertEqual(calls("from .config import load\nload(1)\n", source="app/config.py", path="worker/tasks.py"), set())
+        self.assertEqual(calls("from .config import load\nload(1)\n", source="app/config.py", path="app/tasks.py"), {2})
+        self.assertEqual(calls("from . import load\nload(1)\n", source="pkg/__init__.py", path="pkg/use.py"), {2})
+        self.assertEqual(calls("from .store import save\nclass Form:\n    def save(self): pass\nsave(r)\n",
+                               source="pkg/store.py", path="pkg/use.py", name="save"), {4})
+        self.assertEqual(calls("import json\njson.loads(s)\n", source="utils/json.py", name="loads"), set())
+        self.assertEqual(calls("from utils import json\njson.loads(s)\n", source="utils/json.py", name="loads"), {2})
+        self.assertEqual(calls("class C:\n    def f(self):\n        self.config.load()\n"), set())
+        self.assertEqual(calls("cfg = config.load(name)\n"), {1})  # Unbound, as before.
+
+    def test_route_receivers_follow_their_bindings(self):
+        def routes(path, text):
+            return edit_evidence.routes(edit_evidence.parse(path, text))
+        self.assertEqual(routes("a.py", 'def create_app():\n    api = Flask(__name__)\n    api.add_url_rule("/x", view_func=v)\n'),
+                         [(3, "/x")])
+        self.assertEqual(routes("a.py", 'routes = {}\nroutes.get("/orders")\nserver = httpx.Client()\nserver.get("/status")\n'), [])
+        self.assertEqual(routes("t.py", 'def test(app):\n    app.get("/orders")\n'), [])  # A parameter.
+        self.assertEqual(routes("a.js", 'const server = axios.create();\nserver.get("/status");\n'), [])
+        self.assertEqual(routes("b.js", 'const app = express();\napp.get("/users", h);\n'), [(2, "/users")])
+
+    def test_type_aliases_tuple_targets_and_aliased_exports_define_names(self):
+        define = lambda path, text, name: edit_evidence.defining_line(edit_evidence.parse(path, text), name)
+        self.assertEqual(define("t.py", "import x\ntype UserId = int\n", "UserId"), 2)
+        self.assertEqual(define("c.py", "load, dump = make_codec()\n", "dump"), 1)
+        self.assertEqual(define("i.ts", "function impl() {}\nexport { impl as default };\n", "default"), 2)
+        self.assertEqual(define("i.ts", 'export { default } from "./impl";\n', "default"), 1)
+        self.assertEqual(define("i.ts", "function impl() {}\nexport { impl as save };\n", "save"), 2)
+        self.assertIsNone(define("i.ts", "function save() {}\nexport { save as persist };\n", "save"))
+
+    def test_two_guard_hunks_in_one_function_walk_its_scope_once(self):
+        body = "".join(f"    y{i} = {i}\n" for i in range(10))
+        base = self.commit({"gen.py": "def f(x):\n    if not x:\n        return\n" + body + "    if x < 0:\n        return\n    return x\n"})
+        head = self.commit({"gen.py": "def f(x):\n" + body + "    return x\n"})
+        files = local_change(self.repo, base, head).files
+        self.assertEqual(len(edit_evidence.hunks(files[0])), 2)
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "find_scope", wraps=edit_evidence.find_scope) as found:
+            edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(found.call_count, 1)
+
+    def test_route_config_outside_the_path_scope_is_not_read(self):
+        base = self.commit({"app.py": 'route("/previous")\n', "routes.yaml": "path: /orders\n"})
+        head = self.commit({"app.py": 'route("/orders")\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("routes.yaml", 1, "text")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors),
+                             ["Route config routes.yaml:1: path: /orders"])
+            self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors,
+                                                  allowed={"app.py"}), [])
+
+    def test_a_base_checkout_without_the_base_is_asked_once(self):
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(other)]))
+        subprocess.check_call(["git", "-C", str(other), "init", "-q"])
+        base = self.commit({"a.py": "pass\n", "b.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"a.py": "from lib import calc\n", "b.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        blobs = edit_evidence.Blobs(self.repo, base, head, base_checkout=other)
+        with patch.object(blobs, "git", wraps=blobs.git) as git:
+            found = edit_evidence.signals(files, anchors, blobs)
+        self.assertEqual(found, [("import", "a.py", "lib", "calc"), ("import", "b.py", "lib", "calc")])
+        self.assertEqual(sum(1 for call in git.call_args_list if call.args[0] == other), 1)
 
 if __name__ == "__main__":
     unittest.main()
