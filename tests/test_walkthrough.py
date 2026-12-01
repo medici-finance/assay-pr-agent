@@ -323,6 +323,9 @@ class PlanTests(unittest.TestCase):
         # A colon inside the brackets of a wrapped header, after a keyword line there, does not end it.
         self.assertEqual(code("a.py", ["def f(", "    x=a", "    if b", "    else c, y=lambda z:", '    """',
                                        "class After:"]), [True] * 6)
+        # Prose of a docstring opened out of view that leaves a bracket open holds no later header back.
+        self.assertEqual(code("a.py", ["    with an amount (the order's total).", '    """', "def g(x):", '    """',
+                                       "    class Invoice:", '    """']), [True, True, True, True, False, False])
         # Prose of a docstring opened out of view, with an unbalanced `)` before its colon, is no header:
         # the quotes after it close that docstring, and the definition after them is code.
         self.assertEqual(code("a.py", ["    1) Load the order:", '    """', "class After:"]), [True, True, True])

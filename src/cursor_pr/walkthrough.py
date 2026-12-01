@@ -156,7 +156,7 @@ def python_scan(lines):
     starts with a closing bracket, closes more than it opens and ends with `:` is taken to end a header
     whose first line the hunk does not show; prose such as `1) Load the order:` is not.
     """
-    flags, state, header, pending, depth = [], None, False, False, 0
+    flags, state, header, pending, depth, indent = [], None, False, False, 0, 0
     for text in lines:
         flags.append(state is None)
         i, cut, delta = 0, len(text), 0
@@ -189,8 +189,11 @@ def python_scan(lines):
         # Blank and comment-only lines leave the last header in place: a docstring may follow them.
         code = text[:cut].rstrip()
         if code.strip():
-            if flags[-1] and not pending and HEADER.match(code):
-                pending, depth = True, 0
+            # A keyword line inside an open header's brackets is indented past it; one that is not starts a
+            # new header, so brackets left open by prose taken for code hold no later header back.
+            margin = len(code) - len(code.lstrip())
+            if flags[-1] and HEADER.match(code) and (not pending or margin <= indent):
+                pending, depth, indent = True, 0, margin
             if pending:
                 depth += delta
             header = code.endswith(":") and ((pending and depth <= 0) or (flags[-1] and delta < 0 and CLOSER.match(code)))
