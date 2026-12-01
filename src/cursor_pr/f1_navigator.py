@@ -274,9 +274,10 @@ class Navigator:
 
         An added line is its own head line. A removed line touches the head lines on either side of the gap."""
         if path not in self.shapes:
-            rows, heads, mode = set(), set(), False
+            rows, heads, mode, every = set(), set(), False, set()
             following, in_hunks = 1, False
             for row in self.line_rows("diff", path, None, 1):
+                every.add(row["line"])
                 if "head_line" in row:
                     following = row["head_line"] + 1
                     if "base_line" not in row:
@@ -294,7 +295,9 @@ class Navigator:
                 elif not in_hunks and row["text"].startswith(("old mode ", "deleted file mode ")):
                     # A mode change, or one side of a file-type change (regular file, symlink, gitlink).
                     mode = mode or row["text"].startswith("old mode ") or self.changes[path] == "T"
-            self.shapes[path] = (frozenset(rows), frozenset(heads), mode)
+            # A patch without added or removed rows (binary, mode or type only) carries its change in
+            # the header rows, so a pass must receive all of them.
+            self.shapes[path] = (frozenset(rows or every), frozenset(heads), mode)
         return self.shapes[path]
 
     def lines(self, name, args):
@@ -423,7 +426,7 @@ def credit(progress, changed, rows, column):
 
     Each row keeps the union of the byte ranges delivered for it, in any order. A slice without
     next_column reaches the end of its row. A row is whole once the union covers it from its first
-    byte to its end. A diff without changed rows (binary, mode-only) needs any non-empty row."""
+    byte to its end. An empty patch needs any non-empty row."""
     if not changed:
         return any(row["text"] for row in rows)
     for row in rows:

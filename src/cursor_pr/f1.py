@@ -111,8 +111,14 @@ def validated(items, navigator):
     # but a finding must overlap a changed hunk itself or name the changed head line behind it.
     findings, dropped = [], []
     for item in items:
-        path, start, end = item["file"], item["start_line"], item["end_line"]
-        message = item["message"].strip()
+        try:
+            # A malformed item costs only itself, not the pass's other findings.
+            path, start, end = item["file"], item["start_line"], item["end_line"]
+            message, level = item["message"].strip(), severity.normalized(item["severity"])
+            cause, cause_file = item.get("changed_line"), item.get("changed_file")
+        except (KeyError, TypeError, AttributeError, ValueError):
+            dropped.append({"reason": "malformed finding"})
+            continue
         try:
             if type(start) is not int or type(end) is not int or not 1 <= start <= end or not message:
                 raise ValueError
@@ -122,19 +128,18 @@ def validated(items, navigator):
         except (ValueError, OSError, subprocess.SubprocessError):
             dropped.append({"reason": "invalid head anchor or message"})
             continue
-        cause = item.get("changed_line")
         try:
             # A deletion or a file-mode change has no head line: naming the file is the link.
             tied = (in_change(navigator, path, start, end) or
-                    in_change(navigator, item.get("changed_file"), cause, cause) or
-                    (type(cause) is int and cause == 0 and file_level(navigator, item.get("changed_file"))))
+                    in_change(navigator, cause_file, cause, cause) or
+                    (type(cause) is int and cause == 0 and file_level(navigator, cause_file)))
         except (ValueError, OSError, subprocess.SubprocessError):
             tied = False
         if not tied:
             dropped.append({"reason": "not tied to a changed hunk"})
             continue
         findings.append(dict(path=path, line=start, end_line=end, message=message, title="Regression",
-                             severity=severity.normalized(item["severity"]), evidence="head-range"))
+                             severity=level, evidence="head-range"))
     return findings, dropped
 
 

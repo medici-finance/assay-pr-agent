@@ -439,6 +439,30 @@ class F1Tests(unittest.TestCase):
             f1_navigator.serve(nav, order, io.StringIO(), log)
             self.assertTrue(json.loads(log.read_text().splitlines()[-1])["complete"])
 
+    def test_malformed_item_drops_only_itself(self):
+        with contextlib.closing(self.two_file_change()) as nav:
+            good = dict(file="x.py", start_line=3, end_line=3, message="m", severity="high",
+                        changed_file="x.py", changed_line=3)
+            findings, dropped = f1.validated([good, dict(good, message=None), {"file": "x.py"}, "text"], nav)
+            self.assertEqual(len(findings), 1)
+            self.assertEqual(len(dropped), 3)
+
+    def test_mode_only_diff_needs_its_whole_patch(self):
+        self.git("checkout", "--", "x.py")
+        (self.repo / "x.py").chmod(0o755)
+        self.git("commit", "-qam", "mode only")
+        base = self.git("rev-parse", "HEAD~1")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def ask(**arguments):
+                return json.dumps({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                                   "params":{"name":"diff","arguments":dict(path="x.py", **arguments)}})
+            log = self.root / "served"
+            f1_navigator.serve(nav, [ask(limit=1)], io.StringIO(), log)
+            self.assertEqual([json.loads(l)["complete"] for l in log.read_text().splitlines()], [False])
+            f1_navigator.serve(nav, [ask()], io.StringIO(), log)
+            self.assertTrue(json.loads(log.read_text().splitlines()[-1])["complete"])
+
     def test_header_only_read_is_partial(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         profile = self.root / "login/codex"
