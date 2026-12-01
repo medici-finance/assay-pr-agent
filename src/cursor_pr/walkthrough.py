@@ -13,16 +13,20 @@ state, exit code, check or line comment depends on it.
 from collections import Counter
 import fcntl
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import tempfile
+import time
+import tokenize
 
 from . import visual
 from .scanners import fence, withheld
-from .source import hunks as parsed
+from .source import ReviewError, hunks as parsed, run, valid_sha
 
 VERSION = "walkthrough-1"
 MODES = ("off", "auto", "always")
@@ -34,6 +38,8 @@ FOLDED = visual.COUNTED_ONLY
 RANGES, AFTER = 4, 3
 # The JSON report keeps this many of the files a step follows, and their count.
 KEPT_AFTER = 20
+# The largest file read whole to tell its strings from its code, and the time all such reads may take.
+MAX_READ, READ_SECONDS = 200_000, 3
 # Over this many files to order, no walkthrough is made: a list that long is no reading order, and the
 # pairwise use check must stay cheap before the review's model call.
 MAX_FILES = 400
@@ -78,8 +84,11 @@ def atom_id(path, hunk):
     return (f"{path}@-{hunk.source_start},{hunk.source_length}+{hunk.target_start},{hunk.target_length}")
 
 
-def atoms(f):
-    """The hunks of one file's patch, each with its ID, head range and its added and removed lines."""
+def atoms(f, strings=None):
+    """The hunks of one file's patch, each with its ID, head range and its added and removed lines.
+
+    `strings` holds, for a Python file whose whole text was read, which lines of each side start inside a
+    string, as `{"head": [...], "base": [...]}`; a side that is missing is read from the hunk alone."""
     out = []
     for hunk in parsed(f):
         added = [line for line in hunk if line.is_added]
@@ -100,26 +109,133 @@ def atoms(f):
                     "near": near, "added": len(added), "removed": len(removed),
                     "text": [line.value.rstrip("\r\n") for line in (*added, *removed)],
                     # The changed lines that are code, not inside a string or comment, on their own side.
-                    "defines": code_lines(f.path, hunk),
+                    "defines": code_lines(f.path, hunk, strings),
                     # Unchanged lines the hunk shows: a use or import there still ties the change to another file.
                     "context": [line.value.rstrip("\r\n") for line in hunk if line.is_context]})
     return out
 
 
-def code_lines(path, hunk):
-    """The added and removed lines of a hunk that are code: each side is read with the lines it shows."""
+def code_lines(path, hunk, strings=None):
+    """The added and removed lines of a hunk that are code: each side is read with the lines it shows,
+    or, where the whole file of that side was read, with what Python's tokenizer said of it."""
     out = []
-    for changed, side in ((lambda line: line.is_added, lambda line: not line.is_removed),
-                          (lambda line: line.is_removed, lambda line: not line.is_added)):
+    for changed, side, known, number in (
+            (lambda line: line.is_added, lambda line: not line.is_removed, (strings or {}).get("head"),
+             lambda line: line.target_line_no),
+            (lambda line: line.is_removed, lambda line: not line.is_added, (strings or {}).get("base"),
+             lambda line: line.source_line_no)):
         rows = [line for line in hunk if side(line)]
-        flags = defining_lines(path, [line.value.rstrip("\r\n") for line in rows])
+        texts = [line.value.rstrip("\r\n") for line in rows]
+        if known is not None and all(0 < number(line) <= len(known) for line in rows):
+            flags = [not known[number(line) - 1] and not text.lstrip().startswith("#")
+                     for line, text in zip(rows, texts, strict=True)]
+        else:
+            flags = defining_lines(path, texts)
         out += [line.value.rstrip("\r\n") for line, code in zip(rows, flags, strict=True) if code and changed(line)]
     return out
 
 
-# The start of a Python block header. The header ends at the first line, this one or a later one, that
-# closes its brackets and ends with `:` before any comment; a docstring's opening quotes follow it.
-HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b")
+# A line that opens a Python block: a docstring's opening quotes follow one.
+HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b.*:\s*$")
+
+
+def python(path):
+    name = path.rsplit("/", 1)[-1].lower()
+    return (name.rsplit(".", 1)[-1] if "." in name else name) in ("py", "pyi", "pyx")
+
+
+def string_lines(text, shown):
+    """For each line of a whole Python file, whether it starts inside a string, or None.
+
+    Python's own tokenizer reads the file from its top, so a docstring after a wrapped or commented
+    header, or a hunk that begins inside a string, needs no guess. `shown` maps line numbers to the text
+    the patch shows there: a file that differs from it, or that does not tokenize, gives None, and its
+    hunks are read on their own as before.
+    """
+    lines = text.removesuffix("\n").split("\n") if text else []
+    if any(not 0 < number <= len(lines) or lines[number - 1].rstrip("\r") != value.rstrip("\r")
+           for number, value in shown.items()):
+        return None
+    inside, opened = [False] * len(lines), []
+    starts, ends = getattr(tokenize, "FSTRING_START", None), getattr(tokenize, "FSTRING_END", None)
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            if token.type == starts:
+                opened.append(token.start[0])
+                continue
+            if token.type == tokenize.STRING:
+                first = token.start[0]
+            elif token.type == ends and opened:
+                first = opened.pop()
+            else:
+                continue
+            for row in range(first + 1, min(token.end[0], len(lines)) + 1):
+                inside[row - 1] = True
+    except (tokenize.TokenError, SyntaxError):
+        return None
+    return inside
+
+
+def file_strings(f, read):
+    """`atoms`' `strings` for one Python file: each side whose whole text `read` returns and matches."""
+    if read is None or not python(f.path):
+        return None
+    out = {}
+    for side, number in (("head", "target_line_no"), ("base", "source_line_no")):
+        changed = "is_added" if side == "head" else "is_removed"
+        shown = {getattr(line, number): line.value.rstrip("\n")
+                 for hunk in parsed(f) for line in hunk if getattr(line, changed) or line.is_context}
+        if not any(getattr(line, changed) for hunk in parsed(f) for line in hunk):
+            continue
+        try:
+            text = read(side, f)
+        except Exception:  # Optional: the hunk is then read on its own.
+            text = None
+        if text is not None:
+            out[side] = string_lines(text, shown)
+    return out
+
+
+def reader(checkout, head, base, base_roots=()):
+    """`plan`'s `read`: a changed file's whole text from pinned commits in local checkouts, or None.
+
+    The head comes from the review's checkout, the base from the first of `base_roots` and the checkout
+    that has it. Only regular blobs up to MAX_READ are read, without fetching, within READ_SECONDS for all.
+    """
+    deadline = []  # Set at the first read: a review that makes no walkthrough reads nothing.
+    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
+
+    def git(root, *args):
+        deadline[:] = deadline or [time.monotonic() + READ_SECONDS]
+        remaining = deadline[0] - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return run(["git", "--literal-pathspecs", "-C", str(root), *args], timeout=remaining, env=env)
+
+    def blob(root, commit, path):
+        entry = git(root, "ls-tree", "-l", "-z", commit, "--", path).split(b"\0")[0]
+        if not entry:
+            return None
+        mode, kind, oid, size = entry.split(b"\t", 1)[0].split()
+        if mode not in (b"100644", b"100755") or kind != b"blob" or int(size) > MAX_READ:
+            return None
+        data = git(root, "cat-file", "blob", oid.decode("ascii"))
+        return None if b"\0" in data else data.decode("utf8")
+
+    def read(side, f):
+        commit, path = (head, f.path) if side == "head" else (base, f.previous or f.path)
+        if not checkout or not valid_sha(commit):
+            return None
+        for root in ((checkout,) if side == "head" else (*base_roots, checkout)):
+            try:
+                text = blob(root, commit, path)
+            except (ReviewError, UnicodeDecodeError, ValueError, OSError, subprocess.SubprocessError):
+                continue
+            if text is not None:
+                return text
+        return None
+
+    return read
 
 
 def defining_lines(path, lines):
@@ -129,9 +245,7 @@ def defining_lines(path, lines):
     language is read line by line, as before: tracking its strings, comments and regular expressions
     by hand was a lexer per language, so a definition inside a block comment there still counts.
     """
-    name = path.rsplit("/", 1)[-1].lower()
-    extension = name.rsplit(".", 1)[-1] if "." in name else name
-    if extension not in ("py", "pyi", "pyx"):
+    if not python(path):
         return [True] * len(lines)
     return [code and not text.lstrip().startswith("#") for text, code in zip(lines, python_scan(lines), strict=True)]
 
@@ -147,26 +261,12 @@ def python_scan(lines):
     quote opens a string only where the opening is plain: right after a block header (a docstring), or
     after an assignment, an argument or a return on its line. Any other triple quote is taken to close a
     string out of view, and the lines around it stay code. A definition is then dropped only inside a
-    string that visibly opened, never by a guess about what came before the hunk. A docstring opens only
-    where its quotes are indented past the header's first line: in a docstring that opened out of view,
-    an example header and the closing quotes below it share one indent.
-
-    A block header may carry a trailing comment or be wrapped over several lines, as black writes a long
-    signature, or continued with a backslash: its last line, `):` or `) -> str:`, ends it. A header counts
-    only from its first line. That reading needs lines that are code. A hunk that shows a string closing
-    out of view, or a quote left open at the end of a line, shows prose read as code, whose brackets and
-    keywords mean nothing; such a hunk is read again with only one-line headers ending in `:`, as before.
+    string that visibly opened, never by a guess about what came before the hunk.
     """
-    flags, plain = _python_scan(lines, wrapped=True)
-    return flags if plain else _python_scan(lines, wrapped=False)[0]
-
-
-def _python_scan(lines, wrapped):
-    """The flags of `python_scan`, and whether the hunk shows only code and strings that open in view."""
-    flags, state, header, pending, depth, indent, plain = [], None, False, False, 0, 0, True
+    flags, state, previous = [], None, ""
     for text in lines:
         flags.append(state is None)
-        i, cut, delta, closers = 0, len(text), 0, 0
+        i = 0
         while i < len(text):
             if state:
                 end = text.find(state, i)
@@ -176,49 +276,21 @@ def _python_scan(lines, wrapped):
                 continue
             char = text[i]
             if char == "#":
-                cut = i
                 break
-            if char in "([{":
-                delta += 1
-            elif char in ")]}":
-                delta -= 1
             if char in "\"'":
                 if text.startswith(char * 3, i):
                     before = text[:i].rstrip()
-                    if (not before and header and i > indent) or OPENS_STRING.search(before):
+                    if (not before and HEADER.match(previous)) or OPENS_STRING.search(before):
                         state = char * 3
-                    else:
-                        closers += 1
                     i += 3
                     continue
                 i += 1
                 while i < len(text) and text[i] != char:
                     i += 2 if text[i] == "\\" else 1
-                if i >= len(text) and not text.rstrip().endswith("\\"):
-                    # A quote left open at the end of a line, such as an apostrophe: prose, not code.
-                    plain = False
             i += 1
-        # A pair of triple quotes on one line is a string; an odd one out closes a string out of view.
-        if closers % 2:
-            plain = False
-        # Blank and comment-only lines leave the last header in place: a docstring may follow them.
-        code = text[:cut].rstrip()
-        if not code.strip():
-            continue
-        margin = len(code) - len(code.lstrip())
-        if not wrapped:
-            header, indent = bool(HEADER.match(text)) and text.rstrip().endswith(":"), margin
-            continue
-        # A keyword line inside an open header's brackets is indented past it and starts no new header.
-        if flags[-1] and HEADER.match(code) and (not pending or margin <= indent):
-            pending, depth, indent = True, 0, margin
-        if pending:
-            depth += delta
-        header = code.endswith(":") and pending and depth <= 0
-        # A backslash continues the header on the next line, as an open bracket does.
-        if depth <= 0 and not code.endswith("\\"):
-            pending = False
-    return flags, plain
+        if text.strip():
+            previous = text
+    return flags
 
 
 def used(text):
@@ -260,8 +332,11 @@ def symbols(lines):
     return names
 
 
-def plan(files, head="", base=""):
-    """The deterministic walkthrough of a change: steps in reading order, and its line accounting."""
+def plan(files, head="", base="", read=None):
+    """The deterministic walkthrough of a change: steps in reading order, and its line accounting.
+
+    `read(side, file)` returns the whole text of a changed file at the head (`"head"`) or the base
+    (`"base"`), or None; it is asked only for Python files, to tell strings from code."""
     steps, folded, unavailable, unchanged, texts, shown, definers = [], [], [], [], {}, {}, {}
     for f in files:
         kind = visual.category(f.path, f.patch, f.status)
@@ -273,7 +348,7 @@ def plan(files, head="", base=""):
             # Sent with no changed line: a rename, a mode change or an empty file.
             unchanged.append({"path": f.path, "previous": f.previous or "", "status": f.status})
             continue
-        pieces = atoms(f)
+        pieces = atoms(f, file_strings(f, read))
         row = {"path": f.path, "kind": kind, "deleted": visual.gone(f.status), "previous": f.previous or "",
                "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
                "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}

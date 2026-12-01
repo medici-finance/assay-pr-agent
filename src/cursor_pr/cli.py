@@ -2208,7 +2208,8 @@ def execute_review(args, verification_resources):
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
-    offer_walkthrough(args, report, all_files, change)
+    offer_walkthrough(args, report, all_files, change,
+                      walkthrough.reader(checkout, change.head, patch_base, (base_checkout,)))
     # The change's own claims, checked the same way: from the diff and description alone, as advisories.
     try:
         report["change_claims"] = (claims.disabled(claims_off) if (claims_off := claim_checks_off(args)) else
@@ -2461,7 +2462,7 @@ def walkthrough_state(args):
     return getattr(args, "forge_state", None) or state_dir()
 
 
-def offer_walkthrough(args, report, files, change):
+def offer_walkthrough(args, report, files, change, read=None):
     """Attach the reading order the project asks for to the first regular review of a change.
 
     It is made from the patch, costs no model tokens, and only ever adds the report's own field: a
@@ -2481,7 +2482,7 @@ def offer_walkthrough(args, report, files, change):
         # Only a change with a changed line has had its first review: one with no patch to read leaves it.
         # Counted before planning, so a change too large to plan still ends the offer.
         args.walkthrough_first = any(sum(visual.counts(f)[:2]) for f in files)
-        plan = walkthrough.plan(files, change.head, change.base or "")
+        plan = walkthrough.plan(files, change.head, change.base or "", read)
         if walkthrough.decide(mode, plan, first, change.head):
             report["walkthrough"] = dict(plan, mode=mode)
     except Exception as err:  # Optional: no walkthrough failure may change or block the review.

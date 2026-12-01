@@ -1,6 +1,7 @@
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -27,6 +28,19 @@ def records(directory):
     """The files a review left in the record directory, apart from the writers' shared lock."""
     return sorted(path.name for path in Path(directory).iterdir() if path.name != ".lock")
 ATOMS = walkthrough.atoms
+
+
+def added_patch(lines):
+    return f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+
+
+def whole(head, base=None):
+    """A `plan` reader over whole files given as lists of lines; None for a file it does not hold."""
+    def read(side, f):
+        files, path = (head, f.path) if side == "head" else (base or {}, f.previous or f.path)
+        lines = files.get(path)
+        return None if lines is None else "\n".join(lines) + "\n"
+    return read
 
 
 class PlanTests(unittest.TestCase):
@@ -294,88 +308,6 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(code("a.py", ['SQL = """', "class NotCode:", '"""', "class Code:"]), [True, False, False, True])
         self.assertEqual(code("a.py", ['run(f"""', "def not_code():", '""")', "def code():"]), [True, False, False, True])
 
-    def test_a_docstring_after_a_wrapped_or_commented_header_is_a_string(self):
-        code = walkthrough.defining_lines
-        doc = ['    """Format an order.', "    class Invoice:", '    """', "    return 1"]
-        for header in (["def render(order):"],
-                       ["def render(order):  # pragma: no cover"],
-                       ["class Render(Base):  # noqa: D101"],
-                       # Black-wrapped: the closing line ends the header, with or without a return annotation.
-                       ["def render(", "    order,", "    *,", "    currency,", "):"],
-                       ["def render(", "    order: Order,", ") -> dict[str, int]:  # cached"],
-                       ["async def render(order,", "                 currency) -> str:"],
-                       ["class Render(", "    Base,", "):"],
-                       # A comment line between the header and its docstring.
-                       ["def render(order):", "    # A note."]):
-            with self.subTest(header=header):
-                flags = code("a.py", header + doc)
-                self.assertEqual(flags[len(header):], [True, False, False, True])
-        # A `#` inside a string on the header line is no comment: the header still ends with its colon.
-        self.assertEqual(code("a.py", ['def split(sep="#"):', '    """', "    class Doc:", '    """']),
-                         [True, True, False, False])
-        # A backslash continues a header, and a keyword inside an open header's brackets starts no new one.
-        for header in (["if ready and \\", "        valid:"], ["def f(", "    x=a", "    if b", "    else c,",
-                                                                "    y=(1,", "       2),", "):"]):
-            with self.subTest(header=header):
-                self.assertEqual(code("a.py", header + doc)[len(header):], [True, False, False, True])
-        # A colon inside the brackets of a wrapped header, after a keyword line there, does not end it.
-        self.assertEqual(code("a.py", ["def f(", "    x=a", "    if b", "    else c, y=lambda z:", '    """',
-                                       "class After:"]), [True] * 6)
-        # Prose of a docstring opened out of view that leaves a bracket open holds no later header back.
-        self.assertEqual(code("a.py", ["    with an amount (the order's total).", '    """', "def g(x):", '    """',
-                                       "    class Invoice:", '    """']), [True, True, True, True, False, False])
-        # A hunk that starts inside a signature shows no header: the docstring after its closing line reads as
-        # code, as before. A bare `):` in a docstring opened out of view is then no header either, so the
-        # quotes after it close that docstring and the definition after them is code.
-        self.assertEqual(code("a.py", ["    currency,", ") -> str:", '    """', "    class Doc:"]), [True] * 4)
-        self.assertEqual(code("a.py", ["    render(", "        order,", "    ):", '    """', "class After:"]),
-                         [True] * 5)
-        # A hunk that starts inside a docstring opened out of view, with an example header or prose ending in
-        # `:` above its closing quotes: those quotes, at the example's own indent, close the docstring, and
-        # the definition after them is code.
-        for example in (["Example:", "", "def render():  # example"], ["def render():"],
-                        ["    for each order (paid or", "    refunded):"]):
-            with self.subTest(example=example):
-                indent = example[-1][:len(example[-1]) - len(example[-1].lstrip())]
-                self.assertEqual(code("a.py", example + [indent + '"""', "class Real:"]), [True] * (len(example) + 2))
-        # A bracket left open by a keyword-led line of a string opened out of view ends at the string's closing
-        # quotes, so an indented header after them still opens its docstring.
-        self.assertEqual(code("a.py", ["if the order (the customer's) is paid", '"""', "    def render(self):",
-                                       '        """', "        class Invoice:", '        """']),
-                         [True, True, True, True, False, False])
-        # A one-line triple-quoted string inside a wrapped signature closes nothing; a raw triple-quoted default
-        # with a `#` in it is a string, not a comment.
-        for header in (["def render(", "    order: Annotated[", "        Order,", '        """The order.""",', "    ],",
-                        ") -> str:"], ['def strip(text, marker=r"""#"""):']):
-            with self.subTest(header=header):
-                self.assertEqual(code("a.py", header + doc)[len(header):], [True, False, False, True])
-        # The same hunks with the prose on the closing line, or an apostrophe hiding the closing quotes.
-        self.assertEqual(code("a.py", ['if retries are set (see the guide."""', "        for item in items:",
-                                       "            def render():", '                """', "                class Invoice:",
-                                       '                """']), [True, True, True, True, False, False])
-        self.assertEqual(code("a.py", ["if the order (paid or", "refunded, see the customer's notes.\x22\x22\x22",
-                                       "    def render(self):", '        """', "        class Invoice:", '        """']),
-                         [True, True, True, True, False, False])
-        # Prose of a docstring opened out of view, with an unbalanced `)` before its colon, is no header:
-        # the quotes after it close that docstring, and the definition after them is code.
-        self.assertEqual(code("a.py", ["    1) Load the order:", '    """', "class After:"]), [True, True, True])
-        # Ending a call with `)` on its own line opens no block: a triple quote after it still closes one.
-        self.assertEqual(code("a.py", ["    total=1,", ")", '"""', "class After:"]), [True, True, True, True])
-
-    def test_a_wrapped_header_docstring_creates_no_reading_order(self):
-        def patch(lines):
-            return f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
-        body = ['    """Format an order.', "", "    Example:", "", "    class Invoice:", "        pass", '    """',
-                "    return str(order)"]
-        user = File("app/totals.py", patch(["from billing import Invoice", "", "def total(invoice: Invoice):",
-                                            "    return invoice.amount"]), "added")
-        for header in (["def render(order, *, currency):"], ["def render(order):  # pragma: no cover"],
-                       ["def render(", "    order,", "    *,", "    currency,", "):"]):
-            with self.subTest(header=header):
-                plan = walkthrough.plan([File("app/format.py", patch(header + body), "added"), user], HEAD)
-                self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
-                self.assertFalse(plan["meaningful"])
-
     def test_other_languages_are_read_line_by_line_without_string_or_comment_state(self):
         # Only Python tracks strings and comments. Elsewhere every line is read as it stands: a definition
         # inside a block comment still counts (a documented limit), and nothing a string or a regular
@@ -438,8 +370,133 @@ class PlanTests(unittest.TestCase):
         plan = walkthrough.plan([config, DOCS, test, left, right], HEAD)
         self.assertEqual([row["path"] for row in plan["steps"]], ["a.py", "b.py", "tests/test_a.py", "app.toml", "README.md"])
 
+    def test_the_whole_file_tells_a_docstring_after_a_wrapped_or_commented_header(self):
+        # Issue 213: the docstring after these headers was read as code, so `class Invoice:` in it defined
+        # a name and ordered totals.py after format.py.
+        body = ['    """Format an order.', "", "    Example:", "", "    class Invoice:", "        pass", '    """',
+                "    return str(order)"]
+        user = File("app/totals.py", added_patch(["from billing import Invoice", "", "def total(invoice: Invoice):",
+                                                  "    return invoice.amount"]), "added")
+        for header in (["def render(order, *, currency):"], ["def render(order):  # pragma: no cover"],
+                       ["def render(", "    order,", "    *,", "    currency,", "):"],
+                       ["def render(", "    order: Order,", ") -> dict[str, int]:  # cached"],
+                       ["async def render(order,", "                 currency) -> str:"]):
+            with self.subTest(header=header):
+                lines = header + body
+                f = File("app/format.py", added_patch(lines), "added")
+                plan = walkthrough.plan([f, user], HEAD, "", whole({"app/format.py": lines}))
+                self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
+                self.assertFalse(plan["meaningful"])
+        # The same change with no whole file to read is read from the hunk alone, as before.
+        wrapped = File("app/format.py", added_patch(["def render(", "    order,", "):"] + body), "added")
+        self.assertEqual(walkthrough.plan([wrapped, user], HEAD)["steps"][-1]["after"], ["app/format.py"])
+
+    def test_the_whole_file_says_where_a_hunk_that_opens_inside_a_string_starts(self):
+        # The review findings on this change: a hunk that starts inside a module docstring holding an
+        # example header (commented, plain or wrapped) or keyword prose, with the closing quotes after it at
+        # any indent. The class after the closing quotes is code.
+        prefix = ['"""Notes.', "", "Example:", ""]
+        for example in (["def render():  # example"], ["def render():"], ["def demo(", "    order,", "):"],
+                        ["for each order (paid or", "refunded):"], ["if the order (the customer's) is paid"],
+                        ["if retries are set (see the guide."]):
+            for closer in ('"""', '    """'):
+                with self.subTest(example=example, closer=closer):
+                    lines = prefix + example + [closer, "", "class Real:", "    pass"]
+                    shown = lines[len(prefix):]
+                    start = len(prefix) + 1
+                    f = File("src/notes.py", f"@@ -{start},{len(shown) - 2} +{start},{len(shown)} @@\n"
+                             + "".join(f" {line}\n" for line in shown[:-2])
+                             + "".join(f"+{line}\n" for line in shown[-2:]), "modified")
+                    user = File("src/use.py", added_patch(["Real()"]), "added")
+                    read = whole({"src/notes.py": lines}, base={"src/notes.py": lines[:-2]})
+                    plan = walkthrough.plan([f, user], HEAD, OTHER, read)
+                    self.assertEqual(plan["steps"][-1]["after"], ["src/notes.py"])
+        # And an example inside a docstring the hunk starts in defines nothing.
+        lines = ['"""Notes.', "", "class Invoice:", "    pass", '"""']
+        f = File("src/notes.py", "@@ -2,1 +2,3 @@\n \n+class Invoice:\n+    pass\n", "modified")
+        user = File("src/use.py", added_patch(["Invoice()"]), "added")
+        plan = walkthrough.plan([f, user], HEAD, OTHER, whole({"src/notes.py": lines}))
+        self.assertEqual(plan["steps"][-1]["after"], [])
+
+    def test_string_lines_reads_the_file_with_the_python_tokenizer(self):
+        lines = walkthrough.string_lines
+        text = ("def f(\n    x,\n):  # note\n    '''Doc.\n    class Doc:\n    '''\nclass Code:\n"
+                '    y = f"""\n{x}\n"""\n')
+        self.assertEqual(lines(text, {}), [False, False, False, False, True, True, False, False, True, True])
+        # One-line strings inside a signature (one holding an apostrophe, a raw one holding `#`) and a
+        # multi-line one: only the lines inside the multi-line string start inside a string.
+        text = ('def f(\n    a: Annotated[str, """The customer\'s order."""],\n    b=r"""#""",\n'
+                '    c="""see note 1)\n    more""",\n) -> str:\n    """Doc.\n    class Doc:\n    """\n')
+        self.assertEqual(lines(text, {}), [False, False, False, False, True, False, False, True, True])
+        # A file that is not what the patch shows, or that does not tokenize, gives nothing.
+        self.assertIsNone(lines("x = 1\n", {1: "x = 2"}))
+        self.assertIsNone(lines("x = 1\n", {2: "y = 2"}))
+        self.assertIsNone(lines('x = """never closed\n', {}))
+        self.assertIsNone(lines("if x:\n    a = 1\n  b = 2\n", {}))
+
+    def test_a_file_that_differs_from_the_patch_or_is_not_python_is_read_from_the_hunk(self):
+        body = ["def render(", "    order,", "):", '    """', "    class Invoice:", '    """']
+        f = File("app/format.py", added_patch(body), "added")
+        user = File("app/totals.py", added_patch(["Invoice()"]), "added")
+        self.assertEqual(walkthrough.plan([f, user], HEAD, "", whole({"app/format.py": body}))["steps"][-1]["after"],
+                         [])
+        stale = whole({"app/format.py": body[:-1] + ["    pass"]})
+        self.assertEqual(walkthrough.plan([f, user], HEAD, "", stale)["steps"][-1]["after"], ["app/format.py"])
+        calls = []
+        walkthrough.plan([File("app/a.ts", added_patch(["export class Ledger {}"]), "added")], HEAD, "",
+                         lambda side, f: calls.append(f.path))
+        self.assertEqual(calls, [])
+
+        def broken(side, f):
+            raise OSError("gone")
+        self.assertEqual(walkthrough.plan([f, user], HEAD, "", broken)["steps"][-1]["after"], ["app/format.py"])
+
+    def test_removed_lines_are_read_against_the_base_file(self):
+        base = ['"""Notes.', "def demo(", "    x,", "):", '"""', "class Gone:", "    pass"]
+        f = File("src/old.py", "@@ -6,2 +5,0 @@\n-class Gone:\n-    pass\n", "modified")
+        user = File("src/use.py", added_patch(["Gone()"]), "added")
+        read = whole({"src/old.py": base[:5]}, base={"src/old.py": base})
+        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], ["src/old.py"])
+        inside = ['"""Notes.', "class Gone:", "    pass", '"""']
+        f = File("src/old.py", "@@ -2,2 +1,0 @@\n-class Gone:\n-    pass\n", "modified")
+        read = whole({"src/old.py": [inside[0], inside[3]]}, base={"src/old.py": inside})
+        self.assertEqual(walkthrough.plan([f, user], HEAD, OTHER, read)["steps"][-1]["after"], [])
+
+    def test_reader_reads_regular_blobs_at_pinned_commits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            def git(*args):
+                return subprocess.run(["git", "-C", tmp, *args], check=True, capture_output=True,
+                                      text=True).stdout.strip()
+            git("init", "-q")
+            git("config", "user.email", "t@example.com")
+            git("config", "user.name", "t")
+            git("config", "commit.gpgsign", "false")
+            Path(tmp, "a.py").write_text("x = 1\n")
+            git("add", ".")
+            git("commit", "-qm", "base")
+            base = git("rev-parse", "HEAD")
+            Path(tmp, "a.py").write_text("x = 2\n")
+            Path(tmp, "big.py").write_text("#" * (walkthrough.MAX_READ + 1))
+            Path(tmp, "bin.py").write_bytes(b"\0")
+            git("add", ".")
+            git("commit", "-qm", "head")
+            head = git("rev-parse", "HEAD")
+            read = walkthrough.reader(tmp, head, base)
+            self.assertEqual(read("head", File("a.py", "", "modified")), "x = 2\n")
+            self.assertEqual(read("base", File("a.py", "", "modified")), "x = 1\n")
+            self.assertEqual(read("base", File("b.py", "", "renamed", previous="a.py")), "x = 1\n")
+            for missing in ("big.py", "bin.py", "none.py"):
+                self.assertIsNone(read("head", File(missing, "", "added")))
+            # A base missing from the first root is read from the checkout.
+            self.assertEqual(walkthrough.reader(tmp, head, base, (Path(tmp) / "nowhere",))("base", File("a.py", "", "modified")),
+                             "x = 1\n")
+            self.assertIsNone(walkthrough.reader(tmp, "not-a-sha", base)("head", File("a.py", "", "modified")))
+            self.assertIsNone(walkthrough.reader(None, head, base)("head", File("a.py", "", "modified")))
+            with patch.object(walkthrough, "READ_SECONDS", 0):
+                self.assertIsNone(walkthrough.reader(tmp, head, base)("head", File("a.py", "", "modified")))
+
     def test_a_walkthrough_that_misplaces_a_line_is_refused(self):
-        with patch.object(walkthrough, "atoms", side_effect=lambda f: ATOMS(f) * 2), \
+        with patch.object(walkthrough, "atoms", side_effect=lambda f, strings=None: ATOMS(f) * 2), \
                 self.assertRaisesRegex(ValueError, "exactly once"):
             walkthrough.plan([STORE], HEAD)
 
@@ -724,6 +781,21 @@ class RequestTests(unittest.TestCase):
         self.assertNotIn("walkthrough", later)
         self.assertNotIn("Suggested reading order", later_posts[0])
         self.assertEqual(later["findings"], first["findings"])
+
+    def test_the_review_reads_whole_files_from_its_own_checkout_at_its_head(self):
+        made, asked = [], []
+
+        def reader(*args):
+            made.append(args)
+            return lambda side, f: asked.append((side, f.path))
+        with patch.object(walkthrough, "reader", side_effect=reader):
+            result, _, _, _ = self.review("always")
+        self.assertIn("walkthrough", result)
+        self.assertEqual([(Path(args[0]).resolve(), args[1]) for args in made], [(self.tmp.resolve(), HEAD)])
+        # Only the Python files to order are read, each side that has changed lines.
+        self.assertEqual(sorted(asked), [("base", "src/app/api.py"), ("base", "src/app/old.py"),
+                                         ("head", "src/app/api.py"), ("head", "src/app/store.py"),
+                                         ("head", "tests/test_store.py")])
 
     def test_a_routine_first_review_in_auto_mode_ends_the_offer(self):
         result, _, posts, _ = self.review("auto", HEAD, [STORE])
