@@ -43,6 +43,7 @@ def _stall(*args, **kwargs):
 
 def recover_with_slow_hashing(*args):
     _note_child()
+    patch.object(scanners.scan_cache, "reachable", return_value=True).start()
     with patch.object(scanners.scan_cache, "executable", return_value="/bin/sh"), \
             patch.object(scanners.scan_cache, "profile", side_effect=_stall):
         return scanners.recover(*args)
@@ -50,12 +51,14 @@ def recover_with_slow_hashing(*args):
 
 def recover_with_slow_git_read(*args):
     _note_child()
+    patch.object(scanners.scan_cache, "reachable", return_value=True).start()
     with patch.object(scanners, "git", side_effect=_stall):
         return scanners.recover(*args)
 
 
 def recover_with_slow_scan(*args):
     _note_child()
+    patch.object(scanners.scan_cache, "reachable", return_value=True).start()
     run = subprocess.run
 
     def scanner_stalls(argv, *rest, **options):
@@ -1061,16 +1064,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   time.monotonic()+15, head=self.head)
         self.assertEqual(head["comparison"], "unavailable")
 
-    def test_no_recovery_without_a_reachable_profile(self):
-        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(rule="PYSEC-1", line=None, message="x 1")])
-        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        # No advisory archive: nothing a recovery could match.
-        with patch.object(scanners.scan_cache, "executable", return_value="/bin/sh"), \
-                patch.object(scanners, "bounded", side_effect=AssertionError("a hopeless recovery")):
-            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
-                                  self.root / "empty-db", time.monotonic() + 30, head=self.head)
-        self.assertEqual(unprofiled["comparison"], "unavailable")
-
     def test_scanners_keep_temporary_files_in_the_scan_directory(self):
         binary = self.root / "bin" / "hadolint"
         binary.parent.mkdir()
@@ -1090,22 +1083,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
                                   self.root, time.monotonic() - 1, head=self.head)
         self.assertEqual(unprofiled["comparison"], "unavailable")
-
-    def test_capped_recoveries_run_before_head_only_ones(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        moved = dict(scanners.completed("osv-scanner", "a/requirements.txt", "local", [dict(advisory)]),
-                     profile="snapshot1")
-        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
-        base_scan = dict(scanners.completed("osv-scanner", "a/requirements.txt", "local", []), profile="snapshot2")
-        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in ("a/requirements.txt", LOCK)]
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
-                patch.object(scanners, "local", return_value=base_scan), \
-                patch.object(scanners, "bounded", return_value=None) as run:
-            scanners.compare_base({("osv-scanner", "a/requirements.txt"): moved, ("osv-scanner", LOCK): unprofiled},
-                                  files, self.root, self.root, self.head, self.root, time.monotonic() + 60,
-                                  head=self.head)
-        self.assertEqual([call.args[1][5] for call in run.call_args_list], [LOCK, "a/requirements.txt"])
 
     def test_no_reachability_probe_without_a_head_revision(self):
         unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(rule="PYSEC-1", line=None, message="x 1")])
@@ -1336,6 +1313,62 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   self.root, time.monotonic() + 60, head=self.head)
         self.assertEqual((head["comparison"], head["profile"]), ("unavailable", "snapshot1"))
 
+    def test_the_reachability_probe_runs_in_the_bounded_child(self):
+        # In the reviewer it would run outside every bound: it touches the advisory store.
+        _, unprofiled = self._unprofiled()
+        with patch.object(scanners.scan_cache, "reachable", side_effect=AssertionError("probed in the reviewer")), \
+                patch.object(scanners, "bounded", return_value=None) as run:
+            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
+                                  self.head, self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual(run.call_count, 1)
+        # In the child, an unreachable profile ends the recovery before any scan.
+        with patch.object(scanners.scan_cache, "reachable", return_value=False), \
+                patch.object(scanners, "local", side_effect=AssertionError("scanned without a profile")):
+            self.assertIsNone(scanners.recover(self.root, self.head, self.root, self.head, "osv-scanner", LOCK, LOCK,
+                                               self.root))
+
+    def test_a_recovery_runs_before_later_base_scans_can_spend_the_budget(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        # Compared first (hadolint sorts before osv-scanner): a head scan without a profile.
+        unprofiled = scanners.completed("hadolint", DOCKER, "local", [dict(advisory)])
+        profiled = dict(scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)]), profile="snapshot")
+        files = [self._lockfile(), source.File(DOCKER, "@@ -1 +1 @@\n-a\n+b\n", "modified")]
+
+        def slow_base_scan(*args, **options):
+            time.sleep(3)  # A later ordinary base scan uses up the whole budget.
+            return dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot")
+
+        with patch.object(scanners, "recover", recover_quickly), \
+                patch.object(scanners, "local", side_effect=slow_base_scan):
+            scanners.compare_base({("hadolint", DOCKER): unprofiled, ("osv-scanner", LOCK): profiled}, files,
+                                  self.root, self.root, self.head, self.root, time.monotonic() + 3, head=self.head)
+        self.assertEqual(unprofiled["comparison"], "complete")
+
+    def test_every_recovery_has_its_own_bounded_slot(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        head = dict(scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)]), profile="snapshot1")
+        base_scan = dict(scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)]), profile="snapshot2")
+        deadline = time.monotonic() + 120
+        rescan = {"findings": [dict(advisory)], "profile": "snapshot2", "baseline": None}
+        with patch.object(scanners, "local", return_value=base_scan), \
+                patch.object(scanners, "bounded", return_value=rescan) as run:
+            scanners.compare_base({("osv-scanner", LOCK): head}, [self._lockfile()], self.root, self.root, self.head,
+                                  self.root, deadline, head=self.head)
+        self.assertLessEqual(run.call_args.args[2], time.monotonic() + scanners.RECOVERY_SECONDS)
+        self.assertEqual(run.call_args.args[1][-1], "snapshot2")
+        self.assertEqual((head["comparison"], head["findings"][0]["change"]), ("complete", "also reported on base"))
+
+    def test_a_killed_recovery_leaves_no_directory_once_the_reviewer_exits(self):
+        marker = self.root / "leftover.pid"
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
+            self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
+                              "osv-scanner", LOCK, LOCK, self.root / "db"), time.monotonic() + 6))
+        scratch = Path(marker.with_suffix(".tmp-root").read_text())
+        # Removed already, or at the latest by the exit handler, with nothing in the background.
+        scanners._remove_leftovers()
+        self.assertFalse(scratch.exists())
+        self.assertEqual(scanners._LEFTOVERS, set())
+
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()
         with patch.object(scanners.scan_cache, "reachable", return_value=True), \
@@ -1353,6 +1386,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         head = dict(scanners.completed("osv-scanner", LOCK, "local", [advisory]), profile="snapshot3")
         base = dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot3")
         args = (self.root, self.head, self.root, self.head, "osv-scanner", LOCK, LOCK, self.root)
+        self.start(patch.object(scanners.scan_cache, "reachable", return_value=True))
         with patch.object(scanners, "local", side_effect=[head]) as scan:
             self.assertEqual(scanners.recover(*args, "snapshot3")["baseline"], None)
         self.assertEqual(scan.call_count, 1)
@@ -1362,20 +1396,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(scan.call_count, 2)
         with patch.object(scanners, "local", side_effect=[head, dict(base, profile="snapshot4")]):
             self.assertIsNone(scanners.recover(*args, "snapshot2"))
-
-    def test_a_head_only_recovery_uses_the_saved_base_and_the_rest_of_the_budget(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        head = dict(scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)]), profile="snapshot1")
-        base_scan = dict(scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)]), profile="snapshot2")
-        deadline = time.monotonic() + 120
-        rescan = {"findings": [dict(advisory)], "profile": "snapshot2", "baseline": None}
-        with patch.object(scanners, "local", return_value=base_scan), \
-                patch.object(scanners, "bounded", return_value=rescan) as run:
-            scanners.compare_base({("osv-scanner", LOCK): head}, [self._lockfile()], self.root, self.root, self.head,
-                                  self.root, deadline, head=self.head)
-        self.assertEqual(run.call_args.args[2], deadline)
-        self.assertEqual(run.call_args.args[1][-1], "snapshot2")
-        self.assertEqual((head["comparison"], head["findings"][0]["change"]), ("complete", "also reported on base"))
 
     def test_a_result_is_checked_data(self):
         row = dict(rule="R", message="m", line=None)

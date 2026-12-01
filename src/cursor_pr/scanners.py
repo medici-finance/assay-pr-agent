@@ -1,5 +1,6 @@
 """Native scanner summaries and opt-in, anchored rule IDs for Regular."""
 from collections import Counter, defaultdict
+import atexit
 import contextlib
 import ctypes
 import json
@@ -323,6 +324,9 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_
     caller's base scan of base_profile stands), or None. The caller checks that every head occurrence
     is kept.
     """
+    # Probed here, in the bounded child: a profile that cannot be reached ends the recovery at once.
+    if not scan_cache.reachable(tool, cache):
+        return None
     again = local(head_root, head, tool, path, cache, offline=True)
     if again["state"] != "complete" or not again.get("profile"):
         return None
@@ -513,6 +517,17 @@ def _read(fd, deadline):
                 return b"".join(chunks)
 
 
+# Scratch directories of killed recoveries not yet removed: removed at the latest when the reviewer exits.
+_LEFTOVERS = set()
+
+
+@atexit.register
+def _remove_leftovers():
+    for scratch in list(_LEFTOVERS):
+        shutil.rmtree(scratch, ignore_errors=True)
+        _LEFTOVERS.discard(scratch)
+
+
 def bounded(work, args, deadline):
     """work(*args) in a spawned child process, or None; it returns before the absolute deadline.
 
@@ -556,12 +571,13 @@ def bounded(work, args, deadline):
                 child.join(max(0, reap - time.monotonic()))
                 if child.exitcode is not None:
                     _reap_group(child.pid, reap)
-                # Removed in the background once the group is gone: a dying scanner may still be writing,
-                # and a scanner can leave many files, while the review goes on now.
-                try:
-                    threading.Thread(target=_remove_after_group, args=(scratch, child.pid), daemon=True).start()
-                except RuntimeError:
+                # Removed now, once the group is reaped. Whatever is left (a member still dying, or no
+                # time) is removed when the reviewer exits.
+                _LEFTOVERS.add(scratch)
+                if child.exitcode is not None and deadline - REAP_MARGIN - time.monotonic() > 0:
                     shutil.rmtree(scratch, ignore_errors=True)
+                    if not os.path.exists(scratch):
+                        _LEFTOVERS.discard(scratch)
         finally:
             _subreaper(False)
             for end in (receive, send):
@@ -572,15 +588,14 @@ def bounded(work, args, deadline):
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
     """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence.
 
-    Profiled local scans are compared first, each with one base scan while the deadline has time left.
-    Then recoveries, each in one child process ended at its limit (see bounded): a local head scan without
-    a profile has its head and base rescanned, within RECOVERY_SECONDS; then a head whose profile moved
-    before its base scan (an advisory refresh in between) has the head rescanned, and the base as well
-    unless that base scan read the same archive, with what is left of the deadline. A recovery that does not finish, or loses a head
-    occurrence, leaves the head's findings unchanged with the baseline unavailable.
+    Each profiled local scan is compared with one base scan while the deadline has time left. A local
+    head scan without a profile, or one whose profile moved before its base scan (an advisory refresh in
+    between), is recovered right away, in one child process ended within RECOVERY_SECONDS (see bounded):
+    the head is rescanned, and the base too unless the base scan already made read the same archive. A
+    recovery that does not finish, or loses a head occurrence, leaves the head's findings unchanged with
+    the baseline unavailable.
     """
     files = {file.path: file for file in files}
-    recoveries = []
     for (tool, path), check in sorted(checks.items()):
         if check["state"] != "complete" or not check["findings"]:
             continue
@@ -615,10 +630,10 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             baseline = []
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
             if not check.get("profile"):
-                # Only when a profile could be reached at all, and only while there is time: the probe
-                # reads no file contents, but it does touch the advisory store.
-                if head and deadline - time.monotonic() > 0 and scan_cache.reachable(tool, cache):
-                    recoveries.append((tool, path, check, file, old_path, root, None))
+                baseline = _recovered(check, head_root, head, root, base, tool, path, old_path, cache, None, deadline)
+                if baseline is None:
+                    continue
+                label(tool, file, check, baseline)
                 continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -628,34 +643,40 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
                 continue
             if before.get("profile") != check["profile"]:
                 # A base scan without a profile cannot be matched however often it runs.
-                if head and before.get("profile"):
-                    # The base is done: the recovery rescans only the head, if its snapshot matches.
-                    recoveries.append((tool, path, check, file, old_path, root, before))
+                baseline = before.get("profile") and _recovered(check, head_root, head, root, base, tool, path,
+                                                                old_path, cache, before, deadline)
+                if not isinstance(baseline, list):
+                    continue
+                label(tool, file, check, baseline)
                 continue
             baseline = before["findings"]
         else:
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
             continue
         label(tool, file, check, baseline)
-    # Capped recoveries first: a head-only one may use all that is left of the budget.
-    for tool, path, check, file, old_path, root, base_scan in sorted(recoveries, key=lambda r: r[6] is not None):
-        # With the base scan done, the head rescan may use what is left of the review's budget.
-        limit = deadline if base_scan else min(deadline, time.monotonic() + RECOVERY_SECONDS)
-        result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache,
-                                   base_scan and base_scan["profile"]), limit)
-        # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
-        if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
-                              - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
-            continue
-        # Reuse the saved base scan only for the very snapshot the rescan read.
-        if result["baseline"] is None and base_scan and base_scan["profile"] == result["profile"]:
-            baseline = base_scan["findings"]
-        else:
-            baseline = result["baseline"]
-        if baseline is None:
-            continue
-        check["findings"], check["profile"] = result["findings"], result["profile"]
-        label(tool, file, check, baseline)
+
+
+def _recovered(check, head_root, head, base_root, base, tool, path, old_path, cache, base_scan, deadline):
+    """Recover a head scan that cannot be compared as it is, now, within RECOVERY_SECONDS: each recovery
+    gets its own bounded slot as soon as it is needed. Returns the baseline and updates the head check,
+    or None."""
+    if not head:
+        return None
+    result = bounded(recover, (head_root, head, base_root, base, tool, path, old_path, cache,
+                               base_scan and base_scan["profile"]), min(deadline, time.monotonic() + RECOVERY_SECONDS))
+    # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
+    if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
+                          - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
+        return None
+    # Reuse the saved base scan only for the very snapshot the rescan read.
+    if result["baseline"] is None and base_scan and base_scan["profile"] == result["profile"]:
+        baseline = base_scan["findings"]
+    else:
+        baseline = result["baseline"]
+    if baseline is None:
+        return None
+    check["findings"], check["profile"] = result["findings"], result["profile"]
+    return baseline
 
 
 def label(tool, file, check, baseline):
