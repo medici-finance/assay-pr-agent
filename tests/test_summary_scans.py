@@ -855,7 +855,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(head["comparison"], "unavailable")
         self.assertEqual([r["rule"] for r in head["findings"]], ["PYSEC-1"])
 
-    def test_no_scan_starts_after_the_deadline_whatever_step_was_slow(self):
+    def test_no_base_scan_starts_after_a_slow_scan_spends_the_deadline(self):
         def advisory(name):
             return dict(rule=name, line=None, message="fixturelib 1.0.0")
         # Compared in this order: a/, b/ (unprofiled), c/.

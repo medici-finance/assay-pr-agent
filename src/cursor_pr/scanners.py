@@ -286,8 +286,8 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline):
 
     The head is never scanned again here. A head scan without a profile, or one whose profile moved
     before the base scan (an advisory refresh in between), keeps its findings with the baseline
-    unavailable; a later review, once the archive is stable, compares it. The only scan this starts is
-    the base scan, and only while the static-check deadline has time left.
+    unavailable; a later review compares it when no refresh lands between its scans. The only scan this
+    starts is the base scan, and only while the static-check deadline has time left.
     """
     files = {file.path: file for file in files}
     for (tool, path), check in sorted(checks.items()):
