@@ -128,7 +128,8 @@ class ArtifactTests(unittest.TestCase):
                 ("gitlab", "pipeline_project", 99), ("gitlab", "job_status", "running"),
                 ("gitlab", "report", fixture_report() | {"source_sha": "0"*40}),
                 ("github", "report", fixture_report() | {"repository": "other/repo"}),
-                ("github", "report", fixture_report() | {"expected_scans": 2})]:
+                ("github", "report", fixture_report() | {"expected_scans": 2}),
+                ("gitlab", "report", fixture_report() | {"findings": ["x"]})]:
             with self.subTest(provider=provider, attr=attr), patch.object(self, attr, value), \
                  patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}):
                 result, status, post = self.exercise(provider)
