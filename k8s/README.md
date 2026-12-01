@@ -228,7 +228,7 @@ kubectl -n pr-agent rollout status deploy/code-intel
   scheduled on the reviewer's node: the volume is ReadWriteOnce) and writes indexes to its own
   `code-intel-indexes` volume. `code-intel-repos` lists the repositories callers may name.
 - **Limits.** `api`: 1 CPU, 3Gi, up to 2 heads decoded in memory plus one load, `GOMEMLIMIT` 2400MiB, at most
-  256 MiB of index per head. `worker`: 2 CPU, 4Gi, one
+  160 MiB of index per head. `worker`: 2 CPU, 4Gi, one
   indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume.
 - Both containers run as UID 65532 with a read-only root filesystem, no capabilities and the
   `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod Security level.

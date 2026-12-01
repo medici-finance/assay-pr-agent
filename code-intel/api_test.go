@@ -375,20 +375,20 @@ func TestAnswersNameFailedUnits(t *testing.T) {
 	}
 }
 
-func TestReadyHeadWithFailedUnitsIsRetriedLater(t *testing.T) {
+func TestReadyHeadIsNotReindexed(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	run := []IndexerRun{{Language: "python", State: "ok", File: "python.scip"}, {Language: "go", State: "timeout"}}
-	body := `{"repo":"` + repoName + `","sha":"` + sha1 + `"}`
-	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Indexers: run, Updated: time.Now()})
-	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", body); w.Code != 200 {
-		t.Fatalf("requeued at once: %d", w.Code)
-	}
 	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Indexers: run, Updated: time.Now().Add(-time.Hour)})
-	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", body); w.Code != 202 {
-		t.Fatalf("not requeued: %d", w.Code)
+	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`); w.Code != 200 {
+		t.Fatalf("a ready head was queued again: %d", w.Code)
 	}
-	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Indexers: run[:1], Updated: time.Now().Add(-time.Hour)})
-	if w, _ := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+strings.Repeat("e", 40)+`"}`); w.Code != 202 {
-		t.Fatalf("%d", w.Code)
+}
+
+func TestFailedUnitsMakeNoSymbolExternal(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store) // its typescript run failed
+	_, out := call(t, api.Handler(), "POST", "/v1/definition", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`","symbol":"npm pkg 1 x/y()."}`)
+	if out["status"] != StatusOK || out["external"] != nil {
+		t.Fatalf("%v", out)
 	}
 }

@@ -8,6 +8,7 @@ package main
 import (
 	"archive/tar"
 	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -111,7 +112,8 @@ func gitEnv(home string) []string {
 		"GIT_CONFIG_GLOBAL=/dev/null",
 		"GIT_TERMINAL_PROMPT=0",
 		"GIT_NO_REPLACE_OBJECTS=1",
-		// A partial clone must not fetch missing objects: the worker has no network anyway.
+		// git 2.44 and later: never fetch a missing object (older git ignores it; partial
+		// clones are refused instead).
 		"GIT_NO_LAZY_FETCH=1",
 		"LC_ALL=C",
 	}
@@ -127,7 +129,10 @@ func TakeSnapshot(ctx context.Context, checkout, sha, dir, home string, lim Snap
 	if !fullSHA.MatchString(sha) {
 		return Snapshot{}, fmt.Errorf("not a full commit id")
 	}
-	entries, err := treeEntries(ctx, checkout, sha, home)
+	if partialClone(ctx, checkout, home) {
+		return Snapshot{}, errors.New("the checkout is a partial clone; its missing objects would be fetched")
+	}
+	entries, err := treeEntries(ctx, checkout, sha, home, lim.MaxFiles)
 	if err != nil {
 		return Snapshot{}, err
 	}
@@ -156,31 +161,67 @@ type treeEntry struct {
 	size            int64
 }
 
-// treeEntries lists the blobs and links of a commit's tree.
-func treeEntries(ctx context.Context, checkout, sha, home string) ([]treeEntry, error) {
-	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "ls-tree", "-r", "-z",
-		"--format=%(objectmode) %(objecttype) %(objectname) %(objectsize)%x09%(path)", sha+"^{tree}")
+// treeEntries lists the blobs and links of a commit's tree, at most max+1 of them. It uses
+// ls-tree's default format: with -z its paths are never quoted (--format quotes them in newer
+// git), and it streams, so a tree that expands to millions of paths stops at the limit.
+func treeEntries(ctx context.Context, checkout, sha, home string, max int) ([]treeEntry, error) {
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "ls-tree", "-r", "-z", "-l",
+		sha+"^{tree}")
 	cmd.Env = gitEnv(home)
 	var stderr strings.Builder
 	cmd.Stderr = &limitedWriter{w: &stderr, left: 4096}
-	out, err := cmd.Output()
+	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return nil, fmt.Errorf("git ls-tree: %v: %s", err, strings.TrimSpace(stderr.String()))
+		return nil, err
 	}
+	if err := cmd.Start(); err != nil {
+		return nil, err
+	}
+	defer cmd.Wait()
+	defer cmd.Process.Kill()
+	sc := bufio.NewScanner(out)
+	sc.Buffer(make([]byte, 64<<10), 1<<20)
+	sc.Split(func(data []byte, atEOF bool) (int, []byte, error) {
+		if i := bytes.IndexByte(data, 0); i >= 0 {
+			return i + 1, data[:i], nil
+		}
+		if atEOF && len(data) > 0 {
+			return len(data), data, nil
+		}
+		return 0, nil, nil
+	})
 	var entries []treeEntry
-	for _, rec := range strings.Split(string(out), "\x00") {
-		meta, name, ok := strings.Cut(rec, "\t")
+	for sc.Scan() {
+		meta, name, ok := strings.Cut(sc.Text(), "\t")
 		if !ok {
 			continue
 		}
-		f := strings.Fields(meta)
+		f := strings.Fields(meta) // mode type oid size
 		if len(f) != 4 || f[1] != "blob" {
 			continue // submodules (commit entries)
 		}
 		size, _ := strconv.ParseInt(f[3], 10, 64)
 		entries = append(entries, treeEntry{mode: f[0], oid: f[2], path: name, size: size})
+		if len(entries) > max {
+			return nil, fmt.Errorf("%w: more than %d files", errSnapshotLimit, max)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if err := cmd.Wait(); err != nil {
+		return nil, fmt.Errorf("git ls-tree: %v: %s", err, strings.TrimSpace(stderr.String()))
 	}
 	return entries, nil
+}
+
+// partialClone reports whether the checkout may be missing objects. git 2.39 has no way to
+// forbid lazy fetching, so such a checkout is refused rather than read.
+func partialClone(ctx context.Context, checkout, home string) bool {
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "config", "--get", "extensions.partialclone")
+	cmd.Env = gitEnv(home)
+	out, err := cmd.Output()
+	return err == nil && strings.TrimSpace(string(out)) != ""
 }
 
 // writeTar streams the entries as a tar archive for Extract: links as links (Extract skips
@@ -224,21 +265,17 @@ func writeTar(ctx context.Context, w io.Writer, checkout, home string, entries [
 		if e.mode == "120000" {
 			hdr.Typeflag, hdr.Size, hdr.Linkname = tar.TypeSymlink, 0, "?"
 		}
-		big := hdr.Typeflag == tar.TypeReg && e.size > lim.MaxFile
-		if big {
-			hdr.Size = e.size
+		if hdr.Typeflag == tar.TypeReg && e.size > lim.MaxFile {
+			// Over the per-file limit: a header Extract skips and counts, with no content.
+			hdr.Typeflag, hdr.Size = tar.TypeChar, 0
+		}
+		if err := ctx.Err(); err != nil {
+			return err
 		}
 		if err := tw.WriteHeader(hdr); err != nil {
 			return err
 		}
 		if hdr.Typeflag != tar.TypeReg {
-			continue
-		}
-		if big {
-			// Extract skips a file over the limit without reading it; write zeros it discards.
-			if _, err := io.CopyN(tw, zeros{}, e.size); err != nil {
-				return err
-			}
 			continue
 		}
 		head, err := br.ReadString('\n')
@@ -257,13 +294,6 @@ func writeTar(ctx context.Context, w io.Writer, checkout, home string, entries [
 		}
 	}
 	return tw.Close()
-}
-
-type zeros struct{}
-
-func (zeros) Read(p []byte) (int, error) {
-	clear(p)
-	return len(p), nil
 }
 
 type limitedWriter struct {

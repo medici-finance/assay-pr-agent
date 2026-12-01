@@ -138,8 +138,10 @@ type IndexerRun struct {
 	Bytes     int64   `json:"bytes,omitempty"`
 	Documents int     `json:"documents,omitempty"`
 	// PeakRSS is the child's maximum resident set in bytes, where the platform reports it.
-	PeakRSS int64  `json:"peak_rss,omitempty"`
-	Error   string `json:"error,omitempty"`
+	PeakRSS int64 `json:"peak_rss,omitempty"`
+	// occurrences counts the index's occurrences, for the head's budget; not stored.
+	occurrences int
+	Error       string `json:"error,omitempty"`
 }
 
 type Status struct {

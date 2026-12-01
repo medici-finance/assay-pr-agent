@@ -39,9 +39,10 @@ var DefaultAPIConfig = APIConfig{QueryTimeout: 2 * time.Second, LoadTimeout: 60 
 
 // MaxIndexBytes bounds the .scip bytes of one head: the worker refuses a larger index and the
 // API never loads more. Loading takes about 3.4 times the file size at its peak (a 147 MB Go
-// index: 496 MB resident, 0.9 s), so MaxLoaded (2) heads plus one load at this bound fit under
+// index: 496 MB resident, 0.9 s), so MaxLoaded (2) heads plus one load at this bound (about
+// 550 MB each) fit under
 // the api container's GOMEMLIMIT (2400MiB of a 3Gi limit); typical heads are a few MB.
-const MaxIndexBytes = 256 << 20
+const MaxIndexBytes = 160 << 20
 
 type API struct {
 	cfg      APIConfig
@@ -181,9 +182,9 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 		// A failed head is retried, but not more often than failedRetry, and not after
 		// maxAttempts: a commit that kills the worker would otherwise stall the queue for good.
 		st.State == StateFailed && (time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
-		// A ready head whose other units failed is retried on the same terms.
-		st.State == StateReady && (len(a.failedUnits(body.Repo, body.SHA)) == 0 ||
-			time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts):
+		// A ready head stays as it is, failed units and all: re-indexing it would take down
+		// the answers that work, and most unit failures repeat.
+		st.State == StateReady:
 		writeJSON(w, http.StatusOK, st)
 		return
 	}
@@ -289,6 +290,11 @@ func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int
 	// Some units failed: references (or a symbol's definition) there are missing, so the
 	// answer says which, rather than passing for complete.
 	res.Incomplete = a.failedUnits(q.Repo, q.SHA)
+	if len(res.Incomplete) > 0 {
+		// No definition among the units that worked does not make a symbol external: it may
+		// be defined in one that failed.
+		res.External = false
+	}
 	return res
 }
 
@@ -450,6 +456,7 @@ func (a *API) touch(key string) {
 func (a *API) load(ctx context.Context, dir string, st Status) (*Head, error) {
 	var indexes []*Index
 	var total int64
+	occurrences := 0
 	for _, run := range st.Indexers {
 		if run.State != "ok" || run.File == "" || filepath.Base(run.File) != run.File {
 			continue
@@ -471,19 +478,14 @@ func (a *API) load(ctx context.Context, dir string, st Status) (*Head, error) {
 		if int64(len(b)) != info.Size() {
 			return nil, errors.New("index changed while loading")
 		}
-		ix, err := DecodeIndex(ctx, b)
+		// The head's occurrence budget is shared: decoding stops as soon as it is spent.
+		ix, err := DecodeIndexLimit(ctx, b, MaxOccurrences-occurrences)
 		if err != nil {
 			return nil, err
 		}
+		occurrences += ix.Occurrences
 		ix.Documents = inside(ix.Documents, run.Prefix)
 		indexes = append(indexes, ix)
-	}
-	occurrences := 0
-	for _, ix := range indexes {
-		occurrences += ix.Occurrences
-	}
-	if occurrences > MaxOccurrences {
-		return nil, fmt.Errorf("%d occurrences, over the %d limit", occurrences, MaxOccurrences)
 	}
 	return NewHead(ctx, indexes, total)
 }

@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -167,5 +168,36 @@ func TestSnapshotSkipsLargeFilesUnread(t *testing.T) {
 	snap, err := TakeSnapshot(context.Background(), repo, sha, t.TempDir(), t.TempDir(), SnapshotLimits{MaxFiles: 10, MaxBytes: 1 << 20, MaxFile: 4})
 	if err != nil || snap.Files != 0 || snap.Skipped != 2 {
 		t.Fatalf("%+v %v", snap, err)
+	}
+}
+
+func TestSnapshotKeepsUnusualNamesAndRefusesPartialClones(t *testing.T) {
+	repo, _ := gitRepo(t)
+	os.WriteFile(filepath.Join(repo, "caf\u00e9.py"), []byte("x = 1\n"), 0o640)
+	os.WriteFile(filepath.Join(repo, `a"b.py`), []byte("y = 1\n"), 0o640)
+	exec.Command("git", "-C", repo, "add", "-A").Run()
+	cmd := exec.Command("git", "-c", "user.name=t", "-c", "user.email=t@e", "commit", "-qm", "names")
+	cmd.Dir = repo
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v %s", err, out)
+	}
+	sha, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	head := string(bytes.TrimSpace(sha))
+	dir := t.TempDir()
+	if _, err := TakeSnapshot(context.Background(), repo, head, dir, t.TempDir(), DefaultSnapshotLimits); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{"caf\u00e9.py", `a"b.py`} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err != nil {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+	if _, err := TakeSnapshot(context.Background(), repo, head, t.TempDir(), t.TempDir(), SnapshotLimits{MaxFiles: 2, MaxBytes: 1 << 20, MaxFile: 1 << 20}); err == nil {
+		t.Fatal("a tree over the file limit was listed whole")
+	}
+	exec.Command("git", "-C", repo, "config", "extensions.partialclone", "origin").Run()
+	if _, err := TakeSnapshot(context.Background(), repo, head, t.TempDir(), t.TempDir(), DefaultSnapshotLimits); err == nil ||
+		!strings.Contains(err.Error(), "partial clone") {
+		t.Fatalf("got %v", err)
 	}
 }

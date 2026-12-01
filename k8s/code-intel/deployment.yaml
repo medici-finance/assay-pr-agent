@@ -69,7 +69,7 @@ spec:
             - name: CODE_INTEL_MAX_RESULTS
               value: "100"
             # Heads kept decoded in memory, besides the one load that may run. A head's indexes
-            # are at most 256 MiB and take up to about 3.4 times that while loading (measured);
+            # are at most 160 MiB and take up to about 3.4 times that while loading (measured);
             # keep the memory limit in step if you raise this.
             - name: CODE_INTEL_MAX_LOADED
               value: "2"
@@ -113,7 +113,7 @@ spec:
             # (scip-go, 3,082 files), 1.4 GiB (scip-python, this repository).
             - name: CODE_INTEL_MEMORY_MB
               value: "2048"
-            # The worker's own heap: it decodes each index once (up to 256 MiB) to check it.
+            # The worker's own heap: it decodes each index once (up to 160 MiB) to check it.
             - name: GOMEMLIMIT
               value: 1GiB
           resources:

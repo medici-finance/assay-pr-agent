@@ -316,6 +316,11 @@ func decodeToolInfo(b []byte, ix *Index) error {
 // DecodeIndex parses a whole index. It checks ctx between documents, so a deadline stops a
 // large index part way rather than after it.
 func DecodeIndex(ctx context.Context, b []byte) (*Index, error) {
+	return DecodeIndexLimit(ctx, b, MaxOccurrences)
+}
+
+// DecodeIndexLimit stops with an error once the index holds more than limit occurrences.
+func DecodeIndexLimit(ctx context.Context, b []byte, limit int) (*Index, error) {
 	ix := &Index{}
 	r := reader{b: b}
 	for !r.done() {
@@ -337,8 +342,8 @@ func DecodeIndex(ctx context.Context, b []byte) (*Index, error) {
 				return nil, err
 			}
 			ix.Occurrences += len(d.Occurrences)
-			if ix.Occurrences > MaxOccurrences {
-				return nil, fmt.Errorf("%w: over %d", errTooManyOccurrences, MaxOccurrences)
+			if ix.Occurrences > limit {
+				return nil, fmt.Errorf("%w: over %d", errTooManyOccurrences, limit)
 			}
 			ix.Documents = append(ix.Documents, d)
 		}

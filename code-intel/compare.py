@@ -105,7 +105,10 @@ def compare_merge(args, ci, merge):
     timing = {"merge": merge, "head": head, "files": len(files)}
 
     start = time.monotonic()
-    repo_index.build(checkout, head, args.cache_dir)
+    try:
+        repo_index.build(checkout, head, args.cache_dir)
+    except source.ReviewError as error:  # over the index's limits: the current answer is "none"
+        timing["repo_index_error"] = str(error)
     timing["repo_index_build_s"] = time.monotonic() - start
     start = time.monotonic()
     found = edit_evidence.signals(change.files, anchors)

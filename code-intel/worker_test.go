@@ -219,8 +219,8 @@ func TestShutdownLeavesTheRequestToRunAgain(t *testing.T) {
 	if st.State != StateQueued {
 		t.Fatalf("after shutdown: %+v", st)
 	}
-	if st.Attempts != 1 {
-		t.Fatalf("the attempt was not counted: %+v", st)
+	if st.Attempts != 0 {
+		t.Fatalf("an interrupted run was counted as an attempt: %+v", st)
 	}
 	if _, _, ok := store.Next(); !ok {
 		t.Fatal("request not left queued")

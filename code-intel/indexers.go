@@ -181,8 +181,10 @@ func removeRustConfig(src string) error {
 		}
 		// rust-analyzer.toml can set build-script and proc-macro commands. rust-analyzer 2026-11-16
 		// does not read it in `scip` (checked), but a later version might.
+		// rust-project.json replaces Cargo discovery and can name a sysroot whose rustc
+		// rust-analyzer would run.
 		if !d.IsDir() && (name == "rust-toolchain" || name == "rust-toolchain.toml" || name == "rust-analyzer.toml" ||
-			name == ".rust-analyzer.toml") {
+			name == ".rust-analyzer.toml" || name == "rust-project.json" || name == ".rust-project.json") {
 			return os.Remove(p)
 		}
 		return nil

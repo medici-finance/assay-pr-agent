@@ -158,9 +158,9 @@ func TestJavaPlanRunsNoProcessorOrBuildTool(t *testing.T) {
 
 func TestRustPlanDisablesRepositoryCode(t *testing.T) {
 	steps, src := planFor(t, "rust", ".", "Cargo.toml", "build.rs", ".cargo/config.toml", "sub/.cargo/config",
-		"rust-toolchain.toml", "sub/rust-toolchain", "src/lib.rs", "rust-analyzer.toml", "sub/.rust-analyzer.toml")
+		"rust-toolchain.toml", "sub/rust-toolchain", "src/lib.rs", "rust-analyzer.toml", "sub/.rust-analyzer.toml", "rust-project.json", "sub/.rust-project.json")
 	for _, gone := range []string{".cargo", "sub/.cargo", "rust-toolchain.toml", "sub/rust-toolchain", "rust-analyzer.toml",
-		"sub/.rust-analyzer.toml"} {
+		"sub/.rust-analyzer.toml", "rust-project.json", "sub/.rust-project.json"} {
 		if _, err := os.Stat(filepath.Join(src, gone)); err == nil {
 			t.Errorf("%s left in the snapshot", gone)
 		}

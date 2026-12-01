@@ -40,7 +40,8 @@ indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for 
 
 - `ok`, with results;
 - `not_indexed`: the head is not ready, its index could not be loaded (a failed load is
-  retried after a minute; a head over 6 million occurrences is refused), or no unit that
+  retried after a minute; a head over 6 million occurrences, counted across its units, is
+  refused by the worker), or no unit that
   indexed successfully covers this file;
 - `timeout`: the deadline passed (authorization has its own 3 s budget before it). No partial result is returned. A load that outlives the
   request continues, so the next query usually finds the head loaded;
@@ -50,8 +51,10 @@ indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for 
 
 When some of a head's units failed (one Go module timed out, say), every answer from that head
 lists them in `incomplete`, so a references answer is never mistaken for the complete list.
-A file no successful unit covers answers `not_indexed`. A failed head, or a ready head with
-failed units, is queued again by a new request after 10 minutes, at most three times in all.
+Such an answer never says `external`: the definition may be in the unit that failed. A file no
+successful unit covers answers `not_indexed`. A failed head is queued again by a new request
+after 10 minutes, at most three times in all (a run cut short by a shutdown does not count). A
+ready head stays as it is, failed units and all.
 
 The service never falls back to a name search.
 
@@ -89,7 +92,9 @@ For each request the worker:
    applies the commit's own `.gitattributes`, so `export-ignore` could hide files from the
    index. Only regular files and directories are written: symbolic links are left out, so no
    indexer can be pointed outside the snapshot, and so are names holding a control character.
-   Limits: 100,000 files, 2 GiB, 32 MiB per file (larger files are skipped unread).
+   Limits: 100,000 files (the listing stops there), 2 GiB, 32 MiB per file (larger files are
+   skipped unread, and then answer `not_found`, not `not_indexed`). A partial clone is refused:
+   the pinned git 2.39 cannot be told not to fetch missing objects.
 2. Detects the units to index: Python, TypeScript/JavaScript and Java once per repository;
    each Go module (`go.mod`); each outermost Cargo workspace or crate.
 3. Runs one indexer at a time as a child process in its own process group, with an environment
@@ -99,8 +104,9 @@ For each request the worker:
    limit (4 GiB), with Node and the JVM given half of it (`CODE_INTEL_MEMORY_MB`, 2048).
    rust-analyzer and scip-go have no heap flag: one that outgrows the limit gets the container
    killed, and on restart the worker marks that head failed instead of running it again. It
-   also removes job directories a killed worker left in scratch. An index over 256 MiB is
-   refused; the api container never loads more for one head. Indexer output goes to the
+   also removes job directories a killed worker left in scratch. A head's indexes over
+   160 MiB, or 6 million occurrences, together are refused unit by unit; the api container
+   never loads more for one head. Indexer output goes to the
    worker's log only: a status shows callers the exit status, never the indexer's messages.
 4. Checks each index decodes and has documents, then publishes it under
    `indexes/<repo>/<sha>/<toolset>/`, where the toolset id hashes every indexer's name and
@@ -145,7 +151,7 @@ for any language, no `rustc`, and no Gradle or Maven.
 | TypeScript/JS | Node running the TypeScript compiler API. | No package manager; `node_modules` is not installed. TypeScript does not load tsconfig language-service plugins when compiling. | Types from dependencies are missing; calls through them may not resolve. |
 | Go | `go list` (through `go/packages`) and the type checker. | `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=mod`, `GOWORK=off`, `GOENV=off`, `CGO_ENABLED=0` (no cgo, so no `pkg-config` or C compiler), an empty module cache. | Packages from modules that are not vendored are missing; their symbols are unresolved. The repository's own packages are indexed. |
 | Java | `javac` with `-proc:none` (no annotation processor runs) and the pinned scip javac plugin, over the source files alone; then `scip-java aggregate`. Code is compiled, never run. | No build tool is run or read (no Gradle or Maven: both execute repository code). No dependency jars. | Members of unresolved dependency types are not indexed; Lombok and other annotation-processor output is absent. |
-| Rust | `rust-analyzer scip` and `cargo metadata`/`cargo locate-project` (manifest reading only). | Build scripts and proc macros disabled; `CARGO_NET_OFFLINE`; an empty `CARGO_HOME`; `.cargo/config*` and `rust-toolchain*` files are removed from the snapshot first (they can name a `rustc` wrapper or a toolchain to install). No `rustc` is shipped, so `cargo metadata` falls back to `--no-deps`. | No dependency crates or standard library. Items generated by proc macros (`#[derive(Serialize)]` impls, `#[tokio::main]` bodies) and by `build.rs` (`include!(concat!(env!("OUT_DIR"), ...))`) are missing. |
+| Rust | `rust-analyzer scip` and `cargo metadata`/`cargo locate-project` (manifest reading only). | Build scripts and proc macros disabled; `CARGO_NET_OFFLINE`; an empty `CARGO_HOME`; `.cargo/config*`, `rust-toolchain*`, `rust-analyzer.toml` and `rust-project.json` files are removed from the snapshot first (they can name a `rustc` wrapper, a toolchain to install, build-script commands, or a sysroot whose `rustc` would run). No `rustc` is shipped, so `cargo metadata` falls back to `--no-deps`. | No dependency crates or standard library. Items generated by proc macros (`#[derive(Serialize)]` impls, `#[tokio::main]` bodies) and by `build.rs` (`include!(concat!(env!("OUT_DIR"), ...))`) are missing. |
 
 `ci/smoke-code-intel.sh` checks this in the built image: a repository with one module per
 language, indexed with no network in the hardened runtime, must resolve a call site per

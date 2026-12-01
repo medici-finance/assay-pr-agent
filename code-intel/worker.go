@@ -90,16 +90,28 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		}
 	}
 	var total int64
+	occurrences := 0
 	for i, u := range units {
 		if ctx.Err() != nil {
-			return fail(fmt.Errorf("time limit: %w", ctx.Err()))
+			// Out of time: the units already indexed stand, the rest are recorded as timed out.
+			for _, rest := range units[i:] {
+				tool, _ := w.store.toolset.Tool(rest.Language)
+				lang := rest.Language
+				if rest.Dir != "." {
+					lang += ":" + rest.Dir
+				}
+				st.Indexers = append(st.Indexers, IndexerRun{Language: lang, Indexer: tool.Name, Version: tool.Version,
+					State: "timeout", Error: "the commit's time limit was reached first"})
+			}
+			break
 		}
 		tool, _ := w.store.toolset.Tool(u.Language)
 		work := filepath.Join(job, fmt.Sprintf("unit-%d", i))
 		out := filepath.Join(head, u.OutputName())
 		// The API loads a head's indexes together: each unit gets what the others left.
-		res := w.runUnit(ctx, u, tool, req, src, work, out, w.limits.MaxOutput-total)
+		res := w.runUnit(ctx, u, tool, req, src, work, out, w.limits.MaxOutput-total, MaxOccurrences-occurrences)
 		total += res.Bytes
+		occurrences += res.occurrences
 		st.Indexers = append(st.Indexers, res)
 		os.RemoveAll(work)
 		w.logf("%s@%s %s:%s %s in %.1fs (%d documents, %d bytes, peak %d MiB)%s", req.Repo, req.SHA[:12],
@@ -124,7 +136,8 @@ func suffix(s string) string {
 	return ": " + s
 }
 
-func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, src, work, out string, budget int64) (res IndexerRun) {
+func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, src, work, out string, budget int64,
+	occurrenceBudget int) (res IndexerRun) {
 	res = IndexerRun{Language: u.Language, Indexer: tool.Name, Version: tool.Version}
 	if u.Dir != "." {
 		res.Language += ":" + u.Dir
@@ -173,9 +186,10 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 	b, err := os.ReadFile(tmp)
 	if err == nil {
 		var ix *Index
-		ix, err = DecodeIndex(ctx, b)
+		// The head's occurrences are loaded together: each unit gets what the others left.
+		ix, err = DecodeIndexLimit(ctx, b, occurrenceBudget)
 		if err == nil {
-			res.Documents = len(ix.Documents)
+			res.Documents, res.occurrences = len(ix.Documents), ix.Occurrences
 			res.Prefix, err = documentPrefix(ix.ProjectRoot, src)
 		}
 	}
@@ -269,7 +283,9 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			// Shutting down: the request stays queued and runs again. Its status says queued,
 			// keeping the attempt count, so the next worker neither takes it for a run that
 			// killed the worker nor retries it past maxAttempts.
+			// An interrupted run is not an attempt.
 			st.State, st.Indexers, st.Error, st.Updated = StateQueued, nil, "", time.Now().UTC()
+			st.Attempts--
 			if err := w.store.WriteStatus(st); err != nil {
 				log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
 			}
