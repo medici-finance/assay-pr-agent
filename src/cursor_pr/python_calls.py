@@ -8,6 +8,8 @@ import warnings
 
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
 SCOPES = (*FUNCTIONS, ast.ClassDef)
+# The spellings the repository index can look up; other names would only take up room.
+LOOKUP_NAME = re.compile(r"[A-Za-z_][A-Za-z_0-9]{2,95}")
 EXPRESSIONS_WITH_SCOPES = (ast.Lambda, ast.GeneratorExp, ast.ListComp, ast.SetComp, ast.DictComp)
 
 
@@ -64,7 +66,7 @@ def local_calls(data):
     # directly or through a helper, reaches the builtin. For any other name such a call
     # fails with NameError, so a call that runs at all reaches this function.
     targets = {node.name for node in tree.body if isinstance(node, FUNCTIONS) and not node.decorator_list
-               and node.name.isascii() and not hasattr(builtins, node.name)}
+               and LOOKUP_NAME.fullmatch(node.name) and not hasattr(builtins, node.name)}
     if not targets:
         return set()
     bindings = module_bindings(tree)

@@ -45,6 +45,9 @@ def attr(obj):
         self.assertEqual(local_calls(b"def check(): pass\ndef load():\n    return check()\nCONFIG = load()\n"),
                          {("check", 3, "caller"), ("load", 4, "caller")})
 
+    def test_only_names_the_index_can_look_up_are_targets(self):
+        self.assertEqual(local_calls(b"def go(): pass\ndef run(): pass\ngo()\nrun()\n"), {("run", 4, "caller")})
+
     def test_caller_must_be_spelled_as_the_definition(self):
         source = "def check(): pass\nｃｈｅｃｋ()\ncheck()\n".encode()
         self.assertEqual(local_calls(source), {("check", 3, "caller")})

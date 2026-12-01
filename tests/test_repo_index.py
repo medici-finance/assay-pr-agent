@@ -269,6 +269,12 @@ class RepositoryIndexTest(unittest.TestCase):
         self.assertEqual(index.lookup(self.cache, head, ["payable", "settle"], kinds=["definition"]),
                          [("api.mts", 1, "definition"), ("cjs.cts", 1, "definition")])
 
+    def test_callers_over_the_row_limit_are_kept_in_file_order(self):
+        data = b"def check(): pass\n" + b"check()\n" * (index.MAX_RECORDS + 500)
+        values = index.postings("python", data)
+        callers = sorted(line for _, line, kind in values if kind == "caller")
+        self.assertEqual(callers, list(range(2, index.MAX_RECORDS + 1)))
+
     def test_destructured_and_dotted_names_are_definitions(self):
         values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")
         self.assertTrue({("payout", 1, "definition"), ("alias_name", 1, "definition"),

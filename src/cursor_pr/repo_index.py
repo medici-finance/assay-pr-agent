@@ -78,7 +78,7 @@ def postings(language, data):
     rows = syntax(language, data)
     if language == "python":
         # A caller row replaces the plain reference at the same place.
-        for term, line, kind in local_calls(data):
+        for term, line, kind in sorted(local_calls(data), key=lambda row: (row[1], row[0])):
             rows.pop((term, line, "reference"), None)
             rows[term, line, kind] = None
     # When a large file has more rows than fit, keep definitions and imports, then callers,
