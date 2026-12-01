@@ -914,6 +914,39 @@ class F1Tests(unittest.TestCase):
         self.assertEqual(report["omitted"], sorted(["caf\\\\xe9.py", "caf\\xe9.py"]))
         self.assertEqual(report["passes"][0]["diff_paths"], ["x.py"])
 
+    def test_validation_draws_on_the_shared_shape_budget(self):
+        with contextlib.closing(self.two_file_change()) as nav:
+            item = dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="x.py", changed_line=3)
+            nav.shapes.clear()
+            with patch.object(nav, "patch_shape", side_effect=AssertionError("budget spent")):
+                self.assertEqual(f1.validated([item], nav, {"seconds": 0})[0], [])
+            budget = {"seconds": 100}
+            self.assertEqual(len(f1.validated([item], nav, budget)[0]), 1)
+            self.assertLess(budget["seconds"], 100)
+            # A known shape costs nothing, even with the budget spent.
+            self.assertEqual(len(f1.validated([item], nav, {"seconds": 0})[0]), 1)
+
+    def test_a_huge_single_line_is_never_held_whole(self):
+        import tracemalloc
+        self.git("checkout", "--", "x.py")
+        (self.repo / "min.js").write_text("a" * 4_000_000 + "\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "minified")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "min.js").write_text("b" * 4_000_000 + "\n")
+        self.git("commit", "-qam", "rebuilt")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            tracemalloc.start()
+            try:
+                rows, heads, mode = nav.patch_shape("min.js")
+                peak = tracemalloc.get_traced_memory()[1]
+            finally:
+                tracemalloc.stop()
+        self.assertEqual((len(rows), heads, mode), (2, {1}, False))
+        self.assertLess(peak, 1_000_000)
+
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")
         self.assertEqual(field["default"], "0")

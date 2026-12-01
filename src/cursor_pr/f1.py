@@ -20,8 +20,9 @@ MODEL = "gpt-6.2-sol"
 # An anchor longer than this does not tie a finding to the change by containing a changed line;
 # the finding must name its cause.
 ANCHOR_TIE_LINES = 40
-# Coverage is replayed from receipts after each pass. Both passes share one budget, which the poller's
-# deadline includes; once it is spent, the diffs not yet replayed count as unread.
+# Patch shapes computed after the passes, for the coverage replay and for validating findings, share
+# one budget, which the poller's deadline includes. Once it is spent, a diff not yet shaped counts as
+# unread and cannot be cited by line.
 REPLAY_SECONDS = 600
 PASS_SECONDS = 3600
 SKILLS = {
@@ -101,22 +102,38 @@ def inspect_events(stream, row):
     row["model_usage"] = turns[0]
 
 
-def file_level(navigator, path):
+def shape(navigator, path, budget=None):
+    """A path's patch shape, drawing on the shared shape budget when one is given. Once the budget is
+    spent, a shape not already known is unavailable and the path cannot be cited by line."""
+    if budget is None or path in navigator.shapes:
+        return navigator.patch_shape(path)
+    remaining = min(budget["seconds"], f1_navigator.SHAPE_SECONDS)
+    if remaining <= 0:
+        raise f1_navigator.InputError("The shape budget for this review is spent.")
+    started = time.monotonic()
+    try:
+        return navigator.patch_shape(path, seconds=f1_navigator.SHAPE_SECONDS
+                                     if remaining >= f1_navigator.SHAPE_SECONDS - 1 else remaining)
+    finally:
+        budget["seconds"] -= time.monotonic() - started
+
+
+def file_level(navigator, path, budget=None):
     """Whether the frozen diff changes path as a whole: deleted, its file mode or type changed, its
     content binary, or no head line to cite at all (an added empty file)."""
     return (isinstance(path, str) and path in navigator.changes and
-            (navigator.changes[path] == "D" or navigator.patch_shape(path)[2] or navigator.has_binary_side(path)
-             or not navigator.patch_shape(path)[1]))
+            (navigator.changes[path] == "D" or shape(navigator, path, budget)[2] or navigator.has_binary_side(path)
+             or not shape(navigator, path, budget)[1]))
 
 
-def in_change(navigator, path, start, end):
+def in_change(navigator, path, start, end, budget=None):
     """Whether head lines start..end of path include a line the frozen diff adds or borders a removal."""
     if (type(start) is not int or type(end) is not int or not 1 <= start <= end or not isinstance(path, str)
             or path not in navigator.changes):
         return False
     if navigator.changes[path] == "D":
         return False  # A deleted file has no head lines; it is named as a cause with line 0.
-    heads = navigator.patch_shape(path)[1]
+    heads = shape(navigator, path, budget)[1]
     return any(start <= line <= end for line in heads)
 
 
@@ -130,7 +147,7 @@ def reported(path):
         return f1_navigator.Navigator.shown(path)
 
 
-def validated(items, navigator):
+def validated(items, navigator, budget=None):
     # Unchanged lines may be the anchor (a caller's regression can surface in an unchanged callee),
     # but a finding must overlap a changed hunk itself or name the changed head line behind it.
     findings, dropped = [], []
@@ -160,9 +177,9 @@ def validated(items, navigator):
         try:
             # A deletion or a file-mode change has no head line: naming the file is the link.
             short = type(start) is int and type(end) is int and end - start < ANCHOR_TIE_LINES
-            tied = ((short and in_change(navigator, path, start, end)) or
-                    in_change(navigator, cause_file, cause, cause) or
-                    (type(cause) is int and cause == 0 and file_level(navigator, cause_file)))
+            tied = ((short and in_change(navigator, path, start, end, budget)) or
+                    in_change(navigator, cause_file, cause, cause, budget) or
+                    (type(cause) is int and cause == 0 and file_level(navigator, cause_file, budget)))
         except (ValueError, OSError, subprocess.SubprocessError):
             tied = False
         if not tied:
@@ -245,7 +262,7 @@ def invoke(work, argv, prompt, env, row, navigator, opened=None, replay=None):
         items = response["findings"]
         if not isinstance(items, list) or type(response["evidence_complete"]) is not bool:
             raise ReviewError("Invalid F1 findings.")
-        findings, drops = validated(items, navigator)
+        findings, drops = validated(items, navigator, replay)
         return findings, drops, response["evidence_complete"]
 
 

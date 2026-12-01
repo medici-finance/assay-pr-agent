@@ -341,7 +341,12 @@ class Navigator:
             timer.daemon = True
             timer.start()
             try:
-                for raw in proc.stdout:
+                while raw := proc.stdout.readline(65536):
+                    # Only a line's start decides anything; the rest of a very long line is skipped,
+                    # never held, so a one-line minified file costs no more memory than a short one.
+                    rest = raw
+                    while not rest.endswith(b"\n") and (rest := proc.stdout.readline(65536)):
+                        pass
                     n += 1
                     marker = raw[:1]
                     if marker == b"@" and (h := HUNK.match(raw)):
