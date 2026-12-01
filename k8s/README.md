@@ -719,7 +719,7 @@ whose names are not Python builtins. Other references are candidate locations; a
 identifier match alone cannot establish which implementation is called. A new
 snapshot reuses parsing of unchanged blobs, with a separate parse per language.
 Each local repository retains its two most recently indexed complete revisions, the
-latest partial one (see below), and the complete revision the daily job last indexed, so
+latest partial one while it is newer than those (see below), and the complete revision the daily job last indexed, so
 explicit runs do not evict it: at most four. The lookup can
 select the nearest available snapshot on a newer base's first-parent chain (up to 512
 commits), restricted to the same Git common directory. Run the command for

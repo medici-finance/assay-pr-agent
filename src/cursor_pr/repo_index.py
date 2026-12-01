@@ -390,15 +390,19 @@ def build(repo, revision, cache_dir, *, scheduled=False, deadline=None):
             db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,?)", (where, checkout, kept))
             if before is not None and before[0] != checkout:
                 release_checkouts(db, [before[0]])  # the configured path now holds another repository
-        # Keep the two latest complete snapshots, the latest partial one and the scheduled one:
-        # a partial snapshot, which reviews never use, must not evict a complete one.
+        # Keep the two latest complete snapshots, the scheduled one, and the latest partial one
+        # while it is newer than every complete one (a later build may complete it): a partial
+        # snapshot, which reviews never use, must not evict a complete one, nor outlive them.
         drop_owners(db, """checkout=? AND revision NOT IN (SELECT revision FROM scheduled WHERE checkout=? AND
                                                             revision IS NOT NULL)
                            AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
                                            revision NOT IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 2)
                            AND seq NOT IN (SELECT seq FROM owners WHERE checkout=? AND
-                                           revision IN (SELECT revision FROM partial) ORDER BY seq DESC LIMIT 1)""",
-                    (checkout,) * 4)
+                                           revision IN (SELECT revision FROM partial) AND
+                                           seq > (SELECT coalesce(max(seq), 0) FROM owners WHERE checkout=? AND
+                                                  revision NOT IN (SELECT revision FROM partial))
+                                           ORDER BY seq DESC LIMIT 1)""",
+                    (checkout,) * 5)
     return commit, file_count, parsed
 
 
@@ -462,6 +466,8 @@ def reconcile(cache_dir, configured, deadline=None):
 
 @contextmanager
 def release_batch(db, deadline):
+    if deadline is not None:  # wait for the lock only as long as the run has left
+        db.execute(f"PRAGMA busy_timeout={int(max(deadline - time.monotonic(), 0.001) * 1000)}")
     try:
         db.execute("BEGIN IMMEDIATE")
     except sqlite3.OperationalError as error:

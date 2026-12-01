@@ -790,3 +790,42 @@ class RepositoryIndexTest(unittest.TestCase):
             index.build(self.repo, head, self.cache, deadline=now + 30)
         self.assertEqual(index.lookup(self.cache, head, ["payable"]), [])
         self.assertIsNone(index.indexed_ancestor(self.cache, self.repo, head))
+
+    def test_a_partial_snapshot_goes_once_a_complete_one_is_newer(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        self.git("config", "uploadpack.allowFilter", "true")
+        clone = self.repo.parent / "blobless"
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.repo.as_uri(), str(clone)],
+                       check=True, stderr=subprocess.DEVNULL)
+        partial = index.build(clone, "HEAD", self.cache)[0]
+        subprocess.run(["git", "-C", str(clone), "checkout", "-q"], check=True, stderr=subprocess.DEVNULL)
+        self.commit(**{"b.py": "def later(): pass\n"})
+        subprocess.run(["git", "-C", str(clone), "fetch", "-q", "origin"], check=True, stderr=subprocess.DEVNULL)
+        subprocess.run(["git", "-C", str(clone), "checkout", "-q", "origin/HEAD"], check=True, stderr=subprocess.DEVNULL)
+        index.build(clone, "HEAD", self.cache)
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertFalse(db.execute("SELECT 1 FROM owners WHERE revision=?", (partial,)).fetchone())
+
+    def test_each_cleanup_batch_waits_only_for_the_time_left(self):
+        other = self.second_repository()
+        for n in range(2):
+            self.commit_in(other, **{"b.py": f"def refundable_{n}(): pass\n"})
+            index.build(other, "HEAD", self.cache, scheduled=True)
+        now, clock, statements = index.time.monotonic(), [0], []
+        real_drop, real_connect = index.drop_owners, sqlite3.connect
+
+        def slow(*args):
+            real_drop(*args)
+            clock[0] += 1000
+
+        def traced(*args, **kwargs):
+            db = real_connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(index, "drop_owners", slow), patch.object(index.sqlite3, "connect", traced), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]):
+            index.reconcile(self.cache, [], now + 3000)
+        waits = [int(s.split("=")[1]) for s in statements if s.startswith("PRAGMA busy_timeout")]
+        # Each batch waits for the lock only as long as the run has left: 3000 s, then 2000 s, ...
+        self.assertEqual(waits[:2], [3_000_000, 2_000_000])
