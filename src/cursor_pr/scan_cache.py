@@ -17,6 +17,7 @@ SWEEP_INTERVAL = 86400
 # The daily sweep runs inside a review: it stops after this many seconds and visits shards in random
 # order, so later sweeps reach the rest.
 SWEEP_SECONDS = 2
+_clock = time.monotonic
 
 
 def digest(value):
@@ -58,6 +59,15 @@ def hadolint_config():
     return data
 
 
+def hadolint_discovery(home, cwd):
+    """Files Hadolint 2.15 looks for when it gets no --config, in its order (Config/Configfile.hs):
+    the working directory, the XDG config directory, its app data directory and the documents directory,
+    resolved for a run whose environment holds only PATH and HOME."""
+    hidden, visible, more = (".hadolint.yaml", ".hadolint.yml"), ("hadolint.yaml", "hadolint.yml"), ("config.yaml", "config.yml")
+    return ([cwd / name for name in hidden] + [home / ".config" / name for name in visible]
+            + [home / ".hadolint" / name for name in visible + more] + [home / name for name in hidden])
+
+
 def profile(tool, db):
     """The local runner supplies one file and built-in rules. CI profiles are unknown."""
     executable = shutil.which(tool)
@@ -70,7 +80,7 @@ def profile(tool, db):
                 archives.append((path.parent.name, file_digest(path)))
             if not archives:
                 return None
-        elif tool == "hadolint":
+        elif tool == "hadolint" and os.getenv("REVIEW_HADOLINT_CONFIG"):
             archives.append(("hadolint-config", hashlib.sha256(hadolint_config()).hexdigest()))
         return digest(["isolated-scan-v1", _code_version(SOURCES), tool, file_digest(Path(executable)), archives,
                        os.getenv("REVIEW_WITHHELD_IDENTIFIERS", ""),
@@ -116,15 +126,20 @@ def store(path, findings):
                       if entry.is_dir() and not entry.is_symlink() and entry != path.parent]
             random.shuffle(others)
             shards += others
-        stop = time.monotonic() + SWEEP_SECONDS
+        stop = _clock() + SWEEP_SECONDS
         for index, shard in enumerate(shards):
-            if index and time.monotonic() >= stop:
+            # The shard just written to is always pruned; the others stop at the sweep's time limit.
+            if index and _clock() >= stop:
                 break
-            # A write cut off by a hard kill leaves a .tmp file behind; it expires the same way.
-            for entry in [*shard.glob("*.json"), *shard.glob("*.tmp")]:
-                with contextlib.suppress(OSError):
-                    if entry.stat().st_mtime < now - RETENTION:
-                        entry.unlink()
+            with contextlib.suppress(OSError), os.scandir(shard) as entries:
+                for entry in entries:
+                    if index and _clock() >= stop:
+                        break
+                    # A write cut off by a hard kill leaves a .tmp file behind; it expires the same way.
+                    if entry.name.endswith((".json", ".tmp")):
+                        with contextlib.suppress(OSError):
+                            if entry.stat(follow_symlinks=False).st_mtime < now - RETENTION:
+                                os.unlink(entry.path)
     except OSError:
         pass
     finally:

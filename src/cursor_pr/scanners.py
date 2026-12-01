@@ -214,15 +214,17 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
             target.write_bytes(blob)
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "XDG_CONFIG_HOME": tmp, "XDG_CONFIG_DIRS": tmp}
             if tool == "hadolint":
-                # Ignore ambient system or user rules: only the built-in rules or the operator's
-                # REVIEW_HADOLINT_CONFIG apply, and the profile carries that file's digest.
-                config = home / "hadolint.yaml"
-                try:
-                    config.write_bytes(scan_cache.hadolint_config())
-                except OSError:
-                    result["reason"] = "REVIEW_HADOLINT_CONFIG is unreadable or over 64 KiB"
-                    return result
-                argv = [tool, "--config", str(config), "--format", "json", "--no-fail", "./" + path]
+                env = {"PATH": os.environ["PATH"], "HOME": tmp}
+                argv = [tool, "--format", "json", "--no-fail", "./" + path]
+                if os.getenv("REVIEW_HADOLINT_CONFIG"):
+                    # The operator's policy file; the profile carries its digest.
+                    config = home / "hadolint.yaml"
+                    try:
+                        config.write_bytes(scan_cache.hadolint_config())
+                    except OSError:
+                        result["reason"] = "REVIEW_HADOLINT_CONFIG is unreadable or over 64 KiB"
+                        return result
+                    argv[1:1] = ["--config", str(config)]
             elif tool == "zizmor":
                 argv = [tool, "--offline", "--no-exit-codes", "--format", "sarif", "./" + path]
             else:
@@ -247,16 +249,27 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
                 findings.extend(rows)
             if proc.returncode and not findings:
                 raise ValueError("Unclassified scanner exit")
+            # Without --config, Hadolint discovers a configuration file on its own. Any file it could
+            # have read is part of the profile, and such a result is never stored under the plain key.
+            discovered = [] if tool != "hadolint" or "--config" in argv else [
+                (str(candidate.relative_to(home)), scan_cache.file_digest(candidate))
+                for candidate in scan_cache.hadolint_discovery(home, base) if candidate.is_file()]
         result = completed(tool, path, "local", findings)
         after = scan_cache.profile(tool, cache)
         if profile and profile == after:
-            result["profile"] = profile
-            scan_cache.store(cached, findings)
+            if discovered:
+                result["profile"] = scan_cache.digest([profile, discovered])
+            else:
+                result["profile"] = profile
+                scan_cache.store(cached, findings)
         elif refresh and after and (remaining := timeout - (time.monotonic() - started)) > 0:
             # The refresh changed the archive. Scan again offline against the snapshot it left, so this
-            # result carries a profile the base scan can match.
+            # result carries a profile the base scan can match. The retry is used only if it read that
+            # same snapshot and kept every live finding; otherwise the live findings stand.
             again = local(root, head, tool, path, cache, timeout=remaining, offline=True)
-            if again["state"] == "complete" and again.get("profile"):
+            live = {(row["rule"], row["message"]) for row in findings}
+            if (again["state"] == "complete" and again.get("profile") == after
+                    and live <= {(row["rule"], row["message"]) for row in again["findings"]}):
                 return again
         return result
     except READ_ERRORS:
@@ -289,6 +302,9 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
         else:
             continue
         if not entry and ((file.status in ("added", "A") and not file.previous) or copied):
+            baseline = []
+        elif entry.startswith((b"100644 blob ", b"100755 blob ")) and file.previous and tool_for(old_path) != tool:
+            # Renamed into this scanner's scope from a path it does not check: nothing was reported before.
             baseline = []
         elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
               and check.get("profile") and check["source"] == "local"):

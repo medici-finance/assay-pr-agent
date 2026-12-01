@@ -547,7 +547,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         binary.parent.mkdir()
         binary.write_text("""#!/usr/bin/env python3
 import json, sys
-config = open(sys.argv[sys.argv.index('--config') + 1]).read().strip()
+config = open(sys.argv[sys.argv.index('--config') + 1]).read().strip() if '--config' in sys.argv else 'no --config'
 print(json.dumps([dict(file=sys.argv[-1],code='DL3026',message=config,line=1)]))
 """)
         binary.chmod(0o700)
@@ -564,7 +564,7 @@ print(json.dumps([dict(file=sys.argv[-1],code='DL3026',message=config,line=1)]))
             self.assertNotEqual(first["profile"], second["profile"])
         with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"]}):
             builtin = scanners.local(self.root, self.head, "hadolint", DOCKER, cache)
-        self.assertEqual(builtin["findings"][0]["message"], "{}")
+        self.assertEqual(builtin["findings"][0]["message"], "no --config")
 
     def test_a_daily_sweep_prunes_shards_that_receive_no_writes(self):
         results = self.root/"scanner-results"
@@ -607,6 +607,109 @@ print(json.dumps([dict(file=sys.argv[-1],code='DL3026',message=config,line=1)]))
             result = scanners.local(self.root, self.head, "hadolint", DOCKER, self.root / "state" / "osv-db")
         self.assertEqual(result["state"], "could-not-check")
         self.assertIn("REVIEW_HADOLINT_CONFIG", result["reason"])
+
+    def test_a_default_location_hadolint_config_affects_the_scan_and_the_profile(self):
+        binary = self.root / "bin" / "hadolint"
+        binary.parent.mkdir()
+        # Emulates Hadolint's own discovery of $HOME/.hadolint.yaml when it gets no --config.
+        binary.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+found = Path(os.environ['HOME'], '.hadolint.yaml')
+if '--config' in sys.argv:
+    policy = 'explicit --config'
+else:
+    policy = found.read_text().strip() if found.exists() else 'built-in'
+print(json.dumps([dict(file=sys.argv[-1],code='DL3007',message=policy,line=1)]))
+""")
+        binary.chmod(0o700)
+        original = tempfile.TemporaryDirectory
+
+        class Planted(original):
+            def __enter__(self):
+                path = super().__enter__()
+                Path(path, ".hadolint.yaml").write_text("ignored: [DL3008]\n")
+                return path
+
+        cache = self.root / "state" / "osv-db"
+        with patch.dict(os.environ, {"PATH": str(binary.parent) + os.pathsep + os.environ["PATH"]}):
+            with patch.object(scanners.tempfile, "TemporaryDirectory", Planted):
+                planted = scanners.local(self.root, self.head, "hadolint", DOCKER, cache)
+            plain = scanners.local(self.root, self.head, "hadolint", DOCKER, cache)
+        self.assertEqual(planted["findings"][0]["message"], "ignored: [DL3008]")
+        self.assertEqual(plain["findings"][0]["message"], "built-in")
+        self.assertFalse(plain.get("cache_hit"))
+        self.assertNotEqual(planted["profile"], plain["profile"])
+
+    def test_an_offline_retry_on_another_snapshot_keeps_the_live_findings(self):
+        binary = self.root/"bin"/"osv-scanner"
+        binary.parent.mkdir()
+        binary.write_text("""#!/usr/bin/env python3
+import json, os, sys
+from pathlib import Path
+db = Path(os.environ['OSV_SCANNER_LOCAL_DB_CACHE_DIRECTORY'])/'osv-scalibr'/'PyPI'/'all.zip'
+if '--download-offline-databases' in sys.argv:
+    db.write_bytes(b'v1')
+lock = sys.argv[sys.argv.index('--lockfile') + 1]
+vulns = [{"id":"PYSEC-1"}] if db.read_bytes() == b'v1' else []
+print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"name":"fixturelib","version":"1.0.0"},
+    "vulnerabilities":vulns}]}]}))
+""")
+        binary.chmod(0o700)
+        cache = self.root/"state"/"osv-db"
+        archive = cache/"osv-scalibr"/"PyPI"/"all.zip"
+        archive.parent.mkdir(parents=True)
+        archive.write_bytes(b"v0")
+        real = scanners.scan_cache.profile
+        calls = []
+
+        def profile(tool, db):
+            calls.append(tool)
+            if len(calls) == 3:
+                # Another review's refresh lands just before the offline retry starts.
+                archive.write_bytes(b"v2 without the advisory")
+            return real(tool, db)
+
+        with patch.dict(os.environ, {"PATH": str(binary.parent)+os.pathsep+os.environ["PATH"],
+                                     "REVIEW_OSV_DOWNLOAD_DATABASES": "1"}), \
+                patch.object(scanners.scan_cache, "profile", side_effect=profile):
+            result = scanners.local(self.root, self.head, "osv-scanner", LOCK, cache)
+        self.assertEqual([row["rule"] for row in result["findings"]], ["PYSEC-1"])
+        self.assertNotIn("profile", result)
+
+    def test_a_rename_into_scanner_scope_compares_with_an_empty_baseline(self):
+        moved = self.root/"ci"/"check.yml"
+        moved.parent.mkdir()
+        moved.write_text("on: push\n")
+        subprocess.run(["git","-C",str(self.root),"add","."],check=True)
+        subprocess.run(["git","-C",str(self.root),"-c","user.name=Test","-c","user.email=t@example.org",
+                        "commit","-qm","outside scope"],check=True)
+        base = subprocess.check_output(["git","-C",str(self.root),"rev-parse","HEAD"],text=True).strip()
+        file = source.File(WORKFLOW, "@@ -1 +1,2 @@\n on: push\n+jobs: {}\n", "renamed", previous="ci/check.yml")
+        head = dict(scanners.completed("zizmor",WORKFLOW,"local",
+                    [dict(rule="excessive-permissions",line=2,message="m")]), profile="tool1")
+        with patch.object(scanners,"local",side_effect=AssertionError("no base scan for an out-of-scope path")):
+            scanners.compare_base({("zizmor",WORKFLOW):head},[file],self.root,self.root,base,self.root,
+                                  time.monotonic()+15)
+        self.assertEqual(head["comparison"],"complete")
+        self.assertEqual(head["findings"][0]["change"],"introduced")
+
+    def test_the_sweep_checks_its_time_limit_inside_a_shard(self):
+        results = self.root/"scanner-results"
+        quiet = results/"cd"
+        quiet.mkdir(parents=True)
+        old = time.time() - scanners.scan_cache.RETENTION - 60
+        stale = []
+        for n in range(3):
+            stale.append(quiet/("cd"+str(n)*62+".json"))
+            stale[-1].write_text("{}")
+            os.utime(stale[-1], (old, old))
+        ticks = iter(range(1000))
+        with patch.object(scanners.scan_cache, "_clock", lambda: next(ticks)), \
+                patch.object(scanners.scan_cache, "SWEEP_SECONDS", 2.5):
+            scanners.scan_cache.store(results/"ab"/("ab"+"2"*62+".json"), [])
+        # The clock passes the limit after the first entry of the other shard.
+        self.assertEqual(sum(entry.exists() for entry in stale), 2)
 
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
