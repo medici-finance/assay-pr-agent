@@ -135,6 +135,51 @@ class EditEvidenceTest(unittest.TestCase):
         trusted_sources = prompt.split("\nUse only the supplied ", 1)[1].split("Do not use tools.", 1)[0]
         self.assertIn(", scanner evidence, and related head code.", trusted_sources)
 
+    def test_from_package_import_submodule_shows_the_submodule(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "# Package\n",
+                            "pkg/helper.py": "def fetch(): pass\n", "pkg/sub/use.py": "pass\n",
+                            "pkg/sub/__init__.py": "\n", "pkg/sub/tool.py": "def run(): pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n", "pkg/sub/use.py": "from .sub import tool\n"})
+        self.assertEqual(self.evidence(base, head, "app.py"), ["Import target pkg/helper.py:1: def fetch(): pass"])
+        base = self.commit({"pkg/use.py": "pass\n"})
+        head = self.commit({"pkg/use.py": "from .sub import tool\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/sub/tool.py:1: def run(): pass"])
+
+    def test_from_package_import_name_falls_back_to_the_package(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "VALUE = 1\ndef helper(): pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/__init__.py:2: def helper(): pass"])
+
+    def test_dotted_javascript_specifier_tries_source_extensions(self):
+        base = self.commit({"app.ts": "export {};\n", "user.service.ts": "export class UserService {}\n"})
+        head = self.commit({"app.ts": 'import { UserService } from "./user.service";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target user.service.ts:1: export class UserService {}"])
+
+    def test_import_target_line_matches_the_whole_imported_name(self):
+        base = self.commit({"app.ts": "export {};\n",
+                            "api.ts": "export const unsaved = 1;\nexport default function save() {}\n",
+                            "util.ts": "export function transform() {}\nexport const ns = 1;\n"})
+        head = self.commit({"app.ts": 'import save from "./api";\nimport ns from "./util";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target api.ts:2: export default function save() {}",
+                                                     "Import target util.ts:2: export const ns = 1;"])
+
+    def test_one_undecodable_blob_does_not_stop_later_evidence(self):
+        base = self.commit({"app.ts": "export {};\n", "good.ts": "export const ok = 1;\n"})
+        (self.repo/"bad.ts").write_bytes(b"export const bad = '\xff';\n")
+        base = self.commit({})
+        head = self.commit({"app.ts": 'import bad from "./bad";\nimport ok from "./good";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target good.ts:1: export const ok = 1;"])
+
+    def test_nearby_guard_is_found_just_below_a_long_hunk(self):
+        body = "".join(f"    step{i}(data)\n" for i in range(40))
+        tail = "".join(f"    keep{i}(data)\n" for i in range(6)) + "    if not ready(data):\n        return\n"
+        base = self.commit({"app.py": "def deliver(data):\n    if not data:\n        return\n" + body + tail})
+        changed = "".join(f"    other{i}(data)\n" for i in range(40))
+        head = self.commit({"app.py": "def deliver(data):\n" + changed + tail})
+        evidence = self.evidence(base, head)
+        self.assertIn("Nearby guard app.py:", str(evidence))
+        self.assertTrue(any("if not ready(data):" in item for item in evidence), evidence)
+
 
 if __name__ == "__main__":
     unittest.main()

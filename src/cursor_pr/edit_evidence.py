@@ -36,10 +36,12 @@ def declaration(line):
 
 
 def import_paths(path, spec, hint=""):
+    """Candidate groups, most specific first. Only the first group with a match is used."""
     if path.endswith(".py"):
         dots = len(spec) - len(spec.lstrip("."))
         module = spec[dots:].replace(".", "/")
-        if dots and not module:
+        sibling = dots and not module
+        if sibling:
             if not hint:
                 return []
             # from . import helper can load a sibling module. The package initializer alone
@@ -51,8 +53,13 @@ def import_paths(path, spec, hint=""):
             roots = [root]
         else:
             roots = [module, "src/" + module]
-        return [root + form for root in roots if not root.startswith(("../", "/")) and root != ".."
-                for form in (".py", "/__init__.py")]
+        roots = [root for root in roots if not root.startswith(("../", "/")) and root != ".."]
+        groups = []
+        if hint and not sibling:
+            # from pkg import helper loads pkg/helper.py when that submodule exists.
+            groups.append([root + "/" + hint + form for root in roots for form in (".py", "/__init__.py")])
+        groups.append([root + form for root in roots for form in (".py", "/__init__.py")])
+        return [group for group in groups if group]
     name = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
     if name == ".." or name.startswith(("../", "/")) or len(name) > 512:
         return []
@@ -62,12 +69,11 @@ def import_paths(path, spec, hint=""):
         if suffix in (".js", ".mjs", ".cjs"):
             replacements = {".js": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)}
             paths.extend(name[:-len(suffix)] + ext for ext in replacements[suffix])
-        return paths
-    if suffix and suffix != ".json":
-        return []
-    if suffix:
-        return [name]
-    return [prefix + ext for prefix in (name, name + "/index") for ext in JS]
+        return [paths]
+    if suffix == ".json":
+        return [[name]]
+    # ./user.service names user.service.ts: a suffix other than a source extension is part of the name.
+    return [[prefix + ext for prefix in (name, name + "/index") for ext in JS]]
 
 
 def signals(files, anchors):
@@ -103,7 +109,9 @@ def signals(files, anchors):
                     return result
             if touched_guard:
                 # Include the head's nearby guard if the guard moved beyond this hunk.
-                result.append(("nearby guard", file.path, str(max(1, hunk.target_start)), ""))
+                start = max(1, hunk.target_start)
+                end = max(start, hunk.target_start + hunk.target_length - 1)
+                result.append(("nearby guard", file.path, f"{start}:{end}", ""))
                 if len(result) >= MAX_SIGNALS:
                     return result
     return result
@@ -143,7 +151,10 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
     @lru_cache(maxsize=16)
     def lines(oid):
         blob = git("cat-file", "blob", oid)
-        return context.file_lines(blob.decode("utf8")) if b"\0" not in blob else []
+        try:
+            return context.file_lines(blob.decode("utf8")) if b"\0" not in blob else []
+        except UnicodeDecodeError:
+            return []  # Skip only this blob; other evidence can still be shown.
 
     output = []
 
@@ -199,21 +210,26 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             if len(output) >= MAX_PACKETS or time.monotonic() >= deadline:
                 break
             if kind == "import":
-                paths = import_paths(path, term, hint)
-                found = entries(tuple(paths)) if paths else {}
+                found = {}
+                for group in import_paths(path, term, hint):
+                    if found := entries(tuple(group)):
+                        break
                 if len(found) == 1:
                     target, oid = next(iter(found.items()))
                     content = lines(oid)
                     if content:
+                        name = re.compile(r"(?<![\w$])" + re.escape(hint) + r"(?![\w$])") if hint else None
                         number = next((i for i, line in enumerate(content, 1)
-                                       if hint and hint in line and ("export" in line or declaration(line) == hint)), 1)
+                                       if name and name.search(line) and ("export" in line or declaration(line) == hint)), 1)
                         add("Import target", target, number, content[number-1] or "(blank)")
             elif kind == "nearby guard":
                 oid = entries((path,)).get(path)
                 if oid:
                     content = lines(oid)
-                    n = int(term)
-                    for number in sorted(range(max(1, n-14), min(len(content), n+14)+1), key=lambda i: abs(i-n)):
+                    start, end = map(int, term.split(":"))
+                    # Measure from the hunk's edges: a guard moved just past a long hunk is still near it.
+                    for number in sorted(range(max(1, start-14), min(len(content), end+14)+1),
+                                         key=lambda i: max(start-i, i-end, 0)):
                         if number not in anchors[path] and GUARD.search(content[number-1]):
                             add("Nearby guard", path, number, content[number-1])
                             break
