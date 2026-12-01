@@ -66,3 +66,29 @@ func TestQueueOrderAndJunk(t *testing.T) {
 		t.Fatalf("%+v", st)
 	}
 }
+
+func TestQueueFromAnotherToolset(t *testing.T) {
+	old := testStore(t)
+	ts, _ := NewToolset([]Tool{{"python", "scip-python", "0.7.0"}})
+	cur := &Store{root: old.root, toolset: ts}
+	other, ready := strings.Repeat("a", 40), strings.Repeat("b", 40)
+	old.Enqueue(repoName, other, 8, time.Now())
+	old.Enqueue(repoName, ready, 8, time.Now())
+	// The current toolset already indexed one of them: that head must not be rebuilt.
+	cur.WriteStatus(Status{Repo: repoName, SHA: ready, State: StateReady})
+	req, _, ok := cur.Next()
+	if !ok || req.SHA != other {
+		t.Fatalf("%+v %v", req, ok)
+	}
+	if _, err := os.Stat(cur.queuePath(repoName, ready)); err == nil {
+		t.Fatal("a head this toolset already indexed was queued again")
+	}
+	for _, sha := range []string{other, ready} {
+		if _, err := os.Stat(old.queuePath(repoName, sha)); err == nil {
+			t.Fatalf("stale entry %s left", sha[:4])
+		}
+	}
+	if st, _ := cur.Status(repoName, ready); st.State != StateReady {
+		t.Fatalf("%+v", st)
+	}
+}

@@ -81,7 +81,7 @@ if [ "$run_suite" = 1 ]; then
     trap 'rm -f "$test_archive"' EXIT
     tar --exclude='__pycache__' -cf "$test_archive" tests bench k8s ci/capture-prompt.py ci/trusted.py \
         ci/smoke-laya.py ci/smoke-laya.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
-        Dockerfile laya-service/Dockerfile code-intel/Dockerfile code-intel/indexers/package.json \
+        Dockerfile laya-service/Dockerfile code-intel/Dockerfile code-intel/indexers/package.json code-intel/compare.py \
         compose.yaml compose.shepherd.yaml compose.trusted.yaml \
         laya-service/cmd/laya-calibrate/questions.json .gitignore .dockerignore .env.example AGENTS.md README.md
 fi

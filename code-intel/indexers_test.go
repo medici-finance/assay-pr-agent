@@ -204,3 +204,18 @@ func TestPythonSrcLayout(t *testing.T) {
 		}
 	}
 }
+
+func TestGoUsesAVendorTree(t *testing.T) {
+	steps, _ := planFor(t, "go", "svc", "svc/go.mod", "svc/vendor/modules.txt")
+	if envMap(steps[0].env)["GOFLAGS"] != "-mod=vendor" {
+		t.Fatalf("%v", steps[0].env)
+	}
+}
+
+func TestDetectsStubOnlyPython(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "types/api.pyi")
+	if units, _ := Detect(root, func(string) bool { return true }); len(units) != 1 || units[0].Language != "python" {
+		t.Fatalf("%v", units)
+	}
+}

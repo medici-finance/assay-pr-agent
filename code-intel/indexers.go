@@ -8,7 +8,7 @@ package main
 //     PATH, so Pyright cannot run one to discover search paths.
 //   - typescript: scip-typescript (the TypeScript compiler API). No package manager is run;
 //     types from dependencies that are not checked in are missing.
-//   - go: scip-go with GOTOOLCHAIN=local, GOPROXY=off, GOFLAGS=-mod=mod, an empty module cache
+//   - go: scip-go with GOTOOLCHAIN=local, GOPROXY=off, -mod=vendor (or -mod=mod), an empty module cache
 //     and CGO_ENABLED=0, so `go list` neither downloads nor runs cgo or pkg-config.
 //   - java: javac with -proc:none (no annotation processors) and the pinned scip javac plugin,
 //     over the source files alone (no build tool, no dependency jars), then
@@ -87,7 +87,7 @@ func Detect(root string, available func(string) bool) ([]Unit, error) {
 		}
 		rel, _ := filepath.Rel(root, p)
 		switch name := d.Name(); {
-		case strings.HasSuffix(name, ".py"):
+		case strings.HasSuffix(name, ".py") || strings.HasSuffix(name, ".pyi"):
 			found["python"] = true
 		case strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".tsx") || strings.HasSuffix(name, ".js") ||
 			strings.HasSuffix(name, ".jsx") || strings.HasSuffix(name, ".mjs") || strings.HasSuffix(name, ".cjs") ||
@@ -242,7 +242,7 @@ func plan(u Unit, t Tools, lim Limits, repo, sha, src, work, out string) ([]step
 		return []step{{argv: argv, env: env, dir: dir}}, nil
 	case "go":
 		env := append(baseEnv(home, filepath.Join(t.GoRoot, "bin")),
-			"GOROOT="+t.GoRoot, "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off", "GOFLAGS=-mod=mod",
+			"GOROOT="+t.GoRoot, "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off", "GOFLAGS="+goModFlag(dir),
 			"GOWORK=off", "GOENV=off", "CGO_ENABLED=0", "GOCACHE="+filepath.Join(work, "gocache"),
 			"GOMODCACHE="+filepath.Join(work, "gomodcache"), "GOPATH="+filepath.Join(work, "gopath"))
 		return []step{{argv: []string{t.ScipGo, "index", "--module-root", dir, "--repository-remote", repo,
@@ -319,6 +319,16 @@ func srcLayout(dir string) error {
 		return nil
 	}
 	return os.WriteFile(filepath.Join(dir, "pyrightconfig.json"), []byte(`{"extraPaths": ["src"]}`+"\n"), 0o640)
+}
+
+// goModFlag uses a module's checked-in vendor tree when it has one (vendor/modules.txt), so its
+// dependencies resolve with no module cache; `go list` itself refuses a vendor tree that does
+// not match go.mod. Otherwise -mod=mod, with the proxy off: dependencies stay unresolved.
+func goModFlag(dir string) string {
+	if info, err := os.Stat(filepath.Join(dir, "vendor", "modules.txt")); err == nil && info.Mode().IsRegular() {
+		return "-mod=vendor"
+	}
+	return "-mod=mod"
 }
 
 func nilIfEmpty(s string) any {

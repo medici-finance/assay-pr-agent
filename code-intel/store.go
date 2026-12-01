@@ -20,6 +20,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -262,7 +263,10 @@ func (s *Store) Enqueue(repo, sha string, max int, now time.Time) error {
 }
 
 // Next returns the oldest waiting request and its queue file.
-func (s *Store) Next() (Request, string, bool) {
+func (s *Store) Next() (Request, string, bool) { return s.next(false) }
+
+func (s *Store) next(rescanned bool) (Request, string, bool) {
+	moved := false
 	dir := filepath.Join(s.root, "queue")
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -270,11 +274,20 @@ func (s *Store) Next() (Request, string, bool) {
 	}
 	var best Request
 	var bestPath string
+	suffix := "-" + s.toolset.ID() + ".json"
 	for _, e := range entries {
 		if filepath.Ext(e.Name()) != ".json" {
 			continue
 		}
 		p := filepath.Join(dir, e.Name())
+		if !strings.HasSuffix(e.Name(), suffix) {
+			// Queued by an image with other indexers. Its head is indexed again under this
+			// toolset only if this toolset has no state for it yet; a head this toolset already
+			// indexed (or is indexing) is left as it is. Either way the stale entry goes.
+			s.requeue(p)
+			moved = true
+			continue
+		}
 		b, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -288,5 +301,30 @@ func (s *Store) Next() (Request, string, bool) {
 			best, bestPath = r, p
 		}
 	}
+	if moved && !rescanned {
+		return s.next(true) // the moved entries are candidates too
+	}
 	return best, bestPath, bestPath != ""
+}
+
+// requeue moves a request another toolset queued to this toolset's queue, unless this toolset
+// already has a status for that head, and removes the old entry.
+func (s *Store) requeue(path string) {
+	defer os.Remove(path)
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var r Request
+	if json.Unmarshal(b, &r) != nil || !fullSHA.MatchString(r.SHA) || r.Repo == "" {
+		return
+	}
+	if _, err := os.Stat(filepath.Join(s.HeadDir(r.Repo, r.SHA), "status.json")); err == nil {
+		return
+	}
+	if _, err := os.Stat(s.queuePath(r.Repo, r.SHA)); err == nil {
+		return
+	}
+	b, _ = json.Marshal(r) // keeps its place: Requested is unchanged
+	_ = writeAtomic(s.queuePath(r.Repo, r.SHA), b)
 }

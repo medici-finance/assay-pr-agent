@@ -78,9 +78,22 @@ class CodeIntel:
         return load, [json.loads(line) for line in out[1:]]
 
 
-def column(text, name):
+# Each indexer counts columns in its own position encoding: UTF-8 bytes (scip-go,
+# rust-analyzer) or UTF-16 code units (scip-python, scip-typescript, scip-java).
+UTF8 = (".go", ".rs")
+
+
+def encoded_column(path, text, index):
+    """One-based column of text[index] in the position encoding of path's indexer."""
+    before = text[:index]
+    if path.endswith(UTF8):
+        return len(before.encode("utf-8")) + 1
+    return len(before.encode("utf-16-le")) // 2 + 1
+
+
+def column(path, text, name):
     match = re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", text)
-    return match.start() + 1 if match else None
+    return encoded_column(path, text, match.start()) if match else None
 
 
 def locations(result):
@@ -142,7 +155,7 @@ def compare_merge(args, ci, merge):
             name = hint or term.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
             for number in sorted(lines.added):
                 text = lines[number]
-                col = column(text, name) if term.split("/")[-1] in text or term in text else None
+                col = column(path, text, name) if term.split("/")[-1] in text or term in text else None
                 if col:
                     ask({"type": "signal", "kind": "import", "path": path, "line": number, "term": term, "hint": hint,
                          "text": text.strip()[:160], "evidence": current[signal]},
@@ -173,7 +186,8 @@ def compare_merge(args, ci, merge):
                     continue  # the declaration itself
                 asked += 1
                 ask({"type": "definition", "path": f.path, "line": number, "term": name, "text": text.strip()[:160]},
-                    {"kind": "definition", "path": f.path, "line": number, "column": match.start(1) + 1})
+                    {"kind": "definition", "path": f.path, "line": number,
+                     "column": encoded_column(f.path, text, match.start(1))})
 
     # 3. The function around a changed line: the first of a file's added lines (up to 20) that
     # is inside one.
@@ -271,7 +285,8 @@ def compare_calls(args, ci, sha, count):
                 continue
             for match in CALL.finditer(line):
                 if match[1] not in SKIP and not re.match(r"\s*(?:def|func|function|fn|class|pub fn)\b", line[:match.start(1)]):
-                    candidates.append((path, number, match[1], match.start(1) + 1, line.strip()[:160]))
+                    candidates.append((path, number, match[1], encoded_column(path, line, match.start(1)),
+                                       line.strip()[:160]))
         if candidates:
             chosen.append(rng.choice(candidates))
     rows, queries = [], []

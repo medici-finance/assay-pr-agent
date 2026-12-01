@@ -10,6 +10,8 @@ set -eu
 image=${1:?usage: ci/smoke-code-intel.sh IMAGE}
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
+# mktemp -d is 0700 and the host user's; the image runs as UID 65532.
+chmod 0755 "$fixture"
 mkdir -p "$fixture/py/pkg" "$fixture/web" "$fixture/gomod" "$fixture/java/src/p" "$fixture/rust/src" "$fixture/rust/.cargo"
 printf 'def helper(x):\n    return x + 1\n' > "$fixture/py/pkg/util.py"
 : > "$fixture/py/pkg/__init__.py"
@@ -37,6 +39,7 @@ queries='{"kind":"definition","path":"py/pkg/app.py","line":5,"column":12}
 {"kind":"definition","path":"rust/src/lib.rs","line":2,"column":26}
 {"kind":"references","path":"py/pkg/util.py","line":1,"column":5}
 {"kind":"enclosing","path":"py/pkg/app.py","line":5}'
+chmod -R a+rX "$fixture"
 
 out=$(docker run -i --rm --pull "${SMOKE_PULL:-never}" ${SMOKE_PLATFORM:+--platform "$SMOKE_PLATFORM"} \
     --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
@@ -53,20 +56,38 @@ out=$(docker run -i --rm --pull "${SMOKE_PULL:-never}" ${SMOKE_PLATFORM:+--platf
         done' "$queries")
 printf '%s\n' "$out"
 fail=0
-for want in '"path":"py/pkg/util.py","line":1' '"path":"web/util.ts","line":1' '"path":"gomod/util.go","line":3' \
-        '"path":"java/src/p/Util.java","line":4' '"path":"rust/src/lib.rs","line":1' '"path":"py/pkg/app.py","line":5' \
-        '"state":"ready"'; do
-    if ! printf '%s\n' "$out" | grep -qF "$want"; then
-        echo "smoke-code-intel: missing $want" >&2
-        fail=1
-    fi
-done
-if printf '%s\n' "$out" | grep -q '^MARKER'; then
-    echo "smoke-code-intel: repository code ran during indexing" >&2
+# Each answer is checked on its own, in query order: the status line, the load line, then one
+# line per query.
+if ! printf '%s\n' "$out" | python3 -c '
+import json, sys
+lines = [l for l in sys.stdin.read().splitlines() if l.startswith("{")]
+status, answers = json.loads(lines[0]), [json.loads(l)["result"] for l in lines[2:]]
+main = "`py.pkg.app`/main()."
+want = [("py/pkg/util.py", 1), ("web/util.ts", 1), ("gomod/util.go", 3), ("java/src/p/Util.java", 4), ("rust/src/lib.rs", 1)]
+problems = []
+if status["state"] != "ready" or any(r["state"] != "ok" for r in status["indexers"]):
+    problems.append("an indexer failed: %s" % [(r["language"], r["state"]) for r in status["indexers"]])
+if len(answers) != 7:
+    problems.append("expected 7 answers, got %d" % len(answers))
+else:
+    for n, (answer, (path, line)) in enumerate(zip(answers, want), 1):
+        got = [(r["path"], r["line"]) for r in answer.get("results") or []]
+        if answer["status"] != "ok" or got != [(path, line)]:
+            problems.append("query %d: want %s:%d, got %s %s" % (n, path, line, answer["status"], got))
+    calls = [r for r in answers[5].get("results") or [] if (r["path"], r["line"]) == ("py/pkg/app.py", 5)]
+    if not calls or not (calls[0].get("enclosing") or {}).get("symbol", "").endswith(main):
+        problems.append("query 6: the call in main() is missing or has no enclosing main: %s" % answers[5])
+    if answers[6]["status"] != "ok" or not answers[6].get("symbol", "").endswith(main) \
+            or answers[6]["enclosing"]["range"]["line"] != 4:
+        problems.append("query 7: want main() from line 4, got %s" % answers[6])
+for p in problems:
+    print("smoke-code-intel:", p, file=sys.stderr)
+sys.exit(1 if problems else 0)
+'; then
     fail=1
 fi
-if printf '%s\n' "$out" | grep -q '"state":"\(failed\|timeout\)"'; then
-    echo "smoke-code-intel: an indexer failed" >&2
+if printf '%s\n' "$out" | grep -q '^MARKER'; then
+    echo "smoke-code-intel: repository code ran during indexing" >&2
     fail=1
 fi
 exit $fail
