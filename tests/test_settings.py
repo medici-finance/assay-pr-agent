@@ -667,6 +667,27 @@ class SettingsTests(unittest.TestCase):
             settings.save(self.state, {"project": url, "name": "walkthrough", "value": "on"})
         self.assertEqual(field()["value"], "auto")
 
+    def test_interval_and_token_settings_are_refused_beyond_their_bound(self):
+        self.seed()
+        document = (setup.active_bundle(self.state) / "settings.json").read_bytes()
+        refused = {"Enter an integer from 1 to 31536000": ("REVIEW_POLL_SECONDS", "REVIEW_POLL_IDLE_MAX_SECONDS",
+                                                           "REVIEW_SYNC_SECONDS"),
+                   "Enter an integer from 0 to 31536000": ("REVIEW_QUALGEN_INTERVAL_SECONDS",),
+                   f"Enter an integer from 1 to {2**63 - 1}": ("REVIEW_MAX_INPUT_TOKENS", "REVIEW_VISUAL_MAX_INPUT_TOKENS")}
+        for message, names in refused.items():
+            limit = int(message.rpartition(" ")[2])
+            for name in names:
+                for value in (str(limit + 1), "99999999999999999999", "9" * 5000):
+                    with self.subTest(name=name, value=value[:20]), self.assertRaisesRegex(ValueError, f"^{message}$"):
+                        settings.save(self.state, {"name": name, "value": value})
+        self.assertEqual((setup.active_bundle(self.state) / "settings.json").read_bytes(), document)
+        for name, value, saved in (("REVIEW_POLL_SECONDS", "031536000", "31536000"),
+                                   ("REVIEW_QUALGEN_INTERVAL_SECONDS", "0", "0"),
+                                   ("REVIEW_MAX_INPUT_TOKENS", "0" * 5000 + str(2**63 - 1), str(2**63 - 1))):
+            settings.save(self.state, {"name": name, "value": value})
+            self.assertEqual(self.document()["settings"][name], saved)
+        self.assertEqual(setup.max_input_tokens(self.state), 2**63 - 1)
+
     def test_findings_caps_are_edited_per_tier_within_the_bound(self):
         self.seed()
         view = settings.view(self.state)
@@ -905,7 +926,7 @@ class SettingsSessionTests(unittest.TestCase):
         session.show(settings.view(self.state))
         before = (self.state / "setup").readlink()
         code, reply = change_setting(session, self.state, {"id": session.view["id"], "name": "REVIEW_MAX_INPUT_TOKENS", "value": "0"})
-        self.assertEqual((code, reply), (400, {"error": "Enter a positive integer"}))
+        self.assertEqual((code, reply), (400, {"error": f"Enter an integer from 1 to {2**63 - 1}"}))
         self.assertEqual((self.state / "setup").readlink(), before)
         with patch.object(settings, "save", side_effect=RuntimeError("internal detail")):
             code, reply = change_setting(session, self.state, {"id": session.view["id"], "name": "REVIEW_MAX_INPUT_TOKENS", "value": "9"})

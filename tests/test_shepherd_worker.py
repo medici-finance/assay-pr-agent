@@ -741,7 +741,7 @@ class WorkerTests(unittest.TestCase):
 
 class StartupTests(unittest.TestCase):
     def test_poll_interval_is_checked_before_the_first_cycle(self):
-        for value in ("2m", "0", "-5", ""):
+        for value in ("2m", "0", "-5", "", "31536001", str(10**10)):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_POLL_SECONDS": value}), \
                  patch("sys.argv", ["shepherd_worker"]), patch.object(shepherd_worker, "private_directory") as state, \
@@ -749,7 +749,7 @@ class StartupTests(unittest.TestCase):
                 with self.assertRaises(SystemExit) as stopped:
                     shepherd_worker.main()
                 self.assertEqual(stopped.exception.code, 2)
-                self.assertEqual(err.getvalue(), "Shepherd configuration: REVIEW_POLL_SECONDS must be a positive integer\n")
+                self.assertEqual(err.getvalue(), "Shepherd configuration: REVIEW_POLL_SECONDS must be an integer from 1 to 31536000\n")
                 state.assert_not_called()
 
     def test_single_poll_and_recheck_do_not_read_the_poll_interval(self):
