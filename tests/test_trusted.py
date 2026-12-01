@@ -299,15 +299,26 @@ class RecipeTests(unittest.TestCase):
             self.assertIn(field, comments[1])
 
     def test_the_kubernetes_recipe_stores_only_the_list_line_of_the_ignored_env(self):
-        recipe = "--from-literal=trusted.env=\"$(grep '^REVIEW_TRUSTED_SUBMITTERS=' .env)\""
+        pattern = "'^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*='"
+        recipe = f'line="$(grep -E {pattern} .env)" && test -n "$line" &&'
         for text in (self.section("README.md", "#### Trusted submitters"),
                      (ROOT / "k8s" / "opt-in" / "trusted-submitters.yaml").read_text()):
             with self.subTest(text=text[:40]):
                 self.assertNotIn("--from-file", text)
                 self.assertIn(recipe, text)
+                self.assertIn('--from-literal=trusted.env="$line"', text)
         self.assertIn(".env", (ROOT / ".gitignore").read_text().splitlines())
-        # The line grep takes from a .env with other settings is one the reader accepts on its own.
-        self.assertEqual(trusted.dotenv_value("REVIEW_TRUSTED_SUBMITTERS=a:1@github.com"), "a:1@github.com")
+        # The grep takes, from a .env with other settings, exactly the line in any form the reader
+        # accepts, and the reader accepts what it took.
+        with tempfile.TemporaryDirectory() as tmp:
+            for line in ("REVIEW_TRUSTED_SUBMITTERS=a:1@github.com", "export REVIEW_TRUSTED_SUBMITTERS=a:1@github.com",
+                         "  REVIEW_TRUSTED_SUBMITTERS = a:1@github.com"):
+                with self.subTest(line=line):
+                    (Path(tmp) / ".env").write_text(f"OTHER=secret\n{line}\nNOTE=x\n")
+                    taken = subprocess.run(["grep", "-E", pattern.strip("'"), ".env"], cwd=tmp,
+                                           capture_output=True, text=True, check=True).stdout.rstrip("\n")
+                    self.assertEqual(taken, line)
+                    self.assertEqual(trusted.dotenv_value(taken), "a:1@github.com")
 
 
 class ManualRequestTests(unittest.TestCase):
@@ -755,6 +766,10 @@ class TrustedScriptTests(unittest.TestCase):
         first = dict(self.answers["meta"])
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
         self.answers["meta"] = [first, first | dict(headRefOid="d" * 40)]
+        self.assertEqual(self.item()[0], 2)
+        # Or closed and reopened between the reads: nothing else differs, but the item was updated.
+        self.answers["meta"] = [first | dict(updatedAt="2026-11-05T00:00:00Z"),
+                                first | dict(updatedAt="2026-11-05T00:00:09Z")]
         self.assertEqual(self.item()[0], 2)
         # Or retargeted between the reads.
         self.answers["meta"] = [first, first | dict(baseRefName="release")]

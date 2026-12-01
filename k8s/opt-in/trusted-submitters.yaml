@@ -4,8 +4,8 @@
 #   1. Uncomment the `patches` lines in ../kustomization.yaml and apply it (kubectl apply -k k8s).
 #   2. Create the Secret from the REVIEW_TRUSTED_SUBMITTERS=login:123@github.com,... line of the
 #      git-ignored .env, and nothing else from it:
-#        kubectl -n pr-agent create secret generic pr-agent-trusted \
-#          --from-literal=trusted.env="$(grep '^REVIEW_TRUSTED_SUBMITTERS=' .env)"
+#        line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*=' .env)" && test -n "$line" &&
+#          kubectl -n pr-agent create secret generic pr-agent-trusted --from-literal=trusted.env="$line"
 #      Until it exists, nobody is trusted for automatic reviews.
 # The reviewer reads the file at every check, and Kubernetes updates a mounted Secret in place, so
 # adding or removing an account takes effect within a minute or two, without a rollout. Once

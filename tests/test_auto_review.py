@@ -139,6 +139,10 @@ class AutomaticReviewTests(unittest.TestCase):
             trusted.require_list({self.project.key: self.project, manual.key: manual})
             os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@github.com"
             trusted.require_list({unlisted.key: unlisted})
+            # A list with nobody for the project's installation would also review nobody.
+            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+            with self.assertRaisesRegex(ValueError, "or an entry in REVIEW_TRUSTED_SUBMITTERS for github.com"):
+                trusted.require_list({unlisted.key: unlisted})
             # A list that is set but broken is a list: it trusts nobody, and the log says why.
             os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "broken"
             with patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR"):

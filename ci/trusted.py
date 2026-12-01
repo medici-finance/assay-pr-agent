@@ -63,9 +63,9 @@ META = """query($owner: String!, $name: String!, $number: Int!) {
     nameWithOwner
     issueOrPullRequest(number: $number) {
       __typename
-      ... on Issue { %(author)s title body state createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
+      ... on Issue { %(author)s title body state createdAt updatedAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
       ... on PullRequest {
-        %(author)s title body state createdAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName baseRefName headRepository { nameWithOwner }
+        %(author)s title body state createdAt updatedAt lastEditedAt editor { __typename ... on User { databaseId } ... on Bot { databaseId } } headRefOid headRefName baseRefName headRepository { nameWithOwner }
       }
     }
   }
@@ -331,7 +331,9 @@ def decide(entries, address):
 
 
 # What must not change between the first read of an item and the read after its admission evidence.
-SNAPSHOT = ("repository", "__typename", "state", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "baseRefName",
+# updatedAt moves with any event too (a close and reopen, a rename and back), and with any new comment,
+# which then only makes the check run again.
+SNAPSHOT = ("repository", "__typename", "state", "updatedAt", "title", "body", "lastEditedAt", "editor", "headRefOid", "headRefName", "baseRefName",
             "headRepository", "author")
 
 

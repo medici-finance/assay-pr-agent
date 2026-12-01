@@ -359,8 +359,8 @@ The list is read again at every check, so a change to the file takes effect at t
   kubectl apply -k k8s
   # The git-ignored .env sets REVIEW_TRUSTED_SUBMITTERS=octocat:583231@github.com. Only that line goes into
   # the Secret, under the key trusted.env, so nothing else in .env reaches the cluster.
-  kubectl -n pr-agent create secret generic pr-agent-trusted \
-    --from-literal=trusted.env="$(grep '^REVIEW_TRUSTED_SUBMITTERS=' .env)"
+  line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*=' .env)" && test -n "$line" &&
+    kubectl -n pr-agent create secret generic pr-agent-trusted --from-literal=trusted.env="$line"
   ```
 
   The patch mounts the Secret as a file and points `REVIEW_TRUSTED_FILE` at it. Kubernetes updates a mounted Secret in place, so adding or removing an account takes effect within a minute or two, without a rollout. Once the patch is applied, a missing Secret means nobody is trusted for automatic reviews, so create it right after. The filter lives in your deployment configuration: a redeploy from a tree without the patch, a fresh checkout for example, removes it again without notice. Keep the change where you keep your other site settings.

@@ -214,10 +214,16 @@ def automatic_contributors(project, environ=None):
 
 def require_list(projects, environ=None):
     """Refuse, as a configuration error, a project in an automatic mode that lists no contributors
-    while no trusted list is configured: it would review nobody, without a word."""
-    if submitters(environ) is not None:
-        return
+    while the trusted list has nobody for its installation: it would review nobody, without a word.
+
+    A list that is set but cannot be used is not refused here: it trusts nobody, and says so in the log."""
+    entries = submitters(environ)
     for key, project in projects.items():
-        if project.auto_review.mode != "manual" and project.auto_review.contributors is None:
+        if project.auto_review.mode == "manual" or project.auto_review.contributors is not None:
+            continue
+        if entries is None:
             raise ValueError(f"{key}: auto_review mode {project.auto_review.mode} needs contributors, "
                              f"or a trusted list in {NAME}")
+        if entries and not ids(project_installation(project), environ):
+            raise ValueError(f"{key}: auto_review mode {project.auto_review.mode} needs contributors, or an "
+                             f"entry in {NAME} for {project_installation(project)}")
