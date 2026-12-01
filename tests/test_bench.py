@@ -846,6 +846,25 @@ class NativeScanEvidenceTests(unittest.TestCase):
         self.assertEqual(len(record["calls"]), 1)
         self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": None, "first_prompt_delivery": None})
 
+    def test_a_later_pass_before_a_crash_is_not_taken_for_the_first_prompt(self):
+        def review():
+            # The review pass came from a reused cache; its verification called the provider, then the review
+            # crashed without printing a report.
+            engine.invoke(engine.verification([], []), None, {})
+            raise RuntimeError("crashed after verification")
+
+        def answered(*args, **kwargs):
+            engine.started += 1
+            return {"findings": [], "model_usage": {"inputTokens": 50}}
+
+        row = case("docker", source={"files": {"base": {"Dockerfile": "FROM a\n"}, "head": {"Dockerfile": "FROM b\n"}}})
+        with patch.object(cli, "main", side_effect=review), patch.object(engine, "invoke", side_effect=answered):
+            record = bench.run_case(row, label("docker"), None, "regular", options(native_scan_evidence=True),
+                                    self.root, bench.Allowance(None))
+        self.assertEqual((record["outcome"], len(record["calls"])), ("failed", 1))
+        self.assertEqual(record["native_scan_evidence"],
+                         {"setting": True, "first_prompt_hints": None, "first_prompt_delivery": None})
+
     def test_delivery_is_what_a_started_provider_reported_reading(self):
         def missing(*args, **kwargs):
             # Refused before any CLI starts, as a provider that is not installed or has no key is.
