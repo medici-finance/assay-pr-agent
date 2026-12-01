@@ -5,6 +5,7 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 import unittest
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -886,6 +887,32 @@ class F1Tests(unittest.TestCase):
             with patch.object(nav, "patch_shape", shape):
                 f1_navigator.coverage(nav, [{"path": "x.py", "column": 1, "rows": [[1, None, True]]}])
             self.assertEqual(calls, [f1_navigator.SHAPE_SECONDS])
+
+    def test_coverage_replay_shares_one_budget_inside_the_poller_deadline(self):
+        from cursor_pr import supervise
+        self.assertGreaterEqual(f1.deadline(),
+                                2 * (f1.PASS_SECONDS + supervise.GRACE_SECONDS + 10) + f1.REPLAY_SECONDS + 900)
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        budgets = []
+        original = f1_navigator.coverage
+        def slow(nav, receipts, seconds=f1_navigator.SHAPE_SECONDS):
+            budgets.append(seconds)
+            time.sleep(0.25)
+            return original(nav, receipts, seconds=seconds)
+        with patch.object(f1, "REPLAY_SECONDS", 0.3), patch.object(f1_navigator, "coverage", slow):
+            code, report = self.call()
+        self.assertEqual(len(budgets), 2)
+        self.assertEqual(budgets[0], 0.3)
+        self.assertLess(budgets[1], 0.1)
+
+    def test_report_lists_spell_colliding_names_apart(self):
+        self.add_raw(b"caf\\xe9.py", b"literal\n")
+        self.add_raw(b"caf\xe9.py", b"latin\n")
+        self.git("commit", "-qm", "two names")
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        code, report = self.call()
+        self.assertEqual(report["omitted"], sorted(["caf\\\\xe9.py", "caf\\xe9.py"]))
+        self.assertEqual(report["passes"][0]["diff_paths"], ["x.py"])
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

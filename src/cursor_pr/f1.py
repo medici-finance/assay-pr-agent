@@ -7,6 +7,7 @@ import subprocess
 import signal
 import sys
 import tempfile
+import time
 
 from . import (engine, f1_navigator, guidance_target, monthly_budget, policy, providers, receipt, review_rules,
                severity, supervise)
@@ -19,6 +20,9 @@ MODEL = "gpt-6.2-sol"
 # An anchor longer than this does not tie a finding to the change by containing a changed line;
 # the finding must name its cause.
 ANCHOR_TIE_LINES = 40
+# Coverage is replayed from receipts after each pass. Both passes share one budget, which the poller's
+# deadline includes; once it is spent, the diffs not yet replayed count as unread.
+REPLAY_SECONDS = 600
 PASS_SECONDS = 3600
 SKILLS = {
     "general": """# General regression review
@@ -117,8 +121,8 @@ def in_change(navigator, path, start, end):
 
 
 def reported(path):
-    """A path as the report names it: the real path when it is valid UTF-8, which a forge can anchor,
-    otherwise the navigator's escaped form."""
+    """A finding's path: the real path when it is valid UTF-8, which a forge needs to anchor the finding,
+    otherwise the navigator's escaped form. Report lists use the escaped form throughout."""
     try:
         path.encode("utf-8")
         return path
@@ -177,8 +181,9 @@ def usage_sum(samples):
 
 
 def deadline():
-    """The poller's limit for one F1 review: both passes at their own limit, plus checkout and validation."""
-    return 2 * (PASS_SECONDS + supervise.GRACE_SECONDS + 10) + 900
+    """The poller's limit for one F1 review: both passes at their own limit, the shared coverage replay,
+    plus checkout and validation."""
+    return 2 * (PASS_SECONDS + supervise.GRACE_SECONDS + 10) + REPLAY_SECONDS + 900
 
 
 def run_provider(work, argv, prompt, env, events):
@@ -207,7 +212,7 @@ def run_provider(work, argv, prompt, env, events):
         os.close(life)
 
 
-def invoke(work, argv, prompt, env, row, navigator, opened=None):
+def invoke(work, argv, prompt, env, row, navigator, opened=None, replay=None):
     # Each pass gets an empty working directory and a distinct transcript. Long navigator
     # responses go to a temporary file rather than accumulating in the poller's memory.
     (work / "schema.json").write_text(json.dumps(SCHEMA))
@@ -220,8 +225,12 @@ def invoke(work, argv, prompt, env, row, navigator, opened=None):
         finally:
             audit = work / "served.jsonl"
             entries = f1_navigator.receipts(audit.read_text()) if audit.exists() else []
-            complete, touched = f1_navigator.coverage(navigator, entries)
-            row["diff_paths"] = sorted(reported(path) for path in complete)
+            replay = {"seconds": REPLAY_SECONDS} if replay is None else replay
+            started = time.monotonic()
+            complete, touched = f1_navigator.coverage(navigator, entries, seconds=min(replay["seconds"], REPLAY_SECONDS))
+            replay["seconds"] -= time.monotonic() - started
+            # Report lists use the navigator's reversible spelling, so no two files print the same.
+            row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
             if opened is not None:
                 opened.update(complete)
         row["model_invocations"] = 1
@@ -272,6 +281,7 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
                                     "Use only the repository navigator and " + review_rules.TRUSTED_NAME + ".", 1)
             rubric += review_rules.guided("", "", "", rules)
         seen = set()
+        replay = {"seconds": REPLAY_SECONDS}
         env = None
         if paths and not args.estimate:
             env = login_env("codex", login_directory(state_dir()))
@@ -294,7 +304,7 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
             opened = set()
             try:
                 argv = command(work, model, checkout, target, change, patch_base)
-                findings, drops, complete = invoke(work, argv, prompt, env, row, navigator, opened)
+                findings, drops, complete = invoke(work, argv, prompt, env, row, navigator, opened, replay)
                 report["findings"] = engine.merge_findings(report["findings"], findings)
                 report["dropped"].extend(drops)
                 row["state"] = "called" if complete else "incomplete-evidence"
@@ -319,7 +329,7 @@ def run(args, change, checkout, target, *, before_call, note_models, root=None):
         if samples:
             report["model_usage"] = usage_sum(samples)
         report["coverage"] = dict(changed=len(paths), diff_paths_opened=len(seen))
-        report["omitted"] = sorted(reported(path) for path in paths - seen) if not args.estimate else []
+        report["omitted"] = sorted(navigator.shown(path) for path in paths - seen) if not args.estimate else []
         failed = sum(row["state"] == "failed" for row in report["passes"])
         if args.estimate:
             return dict(report, state="estimate"), 0
