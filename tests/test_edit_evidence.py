@@ -2,9 +2,9 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
-from cursor_pr import cli, edit_evidence, engine
+from cursor_pr import cli, edit_evidence, engine, source
 from cursor_pr.source import local_change
 
 
@@ -14,6 +14,11 @@ class EditEvidenceTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.repo = Path(tmp.name)
         self.git("init", "-q")
+        self.git("config", "core.autocrlf", "false")  # The CRLF cases need their bytes kept as written.
+        # Tests check what is selected, not how fast: a loaded machine must not cut the 2 s budget short.
+        budget = patch.object(edit_evidence, "BUDGET", 120)
+        budget.start()
+        self.addCleanup(budget.stop)
 
     def git(self, *args):
         return subprocess.check_output(["git", "-C", str(self.repo), *args], text=True).strip()
@@ -26,6 +31,9 @@ class EditEvidenceTest(unittest.TestCase):
         self.git("add", ".")
         self.git("commit", "-qm", "fixture")
         return self.git("rev-parse", "HEAD")
+
+    def blobs(self, base, head):
+        return edit_evidence.Blobs(self.repo, base, head)
 
     def evidence(self, base, head, selected=None, shown=None):
         files = local_change(self.repo, base, head).files
@@ -222,7 +230,7 @@ class EditEvidenceTest(unittest.TestCase):
         base = self.commit({"routes.json": '{"path": "/old"}\n', "app.js": "x\n"})
         head = self.commit({"routes.json": '{"path": "/orders"}\n', "app.js": "router.get('/users', list)\n"})
         files = local_change(self.repo, base, head).files
-        found = edit_evidence.signals(files, {"routes.json": {1: ""}, "app.js": {1: ""}})
+        found = edit_evidence.signals(files, {"routes.json": {1: ""}, "app.js": {1: ""}}, self.blobs(base, head))
         self.assertNotIn(("route", "routes.json", "/orders", ""), found)
         self.assertIn(("route", "app.js", "/users", ""), found)
 
@@ -232,13 +240,9 @@ class EditEvidenceTest(unittest.TestCase):
             "call.py": "deliver(payload)\n",
         })
         head = self.commit({"lib.py": "def deliver(data):\n    # the fn returns early\n    return consume(data)\n"})
-        self.assertEqual(edit_evidence.declaration("    # the fn returns early"), None)
-        self.assertEqual(edit_evidence.declaration('log("call function deliver")'), None)
-        self.assertEqual(edit_evidence.declaration("export async function deliver(x) {"), "deliver")
-        self.assertEqual(edit_evidence.declaration("func (s *Server) Handle(w http.ResponseWriter) {"), "Handle")
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        self.assertIn(("guard", "lib.py", "deliver"), [signal[:3] for signal in edit_evidence.signals(files, anchors)])
+        self.assertIn(("guard", "lib.py", "deliver"), [signal[:3] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))])
 
     def test_each_name_of_a_multi_name_import_is_looked_up(self):
         base = self.commit({"pkg/__init__.py": "\n", "pkg/use.py": "pass\n", "pkg/context.py": '"""Context."""\n',
@@ -291,7 +295,8 @@ class EditEvidenceTest(unittest.TestCase):
                             "            pass\n" + body + "        return 1\n"})
         files = local_change(self.repo, nightly, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        self.assertIn(("guard", "svc.py", "", "12:8"), edit_evidence.signals(files, anchors))
+        # The parser finds the method that encloses the guard: a method gives no guard signal.
+        self.assertNotIn("guard", [signal[0] for signal in edit_evidence.signals(files, anchors, self.blobs(nightly, head))])
         evidence = edit_evidence.select(self.repo, nightly, head, Path(cache_tmp.name), files, anchors)
         self.assertNotIn("Possible caller", str(evidence))  # A method's receiver cannot be matched.
 
@@ -313,7 +318,8 @@ class EditEvidenceTest(unittest.TestCase):
     def guards(self, base, head):
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        return [signal[:3] for signal in edit_evidence.signals(files, anchors) if signal[0] == "guard"]
+        return [signal[:3] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))
+                if signal[0] == "guard"]
 
     def test_renamed_function_guard_gives_no_callers(self):
         base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        return\n    return x\n"})
@@ -339,7 +345,8 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertTrue(any("def old" in header for header in headers), headers)
         found = self.guards(base, head)
         self.assertNotIn(("guard", "lib.py", "old"), found)
-        self.assertEqual([signal[2] for signal in found], [""])  # Resolved from the head blob, as new().
+        # The parser reads old() as the guard's function, and a renamed function's callers are not looked up.
+        self.assertEqual(found, [])
 
     def test_guards_are_followed_in_python_only(self):
         base = self.commit({"svc.ts": "class Service {\n  async deliver(data) {\n    if (!data) {\n      return;\n"
@@ -347,14 +354,16 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"svc.ts": "class Service {\n  async deliver(data) {\n    return send(data);\n  }\n}\n"})
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        self.assertEqual(edit_evidence.signals(files, anchors), [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [])
 
-    def test_collapsed_multi_line_import_skips_its_module(self):
+    def test_collapsed_multi_line_import_shows_only_its_new_name(self):
         base = self.commit({"pkg/__init__.py": "\n", "pkg/x.py": "def a(): pass\ndef b(): pass\ndef c(): pass\ndef d(): pass\n",
                             "pkg/use.py": "from .x import (\n    a,\n    b,\n    c,\n)\n",
                             "web/x.ts": "export const a = 1;\nexport const d = 2;\n", "web/app.ts": 'import {\n  a,\n} from "./x";\n'})
         head = self.commit({"pkg/use.py": "from .x import a, b, c, d\n", "web/app.ts": 'import { a, d } from "./x";\n'})
-        self.assertEqual(self.evidence(base, head), [])
+        # The parser reads the whole base import, so only d is new.
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/x.py:4: def d(): pass",
+                                                     "Import target web/x.ts:2: export const d = 2;"])
 
     def test_named_javascript_import_needs_that_exact_export(self):
         base = self.commit({"app.ts": "export {};\n",
@@ -363,7 +372,9 @@ class EditEvidenceTest(unittest.TestCase):
                             "d.ts": "function save() {}\nexport { load, save };\n"})
         head = self.commit({"app.ts": 'import { save } from "./a";\nimport { save } from "./b";\n'
                             'import { save } from "./c";\nimport { save } from "./d";\n'})
-        self.assertEqual(self.evidence(base, head), ["Import target d.ts:2: export { load, save };"])
+        # c.ts exports save under that name (an alias of persist): the parser reads the exported name.
+        self.assertEqual(self.evidence(base, head), ["Import target c.ts:2: export { persist as save };",
+                                                     "Import target d.ts:2: export { load, save };"])
 
     def test_module_level_guard_is_not_given_to_the_header_function(self):
         body = "".join(f"    x{i} = 1\n" for i in range(6))
@@ -373,7 +384,7 @@ class EditEvidenceTest(unittest.TestCase):
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
         self.assertIn("def run", local_change(self.repo, base, head).files[0].patch)
-        self.assertNotIn(("guard", "main.py", "run"), [signal[:3] for signal in edit_evidence.signals(files, anchors)])
+        self.assertNotIn(("guard", "main.py", "run"), [signal[:3] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))])
 
     def test_nearby_guard_skips_the_previous_function(self):
         base = self.commit({"app.py": "def first(other):\n    if not other:\n        raise ValueError\n\n\n"
@@ -433,8 +444,8 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": 'DATA = Path("/var/data")\nhandle = open(path="/tmp/x")\n',
                             "compose.yaml": "volumes: [/var/data, /tmp/x]\n"})
         files = local_change(self.repo, base, head).files
-        self.assertEqual(edit_evidence.signals(files, {"app.py": {1: ""}}), [])
-        self.assertEqual(edit_evidence.ROUTE.search('@Get("/users")')[1], "/users")
+        self.assertEqual(edit_evidence.signals(files, {"app.py": {1: "", 2: ""}}, self.blobs(base, head)), [])
+        self.assertEqual(edit_evidence.routes(edit_evidence.parse("a.ts", '@Get("/users") class A {}\n')), [(1, "/users")])
 
     def test_backslash_continued_import_skips_its_module(self):
         base = self.commit({"pkg/__init__.py": "\n", "pkg/x.py": "def alpha(): pass\ndef beta(): pass\n",
@@ -465,7 +476,8 @@ class EditEvidenceTest(unittest.TestCase):
                          ["Possible caller call.py:1: deliver(x)"])
 
     def test_default_import_beside_a_namespace_import_is_checked(self):
-        self.assertEqual(edit_evidence.js_names("import Foo, * as ns ", False), ["default", ""])
+        self.assertEqual(edit_evidence.import_signals("a.ts", 'import Foo, * as ns from "./x";'),
+                         [("import", "a.ts", "./x", "default"), ("import", "a.ts", "./x", "")])
 
     def test_guard_under_a_changed_def_gives_no_nearby_guard(self):
         base = self.commit({"app.py": "def first(other):\n    if not other:\n        raise ValueError\n\n\n"
@@ -492,11 +504,17 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"gen.py": "pass\n"})
         files = local_change(self.repo, base, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        with patch.object(edit_evidence, "structural", wraps=edit_evidence.structural) as checked:
-            found = edit_evidence.signals(files, anchors)
-        self.assertLess(checked.call_count, size)
+        # Each side of the file is parsed once, and every guard is read from that one tree.
+        with patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed:
+            found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(parsed.call_count, 2)
         self.assertNotIn("guard", [signal[0] for signal in found])
-        self.assertEqual(edit_evidence.signals(files, anchors, deadline=0), [])
+        # An expired deadline stops a file that would otherwise give signals.
+        keep = self.commit({"keep.py": "from gen import table\n"})
+        files = local_change(self.repo, head, keep).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertTrue(edit_evidence.signals(files, anchors, self.blobs(head, keep)))
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(head, keep), deadline=0), [])
 
     def test_submodule_beside_a_module_file_of_the_parent_name_is_ambiguous(self):
         base = self.commit({"app.py": "pass\n", "pkg.py": "VALUE = 1\n", "pkg/helper.py": "def helper(): pass\n"})
@@ -519,12 +537,14 @@ class EditEvidenceTest(unittest.TestCase):
             evidence = self.evidence(base, head)
         self.assertIn("Possible caller b.py:1: cfg = config.load(name)", evidence)
         self.assertNotIn("a.py", str(evidence))
-        pattern = edit_evidence.reference_pattern("guard", "load", "config.py")
-        self.assertTrue(pattern.search("load(x)"))
-        self.assertFalse(pattern.search("json.load(x)"))
-        self.assertTrue(edit_evidence.reference_pattern("guard", "load", "pkg/config.py").search("pkg.config.load(x)"))
-        self.assertTrue(edit_evidence.reference_pattern("guard", "load", "pkg/__init__.py").search("pkg.load(x)"))
-        self.assertFalse(edit_evidence.reference_pattern("guard", "load", "pkg/config.py").search("pkg.other.load(x)"))
+
+        def calls(text, source):
+            return bool(edit_evidence.call_lines(edit_evidence.parse("x.py", text), "load", source))
+        self.assertTrue(calls("load(x)", "config.py"))
+        self.assertFalse(calls("json.load(x)", "config.py"))
+        self.assertTrue(calls("pkg.config.load(x)", "pkg/config.py"))
+        self.assertTrue(calls("pkg.load(x)", "pkg/__init__.py"))
+        self.assertFalse(calls("pkg.other.load(x)", "pkg/config.py"))
 
     def test_from_in_a_javascript_comment_is_not_an_import(self):
         base = self.commit({"app.ts": "export {};\n", "utils.ts": "export default function copy() {}\n"})
@@ -550,7 +570,8 @@ class EditEvidenceTest(unittest.TestCase):
         base = self.commit({"lib.py": "def before():\n    pass\n\n\ndef long(data):\n" + body_old
                             + "    if not data:\n        return\n"})
         head = self.commit({"lib.py": "def before():\n    pass\n\n\ndef long(data):\n" + body_new})
-        self.assertEqual(self.guards(base, head), [])
+        # The parser finds long() however far above the guard its def is.
+        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "long")])
 
     def test_src_layout_absolute_import_is_not_its_own_veto(self):
         base = self.commit({"src/pkg/__init__.py": "\n", "src/pkg/cli.py": "pass\n",
@@ -579,7 +600,8 @@ class EditEvidenceTest(unittest.TestCase):
                 raise edit_evidence.ReviewError("Incomplete or unrecognized patch in a.py")
             return real(file)
         with patch.object(edit_evidence, "hunks", side_effect=broken):
-            self.assertEqual(edit_evidence.signals(files, anchors), [("import", "b.py", "lib", "calculate")])
+            self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)),
+                             [("import", "b.py", "lib", "calculate")])
 
     def test_def_inside_a_string_template_does_not_own_a_guard(self):
         base = self.commit({"gen.py": 'def build(data):\n    template = """\ndef handler(event):\n    pass\n    """\n'
@@ -647,13 +669,13 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:1: def fetch(): pass"])
 
     def test_caller_checks_read_python_strings_exactly(self):
-        self.assertTrue(edit_evidence.in_code('msg = "can\'t" + load(path)', 17))
-        self.assertFalse(edit_evidence.in_code('note = "call load(path)"', 13))
-        self.assertFalse(edit_evidence.in_code("x = 1  # load(path)", 9))
-        self.assertEqual(edit_evidence.string_starts(['def f():', '    """Doc with \'\'\' inside."""', 'load(x)']),
-                         [False, False, False])
-        self.assertEqual(edit_evidence.string_starts(['x = """', "it's \'\'\'", '"""', 'load(x)']),
-                         [False, True, True, False])
+        def calls(*lines):
+            return edit_evidence.call_lines(edit_evidence.parse("x.py", "\n".join(lines) + "\n"), "load", "config.py")
+        self.assertEqual(calls('msg = "can\'t" + load(path)'), {1})
+        self.assertEqual(calls('note = "call load(path)"'), set())
+        self.assertEqual(calls("x = 1  # load(path)"), set())
+        self.assertEqual(calls('def f():', '    """Doc with \'\'\' inside."""', 'load(x)'), {3})
+        self.assertEqual(calls('x = """', "it's \'\'\' load(x)", '"""', 'load(x)'), {4})
 
     def test_repeated_locations_count_once(self):
         base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
@@ -673,6 +695,1147 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(edit_evidence.import_signals("a.py", "    import errors are reported below"), [])
         self.assertEqual(edit_evidence.import_signals("a.py", "import os.path as osp, sys"),
                          [("import", "a.py", "os.path", ""), ("import", "a.py", "sys", "")])
+
+
+    # Follow-ups from #188: each was found in regex reading, and is answered by the parser.
+
+    def test_signals_come_only_from_hunks_the_prompt_shows(self):
+        middle = "".join(f"x{i} = {i}\n" for i in range(20))
+        base = self.commit({"app.py": "import os\n" + middle + "import sys\n", "lib.py": "def calculate(): pass\n",
+                            "other.py": "def thing(): pass\n"})
+        head = self.commit({"app.py": "from lib import calculate\n" + middle + "from other import thing\n"})
+        files = local_change(self.repo, base, head).files
+        parsed = edit_evidence.hunks(files[0])
+        self.assertEqual(len(parsed), 2)
+        # The prompt shows a file's patch whole or not at all. Were only the first hunk shown, the import
+        # in the second would be an edit the model cannot see: such a file starts no lookup at all.
+        for part in (parsed[:1], parsed[1:]):
+            anchors = {"app.py": engine.DiffAnchors(part)}
+            self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [])
+            self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors), [])
+        whole = {"app.py": engine.DiffAnchors(parsed)}
+        self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, whole),
+                         ["Import target lib.py:1: def calculate(): pass", "Import target other.py:1: def thing(): pass"])
+
+    def test_module_file_beside_its_package_leaves_the_submodule_ambiguous(self):
+        base = self.commit({"app.py": "pass\n", "pkg.py": "VALUE = 1\n", "pkg/__init__.py": "def helper(): pass\n",
+                            "pkg/helper.py": "def fetch(): pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_an_import_moved_to_another_hunk_is_not_new(self):
+        middle = "".join(f"x{i} = {i}\n" for i in range(20))
+        base = self.commit({"app.py": "from lib import calculate\n" + middle, "lib.py": "def calculate(): pass\n"})
+        head = self.commit({"app.py": middle + "from lib import calculate\n"})
+        self.assertEqual(len(edit_evidence.hunks(local_change(self.repo, base, head).files[0])), 2)
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_backslash_continued_bare_import_is_read_whole(self):
+        base = self.commit({"app.py": "import lib, \\\n    tools\n", "lib.py": "def a(): pass\n",
+                            "tools.py": "def b(): pass\n", "helpers.py": "def c(): pass\n"})
+        head = self.commit({"app.py": "import lib, tools\n"})
+        self.assertEqual(self.evidence(base, head), [])
+        head = self.commit({"app.py": "import lib, \\\n    tools, helpers\n"})
+        self.assertEqual(self.evidence(self.git("rev-parse", head + "~1"), head), ["Import target helpers.py:1: def c(): pass"])
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        # Without the patch base, a changed file's earlier imports are unknown: it gives no signals.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs("", head)), [])
+
+    def test_route_calls_need_a_router_receiver_or_a_decorator(self):
+        base = self.commit({"app.py": "pass\n", "web.ts": "export {};\n"})
+        head = self.commit({"app.py": 'sftp.get("/var/log/app.log")\nstorage.delete("/tmp/x")\n'
+                                      '@app.get("/users")\ndef users(): pass\n',
+                            "web.ts": 'client.get("/tmp/y");\nthis.router.post("/orders", h);\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual([signal for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))
+                          if signal[0] == "route"],
+                         [("route", "app.py", "/users", ""), ("route", "web.ts", "/orders", "")])
+
+    def test_undecodable_package_or_submodule_is_ambiguous(self):
+        base = self.commit({"app.py": "pass\n", "pkg/helper.py": "def fetch(): pass\n"})
+        (self.repo/"pkg/__init__.py").write_bytes(b"# \xff\n")  # Undecodable, and binds nothing.
+        base = self.commit({})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+        (self.repo/"pkg/__init__.py").write_text("x = 1\n")  # Says nothing of helper: the submodule is what loads.
+        (self.repo/"pkg/helper.py").write_bytes(b"# \xff\n")
+        base = self.commit({"app.py": "pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+        base = self.commit({"app.py": "pass\n", "pkg/helper.py": "def fetch(): pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:1: def fetch(): pass"])
+
+    def test_quote_and_hash_literals_do_not_change_how_later_lines_read(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": 'QUOTE = \'"""\'\ncfg = config.load(name)\nCOLOR = "#fff"; DOC = """\n'
+                                        'load(path) docs\n"""\n'})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n"})
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("other.py", number, "reference") for number in (4, 2)]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            evidence = self.evidence(base, head)
+        self.assertEqual([item for item in evidence if item.startswith("Possible caller")],
+                         ["Possible caller other.py:2: cfg = config.load(name)"])
+
+    def test_a_module_beside_the_importer_named_like_the_first_component_is_ambiguous(self):
+        base = self.commit({"services/billing/app.py": "pass\n", "services/billing/utils.py": "def other(): pass\n",
+                            "utils/__init__.py": "\n", "utils/money.py": "def charge(a): pass\n"})
+        head = self.commit({"services/billing/app.py": "from utils.money import charge\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_an_if_and_its_raise_give_one_guard_signal(self):
+        base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        raise ValueError(x)\n    return x\n"})
+        head = self.commit({"lib.py": "def fetch(x):\n    return x\n"})
+        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "fetch")])
+
+    def test_definitions_in_docstrings_and_block_comments_do_not_bind(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": '"""Example:\n\ndef helper(): pass\n"""\nVALUE = 1\n',
+                            "app.ts": "export {};\n", "x.ts": "/*\nexport function save() {}\n*/\nexport const other = 1;\n"})
+        head = self.commit({"app.py": "from lib import helper\n", "app.ts": 'import { save } from "./x";\n'})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_nearby_guard_is_found_past_a_dedented_string(self):
+        base = self.commit({"app.py": 'def deliver(data):\n    if not data:\n        return\n    sql = """\nSELECT 1\n"""\n'
+                            "    a(data)\n    b(data)\n    c(data)\n    d(data)\n    if not ready(data):\n        return\n"})
+        head = self.commit({"app.py": 'def deliver(data):\n    sql = """\nSELECT 1\n"""\n'
+                            "    a(data)\n    b(data)\n    c(data)\n    d(data)\n    if not ready(data):\n        return\n"})
+        self.assertIn("Nearby guard app.py:9:     if not ready(data):".replace(":     ", ": "), self.evidence(base, head))
+
+    def test_a_call_in_an_f_string_is_a_caller(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": 'msg = f"{config.load(name)}"\n'})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n"})
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("other.py", 1, "reference")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            evidence = self.evidence(base, head)
+        self.assertIn('Possible caller other.py:1: msg = f"{config.load(name)}"', evidence)
+
+    def test_a_file_that_does_not_parse_gives_no_evidence(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calculate(): pass\n"})
+        head = self.commit({"app.py": "from lib import calculate\ndef broken(:\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_go_router_call_and_typescript_import_equals_are_read(self):
+        base = self.commit({"main.go": "package m\n", "app.ts": "export {};\n", "x.ts": "export const a = 1;\n"})
+        head = self.commit({"main.go": 'package m\n\nfunc f() { r.Get("/orders", h) }\n',
+                            "app.ts": 'import x = require("./x");\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertIn(("route", "main.go", "/orders", ""), found)
+        self.assertIn(("import", "app.ts", "./x", ""), found)
+
+    def test_changed_lines_that_only_contain_the_name_do_not_use_up_candidates(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "pass\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n",
+                            "other.py": "".join(f"loader{i} = {i}\n" for i in range(edit_evidence.MAX_CANDIDATES + 2)) + "cfg = config.load(name)\n"})
+        self.assertIn(f"Possible caller other.py:{edit_evidence.MAX_CANDIDATES + 3}: cfg = config.load(name)", self.evidence(base, head, shown="config.py"))
+
+    def test_client_calls_annotations_and_a_bom_are_read_as_python_does(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "from typing import Callable\nhelper: Callable\n",
+                            "web.ts": "export {};\n"})
+        (self.repo/"tools.py").write_bytes(b"\xef\xbb\xbfdef calculate(): pass\n")
+        base = self.commit({})
+        head = self.commit({"app.py": "from lib import helper\nfrom tools import calculate\n",
+                            "web.ts": 'api.get("/orders");\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target tools.py:1: def calculate(): pass"])
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertNotIn("route", [signal[0] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))])
+
+    def test_lines_that_only_mention_a_caller_or_route_word_take_no_candidate_slot(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "pass\n", "app.py": 'route("/v1/previous")\n', "routes.yaml": "x: 1\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n",
+                            "other.py": "".join(f"data{i} = json.load(f)  # load\n" for i in range(edit_evidence.MAX_CANDIDATES + 2))
+                            + "cfg = config.load(name)\n",
+                            "app.py": 'route("/v1/orders")\n',
+                            "routes.yaml": "".join(f"orders{i}: v1\n" for i in range(edit_evidence.MAX_CANDIDATES + 2)) + "path: /v1/orders\n"})
+        evidence = self.evidence(base, head, shown="config.py")
+        self.assertIn(f"Possible caller other.py:{edit_evidence.MAX_CANDIDATES + 3}: cfg = config.load(name)", evidence)
+        self.assertEqual(self.evidence(base, head, shown="app.py")[-1:], [f"Route config routes.yaml:{edit_evidence.MAX_CANDIDATES + 3}: path: /v1/orders"])
+
+    def test_a_decorated_export_shows_its_export_line(self):
+        base = self.commit({"app.ts": "export {};\n", "x.ts": "@Injectable()\nexport class OrderService {}\n"})
+        head = self.commit({"app.ts": 'import { OrderService } from "./x";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target x.ts:2: export class OrderService {}"])
+
+    def test_overloads_star_reexports_and_one_listing_per_group(self):
+        base = self.commit({"lib.py": "from typing import overload\n@overload\ndef fetch(x: int) -> int: ...\n"
+                            "def fetch(x):\n    if not x:\n        return\n    return x\n",
+                            "app.py": "pass\n", "pkg/__init__.py": "from .helper import *\n",
+                            "pkg/helper.py": "def helper(): pass\n"})
+        head = self.commit({"lib.py": "from typing import overload\n@overload\ndef fetch(x: int) -> int: ...\n"
+                            "def fetch(x):\n    return x\n", "app.py": "from pkg import helper\n"})
+        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "fetch")])
+        self.assertEqual(self.evidence(base, head, "app.py"), [])
+        blobs = self.blobs(base, head)
+        with patch.object(blobs, "git", wraps=blobs.git) as git:
+            blobs.entries(("pkg/helper.py", "pkg/missing.py"))
+            blobs.parsed("pkg/helper.py")
+            self.assertEqual(blobs.entries(("pkg/missing.py",)), {})
+        self.assertEqual([call.args[1] for call in git.call_args_list], ["ls-tree", "cat-file"])
+
+    # Follow-ups from the deployed review of #209.
+
+    def test_many_removed_guards_stop_at_the_signal_cap_and_count_functions_once(self):
+        size = 20 * edit_evidence.MAX_SIGNALS
+        base = self.commit({"gen.py": "".join(f"def f{i}(x):\n    if not x:\n        return\n    return x\n\n\n"
+                                              for i in range(size))})
+        head = self.commit({"gen.py": "".join(f"def f{i}(x):\n    return x\n\n\n" for i in range(size))})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "function_counts", wraps=edit_evidence.function_counts) as counted, \
+             patch.object(edit_evidence, "owner", wraps=edit_evidence.owner) as owned:
+            found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(len(found), edit_evidence.MAX_SIGNALS)
+        self.assertEqual(counted.call_count, 2)  # Once per side, not once per removed guard.
+        self.assertLess(owned.call_count, 2 * edit_evidence.MAX_SIGNALS)  # Streamed: it stops at the cap.
+
+    def test_fastify_routes_are_routes(self):
+        base = self.commit({"server.js": "x;\n"})
+        head = self.commit({"server.js": 'fastify.get("/orders", h);\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)),
+                         [("route", "server.js", "/orders", "")])
+
+    def test_an_import_added_to_another_function_is_new(self):
+        base = self.commit({"lib.py": "def calculate(): pass\n",
+                            "app.py": "def a():\n    from lib import calculate\n    return calculate()\n\n\n"
+                                      "def b():\n    return 1\n"})
+        head = self.commit({"app.py": "def a():\n    from lib import calculate\n    return calculate()\n\n\n"
+                                      "def b():\n    from lib import calculate\n    return calculate()\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target lib.py:1: def calculate(): pass"])
+
+    def test_a_deleted_file_is_not_in_the_prompt_and_gives_no_signals(self):
+        base = self.commit({"web.py": 'app.get("/orders")\n', "keep.py": "x = 1\n", "routes.yaml": "path: /orders\n"})
+        (self.repo/"web.py").unlink()
+        head = self.commit({"keep.py": "x = 2\n"})
+        files = local_change(self.repo, base, head).files
+        prompt, anchors, omitted, _ = engine.pack(files, [])
+        # The prompt leaves a deleted file out, so the model could neither see nor cite its route.
+        self.assertEqual((omitted, "app.get" in prompt), (["web.py"], False))
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [])
+
+    def test_client_helpers_and_commented_arguments_are_read_as_calls(self):
+        base = self.commit({"web.ts": "export {};\n", "app.py": "pass\n", "x.ts": "export const a = 1;\n"})
+        head = self.commit({"web.ts": 'post("/orders", body);\nwhatsapp.post("/messages");\n'
+                                      'app.get(/* public */ "/users", h);\nconst x = require(/* keep */ "./x");\n',
+                            "app.py": 'post("/orders")\n@get("/items")\ndef items(): pass\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual([signal for signal in found if signal[0] == "route"],
+                         [("route", "app.py", "/items", ""), ("route", "web.ts", "/users", "")])
+        self.assertIn(("import", "web.ts", "./x", ""), found)
+
+    def test_overloaded_function_keeps_its_nearby_guard(self):
+        body = "".join(f"    step{i}(x)\n" for i in range(4))
+        base = self.commit({"lib.py": "from typing import overload\n@overload\ndef fetch(x: int) -> int: ...\n"
+                            "def fetch(x):\n    if not x:\n        return\n" + body + "    if x < 0:\n        raise ValueError\n"})
+        head = self.commit({"lib.py": "from typing import overload\n@overload\ndef fetch(x: int) -> int: ...\n"
+                            "def fetch(x):\n" + body + "    if x < 0:\n        raise ValueError\n"})
+        self.assertIn("Nearby guard lib.py:9: if x < 0:", self.evidence(base, head))
+
+    def test_a_src_module_file_shadows_a_root_package(self):
+        base = self.commit({"src/app.py": "pass\n", "src/utils.py": "def other(): pass\n",
+                            "utils/__init__.py": "\n", "utils/money.py": "def charge(a): pass\n"})
+        head = self.commit({"src/app.py": "from utils.money import charge\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    # Follow-ups from the deployed review of #209 revision 1.
+
+    def test_thousands_of_added_imports_are_matched_in_one_pass_with_the_deadline(self):
+        size = 3000
+        base = self.commit({"app.py": "pass\n"})
+        head = self.commit({"app.py": "".join(f"import mod{i}\n" for i in range(size))})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "bisect_left", wraps=edit_evidence.bisect_left) as searched:
+            found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(len(found), edit_evidence.MAX_SIGNALS)
+        self.assertTrue(edit_evidence.MAX_SIGNALS <= searched.call_count <= size)  # At most one per statement.
+        # Only this module's clock: the deadline passes after the third reading, inside the import pass.
+        readings = []
+
+        def clock():
+            readings.append(1)
+            return 0 if len(readings) <= 3 else 10**9
+        with patch.object(edit_evidence, "time", Mock(monotonic=clock)), \
+             patch.object(edit_evidence, "bisect_left", wraps=edit_evidence.bisect_left) as searched:
+            self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head), deadline=1), [])
+        self.assertTrue(0 < searched.call_count < size, searched.call_count)
+
+    def test_receivers_bound_to_an_app_or_router_are_routers(self):
+        base = self.commit({"web.js": "x;\n", "app.py": "pass\n"})
+        head = self.commit({"web.js": 'const api = express.Router();\nconst http = axios.create();\n'
+                                      'api.get("/orders", h);\nhttp.get("/users");\n',
+                            "app.py": 'api = Blueprint("api", __name__)\napi.add_url_rule("/items", view_func=v)\n'
+                                      'client = Client()\nclient.get("/tmp/x")\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual([signal for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))
+                          if signal[0] == "route"],
+                         [("route", "app.py", "/items", ""), ("route", "web.js", "/orders", "")])
+
+    def test_a_require_added_to_another_function_is_new(self):
+        base = self.commit({"config.js": "export const a = 1;\n",
+                            "app.js": 'function a() {\n  const c = require("./config");\n}\nfunction b() {\n}\n'})
+        head = self.commit({"app.js": 'function a() {\n  const c = require("./config");\n}\n'
+                                      'function b() {\n  const c = require("./config");\n}\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target config.js:1: export const a = 1;"])
+
+    def test_a_keyword_binding_in_the_package_makes_the_submodule_ambiguous(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "globals().update(helper=legacy)\n",
+                            "pkg/helper.py": "def fetch(): pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_a_base_that_is_not_the_preimage_gives_no_evidence_and_anonymous_scopes_are_stable(self):
+        base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        return\n    return x\n"})
+        head = self.commit({"lib.py": "def fetch(x):\n    return x\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [("guard", "lib.py", "fetch", "")])
+        moved = self.commit({"lib.py": "# a line added above\ndef fetch(x):\n    if not x:\n        return\n    return x\n"})
+        # The patch is base..head, but the base read is a later tip: its line numbers point elsewhere.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(moved, head)), [])
+        crlf = self.commit({"win.py": "def fetch(x):\r\n    if not x:\r\n        return\r\n    return x\r\n"})
+        later = self.commit({"win.py": "def fetch(x):\r\n    return x\r\n"})
+        files = [f for f in local_change(self.repo, crlf, later).files if f.path == "win.py"]
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(crlf, later)), [("guard", "win.py", "fetch", "")])
+        base = self.commit({"db.js": "export const db = 1;\n", "t.js": 'describe("a", () => {\n  const db = require("./db");\n});\n'})
+        head = self.commit({"t.js": 'const top = 1;\ndescribe("a", () => {\n  const db = require("./db"); // same\n});\n'})
+        self.assertEqual(self.evidence(base, head), [])
+
+    # Adversarial cases on the trickiest paths.
+
+    def test_a_renamed_file_reads_its_base_under_the_old_name(self):
+        base = self.commit({"lib.py": "def fetch(x):\n    if not x:\n        return\n    return x\n" + "pass\n" * 10})
+        self.git("mv", "lib.py", "core.py")
+        (self.repo/"core.py").write_text("def fetch(x):\n    return x\n" + "pass\n" * 10)
+        head = self.commit({})
+        # A forge reports the rename with its old name; build that file from Git's rename diff.
+        diff = self.git("diff", "-M", base, head)
+        patch_text = diff[diff.index("@@"):] + "\n"
+        files = [source.File("core.py", patch_text, "renamed", previous="lib.py")]
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [("guard", "core.py", "fetch", "")])
+
+    def test_mixed_languages_in_one_change(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n", "web.ts": "export {};\n",
+                            "x.ts": "export const a = 1;\n", "main.go": "package m\n", "app.rb": "x = 1\n",
+                            "Gemfile": "gem 'x'\n"})
+        head = self.commit({"app.py": "from lib import calc\n", "web.ts": 'import { a } from "./x";\n',
+                            "main.go": 'package m\n\nfunc f() { r.Get("/orders", h) }\n',
+                            "app.rb": 'get "/orders" do\nend\nrequire_relative "./lib"\n', "Gemfile": "gem 'y'\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(sorted(edit_evidence.signals(files, anchors, self.blobs(base, head))),
+                         [("import", "app.py", "lib", "calc"), ("import", "web.ts", "./x", "a"),
+                          ("route", "main.go", "/orders", "")])
+
+    def test_a_base_that_does_not_parse_gives_no_evidence_for_its_file(self):
+        base = self.commit({"app.py": "def broken(:\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from lib import calc\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_a_huge_generated_typescript_hunk_is_capped(self):
+        size = 4000
+        base = self.commit({"index.ts": "export {};\n", **{f"m{i}.ts": f"export const v{i} = {i};\n" for i in range(20)}})
+        head = self.commit({"index.ts": "".join(f'import {{ v{i} }} from "./m{i % 20}";\n' for i in range(size))})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(len(found), edit_evidence.MAX_SIGNALS)
+        # Each of the first signals resolves; the excerpts stop at their own cap.
+        self.assertEqual(self.evidence(base, head),
+                         [f"Import target m{i}.ts:1: export const v{i} = {i};" for i in range(edit_evidence.MAX_PACKETS)])
+
+    def test_a_python_file_holding_a_nul_byte_gives_no_evidence(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        (self.repo/"app.py").write_bytes(b"from lib import calc\nx = '\x00'\n")
+        head = self.commit({})
+        self.assertEqual(self.evidence(base, head), [])
+
+    # Round 1 of the owner-requested review of revision 2.
+
+    def test_a_missing_base_or_shown_lines_that_do_not_match_the_head_give_no_evidence(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.git("rm", "-q", "app.py")
+        empty = self.commit({"other.py": "pass\n"})
+        # app.py is modified, but the base read lacks it: that base is not the patch's preimage.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(empty, head)), [])
+        moved = self.commit({"app.py": "from lib import calc\nx = 1\n"})
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, moved)),
+                         [("import", "app.py", "lib", "calc")])  # The shown line still matches: only those are checked.
+        # The shown line number still holds an import of calc, but not the line the prompt shows.
+        changed = self.commit({"app.py": "from lib import calc as c\nx = 1\n"})
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, changed)), [])
+
+    def test_names_of_a_long_import_on_lines_the_prompt_does_not_show_are_not_used(self):
+        names = [f"n{i}" for i in range(12)]
+        body = "".join(f"  {name},\n" for name in names)
+        base = self.commit({"old.ts": "", "new.ts": "".join(f"export const {name} = 1;\n" for name in names),
+                            "app.ts": "import {\n" + body + '} from "./old";\n'})
+        head = self.commit({"app.ts": "import {\n" + body + '} from "./new";\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        # Every name is new from ./new, but the hunk shows only the three beside the changed line.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)),
+                         [("import", "app.ts", "./new", name) for name in names[-3:]])
+
+    def test_a_name_added_deep_in_a_long_import_is_looked_up(self):
+        names = [f"n{i}" for i in range(12)]
+        base = self.commit({"lib.py": "".join(f"def {name}(): pass\n" for name in names + ["extra"]),
+                            "lib.ts": "".join(f"export const {name} = 1;\n" for name in names + ["extra"]),
+                            "app.py": "from lib import (\n" + "".join(f"    {name},\n" for name in names) + ")\n",
+                            "app.ts": "import {\n" + "".join(f"  {name},\n" for name in names) + '} from "./lib";\n'})
+        # The module's own line is unchanged and beyond the hunk's context: above the name in Python, below it in TypeScript.
+        head = self.commit({"app.py": "from lib import (\n" + "".join(f"    {name},\n" for name in names) + "    extra,\n)\n",
+                            "app.ts": "import {\n  extra,\n" + "".join(f"  {name},\n" for name in names) + '} from "./lib";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target lib.py:13: def extra(): pass",
+                                                     "Import target lib.ts:13: export const extra = 1;"])
+
+    def test_one_import_statement_gives_at_most_three_names(self):
+        base = self.commit({"app.py": "pass\n"})
+        head = self.commit({"app.py": "from lib import a, b, c, d, e\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)),
+                         [("import", "app.py", "lib", name) for name in "abc"])
+
+    def test_route_and_guard_in_a_hunk_the_prompt_does_not_show_give_nothing(self):
+        middle = "".join(f"x{i} = {i}\n" for i in range(20))
+        base = self.commit({"app.py": "def f(x):\n    if not x:\n        return\n    return x\n" + middle + "pass\n"})
+        head = self.commit({"app.py": "def f(x):\n    return x\n" + middle + 'route("/orders")\n'})
+        files = local_change(self.repo, base, head).files
+        parsed = edit_evidence.hunks(files[0])
+        for part in (parsed[:1], parsed[1:]):  # A file shown in part: neither hunk starts a lookup.
+            self.assertEqual(edit_evidence.signals(files, {"app.py": engine.DiffAnchors(part)}, self.blobs(base, head)), [])
+        self.assertEqual(edit_evidence.signals(files, {"app.py": engine.DiffAnchors(parsed)}, self.blobs(base, head)),
+                         [("guard", "app.py", "f", ""), ("route", "app.py", "/orders", "")])
+
+    def test_index_callers_outside_the_path_scope_are_not_read_and_signals_skip_unselected_files(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "cfg = config.load(name)\n", "x.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n", "x.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("other.py", 1, "reference")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            scoped = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors,
+                                          allowed={"config.py", "lib.py"})
+            unscoped = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors)
+        self.assertIn("Possible caller other.py:1: cfg = config.load(name)", unscoped)
+        self.assertNotIn("other.py", str(scoped))
+        self.assertNotIn("lib.py", str(scoped))  # x.py is outside the scope: its import is not read.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head), allowed={"config.py"}),
+                         [("guard", "config.py", "load", "")])
+
+    def test_a_method_guard_keeps_its_nearby_guard(self):
+        body = "".join(f"        step{i}(x)\n" for i in range(4))
+        base = self.commit({"svc.py": "class S:\n    def run(self, x):\n        if not x:\n            return\n" + body
+                            + "        if x < 0:\n            raise ValueError\n"})
+        head = self.commit({"svc.py": "class S:\n    def run(self, x):\n" + body
+                            + "        if x < 0:\n            raise ValueError\n"})
+        self.assertIn("Nearby guard svc.py:7: if x < 0:", self.evidence(base, head))
+
+    def test_a_bare_call_of_a_name_the_file_binds_otherwise_is_not_a_caller(self):
+        def calls(text, source="config.py"):
+            return edit_evidence.call_lines(edit_evidence.parse("x.py", text), "load", source)
+        self.assertEqual(calls("from json import load\nload(f)\n"), set())
+        self.assertEqual(calls("import load\nload(f)\n"), set())
+        self.assertEqual(calls("def load(): pass\nload()\n"), set())
+        self.assertEqual(calls("from config import load\nload(f)\n"), {2})
+        self.assertEqual(calls("from json import load\nconfig.load(f)\n"), {2})
+        self.assertEqual(edit_evidence.call_lines(edit_evidence.parse("config.py", "def load(): pass\nload()\n"),
+                                                  "load", "config.py"), {2})
+
+    def test_method_decorator_routes_go_clients_and_test_clients(self):
+        def routes(path, text):
+            return edit_evidence.routes(edit_evidence.parse(path, text))
+        self.assertEqual(routes("c.ts", '@Controller()\nclass C {\n  @Get("/users")\n  list() {}\n}\n'), [(3, "/users")])
+        self.assertEqual(routes("m.go", 'package m\n\nfunc f() { http.Get("/x"); client.Get("/y") }\n'), [])
+        self.assertEqual(routes("t.py", 'class T:\n    def test(self):\n        self.app.get("/users")\n'), [])
+        # An app made inside a factory is an app there; the module-level api is unbound and not named like one.
+        self.assertEqual(routes("a.py", 'def make():\n    api = Flask(__name__)\n    api.get("/x")\napi.get("/y")\n'), [(3, "/x")])
+
+    def test_a_git_failure_inside_selection_gives_no_evidence_and_no_error(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "run", side_effect=edit_evidence.ReviewError("git cat-file exited 128")):
+            self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors), [])
+        with patch.object(edit_evidence, "run", side_effect=subprocess.TimeoutExpired("git", 1)):
+            self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors), [])
+
+    def test_many_guard_removing_hunks_walk_each_scope_once(self):
+        size = 60
+        middle = "".join(f"    y{i} = {i}\n" for i in range(8))
+        base = self.commit({"gen.py": "".join(f"def f{i}(x):\n    if not x:\n        return\n{middle}    return x\n\n\n"
+                                              for i in range(size))})
+        head = self.commit({"gen.py": "".join(f"def f{i}(x):\n{middle}    return x\n\n\n" for i in range(size))})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "find_scope", wraps=edit_evidence.find_scope) as found, \
+             patch.object(edit_evidence, "MAX_SIGNALS", 10**6):
+            edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(found.call_count, 2 * size)  # Each function once in the head and once in the base.
+
+    # Round 2 of the owner-requested review of revision 2.
+
+    def test_bare_and_dotted_calls_follow_python_scopes(self):
+        def calls(text, source="config.py", path="x.py", name="load"):
+            return edit_evidence.call_lines(edit_evidence.parse(path, text), name, source)
+        self.assertEqual(calls("def run(items, load):\n    load(items)\n"), set())  # A parameter.
+        self.assertEqual(calls("load = make()\nload(1)\n"), set())  # A module assignment.
+        self.assertEqual(calls("def f():\n    load = make()\n    load(1)\nload(2)\n"), {4})  # A local only there.
+        self.assertEqual(calls("open(path)\n", source="storage.py", name="open"), set())  # The builtin.
+        self.assertEqual(calls("from storage import open\nopen(path)\n", source="storage.py", name="open"), {2})
+        self.assertEqual(calls("from .config import load\nload(1)\n", source="app/config.py", path="worker/tasks.py"), set())
+        self.assertEqual(calls("from .config import load\nload(1)\n", source="app/config.py", path="app/tasks.py"), {2})
+        self.assertEqual(calls("from . import load\nload(1)\n", source="pkg/__init__.py", path="pkg/use.py"), {2})
+        self.assertEqual(calls("from .store import save\nclass Form:\n    def save(self): pass\nsave(r)\n",
+                               source="pkg/store.py", path="pkg/use.py", name="save"), {4})
+        self.assertEqual(calls("import json\njson.loads(s)\n", source="utils/json.py", name="loads"), set())
+        self.assertEqual(calls("from utils import json\njson.loads(s)\n", source="utils/json.py", name="loads"), {2})
+        self.assertEqual(calls("class C:\n    def f(self):\n        self.config.load()\n"), set())
+        self.assertEqual(calls("cfg = config.load(name)\n"), {1})  # Unbound, as before.
+
+    def test_route_receivers_follow_their_bindings(self):
+        def routes(path, text):
+            return edit_evidence.routes(edit_evidence.parse(path, text))
+        self.assertEqual(routes("a.py", 'def create_app():\n    api = Flask(__name__)\n    api.add_url_rule("/x", view_func=v)\n'),
+                         [(3, "/x")])
+        self.assertEqual(routes("a.py", 'routes = {}\nroutes.get("/orders")\nserver = httpx.Client()\nserver.get("/status")\n'), [])
+        # A parameter is judged by its name: register_routes(app) registers on an app.
+        self.assertEqual(routes("t.py", 'def register(app):\n    app.get("/orders")\n'), [(2, "/orders")])
+        self.assertEqual(routes("f.py", 'app = FastAPI()\nrouter = APIRouter()\n@router.get("/a")\ndef a(): pass\n'
+                                        'app.post("/b")\nweb = create_app()\nweb.get("/c")\nfrom .main import api\napi.get("/d")\n'),
+                         [(3, "/a"), (5, "/b"), (7, "/c")])
+        self.assertEqual(routes("s.js", 'const server = Fastify();\nserver.get("/e", h);\n'
+                                        'function t() { const app = supertest(server); app.get("/f"); }\n'), [(2, "/e")])
+        self.assertEqual(routes("a.js", 'const server = axios.create();\nserver.get("/status");\n'), [])
+        self.assertEqual(routes("b.js", 'const app = express();\napp.get("/users", h);\n'), [(2, "/users")])
+
+    def test_type_aliases_tuple_targets_and_aliased_exports_define_names(self):
+        define = lambda path, text, name: edit_evidence.defining_line(edit_evidence.parse(path, text), name)
+        self.assertEqual(define("t.py", "import x\ntype UserId = int\n", "UserId"), 2)
+        self.assertEqual(define("c.py", "load, dump = make_codec()\n", "dump"), 1)
+        self.assertEqual(define("i.ts", "function impl() {}\nexport { impl as default };\n", "default"), 2)
+        self.assertEqual(define("i.ts", 'export { default } from "./impl";\n', "default"), 1)
+        self.assertEqual(define("i.ts", "function impl() {}\nexport { impl as save };\n", "save"), 2)
+        self.assertIsNone(define("i.ts", "function save() {}\nexport { save as persist };\n", "save"))
+
+    def test_two_guard_hunks_in_one_function_walk_its_scope_once(self):
+        body = "".join(f"    y{i} = {i}\n" for i in range(10))
+        base = self.commit({"gen.py": "def f(x):\n    if not x:\n        return\n" + body + "    if x < 0:\n        return\n    return x\n"})
+        head = self.commit({"gen.py": "def f(x):\n" + body + "    return x\n"})
+        files = local_change(self.repo, base, head).files
+        self.assertEqual(len(edit_evidence.hunks(files[0])), 2)
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "find_scope", wraps=edit_evidence.find_scope) as found:
+            edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(found.call_count, 2)  # Once in the head and once in the base, for both hunks.
+
+    def test_route_config_outside_the_path_scope_is_not_read(self):
+        base = self.commit({"app.py": 'route("/previous")\n', "routes.yaml": "path: /orders\n"})
+        head = self.commit({"app.py": 'route("/orders")\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("routes.yaml", 1, "text")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors),
+                             ["Route config routes.yaml:1: path: /orders"])
+            self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors,
+                                                  allowed={"app.py"}), [])
+
+    def test_a_base_checkout_without_the_base_is_asked_once(self):
+        other = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(other)]))
+        subprocess.check_call(["git", "-C", str(other), "init", "-q"])
+        base = self.commit({"a.py": "pass\n", "b.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"a.py": "from lib import calc\n", "b.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        blobs = edit_evidence.Blobs(self.repo, base, head, base_checkout=other)
+        with patch.object(blobs, "git", wraps=blobs.git) as git:
+            found = edit_evidence.signals(files, anchors, blobs)
+        self.assertEqual(found, [("import", "a.py", "lib", "calc"), ("import", "b.py", "lib", "calc")])
+        self.assertEqual(sum(1 for call in git.call_args_list if call.args[0] == other), 1)
+
+    # Round 3 of the owner-requested review of revision 2.
+
+    def test_a_typescript_file_that_does_not_parse_gives_no_evidence(self):
+        base = self.commit({"app.ts": "export {};\n", "x.ts": "export const a = 1;\n"})
+        head = self.commit({"app.ts": 'import { a } from "./x";\nfunction (\n'})
+        self.assertIsNone(edit_evidence.parse("app.ts", 'import { a } from "./x";\nfunction (\n'))
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_loop_with_except_walrus_and_comprehension_names_are_not_callers(self):
+        def calls(text, source="config.py", name="load"):
+            return edit_evidence.call_lines(edit_evidence.parse("x.py", text), name, source)
+        self.assertEqual(calls("for load in loaders:\n    load(x)\n"), set())
+        self.assertEqual(calls("with opener() as load:\n    load(x)\n"), set())
+        self.assertEqual(calls("try:\n    pass\nexcept E as load:\n    load(x)\n"), set())
+        self.assertEqual(calls("if (load := make()):\n    load(x)\n"), set())
+        self.assertEqual(calls("[load() for load in loaders]\n"), set())
+        self.assertEqual(calls("[plugin.load() for plugin in plugins]\n", source="plugin.py"), set())
+        self.assertEqual(calls("[load(x) for x in xs]\n"), {1})  # Only x is the comprehension's own.
+
+    def test_an_import_counts_only_for_its_own_name_and_module(self):
+        def calls(text, source, name, path="pkg/use.py"):
+            return edit_evidence.call_lines(edit_evidence.parse(path, text), name, source)
+        # An object named like its module is not the module: logger.warning() is a method call.
+        self.assertEqual(calls("from .logger import logger\nlogger.warning(x)\n", "pkg/logger.py", "warning"), set())
+        self.assertEqual(calls("from pkg import logger\nlogger.warning(x)\n", "pkg/logger.py", "warning"), {2})
+        # reload imported as load is not load.
+        self.assertEqual(calls("from pkg.config import reload as load\nload()\n", "pkg/config.py", "load"), set())
+        self.assertEqual(calls("from pkg.config import load\nload()\n", "pkg/config.py", "load"), {2})
+
+    def test_a_guard_the_patch_added_is_not_a_nearby_guard(self):
+        middle = "".join(f"    y{i} = {i}\n" for i in range(8))
+        base = self.commit({"app.py": "def f(x):\n    if not x:\n        return\n" + middle + "    return x\n"})
+        head = self.commit({"app.py": "def f(x):\n" + middle + "    if x is None:\n        return\n    return x\n"})
+        files = local_change(self.repo, base, head).files
+        parsed = edit_evidence.hunks(files[0])
+        self.assertEqual(len(parsed), 2)  # The new guard is in the second hunk, which the prompt shows as well.
+        whole = {"app.py": engine.DiffAnchors(parsed)}
+        self.assertEqual(edit_evidence.signals(files, whole, self.blobs(base, head)), [("guard", "app.py", "f", "")])
+
+    def test_a_base_no_checkout_has_is_asked_once(self):
+        base = self.commit({"a.py": "pass\n", "b.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"a.py": "from lib import calc\n", "b.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        blobs = edit_evidence.Blobs(self.repo, "0" * 40, head)
+        with patch.object(blobs, "git", wraps=blobs.git) as git, \
+                patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed:
+            self.assertEqual(edit_evidence.signals(files, anchors, blobs), [])
+        self.assertEqual(sum(1 for call in git.call_args_list if "0" * 40 in call.args), 1)
+        parsed.assert_not_called()  # Without its base, a changed file's head is not read either.
+
+    def test_git_reads_during_signals_keep_to_their_share_of_the_budget(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        seen = []
+        real = edit_evidence.signals
+
+        def spy(files, anchors, blobs, deadline=None, allowed=None):
+            seen.append((blobs.deadline, deadline))
+            return real(files, anchors, blobs, deadline, allowed)
+        with patch.object(edit_evidence, "signals", side_effect=spy):
+            edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors)
+        self.assertEqual(len(seen), 1)
+        self.assertIsNotNone(seen[0][1])
+        self.assertEqual(seen[0][0], seen[0][1])  # Git reads keep to the signals' share as well.
+
+    def test_a_class_with_thousands_of_statements_is_walked_in_linear_time(self):
+        size = 4000
+        text = "class Table:\n" + "".join(f"    c{i} = {i}\n" for i in range(size)) + "load(x)\n"
+        parsed = edit_evidence.parse("big.py", text)
+        with patch.object(edit_evidence.ast, "iter_child_nodes", wraps=edit_evidence.ast.iter_child_nodes) as children:
+            self.assertEqual(edit_evidence.call_lines(parsed, "load", "config.py"), {size + 2})
+        self.assertLess(children.call_count, 10 * size)
+
+    def test_a_changed_caller_outside_the_path_scope_is_not_shown(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "pass\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n",
+                            "other.py": "cfg = config.load(name)\n"})
+        files = local_change(self.repo, base, head).files
+        overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+        _, anchors, _, _ = engine.pack([f for f in files if f.path == "config.py"], [])
+        args = (self.repo, base, head, self.repo/"cache", files, anchors)
+        self.assertIn("Possible caller other.py:1: cfg = config.load(name)", edit_evidence.select(*args, overlay=overlay))
+        self.assertEqual(edit_evidence.select(*args, overlay=overlay, allowed={"config.py"}), [])
+
+    # Round 4 of the owner-requested review of revision 2 (fixed after the fourth run).
+
+    def test_scopes_matches_comprehension_iterables_and_star_imports(self):
+        def calls(text, source="config.py", path="x.py", name="load"):
+            return edit_evidence.call_lines(edit_evidence.parse(path, text), name, source)
+        self.assertEqual(calls("from app.config import load\nload()\n", source="backend/app/config.py"), {2})
+        self.assertEqual(calls("from app import config\nconfig.load()\n", source="backend/app/config.py"), {2})
+        self.assertEqual(calls("[x for load in load()]\n"), {1})  # The first iterable runs outside.
+        self.assertEqual(calls("match msg:\n    case {'fn': load}:\n        load()\n"), set())
+        self.assertEqual(calls("from json import *\nload(f)\n"), set())
+        self.assertEqual(calls("from config import *\nload(f)\n"), {2})
+        source = "def load(): pass\ndef reload():\n    def load(p): pass\n    load(1)\nload()\n"
+        self.assertEqual(edit_evidence.call_lines(edit_evidence.parse("config.py", source), "load", "config.py"), {5})
+
+    def test_a_javascript_parameter_shadows_an_outer_router(self):
+        text = ('const api = express.Router();\napi.get("/a", h);\n'
+                'async function load(api) { return api.get("/orders"); }\n')
+        self.assertEqual(edit_evidence.routes(edit_evidence.parse("r.js", text)), [(2, "/a")])
+
+    def test_a_name_bound_twice_at_module_level_has_no_defining_line(self):
+        define = lambda text, name="charge": edit_evidence.defining_line(edit_evidence.parse("b.py", text), name)
+        self.assertIsNone(define("def charge(): pass\nfrom .v2 import charge\n"))
+        self.assertIsNone(define("def charge(): pass\ncharge = wrap(charge)\n"))
+        self.assertEqual(define("from typing import overload\n@overload\ndef charge(x: int): ...\ndef charge(x): pass\n"), 4)
+
+    def test_a_caller_added_in_a_hidden_hunk_of_a_shown_file_is_not_used(self):
+        middle = "".join(f"x{i} = {i}\n" for i in range(20))
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "a = 1\n" + middle + "pass\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n",
+                            "other.py": "a = 2\n" + middle + "cfg = config.load(name)\n"})
+        files = local_change(self.repo, base, head).files
+        overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+        other = [f for f in files if f.path == "other.py"][0]
+        anchors = {"config.py": engine.render_sections(files)["config.py"][1],
+                   "other.py": engine.DiffAnchors(edit_evidence.hunks(other)[:1])}
+        evidence = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors, overlay=overlay)
+        self.assertNotIn("other.py", str(evidence))
+
+        def lookup(cache, revision, terms, *, kinds):  # The index knows that line as well.
+            return [("other.py", 22, "reference")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            evidence = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors, overlay=overlay)
+        self.assertNotIn("other.py", str(evidence))
+
+    def test_route_candidates_outside_the_path_scope_take_no_slot(self):
+        base = self.commit({"app.py": 'route("/previous")\n', "routes.yaml": "path: /orders\n",
+                            **{f"web{i}.yaml": "x: 1\n" for i in range(edit_evidence.MAX_CANDIDATES + 2)}})
+        head = self.commit({"app.py": 'route("/orders")\n', **{f"web{i}.yaml": "x: /orders\n" for i in range(edit_evidence.MAX_CANDIDATES + 2)}})
+        files = local_change(self.repo, base, head).files
+        overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+        _, anchors, _, _ = engine.pack([f for f in files if f.path == "app.py"], [])
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("routes.yaml", 1, "text")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            evidence = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors,
+                                            overlay=overlay, allowed={"app.py", "routes.yaml"})
+        self.assertEqual(evidence, ["Route config routes.yaml:1: path: /orders"])
+
+    def test_a_python_caller_lookup_does_not_read_other_languages(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "web.ts": "x;\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n", "web.ts": "load(path);\n"})
+        files = local_change(self.repo, base, head).files
+        overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+        _, anchors, _, _ = engine.pack([f for f in files if f.path == "config.py"], [])
+        with patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed:
+            edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors, overlay=overlay)
+        self.assertNotIn("web.ts", [call.args[0] for call in parsed.call_args_list])
+
+    # Revision 3: an independent review of the whole change, and of the round-4 fixes no run had checked.
+
+    def test_javascript_scopes_are_carried_down_one_walk(self):
+        depth, count = 40, 300
+        text = ("".join(f"function f{i}() {{\n" for i in range(depth)) + "const r = express.Router();\n"
+                + 'const c = require("./a");\nr.get("/a", h);\n' * count + "}\n" * depth)
+        parsed = edit_evidence.parse("deep.js", text)
+        with patch.object(edit_evidence.Parsed, "node_text", autospec=True,
+                          side_effect=edit_evidence.Parsed.node_text) as texts:
+            found = edit_evidence.imports(parsed)
+            routes = edit_evidence.routes(parsed)
+        self.assertEqual((len(found), len(routes)), (count, count))
+        self.assertEqual(found[0][4], tuple(f"f{i}" for i in range(depth)))
+        # Each enclosing function is named once for the file, not once for every import inside it.
+        self.assertLess(texts.call_count, depth * count // 2)
+
+    def test_a_javascript_file_nested_too_deeply_gives_no_evidence(self):
+        def nested(depth):
+            return "{\n" * depth + 'const c = require("./lib");\napp.get("/orders", h);\n' + "}\n" * depth
+        base = self.commit({"deep.js": "x;\n", "fine.js": "x;\n", "lib.js": "export const a = 1;\n"})
+        head = self.commit({"deep.js": nested(edit_evidence.MAX_NESTING), "fine.js": nested(edit_evidence.MAX_NESTING - 1)})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        # Walking up from a node costs its depth squared in tree-sitter: a file nested this deep is not read.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)),
+                         [("import", "fine.js", "./lib", ""), ("route", "fine.js", "/orders", "")])
+        self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors),
+                         ["Import target lib.js:1: export const a = 1;"])
+
+    def test_a_name_bound_many_times_is_judged_once_for_all_its_calls(self):
+        size = 300
+        parsed = edit_evidence.parse("web.py", "app = make()\n" * size + 'app.get("/a")\n' * size)
+        with patch.object(edit_evidence, "dotted_tail", wraps=edit_evidence.dotted_tail) as tails:
+            self.assertEqual(len(edit_evidence.routes(parsed)), size)
+        self.assertLess(tails.call_count, 10 * size)  # Not every binding for every route call.
+        parsed = edit_evidence.parse("x.py", "from config import load\nimport config\n" * size
+                                     + "load()\nconfig.load()\n" * size)
+        with patch.object(edit_evidence, "imported_module", wraps=edit_evidence.imported_module) as modules:
+            self.assertEqual(len(edit_evidence.call_lines(parsed, "load", "config.py")), 2 * size)
+        self.assertLessEqual(modules.call_count, 4 * size)  # Each import once, not every import for every call.
+
+        class Body(list):
+            scans = 0
+
+            def __contains__(self, item):
+                Body.scans += 1
+                return super().__contains__(item)
+        # In the source itself: the module body is not searched again for every call of its function.
+        parsed = edit_evidence.parse("config.py", "x = 1\n" * size + "def load(): pass\n" + "load()\n" * size)
+        parsed.tree.body = Body(parsed.tree.body)
+        self.assertEqual(len(edit_evidence.call_lines(parsed, "load", "config.py")), size)
+        self.assertLess(Body.scans, 10)
+
+    def test_each_function_judges_its_own_binding_of_a_receiver(self):
+        size = 200
+        text = "".join(f"def f{i}():\n    r = {'APIRouter' if i % 2 == 0 else 'Client'}()\n    r.get(\"/a{i}\")\n"
+                       for i in range(size))
+        # One verdict per binding list must not be found again under the id of a list a finished scope freed.
+        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.py", text)),
+                         [(3 * i + 3, f"/a{i}") for i in range(0, size, 2)])
+
+    def test_star_imports_anywhere_and_mapping_captures_shadow_a_call(self):
+        def calls(text):
+            return edit_evidence.call_lines(edit_evidence.parse("x.py", text), "load", "config.py")
+        # A star import in a try or an if is at module level too, and can bind the name or the module's.
+        self.assertEqual(calls("try:\n    from compat import *\nexcept ImportError:\n    pass\nload(f)\n"), set())
+        self.assertEqual(calls("if FAST:\n    from compat import *\nconfig.load(f)\n"), set())
+        self.assertEqual(calls("from compat import *\nconfig.load(f)\n"), set())
+        self.assertEqual(calls("try:\n    from config import *\nexcept ImportError:\n    pass\nload(f)\nconfig.load(f)\n"), {5, 6})
+        self.assertEqual(calls("match msg:\n    case {'fn': f, **load}:\n        load()\n"), set())
+
+    def test_javascript_arrow_and_loop_names_shadow_an_outer_binding(self):
+        def route(text, path="r.ts"):
+            return edit_evidence.routes(edit_evidence.parse(path, text))
+        outer = "const api = express.Router();\n"
+        self.assertEqual(route(outer + 'api.get("/a", h);\n'), [(2, "/a")])
+        self.assertEqual(route(outer + 'clients.forEach(api => api.get("/health"));\n'), [])
+        self.assertEqual(route(outer + 'clients.forEach(api => { api.get("/health"); });\n'), [])
+        self.assertEqual(route(outer + 'clients.forEach((api) => api.get("/health"));\n'), [])
+        self.assertEqual(route(outer + 'for (const api of clients) api.get("/health");\n'), [])
+        self.assertEqual(route(outer + 'try { run(); } catch (api) { api.get("/health"); }\n'), [])
+        # A function type's parameter binds nothing; a real parameter is judged by its own name.
+        self.assertEqual(route(outer + 'type Handler = (api: Client) => void;\napi.get("/orders", h);\n'), [(3, "/orders")])
+        self.assertEqual(route('const app = axios.create();\nexport default app => app.get("/orders", h);\n', "r.js"),
+                         [(2, "/orders")])
+
+    def test_a_top_level_module_under_src_is_called_by_its_bare_name(self):
+        def calls(text, source, path="src/other.py"):
+            return edit_evidence.call_lines(edit_evidence.parse(path, text), "load", source)
+        # from config import load resolves to src/config.py as an import target, so it is a caller too.
+        self.assertEqual(calls("from config import load\nload()\n", "src/config.py"), {2})
+        self.assertEqual(calls("import config\nconfig.load()\n", "src/config.py"), {2})
+        self.assertEqual(calls("from config import load\nload()\n", "lib/config.py"), set())
+        # One name can root two chains: each chain is judged on its own.
+        self.assertEqual(calls("import pkg.config\nimport pkg.other.config\npkg.config.load()\npkg.other.config.load()\n",
+                               "pkg/config.py"), {3})
+
+    def test_nothing_is_read_from_the_trees_once_the_parses_used_the_share(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from lib import calc\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        readings = []
+
+        def clock():  # The deadline passes after the first reading: while the file's two sides are parsed.
+            readings.append(1)
+            return 0 if len(readings) <= 1 else 10**9
+        with patch.object(edit_evidence, "time", Mock(monotonic=clock)), \
+             patch.object(edit_evidence, "imports", wraps=edit_evidence.imports) as read:
+            self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head), deadline=1), [])
+        self.assertEqual((len(readings), read.call_count), (2, 0))
+
+    def test_no_parse_starts_after_the_deadline(self):
+        head = self.commit({"lib.py": "def calc(): pass\n"})
+        blobs = edit_evidence.Blobs(self.repo, head, head)
+        self.assertEqual(blobs.read("lib.py"), (True, "def calc(): pass\n"))  # Read and kept: no git call below.
+        blobs.deadline = edit_evidence.time.monotonic() - 1
+        with patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed, self.assertRaises(TimeoutError):
+            blobs.parsed("lib.py")
+        parsed.assert_not_called()
+
+    def test_changed_lines_of_a_left_out_file_are_scanned_with_one_pattern_and_the_deadline(self):
+        size = 5000
+        base = self.commit({"app.py": 'route("/previous")\n', "big.yaml": "x: 1\n"})
+        head = self.commit({"app.py": 'route("/orders")\n',
+                            "big.yaml": "".join(f"key{i}: /other{i}\n" for i in range(size))})
+        files = local_change(self.repo, base, head).files
+        overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+        _, anchors, _, _ = engine.pack([f for f in files if f.path == "app.py"], [])
+        args = (self.repo, base, head, self.repo/"cache", files, anchors)
+        with patch.object(edit_evidence, "reference_pattern", wraps=edit_evidence.reference_pattern) as compiled:
+            self.assertEqual(edit_evidence.select(*args, overlay=overlay), [])
+        self.assertLess(compiled.call_count, 10)  # Per route, not per changed line.
+        searched = []
+
+        class Pattern:
+            def search(self, text):
+                searched.append(text)
+
+        real = edit_evidence.time.monotonic
+        clock = Mock(monotonic=lambda: 10**9 if len(searched) >= 100 else real())
+        with patch.object(edit_evidence, "reference_pattern", return_value=Pattern()), \
+             patch.object(edit_evidence, "time", clock):
+            self.assertEqual(edit_evidence.select(*args, overlay=overlay), [])
+        self.assertEqual(len(searched), 100)  # The deadline passed at the hundredth line: the scan stops there.
+
+    def test_one_signal_checks_at_most_its_cap_of_candidates(self):
+        count = 3 * edit_evidence.MAX_CANDIDATES
+        base = self.commit({"app.py": 'route("/previous")\n', **{f"c{i:02}.yaml": "x: 1\n" for i in range(count)}})
+        head = self.commit({"app.py": 'route("/orders")\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+
+        def lookup(cache, revision, terms, *, kinds):  # Stale offsets: none of these lines names the route.
+            return [(f"c{i:02}.yaml", 1, "text") for i in range(count)] if revision == head and "orders" in terms else []
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup), \
+             patch.object(edit_evidence.Blobs, "read", autospec=True, side_effect=edit_evidence.Blobs.read) as read:
+            self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors), [])
+        self.assertEqual(read.call_count, edit_evidence.MAX_CANDIDATES)
+
+    def test_an_import_above_the_repository_root_does_not_stop_the_other_lookups(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from ..x.y import z\nfrom lib import calc\n"})
+        self.assertEqual(edit_evidence.import_paths("app.py", "..x.y", "z"), [])
+        self.assertEqual(self.evidence(base, head), ["Import target lib.py:1: def calc(): pass"])
+
+    def test_a_side_no_checkout_could_list_fails_and_is_never_read_as_absent(self):
+        base = self.commit({"app.py": "pass\n"})
+        blobs = self.blobs(base, base)
+        with patch.object(edit_evidence, "run", side_effect=edit_evidence.ReviewError("git failed")) as ran:
+            for path in ("app.py", "lib.py"):
+                with self.assertRaises(edit_evidence.ReviewError):
+                    blobs.entries((path,))
+        self.assertEqual(ran.call_count, 1)
+
+    def test_git_is_given_what_is_left_of_the_deadline(self):
+        base = self.commit({"app.py": "pass\n"})
+        blobs = edit_evidence.Blobs(self.repo, base, base, deadline=1000)
+        with patch.object(edit_evidence, "time", Mock(monotonic=lambda: 400)), \
+                patch.object(edit_evidence, "run", wraps=edit_evidence.run) as ran:
+            self.assertIn("app.py", blobs.entries(("app.py",)))
+            blobs.deadline = 400
+            with self.assertRaises(TimeoutError):
+                blobs.entries(("lib.py",))
+        self.assertEqual(ran.call_count, 1)
+        self.assertEqual(ran.call_args.kwargs["timeout"], 600)
+
+    def test_a_name_bound_conditionally_at_module_level_has_no_defining_line(self):
+        def line(text):
+            return edit_evidence.defining_line(edit_evidence.parse("lib.py", text), "loads")
+        self.assertEqual(line("def loads(): pass\n"), 1)
+        self.assertEqual(line("if FAST:\n    def loads(): pass\n"), 2)  # Its one binding, wherever it is.
+        # The fallback in a try or an if may be what the importer gets.
+        self.assertIsNone(line("def loads(): pass\ntry:\n    from ._speedups import loads\nexcept ImportError:\n    pass\n"))
+        self.assertIsNone(line("def loads(): pass\nif SANDBOX:\n    loads = fake\n"))
+        self.assertIsNone(line("def loads(): pass\nfrom ._speedups import *\n"))
+        self.assertEqual(line("from ._base import *\ndef loads(): pass\n"), 2)  # The later def wins.
+        # A def that may not run does not replace what the star import bound.
+        self.assertIsNone(line("from ._base import *\nif TYPE_CHECKING:\n    def loads(): pass\n"))
+        self.assertIsNone(line("loads: Callable\n"))
+        self.assertEqual(line("def run():\n    loads = 1\nloads = 2\n"), 3)  # A local of a function is not the module's.
+
+    def test_many_chains_through_one_name_read_its_bindings_once(self):
+        size = 300
+        text = ("".join(f"import m{i} as a\n" for i in range(size))
+                + "".join(f"a.b{i}.config.load()\n" for i in range(size)) + "import pkg\npkg.config.load()\n")
+        parsed = edit_evidence.parse("x.py", text)
+        with patch.object(edit_evidence, "imported_module", wraps=edit_evidence.imported_module) as modules:
+            self.assertEqual(edit_evidence.call_lines(parsed, "load", "pkg/config.py"), {2 * size + 2})
+        self.assertLess(modules.call_count, 4 * size)  # Not once per binding for each of the chains.
+
+    def test_a_left_out_file_that_does_not_name_the_function_is_not_read(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "uses.py": "pass\n", **{f"other{i}.py": "pass\n" for i in range(5)}})
+        # reloaded and download hold the letters of load, and do not spell it.
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n", "uses.py": "cfg = config.load(name)\n",
+                            **{f"other{i}.py": f"reloaded = download({i})\n" for i in range(5)}})
+        files = local_change(self.repo, base, head).files
+        overlay = {path: lines for path, (_, lines) in engine.render_sections(files).items()}
+        _, anchors, _, _ = engine.pack([f for f in files if f.path == "config.py"], [])
+        with patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed, \
+                patch.object(edit_evidence, "run", wraps=edit_evidence.run) as ran:
+            evidence = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors, overlay=overlay)
+        self.assertEqual(evidence, ["Possible caller uses.py:1: cfg = config.load(name)"])
+        self.assertEqual(sorted(call.args[0] for call in parsed.call_args_list), ["config.py", "config.py", "uses.py"])
+        self.assertTrue(ran.call_count)
+        self.assertNotIn("other0.py", str(ran.call_args_list))  # Not listed either.
+
+    def test_a_module_shown_by_its_first_line_is_not_parsed(self):
+        base = self.commit({"app.py": "pass\n", "models.py": "import os\n"})
+        head = self.commit({"app.py": "import models\n"})
+        with patch.object(edit_evidence, "parse", wraps=edit_evidence.parse) as parsed:
+            self.assertEqual(self.evidence(base, head), ["Import target models.py:1: import os"])
+        self.assertNotIn("models.py", [call.args[0] for call in parsed.call_args_list])
+
+    def test_a_class_body_is_seen_by_its_decorators_and_defaults_and_by_no_function_inside_it(self):
+        def calls(text):
+            return edit_evidence.call_lines(edit_evidence.parse("x.py", text), "retry", "utils.py")
+        # The class's own retry decorates the method and fills its default; the method's body calls the import.
+        self.assertEqual(calls("from utils import retry\nclass A:\n    retry = staticmethod(local)\n    @retry(3)\n"
+                               "    def m(self, x=retry(1)):\n        retry(2)\n"), {6})
+        # A method under an if, a lambda and a comprehension's element do not see the class's name; its first iterable does.
+        self.assertEqual(calls("from utils import retry\nclass A:\n    retry = 1\n    if X:\n        def m(self):\n"
+                               "            retry()\n    f = lambda: retry()\n    g = [retry() for i in y]\n"
+                               "    h = [i for i in retry()]\n"), {6, 7, 8})
+
+    def test_a_caller_beside_another_module_of_the_same_name_is_not_shown(self):
+        guarded = "def load(path):\n    if not path:\n        return\n    return read(path)\n"
+        caller = "from app.config import load\ncfg = load(name)\n"
+        base = self.commit({"services/a/app/config.py": guarded, "services/b/app/config.py": "def load(path): pass\n",
+                            "services/a/y.py": "pass\n", "services/b/x.py": "pass\n",
+                            "src/config.py": guarded, "scripts/config.py": "def load(path): pass\n", "scripts/run.py": "pass\n"})
+        # services/b imports its own app.config, and scripts/run.py the config.py beside it.
+        head = self.commit({"services/a/app/config.py": "def load(path):\n    return read(path)\n", "services/b/x.py": caller})
+        self.assertEqual(self.evidence(base, head, shown="services/a/app/config.py"), [])
+        again = self.commit({"services/a/y.py": caller})
+        self.assertEqual(self.evidence(base, again, shown="services/a/app/config.py"),
+                         ["Possible caller services/a/y.py:2: cfg = load(name)"])
+        last = self.commit({"src/config.py": "def load(path):\n    return read(path)\n",
+                            "scripts/run.py": "from config import load\ncfg = load(name)\n"})
+        self.assertEqual(self.evidence(again, last, shown="src/config.py"), [])
+
+    def test_a_module_of_the_same_name_farther_from_the_caller_than_the_source_hides_nothing(self):
+        guarded = "def load(path):\n    if not path:\n        return\n    return read(path)\n"
+        base = self.commit({"backend/app/config.py": guarded, "app/config.py": "def load(path): pass\n",
+                            "backend/y.py": "pass\n", "backend/app/views/z.py": "pass\n"})
+        # backend/app/config.py is the first app.config above both callers; the one at the root is farther.
+        head = self.commit({"backend/app/config.py": "def load(path):\n    return read(path)\n",
+                            "backend/y.py": "from app.config import load\ncfg = load(name)\n"})
+        self.assertEqual(self.evidence(base, head, shown="backend/app/config.py"),
+                         ["Possible caller backend/y.py:2: cfg = load(name)"])
+        last = self.commit({"backend/y.py": "pass\n", "backend/app/views/z.py": "from ..config import load\ncfg = load(name)\n"})
+        self.assertEqual(self.evidence(base, last, shown="backend/app/config.py"),
+                         ["Possible caller backend/app/views/z.py:2: cfg = load(name)"])
+
+    def test_a_relative_import_above_the_repository_and_a_builtin_root_are_not_the_source(self):
+        def calls(text, source, name="load", path="main.py"):
+            return edit_evidence.call_lines(edit_evidence.parse(path, text), name, source)
+        self.assertEqual(calls("from .config import load\nload()\n", "config.py"), {2})
+        self.assertEqual(calls("from ..config import load\nload()\n", "config.py"), set())
+        self.assertEqual(calls("from ....config import load\nload()\n", "a/config.py", path="a/b/m.py"), set())
+        self.assertEqual(calls("from ..config import *\nload()\n", "config.py"), set())  # It may bind anything.
+        self.assertEqual(calls("dict.fromkeys(keys)\nutils.dict.fromkeys(keys)\n", "utils/dict.py", name="fromkeys"), {2})
+
+    def test_the_head_scope_of_a_deeply_nested_guard_is_found_in_one_walk(self):
+        depth = 30
+        text = "".join("    " * i + f"def f{i}(x):\n" for i in range(depth)) + "    " * depth + "assert x\n"
+        base, head = edit_evidence.parse("app.py", text), edit_evidence.parse("app.py", text)
+        _, chain, _ = edit_evidence.guards(base)[depth + 1]
+        self.assertEqual(len(chain), depth)
+        with patch.object(edit_evidence, "statements", wraps=edit_evidence.statements) as walks:
+            self.assertEqual(edit_evidence.head_scope(chain, head).name, f"f{depth - 1}")
+            self.assertEqual(edit_evidence.head_scope(chain[:3], head).name, "f2")
+        self.assertEqual(walks.call_count, 1)  # Not one walk of the subtree for each level of the chain.
+
+    def test_a_function_below_a_dot_directory_still_has_its_caller(self):
+        guarded = "def publish(tag):\n    if not tag:\n        return\n    return push(tag)\n"
+        base = self.commit({".github/scripts/release.py": guarded, "src.py": guarded, "tools/x.py": "pass\n"})
+        head = self.commit({".github/scripts/release.py": "def publish(tag):\n    return push(tag)\n",
+                            "tools/x.py": "publish(tag)\n"})
+        # .github is a directory, not the start of a dotted name: no path asked of git begins with a slash.
+        self.assertEqual(self.evidence(base, head, shown=".github/scripts/release.py"), ["Possible caller tools/x.py:1: publish(tag)"])
+        last = self.commit({"src.py": "def publish(tag):\n    return push(tag)\n", "tools/x.py": "publish(tag)  # again\n"})
+        self.assertEqual(self.evidence(head, last, shown="src.py"), ["Possible caller tools/x.py:1: publish(tag)  # again"])
+        self.assertEqual(edit_evidence.module_stems("src.py"), {"src"})
+
+    def test_a_path_outside_the_tree_is_refused_before_git_and_fails_alone(self):
+        head = self.commit({"app.py": "pass\n"})
+        blobs = self.blobs(head, head)
+        with patch.object(edit_evidence, "run", wraps=edit_evidence.run) as ran:
+            for path in ("/app.py", "../app.py", "pkg/../../app.py", ""):
+                with self.assertRaises(ValueError):
+                    blobs.entries(("app.py", path))
+            ran.assert_not_called()
+            self.assertIn("app.py", blobs.entries(("app.py",)))  # The side still answers.
+
+    def test_the_deadline_is_checked_between_the_walks_of_the_two_sides(self):
+        base = self.commit({"app.py": "pass\n"})
+        head = self.commit({"app.py": 'route("/orders")\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        walked, real = [], edit_evidence.routes
+
+        def routes(parsed):
+            walked.append(parsed)
+            return real(parsed)
+        clock = Mock(monotonic=lambda: 10 if walked else 0)  # The head's walk uses up the share.
+        with patch.object(edit_evidence, "time", clock), patch.object(edit_evidence, "routes", side_effect=routes):
+            self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head), deadline=5), [])
+        self.assertEqual(len(walked), 1)
+
+    def test_a_guard_of_the_surviving_def_of_two_of_one_name_is_not_a_nearby_guard(self):
+        getter = ("class Account:\n    @property\n    def balance(self):\n        if self.closed:\n            raise Closed()\n"
+                  "        a = 1\n        b = 2\n        c = 3\n        return self.amount\n")
+        setter = ("\n    @balance.setter\n    def balance(self, value):\n        if value < 0:\n            raise ValueError()\n"
+                  "        self.amount = value\n")
+        base = self.commit({"app.py": getter + setter})
+        head = self.commit({"app.py": getter})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertNotIn(4, anchors["app.py"])
+        # The setter and its check are gone; the getter's own check, above the hunk, does not replace it.
+        self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [])
+
+    def test_a_source_however_deep_has_few_names_and_a_route_is_short(self):
+        deep = "/".join(f"d{i}" for i in range(40)) + "/config.py"
+        stems = edit_evidence.module_stems(deep)
+        self.assertEqual(len(stems), 8)
+        self.assertLessEqual({deep[:-3], "d39/config", "d33/d34/d35/d36/d37/d38/d39/config"}, stems)
+        self.assertNotIn("d32/d33/d34/d35/d36/d37/d38/d39/config", stems)
+        long = "/" + "a" * 200
+        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.py", f'route("{long}")\nroute("{long}a")\n')), [(1, long)])
+        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.ts", f'route("{long}");\nroute("{long}a");\n')), [(1, long)])
+
+    def test_python_scopes_nested_too_deeply_give_no_evidence(self):
+        def text(depth):
+            return "import config\nf = " + "lambda: " * depth + 'config.load(route("/orders"))\n'
+        within = edit_evidence.parse("app.py", text(edit_evidence.MAX_NESTING))
+        self.assertEqual(edit_evidence.routes(within), [(2, "/orders")])
+        self.assertEqual(edit_evidence.call_lines(within, "load", "config.py"), {2})
+        beyond = edit_evidence.parse("app.py", text(edit_evidence.MAX_NESTING + 1))
+        for read in (edit_evidence.routes, lambda parsed: edit_evidence.call_lines(parsed, "load", "config.py")):
+            with self.assertRaises(ValueError):
+                read(beyond)
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from lib import calc\n" + text(edit_evidence.MAX_NESTING + 1)})
+        self.assertEqual(self.evidence(base, head), [])  # Not even the import: the file is dropped.
+
+    def test_blank_and_comment_lines_at_the_edge_of_an_inner_block_do_not_hide_its_guard(self):
+        removed = "        if item.deleted:\n            continue\n"
+        # The removed guard was the block's first statement, and a blank or comment line follows it.
+        for gap in ("\n", "        # Deleted items are pushed as well.\n"):
+            body = ("def sync(items):\n" + "    a = 1\n" * 6 + "    for item in items:\n{}" + gap + "        push(item)\n"
+                    + "        b = 2\n" * 6 + "        if item.gone:\n            continue\n        c = 3\n")
+            base = self.commit({"app.py": body.format(removed)})
+            head = self.commit({"app.py": body.format("")})
+            self.assertEqual(self.evidence(base, head), ["Nearby guard app.py:17: if item.gone:"])
+        # It was the block's last statement, and a blank line stood before it.
+        body = ("def sync(items):\n    for item in items:\n        if item.gone:\n            continue\n" + "        b = 2\n" * 6
+                + "        push(item)\n\n{}    done()\n")
+        base = self.commit({"app.py": body.format(removed)})
+        head = self.commit({"app.py": body.format("")})
+        self.assertEqual(self.evidence(base, head), ["Nearby guard app.py:3: if item.gone:"])
+        # A line of code between is another block's header: the else branch is not where the guard was.
+        body = ("def sync(items):\n    for item in items:\n        if item.ready:\n" + "            b = 2\n" * 8
+                + "{}        else:\n" + "            # Not ready.\n" * 4 + "            if item.gone:\n                continue\n")
+        base = self.commit({"app.py": body.format("            if item.deleted:\n                continue\n")})
+        head = self.commit({"app.py": body.format("")})
+        self.assertEqual(self.evidence(base, head), [])
+        # Nor is a block that ended above the code before the guard.
+        body = ("def sync(items):\n    if items.ok:\n        if items.gone:\n            return\n" + "    a = 1\n" * 6
+                + "    for item in items:\n{}        push(item)\n" + "        b = 2\n" * 6)
+        base = self.commit({"app.py": body.format(removed)})
+        head = self.commit({"app.py": body.format("")})
+        self.assertEqual(self.evidence(base, head), [])
 
 
 if __name__ == "__main__":
