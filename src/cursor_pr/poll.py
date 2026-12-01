@@ -19,7 +19,7 @@ import re
 import threading
 import time
 
-from .config import FINDINGS_SETTINGS, load_config
+from .config import FINDINGS_SETTINGS, MAX_INTERVAL_SECONDS, integer_setting, load_config, shepherd_input_tokens
 from .shepherd_evidence import diagnostic_finding, model_finding
 from .shepherd_recheck import policy as recheck_policy, review_parameters
 from .source import valid_sha
@@ -953,7 +953,7 @@ def shepherd_reviews(queue, projects, state, pending):
         job = key, number, comment
         project = projects[key]
         base = setup.max_input_tokens(state)
-        limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
+        limit = shepherd_input_tokens(base)
         if (key, number) not in fresh:
             try:
                 # The cycle's command read is from before its public reviews, which can take long.
@@ -1446,20 +1446,16 @@ def main():
                     stack.enter_context(setup.locked(directory, fcntl.LOCK_SH))
                 ensure_session(backend, directory, interactive=first_install)
             if args.interval is None:
-                args.interval = int(os.getenv("REVIEW_POLL_SECONDS", "120"))
-            if args.interval < 1:
-                raise ValueError("poll interval must be positive")
-            idle_max = int(os.getenv("REVIEW_POLL_IDLE_MAX_SECONDS", "900"))
-            if idle_max < 1:
-                raise ValueError("REVIEW_POLL_IDLE_MAX_SECONDS must be positive")
+                args.interval = setup.saved_integer(state, "REVIEW_POLL_SECONDS", 120, MAX_INTERVAL_SECONDS)
+            integer_setting("--interval", args.interval, MAX_INTERVAL_SECONDS)
+            idle_max = setup.saved_integer(state, "REVIEW_POLL_IDLE_MAX_SECONDS", 900, MAX_INTERVAL_SECONDS)
             base_tokens = setup.max_input_tokens(state)
             shepherd_directory = None
             if directory := os.getenv("SHEPHERD_STATE_DIR"):
                 resolved = Path(directory).resolve()
                 if state.is_relative_to(resolved) or resolved.is_relative_to(state):
                     raise ValueError("SHEPHERD_STATE_DIR and reviewer state must be disjoint directories")
-                if not 0 < int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base_tokens)) < 2**63:
-                    raise ValueError("SHEPHERD_MAX_INPUT_TOKENS must be a positive SQLite integer")
+                shepherd_input_tokens(base_tokens)
                 shepherd_directory = ShepherdQueue.directory(directory)
             setup.visual_max_input_tokens(state)
             setup.max_findings(state)

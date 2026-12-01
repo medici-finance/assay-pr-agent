@@ -4,12 +4,12 @@ from datetime import datetime, timezone
 import os
 import sqlite3
 
+from .config import MAX_TOKENS, environment_integer
 from .credentials import INSTALL_ID
 from .source import ReviewError
 
 ENV = "REVIEW_MONTHLY_INPUT_TOKENS"
 NAME = "monthly-review-budget.sqlite3"
-MAX_TOKENS = 2**63 - 1
 
 # Why a call was refused when no limit was reached. Fixed text: `failures` reports it as it is.
 INVALID = "Monthly review allowance configuration is invalid"
@@ -28,16 +28,7 @@ class Exhausted(Denied):
 
 def installation_cap():
     """The installation's monthly limit from the environment, or None when it is not set."""
-    value = os.getenv(ENV)
-    if value is None:
-        return None
-    try:
-        cap = int(value)
-    except ValueError:
-        cap = 0
-    if not 0 < cap <= MAX_TOKENS:
-        raise ValueError(f"{ENV} must be a positive SQLite-sized integer")
-    return cap
+    return environment_integer(ENV, None, MAX_TOKENS)
 
 
 def limits(project):

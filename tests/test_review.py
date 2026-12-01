@@ -280,7 +280,7 @@ class ReviewTest(unittest.TestCase):
         with patch("sys.argv", ["cursor-review", "--repo", str(self.root), "--base", self.base]), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             self.assertEqual(cli.main(), 2)
-        self.assertIn("REVIEW_MAX_INPUT_TOKENS must be a positive integer", out.getvalue())
+        self.assertIn("REVIEW_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807", out.getvalue())
 
     def test_go_coverage_and_gate(self):
         report = self.root/"go.json"

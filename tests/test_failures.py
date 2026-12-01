@@ -810,7 +810,7 @@ class PollerLogTests(unittest.TestCase):
                                        "repository-unavailable (git-sync exited 1); retrying"])
 
     def test_sync_interval_is_checked_at_startup(self):
-        for value in ("2m", "0", "-5", ""):
+        for value in ("2m", "0", "-5", "", "31536001", str(10**10), "9" * 5000):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": value}), \
                  patch.object(sync, "ConfigurationWatch"), patch.object(sync, "apply_saved_setup") as saved, \
@@ -818,7 +818,7 @@ class PollerLogTests(unittest.TestCase):
                 Path(tmp, "ready").touch()
                 with patch("sys.stderr", new_callable=io.StringIO) as err:
                     self.assertEqual(sync.main(), 2)
-                self.assertEqual(err.getvalue(), "Sync configuration: REVIEW_SYNC_SECONDS must be a positive integer\n")
+                self.assertEqual(err.getvalue(), "Sync configuration: REVIEW_SYNC_SECONDS must be an integer from 1 to 31536000\n")
                 saved.assert_not_called()
                 # A stopped sync must not leave an earlier ready marker behind.
                 self.assertFalse(Path(tmp, "ready").exists())

@@ -82,6 +82,15 @@ class HistoryTests(unittest.TestCase):
         with patch.dict(os.environ, {"REVIEW_QUALGEN_INTERVAL_SECONDS": "0"}):
             self.assertEqual(history.interval(), 0)
 
+    def test_interval_longer_than_a_year_is_refused(self):
+        # Accepted, a huge interval would end the miner thread at its first sleep.
+        with patch.dict(os.environ, {"REVIEW_QUALGEN_INTERVAL_SECONDS": "31536000"}):
+            self.assertEqual(history.interval(), 31536000)
+        for value in ("31536001", str(10**10), "-1", "daily", "9" * 5000):
+            with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_QUALGEN_INTERVAL_SECONDS": value}), \
+                 self.assertRaisesRegex(ValueError, "^REVIEW_QUALGEN_INTERVAL_SECONDS must be an integer from 0 to 31536000$"):
+                history.interval()
+
     def answer(self, head, *files, **more):
         return json.dumps({"schema_version": "qualgen-check-v1", "repo_head": head, "files": list(files), "extensions": {}} | more)
 
