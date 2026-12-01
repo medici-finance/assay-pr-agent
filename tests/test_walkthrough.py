@@ -315,6 +315,17 @@ class PlanTests(unittest.TestCase):
         # A `#` inside a string on the header line is no comment: the header still ends with its colon.
         self.assertEqual(code("a.py", ['def split(sep="#"):', '    """', "    class Doc:", '    """']),
                          [True, True, False, False])
+        # A backslash continues a header, and a keyword inside an open header's brackets starts no new one.
+        for header in (["if ready and \\", "        valid:"], ["def f(", "    x=a", "    if b", "    else c,",
+                                                                "    y=(1,", "       2),", "):"]):
+            with self.subTest(header=header):
+                self.assertEqual(code("a.py", header + doc)[len(header):], [True, False, False, True])
+        # A colon inside the brackets of a wrapped header, after a keyword line there, does not end it.
+        self.assertEqual(code("a.py", ["def f(", "    x=a", "    if b", "    else c, y=lambda z:", '    """',
+                                       "class After:"]), [True] * 6)
+        # Prose of a docstring opened out of view, with an unbalanced `)` before its colon, is no header:
+        # the quotes after it close that docstring, and the definition after them is code.
+        self.assertEqual(code("a.py", ["    1) Load the order:", '    """', "class After:"]), [True, True, True])
         # Ending a call with `)` on its own line opens no block: a triple quote after it still closes one.
         self.assertEqual(code("a.py", ["    total=1,", ")", '"""', "class After:"]), [True, True, True, True])
 

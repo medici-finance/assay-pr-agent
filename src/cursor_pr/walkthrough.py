@@ -120,6 +120,8 @@ def code_lines(path, hunk):
 # The start of a Python block header. The header ends at the first line, this one or a later one, that
 # closes its brackets and ends with `:` before any comment; a docstring's opening quotes follow it.
 HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b")
+# The closing line of a wrapped signature, `):` or `) -> str:`, whose first line the hunk does not show.
+CLOSER = re.compile(r"^\s*[)\]]")
 
 
 def defining_lines(path, lines):
@@ -150,8 +152,9 @@ def python_scan(lines):
     string that visibly opened, never by a guess about what came before the hunk.
 
     A block header may carry a trailing comment or be wrapped over several lines, as black writes a long
-    signature: its last line, `):` or `) -> str:`, ends it. A line that closes more brackets than it opens
-    and ends with `:` is taken to end a header whose first line the hunk does not show.
+    signature, or continued with a backslash: its last line, `):` or `) -> str:`, ends it. A line that
+    starts with a closing bracket, closes more than it opens and ends with `:` is taken to end a header
+    whose first line the hunk does not show; prose such as `1) Load the order:` is not.
     """
     flags, state, header, pending, depth = [], None, False, False, 0
     for text in lines:
@@ -186,12 +189,13 @@ def python_scan(lines):
         # Blank and comment-only lines leave the last header in place: a docstring may follow them.
         code = text[:cut].rstrip()
         if code.strip():
-            if flags[-1] and HEADER.match(code):
+            if flags[-1] and not pending and HEADER.match(code):
                 pending, depth = True, 0
             if pending:
                 depth += delta
-            header = code.endswith(":") and ((pending and depth <= 0) or (flags[-1] and delta < 0))
-            if depth <= 0:
+            header = code.endswith(":") and ((pending and depth <= 0) or (flags[-1] and delta < 0 and CLOSER.match(code)))
+            # A backslash continues the header on the next line, as an open bracket does.
+            if depth <= 0 and not code.endswith("\\"):
                 pending = False
     return flags
 
