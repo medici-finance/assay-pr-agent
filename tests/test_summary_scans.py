@@ -962,6 +962,15 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 scanners.scan_cache.hadolint_config()
         self.assertIs(os.fdopen, real)
 
+    def test_no_profile_lookup_once_the_budget_is_spent(self):
+        head = scanners.completed("osv-scanner",LOCK,"local",[dict(rule="PYSEC-1",line=None,message="x 1")])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners.scan_cache, "profile", side_effect=AssertionError("archives hashed past the deadline")), \
+                patch.object(scanners,"local",side_effect=AssertionError("a scan started after the deadline")):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()-1, head=self.head)
+        self.assertEqual(head["comparison"], "unavailable")
+
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
         empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
