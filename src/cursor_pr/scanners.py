@@ -650,7 +650,7 @@ class _Lane:
     def __init__(self, deadline):
         self.deadline = deadline
         self.state = threading.Condition()
-        self.waiting, self.done = deque(), []
+        self.waiting, self.done = deque(), deque()
         self.closed = self.stopped = self.ended = False
         self.failure = self.thread = self.closed_at = None
 
@@ -712,25 +712,24 @@ class _Lane:
 
     def results(self):
         """The base scans are done: yield each recovery's job and result as it finishes, until none is
-        left or the deadline has come."""
+        left or the deadline has come. A result is given away as it is yielded: the lane keeps only those
+        not yet taken, so the results of a comparison are never all held at once, however many and large."""
         with self.state:
             self.closed_at = time.monotonic()
             self.closed = True
             self.state.notify_all()
-        taken = 0
         while True:
             with self.state:
-                while (taken == len(self.done) and self.thread is not None and not self.ended
+                while (not self.done and self.thread is not None and not self.ended
                        and (remaining := self.deadline - time.monotonic()) > 0):
                     self.state.wait(remaining)
-                fresh = self.done[taken:]
-                taken += len(fresh)
-                # What finished before a defect is still applied, as when recoveries ran one after another.
-                if not fresh and self.failure is not None:
-                    raise self.failure
-            if not fresh:
-                return
-            yield from fresh
+                if not self.done:
+                    # What finished before a defect is applied first, as when recoveries ran one after another.
+                    if self.failure is not None:
+                        raise self.failure
+                    return
+                taken = self.done.popleft()
+            yield taken
 
     def stop(self):
         """Start no further recovery and end the one that runs. Waits for that only while the deadline

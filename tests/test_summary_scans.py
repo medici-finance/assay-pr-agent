@@ -1,3 +1,4 @@
+import gc
 import io
 import json
 import os
@@ -11,6 +12,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+import weakref
 import zipfile
 
 import httpx
@@ -1640,6 +1642,44 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                       self.root, self.head, self.root, time.monotonic() + 30, head=self.head)
         self.assertEqual([checks["osv-scanner", path]["comparison"] for path in paths], ["complete", "unavailable"])
         self.assertEqual(profiled["comparison"], "complete")
+
+    def test_a_result_that_was_taken_is_no_longer_held(self):
+        # Fails when the lane keeps the results it has handed on: each can be megabytes of findings.
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        paths = ["p%d/requirements.txt" % n for n in range(5)]
+        checks = {("osv-scanner", path): scanners.completed("osv-scanner", path, "local", [dict(advisory)])
+                  for path in paths}
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in paths]
+        payloads, held = [], []
+
+        class Payload:
+            pass
+
+        def alive():
+            gc.collect()
+            return sum(payload() is not None for payload in payloads)
+
+        def recovery(work, args, limit, ended=None):
+            # Once the reviewer has taken the results before this one, at most the last is still in its hands.
+            waited = time.monotonic() + 3
+            while alive() > 1 and time.monotonic() < waited:
+                time.sleep(0.01)
+            held.append(alive())
+            payload = Payload()
+            payloads.append(weakref.ref(payload))
+            # Every other one is refused, for a finding it lost: those are not kept either.
+            findings = [dict(advisory)] if len(payloads) % 2 else []
+            return {"findings": findings, "profile": "snapshot", "baseline": [], "payload": payload}
+
+        with patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "bounded", side_effect=recovery):
+            scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, time.monotonic() + 60,
+                                  head=self.head)
+        self.assertEqual(len(held), 5)
+        self.assertLessEqual(max(held), 1)
+        self.assertEqual([checks["osv-scanner", path]["comparison"] for path in paths],
+                         ["complete", "unavailable", "complete", "unavailable", "complete"])
+        self.assertEqual(alive(), 0)
 
     def test_a_lane_that_cannot_start_leaves_the_baseline_unavailable(self):
         _, unprofiled = self._unprofiled()
