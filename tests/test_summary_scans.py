@@ -843,10 +843,29 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         head = scanners.completed("hadolint",DOCKER,"local",[lint(1),lint(3)])
         again = dict(scanners.completed("hadolint",DOCKER,"local",[lint(1)]), profile="tool2")
         file = source.File(DOCKER, "@@ -1 +1 @@\n-FROM a\n+FROM b\n", "modified")
-        with patch.object(scanners,"local",side_effect=[again]):
+        with patch.object(scanners.scan_cache, "profile", return_value="tool2"), \
+                patch.object(scanners,"local",side_effect=[again]) as scan:
             scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,self.head,self.root,
                                   time.monotonic()+15, head=self.head)
+        # The rescan ran and was refused because it lost the line-3 occurrence.
+        self.assertEqual(scan.call_count, 1)
+        self.assertEqual(scan.call_args.args[1], self.head)
         self.assertEqual([r["line"] for r in head["findings"]], [1, 3])
+        self.assertEqual(head["comparison"], "unavailable")
+
+    def test_no_rescan_starts_after_the_profile_lookup_spends_the_budget(self):
+        head = scanners.completed("osv-scanner",LOCK,"local",[dict(rule="PYSEC-1",line=None,message="x 1")])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+
+        def slow_profile(tool, db, **options):
+            # Hashing large advisory archives takes the rest of the budget.
+            time.sleep(0.4)
+            return "snapshot"
+
+        with patch.object(scanners.scan_cache, "profile", side_effect=slow_profile), \
+                patch.object(scanners,"local",side_effect=AssertionError("a scan started after the deadline")):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+0.2, head=self.head)
         self.assertEqual(head["comparison"], "unavailable")
 
     def test_a_directory_hadolint_config_leaks_no_descriptor(self):

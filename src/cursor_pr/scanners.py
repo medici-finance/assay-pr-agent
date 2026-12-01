@@ -336,9 +336,12 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             def rescan_head(expected=None):
                 # Scan the head again offline within the static-check budget. The rescan only aligns the
                 # snapshots: it is used only if it keeps every finding the head scan reported.
-                remaining = limit - time.monotonic()
                 # Without a profile now (no scanner or advisory archive), a rescan could not help.
-                if not head or remaining <= 0 or not scan_cache.profile(tool, cache):
+                if not head or not scan_cache.profile(tool, cache):
+                    return False
+                # Measured after the profile lookup, which can hash archives: no scan starts past the limit.
+                remaining = limit - time.monotonic()
+                if remaining <= 0:
                     return False
                 again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
                 if (again["state"] != "complete" or not again.get("profile")
