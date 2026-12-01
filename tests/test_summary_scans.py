@@ -1534,16 +1534,47 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual([checks["osv-scanner", "p%d/requirements.txt" % n]["comparison"] for n in range(2)],
                          ["complete", "unavailable"])
 
+    def _until_ended(self, ran):
+        """In place of scanners.bounded: a recovery that runs until it is told to end, eight seconds at
+        most, and notes how long that was and its limit."""
+        def recovery(work, args, limit, ended=None):
+            started = time.monotonic()
+            while time.monotonic() - started < 8 and not ended():
+                time.sleep(0.01)
+            ran.append((time.monotonic() - started, limit))
+        return recovery
+
     def test_a_recovery_of_both_revisions_has_its_own_bounded_time(self):
         _, unprofiled = self._unprofiled()
-        limits = []
+        ran = []
         deadline = time.monotonic() + 120
-        with patch.object(scanners, "bounded", side_effect=lambda work, args, limit, ended: limits.append(
-                limit - time.monotonic())):
+        with patch.object(scanners, "RECOVERY_SECONDS", 0.5), \
+                patch.object(scanners, "bounded", side_effect=self._until_ended(ran)):
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
                                   self.head, self.root, deadline, head=self.head)
-        self.assertLessEqual(limits[0], scanners.RECOVERY_SECONDS)
-        self.assertGreater(limits[0], scanners.RECOVERY_SECONDS - 1)
+        # Not the deadline, which is two minutes away.
+        self.assertGreaterEqual(ran[0][0], 0.5)
+        self.assertLess(ran[0][0], 3)
+
+    def test_a_recovery_of_both_revisions_has_its_time_with_no_base_scan_beside_it(self):
+        # Fails when its time runs while base scans share the machine with it: on one processor it then
+        # gets half of what it had when recoveries ran after the base scans.
+        unprofiled, profiled, files = self._one_of_each()
+        ran = []
+
+        def base_scan(*args, **options):
+            time.sleep(1.5)
+            return dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot")
+
+        with patch.object(scanners, "RECOVERY_SECONDS", 0.5), \
+                patch.object(scanners, "bounded", side_effect=self._until_ended(ran)), \
+                patch.object(scanners, "local", side_effect=base_scan):
+            scanners.compare_base({("hadolint", DOCKER): unprofiled, ("osv-scanner", LOCK): profiled}, files,
+                                  self.root, self.root, self.head, self.root, time.monotonic() + 120, head=self.head)
+        # The base scan's 1.5 s and then its own half second.
+        self.assertGreaterEqual(ran[0][0], 2)
+        self.assertLess(ran[0][0], 5)
+        self.assertEqual(profiled["comparison"], "complete")
 
     def test_a_head_only_recovery_uses_the_saved_base_and_the_rest_of_the_budget(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
@@ -1581,6 +1612,30 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
                                   self.head, self.root, time.monotonic() + 30, head=self.head)
         self.assertEqual(unprofiled["comparison"], "unavailable")
+
+    def test_an_interrupt_while_the_lane_starts_leaves_nothing_to_wait_for_at_exit(self):
+        _, unprofiled = self._unprofiled()
+        before = set(scanners._FINISHING)
+        with patch.object(scanners.threading.Thread, "start", side_effect=KeyboardInterrupt):
+            with self.assertRaises(KeyboardInterrupt):
+                scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
+                                      self.head, self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual(scanners._FINISHING - before, set())
+
+    def test_the_exit_wait_runs_before_multiprocessing_ends_children(self):
+        # A lane that is still ending its recovery kills the whole group; multiprocessing's exit handler
+        # would end and reap only the child. Exit handlers run last in, first out.
+        script = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "import multiprocessing.util\n"
+                  "class Probe(set):\n"
+                  "    def __iter__(self):\n"
+                  "        print('multiprocessing exiting:', multiprocessing.util._exiting, flush=True)\n"
+                  "        return iter(())\n"
+                  "scanners._FINISHING = Probe()\n")
+        done = subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src")],
+                              capture_output=True, text=True, timeout=120)
+        self.assertEqual((done.returncode, done.stdout.strip()), (0, "multiprocessing exiting: False"), done.stderr)
 
     def test_an_interrupted_comparison_ends_its_recovery(self):
         unprofiled, profiled, files = self._one_of_each()

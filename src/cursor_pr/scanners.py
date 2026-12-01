@@ -5,6 +5,7 @@ import contextlib
 import ctypes
 import json
 import multiprocessing
+import multiprocessing.util  # Registers multiprocessing's exit handler now: see _await_finishing.
 import os
 from pathlib import Path, PurePosixPath
 import pickle
@@ -305,7 +306,7 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-# Seconds a recovery of both revisions (see _Lane) may take, within the deadline.
+# Seconds a recovery of both revisions (see _Lane) may take with no base scan beside it, within the deadline.
 RECOVERY_SECONDS = 30
 # Seconds between two looks at whether a recovery was told to end, as when the review is interrupted.
 POLL_SECONDS = 0.05
@@ -557,7 +558,9 @@ def _remove_later(scratch, group):
 def _await_finishing():
     """At exit: a lane still ending its recovery and the removals still running get EXIT_SECONDS in all.
     The threads are daemons, so one that is stuck (a group that will not die, a file system that hangs)
-    cannot hold the exit longer."""
+    cannot make this wait longer. It runs before multiprocessing's exit handler, which was registered
+    first (exit handlers run last in, first out): a lane ends its recovery itself, the whole group, before
+    multiprocessing sends SIGTERM to a child still alive and reaps it."""
     end = time.monotonic() + EXIT_SECONDS
     # Looked at again after each wait: a lane that ends its recovery hands its directory to a removal.
     while (threads := list(_FINISHING)) and (remaining := end - time.monotonic()) > 0:
@@ -636,9 +639,10 @@ class _Lane:
     for no base scan, only for the recoveries handed over before it. Base scans and recoveries all scan
     offline: neither changes the advisory archive the other reads.
 
-    A recovery of both revisions, for a head without a profile, has RECOVERY_SECONDS. One that scans the
-    head alone, for a base scan already made, may run until the deadline. The first kind is handed over
-    before any base scan starts (see _base_scans) and so runs first.
+    A recovery of both revisions, for a head without a profile, has RECOVERY_SECONDS, counted from the
+    end of the base scans if it started beside them: that long with no base scan beside it. One that
+    scans the head alone, for a base scan already made, may run until the deadline. The first kind is
+    handed over before any base scan starts (see _base_scans) and so runs first.
     """
 
     def __init__(self, deadline):
@@ -646,7 +650,7 @@ class _Lane:
         self.state = threading.Condition()
         self.waiting, self.done = deque(), []
         self.closed = self.stopped = self.ended = False
-        self.failure = self.thread = None
+        self.failure = self.thread = self.closed_at = None
 
     def add(self, job, args):
         """Hand a recovery over: recover(*args), whose result results() yields with job."""
@@ -661,10 +665,13 @@ class _Lane:
             _FINISHING.add(thread)
             try:
                 thread.start()
+                self.thread = thread
             except RuntimeError:
-                _FINISHING.discard(thread)
-                return  # No thread to be had: the baselines stay unavailable.
-            self.thread = thread
+                pass  # No thread to be had: the baselines stay unavailable.
+            finally:
+                # Also on an interrupt: a thread that never started would be waited for at exit in vain.
+                if self.thread is None:
+                    _FINISHING.discard(thread)
 
     def _run(self):
         try:
@@ -675,9 +682,8 @@ class _Lane:
                     if self.stopped or not self.waiting:
                         return
                     job, args = self.waiting.popleft()
-                # The last argument is the profile of a base scan already made, if there is one.
-                limit = self.deadline if args[-1] else min(self.deadline, time.monotonic() + RECOVERY_SECONDS)
-                result = bounded(recover, args, limit, lambda: self.stopped)
+                result = bounded(recover, args, self.deadline, lambda started=time.monotonic(), args=args: (
+                    self.stopped or self._had_its_time(started, args)))
                 with self.state:
                     self.done.append((job, result))
                     self.state.notify_all()
@@ -691,10 +697,18 @@ class _Lane:
                 self.ended = True
                 self.state.notify_all()
 
+    def _had_its_time(self, started, args):
+        """Whether a recovery of both revisions has had RECOVERY_SECONDS since the later of its start and
+        the end of the base scans. The last argument is the profile of a base scan already made: with
+        one, the recovery scans the head alone and has until the deadline."""
+        closed_at = self.closed_at
+        return not args[-1] and closed_at is not None and time.monotonic() - max(started, closed_at) >= RECOVERY_SECONDS
+
     def results(self):
         """The base scans are done: yield each recovery's job and result as it finishes, until none is
         left or the deadline has come."""
         with self.state:
+            self.closed_at = time.monotonic()
             self.closed = True
             self.state.notify_all()
         taken = 0
@@ -761,7 +775,7 @@ def _base_scans(checks, files, head_root, base_root, base, cache, deadline, head
     # Local heads without a profile first: no base scan is needed to know they must be recovered, so their
     # recoveries, the ones of both revisions, are handed over before any base scan starts.
     for (tool, path), check in sorted(checks.items(), key=lambda item: (
-            item[1]["source"] != "local" or bool(item[1].get("profile")), item[0])):
+            item[1].get("source") != "local" or bool(item[1].get("profile")), item[0])):
         if check["state"] != "complete" or not check["findings"]:
             continue
         check["comparison"] = "unavailable"
