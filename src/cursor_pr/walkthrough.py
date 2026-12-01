@@ -159,7 +159,7 @@ def python_scan(lines):
     flags, state, header, pending, depth, indent = [], None, False, False, 0, 0
     for text in lines:
         flags.append(state is None)
-        i, cut, delta = 0, len(text), 0
+        i, cut, delta, closer = 0, len(text), 0, False
         while i < len(text):
             if state:
                 end = text.find(state, i)
@@ -182,6 +182,8 @@ def python_scan(lines):
                     # string that opened out of view, with an example header or prose above them.
                     if (not before and header and i > indent) or OPENS_STRING.search(before):
                         state = char * 3
+                    else:
+                        closer = True
                     i += 3
                     continue
                 i += 1
@@ -190,6 +192,9 @@ def python_scan(lines):
             i += 1
         # Blank and comment-only lines leave the last header in place: a docstring may follow them.
         code = text[:cut].rstrip()
+        if closer:
+            # Quotes that close a string out of view: what came before them was no header.
+            pending = False
         if code.strip():
             # A keyword line inside an open header's brackets is indented past it; one that is not starts a
             # new header, so brackets left open by prose taken for code hold no later header back.

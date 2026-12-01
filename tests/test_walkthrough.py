@@ -338,6 +338,11 @@ class PlanTests(unittest.TestCase):
             with self.subTest(example=example):
                 indent = example[-1][:len(example[-1]) - len(example[-1].lstrip())]
                 self.assertEqual(code("a.py", example + [indent + '"""', "class Real:"]), [True] * (len(example) + 2))
+        # A bracket left open by a keyword-led line of a string opened out of view ends at the string's closing
+        # quotes, so an indented header after them still opens its docstring.
+        self.assertEqual(code("a.py", ["if the order (the customer's) is paid", '"""', "    def render(self):",
+                                       '        """', "        class Invoice:", '        """']),
+                         [True, True, True, True, False, False])
         # Prose of a docstring opened out of view, with an unbalanced `)` before its colon, is no header:
         # the quotes after it close that docstring, and the definition after them is code.
         self.assertEqual(code("a.py", ["    1) Load the order:", '    """', "class After:"]), [True, True, True])
