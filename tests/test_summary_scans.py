@@ -1346,6 +1346,52 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(done.returncode, 1, done.stderr)
         self.assertTrue(marker.exists(), "the reaping was cut short at the limit")
 
+    def test_a_recovery_process_told_to_end_near_its_limit_reaps_for_its_own_bound(self):
+        # Fails when only the normal ending cancels the limit's timer: an ending started by SIGTERM would
+        # still be cut short by SIGALRM at the limit, leaving a member that dies slowly unreaped.
+        marker = self.root / "termbound"
+        script = ("import os, sys, time; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "marker = sys.argv[2]\n"
+                  "def slow(group, deadline):\n"
+                  "    open(marker + '.reaping', 'w').close()\n"
+                  "    time.sleep(2)  # A member that dies slowly, past the limit below.\n"
+                  "    open(marker, 'w').close()\n"
+                  "scanners._reap_group = slow\n"
+                  "scanners._subreaper = lambda: None\n"
+                  "read, write = os.pipe()\n"
+                  "class Send:\n"
+                  "    fileno = staticmethod(lambda: write)\n"
+                  "    close = staticmethod(lambda: os.close(write))\n"
+                  "scanners._bounded_child(Send(), time.sleep, (30,), time.monotonic() + 1.5, marker + '.scratch', os.getppid())\n")
+        process = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                                    str(marker)], stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait(), process.stderr.close()))
+        # The worker is in its sleep once the scratch directory exists; told to end before the limit.
+        self.assertTrue(eventually(Path(str(marker) + ".scratch").exists, 60), "the worker never started")
+        process.terminate()
+        self.assertEqual(process.wait(30), 1)
+        if not Path(str(marker) + ".reaping").exists():
+            self.skipTest("the limit passed before the ending was started")
+        self.assertTrue(marker.exists(), "the reaping was cut short at the limit")
+
+    def test_the_removal_helper_holds_none_of_the_recoverys_descriptors(self):
+        # Fails when the helper keeps the result pipe open: a reviewer reading it would wait for the
+        # helper, up to 10 s, instead of seeing the recovery end.
+        group = subprocess.Popen(["sleep", "8"], start_new_session=True)
+        self.addCleanup(lambda: (group.poll() is None and group.kill(), group.wait()))
+        script = ("import os, select, sys; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "read, write = os.pipe()\n"
+                  "scanners._hand_over(sys.argv[2], int(sys.argv[3]))\n"
+                  "os.close(write)\n"
+                  "ready = select.select([read], [], [], 4)[0]\n"
+                  "print('closed' if ready and os.read(read, 1) == b'' else 'held')\n")
+        done = subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                               str(self.root / "helper.scratch"), str(group.pid)], capture_output=True, text=True,
+                              timeout=60)
+        self.assertEqual(done.stdout.strip(), "closed", done.stderr)
+
     def test_a_recovery_ends_itself_when_the_reviewers_whole_group_is_killed(self):
         # The recovery's own process is in the reviewer's group and dies with it here, as when the poller
         # ends a supervisor's group at once: the worker sees it gone, ends the recovery's group and has

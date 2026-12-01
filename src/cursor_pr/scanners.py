@@ -400,6 +400,10 @@ def _end_group(group):
     is outside the group: it then reaps the group, GROUP_SECONDS at most, so that no zombie is left to
     a PID 1 that does not reap, and exits."""
     global _ending
+    # The limit no longer applies, however the ending started: the reaping has its own bound and is not
+    # cut short by it.
+    with contextlib.suppress(Exception):
+        signal.setitimer(signal.ITIMER_REAL, 0)
     with contextlib.suppress(OSError):
         os.killpg(group, signal.SIGKILL)
     _ending = True  # Only after the kill: a signal before it starts the ending over, and so still kills.
@@ -414,6 +418,10 @@ def _hand_over(scratch, group):
         ready, told = os.pipe()
         if os.fork() == 0:
             try:
+                # Nothing else of the recovery's is held: the result pipe above all, so that the reviewer
+                # sees it close when the recovery ends and does not wait for this helper.
+                os.closerange(3, told)
+                os.closerange(told + 1, os.sysconf("SC_OPEN_MAX"))
                 os.setsid()
                 os.write(told, b"x")  # Out of the group: a kill of the group cannot reach it now.
                 _remove_after_group(scratch, group)
@@ -495,9 +503,7 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         _watch(parent, scratch, group)
         os.waitpid(worker, 0)
     finally:
-        # The worker is done, failed or was killed: end whatever a scanner left behind, and reap. The
-        # limit no longer applies: the reaping has its own bound, GROUP_SECONDS, and is not cut short.
-        signal.setitimer(signal.ITIMER_REAL, 0)
+        # The worker is done, failed or was killed: end whatever a scanner left behind, and reap.
         _end_group(group)
 
 
