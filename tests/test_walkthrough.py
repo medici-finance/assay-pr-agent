@@ -495,8 +495,16 @@ class PlanTests(unittest.TestCase):
         f = File("src/old.py", "@@ -1,4 +1,2 @@\n \"\"\"Notes.\n-class Gone:\n-    pass\n \"\"\"\n", "modified")
         plan = walkthrough.plan([f, user], HEAD, OTHER, head_only({"src/old.py": ["x = 1", '"""']}))
         self.assertEqual(plan["steps"][-1]["after"], ["src/old.py"])
-        self.assertEqual(walkthrough.preimage("a\nB\nc\n", list(source.hunks(File(
-            "x.py", "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -9,0 +10,1 @@\n+late\n", "modified")))), "a\nb\nc\n")
+        # Hunks that do not fit the head at the base lines they name (a patch that is not the whole diff)
+        # rebuild no base: the removed lines are read from the hunk.
+        hunks = list(source.hunks(File("x.py", "@@ -5,2 +3,1 @@\n c\n-d\n", "modified")))
+        self.assertIsNone(walkthrough.preimage("a\nb\nc\n", hunks))
+        self.assertIsNone(walkthrough.preimage("a\n", list(source.hunks(File("x.py", "@@ -1,1 +9,1 @@\n-x\n+y\n", "modified")))))
+        partial = File("src/old.py", "@@ -10,4 +1,2 @@\n \"\"\"Notes.\n-class Gone:\n-    pass\n \"\"\"\n", "modified")
+        plan = walkthrough.plan([partial, user], HEAD, OTHER, head_only({"src/old.py": [inside[0], inside[3]]}))
+        self.assertEqual(plan["steps"][-1]["after"], ["src/old.py"])
+        self.assertEqual(walkthrough.preimage("a\nB\nc\nlate\n", list(source.hunks(File(
+            "x.py", "@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n@@ -3,0 +4,1 @@\n+late\n", "modified")))), "a\nb\nc\n")
 
     def test_reader_reads_regular_blobs_at_the_head(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -610,6 +618,8 @@ class PlanTests(unittest.TestCase):
                 self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)(["sub/a.py"]), {})
             with patch.object(source.subprocess, "run", side_effect=FileNotFoundError("git")):
                 self.assertEqual(walkthrough.reader(tmp, head)(["sub/a.py"]), {})
+                # A checkout without its own `.git` asks git to find one: no git means no repository.
+                self.assertEqual(walkthrough.reader(Path(tmp, "sub"), head)(["sub/a.py"]), {})
 
     def test_reader_skips_a_blob_gone_between_its_two_reads(self):
         def git(args, *, data=None, timeout=None, env=None):

@@ -196,11 +196,17 @@ class Unread(Exception):
 
 
 def preimage(text, hunks):
-    """The base text of a file, rebuilt from its head text and its whole patch."""
+    """The base text of a file, rebuilt from its head text and its whole patch, or None when the hunks
+    do not fit the head at the base lines they name (a patch that is not the whole diff)."""
     lines, out, at = text.removesuffix("\n").split("\n") if text else [], [], 0
     for hunk in hunks:
         start = hunk.target_start if hunk.target_length == 0 else hunk.target_start - 1
-        out += lines[at:start] + [line.value.rstrip("\n") for line in hunk if line.is_context or line.is_removed]
+        if not at <= start <= len(lines):
+            return None
+        out += lines[at:start]
+        if len(out) != (hunk.source_start if hunk.source_length == 0 else hunk.source_start - 1):
+            return None
+        out += [line.value.rstrip("\n") for line in hunk if line.is_context or line.is_removed]
         at = start + hunk.target_length
     return "\n".join(out + lines[at:]) + "\n"
 
@@ -221,7 +227,7 @@ def file_strings(f, hunks, whole):
         out["head"] = flags
     if any(line.is_removed for hunk in hunks for line in hunk):
         base = preimage(head, hunks)
-        if len(base.encode()) <= MAX_READ and (flags := string_lines(base, {})) is not None:
+        if base is not None and len(base.encode()) <= MAX_READ and (flags := string_lines(base, {})) is not None:
             out["base"] = flags
     return out
 
@@ -255,11 +261,12 @@ def reader(checkout, head):
 
     `read(paths)` returns `{path: text}` for the paths it could read. Only blobs up to MAX_READ are read,
     and no more than READ_TOTAL bytes in all, taken in the order asked, so the same change always gets the
-    same files. It takes two git processes, without fetching. A checkout with no `.git`, a host without
-    git, or a commit or file the checkout lacks gives nothing; any other git failure (a refusal such as
-    `safe.directory`, a corrupt repository) or reads that together take more than READ_TIMEOUT seconds
-    raise, and the walkthrough is left out rather than made from fewer files. Nothing depends on the
-    wording of git's messages.
+    same files, without fetching. A checkout with its own `.git` is a repository: any git failure there
+    (a refusal such as `safe.directory`, a corrupt repository) raises. Any other checkout is one only if
+    git's own discovery finds a repository; when it does not, is refused there, or git is missing, the
+    reader gives nothing and the hunks are read on their own. A commit or file the checkout lacks gives
+    nothing, and reads that together take more than READ_TIMEOUT seconds raise; a raise leaves the
+    walkthrough out rather than made from fewer files. Nothing depends on the wording of git's messages.
     """
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
     deadline = []  # Set at the first read: a review that makes no walkthrough reads nothing.
@@ -280,7 +287,7 @@ def reader(checkout, head):
         try:
             git(None, "rev-parse", "--git-dir")
             return True
-        except ReviewError:
+        except (ReviewError, FileNotFoundError):  # Not found, refused there, or no git on this host.
             return False
 
     def read(paths):
