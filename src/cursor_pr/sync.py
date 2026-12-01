@@ -121,12 +121,13 @@ def main():
     state = state_dir().resolve()
     marker = Path("/tmp/sync-ready")
     marker.unlink(missing_ok=True)
+    # The watch starts before any setting is read, so a save made meanwhile is either read or seen as a change.
+    watch = ConfigurationWatch(state)
     try:
         seconds = saved_integer(state, "REVIEW_SYNC_SECONDS", 120)
     except ValueError as err:
         print(f"Sync configuration: {err}", file=sys.stderr)
         return 2
-    watch = ConfigurationWatch(state)
     apply_saved_setup(state, sync_only=True)
     try:
         projects = load_config(state)

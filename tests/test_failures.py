@@ -813,7 +813,7 @@ class PollerLogTests(unittest.TestCase):
         for value in ("2m", "0", "-5", ""):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp, \
                  patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": value}), \
-                 patch.object(sync, "apply_saved_setup") as saved, \
+                 patch.object(sync, "ConfigurationWatch"), patch.object(sync, "apply_saved_setup") as saved, \
                  patch.object(sync, "Path", side_effect=lambda *a: Path(tmp, "ready")):
                 Path(tmp, "ready").touch()
                 with patch("sys.stderr", new_callable=io.StringIO) as err:
@@ -838,6 +838,28 @@ class PollerLogTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, \
              patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": "300"}), \
+             patch.object(sync, "ConfigurationWatch", Watch), patch.object(sync, "apply_saved_setup"), \
+             patch.object(sync, "load_config", return_value={}), patch.object(sync, "forge_credentials"), \
+             patch.object(sync, "Path", side_effect=lambda *a: Path(tmp, "ready")):
+            sync.main()
+        self.assertEqual(waited, [300])
+
+    def test_sync_reads_its_interval_after_the_watch_starts(self):
+        waited = []
+
+        class Watch:
+            def __init__(self, state):
+                # A save that lands as the watch takes its starting state must be the interval used.
+                os.environ["REVIEW_SYNC_SECONDS"] = "300"
+
+            def changed(self):
+                return bool(waited)
+
+            def wait(self, seconds):
+                waited.append(seconds)
+
+        with tempfile.TemporaryDirectory() as tmp, \
+             patch.dict(os.environ, {"REVIEW_STATE_DIR": tmp, "REVIEW_SYNC_SECONDS": "120"}), \
              patch.object(sync, "ConfigurationWatch", Watch), patch.object(sync, "apply_saved_setup"), \
              patch.object(sync, "load_config", return_value={}), patch.object(sync, "forge_credentials"), \
              patch.object(sync, "Path", side_effect=lambda *a: Path(tmp, "ready")):
