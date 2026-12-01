@@ -483,7 +483,7 @@ class RepositoryIndexTest(unittest.TestCase):
 
         def build(repo, revision, cache, *, scheduled, deadline):
             deadlines.append(deadline - index.time.monotonic())
-            raise index.ReviewError("Repository index time limit reached")
+            raise index.IndexLimit("Repository index time limit reached")
 
         with patch.object(sys, "argv", argv), patch.object(index, "build", build), \
                 patch("sys.stdout", new_callable=io.StringIO) as out:
@@ -505,7 +505,9 @@ class RepositoryIndexTest(unittest.TestCase):
             "url": "https://github.com/example/demo", "requester_ids": [17]}]}))
         scheduled = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache)]
         explicit = ["cursor-review-index", "--repo", str(self.repo), "--cache-dir", str(self.cache)]
-        for argv, error, code in ((scheduled, index.ReviewError("Indexable source exceeds repository index limit"), 0),
+        for argv, error, code in ((scheduled, index.IndexLimit("Indexable source exceeds repository index limit"), 0),
+                                  # Any other refusal, such as a corrupt checkout, still fails the Job.
+                                  (scheduled, index.ReviewError("Repository tree unavailable"), 1),
                                   (scheduled, FileNotFoundError(2, "missing"), 0),
                                   (scheduled, ValueError("bad"), 1),
                                   # `git` missing from the image: the checkout exists, so it is not expected.
@@ -515,7 +517,7 @@ class RepositoryIndexTest(unittest.TestCase):
             exists = code == "exists"
             with self.subTest(argv=argv[1], error=error), patch.object(sys, "argv", argv), \
                     patch.object(index, "build", side_effect=error), patch("sys.stdout", new_callable=io.StringIO), \
-                    patch.object(index.os.path, "lexists", return_value=exists):
+                    patch.object(index.os.path, "exists", return_value=exists):
                 self.assertEqual(index.main(), 1 if exists else code)
 
     def test_a_second_writer_waits_for_the_first(self):
@@ -566,3 +568,19 @@ class RepositoryIndexTest(unittest.TestCase):
                                         for s, n, k in index.postings(lang, source)))
         values = index.postings("python", b"type Payable[Param] = list[Param]\n")
         self.assertNotIn(("Param", 1, "definition"), values)
+
+    def test_indexed_ancestor_reads_a_cache_without_the_newer_tables(self):
+        base = self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, base, self.cache)
+        with closing(sqlite3.connect(self.cache / index.DATABASE)) as db, db:
+            db.execute("DROP TABLE partial")
+            db.execute("DROP TABLE scheduled")
+        self.assertEqual(index.indexed_ancestor(self.cache, self.repo, base), base)
+
+    def test_a_dangling_checkout_link_is_a_checkout_not_cloned_yet(self):
+        link = self.repo.parent / "current"
+        link.symlink_to(self.repo.parent / "not-yet")
+        argv = ["cursor-review-index", "--repo", str(link), "--cache-dir", str(self.cache)]
+        with patch.object(sys, "argv", argv), patch("sys.stdout", new_callable=io.StringIO) as out:
+            index.main()
+        self.assertIn("index unavailable (checkout not found)", out.getvalue())

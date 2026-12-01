@@ -60,6 +60,10 @@ LOCK_SECONDS = 1800
 RESERVE_SECONDS = 60
 
 
+class IndexLimit(ReviewError):
+    """A repository the index refuses by design: over a size limit or out of time."""
+
+
 @lru_cache(maxsize=len(GRAMMARS))
 def parser(language):
     from tree_sitter import Language, Parser
@@ -185,8 +189,10 @@ def resolve(args, env, revision):
 
 def inventory(commit, args, env):
     raw = command_prefix([*args, "ls-tree", "-r", "-z", "-l", commit], MAX_TREE + 1, timeout=90, env=env)
-    if raw is None or len(raw) > MAX_TREE:
-        raise ReviewError("Repository tree unavailable or exceeds index size limit")
+    if raw is None:
+        raise ReviewError("Repository tree unavailable")
+    if len(raw) > MAX_TREE:
+        raise IndexLimit("Repository tree exceeds index size limit")
     files = []
     objects = defaultdict(dict)
     unavailable = 0
@@ -221,7 +227,7 @@ def inventory(commit, args, env):
         files.append((commit, path, lang, blob))
         objects[blob][lang] = int(size)
     if len(files) > 25000 or sum(sum(v.values()) for v in objects.values()) > MAX_BYTES:
-        raise ReviewError("Indexable source exceeds repository index limit")
+        raise IndexLimit("Indexable source exceeds repository index limit")
     return files, objects, unavailable
 
 
@@ -257,7 +263,7 @@ def index_blobs(db, objects, args, env, deadline=None):
     new = list(missing)
     for pos in range(0, len(new), 32):
         if deadline is not None and time.monotonic() >= deadline:
-            raise ReviewError("Repository index time limit reached")
+            raise IndexLimit("Repository index time limit reached")
         group = new[pos:pos + 32]
         proc = subprocess.run([*args, "cat-file", "--batch"], env=env, timeout=60, check=True,
                               input=("\n".join(group) + "\n").encode(), capture_output=True)
@@ -274,12 +280,12 @@ def index_blobs(db, objects, args, env, deadline=None):
                 rows = postings(lang, data)
                 total += len(rows)
                 if total > MAX_POSTINGS:
-                    raise ReviewError("Repository exceeds index postings limit")
+                    raise IndexLimit("Repository exceeds index postings limit")
                 db.execute("INSERT INTO blobs VALUES(?,?,?)", (lang, oid, len(rows)))
                 db.executemany("INSERT INTO postings VALUES(?,?,?,?,?)",
                                ((lang, oid, term, line, kind) for term, line, kind in sorted(rows)))
     if total > MAX_POSTINGS:
-        raise ReviewError("Repository exceeds index postings limit")
+        raise IndexLimit("Repository exceeds index postings limit")
     return len(new)
 
 
@@ -387,8 +393,10 @@ def indexed_ancestor(cache_dir, checkout, revision):
             # Retention bounds these: the two latest plus the scheduled job's revision. A partial
             # snapshot (a partial clone's unfetched files left out) is never chosen: its misses
             # would read as absent code.
-            revisions = {r for r, in db.execute("""SELECT revision FROM owners WHERE checkout=? AND
-                         revision NOT IN (SELECT revision FROM partial)""", (owner,))}
+            revisions = {r for r, in db.execute("SELECT revision FROM owners WHERE checkout=?", (owner,))}
+            # A cache written before partial snapshots were recorded has no such table yet.
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='partial'").fetchone():
+                revisions -= {r for r, in db.execute("SELECT revision FROM partial")}
         if revision in revisions:
             return revision
         if revisions:
@@ -485,14 +493,14 @@ def main():
         try:
             commit, files, parsed = build(repo, options.revision, options.cache_dir, **extra)
             print(f"{shown}: {commit} ({files} files, {parsed} new blobs)")
-        except ReviewError as error:
+        except IndexLimit as error:
             # A scheduled run expects some refusals: a repository over the limits or out of
             # time. They are reported, and do not fail the daily Job.
             print(f"{shown}: index unavailable ({error})")
             failed = failed or not scheduled
         except FileNotFoundError as error:
             # Not cloned yet is expected too. A missing `git` is not: it fails the Job.
-            missing = not os.path.lexists(repo)
+            missing = not os.path.exists(repo)  # a `current` link may point at nothing yet
             print(f"{shown}: index unavailable ({'checkout not found' if missing else type(error).__name__})")
             failed = failed or not (scheduled and missing)
         except Exception as error:  # one repository must never stop the others
