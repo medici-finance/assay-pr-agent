@@ -155,7 +155,11 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertIsNone(trusted.pause(gitlab))
         self.assertTrue(source.eligible_automatic_context(gitlab, 3, self.detail(gitlab)))
         self.assertFalse(source.eligible_automatic_context(unlisted, 3, self.detail(unlisted)))
+        # Contributors listed, but the list has nobody for this forge: the forge is what to fix.
+        self.assertEqual(trusted.pause(self.project), "no-entry")
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com,bob:8@github.com"
         self.assertEqual(trusted.pause(self.project), "no-contributor")
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
         os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "broken"
         with patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR"):
             self.assertEqual(trusted.pause(unlisted), "unusable")

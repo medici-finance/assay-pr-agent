@@ -240,9 +240,9 @@ def pause(project, environ=None):
         return "no-list" if policy.contributors is None else None
     if not entries:
         return "unusable"
-    if automatic_contributors(project, environ):
-        return None
-    return "no-entry" if policy.contributors is None else "no-contributor"
+    if not ids(project_installation(project), environ):
+        return "no-entry"
+    return None if automatic_contributors(project, environ) else "no-contributor"
 
 
 def warn_paused(projects, environ=None, *, now=None):

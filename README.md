@@ -361,6 +361,7 @@ The list is read again at every check, so a change to the file takes effect at t
   # The git-ignored .env sets REVIEW_TRUSTED_SUBMITTERS=octocat:583231@github.com. Only that line goes into
   # the Secret, under the key trusted.env, so nothing else in .env reaches the cluster.
   # The reviewer's own reader validates .env first: a duplicated or malformed line stops the recipe.
+  # Save .env without a byte-order mark, or grep misses a first-line assignment and the recipe stops.
   python3 ci/trusted.py validate .env &&
   line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*=' .env)" && test -n "$line" &&
     kubectl -n pr-agent create secret generic pr-agent-trusted --from-literal=trusted.env="$line"
