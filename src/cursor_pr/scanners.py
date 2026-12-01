@@ -656,9 +656,6 @@ class _Lane:
         """Hand a recovery over: recover(*args), whose result results() yields with job."""
         if self.deadline - time.monotonic() <= 0:
             return
-        with self.state:
-            self.waiting.append((job, args))
-            self.state.notify_all()
         if self.thread is None:
             thread = threading.Thread(target=self._run, name="scanner-recoveries", daemon=True)
             # A reviewer that exits waits for the lane to end its recovery and hand its directory on.
@@ -667,11 +664,16 @@ class _Lane:
                 thread.start()
                 self.thread = thread
             except RuntimeError:
-                pass  # No thread to be had: the baselines stay unavailable.
+                return  # No thread to be had: the baselines stay unavailable.
             finally:
-                # Also on an interrupt: a thread that never started would be waited for at exit in vain.
+                # Also on an interrupt, which may or may not have left a thread running: one that never
+                # started would be waited for at exit in vain, and one that did has no recovery yet.
                 if self.thread is None:
                     _FINISHING.discard(thread)
+        # Only a lane that stop() and the exit wait know of is given a recovery to run.
+        with self.state:
+            self.waiting.append((job, args))
+            self.state.notify_all()
 
     def _run(self):
         try:
@@ -698,11 +700,13 @@ class _Lane:
                 self.state.notify_all()
 
     def _had_its_time(self, started, args):
-        """Whether a recovery of both revisions has had RECOVERY_SECONDS since the later of its start and
-        the end of the base scans. The last argument is the profile of a base scan already made: with
-        one, the recovery scans the head alone and has until the deadline."""
+        """Whether a recovery of both revisions has had its time: RECOVERY_SECONDS since the later of its
+        start and the end of the base scans, less what bounded keeps back before any limit, so the lane
+        is free again within RECOVERY_SECONDS. The last argument is the profile of a base scan already
+        made: with one, the recovery scans the head alone and has until the deadline."""
         closed_at = self.closed_at
-        return not args[-1] and closed_at is not None and time.monotonic() - max(started, closed_at) >= RECOVERY_SECONDS
+        return (not args[-1] and closed_at is not None and time.monotonic() - max(started, closed_at)
+                >= RECOVERY_SECONDS - REAP_SECONDS - PARSE_SECONDS)
 
     def results(self):
         """The base scans are done: yield each recovery's job and result as it finishes, until none is
@@ -717,10 +721,11 @@ class _Lane:
                 while (taken == len(self.done) and self.thread is not None and not self.ended
                        and (remaining := self.deadline - time.monotonic()) > 0):
                     self.state.wait(remaining)
-                if self.failure is not None:
-                    raise self.failure
                 fresh = self.done[taken:]
                 taken += len(fresh)
+                # What finished before a defect is still applied, as when recoveries ran one after another.
+                if not fresh and self.failure is not None:
+                    raise self.failure
             if not fresh:
                 return
             yield from fresh

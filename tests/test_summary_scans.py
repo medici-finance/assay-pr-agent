@@ -1548,13 +1548,14 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         _, unprofiled = self._unprofiled()
         ran = []
         deadline = time.monotonic() + 120
-        with patch.object(scanners, "RECOVERY_SECONDS", 0.5), \
+        with patch.object(scanners, "RECOVERY_SECONDS", 1.5), \
                 patch.object(scanners, "bounded", side_effect=self._until_ended(ran)):
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
                                   self.head, self.root, deadline, head=self.head)
-        # Not the deadline, which is two minutes away.
-        self.assertGreaterEqual(ran[0][0], 0.5)
-        self.assertLess(ran[0][0], 3)
+        # Not the deadline, which is two minutes away, and told in time to have ended within its 1.5 s:
+        # bounded stops reading REAP_SECONDS + PARSE_SECONDS before a limit.
+        self.assertGreaterEqual(ran[0][0], 1)
+        self.assertLess(ran[0][0], 1.5)
 
     def test_a_recovery_of_both_revisions_has_its_time_with_no_base_scan_beside_it(self):
         # Fails when its time runs while base scans share the machine with it: on one processor it then
@@ -1566,12 +1567,12 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             time.sleep(1.5)
             return dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot")
 
-        with patch.object(scanners, "RECOVERY_SECONDS", 0.5), \
+        with patch.object(scanners, "RECOVERY_SECONDS", 1), \
                 patch.object(scanners, "bounded", side_effect=self._until_ended(ran)), \
                 patch.object(scanners, "local", side_effect=base_scan):
             scanners.compare_base({("hadolint", DOCKER): unprofiled, ("osv-scanner", LOCK): profiled}, files,
                                   self.root, self.root, self.head, self.root, time.monotonic() + 120, head=self.head)
-        # The base scan's 1.5 s and then its own half second.
+        # The base scan's 1.5 s and then its own time, a second less the half that bounded keeps back.
         self.assertGreaterEqual(ran[0][0], 2)
         self.assertLess(ran[0][0], 5)
         self.assertEqual(profiled["comparison"], "complete")
@@ -1606,6 +1607,38 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
                                       self.head, self.root, time.monotonic() + 30, head=self.head)
 
+    def test_what_finished_before_a_defect_is_still_applied(self):
+        # Fails when the defect is raised before the finished results are taken.
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        paths = ["p0/requirements.txt", "p1/requirements.txt"]
+        checks = {("osv-scanner", path): scanners.completed("osv-scanner", path, "local", [dict(advisory)])
+                  for path in paths}
+        profiled = dict(scanners.completed("osv-scanner", "p2/requirements.txt", "local", [dict(advisory)]),
+                        profile="snapshot")
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for path in (*paths, "p2/requirements.txt")]
+        failed = threading.Event()
+
+        def recovery(work, args, limit, ended=None):
+            if args[5] == paths[0]:
+                return {"findings": [dict(advisory)], "profile": "snapshot", "baseline": []}
+            failed.set()
+            raise ZeroDivisionError("a defect")
+
+        def base_scan(*args, **options):
+            # The base scan ends only once the lane has stopped on the defect.
+            failed.wait(10)
+            time.sleep(0.3)
+            return dict(scanners.completed("osv-scanner", "p2/requirements.txt", "local", []), profile="snapshot")
+
+        with patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "bounded", side_effect=recovery), \
+                patch.object(scanners, "local", side_effect=base_scan):
+            with self.assertRaises(ZeroDivisionError):
+                scanners.compare_base({**checks, ("osv-scanner", "p2/requirements.txt"): profiled}, files, self.root,
+                                      self.root, self.head, self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual([checks["osv-scanner", path]["comparison"] for path in paths], ["complete", "unavailable"])
+        self.assertEqual(profiled["comparison"], "complete")
+
     def test_a_lane_that_cannot_start_leaves_the_baseline_unavailable(self):
         _, unprofiled = self._unprofiled()
         with patch.object(scanners.threading.Thread, "start", side_effect=RuntimeError("can't start new thread")):
@@ -1621,6 +1654,28 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
                                       self.head, self.root, time.monotonic() + 30, head=self.head)
         self.assertEqual(scanners._FINISHING - before, set())
+
+    def test_an_interrupt_after_the_lane_has_started_leaves_it_no_recovery_to_run(self):
+        # Fails when the recovery is handed over before the lane is known to stop() and the exit wait:
+        # the thread nobody waits for would start a child and end it with the reviewer already leaving.
+        _, unprofiled = self._unprofiled()
+        before, ran, lanes = set(scanners._FINISHING), [], []
+        start = threading.Thread.start
+
+        def interrupted(thread):
+            start(thread)
+            lanes.append(thread)
+            time.sleep(0.3)
+            raise KeyboardInterrupt
+
+        with patch.object(scanners.threading.Thread, "start", interrupted), \
+                patch.object(scanners, "bounded", side_effect=lambda *args, **options: ran.append(args)):
+            with self.assertRaises(KeyboardInterrupt):
+                scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [self._lockfile()], self.root, self.root,
+                                      self.head, self.root, time.monotonic() + 30, head=self.head)
+        lanes[0].join(10)
+        self.assertFalse(lanes[0].is_alive())
+        self.assertEqual((ran, scanners._FINISHING - before), ([], set()))
 
     def test_the_exit_wait_runs_before_multiprocessing_ends_children(self):
         # A lane that is still ending its recovery kills the whole group; multiprocessing's exit handler
