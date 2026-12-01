@@ -488,8 +488,16 @@ def forge_change(address, expected_url=None, *, project=None, with_description=F
                   description_truncated=truncated, patch_base=patch_base if valid_sha(patch_base) else "")
 
 
-def git(root, *args, timeout=45):
-    return run(["git", "--literal-pathspecs", "-C", str(root), *args], timeout=timeout)
+# Settings in the environment that change how Git reads a pathspec, the magic in it among them.
+PATHSPEC_SETTINGS = {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}
+
+
+def git(root, *args, timeout=45, literal=True):
+    if literal:
+        return run(["git", "--literal-pathspecs", "-C", str(root), *args], timeout=timeout)
+    # Pathspecs that carry their own magic, read as written whatever the environment says.
+    env = {key: value for key, value in os.environ.items() if key not in PATHSPEC_SETTINGS}
+    return run(["git", "-C", str(root), *args], timeout=timeout, env=env)
 
 
 def commit(root, ref):
@@ -640,7 +648,9 @@ def local_change(root, base, head):
     head = commit(root, head)
     tip = commit(root, base)
     base = git(root, "merge-base", tip, head).decode().strip()
-    files = read_local_patches(lambda *args: git(root, *args), base, head)
+    # The exact pathspecs keep each path literal themselves; --literal-pathspecs would turn off their magic.
+    files = read_local_patches(lambda *args: git(root, *args, literal=False), base, head,
+                               pathspecs=exact_file_pathspecs)
     return Change(head, files, str(root.resolve()), base=tip, description=local_description(root, base, head),
                   patch_base=base)
 

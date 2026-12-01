@@ -342,8 +342,12 @@ def classify(err):
         detail = getattr(err, "detail", None)
         # Built by the engine from the same allowlist; without one, only the class is named.
         return category, detail[:DETAIL_CHARS] if isinstance(detail, str) and detail else kind
-    if isinstance(err, monthly_budget.Denied):
+    if isinstance(err, monthly_budget.Exhausted):
         return MONTHLY_ALLOWANCE, "the monthly allowance refused the call"
+    if isinstance(err, monthly_budget.Denied):
+        # A bad setting, an unreadable ledger or a bad estimate: the allowance itself is not used up.
+        text = str(err)
+        return INTERNAL, text if text in monthly_budget.REFUSALS else "the monthly allowance could not be used"
     if isinstance(err, httpx.HTTPStatusError):
         response = err.response
         code = response.status_code
