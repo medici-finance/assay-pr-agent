@@ -1,0 +1,343 @@
+package main
+
+// How each language is indexed inside the sandbox. Every indexer reads the snapshot only; none
+// may fetch anything or run code from the repository:
+//
+//   - python: scip-python (Pyright). --environment names an empty package list and
+//     --project-version is given, so it runs neither pip nor git. No Python interpreter is on
+//     PATH, so Pyright cannot run one to discover search paths.
+//   - typescript: scip-typescript (the TypeScript compiler API). No package manager is run;
+//     types from dependencies that are not checked in are missing.
+//   - go: scip-go with GOTOOLCHAIN=local, GOPROXY=off, GOFLAGS=-mod=mod, an empty module cache
+//     and CGO_ENABLED=0, so `go list` neither downloads nor runs cgo or pkg-config.
+//   - java: javac with -proc:none (no annotation processors) and the pinned scip javac plugin,
+//     over the source files alone (no build tool, no dependency jars), then
+//     `scip-java aggregate`. Code is compiled but never run.
+//   - rust: `rust-analyzer scip` with build scripts and proc macros disabled and Cargo offline.
+//     `cargo metadata` still runs; repository .cargo/config files and rust-toolchain files are
+//     removed from the snapshot first, since they can name a rustc wrapper or a toolchain.
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"syscall"
+	"time"
+)
+
+// Unit is one indexer run: a language and the directory (relative to the snapshot) it covers.
+type Unit struct {
+	Language string
+	Dir      string
+}
+
+// Paths to the indexers and runtimes in the image. Tests point them at stubs.
+type Tools struct {
+	Node           string // directory holding the node binary
+	ScipPython     string
+	ScipTS         string
+	ScipGo         string
+	GoRoot         string
+	Java           string // JAVA_HOME
+	ScipJava       string // the scip-java jar
+	ScipJavaPlugin string // the scip javac plugin jar
+	RustAnalyzer   string
+	Cargo          string // directory holding cargo and rustc
+	RustSysroot    string // empty: no standard library sources
+}
+
+type Limits struct {
+	Timeout      time.Duration // per indexer run
+	MemoryMB     int           // heap hint passed to Node and the JVM
+	MaxOutput    int64         // bytes of one .scip file
+	MaxJavaFiles int
+}
+
+var skipDirs = map[string]bool{".git": true, "node_modules": true, "__pycache__": true, ".venv": true, "venv": true,
+	"dist": true, "build": true, "target": true, ".tox": true}
+
+// maxModules bounds the Go modules and Cargo workspaces one snapshot is indexed as.
+const maxModules = 64
+
+// Detect lists the units to index in a snapshot: one per language for Python, TypeScript and
+// Java, one per Go module (every go.mod: a nested module is not part of its parent), and one per
+// outermost Cargo.toml (a workspace covers the crates below it).
+func Detect(root string, available func(string) bool) ([]Unit, error) {
+	found := map[string]bool{}
+	var goMods, cargo []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if p != root && (skipDirs[d.Name()] || d.Name() == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		rel, _ := filepath.Rel(root, p)
+		switch name := d.Name(); {
+		case strings.HasSuffix(name, ".py"):
+			found["python"] = true
+		case strings.HasSuffix(name, ".ts") || strings.HasSuffix(name, ".tsx") || strings.HasSuffix(name, ".js") ||
+			strings.HasSuffix(name, ".jsx") || strings.HasSuffix(name, ".mjs") || strings.HasSuffix(name, ".cjs") ||
+			strings.HasSuffix(name, ".mts") || strings.HasSuffix(name, ".cts"):
+			found["typescript"] = true
+		case strings.HasSuffix(name, ".java"):
+			found["java"] = true
+		case name == "go.mod":
+			goMods = append(goMods, filepath.ToSlash(filepath.Dir(rel)))
+		case name == "Cargo.toml":
+			cargo = append(cargo, filepath.ToSlash(filepath.Dir(rel)))
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	var units []Unit
+	for _, lang := range []string{"python", "typescript", "java"} {
+		if found[lang] && available(lang) {
+			units = append(units, Unit{lang, "."})
+		}
+	}
+	if available("go") {
+		sort.Strings(goMods)
+		for _, d := range goMods {
+			units = append(units, Unit{"go", d})
+		}
+	}
+	if available("rust") {
+		sort.Strings(cargo)
+		var outer []string
+		for _, d := range cargo {
+			nested := false
+			for _, o := range outer {
+				if o == "." || strings.HasPrefix(d, o+"/") {
+					nested = true
+				}
+			}
+			if !nested {
+				outer = append(outer, d)
+				units = append(units, Unit{"rust", d})
+			}
+		}
+	}
+	if len(units) > maxModules+3 {
+		return nil, fmt.Errorf("%w: more than %d Go modules or Cargo workspaces", errSnapshotLimit, maxModules)
+	}
+	return units, nil
+}
+
+// OutputName is the unit's file name in the head directory.
+func (u Unit) OutputName() string {
+	if u.Dir == "." {
+		return u.Language + ".scip"
+	}
+	return u.Language + "-" + strings.NewReplacer("/", "_", ".", "_").Replace(u.Dir) + ".scip"
+}
+
+// step is one child process.
+type step struct {
+	argv []string
+	env  []string
+	dir  string
+}
+
+// baseEnv is the whole environment a child gets: nothing is inherited from the worker.
+func baseEnv(home, path string) []string {
+	return []string{"HOME=" + home, "TMPDIR=" + filepath.Join(home, "tmp"), "PATH=" + path, "LC_ALL=C.UTF-8",
+		"NO_COLOR=1", "CI=1"}
+}
+
+// removeRustConfig deletes files that let a repository choose what Cargo or rustup runs.
+func removeRustConfig(src string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		name := d.Name()
+		if d.IsDir() && name == ".cargo" {
+			if err := os.RemoveAll(p); err != nil {
+				return err
+			}
+			return filepath.SkipDir
+		}
+		if !d.IsDir() && (name == "rust-toolchain" || name == "rust-toolchain.toml") {
+			return os.Remove(p)
+		}
+		return nil
+	})
+}
+
+func javaSources(root string, max int) ([]string, error) {
+	var files []string
+	err := filepath.WalkDir(root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() && p != root && skipDirs[d.Name()] {
+			return filepath.SkipDir
+		}
+		if !d.IsDir() && strings.HasSuffix(d.Name(), ".java") {
+			if len(files) >= max {
+				return fmt.Errorf("%w: more than %d Java files", errSnapshotLimit, max)
+			}
+			files = append(files, p)
+		}
+		return nil
+	})
+	return files, err
+}
+
+// plan returns the steps for one unit. src is the snapshot, work a scratch directory for this
+// run, out the .scip file to write.
+func plan(u Unit, t Tools, lim Limits, repo, sha, src, work, out string) ([]step, error) {
+	home := filepath.Join(work, "home")
+	if err := os.MkdirAll(filepath.Join(home, "tmp"), 0o750); err != nil {
+		return nil, err
+	}
+	dir := filepath.Join(src, u.Dir)
+	heap := fmt.Sprintf("--max-old-space-size=%d", lim.MemoryMB)
+	switch u.Language {
+	case "python":
+		envFile := filepath.Join(work, "environment.json")
+		if err := os.WriteFile(envFile, []byte("[]"), 0o640); err != nil {
+			return nil, err
+		}
+		env := append(baseEnv(home, t.Node), "NODE_OPTIONS="+heap)
+		// --cwd must be absolute: scip-python emits only files under it.
+		return []step{{argv: []string{t.ScipPython, "index", "--cwd", dir, "--output", out, "--project-name", repo,
+			"--project-version", sha, "--environment", envFile, "--quiet"}, env: env, dir: dir}}, nil
+	case "typescript":
+		argv := []string{t.ScipTS, "index", "--cwd", dir, "--output", out, "--no-progress-bar"}
+		if _, err := os.Stat(filepath.Join(dir, "tsconfig.json")); err != nil {
+			argv = append(argv, "--infer-tsconfig")
+		}
+		env := append(baseEnv(home, t.Node), "NODE_OPTIONS="+heap)
+		return []step{{argv: argv, env: env, dir: dir}}, nil
+	case "go":
+		env := append(baseEnv(home, filepath.Join(t.GoRoot, "bin")),
+			"GOROOT="+t.GoRoot, "GOTOOLCHAIN=local", "GOPROXY=off", "GOSUMDB=off", "GOFLAGS=-mod=mod",
+			"GOWORK=off", "GOENV=off", "CGO_ENABLED=0", "GOCACHE="+filepath.Join(work, "gocache"),
+			"GOMODCACHE="+filepath.Join(work, "gomodcache"), "GOPATH="+filepath.Join(work, "gopath"))
+		return []step{{argv: []string{t.ScipGo, "index", "--module-root", dir, "--repository-remote", repo,
+			"--module-version", sha, "--output", out, "--quiet"}, env: env, dir: dir}}, nil
+	case "java":
+		files, err := javaSources(dir, lim.MaxJavaFiles)
+		if err != nil {
+			return nil, err
+		}
+		if len(files) == 0 {
+			return nil, errors.New("no Java sources")
+		}
+		argfile := filepath.Join(work, "sources.txt")
+		quoted := make([]string, len(files))
+		for i, f := range files {
+			quoted[i] = `"` + strings.NewReplacer(`\`, `\\`, `"`, `\"`).Replace(f) + `"`
+		}
+		if err := os.WriteFile(argfile, []byte(strings.Join(quoted, "\n")), 0o640); err != nil {
+			return nil, err
+		}
+		target := filepath.Join(work, "targetroot")
+		classes := filepath.Join(work, "classes")
+		for _, d := range []string{target, classes} {
+			if err := os.MkdirAll(d, 0o750); err != nil {
+				return nil, err
+			}
+		}
+		env := append(baseEnv(home, filepath.Join(t.Java, "bin")), "JAVA_HOME="+t.Java)
+		xmx := fmt.Sprintf("-J-Xmx%dm", lim.MemoryMB)
+		// -proc:none: no annotation processor runs. The plugin is found on -processorpath, which
+		// holds only the pinned plugin jar. should-stop.ifError=FLOW keeps analysing files whose
+		// imports do not resolve (no dependency jars), so their own symbols are still indexed.
+		javac := []string{filepath.Join(t.Java, "bin", "javac"), xmx, "-proc:none", "-implicit:none", "-nowarn",
+			"-encoding", "UTF-8", "-d", classes, "-processorpath", t.ScipJavaPlugin,
+			"-Xplugin:scip -sourceroot:" + src + " -targetroot:" + target,
+			"-XDshould-stop.ifError=FLOW", "-Xmaxerrs", "1", "@" + argfile}
+		aggregate := []string{filepath.Join(t.Java, "bin", "java"), fmt.Sprintf("-Xmx%dm", lim.MemoryMB), "-jar",
+			t.ScipJava, "aggregate", "--targetroot", target, "--output", out, "--allow-empty-index"}
+		// javac exits 1 when some files have errors; the aggregate step decides.
+		// scip-java records the aggregate step's working directory as the project root.
+		return []step{{argv: append([]string{"!"}, javac...), env: env, dir: src}, {argv: aggregate, env: env, dir: src}}, nil
+	case "rust":
+		if err := removeRustConfig(src); err != nil {
+			return nil, err
+		}
+		cfg := map[string]any{
+			"cargo":     map[string]any{"buildScripts": map[string]any{"enable": false}, "sysroot": nilIfEmpty(t.RustSysroot)},
+			"procMacro": map[string]any{"enable": false},
+		}
+		b, _ := json.Marshal(cfg)
+		cfgPath := filepath.Join(work, "rust-analyzer.json")
+		if err := os.WriteFile(cfgPath, b, 0o640); err != nil {
+			return nil, err
+		}
+		env := append(baseEnv(home, t.Cargo), "CARGO_NET_OFFLINE=true", "CARGO_HOME="+filepath.Join(work, "cargo"),
+			"RUSTC_WRAPPER=", "CARGO_BUILD_RUSTC_WRAPPER=", "CARGO_TARGET_DIR="+filepath.Join(work, "target"))
+		return []step{{argv: []string{t.RustAnalyzer, "scip", dir, "--output", out, "--config-path", cfgPath, "--num-threads", "2"},
+			env: env, dir: dir}}, nil
+	}
+	return nil, fmt.Errorf("no indexer for %s", u.Language)
+}
+
+func nilIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+// run starts one step in its own process group and kills the group at the deadline. A step
+// whose argv starts with "!" may exit non-zero.
+func run(ctx context.Context, s step, log *limitedWriter) (int64, error) {
+	tolerate := len(s.argv) > 0 && s.argv[0] == "!"
+	if tolerate {
+		s.argv = s.argv[1:]
+	}
+	cmd := exec.Command(s.argv[0], s.argv[1:]...)
+	cmd.Env, cmd.Dir = s.env, s.dir
+	cmd.Stdout, cmd.Stderr = log, log
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	if err := cmd.Start(); err != nil {
+		return 0, err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	var err error
+	select {
+	case err = <-done:
+	case <-ctx.Done():
+		_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		<-done
+		return peakRSS(cmd), ctx.Err()
+	}
+	// Whatever the indexer left running in its group goes too.
+	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	if err != nil && !tolerate {
+		return peakRSS(cmd), err
+	}
+	return peakRSS(cmd), nil
+}
+
+func peakRSS(cmd *exec.Cmd) int64 {
+	if cmd.ProcessState == nil {
+		return 0
+	}
+	ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage)
+	if !ok {
+		return 0
+	}
+	if runtime.GOOS == "darwin" {
+		return ru.Maxrss // bytes
+	}
+	return ru.Maxrss * 1024 // kilobytes on Linux
+}

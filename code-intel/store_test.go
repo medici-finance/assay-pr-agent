@@ -1,0 +1,68 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestToolsetIDFollowsVersions(t *testing.T) {
+	a, _ := NewToolset([]Tool{{"python", "scip-python", "0.6.8"}, {"go", "scip-go", "0.2.9"}})
+	b, _ := NewToolset([]Tool{{"go", "scip-go", "0.2.9"}, {"python", "scip-python", "0.6.8"}})
+	c, _ := NewToolset([]Tool{{"go", "scip-go", "0.2.10"}, {"python", "scip-python", "0.6.8"}})
+	if a.ID() != b.ID() || a.ID() == c.ID() {
+		t.Fatalf("%s %s %s", a.ID(), b.ID(), c.ID())
+	}
+	for _, bad := range [][]Tool{{{"Py", "x", "1"}}, {{"go", "", "1"}}, {{"go", "x", "1"}, {"go", "y", "2"}}} {
+		if _, err := NewToolset(bad); err == nil {
+			t.Errorf("%v accepted", bad)
+		}
+	}
+	// A head indexed by other indexer versions is another directory.
+	s1, s2 := &Store{root: "/d", toolset: a}, &Store{root: "/d", toolset: c}
+	if s1.HeadDir("r", sha1) == s2.HeadDir("r", sha1) {
+		t.Fatal("toolset not in the head directory")
+	}
+}
+
+func TestLoadRepos(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "repos.json")
+	os.WriteFile(p, []byte(`{"repos":[{"name":"github.com/o/r","checkout":"/repos/r/current"}]}`), 0o640)
+	repos, err := LoadRepos(p)
+	if err != nil || repos["github.com/o/r"].Checkout != "/repos/r/current" {
+		t.Fatalf("%v %v", repos, err)
+	}
+	for _, bad := range []string{`{"repos":[{"name":"a","checkout":"relative"}]}`, `{"repos":[{"name":"","checkout":"/x"}]}`,
+		`{"repos":[{"name":"a","checkout":"/x"},{"name":"a","checkout":"/y"}]}`, `{"repos":[{"name":"` + strings.Repeat("a", 300) + `","checkout":"/x"}]}`} {
+		os.WriteFile(p, []byte(bad), 0o640)
+		if _, err := LoadRepos(p); err == nil {
+			t.Errorf("%s accepted", bad)
+		}
+	}
+}
+
+func TestQueueOrderAndJunk(t *testing.T) {
+	store := testStore(t)
+	other := strings.Repeat("a", 40)
+	now := time.Now()
+	store.Enqueue(repoName, other, 4, now.Add(time.Second))
+	store.Enqueue(repoName, sha1, 4, now)
+	os.WriteFile(filepath.Join(store.root, "queue", "junk.json"), []byte(`{"sha":"../../x"}`), 0o640)
+	req, path, ok := store.Next()
+	if !ok || req.SHA != sha1 {
+		t.Fatalf("%+v", req)
+	}
+	os.Remove(path)
+	if req, _, _ := store.Next(); req.SHA != other {
+		t.Fatalf("%+v", req)
+	}
+	if _, err := os.Stat(filepath.Join(store.root, "queue", "junk.json")); err == nil {
+		t.Fatal("junk left in the queue")
+	}
+	if st, _ := store.Status(repoName, strings.Repeat("d", 40)); st.State != StatusNotIndexed {
+		t.Fatalf("%+v", st)
+	}
+}

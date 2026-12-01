@@ -1,0 +1,282 @@
+package main
+
+// The index volume, shared by the API container and the indexing worker:
+//
+//	queue/<head id>.json                       a request the worker has not finished
+//	indexes/<repo id>/<sha>/<toolset>/status.json
+//	indexes/<repo id>/<sha>/<toolset>/<language>.scip
+//
+// The toolset id hashes every indexer's name and version, so an index is stored by (repo, sha,
+// indexer versions): an image with other indexers neither reads nor overwrites it.
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"time"
+)
+
+// Tool is one pinned indexer, as the image's toolset file lists it.
+type Tool struct {
+	Language string `json:"language"`
+	Name     string `json:"name"`
+	Version  string `json:"version"`
+}
+
+type Toolset struct {
+	Tools []Tool `json:"tools"`
+	id    string
+}
+
+func (t *Toolset) ID() string { return t.id }
+
+// NewToolset sorts the tools and derives the id.
+func NewToolset(tools []Tool) (*Toolset, error) {
+	ts := &Toolset{Tools: append([]Tool(nil), tools...)}
+	sort.Slice(ts.Tools, func(i, j int) bool { return ts.Tools[i].Language < ts.Tools[j].Language })
+	seen := map[string]bool{}
+	for _, t := range ts.Tools {
+		if !languageName.MatchString(t.Language) || t.Name == "" || t.Version == "" || seen[t.Language] {
+			return nil, fmt.Errorf("toolset: invalid or repeated entry %+v", t)
+		}
+		seen[t.Language] = true
+	}
+	b, _ := json.Marshal(ts.Tools)
+	sum := sha256.Sum256(b)
+	ts.id = hex.EncodeToString(sum[:])[:16]
+	return ts, nil
+}
+
+func LoadToolset(path string) (*Toolset, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var raw Toolset
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, fmt.Errorf("toolset %s: %w", path, err)
+	}
+	return NewToolset(raw.Tools)
+}
+
+func (t *Toolset) Tool(language string) (Tool, bool) {
+	for _, tool := range t.Tools {
+		if tool.Language == language {
+			return tool, true
+		}
+	}
+	return Tool{}, false
+}
+
+var (
+	languageName = regexp.MustCompile(`^[a-z]{1,16}$`)
+	// A full object name: SHA-1 or SHA-256. Abbreviations and ref names are refused, so a
+	// request always names one immutable tree.
+	fullSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
+)
+
+// Repo is one repository the service may index, by the name callers use.
+type Repo struct {
+	Name     string `json:"name"`
+	Checkout string `json:"checkout"`
+}
+
+type Repos map[string]Repo
+
+// LoadRepos reads {"repos": [{"name": ..., "checkout": ...}]}. Callers can only name a
+// repository listed here; they never pass a path.
+func LoadRepos(path string) (Repos, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var raw struct {
+		Repos []Repo `json:"repos"`
+	}
+	if err := json.Unmarshal(b, &raw); err != nil {
+		return nil, fmt.Errorf("repos %s: %w", path, err)
+	}
+	out := Repos{}
+	for _, r := range raw.Repos {
+		if r.Name == "" || len(r.Name) > 256 || !filepath.IsAbs(r.Checkout) {
+			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and an absolute checkout", path)
+		}
+		if _, dup := out[r.Name]; dup {
+			return nil, fmt.Errorf("repos %s: %q is listed twice", path, r.Name)
+		}
+		out[r.Name] = r
+	}
+	return out, nil
+}
+
+// Head states.
+const (
+	StateQueued  = "queued"
+	StateRunning = "running"
+	StateReady   = "ready"
+	StateFailed  = "failed"
+)
+
+type IndexerRun struct {
+	Language string `json:"language"`
+	Indexer  string `json:"indexer"`
+	Version  string `json:"version"`
+	State    string `json:"state"` // ok, failed, timeout
+	// File is the index file in the head directory; set only when State is ok.
+	File string `json:"file,omitempty"`
+	// Prefix is the directory, relative to the repository root, that the index's document
+	// paths are relative to ("" for the root). The API prepends it.
+	Prefix    string  `json:"prefix,omitempty"`
+	Seconds   float64 `json:"seconds"`
+	Bytes     int64   `json:"bytes,omitempty"`
+	Documents int     `json:"documents,omitempty"`
+	// PeakRSS is the child's maximum resident set in bytes, where the platform reports it.
+	PeakRSS int64  `json:"peak_rss,omitempty"`
+	Error   string `json:"error,omitempty"`
+}
+
+type Status struct {
+	Repo     string       `json:"repo"`
+	SHA      string       `json:"sha"`
+	Toolset  string       `json:"toolset"`
+	State    string       `json:"state"`
+	Updated  time.Time    `json:"updated"`
+	Snapshot *Snapshot    `json:"snapshot,omitempty"`
+	Indexers []IndexerRun `json:"indexers,omitempty"`
+	Error    string       `json:"error,omitempty"`
+}
+
+type Request struct {
+	Repo      string    `json:"repo"`
+	SHA       string    `json:"sha"`
+	Requested time.Time `json:"requested"`
+}
+
+type Store struct {
+	root    string
+	toolset *Toolset
+}
+
+func repoID(name string) string {
+	sum := sha256.Sum256([]byte(name))
+	return hex.EncodeToString(sum[:])[:24]
+}
+
+func (s *Store) HeadDir(repo, sha string) string {
+	return filepath.Join(s.root, "indexes", repoID(repo), sha, s.toolset.ID())
+}
+
+func (s *Store) queuePath(repo, sha string) string {
+	return filepath.Join(s.root, "queue", repoID(repo)+"-"+sha+"-"+s.toolset.ID()+".json")
+}
+
+// writeAtomic writes through a temporary file and a rename, so a reader never sees half a file.
+func writeAtomic(path string, data []byte) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}
+
+func (s *Store) WriteStatus(st Status) error {
+	st.Toolset = s.toolset.ID()
+	b, err := json.MarshalIndent(st, "", "  ")
+	if err != nil {
+		return err
+	}
+	return writeAtomic(filepath.Join(s.HeadDir(st.Repo, st.SHA), "status.json"), b)
+}
+
+// Status reports a head's state: its status file, else queued if a request waits, else
+// not_indexed.
+func (s *Store) Status(repo, sha string) (Status, error) {
+	b, err := os.ReadFile(filepath.Join(s.HeadDir(repo, sha), "status.json"))
+	if err == nil {
+		var st Status
+		if err := json.Unmarshal(b, &st); err != nil {
+			return Status{}, err
+		}
+		return st, nil
+	}
+	if !errors.Is(err, fs.ErrNotExist) {
+		return Status{}, err
+	}
+	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
+		return Status{Repo: repo, SHA: sha, Toolset: s.toolset.ID(), State: StateQueued}, nil
+	}
+	return Status{Repo: repo, SHA: sha, Toolset: s.toolset.ID(), State: StatusNotIndexed}, nil
+}
+
+var errQueueFull = errors.New("the index queue is full")
+
+// Enqueue adds a request unless one is already waiting. It refuses beyond max waiting requests.
+func (s *Store) Enqueue(repo, sha string, max int, now time.Time) error {
+	path := s.queuePath(repo, sha)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	entries, err := os.ReadDir(filepath.Dir(path))
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	waiting := 0
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) == ".json" {
+			waiting++
+		}
+	}
+	if waiting >= max {
+		return errQueueFull
+	}
+	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC()})
+	return writeAtomic(path, b)
+}
+
+// Next returns the oldest waiting request and its queue file.
+func (s *Store) Next() (Request, string, bool) {
+	dir := filepath.Join(s.root, "queue")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return Request{}, "", false
+	}
+	var best Request
+	var bestPath string
+	for _, e := range entries {
+		if filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		p := filepath.Join(dir, e.Name())
+		b, err := os.ReadFile(p)
+		if err != nil {
+			continue
+		}
+		var r Request
+		if json.Unmarshal(b, &r) != nil || !fullSHA.MatchString(r.SHA) {
+			os.Remove(p) // not one this service wrote
+			continue
+		}
+		if bestPath == "" || r.Requested.Before(best.Requested) {
+			best, bestPath = r, p
+		}
+	}
+	return best, bestPath, bestPath != ""
+}

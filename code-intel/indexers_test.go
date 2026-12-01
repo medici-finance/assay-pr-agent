@@ -1,0 +1,178 @@
+package main
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func write(t *testing.T, root string, files ...string) {
+	t.Helper()
+	for _, f := range files {
+		p := filepath.Join(root, f)
+		os.MkdirAll(filepath.Dir(p), 0o750)
+		if err := os.WriteFile(p, []byte("x"), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestDetect(t *testing.T) {
+	root := t.TempDir()
+	write(t, root, "a.py", "web/app.ts", "node_modules/x/y.java", "svc/go.mod", "tools/desk/go.mod",
+		"svc/testdata/mod/go.mod", "crates/Cargo.toml", "crates/inner/Cargo.toml", "other/Cargo.toml")
+	units, err := Detect(root, func(string) bool { return true })
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []Unit{{"python", "."}, {"typescript", "."}, {"go", "svc"}, {"go", "tools/desk"},
+		{"rust", "crates"}, {"rust", "other"}}
+	if !reflect.DeepEqual(units, want) {
+		t.Fatalf("got %v", units)
+	}
+	units, _ = Detect(root, func(l string) bool { return l == "go" })
+	if len(units) != 2 {
+		t.Fatalf("filter: %v", units)
+	}
+	if (Unit{"go", "tools/desk"}).OutputName() != "go-tools_desk.scip" || (Unit{"python", "."}).OutputName() != "python.scip" {
+		t.Fatal("output names")
+	}
+}
+
+func envMap(env []string) map[string]string {
+	m := map[string]string{}
+	for _, e := range env {
+		k, v, _ := strings.Cut(e, "=")
+		m[k] = v
+	}
+	return m
+}
+
+var testTools = Tools{Node: "/opt/node/bin", ScipPython: "/opt/scip-python", ScipTS: "/opt/scip-typescript",
+	ScipGo: "/opt/scip-go", GoRoot: "/opt/go", Java: "/opt/jdk", ScipJava: "/opt/scip-java.jar",
+	ScipJavaPlugin: "/opt/scip-plugin.jar", RustAnalyzer: "/opt/rust-analyzer", Cargo: "/opt/rust/bin"}
+
+func planFor(t *testing.T, lang, dir string, files ...string) ([]step, string) {
+	t.Helper()
+	src, work := t.TempDir(), t.TempDir()
+	write(t, src, files...)
+	steps, err := plan(Unit{lang, dir}, testTools, Limits{Timeout: time.Minute, MemoryMB: 512, MaxJavaFiles: 10},
+		"github.com/o/r", sha1, src, work, filepath.Join(work, "out.scip"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return steps, src
+}
+
+func TestPlansInheritNothing(t *testing.T) {
+	t.Setenv("CODE_INTEL_SECRET", "leak")
+	t.Setenv("GITHUB_TOKEN", "leak")
+	allowed := map[string]bool{"HOME": true, "TMPDIR": true, "PATH": true, "LC_ALL": true, "NO_COLOR": true, "CI": true,
+		"NODE_OPTIONS": true, "GOROOT": true, "GOTOOLCHAIN": true, "GOPROXY": true, "GOSUMDB": true, "GOFLAGS": true,
+		"GOWORK": true, "GOENV": true, "CGO_ENABLED": true, "GOCACHE": true, "GOMODCACHE": true, "GOPATH": true,
+		"JAVA_HOME": true, "CARGO_NET_OFFLINE": true, "CARGO_HOME": true, "RUSTC_WRAPPER": true,
+		"CARGO_BUILD_RUSTC_WRAPPER": true, "CARGO_TARGET_DIR": true}
+	for _, lang := range []string{"python", "typescript", "go", "java", "rust"} {
+		steps, _ := planFor(t, lang, ".", "A.java", "Cargo.toml")
+		for _, s := range steps {
+			for k, v := range envMap(s.env) {
+				if !allowed[k] || strings.Contains(v, "leak") {
+					t.Errorf("%s: environment variable %s=%s", lang, k, v)
+				}
+			}
+			// No interpreter or package manager is on any PATH but the runtime's own directory.
+			if p := envMap(s.env)["PATH"]; strings.Contains(p, ":") {
+				t.Errorf("%s: PATH %q", lang, p)
+			}
+		}
+	}
+}
+
+func TestPythonPlanRunsNeitherPipNorGit(t *testing.T) {
+	steps, src := planFor(t, "python", ".", "a.py")
+	argv := steps[0].argv
+	envFile := argv[slices.Index(argv, "--environment")+1]
+	if b, _ := os.ReadFile(envFile); string(b) != "[]" {
+		t.Fatalf("environment file %q", b)
+	}
+	if argv[slices.Index(argv, "--project-version")+1] != sha1 || argv[slices.Index(argv, "--cwd")+1] != src {
+		t.Fatalf("%v", argv)
+	}
+	if envMap(steps[0].env)["PATH"] != testTools.Node {
+		t.Fatal("PATH must hold only node")
+	}
+}
+
+func TestGoPlanIsOffline(t *testing.T) {
+	steps, _ := planFor(t, "go", "svc", "svc/go.mod")
+	env := envMap(steps[0].env)
+	for k, v := range map[string]string{"GOPROXY": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOWORK": "off",
+		"GOFLAGS": "-mod=mod"} {
+		if env[k] != v {
+			t.Errorf("%s=%q", k, env[k])
+		}
+	}
+	if !strings.HasSuffix(steps[0].argv[slices.Index(steps[0].argv, "--module-root")+1], "/svc") {
+		t.Fatalf("%v", steps[0].argv)
+	}
+}
+
+func TestJavaPlanRunsNoProcessorOrBuildTool(t *testing.T) {
+	steps, src := planFor(t, "java", ".", "src/A.java", "build.gradle", "pom.xml")
+	if len(steps) != 2 {
+		t.Fatalf("%v", steps)
+	}
+	javac := steps[0].argv
+	if javac[0] != "!" || javac[1] != "/opt/jdk/bin/javac" || !slices.Contains(javac, "-proc:none") ||
+		javac[slices.Index(javac, "-processorpath")+1] != "/opt/scip-plugin.jar" {
+		t.Fatalf("javac %v", javac)
+	}
+	argfile := strings.TrimPrefix(javac[len(javac)-1], "@")
+	b, _ := os.ReadFile(argfile)
+	if string(b) != `"`+filepath.Join(src, "src", "A.java")+`"` {
+		t.Fatalf("sources %s", b)
+	}
+	if steps[1].argv[0] != "/opt/jdk/bin/java" || !slices.Contains(steps[1].argv, "aggregate") || steps[1].dir != src {
+		t.Fatalf("aggregate %v", steps[1])
+	}
+	for _, s := range steps {
+		for _, a := range s.argv {
+			if strings.Contains(a, "gradle") || strings.Contains(a, "mvn") {
+				t.Fatalf("build tool in %v", s.argv)
+			}
+		}
+	}
+}
+
+func TestRustPlanDisablesRepositoryCode(t *testing.T) {
+	steps, src := planFor(t, "rust", ".", "Cargo.toml", "build.rs", ".cargo/config.toml", "sub/.cargo/config",
+		"rust-toolchain.toml", "sub/rust-toolchain", "src/lib.rs")
+	for _, gone := range []string{".cargo", "sub/.cargo", "rust-toolchain.toml", "sub/rust-toolchain"} {
+		if _, err := os.Stat(filepath.Join(src, gone)); err == nil {
+			t.Errorf("%s left in the snapshot", gone)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(src, "build.rs")); err != nil {
+		t.Error("build.rs is source: it stays (it is not run)")
+	}
+	argv := steps[0].argv
+	var cfg struct {
+		Cargo struct {
+			BuildScripts struct{ Enable bool } `json:"buildScripts"`
+		} `json:"cargo"`
+		ProcMacro struct{ Enable bool } `json:"procMacro"`
+	}
+	cfg.Cargo.BuildScripts.Enable, cfg.ProcMacro.Enable = true, true
+	b, err := os.ReadFile(argv[slices.Index(argv, "--config-path")+1])
+	if err != nil || json.Unmarshal(b, &cfg) != nil || cfg.Cargo.BuildScripts.Enable || cfg.ProcMacro.Enable {
+		t.Fatalf("config %s", b)
+	}
+	if envMap(steps[0].env)["CARGO_NET_OFFLINE"] != "true" {
+		t.Fatal("cargo not offline")
+	}
+}

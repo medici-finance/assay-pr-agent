@@ -1,0 +1,245 @@
+"""Compare code-intel's SCIP answers with the reviewer's current evidence on merged pull requests.
+
+Spike tooling for issue #235; nothing in the reviewer imports it. For each merge commit given
+(base = first parent, head = second parent) it asks the same questions of both:
+
+  signal      the reviewer's own edit-evidence questions (edit_evidence.signals): the target of
+              a changed import, and the callers of a function whose guard was removed. The
+              current answer is edit_evidence.select on a repository index of the head.
+  definition  where a name called on an added line is defined. Current: repository index
+              definition lookup of the name. SCIP: definition at the call's position.
+  callers     who calls the function around a changed line. Current: repository index caller
+              lookup of its name. SCIP: references of the enclosing symbol.
+
+Writes one JSON line per question for hand-sampling, and prints timings. Run from the
+repository root with the reviewer's environment:
+
+  uv run --frozen --python 3.12 python code-intel/compare.py --repo NAME --checkout DIR \\
+      --code-intel BIN --data DIR --cache-dir DIR --out FILE MERGE...
+
+The code-intel binary runs locally (`code-intel index` / `code-intel query`) with the indexers its
+CODE_INTEL_* environment names; no HTTP and no cluster.
+"""
+import argparse
+import json
+import keyword
+from pathlib import Path
+import re
+import subprocess
+import sys
+import time
+
+from cursor_pr import edit_evidence, engine, repo_index, source
+
+SOURCE = {".py": "python", ".ts": "typescript", ".tsx": "typescript", ".js": "typescript", ".mjs": "typescript",
+          ".go": "go", ".java": "java", ".rs": "rust"}
+CALL = re.compile(r"(?<![\w.$])(?:[A-Za-z_][\w]*\.)*([A-Za-z_]\w{2,80})\s*\(")
+SKIP = set(keyword.kwlist) | {"print", "len", "str", "int", "dict", "list", "set", "tuple", "range", "isinstance",
+                              "func", "make", "append", "return", "function", "require", "super", "this", "new",
+                              "sorted", "min", "max", "any", "all", "open", "bool", "float", "type", "format",
+                              "Sprintf", "Errorf", "Printf", "Println", "println", "panic", "string", "byte", "error"}
+MAX_DEFINITIONS = 8
+MAX_CALLERS = 3
+
+
+def git(checkout, *args):
+    return subprocess.run(["git", "-C", str(checkout), *args], check=True, capture_output=True, text=True).stdout
+
+
+def symbol_name(symbol):
+    """The last descriptor's name of a SCIP symbol: `pkg.mod`/helper(). -> helper."""
+    match = re.search(r"`?([A-Za-z_$][\w$]*)`?(?:\([^)]*\))?[.#]?$", symbol or "")
+    return match[1] if match else None
+
+
+class CodeIntel:
+    def __init__(self, binary, data, repo, scratch, languages):
+        self.binary, self.data, self.repo, self.scratch, self.languages = binary, data, repo, scratch, languages
+
+    def index(self, checkout, sha):
+        start = time.monotonic()
+        args = [self.binary, "index", "--data", str(self.data), "--repo", self.repo, "--checkout", str(checkout),
+                "--sha", sha, "--scratch", str(self.scratch)]
+        if self.languages:
+            args += ["--languages", self.languages]
+        out = subprocess.run(args, check=True, capture_output=True, text=True).stdout
+        status = json.loads(out)
+        status["wall_seconds"] = time.monotonic() - start
+        return status
+
+    def query(self, sha, queries):
+        lines = "".join(json.dumps(q) + "\n" for q in queries)
+        out = subprocess.run([self.binary, "query", "--data", str(self.data), "--repo", self.repo, "--sha", sha],
+                             input=lines, check=True, capture_output=True, text=True).stdout.splitlines()
+        load = json.loads(out[0])
+        return load, [json.loads(line) for line in out[1:]]
+
+
+def column(text, name):
+    match = re.search(r"(?<![\w$])" + re.escape(name) + r"(?![\w$])", text)
+    return match.start() + 1 if match else None
+
+
+def locations(result):
+    return sorted({(r["path"], r["line"]) for r in result.get("results") or []})
+
+
+def evidence_location(item):
+    # "Import target path:12: text"
+    match = re.match(r"^(Import target|Possible caller|Route config|Nearby guard) (.+?):(\d+): ", item)
+    return (match[1], match[2], int(match[3])) if match else (None, None, None)
+
+
+def compare_merge(args, ci, merge):
+    checkout = Path(args.checkout)
+    parents = git(checkout, "rev-list", "--parents", "-n1", merge).split()
+    if len(parents) != 3:
+        return [], {"merge": merge, "skipped": "not a two-parent merge"}
+    base, head = parents[1], parents[2]
+    change = source.local_change(checkout, base, head)
+    files = [f for f in change.files if Path(f.path).suffix in SOURCE]
+    anchors = {f.path: engine.section(f)[1] for f in change.files}
+    timing = {"merge": merge, "head": head, "files": len(files)}
+
+    start = time.monotonic()
+    repo_index.build(checkout, head, args.cache_dir)
+    timing["repo_index_build_s"] = time.monotonic() - start
+    start = time.monotonic()
+    found = edit_evidence.signals(change.files, anchors)
+    current = edit_evidence.select(checkout, change.patch_base, head, args.cache_dir, change.files, anchors)
+    timing["evidence_select_s"] = time.monotonic() - start
+
+    status = ci.index(checkout, head)
+    timing["scip"] = {"state": status["state"], "wall_s": status["wall_seconds"],
+                      "indexers": [{k: r.get(k) for k in ("language", "state", "seconds", "bytes", "documents", "peak_rss")}
+                                   for r in status.get("indexers", [])]}
+    if status["state"] != "ready":
+        return [], timing
+
+    questions, queries = [], []
+
+    def ask(question, *qs):
+        questions.append((question, len(qs)))
+        queries.extend(qs)
+
+    # 1. The reviewer's own signals.
+    for kind, path, term, hint in found:
+        lines = anchors.get(path) or {}
+        if kind == "import":
+            name = hint or term.rsplit(".", 1)[-1].rsplit("/", 1)[-1]
+            for number in sorted(lines.added):
+                text = lines[number]
+                col = column(text, name) if term.split("/")[-1] in text or term in text else None
+                if col:
+                    ask({"type": "signal", "kind": "import", "path": path, "line": number, "term": term, "hint": hint,
+                         "text": text.strip()[:160]},
+                        {"kind": "definition", "path": path, "line": number, "column": col})
+                    break
+        elif kind == "guard":
+            line = int(hint.split(":")[0])
+            ask({"type": "signal", "kind": "guard", "path": path, "line": line, "term": term},
+                {"kind": "enclosing", "path": path, "line": line})
+        else:
+            questions.append(({"type": "signal", "kind": kind, "path": path, "term": term}, 0))
+
+    # 2. Definitions of names called on added lines.
+    for f in files:
+        lines = anchors.get(f.path) or {}
+        asked = 0
+        for number in sorted(lines.added):
+            text = lines[number]
+            for match in CALL.finditer(text):
+                name = match[1]
+                if name in SKIP or asked >= MAX_DEFINITIONS or text.lstrip().startswith(("#", "//", "*")):
+                    continue
+                if re.match(r"\s*(?:def|func|function|fn|class)\b", text[:match.start(1)]):
+                    continue  # the declaration itself
+                asked += 1
+                ask({"type": "definition", "path": f.path, "line": number, "term": name, "text": text.strip()[:160]},
+                    {"kind": "definition", "path": f.path, "line": number, "column": match.start(1) + 1})
+
+    # 3. The function around a changed line (one per file).
+    for f in files[:MAX_CALLERS * 3]:
+        lines = anchors.get(f.path) or {}
+        if lines.added:
+            number = min(lines.added)
+            ask({"type": "callers", "path": f.path, "line": number},
+                {"kind": "enclosing", "path": f.path, "line": number})
+
+    load, answers = ci.query(head, queries)
+    timing["scip_load_ms"] = load["load_ms"]
+    rows, at = [], 0
+    followups = []
+    for question, count in questions:
+        answer = answers[at:at + count]
+        at += count
+        question["merge"], question["head"] = merge, head
+        if question["type"] == "signal" and question["kind"] == "import":
+            res = answer[0]["result"]
+            question["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),
+                                "locations": locations(res), "ms": answer[0]["ms"]}
+            question["current"] = [evidence_location(i)[1:] for i in current if i.startswith("Import target")]
+        elif question.get("kind") == "guard" or question["type"] == "callers":
+            res = answer[0]["result"]
+            question["scip_enclosing"] = {"status": res["status"], "symbol": res.get("symbol"), "ms": answer[0]["ms"]}
+            if res["status"] == "ok":
+                followups.append((question, res["symbol"]))
+        elif question["type"] == "definition":
+            res = answer[0]["result"]
+            question["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),
+                                "locations": locations(res), "ms": answer[0]["ms"]}
+            start = time.monotonic()
+            hits = repo_index.lookup(args.cache_dir, head, [question["term"]], kinds=("definition",))
+            question["current"] = {"locations": sorted({(p, n) for p, n, _ in hits}),
+                                   "ms": (time.monotonic() - start) * 1000}
+        else:
+            question["scip"] = {"status": "not_applicable"}
+            question["current"] = [i for i in current if i.startswith(("Route config", "Nearby guard"))]
+        rows.append(question)
+    if followups:
+        _, answers = ci.query(head, [{"kind": "references", "symbol": symbol, "limit": 100} for _, symbol in followups])
+        for (question, symbol), answer in zip(followups, answers):
+            res = answer["result"]
+            callers = sorted({(r["path"], r["line"], (r.get("enclosing") or {}).get("symbol")) for r in res.get("results") or []})
+            question["scip"] = {"status": res["status"], "symbol": symbol, "references": callers,
+                                "truncated": res.get("truncated", False), "ms": answer["ms"]}
+            name = symbol_name(symbol)
+            question["term"] = name
+            if question.get("kind") == "guard":
+                question["current"] = [evidence_location(i)[1:] for i in current if i.startswith("Possible caller")]
+            elif name:
+                start = time.monotonic()
+                hits = repo_index.lookup(args.cache_dir, head, [name], kinds=("caller",))
+                question["current"] = {"locations": sorted({(p, n) for p, n, _ in hits}),
+                                       "ms": (time.monotonic() - start) * 1000}
+    return rows, timing
+
+
+def main():
+    cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    cli.add_argument("--repo", required=True, help="repository name for the index")
+    cli.add_argument("--checkout", required=True, type=Path)
+    cli.add_argument("--code-intel", required=True, help="the code-intel binary")
+    cli.add_argument("--data", required=True, type=Path)
+    cli.add_argument("--scratch", required=True, type=Path)
+    cli.add_argument("--cache-dir", required=True, type=Path, help="repository index cache")
+    cli.add_argument("--languages", default="", help="index only these languages")
+    cli.add_argument("--out", required=True, type=Path)
+    cli.add_argument("merges", nargs="+")
+    args = cli.parse_args()
+    ci = CodeIntel(args.code_intel, args.data, args.repo, args.scratch, args.languages)
+    with args.out.open("a") as out:
+        for merge in args.merges:
+            try:
+                rows, timing = compare_merge(args, ci, merge)
+            except (subprocess.CalledProcessError, source.ReviewError, OSError) as error:
+                rows, timing = [], {"merge": merge, "error": str(error)[:300]}
+            for row in rows:
+                out.write(json.dumps(row) + "\n")
+            out.write(json.dumps({"type": "timing", **timing}) + "\n")
+            out.flush()
+            print(json.dumps(timing), file=sys.stderr)
+
+
+if __name__ == "__main__":
+    main()

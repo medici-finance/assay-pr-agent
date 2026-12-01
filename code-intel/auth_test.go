@@ -1,0 +1,180 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// stubKube answers reviews the way the API server would, from fixed fields.
+type stubKube struct {
+	authenticated bool
+	audiences     []string
+	username      string
+	allowed       bool
+	denied        bool
+	tokenErr      error
+	sarErr        error
+	calls         []string
+	lastSAR       subjectAccessReview
+	lastTR        tokenReview
+}
+
+func (s *stubKube) Post(_ context.Context, path string, in, out any) error {
+	s.calls = append(s.calls, path)
+	switch v := in.(type) {
+	case *tokenReview:
+		s.lastTR = *v
+		if s.tokenErr != nil {
+			return s.tokenErr
+		}
+		o := out.(*tokenReview)
+		o.Status.Authenticated = s.authenticated
+		o.Status.Audiences = s.audiences
+		o.Status.User = UserInfo{Username: s.username, UID: "uid-1", Groups: []string{"system:serviceaccounts"},
+			Extra: map[string][]string{"authentication.kubernetes.io/pod-name": {"pr-agent-0"}}}
+	case *subjectAccessReview:
+		s.lastSAR = *v
+		if s.sarErr != nil {
+			return s.sarErr
+		}
+		o := out.(*subjectAccessReview)
+		o.Status.Allowed, o.Status.Denied = s.allowed, s.denied
+	}
+	return nil
+}
+
+const reviewer = "system:serviceaccount:pr-agent:pr-agent"
+
+func newAuth(k *stubKube) *KubeAuthorizer {
+	return &KubeAuthorizer{API: k, Audience: "code-intel", Namespace: "code-intel", Allow: 30 * time.Second,
+		Deny: 5 * time.Second, MaxCached: 8}
+}
+
+func TestAuthorizeAllowsTheReviewer(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	d, who := newAuth(k).Authorize(context.Background(), "tok", "get", "github.com/o/r")
+	if d != Allowed || who != reviewer {
+		t.Fatalf("%v %s", d, who)
+	}
+	if got := k.lastTR.Spec.Audiences; len(got) != 1 || got[0] != "code-intel" || k.lastTR.Spec.Token != "tok" {
+		t.Fatalf("token review spec %+v", k.lastTR.Spec)
+	}
+	want := resourceAttributes{Namespace: "code-intel", Verb: "get", Group: APIGroup, Resource: "indexes", Name: "github.com/o/r"}
+	if k.lastSAR.Spec.ResourceAttributes != want || k.lastSAR.Spec.User != reviewer || k.lastSAR.Spec.UID != "uid-1" ||
+		len(k.lastSAR.Spec.Groups) != 1 || len(k.lastSAR.Spec.Extra) != 1 {
+		t.Fatalf("access review spec %+v", k.lastSAR.Spec)
+	}
+}
+
+func TestAuthorizeRefusals(t *testing.T) {
+	for name, c := range map[string]struct {
+		kube  stubKube
+		token string
+		want  Decision
+	}{
+		"no token":          {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}, "", Unauthenticated},
+		"not authenticated": {stubKube{authenticated: false}, "tok", Unauthenticated},
+		// A token for the API server's own audience (the pod's default token) is not accepted.
+		"other audience":     {stubKube{authenticated: true, audiences: []string{"https://kubernetes.default.svc"}, username: reviewer, allowed: true}, "tok", Unauthenticated},
+		"no audiences":       {stubKube{authenticated: true, username: reviewer, allowed: true}, "tok", Unauthenticated},
+		"no user":            {stubKube{authenticated: true, audiences: []string{"code-intel"}, allowed: true}, "tok", Unauthenticated},
+		"not allowed":        {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: "system:serviceaccount:x:y"}, "tok", Forbidden},
+		"denied":             {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true, denied: true}, "tok", Forbidden},
+		"token review down":  {stubKube{tokenErr: errors.New("HTTP 500")}, "tok", Unavailable},
+		"access review down": {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, sarErr: errors.New("timeout")}, "tok", Unavailable},
+	} {
+		k := c.kube
+		if d, _ := newAuth(&k).Authorize(context.Background(), c.token, "get", "r"); d != c.want {
+			t.Errorf("%s: got %v, want %v", name, d, c.want)
+		}
+	}
+}
+
+func TestAuthorizeCachesBriefly(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	a.Authorize(context.Background(), "tok", "get", "r")
+	a.Authorize(context.Background(), "tok", "get", "r")
+	if len(k.calls) != 2 {
+		t.Fatalf("second request reviewed again: %v", k.calls)
+	}
+	// Another verb or repository is another question.
+	a.Authorize(context.Background(), "tok", "create", "r")
+	a.Authorize(context.Background(), "tok", "get", "r2")
+	if len(k.calls) != 6 {
+		t.Fatalf("calls %v", k.calls)
+	}
+	now = now.Add(31 * time.Second)
+	k.allowed = false
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+		t.Fatal("an expired allow was reused")
+	}
+}
+
+func TestAuthorizeDoesNotCacheOutages(t *testing.T) {
+	k := &stubKube{tokenErr: errors.New("down")}
+	a := newAuth(k)
+	a.Authorize(context.Background(), "tok", "get", "r")
+	k.tokenErr, k.authenticated, k.audiences, k.username, k.allowed = nil, true, []string{"code-intel"}, reviewer, true
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatal("an outage was cached")
+	}
+}
+
+func TestBearer(t *testing.T) {
+	for header, want := range map[string]string{"Bearer abc": "abc", "bearer  abc ": "abc", "Basic abc": "", "Bearer ": "", "": ""} {
+		r := httptest.NewRequest("GET", "/", nil)
+		if header != "" {
+			r.Header.Set("Authorization", header)
+		}
+		if got := bearer(r); got != want {
+			t.Errorf("%q: got %q", header, got)
+		}
+	}
+}
+
+func TestInClusterPostsWithTheCurrentToken(t *testing.T) {
+	var seen []string
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		seen = append(seen, r.Header.Get("Authorization"))
+		if r.URL.Path != "/apis/authentication.k8s.io/v1/tokenreviews" || r.Method != http.MethodPost {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		var tr tokenReview
+		json.NewDecoder(r.Body).Decode(&tr)
+		tr.Status.Authenticated = tr.Spec.Token == "caller"
+		w.WriteHeader(http.StatusCreated)
+		json.NewEncoder(w).Encode(tr)
+	}))
+	defer srv.Close()
+	client := srv.Client()
+	tokenFile := filepath.Join(t.TempDir(), "token")
+	os.WriteFile(tokenFile, []byte("service-1\n"), 0o600)
+	c := &InCluster{Host: srv.URL, TokenFile: tokenFile, Client: client}
+	var tr tokenReview
+	tr.Spec.Token = "caller"
+	if err := c.Post(context.Background(), "/apis/authentication.k8s.io/v1/tokenreviews", &tr, &tr); err != nil {
+		t.Fatal(err)
+	}
+	if !tr.Status.Authenticated {
+		t.Fatal("answer not decoded")
+	}
+	os.WriteFile(tokenFile, []byte("service-2"), 0o600) // the kubelet rotated it
+	if err := c.Post(context.Background(), "/apis/other", &tr, &tr); err == nil || !strings.Contains(err.Error(), "404") {
+		t.Fatalf("a non-2xx answer must fail: %v", err)
+	}
+	if len(seen) != 2 || seen[0] != "Bearer service-1" || seen[1] != "Bearer service-2" {
+		t.Fatalf("tokens sent %v", seen)
+	}
+}

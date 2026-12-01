@@ -1,0 +1,268 @@
+package main
+
+// Queries over the indexes of one commit: definition, references and enclosing. Every answer
+// comes from the index alone. When the index has no answer the result says so (not_found,
+// no_enclosing_ranges); it never falls back to a name search.
+
+import (
+	"context"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+// Location is one-based: line and column of the first character, end line and end column of
+// the character after the last one. Columns are in the index's own position encoding (UTF-8
+// bytes for scip-go and rust-analyzer, UTF-16 code units for scip-typescript and scip-python);
+// for ASCII lines they agree.
+type Location struct {
+	Path      string `json:"path"`
+	Line      int32  `json:"line"`
+	Column    int32  `json:"column"`
+	EndLine   int32  `json:"end_line"`
+	EndColumn int32  `json:"end_column"`
+	// Enclosing is the definition whose body holds this location, when the index records one.
+	Enclosing *Definition `json:"enclosing,omitempty"`
+}
+
+type Definition struct {
+	Symbol string    `json:"symbol"`
+	Range  *Location `json:"range,omitempty"`
+}
+
+func location(path string, r Range) Location {
+	return Location{Path: path, Line: r[0] + 1, Column: r[1] + 1, EndLine: r[2] + 1, EndColumn: r[3] + 1}
+}
+
+type occRef struct {
+	doc int
+	occ int
+}
+
+// Head holds the decoded indexes of one (repo, sha, toolset) with lookup tables. It is
+// immutable once built and shared by concurrent queries.
+type Head struct {
+	docs   []Document
+	byPath map[string][]int
+	defs   map[string][]occRef
+	refs   map[string][]occRef
+	// spans lists, per document, the definitions that carry an enclosing range.
+	spans [][]int
+	bytes int64
+}
+
+// symbolKey scopes a document-local symbol ("local 12") to its document.
+func symbolKey(doc int, symbol string) string {
+	if strings.HasPrefix(symbol, "local ") {
+		return strconv.Itoa(doc) + "\x00" + symbol
+	}
+	return symbol
+}
+
+// NewHead indexes the documents of every index given. A path indexed by two indexers (a .js
+// file seen by scip-typescript and, say, a future indexer) keeps both documents.
+func NewHead(ctx context.Context, indexes []*Index, size int64) (*Head, error) {
+	h := &Head{byPath: map[string][]int{}, defs: map[string][]occRef{}, refs: map[string][]occRef{}, bytes: size}
+	for _, ix := range indexes {
+		h.docs = append(h.docs, ix.Documents...)
+	}
+	h.spans = make([][]int, len(h.docs))
+	for d := range h.docs {
+		if d%256 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		doc := &h.docs[d]
+		h.byPath[doc.Path] = append(h.byPath[doc.Path], d)
+		for o := range doc.Occurrences {
+			occ := &doc.Occurrences[o]
+			if occ.Symbol == "" {
+				continue
+			}
+			key := symbolKey(d, occ.Symbol)
+			if occ.Roles&RoleDefinition != 0 {
+				h.defs[key] = append(h.defs[key], occRef{d, o})
+				if occ.HasEnclosing {
+					h.spans[d] = append(h.spans[d], o)
+				}
+			} else {
+				h.refs[key] = append(h.refs[key], occRef{d, o})
+			}
+		}
+	}
+	return h, nil
+}
+
+// Status values a query answers with besides ok.
+const (
+	StatusOK                = "ok"
+	StatusNotIndexed        = "not_indexed"
+	StatusTimeout           = "timeout"
+	StatusNotFound          = "not_found"
+	StatusNoEnclosingRanges = "no_enclosing_ranges"
+)
+
+type Result struct {
+	Status    string     `json:"status"`
+	Symbol    string     `json:"symbol,omitempty"`
+	External  bool       `json:"external,omitempty"`
+	Results   []Location `json:"results,omitempty"`
+	Truncated bool       `json:"truncated,omitempty"`
+	// Enclosing is set by the enclosing query.
+	Enclosing *Definition `json:"enclosing,omitempty"`
+}
+
+// Position names what a query is about: a path and a one-based line and column, or a symbol.
+type Position struct {
+	Path   string `json:"path"`
+	Line   int32  `json:"line"`
+	Column int32  `json:"column"`
+	Symbol string `json:"symbol"`
+}
+
+// at finds the innermost occurrence at a one-based position. Several symbols can share a range
+// (an import that both references and defines a name): a definition wins, then the first.
+func (h *Head) at(p Position) (int, int, bool) {
+	line, char := p.Line-1, p.Column-1
+	bestDoc, bestOcc, found := 0, 0, false
+	var best Range
+	for _, d := range h.byPath[p.Path] {
+		for o, occ := range h.docs[d].Occurrences {
+			if occ.Symbol == "" || !occ.Range.Contains(line, char) {
+				continue
+			}
+			better := !found || occ.Range.Within(best) && occ.Range != best ||
+				occ.Range == best && occ.Roles&RoleDefinition != 0 && h.docs[bestDoc].Occurrences[bestOcc].Roles&RoleDefinition == 0
+			if better {
+				bestDoc, bestOcc, best, found = d, o, occ.Range, true
+			}
+		}
+	}
+	return bestDoc, bestOcc, found
+}
+
+// resolve returns the symbol key a position or symbol names, and the symbol to report.
+func (h *Head) resolve(p Position) (string, string, bool) {
+	if p.Symbol != "" {
+		if strings.HasPrefix(p.Symbol, "local ") {
+			return "", "", false // only meaningful with its document; ask by position
+		}
+		return p.Symbol, p.Symbol, true
+	}
+	d, o, ok := h.at(p)
+	if !ok {
+		return "", "", false
+	}
+	sym := h.docs[d].Occurrences[o].Symbol
+	return symbolKey(d, sym), sym, true
+}
+
+// enclosingIn is the innermost definition in document d whose enclosing range holds the
+// zero-based position. A negative char compares lines only.
+func (h *Head) enclosingIn(d int, line, char int32) (*Definition, bool) {
+	var best *Occurrence
+	for _, o := range h.spans[d] {
+		occ := &h.docs[d].Occurrences[o]
+		inside := occ.Enclosing.Contains(line, char)
+		if char < 0 {
+			inside = line >= occ.Enclosing[0] && line <= occ.Enclosing[2]
+		}
+		if !inside {
+			continue
+		}
+		if best == nil || occ.Enclosing.Within(best.Enclosing) {
+			best = occ
+		}
+	}
+	if best == nil {
+		return nil, false
+	}
+	loc := location(h.docs[d].Path, best.Enclosing)
+	return &Definition{Symbol: best.Symbol, Range: &loc}, true
+}
+
+func (h *Head) collect(ctx context.Context, refs []occRef, limit int, enclose bool) ([]Location, bool, error) {
+	out := make([]Location, 0, min(len(refs), limit))
+	for i, r := range refs {
+		if i%1024 == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, false, err
+			}
+		}
+		if len(out) >= limit {
+			return out, true, nil
+		}
+		occ := h.docs[r.doc].Occurrences[r.occ]
+		loc := location(h.docs[r.doc].Path, occ.Range)
+		if enclose {
+			if def, ok := h.enclosingIn(r.doc, occ.Range[0], occ.Range[1]); ok {
+				loc.Enclosing = def
+			}
+		}
+		out = append(out, loc)
+	}
+	sort.SliceStable(out, func(i, j int) bool {
+		if out[i].Path != out[j].Path {
+			return out[i].Path < out[j].Path
+		}
+		if out[i].Line != out[j].Line {
+			return out[i].Line < out[j].Line
+		}
+		return out[i].Column < out[j].Column
+	})
+	return out, false, nil
+}
+
+func (h *Head) Definition(ctx context.Context, p Position, limit int) (Result, error) {
+	key, sym, ok := h.resolve(p)
+	if !ok {
+		return Result{Status: StatusNotFound}, nil
+	}
+	defs := h.defs[key]
+	locs, truncated, err := h.collect(ctx, defs, limit, false)
+	if err != nil {
+		return Result{}, err
+	}
+	// A symbol with no definition here is defined outside the indexed code (a dependency or
+	// the standard library). The symbol string still names it exactly.
+	return Result{Status: StatusOK, Symbol: sym, External: len(defs) == 0, Results: locs, Truncated: truncated}, nil
+}
+
+// References lists the symbol's other occurrences (imports included), each with the definition
+// that encloses it where the index records enclosing ranges: the callers of a function.
+func (h *Head) References(ctx context.Context, p Position, limit int) (Result, error) {
+	key, sym, ok := h.resolve(p)
+	if !ok {
+		return Result{Status: StatusNotFound}, nil
+	}
+	locs, truncated, err := h.collect(ctx, h.refs[key], limit, true)
+	if err != nil {
+		return Result{}, err
+	}
+	return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, nil
+}
+
+// Enclosing is the innermost function, method or class around a line (and column, if given).
+func (h *Head) Enclosing(ctx context.Context, p Position) (Result, error) {
+	docs := h.byPath[p.Path]
+	if len(docs) == 0 {
+		return Result{Status: StatusNotFound}, nil
+	}
+	char := p.Column - 1 // -1 without a column: the whole line counts
+	anySpans := false
+	for _, d := range docs {
+		if err := ctx.Err(); err != nil {
+			return Result{}, err
+		}
+		anySpans = anySpans || len(h.spans[d]) > 0
+		if def, ok := h.enclosingIn(d, p.Line-1, char); ok {
+			return Result{Status: StatusOK, Symbol: def.Symbol, Enclosing: def}, nil
+		}
+	}
+	if !anySpans {
+		// This indexer records no enclosing ranges for the file: unknown, not "top level".
+		return Result{Status: StatusNoEnclosingRanges}, nil
+	}
+	return Result{Status: StatusNotFound}, nil
+}

@@ -1,0 +1,54 @@
+# The service's own identity. It may only create TokenReviews and SubjectAccessReviews
+# (system:auth-delegator): it reads no Secret, ConfigMap or Pod through the API.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: code-intel
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: code-intel-auth-delegator
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:auth-delegator
+subjects:
+  - kind: ServiceAccount
+    name: code-intel
+    namespace: pr-agent
+---
+# The caller's identity: the reviewer runs as this ServiceAccount once reviewer-client.yaml is
+# applied. Nothing else in the namespace may use it.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: pr-agent
+automountServiceAccountToken: false
+---
+# The service asks SubjectAccessReview whether the caller may "get" (status, queries) or
+# "create" (index requests) the "indexes" resource of this API group, named after the
+# repository. The group is not served by the API server; RBAC grants it all the same, and only
+# this Role grants it. List resourceNames to limit the reviewer to some repositories.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: code-intel-client
+rules:
+  - apiGroups: ["code-intel.assay.medici-finance.dev"]
+    resources: ["indexes"]
+    verbs: ["get", "create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: code-intel-client
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: code-intel-client
+subjects:
+  - kind: ServiceAccount
+    name: pr-agent
+    namespace: pr-agent

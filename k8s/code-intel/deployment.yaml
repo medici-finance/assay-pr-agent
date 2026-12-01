@@ -1,0 +1,143 @@
+# Two containers in one pod, sharing only the index volume:
+#   api     answers the HTTP API. It holds the pod's ServiceAccount token (for TokenReview and
+#           SubjectAccessReview) and reads indexes; it never sees a checkout.
+#   worker  runs the indexers on snapshots of the read-only checkouts. It holds no token or
+#           credential of any kind, and its memory limit caps the one indexer it runs at a time.
+# Neither has forge or model credentials. The pod has no process namespace sharing, so the
+# worker's children cannot read the api container's files through /proc.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: code-intel
+  labels:
+    app.kubernetes.io/name: code-intel
+spec:
+  replicas: 1
+  strategy:
+    # The index volume is ReadWriteOnce.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: code-intel
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: code-intel
+    spec:
+      serviceAccountName: code-intel
+      # The token is mounted into the api container only, below.
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      shareProcessNamespace: false
+      terminationGracePeriodSeconds: 30
+      # The reviewer's repos volume is ReadWriteOnce: run on its node.
+      affinity:
+        podAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            - labelSelector:
+                matchLabels:
+                  app.kubernetes.io/name: pr-agent
+              topologyKey: kubernetes.io/hostname
+      # The image is not published; build it (code-intel/Dockerfile) and pin it by digest here.
+      # imagePullSecrets:
+      #   - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: ghcr.io/medici-finance/assay-pr-agent-code-intel:spike
+          imagePullPolicy: IfNotPresent
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # Callers' tokens must carry this audience (reviewer-client.yaml requests it).
+            - name: CODE_INTEL_AUDIENCE
+              value: code-intel.assay.medici-finance.dev
+            - name: CODE_INTEL_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            - name: CODE_INTEL_QUERY_TIMEOUT_MS
+              value: "2000"
+            - name: CODE_INTEL_MAX_RESULTS
+              value: "100"
+            # Heads kept decoded in memory; a large Python repository's head can take a few
+            # hundred MiB. Keep the memory limit in step.
+            - name: CODE_INTEL_MAX_LOADED
+              value: "4"
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "1", memory: 2Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: indexes, mountPath: /data}
+            - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
+            - {name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+        - name: worker
+          image: ghcr.io/medici-finance/assay-pr-agent-code-intel:spike
+          imagePullPolicy: IfNotPresent
+          args: ["worker"]
+          env:
+            # Per indexer run, and for a whole commit (snapshot plus every language).
+            - name: CODE_INTEL_INDEX_TIMEOUT_SECONDS
+              value: "900"
+            - name: CODE_INTEL_REQUEST_TIMEOUT_SECONDS
+              value: "3600"
+            # Heap given to Node (--max-old-space-size) and the JVM (-Xmx): below the limit, so
+            # the indexer fails on its own heap before the kernel kills the container.
+            - name: CODE_INTEL_MEMORY_MB
+              value: "3072"
+          resources:
+            requests: {cpu: "1", memory: 2Gi}
+            limits: {cpu: "2", memory: 4Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: indexes, mountPath: /data}
+            - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
+            - {name: repos, mountPath: /repos, readOnly: true}
+            - {name: scratch, mountPath: /scratch}
+            # The JVM and Node write small files under /tmp regardless of TMPDIR.
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: indexes
+          persistentVolumeClaim: {claimName: code-intel-indexes}
+        - name: repos
+          persistentVolumeClaim: {claimName: pr-agent-repos, readOnly: true}
+        - name: repos-config
+          configMap: {name: code-intel-repos}
+        - name: scratch
+          emptyDir: {sizeLimit: 8Gi}
+        - name: tmp
+          emptyDir: {sizeLimit: 512Mi}
+        # The service's own token, for the API server's default audience, in the api container only.
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}
