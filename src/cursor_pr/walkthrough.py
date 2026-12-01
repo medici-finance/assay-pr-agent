@@ -119,7 +119,6 @@ def code_lines(path, hunk):
 
 # A line that opens a Python block: a docstring's opening quotes follow one.
 HEADER = re.compile(r"^\s*(?:async\s+)?(?:def|class|if|elif|else|for|while|with|try|except|finally|match|case)\b.*:\s*$")
-QUOTES = ('"""', "\'\'\'")
 # The characters after which a JavaScript `/` starts a regular expression rather than dividing.
 REGEX_AFTER = set("(=,:[!&|?{};") | {""}
 
@@ -130,8 +129,8 @@ def defining_lines(path, lines):
     name = path.rsplit("/", 1)[-1].lower()
     extension = name.rsplit(".", 1)[-1] if "." in name else name
     if extension in ("py", "pyi", "pyx"):
-        flags = python_scan(lines, python_opening(lines))
-        marks = ("#",)
+        flags = python_scan(lines)
+        marks, pair = ("#",), None
     else:
         marks, pair = visual.SYNTAX.get(extension) or ((), None)
         # Markup has no string syntax worth following; in Rust a lone quote is a lifetime.
@@ -141,31 +140,27 @@ def defining_lines(path, lines):
         if pair and block_scan(lines, None, marks, pair, quotes, regex, stray=True):
             # A closer before any opener: the hunk opens inside a block comment.
             flags = block_scan(lines, pair[1], marks, pair, quotes, regex)
-    return [code and not (marks and text.lstrip().startswith(marks)) for text, code in zip(lines, flags, strict=True)]
+    def comment(text):
+        stripped = text.strip()
+        return bool(marks and stripped.startswith(marks) or pair and stripped.startswith(pair[0])
+                    and stripped.endswith(pair[1]))
+    return [code and not comment(text) for text, code in zip(lines, flags, strict=True)]
 
 
-def python_opening(lines):
-    """The string a Python hunk opens inside, or None. Read from the first triple quote in view: it opens
-    a string when a block header comes before it, when code precedes it on its line or when text
-    follows it there; it closes one when a definition or a decorator comes right after it."""
-    for index, text in enumerate(lines):
-        found = [(text.find(quote), quote) for quote in QUOTES if quote in text]
-        if not found:
-            continue
-        at, quote = min(found)
-        before = next((line for line in reversed(lines[:index]) if line.strip()), "")
-        after = next((line for line in lines[index + 1:] if line.strip()), "")
-        if HEADER.match(before) or text[:at].strip() or text[at + 3:].strip():
-            return None
-        if DEFINITION.match(after) or after.lstrip().startswith("@") or HEADER.match(after):
-            return quote
-        return None
-    return None
+# What comes right before a triple quote that opens a string: an assignment, an argument, a return.
+OPENS_STRING = re.compile(r"(?:[=(\[{,:]|\breturn|\byield|\bprint)\s*[rRbBuUfF]{0,2}$")
 
 
-def python_scan(lines, state):
-    """Whether each line starts outside a string, given the string (a triple quote) open before the first."""
-    flags = []
+def python_scan(lines):
+    """Whether each Python line starts outside a string.
+
+    A hunk can begin inside a string it does not show, and nothing in view says so for sure. So a triple
+    quote opens a string only where the opening is plain: right after a block header (a docstring), or
+    after an assignment, an argument or a return on its line. Any other triple quote is taken to close a
+    string out of view, and the lines around it stay code. A definition is then dropped only inside a
+    string that visibly opened, never by a guess about what came before the hunk.
+    """
+    flags, state, previous = [], None, ""
     for text in lines:
         flags.append(state is None)
         i = 0
@@ -181,12 +176,17 @@ def python_scan(lines, state):
                 break
             if char in "\"'":
                 if text.startswith(char * 3, i):
-                    i, state = i + 3, char * 3
+                    before = text[:i].rstrip()
+                    if (not before and HEADER.match(previous)) or OPENS_STRING.search(before):
+                        state = char * 3
+                    i += 3
                     continue
                 i += 1
                 while i < len(text) and text[i] != char:
                     i += 2 if text[i] == "\\" else 1
             i += 1
+        if text.strip():
+            previous = text
     return flags
 
 
@@ -212,8 +212,9 @@ def block_scan(lines, state, marks, pair, quotes, regex, *, stray=False):
                 continue
             if regex and char == "/" and text[i + 1:i + 2] not in ("/", "*") and text[:i].rstrip()[-1:] in REGEX_AFTER:
                 # A regular expression literal: `/\/*$/` holds no comment.
-                i += 1
-                while i < len(text) and text[i] != "/":
+                i, klass = i + 1, False
+                while i < len(text) and (klass or text[i] != "/"):
+                    klass = (klass and text[i] != "]") or (not klass and text[i] == "[")
                     i += 2 if text[i] == "\\" else 1
                 i += 1
                 continue

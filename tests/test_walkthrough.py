@@ -261,10 +261,12 @@ class PlanTests(unittest.TestCase):
         # still defines nothing, because a definition must be followed by code.
         self.assertEqual(walkthrough.symbols(["    Sum every line of the invoice and", "    class names are listed here",
                                               "    for each tenant in the system."]), set())
-        # A hunk that closes one docstring and opens the next: the code between them is code.
+        # A hunk that closes one docstring and opens the next: the code between them is code, the second
+        # docstring (after a block header) is string; the prose before the first closer reads as code but
+        # defines nothing.
         lines = ["    the end of a docstring for the first function.", '    """', "class Ledger:",
                  "    def total(self):", '        """Sum every line.', "        and more words here", '        """']
-        self.assertEqual(code("a.py", lines), [False, False, True, True, True, False, False])
+        self.assertEqual(code("a.py", lines), [True, True, True, True, True, False, False])
         # Strings that open and close on one line, and comments, change nothing.
         self.assertEqual(code("a.py", ["x = 'it''s'  # don't", "class Real:"]), [True, True])
         # A block comment opened after code, and a hunk that opens inside a JSDoc block.
@@ -290,7 +292,7 @@ class PlanTests(unittest.TestCase):
         code = walkthrough.defining_lines
         # A Google-style docstring closing above a definition: the definition is code.
         self.assertEqual(code("a.py", ["        path (str): the file to read.", "    Args:", '    """', "    def load(path):"]),
-                         [False, False, False, True])
+                         [True, True, True, True])
         # A regular expression holding `/*` opens no comment.
         self.assertEqual(code("a.ts", ['const u = url.replace(/\\/*$/, "");', "export function load() {"]), [True, True])
         self.assertEqual(code("a.ts", ['path.replace(/^\\/*/, "")', "class Router {"]), [True, True])
@@ -300,6 +302,22 @@ class PlanTests(unittest.TestCase):
         # A whole-line comment is never code.
         self.assertEqual(code("a.py", ["# def old_handler(path):", "def handler(path):"]), [False, True])
         self.assertEqual(code("a.ts", ["// export function legacyLoad() {", "export function load() {"]), [False, True])
+
+    def test_a_string_counts_only_where_it_visibly_opens(self):
+        code = walkthrough.defining_lines
+        # A closer with prose before it, or code after it, opens nothing: what follows is code.
+        self.assertEqual(code("a.py", ["    the end of the explanation.\x22\x22\x22", "def after():"]), [True, True])
+        self.assertEqual(code("a.py", ["    SELECT 1", '""")', "class After:"]), [True, True, True])
+        # A bare closer followed by statements opens nothing either.
+        self.assertEqual(code("a.py", ["Module notes here.", '"""', "import re", "def first():"]), [True] * 4)
+        # Openers in plain view: a docstring after a header, an assignment, an argument.
+        self.assertEqual(code("a.py", ["def f():", '    """', "    class Doc:", '    """', "class Real:"]),
+                         [True, True, False, False, True])
+        self.assertEqual(code("a.py", ['SQL = """', "class NotCode:", '"""', "class Code:"]), [True, False, False, True])
+        self.assertEqual(code("a.py", ['run(f"""', "def not_code():", '""")', "def code():"]), [True, False, False, True])
+        # A regular expression with a character class, and a one-line block comment.
+        self.assertEqual(code("a.ts", ['s.replace(/[^/]*/, "");', "export function load() {"]), [True, True])
+        self.assertEqual(code("a.ts", ["/* export function legacy() {} */", "export function load() {"]), [False, True])
 
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
