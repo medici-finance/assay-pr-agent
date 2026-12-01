@@ -9,6 +9,7 @@ import pickle
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -298,7 +299,7 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-# Seconds one recovery (see compare_base) may take, within the static-check deadline.
+# Seconds a recovery that rescans head and base (see compare_base) may take, within the deadline.
 RECOVERY_SECONDS = 30
 # Seconds reserved before a deadline to kill and reap a recovery child.
 REAP_SECONDS = 0.25
@@ -333,15 +334,25 @@ RESULT_LIMIT = 2 * 1024 * 1024
 WATCHER = """
 import os, signal, subprocess, sys, time
 reviewer, deadline, scratch, cleaner = int(sys.argv[1]), float(sys.argv[2]), sys.argv[3], sys.argv[4]
-def alive(pid):
+child = os.getppid()
+def reviewer_alive():
+    # A dead reviewer's children are reparented at once, even while it is an unreaped zombie, so the
+    # child's parent is the signal; a reused reviewer PID cannot fake it.
+    if os.getppid() != child:
+        return False  # The child itself is gone.
     try:
-        os.kill(pid, 0)
+        with open("/proc/%d/stat" % child) as stream:
+            return int(stream.read().rsplit(")", 1)[1].split()[1]) == reviewer
+    except OSError:
+        pass
+    try:
+        os.kill(reviewer, 0)  # No /proc: the best signal there is.
     except ProcessLookupError:
         return False
     except PermissionError:
         pass
     return True
-while alive(reviewer) and time.monotonic() < deadline:
+while reviewer_alive() and time.monotonic() < deadline:
     time.sleep(0.1)
 try:
     # Its own session from the start: the kill below must not reach it.
@@ -361,14 +372,27 @@ try:
 except OSError:
     pass  # Already in a session of its own.
 scratch, group = sys.argv[1], int(sys.argv[2])
-end = time.monotonic() + 30
-while time.monotonic() < end:
+def running():
+    # Zombies, left for a PID 1 that does not reap, write nothing: only live members count.
+    if os.path.isdir("/proc/self"):
+        for entry in os.listdir("/proc"):
+            try:
+                with open("/proc/%s/stat" % entry) as stream:
+                    fields = stream.read().rsplit(")", 1)[1].split()
+            except (OSError, ValueError):
+                continue
+            if int(fields[2]) == group and fields[0] != "Z":
+                return True
+        return False
     try:
         os.killpg(group, 0)
     except ProcessLookupError:
-        break
+        return False
     except PermissionError:
         pass
+    return True
+end = time.monotonic() + 30
+while running() and time.monotonic() < end:
     time.sleep(0.1)
 shutil.rmtree(scratch, ignore_errors=True)
 """
@@ -383,18 +407,20 @@ def _bounded_child(work, scratch, parent, deadline):
     os.mkdir(tmp)
     os.environ["TMPDIR"] = tmp
     tempfile.tempdir = tmp
-    subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(parent), repr(deadline), scratch, CLEANER],
-                     stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    # Arguments and result pass through files, never a pipe: neither side can block on the other.
-    with open(os.path.join(scratch, "args.pickle"), "rb") as stream:
-        result = work(*pickle.load(stream))
-    partial = os.path.join(scratch, "result.partial")
-    with open(partial, "w") as stream:
-        json.dump(result, stream)
-    # Complete or absent: a child killed while writing leaves only the partial file.
-    os.replace(partial, os.path.join(scratch, "result.json"))
-    # Done: end the whole session, this process, the watcher and anything a scanner left behind.
-    os.killpg(0, signal.SIGKILL)
+    try:
+        subprocess.Popen([sys.executable, "-I", "-c", WATCHER, str(parent), repr(deadline), scratch, CLEANER],
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Arguments and result pass through files, never a pipe: neither side can block on the other.
+        with open(os.path.join(scratch, "args.pickle"), "rb") as stream:
+            result = work(*pickle.load(stream))
+        partial = os.path.join(scratch, "result.partial")
+        with os.fdopen(os.open(partial, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600), "w") as stream:
+            json.dump(result, stream)
+        # Complete or absent: a child killed while writing leaves only the partial file.
+        os.replace(partial, os.path.join(scratch, "result.json"))
+    finally:
+        # Done or failed: end the whole session, this process, the watcher and anything a scanner left.
+        os.killpg(0, signal.SIGKILL)
 
 
 def _end_session(child):
@@ -410,30 +436,44 @@ def _end_session(child):
             os.killpg(child.pid, signal.SIGKILL)
 
 
-def _remove_later(scratch, group):
-    """Have a detached cleaner remove scratch once no process of the group is left. Started through
-    a shell that exits at once, so nothing is left for this process to reap."""
+def _remove_later(scratch, group, deadline):
+    """Have a detached cleaner remove scratch once no live process of the group is left (it gives up
+    waiting after 30 s). Started through a shell that exits at once; it is waited for only until the
+    deadline, and a shell still starting then is reaped by a later subprocess call."""
     try:
-        subprocess.run(["sh", "-c", '"$@" &', "sh", sys.executable, "-I", "-c", CLEANER, scratch, str(group)],
-                       stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       timeout=REAP_SECONDS, check=True)
-    except (OSError, subprocess.SubprocessError):
+        shell = subprocess.Popen(["sh", "-c", '"$@" &', "sh", sys.executable, "-I", "-c", CLEANER, scratch, str(group)],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        # Nothing can wait for the group: removing now may race a dying scanner, which is the lesser leak.
         shutil.rmtree(scratch, ignore_errors=True)
+        return
+    with contextlib.suppress(subprocess.TimeoutExpired):
+        shell.wait(max(0, deadline - time.monotonic()))
 
 
 def _rows(rows):
     return isinstance(rows, list) and all(
-        isinstance(row, dict) and isinstance(row.get("rule"), str) and isinstance(row.get("message"), str)
-        and (row.get("line") is None or type(row.get("line")) is int) for row in rows)
+        isinstance(row, dict) and {"rule", "message", "line"} <= row.keys() <= {"rule", "message", "line", "advisory_summary"}
+        and isinstance(row["rule"], str) and isinstance(row["message"], str)
+        and (row["line"] is None or type(row["line"]) is int)
+        and isinstance(row.get("advisory_summary", ""), str) for row in rows)
 
 
 def _result(path):
-    """The recovery result, if whole, small and of the expected shape. JSON, not pickle: a scanner in the
-    session can write to this directory, so the file is data that is checked, never code."""
-    if not os.path.exists(path) or os.path.getsize(path) > RESULT_LIMIT:
+    """The recovery result, if whole, small and of the expected shape. A scanner in the session can
+    write to this directory, so the file is checked data: JSON, never pickle, a regular file only (no
+    link, FIFO or device), and read no further than RESULT_LIMIT."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
         return None
-    with open(path) as stream:
-        value = json.load(stream)
+    with os.fdopen(descriptor, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            return None
+        data = stream.read(RESULT_LIMIT + 1)
+    if len(data) > RESULT_LIMIT:
+        return None
+    value = json.loads(data)
     if value is None:
         return None
     if (not isinstance(value, dict) or not isinstance(value.get("profile"), str)
@@ -474,11 +514,11 @@ def bounded(work, args, deadline):
         started = child is not None and child.pid is not None
         if started and child.exitcode is None:
             _end_session(child)
-            # Reaped, so the group the cleaner waits on can empty.
-            child.join(REAP_SECONDS)
+            # Reaped if possible, so the group the cleaner waits on can empty; never past the deadline.
+            child.join(max(0, deadline - time.monotonic()))
         if scratch is not None:
             if started:
-                _remove_later(scratch, child.pid)
+                _remove_later(scratch, child.pid, deadline)
             else:
                 shutil.rmtree(scratch, ignore_errors=True)
 
@@ -487,11 +527,11 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
     """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence.
 
     Profiled local scans are compared first, each with one base scan while the deadline has time left.
-    A local head scan without a profile, or one whose profile moved before its base scan (an advisory
-    refresh in between), is recovered afterwards with what is left: `recover` rescans the head and its
-    base in a child process that is killed at the deadline or after RECOVERY_SECONDS. A recovery that
-    does not finish, or loses a head occurrence, leaves the head's findings unchanged with the baseline
-    unavailable.
+    Then recoveries, each in a child process ended at its limit (see bounded): a local head scan without
+    a profile has its head and base rescanned, within RECOVERY_SECONDS; then a head whose profile moved
+    before its base scan (an advisory refresh in between) has only the head rescanned against that base
+    scan, with what is left of the deadline. A recovery that does not finish, or loses a head
+    occurrence, leaves the head's findings unchanged with the baseline unavailable.
     """
     files = {file.path: file for file in files}
     recoveries = []

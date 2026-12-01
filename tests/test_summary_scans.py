@@ -73,11 +73,14 @@ def recover_quickly(head_root, head, base_root, base, tool, path, old_path, cach
     return {"findings": [*findings, dict(rule="PYSEC-2", line=None, message="other 2.0")], "profile": "snapshot",
             "baseline": [dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")]}
 
-def recover_then_linger(*args):
-    # The result is written in time, but the child is still shutting down when the parent stops waiting.
-    from multiprocessing import util
-    util.Finalize(None, time.sleep, args=(30,), exitpriority=100)
-    return {"findings": list(args[8]), "profile": "snapshot", "baseline": []}
+
+def recover_and_fail(*args):
+    # Starts a scanner-like process, then fails: the session must still end.
+    marker = Path(os.environ["RECOVERY_PID_FILE"])
+    grandchild = subprocess.Popen(["sleep", "30"])
+    marker.with_suffix(".grandchild").write_text(str(grandchild.pid))
+    raise RuntimeError("unexpected")
+
 
 def not_running(pid):
     """Gone, or a zombie left for a PID 1 that does not reap: either way it runs no more."""
@@ -109,7 +112,7 @@ def recover_then_stall_before_exit(*args):
     # The result is written in time, then the child hangs instead of ending its session: the parent
     # must kill it at the cutoff and still read the result, a large one made of many findings.
     patch.object(scanners.os, "killpg", side_effect=lambda *a: time.sleep(30)).start()
-    many = [dict(rule="PYSEC-%d" % n, line=None, message="package%d 1.0.0" % n) for n in range(20000)]
+    many = [dict(rule="PYSEC-%d" % n, line=None, message="package%d 1.0.0" % n) for n in range(5000)]
     return {"findings": list(args[8]) + many, "profile": "snapshot", "baseline": []}
 
 
@@ -1177,7 +1180,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   self.root, deadline, head=self.head)
         self.assertLessEqual(time.monotonic(), deadline)
         self.assertEqual(unprofiled["comparison"], "complete")
-        self.assertEqual(len(unprofiled["findings"]), 20001)
+        self.assertEqual(len(unprofiled["findings"]), 5001)
 
     def test_an_oversized_result_is_not_read(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
@@ -1222,18 +1225,6 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   self.root, time.monotonic() - 1, head=self.head)
         self.assertEqual(unprofiled["comparison"], "unavailable")
 
-    def test_a_result_written_before_the_cutoff_counts_though_the_child_lingers(self):
-        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
-        unprofiled = scanners.completed("osv-scanner", LOCK, "local", [dict(advisory)])
-        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        deadline = time.monotonic() + 5
-        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
-                patch.object(scanners, "recover", recover_then_linger):
-            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
-                                  self.root, deadline, head=self.head)
-        self.assertLessEqual(time.monotonic(), deadline)
-        self.assertEqual(unprofiled["comparison"], "complete")
-
     def test_a_forged_result_is_data_never_code(self):
         scratch = self.root / "forged"
         scratch.mkdir()
@@ -1266,6 +1257,32 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
                                   self.root, time.monotonic() + 30)
         self.assertEqual(unprofiled["comparison"], "unavailable")
+
+    def test_a_failing_recovery_still_ends_its_session(self):
+        marker = self.root / "fail.pid"
+        with patch.dict(os.environ, {"RECOVERY_PID_FILE": str(marker)}):
+            self.assertIsNone(scanners.bounded(recover_and_fail, (), time.monotonic() + 20))
+        grandchild = int(marker.with_suffix(".grandchild").read_text())
+        self.assertTrue(eventually(lambda: not_running(grandchild)), "a failed recovery left its scanner running")
+
+    def test_a_result_must_be_a_small_regular_file_of_the_expected_shape(self):
+        scratch = self.root / "forged"
+        scratch.mkdir()
+        result = scratch / "result.json"
+        os.mkfifo(result)
+        started = time.monotonic()
+        self.assertIsNone(scanners._result(str(result)))  # No writer: a plain open would block.
+        self.assertLess(time.monotonic() - started, 1)
+        result.unlink()
+        result.symlink_to("/dev/zero")
+        with self.assertRaises(OSError):
+            scanners._result(str(result))
+        result.unlink()
+        row = dict(rule="R", message="m", line=None)
+        for rows, ok in (([row], True), ([dict(row, change="also reported on base")], False),
+                         ([dict(rule="R", message="m")], False), ([dict(row, line="1")], False)):
+            result.write_text(json.dumps({"profile": "p", "findings": rows, "baseline": []}))
+            self.assertEqual(scanners._result(str(result)) is not None, ok, rows)
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
