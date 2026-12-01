@@ -1,0 +1,63 @@
+# Ingress: only the reviewer's pods, on the API port. NetworkPolicy cannot filter traffic from
+# the node itself (kubelet probes), which keeps the probes working.
+#
+# Egress: none, except the Kubernetes API server, which the api container needs for
+# TokenReview and SubjectAccessReview. The address is cluster-specific: replace the
+# documentation address below with your API server's endpoint
+# (kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes). Until then
+# every authenticated request is refused with 503, never allowed. No DNS: the service reaches
+# the API server by the KUBERNETES_SERVICE_HOST address. On Cilium, a CiliumNetworkPolicy with
+# toEntities: [kube-apiserver] expresses the same rule without an address.
+#
+# The rule is per pod, so the worker container could reach the API server too. It holds no
+# token; the API server sees it as anonymous.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: code-intel
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: code-intel
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: pr-agent
+      ports:
+        - protocol: TCP
+          port: 8080
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 192.0.2.1/32
+      ports:
+        - protocol: TCP
+          port: 443
+        - protocol: TCP
+          port: 6443
+---
+# pr-agent-egress (../pr-agent.yaml) blocks private ranges, which include the pod and Service
+# CIDRs. This adds the one in-cluster destination: code-intel on its port. See the note on
+# Service DNAT in network.yaml of k8s/laya.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pr-agent-to-code-intel
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: pr-agent
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: code-intel
+      ports:
+        - protocol: TCP
+          port: 8080
