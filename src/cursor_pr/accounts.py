@@ -61,7 +61,7 @@ def github_id(login):
         if not response.is_success and response.status_code != 404:
             unanswered("GitHub", response)
         user = body(response)
-        if response.is_success and not isinstance(user, dict):
+        if response.is_success and (not isinstance(user, dict) or "type" not in user):
             unanswered("GitHub", response)
         if not response.is_success or not isinstance(user, dict) or user.get("type") != "User" or type(user.get("id")) is not int:
             raise ValueError(f"GitHub has no user account named {login!r}")

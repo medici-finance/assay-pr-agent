@@ -99,6 +99,7 @@ class AccountTests(unittest.TestCase):
              {"Retry-After": "60", "X-RateLimit-Remaining": "4999"}),
             ("github", 403, {"message": "Forbidden"}, r"^GitHub refused the username lookup\. Enter"),
             ("github", 200, [1], "GitHub gave an unexpected answer"),
+            ("github", 200, {"message": "Please sign in to the proxy"}, "GitHub gave an unexpected answer"),
             ("github", 200, "<html>proxy sign-in</html>", "GitHub gave an unexpected answer"),
             ("github", 401, {"message": "Bad credentials"}, r"^GitHub refused the username lookup\. Enter"),
             ("github", 429, {"message": "Too Many Requests"}, "GitHub is limiting requests"),
