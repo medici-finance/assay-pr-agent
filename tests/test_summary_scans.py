@@ -483,7 +483,9 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         again = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1"),advisory("PYSEC-2")]),
                      profile="snapshot2")
         file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        with patch.object(scanners,"local",side_effect=[base, again]) as scan:
+        # The installed scanner can reach a profile now.
+        with patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+                patch.object(scanners,"local",side_effect=[base, again]) as scan:
             scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
                                   time.monotonic()+15, head=self.head)
         self.assertEqual(scan.call_args.args[1], self.head)
@@ -803,7 +805,9 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                      profile="snapshot")
         base = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1")]), profile="snapshot")
         file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
-        with patch.object(scanners,"local",side_effect=[again, base]) as scan:
+        # The installed scanner can reach a profile now.
+        with patch.object(scanners.scan_cache, "profile", return_value="snapshot"), \
+                patch.object(scanners,"local",side_effect=[again, base]) as scan:
             scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
                                   time.monotonic()+15, head=self.head)
         self.assertEqual(scan.call_args_list[0].args[1], self.head)
@@ -849,6 +853,30 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 with self.assertRaises(OSError):
                     scanners.scan_cache.hadolint_config()
             self.assertEqual(descriptors(), before)
+
+    def test_a_former_symlink_renamed_into_scope_has_an_empty_baseline(self):
+        (self.root / "ci").mkdir()
+        (self.root / "ci" / "check.yml").symlink_to(self.root / WORKFLOW)
+        subprocess.run(["git","-C",str(self.root),"add","-A"],check=True)
+        subprocess.run(["git","-C",str(self.root),"-c","user.name=Test","-c","user.email=t@example.org",
+                        "commit","-qm","symlink outside scope"],check=True)
+        base = subprocess.check_output(["git","-C",str(self.root),"rev-parse","HEAD"],text=True).strip()
+        file = source.File(WORKFLOW, "@@ -1 +1,2 @@\n on: push\n+jobs: {}\n", "renamed", previous="ci/check.yml")
+        head = dict(scanners.completed("zizmor",WORKFLOW,"local",[dict(rule="excessive-permissions",line=2,
+                    message="m")]), profile="tool1")
+        with patch.object(scanners,"local",side_effect=AssertionError("a symlink is never scanned")):
+            scanners.compare_base({("zizmor",WORKFLOW):head},[file],self.root,self.root,base,self.root,
+                                  time.monotonic()+15)
+        self.assertEqual(head["findings"][0]["change"], "introduced")
+
+    def test_no_head_rescan_without_a_profile_to_reach(self):
+        head = scanners.completed("osv-scanner",LOCK,"local",[dict(rule="PYSEC-1",line=None,message="x 1")])
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners.scan_cache,"profile",return_value=None), \
+                patch.object(scanners,"local",side_effect=AssertionError("no rescan without a profile")):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        self.assertEqual(head["comparison"], "unavailable")
 
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()

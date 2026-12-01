@@ -312,10 +312,9 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and file.previous and tool_for(old_path) != tool:
             # Renamed into this scanner's scope from a path it does not check: nothing was reported before.
             baseline = []
-        elif (entry and not entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
-              and check["source"] == "local"):
-            # A symlink, submodule or directory on base: the local scanners refuse anything but a regular
-            # file, so nothing was reported there before.
+        elif entry and not entry.startswith((b"100644 blob ", b"100755 blob ")) and check["source"] == "local":
+            # A symlink, submodule or directory on base, at this path or renamed from another: the local
+            # scanners refuse anything but a regular file, so nothing was reported there before.
             baseline = []
         elif (entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool
               and check["source"] == "local"):
@@ -323,7 +322,8 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
                 # Scan the head again offline within the static-check budget. The rescan only aligns the
                 # snapshots: it is used only if it keeps every finding the head scan reported.
                 remaining = deadline - time.monotonic()
-                if not head or remaining <= 0:
+                # Without a profile now (no scanner or advisory archive), a rescan could not help.
+                if not head or remaining <= 0 or not scan_cache.profile(tool, cache):
                     return False
                 again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
                 if (again["state"] != "complete" or not again.get("profile")
