@@ -207,7 +207,8 @@ def prompt_config(*, visibility=False, default_gitlab=None):
     from .accounts import lookup, requester_id
     rows = []
     while True:
-        provider = prompt("Forge (github/gitlab): ").strip().lower()
+        while (provider := prompt("Forge (github/gitlab): ").strip().lower()) not in ("github", "gitlab"):
+            notice("Choose github or gitlab")
         base = ""
         if provider == "gitlab":
             default = default_gitlab or os.getenv("REVIEW_GITLAB_BASE_URL") or os.getenv("GITLAB_API_BASE") or "https://gitlab.com"
