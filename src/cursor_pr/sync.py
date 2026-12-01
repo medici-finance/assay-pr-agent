@@ -13,7 +13,7 @@ from .manager import ConfigurationWatch
 from .gitlab_tls import local_url
 from .config import load_config
 from .credentials import forge_credentials
-from .setup import apply_saved_setup, state_dir
+from .setup import apply_saved_setup, saved_integer, state_dir
 from .source import complete_history, git, reviewer_token_file, ReviewError
 
 log = logging.getLogger(__name__)
@@ -121,16 +121,19 @@ def main():
     state = state_dir().resolve()
     marker = Path("/tmp/sync-ready")
     marker.unlink(missing_ok=True)
+    # The watch starts before any setting is read, so a save made meanwhile is either read or seen as a change.
     watch = ConfigurationWatch(state)
+    try:
+        seconds = saved_integer(state, "REVIEW_SYNC_SECONDS", 120)
+    except ValueError as err:
+        print(f"Sync configuration: {err}", file=sys.stderr)
+        return 2
     apply_saved_setup(state, sync_only=True)
     try:
         projects = load_config(state)
     except ValueError as err:
         print(f"Sync configuration: {err}", file=sys.stderr)
         return 2
-    seconds = int(os.getenv("REVIEW_SYNC_SECONDS", "120"))
-    if seconds < 1:
-        raise ValueError("REVIEW_SYNC_SECONDS must be positive")
     with forge_credentials(projects):
         while not watch.changed():
             for project in projects.values():
