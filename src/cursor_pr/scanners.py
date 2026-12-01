@@ -306,7 +306,7 @@ REAP_SECONDS = 0.25
 
 
 def recover(head_root, head, base_root, base, tool, path, old_path, cache, findings, base_scan=None):
-    """Scan the head again offline, and its base unless base_scan already read the same snapshot.
+    """Scan the head again offline and, unless a base scan is given, its base.
 
     Runs in a child process. Returns the head findings, their profile and the baseline, or None. The
     rescan must report every head occurrence, and both sides must share one profile (scanner, rules and
@@ -317,9 +317,8 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, findi
             or Counter((r["rule"], r["message"], r["line"]) for r in findings)
             - Counter((r["rule"], r["message"], r["line"]) for r in again["findings"])):
         return None
-    before = base_scan
-    if not before or before.get("profile") != again["profile"]:
-        before = local(base_root, base, tool, old_path, cache, offline=True)
+    # Given a base scan, only the head is rescanned: the caller lifted the 30-second cap on that basis.
+    before = base_scan or local(base_root, base, tool, old_path, cache, offline=True)
     if before["state"] != "complete" or before.get("profile") != again["profile"]:
         return None
     return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
@@ -338,9 +337,7 @@ def _watchdog(parent, deadline, scratch):
         time.sleep(0.1)
     # The scratch directory is removed after the session is dead, by a cleaner outside it: removed
     # first, it could gain files from a scanner still writing there.
-    with contextlib.suppress(OSError):
-        subprocess.Popen([sys.executable, "-I", "-c", CLEANER, scratch], start_new_session=True,
-                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    _remove_later(scratch)
     os.killpg(0, signal.SIGKILL)
 
 
@@ -362,16 +359,40 @@ def _bounded_child(work, scratch, parent, deadline):
     os.replace(partial, os.path.join(scratch, "result.pickle"))
 
 
+def _end_session(child):
+    """SIGKILL the child's process group, or the child if it has no group yet. Called only while the
+    child is alive or not yet reaped, so its process ID cannot belong to anyone else."""
+    try:
+        os.killpg(child.pid, signal.SIGKILL)
+    except OSError:
+        with contextlib.suppress(OSError):
+            child.kill()
+        # The child may have started its session between the two calls; its ID is still held.
+        with contextlib.suppress(OSError):
+            os.killpg(child.pid, signal.SIGKILL)
+
+
+def _remove_later(scratch):
+    # Killed processes can still be writing while they die: remove the directory from outside, later.
+    try:
+        subprocess.Popen([sys.executable, "-I", "-c", CLEANER, scratch], start_new_session=True,
+                         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except OSError:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
 def bounded(work, args, deadline):
     """work(*args) in a spawned child process, or None if it has not finished by the absolute deadline.
 
-    The parent only waits for the child to exit, until REAP_SECONDS before the deadline. Then the
-    child's whole process group (the scanners and Git commands it started included) is killed, and its
-    result is read from a file it renamed into place, if any and not larger than RESULT_LIMIT.
+    The parent only waits for the child to exit, until REAP_SECONDS before the deadline. A child still
+    running then has its whole process group (the scanners and Git commands it started included)
+    killed. The result is read from a file the child renamed into place, if any and not larger than
+    RESULT_LIMIT.
     """
     if deadline - REAP_SECONDS - time.monotonic() <= 0:
         return None
     child = scratch = None
+    ended = False
     try:
         context = multiprocessing.get_context("spawn")
         scratch = tempfile.mkdtemp(prefix="review-recovery-")
@@ -382,28 +403,29 @@ def bounded(work, args, deadline):
         process.start()
         child = process
         child.join(max(0, deadline - REAP_SECONDS - time.monotonic()))
-        killed = child.is_alive()
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except OSError:
-            # The child had not yet started its own session, or has already left with it.
-            with contextlib.suppress(OSError):
-                child.kill()
-        # Bounded by the deadline itself, so reading a small file is all that follows it.
-        child.join(max(0, min(REAP_SECONDS, deadline - time.monotonic())))
+        if child.is_alive():
+            _end_session(child)
+            ended = True
+            # Bounded by the deadline itself, so reading a small file is all that follows it.
+            child.join(max(0, min(REAP_SECONDS, deadline - time.monotonic())))
+        # Renamed into place only once complete, so a result that exists is whole.
         result = os.path.join(scratch, "result.pickle")
-        if killed or not os.path.exists(result) or os.path.getsize(result) > RESULT_LIMIT:
+        if not os.path.exists(result) or os.path.getsize(result) > RESULT_LIMIT:
             return None
         with open(result, "rb") as stream:
             return pickle.load(stream)
     except (OSError, EOFError, ValueError, pickle.PickleError, AttributeError):
         return None
     finally:
-        if child is not None and child.is_alive():
-            with contextlib.suppress(OSError):
-                child.kill()
+        # Also on an interrupt: nothing the child started may outlive this call.
+        if child is not None and child.exitcode is None:
+            _end_session(child)
+            ended = True
         if scratch is not None:
-            shutil.rmtree(scratch, ignore_errors=True)
+            if ended:
+                _remove_later(scratch)
+            else:
+                shutil.rmtree(scratch, ignore_errors=True)
 
 
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
