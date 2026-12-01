@@ -566,11 +566,21 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CERTIFICATE data"):
             settings.save(self.state, {"name": setup.gitlab_tls.CA, "value": "not a certificate"})
         before = (setup.active_bundle(self.state) / "settings.json").read_bytes()
-        with self.assertRaisesRegex(ValueError, "could not be loaded for TLS"):
+        with self.assertRaisesRegex(ValueError, "CERTIFICATE data"):
             settings.save(self.state, {"name": setup.gitlab_tls.CA, "value": NOT_A_CERTIFICATE})
+        with self.assertRaisesRegex(ValueError, "could not be loaded for TLS"):
+            settings.save(self.state, {"name": setup.gitlab_tls.CRL, "value": NOT_A_CERTIFICATE.replace("CERTIFICATE", "X509 CRL")})
         self.assertEqual((setup.active_bundle(self.state) / "settings.json").read_bytes(), before)
         self.assertEqual([p.name for p in self.state.iterdir() if p.name.startswith(".review-setup-")],
                          [setup.active_bundle(self.state).name])
+
+    def test_a_commented_ca_bundle_is_stored_as_its_certificates_only(self):
+        gitlab = dict(provider="gitlab", url="https://gitlab.com/org/repo", checkout=str(self.checkout), requester_ids=[13])
+        self.seed(projects=[gitlab], secrets={"REVIEW_GITLAB_TOKEN": "fixture-pat"})
+        settings.save(self.state, {"name": setup.gitlab_tls.CA, "value": "# Issuer: CN=fixture-ca\n" + CERTIFICATE + "\n"})
+        stored = (setup.active_bundle(self.state) / "gitlab-ca.pem").read_text()
+        self.assertEqual(ssl.PEM_cert_to_DER_cert(stored), ssl.PEM_cert_to_DER_cert(CERTIFICATE))
+        self.assertNotIn("Issuer", stored)
 
     def test_a_mounted_credential_stays_a_reference_until_replaced(self):
         external = self.root / "gitlab-pat"
