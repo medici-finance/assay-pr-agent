@@ -43,7 +43,11 @@ def _stall(*args, **kwargs):
 
 def recover_with_slow_hashing(*args):
     _note_child()
-    patch.object(scanners.scan_cache, "reachable", return_value=True).start()
+    with patch.object(scanners.scan_cache, "reachable", return_value=True):
+        return _recover_with_slow_hashing(*args)
+
+
+def _recover_with_slow_hashing(*args):
     with patch.object(scanners.scan_cache, "executable", return_value="/bin/sh"), \
             patch.object(scanners.scan_cache, "profile", side_effect=_stall):
         return scanners.recover(*args)
@@ -51,14 +55,22 @@ def recover_with_slow_hashing(*args):
 
 def recover_with_slow_git_read(*args):
     _note_child()
-    patch.object(scanners.scan_cache, "reachable", return_value=True).start()
+    with patch.object(scanners.scan_cache, "reachable", return_value=True):
+        return _recover_with_slow_git_read(*args)
+
+
+def _recover_with_slow_git_read(*args):
     with patch.object(scanners, "git", side_effect=_stall):
         return scanners.recover(*args)
 
 
 def recover_with_slow_scan(*args):
     _note_child()
-    patch.object(scanners.scan_cache, "reachable", return_value=True).start()
+    with patch.object(scanners.scan_cache, "reachable", return_value=True):
+        return _recover_with_slow_scan(*args)
+
+
+def _recover_with_slow_scan(*args):
     run = subprocess.run
 
     def scanner_stalls(argv, *rest, **options):
@@ -1354,7 +1366,9 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 patch.object(scanners, "bounded", return_value=rescan) as run:
             scanners.compare_base({("osv-scanner", LOCK): head}, [self._lockfile()], self.root, self.root, self.head,
                                   self.root, deadline, head=self.head)
-        self.assertLessEqual(run.call_args.args[2], time.monotonic() + scanners.RECOVERY_SECONDS)
+        slot = run.call_args.args[2] - time.monotonic()
+        self.assertLessEqual(slot, scanners.RECOVERY_SECONDS)
+        self.assertGreater(slot, scanners.RECOVERY_SECONDS - 1)  # One file: the whole cap, not the deadline.
         self.assertEqual(run.call_args.args[1][-1], "snapshot2")
         self.assertEqual((head["comparison"], head["findings"][0]["change"]), ("complete", "also reported on base"))
 
@@ -1390,6 +1404,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   head=self.head)
         # Ten files share 20 s: the first recovery gets about 2 s, raised to the 3 s floor, not 20 or 30.
         self.assertLessEqual(limits[0], scanners.RECOVERY_FLOOR + 0.1)
+        self.assertGreater(limits[0], scanners.RECOVERY_FLOOR - 0.1)
 
     def test_the_fair_share_counts_only_local_checks_with_work_left(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
@@ -1413,6 +1428,37 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, time.monotonic() + 20,
                                   head=self.head)
         self.assertGreater(limits[0], 19)
+
+    def test_added_files_take_no_share_of_the_recovery_time(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        checks = {("osv-scanner", "a/requirements.txt"): scanners.completed("osv-scanner", "a/requirements.txt", "local",
+                                                                            [dict(advisory)])}
+        files = [source.File("a/requirements.txt", "@@ -1 +1 @@\n-a\n+b\n", "modified")]
+        for n in range(10):
+            path = ".github/workflows/new%02d.yml" % n
+            checks["zizmor", path] = scanners.completed("zizmor", path, "local", [dict(rule="r", line=1, message="m")])
+            files.append(source.File(path, "@@ -0,0 +1 @@\n+on: push\n", "added"))
+        limits = []
+
+        def git(root, *args, **options):
+            return b"" if args[-1].startswith(".github") else b"100644 blob 0000000000000000000000000000000000000000\tx"
+
+        with patch.object(scanners, "git", side_effect=git), \
+                patch.object(scanners, "bounded", side_effect=lambda work, args, limit: limits.append(
+                    limit - time.monotonic())):
+            scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, time.monotonic() + 20,
+                                  head=self.head)
+        self.assertGreater(limits[0], 19)
+
+    def test_the_sweep_runs_however_the_comparison_ends(self):
+        scratch = self.root / "review-recovery-left"
+        scratch.mkdir()
+        scanners._LEFTOVERS[str(scratch)] = 2 ** 22 + 12345  # No such group.
+        check = scanners.completed("osv-scanner", LOCK, "local", [dict(rule="R", line=None, message="m 1")])
+        with self.assertRaises(KeyError):
+            scanners.compare_base({("osv-scanner", LOCK): check}, [], self.root, self.root, self.head, self.root,
+                                  time.monotonic() + 5)
+        self.assertFalse(scratch.exists())
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()

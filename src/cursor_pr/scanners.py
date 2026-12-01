@@ -569,6 +569,9 @@ def bounded(work, args, deadline):
         # Also on an interrupt, even one that came while the child was starting.
         try:
             if child is not None and child.pid is not None:
+                # Recorded first, so an interrupt below cannot leave the directory untracked; removed after
+                # the comparison, outside this call's deadline, once the group is gone.
+                _LEFTOVERS[scratch] = child.pid
                 # Not yet reaped (returncode is set only by reaping), so the group ID is still held: kill
                 # the group whether the child is running or already dead, then reap.
                 if child._popen.returncode is None:
@@ -578,8 +581,6 @@ def bounded(work, args, deadline):
                 child.join(max(0, reap - time.monotonic()))
                 if child.exitcode is not None:
                     _reap_group(child.pid, reap)
-                # Removed after the comparison, outside this call's deadline, once the group is gone.
-                _LEFTOVERS[scratch] = child.pid
         finally:
             _subreaper(False)
             for end in (receive, send):
@@ -592,78 +593,82 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
 
     Each profiled local scan is compared with one base scan while the deadline has time left. A local
     head scan without a profile, or one whose profile moved before its base scan (an advisory refresh in
-    between), is recovered right away, in one child process ended within RECOVERY_SECONDS (see bounded):
+    between), is recovered right away, in one child process ended within an even share of the time left
+    (see _recovered and bounded):
     the head is rescanned, and the base too unless the base scan already made read the same archive. A
     recovery that does not finish, or loses a head occurrence, leaves the head's findings unchanged with
     the baseline unavailable.
     """
     files = {file.path: file for file in files}
     pending = sorted(checks.items())
-    for index, ((tool, path), check) in enumerate(pending):
-        if check["state"] != "complete" or not check["findings"]:
-            continue
-        check["comparison"] = "unavailable"
-        # Local checks still to compare, this one included: a recovery gets at most an even share of the
-        # time left among them, so it cannot starve the files after it.
-        left = sum(c["state"] == "complete" and bool(c["findings"]) and c["source"] == "local"
-                   for _, c in pending[index:])
-        file = files[path]
-        if not base:
-            continue
-        # A copy is a new path: its source still exists, so its findings are new occurrences.
-        copied = file.status in ("copied", "C")
-        old_path = path if copied else file.previous or path
-        if not safe_path(old_path) or (not file.previous and file.status in ("renamed", "R")):
-            continue
-        for root in dict.fromkeys((base_root, head_root)):
-            try:
-                # A tree lookup is cheap: an added, copied or renamed-in file is still classified after
-                # the deadline. Only a base scan needs the remaining budget.
-                entry = git(root, "ls-tree", "-z", "--full-tree", base, "--", old_path,
-                            timeout=max(2, deadline - time.monotonic()))
-                break
-            except READ_ERRORS:
+    try:
+        for index, ((tool, path), check) in enumerate(pending):
+            if check["state"] != "complete" or not check["findings"]:
                 continue
-        else:
-            continue
-        if not entry and ((file.status in ("added", "A") and not file.previous) or copied):
-            baseline = []
-        elif entry.startswith((b"100644 blob ", b"100755 blob ")) and file.previous and tool_for(old_path) != tool:
-            # Renamed into this scanner's scope from a path it does not check: nothing was reported before.
-            baseline = []
-        elif entry and not entry.startswith((b"100644 blob ", b"100755 blob ")) and check["source"] == "local":
-            # A symlink, submodule or directory on base, at this path or renamed from another: the local
-            # scanners refuse anything but a regular file, so nothing was reported there before.
-            baseline = []
-        elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
-            if not check.get("profile"):
-                baseline = _recovered(check, head_root, head, root, base, tool, path, old_path, cache, None,
-                                      deadline, left)
-                if baseline is None:
+            check["comparison"] = "unavailable"
+            # Local checks still to compare, this one included: a recovery gets at most an even share of the
+            # time left among them, so it cannot starve the files after it.
+            # An added or copied file needs no base scan, so it takes no share.
+            left = sum(c["state"] == "complete" and bool(c["findings"]) and c["source"] == "local"
+                       and files[p].status not in ("added", "A", "copied", "C") for (_, p), c in pending[index:])
+            file = files[path]
+            if not base:
+                continue
+            # A copy is a new path: its source still exists, so its findings are new occurrences.
+            copied = file.status in ("copied", "C")
+            old_path = path if copied else file.previous or path
+            if not safe_path(old_path) or (not file.previous and file.status in ("renamed", "R")):
+                continue
+            for root in dict.fromkeys((base_root, head_root)):
+                try:
+                    # A tree lookup is cheap: an added, copied or renamed-in file is still classified after
+                    # the deadline. Only a base scan needs the remaining budget.
+                    entry = git(root, "ls-tree", "-z", "--full-tree", base, "--", old_path,
+                                timeout=max(2, deadline - time.monotonic()))
+                    break
+                except READ_ERRORS:
                     continue
-                label(tool, file, check, baseline)
+            else:
                 continue
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                continue
-            before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
-            if before["state"] != "complete":
-                continue
-            if before.get("profile") != check["profile"]:
-                # A base scan without a profile cannot be matched however often it runs.
-                baseline = before.get("profile") and _recovered(check, head_root, head, root, base, tool, path,
-                                                                old_path, cache, before, deadline, left)
-                if not isinstance(baseline, list):
+            if not entry and ((file.status in ("added", "A") and not file.previous) or copied):
+                baseline = []
+            elif entry.startswith((b"100644 blob ", b"100755 blob ")) and file.previous and tool_for(old_path) != tool:
+                # Renamed into this scanner's scope from a path it does not check: nothing was reported before.
+                baseline = []
+            elif entry and not entry.startswith((b"100644 blob ", b"100755 blob ")) and check["source"] == "local":
+                # A symlink, submodule or directory on base, at this path or renamed from another: the local
+                # scanners refuse anything but a regular file, so nothing was reported there before.
+                baseline = []
+            elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
+                if not check.get("profile"):
+                    baseline = _recovered(check, head_root, head, root, base, tool, path, old_path, cache, None,
+                                          deadline, left)
+                    if baseline is None:
+                        continue
+                    label(tool, file, check, baseline)
                     continue
-                label(tool, file, check, baseline)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    continue
+                before = local(root, base, tool, old_path, cache, timeout=min(90, remaining), offline=True)
+                if before["state"] != "complete":
+                    continue
+                if before.get("profile") != check["profile"]:
+                    # A base scan without a profile cannot be matched however often it runs.
+                    baseline = before.get("profile") and _recovered(check, head_root, head, root, base, tool, path,
+                                                                    old_path, cache, before, deadline, left)
+                    if not isinstance(baseline, list):
+                        continue
+                    label(tool, file, check, baseline)
+                    continue
+                baseline = before["findings"]
+            else:
+                # A CI artifact attests the head, but does not identify its rule set or advisory DB.
                 continue
-            baseline = before["findings"]
-        else:
-            # A CI artifact attests the head, but does not identify its rule set or advisory DB.
-            continue
-        label(tool, file, check, baseline)
-    # Killed recoveries' directories, after every comparison: no deadline is spent on them.
-    _sweep_leftovers()
+            label(tool, file, check, baseline)
+    finally:
+        # Killed recoveries' directories, after every comparison, however it ended: no deadline is spent on them.
+        _sweep_leftovers()
 
 
 def _recovered(check, head_root, head, base_root, base, tool, path, old_path, cache, base_scan, deadline, left):
