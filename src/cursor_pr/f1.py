@@ -1,4 +1,5 @@
 """Assay F1: independent, tool-assisted General and Contracts reviews of frozen Git objects."""
+from contextlib import closing
 import json
 import os
 from pathlib import Path
@@ -55,7 +56,8 @@ def check_options(args):
 
 def command(work, model, checkout, target, change, patch_base):
     navigator = [str(Path(f1_navigator.__file__).resolve()), "--repo", str(checkout), "--target-repo", str(target),
-                 "--base", change.base, "--head", change.head, "--patch-base", patch_base]
+                 "--base", change.base, "--head", change.head, "--patch-base", patch_base,
+                 "--diff-log", str(work / "served.jsonl")]
     argv = ["codex", "exec", "--model", model, "--ephemeral", "--json", "--skip-git-repo-check",
             "--ignore-user-config", "--ignore-rules", "--sandbox", "read-only",
             "-c", 'approval_policy="never"', "-c", 'web_search="disabled"', "-c", 'model_reasoning_effort="xhigh"',
@@ -71,24 +73,13 @@ def command(work, model, checkout, target, change, patch_base):
 def inspect_events(stream, row):
     stream.seek(0)
     turns = []
-    paths = set()
     for line in stream:
         event = json.loads(line)
         if event.get("type") == "turn.completed":
             turns.append(event.get("usage"))
-        item = event.get("item") or {}
-        if (event.get("type") == "item.completed" and item.get("type") == "mcp_tool_call"
-                and item.get("server") == "repo" and item.get("tool") == "diff"
-                and item.get("status") == "completed" and not (item.get("result") or {}).get("isError", False)):
-            path = (item.get("arguments") or {}).get("path")
-            if isinstance(path, str):
-                paths.add(path)
     if len(turns) != 1 or not isinstance(turns[0], dict):
         raise ReviewError("Codex did not return one completed F1 turn.")
     row["model_usage"] = turns[0]
-    if not paths:
-        raise ReviewError("Codex did not read a frozen diff.")
-    return paths
 
 
 def validated(items, navigator):
@@ -121,8 +112,13 @@ def invoke(work, argv, prompt, env, row, navigator):
         except subprocess.TimeoutExpired:
             row["model_invocations"] = 1
             raise ReviewError("The F1 pass timed out.") from None
+        finally:
+            audit = work / "served.jsonl"
+            row["diff_paths"] = sorted({json.loads(path) for path in audit.read_text().splitlines()}) if audit.exists() else []
         row["model_invocations"] = 1
-        paths = inspect_events(events, row)
+        inspect_events(events, row)
+        if not row["diff_paths"]:
+            raise ReviewError("Codex did not read a frozen diff.")
         answer = work / "answer"
         if result.returncode or not answer.is_file() or answer.stat().st_size > 1024 * 1024:
             raise ReviewError("Codex did not return a usable F1 answer.")
@@ -130,7 +126,7 @@ def invoke(work, argv, prompt, env, row, navigator):
         if not isinstance(items, list):
             raise ReviewError("Invalid F1 findings.")
         findings, drops = validated(items, navigator)
-        return paths, findings, drops
+        return findings, drops
 
 
 def run(args, change, checkout, target, *, before_call, note_models):
@@ -138,8 +134,8 @@ def run(args, change, checkout, target, *, before_call, note_models):
         raise ReviewError("Assay F1 requires both frozen commit IDs.")
     model = args.model if args.model and args.model != "auto" else MODEL
     args.model = model
-    with tempfile.TemporaryDirectory(prefix="assay-f1-") as scratch:
-        navigator = f1_navigator.Navigator(checkout, change.base, change.head, scratch, target, change.patch_base)
+    with tempfile.TemporaryDirectory(prefix="assay-f1-") as scratch, closing(
+            f1_navigator.Navigator(checkout, change.base, change.head, scratch, target, change.patch_base)) as navigator:
         patch_base = navigator.trees["diff_base"]
         paths = set(navigator.changes)
         metadata = json.dumps(dict(source=change.identity, base=change.base, head=change.head, title=change.title,
@@ -169,17 +165,18 @@ def run(args, change, checkout, target, *, before_call, note_models):
             work = Path(scratch, name)
             work.mkdir()
             try:
-                read, findings, drops = invoke(work, command(work, model, checkout, target, change, patch_base),
+                findings, drops = invoke(work, command(work, model, checkout, target, change, patch_base),
                                                prompt, env, row, navigator)
-                seen.update(read & paths)
                 report["findings"] = engine.merge_findings(report["findings"], findings)
                 report["dropped"].extend(drops)
-                row["diff_paths"] = sorted(read & paths)
                 row["state"] = "called"
                 note_models(args, row, {})
             except (ReviewError, OSError, ValueError, KeyError, TypeError, AttributeError, subprocess.SubprocessError):
                 row["state"] = "failed"
                 note_models(args, row, None)
+            opened = set(row.get("diff_paths", ())) & paths
+            row["unopened"] = len(paths - opened)
+            seen.update(opened)
         report["model_invocations"] = sum(row["model_invocations"] for row in report["passes"])
         samples = [row["model_usage"] for row in report["passes"] if row.get("model_usage")]
         if samples:
@@ -193,7 +190,7 @@ def run(args, change, checkout, target, *, before_call, note_models):
             return dict(report, state="estimate"), 0
         if failed == len(SKILLS):
             return dict(report, state="model-unavailable"), 2
-        if failed or report["omitted"]:
+        if failed or any(row["unopened"] for row in report["passes"]):
             return dict(report, state="partial"), 2
         if report["dropped"] and not report["findings"]:
             return dict(report, state="findings-dropped"), 2

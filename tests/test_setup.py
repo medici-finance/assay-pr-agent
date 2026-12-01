@@ -35,13 +35,14 @@ class InteractiveSetupTests(unittest.TestCase):
         for backend in ("codex", "claude", "cursor"):
             with self.subTest(backend=backend):
                 self.state = self.root / backend
-                self.configure(self.project("gitlab") + ["owner:13", "", "", "", "", backend, "", "", "paste"],
+                self.configure(self.project("gitlab") + ["owner:13", "", "", "", "", backend, "", "", *(["y"] if backend == "codex" else []), "paste"],
                                ["fixture-forge"])
                 config = json.loads((self.state/"setup/settings.json").read_text())
                 self.assertEqual(config["settings"]["REVIEW_AUTH_MODE"], "login")
                 self.assertEqual(config["settings"]["REVIEW_VISUAL_MAX_INPUT_TOKENS"], "12000")
                 self.assertEqual(set(config["secrets"]), {"REVIEW_GITLAB_TOKEN"})
-                self.configure(["y", "", "", "", "", "", "", "", "", "keep"])
+                self.assertEqual(config["settings"]["REVIEW_F1_ENABLED"], "1" if backend == "codex" else "0")
+                self.configure(["y", "", "", "", "", "", "", "", "", *([""] if backend == "codex" else []), "keep"])
                 edited = json.loads((self.state/"setup/settings.json").read_text())
                 if backend == "cursor":
                     self.assertNotEqual(config["settings"].pop("REVIEW_LOGIN_PROFILE"),
@@ -84,7 +85,7 @@ class InteractiveSetupTests(unittest.TestCase):
         pem = subprocess.check_output(["openssl", "genrsa", "2048"], stderr=subprocess.DEVNULL).decode()
         with patch.object(accounts, "github_id", return_value=13) as github:
             self.configure(self.project("github", requesters="alice,27")
-                           + ["owner", "41", "42", "", "", "", "", "codex", "", "", "paste"], [pem])
+                           + ["owner", "41", "42", "", "", "", "", "codex", "", "", "", "paste"], [pem])
         self.assertEqual([c.args for c in github.call_args_list], [("alice",), ("owner",)])
         config = json.loads((self.state/"setup/settings.json").read_text())
         self.assertEqual(config["projects"][0]["requester_ids"], [13, 27])
@@ -93,7 +94,7 @@ class InteractiveSetupTests(unittest.TestCase):
     def test_gitlab_usernames_resolve_after_the_reviewer_token_is_pasted(self):
         from cursor_pr import accounts
         with patch.object(accounts, "gitlab_id", return_value=13) as gitlab:
-            self.configure(self.project("gitlab", requesters="alice") + ["owner", "", "", "", "", "codex", "", "", "paste"],
+            self.configure(self.project("gitlab", requesters="alice") + ["owner", "", "", "", "", "codex", "", "", "", "paste"],
                            ["fixture-forge"])
         self.assertEqual([c.args for c in gitlab.call_args_list],
                          [("alice", "https://gitlab.com", "fixture-forge"), ("owner", "https://gitlab.com", "fixture-forge")])

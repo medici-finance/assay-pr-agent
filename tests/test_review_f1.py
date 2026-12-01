@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cursor_pr import cli, discovery, poll, settings, setup
+from cursor_pr import cli, discovery, f1_navigator, poll, settings, setup
 
 
 # A subscription CLI double. Drive the shipped navigator over stdio and inspect real Git
@@ -29,8 +29,12 @@ prompt = sys.stdin.read()
 assert ("General regression review" in prompt) != ("Independent contract" in prompt)
 def config(name):
     return json.loads(next(arg.split("=", 1)[1] for arg in argv if arg.startswith(name+"=")))
+options = pathlib.Path(os.environ["HOME"])
+is_contracts = "Independent contract" in prompt
+path = "y.py" if is_contracts and (options / "split").exists() else "x.py"
+offset = 1000 if (options / "empty-read").exists() else 1
 requests = [{"jsonrpc":"2.0", "id":i, "method":"tools/call", "params":{"name":name,"arguments":args}}
-            for i, (name, args) in enumerate([("list_changed", {}), ("diff", {"path":"x.py"}),
+            for i, (name, args) in enumerate([("list_changed", {}), ("diff", {"path":path,"start_line":offset}),
                 ("read", {"tree":"base","path":"x.py"}), ("search", {"tree":"head","query":"new"})])]
 result = subprocess.run([config("mcp_servers.repo.command"), *config("mcp_servers.repo.args")],
     input="".join(json.dumps(x)+chr(10) for x in requests), text=True, capture_output=True, check=True)
@@ -59,6 +63,7 @@ class F1Tests(unittest.TestCase):
         def git(*args):
             return subprocess.check_output(["git", "-c", "user.name=Test", "-c", "user.email=test@example.org",
                                             *args], cwd=self.repo, text=True).strip()
+        self.git = git
         git("init", "-q")
         (self.repo / "x.py").write_text("old\n")
         git("add", ".")
@@ -124,6 +129,52 @@ class F1Tests(unittest.TestCase):
         self.assertEqual([r["state"] for r in report["passes"]], ["called", "failed"])
         self.assertEqual(len(report["findings"]), 1)
         self.assertEqual(report["model_usage"]["output_tokens"], 14)
+
+    def test_served_coverage_is_per_pass_and_survives_provider_failure(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        (self.repo / "y.py").write_text("added\n")
+        self.git("add", "y.py")
+        self.git("commit", "-qm", "second path")
+        profile = self.root / "login/codex"
+        profile.mkdir(parents=True)
+        (profile / "split").touch()
+        for failing in (False, True):
+            if failing:
+                (profile / "fail-contracts").touch()
+            code, report = self.call()
+            self.assertEqual((code, report["state"]), (2, "partial"))
+            self.assertEqual([row["unopened"] for row in report["passes"]], [1, 1])
+            self.assertEqual(report["passes"][1]["diff_paths"], ["y.py"])
+            self.assertEqual(report["coverage"]["diff_paths_opened"], 2)
+        (profile / "empty-read").touch()
+        code, report = self.call()
+        self.assertEqual((code, report["state"]), (2, "model-unavailable"))
+        self.assertEqual(report["coverage"]["diff_paths_opened"], 0)
+        self.assertEqual(report["model_usage"]["input_tokens"], 200)
+
+    def test_git_diff_pagination_and_exact_utf8_evidence(self):
+        self.git("config", "diff.suppressBlankEmpty", "true")
+        long_line = "a" * 767 + "é" + " the rest"
+        source = [long_line, "", "old", "last line"]
+        (self.repo / "x.py").write_text("\n".join(source) + "\n")
+        self.git("commit", "-qam", "context")
+        base = self.git("rev-parse", "HEAD")
+        source[2] = "changed"
+        (self.repo / "x.py").write_text("\n".join(source) + "\n")
+        self.git("commit", "-qam", "new change")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            page = nav.call("read", {"path": "x.py", "limit": 1})["rows"][0]
+            tail = nav.call("read", {"path": "x.py", "column": page["next_column"], "limit": 1})["rows"][0]
+            self.assertEqual(page["text"] + tail["text"], long_line)
+            rows, offset = [], 1
+            with patch.object(nav, "stream", wraps=nav.stream) as stream:
+                while offset:
+                    page = nav.call("diff", {"path": "x.py", "start_line": offset, "limit": 2})
+                    rows.extend(page["rows"])
+                    offset = page["next_start_line"]
+                self.assertEqual(stream.call_count, 1)
+            self.assertEqual(next(row["head_line"] for row in rows if row["text"] == "+changed"), 3)
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

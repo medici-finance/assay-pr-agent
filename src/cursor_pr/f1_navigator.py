@@ -1,6 +1,7 @@
 """Read-only stdio MCP server for one frozen pull request. Python stdlib only."""
 import argparse
-from contextlib import contextmanager
+import codecs
+from contextlib import closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -10,6 +11,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 
 ROW_BYTES = 768
@@ -116,6 +118,10 @@ class Navigator:
         if not GIT:
             raise InputError("Git is unavailable")
         self.cwd = scratch
+        self.cursor = None
+        self.cursor_key = None
+        self.next_row = None
+        self.cursor_started = 0
         self.env = {"PATH": "/usr/bin:/bin", "LC_ALL": "C", "HOME": scratch,
                     "XDG_CONFIG_HOME": scratch, "GIT_CONFIG_NOSYSTEM": "1",
                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
@@ -124,7 +130,7 @@ class Navigator:
                     "GIT_NO_REPLACE_OBJECTS": "1", "GIT_LITERAL_PATHSPECS": "1"}
         self.command = [GIT, "--no-pager", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
                         "-c", "core.hooksPath="+os.devnull, "-c", "protocol.allow=never",
-                        "-c", "color.ui=false", "-c", "submodule.recurse=false"]
+                        "-c", "color.ui=false", "-c", "diff.suppressBlankEmpty=false", "-c", "submodule.recurse=false"]
         if target_repo and Path(target_repo).resolve() != Path(repo).resolve():
             objects = self.small("-C", str(target_repo), "rev-parse", "--path-format=absolute", "--git-path", "objects")
             self.env["GIT_ALTERNATE_OBJECT_DIRECTORIES"] = os.fsdecode(objects.rstrip(b"\n"))
@@ -184,9 +190,12 @@ class Navigator:
             raise InputError("Only regular tracked files can be read; symlinks and gitlinks are not followed")
         return oid.decode("ascii")
 
-    def lines(self, name, args):
-        path, tree = args["path"], self.trees[args.get("tree","head")]
-        first, count, column = args.get("start_line",1), args.get("limit",50), args.get("column",1)
+    def close(self):
+        if self.cursor is not None:
+            self.cursor.close()
+        self.cursor = self.next_row = None
+
+    def line_rows(self, name, path, tree, column):
         if name == "read":
             cmd = ["cat-file", "blob", self.resolve_file(tree, path)]
         else:
@@ -195,18 +204,13 @@ class Navigator:
             cmd = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
                    "--no-relative", "--ignore-submodules=none", "--unified=3",
                    self.trees["diff_base"], self.trees["head"], "--", path]
-        rows = []
         n = 0
         head = base = 0
         head_left = base_left = 0
-        more = None
         with self.stream(cmd, binary_check=name=="read") as reader:
             while (item := reader.field(b"\n", column-1)) is not None:
                 piece, length, prefix = item
                 n += 1
-                if n >= first+count:
-                    more = n
-                    break
                 row = {"line":n}
                 if name == "diff":
                     h = HUNK.match(prefix)
@@ -223,13 +227,36 @@ class Navigator:
                             row["base_line"] = base
                             base += 1
                             base_left -= 1
-                if n >= first:
-                    row["text"] = piece.decode("utf-8","replace")
-                    if length > column-1+len(piece):
-                        row["next_column"] = column+len(piece)
-                    rows.append(row)
-        return {"path":path, "revisions":self.trees, "tree":args.get("tree","head") if name=="read" else "diff_base...head",
-                "rows":rows, "next_start_line":more}
+                more = length > column - 1 + len(piece)
+                decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+                row["text"] = decoder.decode(piece, final=not more)
+                if more:
+                    row["next_column"] = column + len(piece) - len(decoder.getstate()[0])
+                yield row
+
+    def lines(self, name, args):
+        path, tree = args["path"], self.trees[args.get("tree", "head")]
+        first, limit, column = args.get("start_line", 1), args.get("limit", 50), args.get("column", 1)
+        key = (name, path, tree, column)
+        # Keep at most one stream. Normal successive pages resume at the buffered row.
+        # Reopen before the Git reader's wall timeout, or for a backward seek/different file.
+        if (not self.cursor or key != self.cursor_key or not self.next_row or self.next_row["line"] > first
+                or time.monotonic() - self.cursor_started > 60):
+            self.close()
+            self.cursor_key = key
+            self.cursor_started = time.monotonic()
+            self.cursor = self.line_rows(name, path, tree, column)
+            self.next_row = next(self.cursor, None)
+        rows = []
+        while self.next_row and self.next_row["line"] < first + limit:
+            if self.next_row["line"] >= first:
+                rows.append(self.next_row)
+            self.next_row = next(self.cursor, None)
+        more = self.next_row["line"] if self.next_row else None
+        if more is None:
+            self.close()
+        return {"path": path, "revisions": self.trees, "tree": args.get("tree", "head") if name == "read" else "diff_base...head",
+                "rows": rows, "next_start_line": more}
 
     def search(self, args):
         tree = self.trees[args.get("tree","head")]
@@ -307,14 +334,26 @@ def main():
     parser.add_argument("--repo",required=True)
     parser.add_argument("--base",required=True)
     parser.add_argument("--head",required=True)
+    parser.add_argument("--diff-log")
     parser.add_argument("--target-repo")
     parser.add_argument("--patch-base")
     args=parser.parse_args()
-    with tempfile.TemporaryDirectory(prefix="pr-navigator-") as scratch:
-        nav=Navigator(args.repo,args.base,args.head,scratch,args.target_repo,args.patch_base)
+    with tempfile.TemporaryDirectory(prefix="pr-navigator-") as scratch, closing(
+            Navigator(args.repo, args.base, args.head, scratch, args.target_repo, args.patch_base)) as nav:
+        served = set()
         for line in sys.stdin.buffer:
             try:
-                result=reply(nav,json.loads(line))
+                message = json.loads(line)
+                result = reply(nav, message)
+                if args.diff_log and result and isinstance(message, dict) and message.get("method") == "tools/call":
+                    params = message.get("params") or {}
+                    payload = result.get("result") or {}
+                    if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
+                        page = json.loads(payload["content"][0]["text"])
+                        if page["rows"] and page["path"] not in served:
+                            with open(args.diff_log, "a", encoding="utf-8") as log:
+                                log.write(json.dumps(page["path"]) + "\n")
+                            served.add(page["path"])
             except (ValueError,UnicodeError):
                 result={"jsonrpc":"2.0","id":None,"error":{"code":-32700,"message":"Invalid JSON"}}
             if result is not None:

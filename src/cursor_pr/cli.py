@@ -1126,7 +1126,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     if tier == "f1":
         body.append("Assay F1: General and Contracts, with no input-token budget.")
         for row in report["passes"]:
-            body.append(f"{row['name'].capitalize()} pass: {row['state']}.")
+            missing = f" Unopened diffs: {row['unopened']}." if row.get("unopened") else ""
+            body.append(f"{row['name'].capitalize()} pass: {row['state']}.{missing}")
     elif tier != "regular" and report.get("delivered") is None:
         # Nothing reached the model: the state line below says why, and no tier or context was delivered.
         body.append(f"Tier {tier}: budget {report['max_input_tokens']} tokens ({TIERS[tier]}× the configured "
