@@ -946,6 +946,22 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         self.assertEqual(unprofiled["comparison"], "unavailable")
         self.assertLessEqual(max(timeouts[early]), 0.5)
 
+    def test_a_failed_fdopen_is_not_closed_twice(self):
+        config = self.root / "hadolint.yaml"
+        config.write_text("{}")
+        real = os.fdopen
+
+        def failing(descriptor, *args, **kwargs):
+            # fdopen took ownership, closed the descriptor and failed.
+            os.close(descriptor)
+            raise MemoryError("wrapper")
+
+        with patch.dict(os.environ, {"REVIEW_HADOLINT_CONFIG": str(config)}), \
+                patch.object(scanners.scan_cache.os, "fdopen", side_effect=failing):
+            with self.assertRaises(MemoryError):
+                scanners.scan_cache.hadolint_config()
+        self.assertIs(os.fdopen, real)
+
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
         empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
