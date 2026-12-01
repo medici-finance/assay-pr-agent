@@ -80,7 +80,7 @@ def gitlab_id(login, base, token, *, verify=True):
         users = body(response)
         if not isinstance(users, list):
             unanswered("GitLab", response)
-        matches = [u for u in users if isinstance(u, dict) and str(u.get("username", "")).casefold() == login.casefold()] 
+        matches = [u for u in users if isinstance(u, dict) and str(u.get("username", "")).casefold() == login.casefold()]
         if len(matches) != 1 or type(matches[0].get("id")) is not int:
             raise ValueError(f"GitLab has no user named {login!r} visible to the reviewer token")
         cache[key] = matches[0]["id"]
