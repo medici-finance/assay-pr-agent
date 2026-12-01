@@ -206,11 +206,11 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "from pkg import helper\n"})
         self.assertEqual(self.evidence(base, head), [])
 
-    def test_package_reexport_still_shows_the_submodule_definition(self):
+    def test_package_reexport_beside_the_submodule_is_ambiguous(self):
         base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "from .helper import helper\n",
                             "pkg/helper.py": "import os\ndef helper(): return 1\n"})
         head = self.commit({"app.py": "from pkg import helper\n"})
-        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:2: def helper(): return 1"])
+        self.assertEqual(self.evidence(base, head), [])
 
     def test_filesystem_path_call_is_not_a_route(self):
         base = self.commit({"app.py": "pass\n", "settings.yaml": "dir: /var\n"})
@@ -218,12 +218,12 @@ class EditEvidenceTest(unittest.TestCase):
                             "settings.yaml": "dir: /tmp\n"})
         self.assertEqual(self.evidence(base, head), [])
 
-    def test_route_signal_reads_a_quoted_key_and_a_call(self):
+    def test_route_signal_reads_a_call_and_not_a_key(self):
         base = self.commit({"routes.json": '{"path": "/old"}\n', "app.js": "x\n"})
         head = self.commit({"routes.json": '{"path": "/orders"}\n', "app.js": "router.get('/users', list)\n"})
         files = local_change(self.repo, base, head).files
         found = edit_evidence.signals(files, {"routes.json": {1: ""}, "app.js": {1: ""}})
-        self.assertIn(("route", "routes.json", "/orders", ""), found)
+        self.assertNotIn(("route", "routes.json", "/orders", ""), found)
         self.assertIn(("route", "app.js", "/users", ""), found)
 
     def test_words_in_comments_are_not_declarations(self):
@@ -257,11 +257,11 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "from lib import missing\n", "app.ts": 'import save from "./api";\n'})
         self.assertEqual(self.evidence(base, head), ["Import target api.ts:2: export default function other() {}"])
 
-    def test_comment_mentioning_export_is_not_a_definition(self):
+    def test_package_mentioning_the_name_beside_a_submodule_is_ambiguous(self):
         base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "from .helper import helper  # re-export\n"
                             "__all__ = ['exported', 'helper']\n", "pkg/helper.py": "import os\ndef helper(): pass\n"})
         head = self.commit({"app.py": "from pkg import helper\n"})
-        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:2: def helper(): pass"])
+        self.assertEqual(self.evidence(base, head), [])
 
     def test_sibling_import_shows_the_package_definition_without_a_submodule(self):
         base = self.commit({"pkg/use.py": "pass\n", "pkg/__init__.py": "def helper(): return 1\n",
@@ -303,13 +303,12 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(self.evidence(base, head), ["Import target pkg/new.py:1: def new(): pass"])
 
     def test_call_or_nested_method_is_not_the_imported_definition(self):
-        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "from .helper import helper\nhelper()\n"
-                            "class Box:\n    def helper(self): pass\n", "pkg/helper.py": "import os\ndef helper(): pass\n",
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "from .impl import helper\nhelper()\n"
+                            "class Box:\n    def helper(self): pass\n",
                             "app.ts": "export {};\n", "api.ts": "export function load() { return save(); }\n"
                             "export function save() {}\n"})
         head = self.commit({"app.py": "from pkg import helper\n", "app.ts": 'import { save } from "./api";\n'})
-        self.assertEqual(self.evidence(base, head), ["Import target pkg/helper.py:2: def helper(): pass",
-                                                     "Import target api.ts:2: export function save() {}"])
+        self.assertEqual(self.evidence(base, head), ["Import target api.ts:2: export function save() {}"])
 
     def guards(self, base, head):
         files = local_change(self.repo, base, head).files
@@ -442,6 +441,31 @@ class EditEvidenceTest(unittest.TestCase):
                             "pkg/use.py": "from .x import alpha, \\\n    beta\n"})
         head = self.commit({"pkg/use.py": "from .x import alpha, beta\n"})
         self.assertEqual(self.evidence(base, head), [])
+
+    def test_wrapped_signature_still_encloses_the_guard(self):
+        base = self.commit({"lib.py": "def deliver(\n    data,\n) -> None:\n    if not data:\n        return\n    use(data)\n"})
+        head = self.commit({"lib.py": "def deliver(\n    data,\n) -> None:\n    use(data)\n"})
+        self.assertEqual(self.guards(base, head), [("guard", "lib.py", "deliver", "")])
+
+    def test_import_target_already_in_the_prompt_is_not_repeated(self):
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calculate(): return 1\n"})
+        head = self.commit({"app.py": "from lib import calculate\n", "lib.py": "def calculate(): return 2\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_python_guard_callers_are_python(self):
+        base = self.commit({"lib.py": "def deliver(data):\n    if not data:\n        return\n    use(data)\n",
+                            "web.ts": "deliver(data);\n", "README.md": "Call deliver(data).\n", "call.py": "deliver(x)\n"})
+        head = self.commit({"lib.py": "def deliver(data):\n    use(data)\n"})
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("README.md", 1, "text"), ("web.ts", 1, "reference"), ("call.py", 1, "reference")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            evidence = self.evidence(base, head)
+        self.assertEqual([item for item in evidence if item.startswith("Possible caller")],
+                         ["Possible caller call.py:1: deliver(x)"])
+
+    def test_default_import_beside_a_namespace_import_is_checked(self):
+        self.assertEqual(edit_evidence.js_names("import Foo, * as ns ", False), ["default", ""])
 
 
 if __name__ == "__main__":

@@ -27,10 +27,10 @@ JS_WORDS = ("import", "export", "type", "typeof", "as", "const", "let", "var", "
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 IMPORT = re.compile(r'''(?:\bfrom\s*|^\s*import\s*|\brequire\(\s*)["'](\.{1,2}/[^"'\s\\]+)["']''')
 GUARD = re.compile(r"^\s*(?:if\b|unless\b|assert(?:\b|[A-Z])|guard\b|require\s*\(|raise\b|throw\b)")
-# The route word must introduce the string as a call or a key: route("/x"), @Get("/x"), "path": "/x".
-# Case matters and an assignment does not count, so Path("/var/data") and open(path="/tmp/x") are not routes.
-ROUTE = re.compile(r"""\b(?:route|path|location|prefix|url|get|post|put|delete|patch|mapping"""
-                   r"""|Route|Get|Post|Put|Delete|Patch)["']?\s*[(:]\s*["'](/[A-Za-z0-9_.:/{}-]+)["']""")
+# Only a route call: route("/x"), app.get("/x"), @Get("/x"). Case matters, and keys and assignments do not
+# count, so Path("/var/data"), open(path="/tmp/x") and a "path": "/var/log" setting are not routes.
+ROUTE = re.compile(r"""\b(?:route|path|get|post|put|delete|patch|mapping"""
+                   r"""|Route|Get|Post|Put|Delete|Patch)\(\s*["'](/[A-Za-z0-9_.:/{}-]+)["']""")
 # Declarations start their line, so a comment or string that mentions "the fn returns" is not one.
 MODIFIERS = r"^\s*(?:(?:export|default|async|static|public|private|protected|pub(?:\([^)]{0,40}\))?|unsafe)\s+)*"
 CALLABLE = re.compile(MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?([a-zA-Z_]\w{1,80})\b")
@@ -45,6 +45,14 @@ def declaration(line):
 
 def indent(text):
     return len(text) - len(text.lstrip(" \t"))
+
+
+def structural(text):
+    """Whether a line's indentation says which block it is in: not blank, a comment or a closing bracket.
+
+    A wrapped signature's closing `) -> None:` sits at the def's own indentation."""
+    stripped = text.strip()
+    return bool(stripped) and not stripped.startswith(("#", ")", "]", "}"))
 
 
 def defining_line(content, hint, js=False):
@@ -99,12 +107,14 @@ def js_names(prefix, required):
     braces = re.search(r"\{([^}]*)\}", prefix)
     names = [name for name in first_words(braces[1]) if NAME.fullmatch(name)] if braces else []
     rest = prefix[:braces.start()] + prefix[braces.end():] if braces else prefix
+    star = re.search(r"\*\s*as\s+[\w$]+", rest)
+    rest = rest[:star.start()] + rest[star.end():] if star else rest
     hints = []
-    if any(word not in JS_WORDS for word in NAME.findall(rest)) and not re.search(r"\*\s*as\b", rest):
+    if any(word not in JS_WORDS for word in NAME.findall(rest)):
         # const api = require("./api") binds the whole module; import api from "./api" its default export.
         hints.append("" if required else "default")
     hints.extend(names)
-    if "*" in rest or not hints:
+    if star or "*" in rest or not hints:
         hints.append("")
     return list(dict.fromkeys(hints))
 
@@ -205,7 +215,7 @@ def signals(files, anchors):
                     # Walk up the indentation: the first less-indented line that declares something encloses it.
                     depth, owner = indent(text), None
                     for earlier, removed in reversed(base_side):
-                        if earlier.strip() and indent(earlier) < depth:
+                        if structural(earlier) and indent(earlier) < depth:
                             depth = indent(earlier)
                             if name := declaration(earlier):
                                 owner = (name, removed, depth)
@@ -295,7 +305,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         number, depth = map(int, where.split(":"))
         for i in range(min(number, len(content)), max(0, number - 400), -1):
             line = content[i-1]
-            if line.strip() and indent(line) < depth:
+            if structural(line) and indent(line) < depth:
                 if name := declaration(line):
                     return name
                 depth = indent(line)
@@ -330,7 +340,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         needle = reference_pattern(kind, term)
 
         def eligible(path):
-            return path != source and (path.lower().endswith(CONFIG) if is_route else not path.lower().endswith(CONFIG))
+            # A Python function's callers are Python: a call of the same name in another language or a doc is not one.
+            return path != source and (path.lower().endswith(CONFIG) if is_route else path.endswith(".py"))
         # Include changed head lines even when the only warm index predates the edit.
         for path, locations in (overlay if overlay is not None else anchors).items():
             if eligible(path) and locations:
@@ -374,15 +385,18 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                             resolved.append((target, content, defining_line(content, hint, path.endswith(JS)), names_module))
                 # A package that binds the name while a submodule of that name exists is ambiguous:
                 # importing the submodule anywhere rebinds the attribute. Show neither.
-                if len(resolved) > 1 and resolved[0][3] and any(item[2] and not item[3] for item in resolved[1:]):
-                    continue
+                if (len(resolved) > 1 and resolved[0][3] and not path.endswith(JS)
+                        and any(not item[3] and any(re.search(r"\b" + re.escape(hint) + r"\b", line) for line in item[1])
+                                for item in resolved[1:])):
+                    continue  # Any mention, even a conditional binding or a re-export, can rebind it.
                 # Without a definition, only the imported module itself is worth its first line.
                 choice = (next((item for item in reversed(resolved) if item[2]), None)
                           or next((item for item in resolved if item[3]), None))
                 if choice:
                     target, content, number, _ = choice
                     number = number or 1
-                    add("Import target", target, number, content[number-1] or "(blank)")
+                    if number not in anchors.get(target, ()):  # The prompt already shows that line.
+                        add("Import target", target, number, content[number-1] or "(blank)")
             elif kind == "nearby guard":
                 oid = entries((path,)).get(path)
                 if oid:
@@ -395,7 +409,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     for step, stop in ((-1, max(1, start-14) - 1), (1, min(len(content), end+14) + 1)):
                         for number in range(at if step < 0 else at + 1, stop, step):
                             line = content[number-1] if 1 <= number <= len(content) else None
-                            if line is None or declaration(line) or (line.strip() and indent(line) < depth):
+                            if line is None or declaration(line) or (structural(line) and indent(line) < depth):
                                 break
                             near.append(number)
                     for number in sorted(near, key=lambda i: max(start-i, i-end, 0)):
