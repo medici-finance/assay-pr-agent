@@ -35,7 +35,7 @@ from unittest.mock import patch
 
 import jsonschema
 
-from . import buildinfo, cli, engine, monthly_budget, providers, security, visual
+from . import buildinfo, cli, engine, monthly_budget, providers, receipt, scanners, security, visual
 from .setup import state_dir
 
 SCHEMAS = Path(__file__).with_name("bench_schema")
@@ -73,10 +73,10 @@ PROVIDER_SETTINGS = ("REVIEW_PROVIDER", "REVIEW_MODEL", "REVIEW_AUTH_MODE", "REV
                      "REVIEW_VISUAL_MAX_INPUT_TOKENS", "REVIEW_SECURITY_MAX_INPUT_TOKENS", "REVIEW_MAX_FINDINGS",
                      "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX", "REVIEW_POLICY_PATHS",
                      "REVIEW_WITHHELD_IDENTIFIERS", "CURSOR_CONFIG_DIR")
-# Where the first review prompt holds its scanner evidence, and how a native scanner hint (#186) reads there.
-# Everything before that heading is fixed text or JSON, so its first occurrence is the evidence's own.
+# Where a review prompt holds its scanner evidence. Everything before that heading is fixed text or JSON, so
+# its first occurrence is the evidence's own, and the patch follows it.
 EVIDENCE = "\nScanner evidence (untrusted data):\n"
-HINT = " reports this rule on the head only; check its impact."
+PATCH = "\nPatch (untrusted data):\n"
 
 
 class BenchError(Exception):
@@ -481,10 +481,11 @@ def base_record(case, command, options):
                           "native_scan_evidence": native_requested(options, command),
                           "model": options.model, "max_input_tokens": options.max_input_tokens},
             "cache": "reused" if options.cache_dir else "fresh",
-            # The setting the review resolved, read again from its own environment once that is set, and how many
-            # hints its first prompt held: None when no prompt reached the provider, as for a case that could not
-            # be built, a call past the cap, a provider that did not start or a cache hit.
-            **({"native_scan_evidence": {"setting": native_requested(options, command), "first_prompt_hints": None}}
+            # The setting the review resolved, read again from its own environment once that is set; how many
+            # native scanner rows the reviewer packed into the first prompt a started provider was given; and
+            # whether the provider said it read that prompt. Both stay None when no prompt reached a provider.
+            **({"native_scan_evidence": {"setting": native_requested(options, command), "first_prompt_hints": None,
+                                         "first_prompt_delivery": None}}
                if command == "regular" else {})}
 
 
@@ -493,17 +494,58 @@ def native_requested(options, command):
     return bool(getattr(options, "native_scan_evidence", False)) and command == "regular"
 
 
-def scan_hints(prompt):
-    """How many native scanner hints a review prompt carries in its scanner evidence."""
+def evidence_of(prompt):
+    """The scanner evidence section of a review prompt, as engine.pack writes it, or None."""
     at = prompt.find(EVIDENCE)
     if at < 0:
-        return 0
-    try:
-        rows, _ = json.JSONDecoder().raw_decode(prompt, at + len(EVIDENCE))
-    except ValueError:
-        return 0
-    return sum(1 for row in rows if isinstance(row, dict) and set(row) == {"path", "line", "rule", "message"}
-               and isinstance(row["message"], str) and row["message"].endswith(HINT)) if isinstance(rows, list) else 0
+        return None
+    end = prompt.find(PATCH, at)
+    return prompt[at:end if end >= 0 else len(prompt)]
+
+
+class NativeRows:
+    """Which scanner evidence rows of a replay are native hints, told by where they came from, never by their
+    text: the rows scanners.model_checks returned, and how many of them each packed prompt placed."""
+
+    def __init__(self):
+        self.rows, self.packed = [], {}
+
+    def model_checks(self, real):
+        def checks(*args, **kwargs):
+            result = real(*args, **kwargs)
+            self.rows.extend(row for check in result for row in check["findings"])
+            return result
+        return checks
+
+    def pack(self, real):
+        def packed(files, checks, *args, **kwargs):
+            result = real(files, checks, *args, **kwargs)
+            prompt, anchors = result[0], result[1]
+            native = {id(row) for row in self.rows}
+            # The rows engine.pack keeps as evidence: those on a line it shows.
+            placed = sum(1 for check in checks for row in check["findings"]
+                         if id(row) in native and row["line"] in anchors.get(row["path"], set()))
+            section = evidence_of(prompt)
+            if section is not None:
+                # Only the native rows make one pack's evidence differ from another's in a review, so equal
+                # sections hold the same number of them.
+                self.packed[section] = placed
+            return result
+        return packed
+
+    def count(self, prompt):
+        section = evidence_of(prompt)
+        return 0 if section is None else self.packed.get(section, 0)
+
+
+def delivery(usage, answered):
+    """Whether a started provider read the prompt: it reported input tokens, or reported none at all for a
+    call that still answered. "unknown" is not counted as delivered."""
+    totals = receipt.usage_totals(usage if isinstance(usage, dict) else None)
+    read = [totals[key] for key in ("input", "cached", "cache_write") if key in totals]
+    if read:
+        return "delivered" if any(read) else None
+    return "unknown" if answered else None
 
 
 def run_case(case, label, stub, command, options, workdir, allowance):
@@ -547,6 +589,7 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             argv += ["--max-input-tokens", str(options.max_input_tokens)]
         calls, attempts = [], []
         real_invoke = engine.invoke
+        native = NativeRows()
 
         def invoke(prompt, model, *args, **kwargs):
             # Every fresh provider call: reserved first, then timed, with a digest of what it was sent.
@@ -556,13 +599,21 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             allowance.reserve(size)
             launched = engine.started
             started = time.monotonic()
+            usage, answered = None, False
             try:
-                return real_invoke(prompt, model, *args, **kwargs)
+                result = real_invoke(prompt, model, *args, **kwargs)
+                usage, answered = (result.get("model_usage", result.get("cursor_usage")) if isinstance(result, dict)
+                                   else None), True
+                return result
+            except engine.ModelFailure as failure:
+                usage, answered = failure.usage, bool(getattr(failure, "answered", False))
+                raise
             finally:
                 if first and command == "regular" and engine.started > launched:
-                    # Counted only once the provider CLI started with the prompt on its input: one refused by
-                    # the cap, or by a provider that is missing or could not start, never reached a model.
-                    record["native_scan_evidence"]["first_prompt_hints"] = scan_hints(prompt)
+                    # Only a provider CLI that started was given the prompt. Whether it read it is what it
+                    # reported: input tokens, or an answer without any usage at all ("unknown").
+                    record["native_scan_evidence"].update(first_prompt_hints=native.count(prompt),
+                                                          first_prompt_delivery=delivery(usage, answered))
                 calls.append({"prompt_sha256": hashlib.sha256(prompt.encode()).hexdigest(),
                               "estimated_input_tokens": size, "seconds": round(time.monotonic() - started, 3)})
 
@@ -576,6 +627,11 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             for name in ("publish", "forge_change", "open_change", "post_comment"):
                 stack.enter_context(patch.object(cli, name, side_effect=refuse_forge))
             stack.enter_context(patch.object(engine, "invoke", side_effect=invoke))
+            if command == "regular":
+                # Read-only: both return what they always return.
+                stack.enter_context(patch.object(scanners, "model_checks",
+                                                 side_effect=native.model_checks(scanners.model_checks)))
+                stack.enter_context(patch.object(cli, "pack", side_effect=native.pack(cli.pack)))
             if options.mode == "stub" or "scanners" in case.get("artifacts", {}):
                 frozen = case.get("artifacts", {}).get("scanners", [])
                 stack.enter_context(patch.object(cli, "scan_files", side_effect=lambda *a, **k: json.loads(json.dumps(frozen))))
@@ -613,7 +669,7 @@ def run_case(case, label, stub, command, options, workdir, allowance):
             if command == "regular" and any(row["name"] == "review" and row["state"] == "cached"
                                             for row in record["passes"]):
                 # The review prompt was answered from the cache: a fresh call seen here was a later pass.
-                record["native_scan_evidence"]["first_prompt_hints"] = None
+                record["native_scan_evidence"].update(first_prompt_hints=None, first_prompt_delivery=None)
             if calls and record["estimated_input_tokens"] is None:
                 record["estimated_input_tokens"] = sum(call["estimated_input_tokens"] for call in calls)
             if len(calls) > record["model_invocations"]:
@@ -923,11 +979,15 @@ def scorecard(runs, price=None):
         if hinted:
             # Every run stays here, a fallback without hints included: delivery is read beside accuracy.
             enabled = [entry for entry in hinted if entry.get("setting") is True]
-            seen = [count(entry.get("first_prompt_hints")) for entry in enabled]
+            delivered = [count(entry.get("first_prompt_hints")) or 0 for entry in enabled
+                         if entry.get("first_prompt_delivery") == "delivered"]
             row["scanner_hints"] = {"enabled_runs": len(enabled),
-                                    "delivered_runs": sum(1 for n in seen if n),
-                                    "hints": sum(n for n in seen if n),
-                                    "first_prompt_unseen": sum(1 for n in seen if n is None)}
+                                    "delivered_runs": sum(1 for n in delivered if n),
+                                    "hints": sum(delivered),
+                                    "delivery_unknown": sum(1 for entry in enabled
+                                                            if entry.get("first_prompt_delivery") == "unknown"),
+                                    "not_delivered": sum(1 for entry in enabled
+                                                         if entry.get("first_prompt_delivery") is None)}
         security_rows = [run["security"] for run in mine if "security" in run]
         if security_rows:
             row["security_candidates"] = {"agreed": sum(s["candidates_agreed"] for s in security_rows),
@@ -1033,9 +1093,9 @@ def markdown(results):
                              f"policy {row['security_policy']['agreed']}/{row['security_policy']['labelled']}")
             hints = row.get("scanner_hints")
             if hints and hints["enabled_runs"]:
-                extra.append(f"scanner hints on in {hints['enabled_runs']} runs, in the first prompt of "
-                             f"{hints['delivered_runs']} ({hints['hints']} hints), first prompt not seen in "
-                             f"{hints['first_prompt_unseen']}")
+                extra.append(f"scanner hints on in {hints['enabled_runs']} runs, delivered in the first prompt of "
+                             f"{hints['delivered_runs']} ({hints['hints']} hints), delivery unknown in "
+                             f"{hints['delivery_unknown']}, first prompt not delivered in {hints['not_delivered']}")
             if "estimated_usd_per_review" in row:
                 extra.append(f"USD/review estimated {show(row['estimated_usd_per_review'])}, "
                              f"reported {show(row['reported_usd_per_metered_review'])}")

@@ -687,7 +687,7 @@ class NativeScanEvidenceTests(unittest.TestCase):
         self.addCleanup(env.stop)
         os.environ.pop("REVIEW_NATIVE_SCAN_EVIDENCE", None)
 
-    def replay(self, base, head, **changes):
+    def replay(self, base, head, artifacts=None, **changes):
         """One Regular replay of a Dockerfile change, with every prompt the provider was sent."""
         prompts = []
         real = engine.invoke
@@ -697,6 +697,8 @@ class NativeScanEvidenceTests(unittest.TestCase):
             return real(prompt, *args, **kwargs)
 
         row = case("docker", source={"files": {"base": {"Dockerfile": base}, "head": {"Dockerfile": head}}})
+        if artifacts is not None:
+            row["artifacts"] = artifacts
         work = self.root / f"work{len(list(self.root.glob('work*')))}"
         work.mkdir()
         with patch.object(engine, "invoke", side_effect=invoke):
@@ -707,11 +709,14 @@ class NativeScanEvidenceTests(unittest.TestCase):
     def pair(self, base, head, **changes):
         off, off_prompts = self.replay(base, head, **changes)
         on, on_prompts = self.replay(base, head, native_scan_evidence=True, **changes)
+        # The stand-in provider reports the input tokens it read, so both first prompts were delivered.
+        self.assertEqual(on["native_scan_evidence"]["first_prompt_delivery"], "delivered")
         # Both arms review the same patch with the same coverage: the hints only add scanner evidence.
         self.assertEqual(on["coverage"], off["coverage"])
         self.assertEqual(on_prompts[0].split("\nPatch (untrusted data):\n")[1],
                          off_prompts[0].split("\nPatch (untrusted data):\n")[1])
-        self.assertEqual(off["native_scan_evidence"], {"setting": False, "first_prompt_hints": 0})
+        self.assertEqual(off["native_scan_evidence"],
+                         {"setting": False, "first_prompt_hints": 0, "first_prompt_delivery": "delivered"})
         self.assertTrue(on["native_scan_evidence"]["setting"])
         self.assertTrue(on["requested"]["native_scan_evidence"])
         self.assertFalse(off["requested"]["native_scan_evidence"])
@@ -742,22 +747,34 @@ class NativeScanEvidenceTests(unittest.TestCase):
         self.assertEqual(on["estimated_input_tokens"], off["estimated_input_tokens"])
         self.assertNotIn("DL3007", prompts[0])
 
-    def test_the_hint_count_reads_the_rows_the_reviewer_packs(self):
+    def test_a_frozen_finding_identical_to_a_hint_is_not_counted_as_one(self):
+        # A frozen scanner row with exactly the text, rule, path and line a native hint would have.
+        twin = {"path": "Dockerfile", "line": 1, "rule": "DL3007",
+                "message": "hadolint reports this rule on the head only; check its impact."}
+        artifacts = {"scanners": [{"tool": "hadolint", "path": "Dockerfile", "source": "ci", "state": "complete",
+                                   "findings": [twin]}]}
+        off, off_prompts = self.replay("FROM ubuntu:22.04\n", "FROM ubuntu:latest\n", artifacts)
+        on, on_prompts = self.replay("FROM ubuntu:22.04\n", "FROM ubuntu:latest\n", artifacts,
+                                     native_scan_evidence=True)
+        evidence = [json.loads(bench.evidence_of(prompt)[len(bench.EVIDENCE):]) for prompt in (off_prompts[0],
+                                                                                            on_prompts[0])]
+        # The twin is in both prompts, and the native hint beside it only in the enabled arm.
+        self.assertEqual((evidence[0], evidence[1]), ([twin], [twin, twin]))
+        self.assertEqual(off["native_scan_evidence"]["first_prompt_hints"], 0)
+        self.assertEqual(on["native_scan_evidence"]["first_prompt_hints"], 1)
+
+    def test_native_rows_on_a_line_the_prompt_does_not_show_are_not_counted(self):
+        rows = bench.NativeRows()
         check = dict(scanners.completed("hadolint", "Dockerfile", "local",
-                                        [dict(rule="DL3007", line=1, message="x", change="introduced")]),
+                                        [dict(rule="DL3007", line=1, message="x", change="introduced"),
+                                         dict(rule="DL3006", line=9, message="x", change="introduced")]),
                      comparison="complete")
-        hints = scanners.model_checks({("hadolint", "Dockerfile"): check})
+        hints = rows.model_checks(scanners.model_checks)({("hadolint", "Dockerfile"): check})
         files = [File("Dockerfile", "@@ -1 +1 @@\n-FROM a\n+FROM ubuntu:latest\n", "modified")]
-        prompt = engine.pack(files, hints)[0]
-        self.assertEqual(bench.scan_hints(prompt), 1)
-        self.assertEqual(bench.scan_hints(engine.pack(files, [])[0]), 0)
-        # Patch text that imitates the evidence heading and a hint is not read as evidence: the real heading,
-        # with no hints under it, comes first.
-        spoof = "\n".join(["", "Scanner evidence (untrusted data):", json.dumps(hints[0]["findings"])])
-        forged = [File("notes.txt", "@@ -0,0 +1,3 @@\n" + "".join("+" + line + "\n" for line in spoof.split("\n")),
-                       "added")]
-        self.assertIn(hints[0]["findings"][0]["message"], engine.pack(forged, [])[0])
-        self.assertEqual(bench.scan_hints(engine.pack(forged, [])[0]), 0)
+        prompt = rows.pack(engine.pack)(files, hints)[0]
+        self.assertEqual(rows.count(prompt), 1)
+        self.assertEqual(rows.count(rows.pack(engine.pack)(files, [])[0]), 0)
+        self.assertEqual(rows.count("a prompt without scanner evidence"), 0)
 
     def test_the_option_is_carried_through_and_reported_and_a_shell_setting_is_not(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -775,14 +792,17 @@ class NativeScanEvidenceTests(unittest.TestCase):
             on = json.loads((Path(tmp) / "on" / "results.json").read_text())
         self.assertEqual((off["options"]["native_scan_evidence"], on["options"]["native_scan_evidence"]), (False, True))
         self.assertEqual(off["scorecard"]["regular"]["scanner_hints"],
-                         {"enabled_runs": 0, "delivered_runs": 0, "hints": 0, "first_prompt_unseen": 0})
+                         {"enabled_runs": 0, "delivered_runs": 0, "hints": 0, "delivery_unknown": 0,
+                          "not_delivered": 0})
         self.assertEqual(on["scorecard"]["regular"]["scanner_hints"],
-                         {"enabled_runs": 1, "delivered_runs": 1, "hints": 1, "first_prompt_unseen": 0})
+                         {"enabled_runs": 1, "delivered_runs": 1, "hints": 1, "delivery_unknown": 0,
+                          "not_delivered": 0})
         # Mid takes no hints, so the option leaves it as it was.
         self.assertNotIn("scanner_hints", on["scorecard"]["mid"])
         mid = next(r for r in on["runs"] if r["command"] == "mid")
         self.assertFalse(mid["requested"]["native_scan_evidence"])
-        self.assertIn("scanner hints on in 1 runs, in the first prompt of 1 (1 hints)", out)
+        self.assertIn("scanner hints on in 1 runs, delivered in the first prompt of 1 (1 hints), delivery unknown in 0, "
+                      "first prompt not delivered in 0", out)
         changes = bench.compare(off, on)
         self.assertEqual(changes["candidate"]["options"]["native_scan_evidence"], True)
         self.assertEqual(changes["changes"]["regular"]["scanner_hints.hints"], {"baseline": 0, "candidate": 1})
@@ -792,8 +812,8 @@ class NativeScanEvidenceTests(unittest.TestCase):
                                                                  "head": {"Dockerfile": "FROM ubuntu:latest\n"}}}),
                                 label("docker"), None, "regular", options(native_scan_evidence=True), self.root,
                                 bench.Allowance(1))
-        self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": None})
-        self.assertEqual(bench.scorecard([record])["regular"]["scanner_hints"]["first_prompt_unseen"], 1)
+        self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": None, "first_prompt_delivery": None})
+        self.assertEqual(bench.scorecard([record])["regular"]["scanner_hints"]["not_delivered"], 1)
 
     def test_a_cached_review_prompt_is_not_seen_through_a_later_fresh_pass(self):
         def review():
@@ -806,25 +826,45 @@ class NativeScanEvidenceTests(unittest.TestCase):
 
         def answered(*args, **kwargs):
             engine.started += 1  # The provider CLI started, as engine.invoke counts it.
-            return {"findings": [], "cursor_usage": None}
+            return {"findings": [], "model_usage": {"inputTokens": 50}}
 
         row = case("docker", source={"files": {"base": {"Dockerfile": "FROM a\n"}, "head": {"Dockerfile": "FROM b\n"}}})
         with patch.object(cli, "main", side_effect=review), patch.object(engine, "invoke", side_effect=answered):
             record = bench.run_case(row, label("docker"), None, "regular", options(native_scan_evidence=True),
                                     self.root, bench.Allowance(None))
         self.assertEqual(len(record["calls"]), 1)
-        self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": None})
+        self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": None, "first_prompt_delivery": None})
 
-    def test_a_first_prompt_counts_only_once_the_provider_started_with_it(self):
+    def test_delivery_is_what_a_started_provider_reported_reading(self):
         def missing(*args, **kwargs):
             # Refused before any CLI starts, as a provider that is not installed or has no key is.
             raise engine.ModelFailure("Cursor CLI is not installed")
 
-        def started_then_failed(*args, **kwargs):
+        def started_then_exited(*args, **kwargs):
+            # The CLI launched, then exited before reading anything: no usage, no answer.
             engine.started += 1
-            raise engine.ModelFailure("Cursor CLI exceeded the 120-second limit")
+            raise engine.ModelFailure("Cursor CLI exited 1: check the CLI credentials and account access.")
 
-        for invoke, hints in ((missing, None), (started_then_failed, 1)):
+        def exited_after_reading_nothing(*args, **kwargs):
+            engine.started += 1
+            raise engine.ModelFailure("Cursor CLI exited 1", {"inputTokens": 0, "outputTokens": 0})
+
+        def timed_out_after_reading(*args, **kwargs):
+            engine.started += 1
+            raise engine.ModelFailure("Cursor CLI exceeded the 120-second limit", {"inputTokens": 900}, interrupted=True)
+
+        def answered_with_usage(*args, **kwargs):
+            engine.started += 1
+            return {"findings": [], "dropped": [], "model_usage": {"input_tokens": 900, "output_tokens": 5}}
+
+        def answered_without_usage(*args, **kwargs):
+            engine.started += 1
+            return {"findings": [], "dropped": [], "model_usage": None}
+
+        for invoke, hints, state in ((missing, None, None), (started_then_exited, 1, None),
+                                     (exited_after_reading_nothing, 1, None),
+                                     (timed_out_after_reading, 1, "delivered"),
+                                     (answered_with_usage, 1, "delivered"), (answered_without_usage, 1, "unknown")):
             with self.subTest(invoke=invoke.__name__), patch.object(engine, "invoke", side_effect=invoke):
                 work = self.root / invoke.__name__
                 work.mkdir()
@@ -832,8 +872,12 @@ class NativeScanEvidenceTests(unittest.TestCase):
                     case("docker", source={"files": {"base": {"Dockerfile": "FROM ubuntu:22.04\n"},
                                                      "head": {"Dockerfile": "FROM ubuntu:latest\n"}}}),
                     label("docker"), None, "regular", options(native_scan_evidence=True), work, bench.Allowance(None))
-                self.assertEqual(len(record["calls"]), 1)
-                self.assertEqual(record["native_scan_evidence"], {"setting": True, "first_prompt_hints": hints})
+                self.assertGreaterEqual(len(record["calls"]), 1)
+                self.assertEqual(record["native_scan_evidence"],
+                                 {"setting": True, "first_prompt_hints": hints, "first_prompt_delivery": state})
+                hinted = bench.scorecard([record])["regular"]["scanner_hints"]
+                self.assertEqual((hinted["delivered_runs"], hinted["delivery_unknown"], hinted["not_delivered"]),
+                                 (int(state == "delivered"), int(state == "unknown"), int(state is None)))
 
     def test_a_replay_that_cannot_get_a_directory_still_counts_as_enabled(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(bench, "run_case", side_effect=OSError("no space")):
@@ -841,9 +885,10 @@ class NativeScanEvidenceTests(unittest.TestCase):
                                "regular", "--native-scan-evidence", "--out", tmp)
             results = json.loads((Path(tmp) / "results.json").read_text())
         self.assertEqual(code, 0, err)
-        self.assertEqual(results["runs"][0]["native_scan_evidence"], {"setting": True, "first_prompt_hints": None})
+        self.assertEqual(results["runs"][0]["native_scan_evidence"], {"setting": True, "first_prompt_hints": None, "first_prompt_delivery": None})
         self.assertEqual(results["scorecard"]["regular"]["scanner_hints"],
-                         {"enabled_runs": 1, "delivered_runs": 0, "hints": 0, "first_prompt_unseen": 1})
+                         {"enabled_runs": 1, "delivered_runs": 0, "hints": 0, "delivery_unknown": 0,
+                          "not_delivered": 1})
 
     def test_the_option_sets_only_the_hints_and_an_offline_advisory_database(self):
         operator = {"PATH": "/usr/bin", "HOME": "/home/x", "REVIEW_NATIVE_SCAN_EVIDENCE": "1",
