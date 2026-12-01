@@ -25,7 +25,10 @@ MODULE = re.compile(r"[A-Za-z_]\w*(?:\.\w+)*")
 NAMES_PER_IMPORT = 3
 JS_WORDS = ("import", "export", "type", "typeof", "as", "const", "let", "var", "from", "require")
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
-IMPORT = re.compile(r'''(?:\bfrom\s*|^\s*import\s*|\brequire\(\s*)["'](\.{1,2}/[^"'\s\\]+)["']''')
+# from "./x" counts only in an import or export statement, or a multi-line import's closing line,
+# so a comment such as // copied from './utils' is not an import.
+IMPORT = re.compile(r'''(?:^\s*(?:import|export)\b[^"'\n]*?\bfrom\s*|^\s*\}\s*from\s*|^\s*import\s*|\brequire\(\s*)'''
+                    r'''["'](\.{1,2}/[^"'\s\\]+)["']''')
 GUARD = re.compile(r"^\s*(?:if\b|unless\b|assert(?:\b|[A-Z])|guard\b|require\s*\(|raise\b|throw\b)")
 # Only a route call: route("/x"), app.get("/x"), @Get("/x"). Case matters, and keys and assignments do not
 # count, so Path("/var/data"), open(path="/tmp/x") and a "path": "/var/log" setting are not routes.
@@ -172,7 +175,7 @@ def partial_import(path, text):
         names = match["names"].strip()
         return match["from"] if (names.startswith("(") and ")" not in names) or names.endswith("\\") else None
     if path.endswith(JS) and (match := IMPORT.search(text)):
-        prefix = text[:match.start()]
+        prefix = text[:match.start(1) - 1]
         return match[1] if "}" in prefix and "{" not in prefix else None
     return None
 
@@ -182,13 +185,13 @@ def import_signals(path, text):
         required = text[match.start():match.end()].startswith("require")
         if partial_import(path, text):
             return []
-        return [("import", path, match[1], hint) for hint in js_names(text[:match.start()], required)]
+        return [("import", path, match[1], hint) for hint in js_names(text[:match.start(1) - 1], required)]
     if path.endswith(".py") and (match := PY_IMPORT.search(text)):
         return [("import", path, module, hint) for module, hint in python_imports(match)]
     return []
 
 
-def signals(files, anchors):
+def signals(files, anchors, deadline=None):
     result = []
 
     def found(signal):
@@ -213,14 +216,18 @@ def signals(files, anchors):
             previous = hunk.target_start - 1  # Last head line seen, which a removed line follows.
             guard_at = None
             for line in hunk:
+                if deadline is not None and time.monotonic() >= deadline:
+                    return result
                 text = line.value[:1000]
                 batch = []
                 if line.target_line_no is not None:
                     previous = line.target_line_no
                 if python and line.is_removed and GUARD.search(text):
                     # Walk up the indentation: the first less-indented line that declares something encloses it.
+                    # A module-level guard has no enclosing function: no walk. Otherwise the walk is
+                    # bounded, so a large removed file cannot make it quadratic.
                     depth, owner = indent(text), None
-                    for earlier, removed in reversed(base_side):
+                    for earlier, removed in reversed(base_side[-400:] if depth else ()):
                         if structural(earlier) and indent(earlier) < depth:
                             depth = indent(earlier)
                             if name := declaration(earlier):
@@ -232,7 +239,8 @@ def signals(files, anchors):
                         # A removed declaration counts only if the hunk declares the same name again
                         # (a changed signature). A renamed function's callers are not looked up.
                         if not owner[1] or owner[0] in head_names:
-                            batch.append(("guard", file.path, owner[0], ""))
+                            # An indented def is a method: its callers name a receiver.
+                            batch.append(("guard", file.path, owner[0], "method" if owner[2] else ""))
                     elif depth:
                         # The enclosing declaration is above the hunk, unchanged: read it from the head
                         # blob. The hunk header is not used: Git takes it from the preimage.
@@ -260,10 +268,16 @@ def signals(files, anchors):
     return result
 
 
-def reference_pattern(kind, term):
+def reference_pattern(kind, term, source="", method=False):
     if kind == "route":
         return re.compile(r"(?<![\w/.-])" + re.escape(term) + r"(?![\w/.-])")
-    return re.compile(r"\b" + re.escape(term) + r"\s*\(")
+    if method:
+        return re.compile(r"\.\s*" + re.escape(term) + r"\s*\(")
+    # A module-level function is called bare or through its own module, so json.load( is not a call
+    # of a load() defined in config.py.
+    stem = posixpath.splitext(posixpath.basename(source))[0]
+    qualifier = r"(?:" + re.escape(stem) + r"\.)?" if stem.isidentifier() else ""
+    return re.compile(r"(?<![\w.])" + qualifier + re.escape(term) + r"\s*\(")
 
 
 def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=None, overlay=None, allowed=None):
@@ -314,7 +328,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             line = content[i-1]
             if structural(line) and indent(line) < depth:
                 if name := declaration(line):
-                    return name
+                    return name, indent(line)
                 depth = indent(line)
                 if not depth:
                     return None  # A module-level block, not a function.
@@ -339,12 +353,12 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         if ancestor and ancestor not in exact:
             yield ancestor
 
-    def related(kind, source, term):
+    def related(kind, source, term, method=False):
         is_route = kind == "route"
         words = IDENTIFIER.findall(term) if is_route else [term]
         if not words:
             return
-        needle = reference_pattern(kind, term)
+        needle = reference_pattern(kind, term, source, method)
 
         def eligible(path):
             # A Python function's callers are Python: a call of the same name in another language or a doc is not one.
@@ -370,17 +384,19 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     elif eligible(path) and number not in anchors.get(path, ()):
                         yield path, number
     try:
-        found_signals = signals(files, anchors)
+        found_signals = signals(files, anchors, deadline)
     except (ReviewError, UnicodeError, ValueError):
         return output
     for kind, path, term, hint in found_signals:
         if len(output) >= MAX_PACKETS or time.monotonic() >= deadline:
             break
         try:
+            method = hint == "method"
             if kind == "guard" and not term:
-                term = enclosing(path, hint)
-                if not term:
+                owner = enclosing(path, hint)
+                if not owner:
                     continue
+                term, method = owner[0], owner[1] > 0
             if kind == "import":
                 # Each group is resolved separately. A group naming more than one file is ambiguous.
                 resolved = []
@@ -388,20 +404,22 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     found = entries(tuple(group))
                     if len(found) == 1:
                         target, oid = next(iter(found.items()))
-                        if content := lines(oid):
-                            # A group naming the imported module binds the module itself: show its first line.
-                            number = None if names_module else defining_line(content, hint, path.endswith(JS))
-                            resolved.append((target, content, number, names_module))
-                # A package that binds the name while a submodule of that name exists is ambiguous:
-                # importing the submodule anywhere rebinds the attribute. Show neither.
+                        content = lines(oid)  # Kept even when empty: an empty file still exists.
+                        # A group naming the imported module binds the module itself: show its first line.
+                        number = None if names_module or not content else defining_line(content, hint, path.endswith(JS))
+                        resolved.append((target, content, number, names_module))
+                # A submodule of that name beside the parent is ambiguous when the parent is a module
+                # file (pkg.py is what loads, not the pkg/ directory) or mentions the name at all
+                # (even a conditional binding or a re-export can rebind it). Show neither.
                 if (len(resolved) > 1 and resolved[0][3] and not path.endswith(JS)
-                        and any(not item[3] and any(re.search(r"\b" + re.escape(hint) + r"\b", line) for line in item[1])
+                        and any(not item[3] and (not item[0].endswith("__init__.py") or any(
+                            re.search(r"\b" + re.escape(hint) + r"\b", line) for line in item[1]))
                                 for item in resolved[1:])):
-                    continue  # Any mention, even a conditional binding or a re-export, can rebind it.
+                    continue
                 # Without a definition, only the imported module itself is worth its first line.
                 choice = (next((item for item in reversed(resolved) if item[2]), None)
                           or next((item for item in resolved if item[3]), None))
-                if choice:
+                if choice and choice[1]:
                     target, content, number, _ = choice
                     number = number or 1
                     if number not in anchors.get(target, ()):  # The prompt already shows that line.
@@ -431,8 +449,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             else:
                 # Prefer current changed-source hits, then a warmed exact head/base.
                 # Stale offsets must still match the actual head before being shown.
-                pattern = reference_pattern(kind, term)
-                for count, (target, number) in enumerate(related(kind, path, term)):
+                pattern = reference_pattern(kind, term, path, method)
+                for count, (target, number) in enumerate(related(kind, path, term, method)):
                     if count >= MAX_CANDIDATES:
                         break
                     oid = entries((target,)).get(target)

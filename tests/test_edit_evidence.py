@@ -486,6 +486,51 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"services/billing/app.py": "from utils import charge\n"})
         self.assertEqual(self.evidence(base, head), [])
 
+    def test_removed_module_level_assertions_take_linear_work(self):
+        size = 3000
+        base = self.commit({"gen.py": "".join(f"assert table[{i}] == {i}\n" for i in range(size)), "keep.py": "pass\n"})
+        head = self.commit({"gen.py": "pass\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "structural", wraps=edit_evidence.structural) as checked:
+            found = edit_evidence.signals(files, anchors)
+        self.assertLess(checked.call_count, size)
+        self.assertNotIn("guard", [signal[0] for signal in found])
+        self.assertEqual(edit_evidence.signals(files, anchors, deadline=0), [])
+
+    def test_submodule_beside_a_module_file_of_the_parent_name_is_ambiguous(self):
+        base = self.commit({"app.py": "pass\n", "pkg.py": "VALUE = 1\n", "pkg/helper.py": "def helper(): pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_empty_submodule_still_makes_a_package_binding_ambiguous(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "def helper(): pass\n", "pkg/helper.py": ""})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_function_callers_are_bare_or_through_its_module(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "a.py": "data = json.load(handle)\n", "b.py": "cfg = config.load(name)\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n"})
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("a.py", 1, "reference"), ("b.py", 1, "reference")]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            evidence = self.evidence(base, head)
+        self.assertIn("Possible caller b.py:1: cfg = config.load(name)", evidence)
+        self.assertNotIn("a.py", str(evidence))
+        pattern = edit_evidence.reference_pattern("guard", "load", "config.py")
+        self.assertTrue(pattern.search("load(x)"))
+        self.assertFalse(pattern.search("json.load(x)"))
+        self.assertTrue(edit_evidence.reference_pattern("guard", "load", "config.py", True).search("self.load(x)"))
+
+    def test_from_in_a_javascript_comment_is_not_an_import(self):
+        base = self.commit({"app.ts": "export {};\n", "utils.ts": "export default function copy() {}\n"})
+        head = self.commit({"app.ts": "// copied from './utils'\nlog(\"loaded from './utils'\");\n"})
+        self.assertEqual(self.evidence(base, head), [])
+        self.assertEqual(edit_evidence.import_signals("a.ts", 'export * from "./x";'), [("import", "a.ts", "./x", "")])
+        self.assertEqual(edit_evidence.import_signals("a.ts", 'const { a } = require("./x");'), [("import", "a.ts", "./x", "a")])
+
 
 if __name__ == "__main__":
     unittest.main()
