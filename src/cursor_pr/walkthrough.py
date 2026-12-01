@@ -18,10 +18,8 @@ import json
 import os
 from pathlib import Path
 import re
-import subprocess
 import sys
 import tempfile
-import time
 import tokenize
 
 from . import visual
@@ -38,8 +36,10 @@ FOLDED = visual.COUNTED_ONLY
 RANGES, AFTER = 4, 3
 # The JSON report keeps this many of the files a step follows, and their count.
 KEPT_AFTER = 20
-# The largest file read whole to tell its strings from its code, and the time all such reads may take.
-MAX_READ, READ_SECONDS = 200_000, 3
+# Python files are read whole to tell their strings from their code. A git read taking READ_TIMEOUT seconds
+# leaves the walkthrough out.
+# Each file read whole is at most MAX_READ bytes, and all files of one side at most READ_TOTAL.
+MAX_READ, READ_TOTAL, READ_TIMEOUT = 200_000, 4_000_000, 30
 # Over this many files to order, no walkthrough is made: a list that long is no reading order, and the
 # pairwise use check must stay cheap before the review's model call.
 MAX_FILES = 400
@@ -157,83 +157,104 @@ def string_lines(text, shown):
            for number, value in shown.items()):
         return None
     inside, opened = [False] * len(lines), []
-    starts, ends = getattr(tokenize, "FSTRING_START", None), getattr(tokenize, "FSTRING_END", None)
     try:
         for token in tokenize.generate_tokens(io.StringIO(text).readline):
-            if token.type == starts:
+            name = tokenize.tok_name.get(token.type, "")
+            # f-strings (3.12) and t-strings (3.14) come as a start, middles and an end; others whole.
+            if name.endswith("STRING_START"):
                 opened.append(token.start[0])
                 continue
             if token.type == tokenize.STRING:
                 first = token.start[0]
-            elif token.type == ends and opened:
+            elif name.endswith("STRING_END") and opened:
                 first = opened.pop()
             else:
                 continue
             for row in range(first + 1, min(token.end[0], len(lines)) + 1):
                 inside[row - 1] = True
-    except (tokenize.TokenError, SyntaxError):
+    except Exception:  # Untrusted text: whatever the tokenizer makes of it, the hunks are read on their own.
         return None
     return inside
 
 
-def file_strings(f, read):
-    """`atoms`' `strings` for one Python file: each side whose whole text `read` returns and matches."""
-    if read is None or not python(f.path):
-        return None
+def file_strings(f, hunks, whole):
+    """`atoms`' `strings` for one Python file, from the whole texts read for each of its sides."""
     out = {}
-    for side, number in (("head", "target_line_no"), ("base", "source_line_no")):
-        changed = "is_added" if side == "head" else "is_removed"
-        shown = {getattr(line, number): line.value.rstrip("\n")
-                 for hunk in parsed(f) for line in hunk if getattr(line, changed) or line.is_context}
-        if not any(getattr(line, changed) for hunk in parsed(f) for line in hunk):
-            continue
-        try:
-            text = read(side, f)
-        except Exception:  # Optional: the hunk is then read on its own.
-            text = None
+    for side, number, changed, path in (("head", "target_line_no", "is_added", f.path),
+                                        ("base", "source_line_no", "is_removed", f.previous or f.path)):
+        text = whole.get(side, {}).get(path)
         if text is not None:
+            shown = {getattr(line, number): line.value.rstrip("\n")
+                     for hunk in hunks for line in hunk if getattr(line, changed) or line.is_context}
             out[side] = string_lines(text, shown)
     return out
 
 
-def reader(checkout, head, base, base_roots=()):
-    """`plan`'s `read`: a changed file's whole text from pinned commits in local checkouts, or None.
+def wanted(files):
+    """The paths of the Python files to order that `read` is asked for, per side, in the files' order."""
+    out = {"head": [], "base": []}
+    for f in files:
+        if f.absent or not f.patch or not python(f.path):
+            continue
+        lines = [line for hunk in parsed(f) for line in hunk]
+        if any(line.is_added for line in lines):
+            out["head"].append(f.path)
+        if any(line.is_removed for line in lines):
+            out["base"].append(f.previous or f.path)
+    return out
 
-    The head comes from the review's checkout, the base from the first of `base_roots` and the checkout
-    that has it. Only regular blobs up to MAX_READ are read, without fetching, within READ_SECONDS for all.
+
+def reader(checkout, head, base, base_roots=()):
+    """`plan`'s `read`: whole Python files from pinned commits in local checkouts.
+
+    `read(side, paths)` returns `{path: text}` for the paths it could read: the head from the review's
+    checkout, the base from `base_roots` and then the checkout. Only blobs up to MAX_READ are read, and
+    for each side no more than READ_TOTAL bytes in all, taken in the order asked, so the same change
+    always gets the same files. Each side is two git processes, without fetching; a git command that
+    times out raises, and the walkthrough is then left out rather than made from fewer files.
     """
-    deadline = []  # Set at the first read: a review that makes no walkthrough reads nothing.
     env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
 
-    def git(root, *args):
-        deadline[:] = deadline or [time.monotonic() + READ_SECONDS]
-        remaining = deadline[0] - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        return run(["git", "--literal-pathspecs", "-C", str(root), *args], timeout=remaining, env=env)
+    def git(root, data, *args):
+        return run(["git", "-C", str(root), "cat-file", *args], data=data, timeout=READ_TIMEOUT, env=env)
 
-    def blob(root, commit, path):
-        entry = git(root, "ls-tree", "-l", "-z", commit, "--", path).split(b"\0")[0]
-        if not entry:
-            return None
-        mode, kind, oid, size = entry.split(b"\t", 1)[0].split()
-        if mode not in (b"100644", b"100755") or kind != b"blob" or int(size) > MAX_READ:
-            return None
-        data = git(root, "cat-file", "blob", oid.decode("ascii"))
-        return None if b"\0" in data else data.decode("utf8")
-
-    def read(side, f):
-        commit, path = (head, f.path) if side == "head" else (base, f.previous or f.path)
-        if not checkout or not valid_sha(commit):
-            return None
-        for root in ((checkout,) if side == "head" else (*base_roots, checkout)):
+    def read(side, paths):
+        commit = head if side == "head" else base
+        roots = [root for root in ((checkout,) if side == "head" else (*base_roots, checkout)) if root]
+        paths = [path for path in dict.fromkeys(paths) if "\n" not in path and "\0" not in path]
+        out, used = {}, 0
+        if not valid_sha(commit) or not paths:
+            return out
+        for root in dict.fromkeys(str(root) for root in roots):
             try:
-                text = blob(root, commit, path)
-            except (ReviewError, UnicodeDecodeError, ValueError, OSError, subprocess.SubprocessError):
-                continue
-            if text is not None:
-                return text
-        return None
+                found = git(root, "".join(f"{commit}:{path}\n" for path in paths).encode(),
+                            "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
+            except (ReviewError, OSError, UnicodeDecodeError):
+                continue  # Not a repository, or no such commit here: the next root may have it.
+            chosen, left = {}, []
+            for path, row in zip(paths, found):
+                parts = row.split()
+                if len(parts) != 3 or parts[1] != "blob":
+                    left.append(path)  # Missing here: perhaps in the next root.
+                elif int(parts[2]) <= MAX_READ and used + int(parts[2]) <= READ_TOTAL:
+                    chosen[path], used = parts[0], used + int(parts[2])
+            if chosen:
+                data = git(root, "".join(f"{oid}\n" for oid in chosen.values()).encode(), "--batch")
+                position = 0
+                for path, oid in chosen.items():
+                    header_end = data.index(b"\n", position)
+                    size = int(data[position:header_end].split()[2])
+                    blob = data[header_end + 1:header_end + 1 + size]
+                    position = header_end + 1 + size + 1
+                    if b"\0" not in blob:
+                        try:
+                            out[path] = blob.decode("utf8")
+                        except UnicodeDecodeError:
+                            pass
+            paths = left
+            if not paths:
+                break
+        return out
 
     return read
 
@@ -335,9 +356,11 @@ def symbols(lines):
 def plan(files, head="", base="", read=None):
     """The deterministic walkthrough of a change: steps in reading order, and its line accounting.
 
-    `read(side, file)` returns the whole text of a changed file at the head (`"head"`) or the base
-    (`"base"`), or None; it is asked only for Python files, to tell strings from code."""
+    `read(side, paths)` returns `{path: text}` for changed Python files read whole at the head (`"head"`)
+    or the base (`"base"`), to tell their strings from their code; a file it does not return is read from
+    its hunks alone. It is asked once per side, so the plan depends on the patch and those files only."""
     steps, folded, unavailable, unchanged, texts, shown, definers = [], [], [], [], {}, {}, {}
+    whole = {side: read(side, paths) if read and paths else {} for side, paths in wanted(files).items()}
     for f in files:
         kind = visual.category(f.path, f.patch, f.status)
         if f.absent:
@@ -348,7 +371,7 @@ def plan(files, head="", base="", read=None):
             # Sent with no changed line: a rename, a mode change or an empty file.
             unchanged.append({"path": f.path, "previous": f.previous or "", "status": f.status})
             continue
-        pieces = atoms(f, file_strings(f, read))
+        pieces = atoms(f, file_strings(f, list(parsed(f)), whole))
         row = {"path": f.path, "kind": kind, "deleted": visual.gone(f.status), "previous": f.previous or "",
                "added": sum(atom["added"] for atom in pieces), "removed": sum(atom["removed"] for atom in pieces),
                "hunks": [{key: atom[key] for key in ("id", "head", "near", "added", "removed")} for atom in pieces]}

@@ -35,11 +35,10 @@ def added_patch(lines):
 
 
 def whole(head, base=None):
-    """A `plan` reader over whole files given as lists of lines; None for a file it does not hold."""
-    def read(side, f):
-        files, path = (head, f.path) if side == "head" else (base or {}, f.previous or f.path)
-        lines = files.get(path)
-        return None if lines is None else "\n".join(lines) + "\n"
+    """A `plan` reader over whole files given as lists of lines; it leaves out a file it does not hold."""
+    def read(side, paths):
+        files = head if side == "head" else base or {}
+        return {path: "\n".join(files[path]) + "\n" for path in paths if path in files}
     return read
 
 
@@ -433,6 +432,10 @@ class PlanTests(unittest.TestCase):
         self.assertIsNone(lines("x = 1\n", {2: "y = 2"}))
         self.assertIsNone(lines('x = """never closed\n', {}))
         self.assertIsNone(lines("if x:\n    a = 1\n  b = 2\n", {}))
+        # A lone carriage return inside a line moves no tokenizer row: the flags stay on their lines.
+        self.assertEqual(lines('x = 1  # a\rb\ny = """\nclass A:\n"""\n', {}), [False, False, True, True])
+        # Template strings (3.14) and f-strings come in parts; the lines between them are inside.
+        self.assertEqual(lines('y = f"""\n{x}\nclass A:\n"""\nclass B:\n', {}), [False, True, True, True, False])
 
     def test_a_file_that_differs_from_the_patch_or_is_not_python_is_read_from_the_hunk(self):
         body = ["def render(", "    order,", "):", '    """', "    class Invoice:", '    """']
@@ -444,12 +447,13 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(walkthrough.plan([f, user], HEAD, "", stale)["steps"][-1]["after"], ["app/format.py"])
         calls = []
         walkthrough.plan([File("app/a.ts", added_patch(["export class Ledger {}"]), "added")], HEAD, "",
-                         lambda side, f: calls.append(f.path))
+                         lambda side, paths: calls.append(paths) or {})
         self.assertEqual(calls, [])
-
-        def broken(side, f):
-            raise OSError("gone")
-        self.assertEqual(walkthrough.plan([f, user], HEAD, "", broken)["steps"][-1]["after"], ["app/format.py"])
+        # A reader that fails leaves no walkthrough rather than one read from fewer files.
+        def broken(side, paths):
+            raise subprocess.TimeoutExpired("git", 30)
+        with self.assertRaises(subprocess.TimeoutExpired):
+            walkthrough.plan([f, user], HEAD, "", broken)
 
     def test_removed_lines_are_read_against_the_base_file(self):
         base = ['"""Notes.', "def demo(", "    x,", "):", '"""', "class Gone:", "    pass"]
@@ -482,18 +486,26 @@ class PlanTests(unittest.TestCase):
             git("commit", "-qm", "head")
             head = git("rev-parse", "HEAD")
             read = walkthrough.reader(tmp, head, base)
-            self.assertEqual(read("head", File("a.py", "", "modified")), "x = 2\n")
-            self.assertEqual(read("base", File("a.py", "", "modified")), "x = 1\n")
-            self.assertEqual(read("base", File("b.py", "", "renamed", previous="a.py")), "x = 1\n")
-            for missing in ("big.py", "bin.py", "none.py"):
-                self.assertIsNone(read("head", File(missing, "", "added")))
-            # A base missing from the first root is read from the checkout.
-            self.assertEqual(walkthrough.reader(tmp, head, base, (Path(tmp) / "nowhere",))("base", File("a.py", "", "modified")),
-                             "x = 1\n")
-            self.assertIsNone(walkthrough.reader(tmp, "not-a-sha", base)("head", File("a.py", "", "modified")))
-            self.assertIsNone(walkthrough.reader(None, head, base)("head", File("a.py", "", "modified")))
-            with patch.object(walkthrough, "READ_SECONDS", 0):
-                self.assertIsNone(walkthrough.reader(tmp, head, base)("head", File("a.py", "", "modified")))
+            self.assertEqual(read("head", ["a.py", "big.py", "bin.py", "none.py", "a.py"]), {"a.py": "x = 2\n"})
+            self.assertEqual(read("base", ["a.py", "none.py"]), {"a.py": "x = 1\n"})
+            # A base missing from the first root, or a root that is no repository, is read from the checkout.
+            for roots in ((Path(tmp) / "nowhere",), (None,)):
+                self.assertEqual(walkthrough.reader(tmp, head, base, roots)("base", ["a.py"]), {"a.py": "x = 1\n"})
+            self.assertEqual(walkthrough.reader(tmp, "not-a-sha", base)("head", ["a.py"]), {})
+            self.assertEqual(walkthrough.reader(None, head, base)("head", ["a.py"]), {})
+            # The files of one side share one byte budget, taken in the order asked.
+            Path(tmp, "c.py").write_text("y = 3\n")
+            git("add", ".")
+            git("commit", "-qm", "more")
+            head = git("rev-parse", "HEAD")
+            with patch.object(walkthrough, "READ_TOTAL", 7):
+                read = walkthrough.reader(tmp, head, base)
+                self.assertEqual(read("head", ["c.py", "a.py"]), {"c.py": "y = 3\n"})
+                self.assertEqual(read("head", ["a.py", "c.py"]), {"a.py": "x = 2\n"})
+            # A git read that times out is not taken for a missing file.
+            with patch.object(walkthrough, "run", side_effect=subprocess.TimeoutExpired("git", 30)), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                walkthrough.reader(tmp, head, base)("head", ["a.py"])
 
     def test_a_walkthrough_that_misplaces_a_line_is_refused(self):
         with patch.object(walkthrough, "atoms", side_effect=lambda f, strings=None: ATOMS(f) * 2), \
@@ -787,15 +799,15 @@ class RequestTests(unittest.TestCase):
 
         def reader(*args):
             made.append(args)
-            return lambda side, f: asked.append((side, f.path))
+            return lambda side, paths: asked.append((side, paths)) or {}
         with patch.object(walkthrough, "reader", side_effect=reader):
             result, _, _, _ = self.review("always")
         self.assertIn("walkthrough", result)
         self.assertEqual([(Path(args[0]).resolve(), args[1]) for args in made], [(self.tmp.resolve(), HEAD)])
         # Only the Python files to order are read, each side that has changed lines.
-        self.assertEqual(sorted(asked), [("base", "src/app/api.py"), ("base", "src/app/old.py"),
-                                         ("head", "src/app/api.py"), ("head", "src/app/store.py"),
-                                         ("head", "tests/test_store.py")])
+        self.assertEqual(sorted((side, sorted(paths)) for side, paths in asked),
+                         [("base", ["src/app/api.py", "src/app/old.py"]),
+                          ("head", ["src/app/api.py", "src/app/store.py", "tests/test_store.py"])])
 
     def test_a_routine_first_review_in_auto_mode_ends_the_offer(self):
         result, _, posts, _ = self.review("auto", HEAD, [STORE])
