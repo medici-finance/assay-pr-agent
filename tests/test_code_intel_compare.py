@@ -69,6 +69,12 @@ class CallTests(unittest.TestCase):
         # `from m import helper as h`: SCIP reports h(1) as a reference to helper itself.
         self.assertTrue(compare.is_call(None, "h", self.ref("a.py", 8, 12)))
 
+    def test_a_name_with_a_combining_mark_or_joiner(self):
+        compare._lines[("h", "m.js")] = ["function k() {", "  return cafe\u0301(1) + a\u200db(2);", "}"]
+        line = compare._lines[("h", "m.js")][1]
+        for name in ("cafe\u0301", "a\u200db"):
+            self.assertTrue(compare.is_call(None, "h", self.ref("m.js", 2, line.index(name) + 1)), name)
+
     def test_a_name_that_starts_with_a_non_ascii_letter(self):
         compare._lines[("h", "u.py")] = ["def k():", "    return \u00e9tat(1)"]
         self.assertTrue(compare.is_call(None, "h", self.ref("u.py", 2, 12)))
@@ -137,6 +143,13 @@ class GuardLineTests(unittest.TestCase):
         lines = ["@overload", "def g(x: int) -> int: ...", "@overload", "def g(x: str) -> str: ...",
                  "def g(x):", "    return x"]
         self.assertEqual(compare.module_function_line(lines, "g"), 5)
+
+    def test_a_def_inside_a_later_string_is_not_the_function(self):
+        lines = ["def helper(x):", "    return x", "", 'EXAMPLE = """', "def helper(x):", "    pass", '"""']
+        self.assertEqual(compare.module_function_line(lines, "helper"), 1)
+
+    def test_a_file_that_does_not_parse_is_not_asked(self):
+        self.assertIsNone(compare.module_function_line(["def helper(x:", "    return x"], "helper"))
 
 
 class MergeTests(unittest.TestCase):

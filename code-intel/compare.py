@@ -21,6 +21,7 @@ The code-intel binary runs locally (`code-intel index` / `code-intel query`) wit
 CODE_INTEL_* environment names; no HTTP and no cluster.
 """
 import argparse
+import ast
 import json
 import keyword
 from pathlib import Path
@@ -28,6 +29,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from unittest import mock
 
 from cursor_pr import edit_evidence, engine, repo_index, source
@@ -159,7 +161,15 @@ def is_call(checkout, head, result):
         return False
     text = lines[result["line"] - 1]
     at = char_index(result["path"], text, result.get("column", 0))
-    return at is not None and re.match(r"(?:[^\W\d]|\$)[\w$]*\s*\(", text[at:]) is not None
+    if at is None or not re.match(r"[^\W\d]|\$", text[at:at + 1]):
+        return False
+    # Continued by word characters, $, combining marks (\w leaves out Unicode category M*, which
+    # JavaScript and Java allow) and the zero-width joiners: not each language's full rules.
+    end = at + 1
+    while end < len(text) and (text[end] in "$\u200c\u200d" or re.match(r"\w", text[end])
+                               or unicodedata.category(text[end]).startswith("M")):
+        end += 1
+    return re.match(r"\s*\(", text[end:]) is not None
 
 
 # A function declaration at the start of a line: the line rule edit_evidence used for callables
@@ -182,12 +192,20 @@ def declared(path, line):
 
 
 def module_function_line(lines, name):
-    """Line of the module-level Python function name: the only kind edit_evidence names in a
-    guard signal (a method or nested function of that name is not it). The last such def: the
-    signal is only given for a name with one module-level def apart from typing.overload stubs,
-    and those come before the implementation."""
-    pattern = re.compile(r"(?:async\s+)?def\s+" + re.escape(name) + r"\s*\(")
-    return max((n for n, text in enumerate(lines, 1) if pattern.match(text)), default=None)
+    """Line of the def of the module-level Python function name, read as edit_evidence reads it:
+    the only kind it names in a guard signal, and only when it has one such def apart from
+    typing.overload stubs. None when the file does not parse or has no such def."""
+    try:
+        tree = ast.parse("\n".join(lines))
+    except (SyntaxError, ValueError):
+        return None
+
+    def stub(node):
+        return any((d.attr if isinstance(d, ast.Attribute) else getattr(d, "id", None)) == "overload"
+                   for d in node.decorator_list)
+    found = [node.lineno for node in tree.body
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name and not stub(node)]
+    return found[-1] if found else None
 
 
 def function_around(lines, number, path=""):
