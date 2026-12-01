@@ -470,8 +470,9 @@ def delete_dead_postings(db, blob):
     caller looked, and then its postings are live and must stay."""
     if not db.execute("SELECT 1 FROM dead_blobs WHERE lang=? AND oid=?", blob).fetchone():
         return
-    if db.execute("SELECT 1 FROM blobs WHERE lang=? AND oid=?", blob).fetchone() or \
-            db.execute("SELECT 1 FROM files WHERE lang=? AND oid=?", blob).fetchone():
+    # Republished: a build writes the `blobs` row (with every posting) in the same transaction
+    # as the `files` rows that use it, and only after this marker is gone.
+    if db.execute("SELECT 1 FROM blobs WHERE lang=? AND oid=?", blob).fetchone():
         db.execute("DELETE FROM dead_blobs WHERE lang=? AND oid=?", blob)  # in use again: not dead
         return
     gone = db.execute("""DELETE FROM postings WHERE (lang, oid, term, line, kind) IN

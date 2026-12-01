@@ -1253,6 +1253,33 @@ class RepositoryIndexTest(unittest.TestCase):
         with patch.object(index, "inventory", slow_inventory), patch.object(index.sqlite3, "connect", traced), \
                 patch.object(index.time, "monotonic", lambda: now + clock[0]):
             index.build(self.repo, "HEAD", self.cache, deadline=now + 1000)
-        begin = statements.index("BEGIN IMMEDIATE")
+        # The publication's transaction: the last BEGIN IMMEDIATE before its files are written.
+        first_insert = next(n for n, sql in enumerate(statements) if sql.startswith("INSERT INTO files"))
+        begin = max(n for n, sql in enumerate(statements[:first_insert]) if sql == "BEGIN IMMEDIATE")
         waits = [int(s.split("=")[1]) for s in statements[:begin] if s.startswith("PRAGMA busy_timeout")]
         self.assertEqual(waits[-1], 400_000)  # 1000 s less the 600 s spent, not the wait set at connect
+
+    def test_a_build_racing_another_revival_still_publishes_the_blob_once(self):
+        oid = self.retire_with_postings("def payable(): pass\n")
+        head = self.commit(**{"b.py": "x = 1\n"})
+        real = index.release_batch
+        calls = []
+
+        def racing(db, deadline):
+            if not calls:  # revive has read the marker; another build republishes before this one locks
+                other = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("DELETE FROM dead_blobs")
+                other.execute("DELETE FROM postings")
+                other.execute("INSERT INTO blobs VALUES('python', ?, 1)", (oid,))
+                other.execute("INSERT INTO postings VALUES('python', ?, 'payable', 1, 'definition')", (oid,))
+                other.execute("COMMIT")
+                other.close()
+            calls.append(1)
+            return real(db, deadline)
+
+        with patch.object(index, "release_batch", racing):
+            self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["payable"]), [("a.py", 1, "definition")])
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM postings WHERE term='payable'").fetchone()[0], 1)
