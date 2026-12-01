@@ -191,6 +191,36 @@ class SummaryScannerTests(unittest.TestCase):
                 self.assertEqual(checks["zizmor",WORKFLOW]["findings"][0]["line"], 6)
                 self.assertEqual(checks["osv-scanner",LOCK]["findings"][0]["message"], "fixturelib 1.0.0")
 
+    def test_ci_report_path_outside_checkout_keeps_the_mapped_paths(self):
+        url = self.urls[0]
+        prefix = "/home/runner/work/repo/repo/"
+        vuln = [{"package":{"name":"fixturelib","version":"1.0.0"}, "vulnerabilities":[{"id":"OSV-FIXTURE-1"}]}]
+        report = {"results":[{"source":{"path":prefix + LOCK}, "packages":vuln},
+                             {"source":{"path":"/home/runner/.cache/pre-commit/x/requirements.txt"}, "packages":[]}]}
+        wanted = {("osv-scanner", LOCK), ("osv-scanner", "other/package-lock.json")}
+        fetch = lambda *a, **k: (json.dumps(report), True)
+        all_paths = {"osv-scanner": {"all_paths": True}}
+        with patch.object(scanners, "fetch_report", side_effect=fetch):
+            got = scanners.ci_results(url, self.head, self.root, wanted, {})
+            self.assertEqual(set(got), {("osv-scanner", LOCK)})
+            self.assertEqual(got["osv-scanner", LOCK]["findings"][0]["rule"], "OSV-FIXTURE-1")
+            # A path outside the checkout may be a changed file under another root: the report
+            # covers only the paths it lists.
+            self.assertEqual(set(scanners.ci_results(url, self.head, self.root, wanted, all_paths)),
+                             {("osv-scanner", LOCK)})
+            mapped = report["results"].pop(0)
+            self.assertFalse(scanners.ci_results(url, self.head, self.root, wanted, all_paths))
+            report["results"].insert(0, mapped)
+            # Findings at an unmappable path might belong to a changed file under another root: only
+            # listed paths with findings of their own are reused, as from a failed producer.
+            report["results"][1]["packages"] = vuln
+            got = scanners.ci_results(url, self.head, self.root, wanted, all_paths)
+            self.assertEqual(set(got), {("osv-scanner", LOCK)})
+            report["results"].append({"source":{"path":prefix + "other/package-lock.json"}, "packages":[]})
+            for settings in ({}, all_paths):
+                got = scanners.ci_results(url, self.head, self.root, wanted, settings)
+                self.assertEqual(set(got), {("osv-scanner", LOCK)})
+
     def test_review_mixed_sources_without_changing_prompt_or_cache(self):
         calls, posts = [], []
         def invoke(prompt, model, anchors):
