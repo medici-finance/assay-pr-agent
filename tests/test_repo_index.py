@@ -55,6 +55,20 @@ class RepositoryIndexTest(unittest.TestCase):
         with sqlite3.connect(self.cache/index.DATABASE) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM blobs").fetchone()[0], 3)
 
+    def test_indexed_ancestor_stays_on_this_repository_and_history(self):
+        base = self.commit(**{"app.py": "def execute(): pass"})
+        index.build(self.repo, base, self.cache)
+        self.git("checkout", "-qb", "side")
+        side = self.commit(**{"other.py": "def other(): pass"})
+        index.build(self.repo, side, self.cache)
+        self.git("checkout", "-q", "--detach", base)
+        head = self.commit(**{"config.yml": "action: execute"})
+        self.assertEqual(index.indexed_ancestor(self.cache, self.repo, head), base)
+        self.assertEqual(index.indexed_ancestor(self.cache, self.repo, side), side)
+        clone = self.repo.parent / "other_checkout"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(clone)], check=True, stderr=subprocess.DEVNULL)
+        self.assertIsNone(index.indexed_ancestor(self.cache, clone, head))
+
     def test_reads_git_objects_and_rollback(self):
         (self.repo/"linked.yaml").symlink_to(self.repo/"a.py")
         old = self.commit(**{"a.py": "def saved(): pass"})

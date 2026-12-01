@@ -76,14 +76,25 @@ def postings(language, data):
     return result
 
 
-def resolve(repo, revision):
+def local_git(repo):
     args = ["git", "--no-replace-objects", "-C", str(repo)]
     env = child_env() | {"GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0"}
+    return args, env
+
+
+def repository_key(args, env):
+    # git-sync replaces the current worktree path; its common Git directory is stable.
+    common = subprocess.run([*args, "rev-parse", "--path-format=absolute", "--git-common-dir"],
+                            env=env, capture_output=True, check=True, timeout=1).stdout
+    return str(Path(common.decode().rstrip("\n")).resolve())
+
+
+def resolve(args, env, revision):
     commit = subprocess.run([*args, "rev-parse", "--verify", "--end-of-options", revision + "^{commit}"],
                             env=env, capture_output=True, check=True, timeout=30).stdout.decode().strip()
     if not valid_sha(commit):
         raise ReviewError("Git returned an invalid commit")
-    return commit, args, env
+    return commit
 
 
 def inventory(commit, args, env):
@@ -176,8 +187,9 @@ def index_blobs(db, objects, args, env):
 
 def build(repo, revision, cache_dir):
     """Publish a whole snapshot transactionally. Keep the two latest revisions per checkout."""
-    checkout = str(Path(repo).absolute())
-    commit, args, env = resolve(Path(repo).resolve(strict=True), revision)
+    args, env = local_git(Path(repo).resolve(strict=True))
+    checkout = repository_key(args, env)
+    commit = resolve(args, env, revision)
     path = Path(cache_dir) / DATABASE
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with closing(sqlite3.connect(path, timeout=60)) as db, db:
@@ -198,6 +210,31 @@ def build(repo, revision, cache_dir):
             db.execute("DELETE FROM blobs WHERE NOT EXISTS (SELECT 1 FROM files WHERE files.lang=blobs.lang AND files.oid=blobs.oid)")
             db.execute("DELETE FROM postings WHERE NOT EXISTS (SELECT 1 FROM blobs WHERE blobs.lang=postings.lang AND blobs.oid=postings.oid)")
     return commit, file_count, parsed
+
+
+def indexed_ancestor(cache_dir, checkout, revision):
+    """Nearest indexed commit on this checkout's first-parent chain (up to 512 commits)."""
+    if not valid_sha(revision):
+        return None
+    path = Path(cache_dir) / DATABASE
+    if not path.is_file():
+        return None
+    try:
+        args, env = local_git(Path(checkout).resolve(strict=True))
+        owner = repository_key(args, env)
+        uri = path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.15)) as db:
+            revisions = {r for r, in db.execute(
+                "SELECT revision FROM owners WHERE checkout=? ORDER BY seq DESC LIMIT 2", (owner,))}
+        if revision in revisions:
+            return revision
+        if revisions:
+            history = subprocess.run([*args, "rev-list", "--first-parent", "--max-count=512", revision, "--"],
+                                     env=env, capture_output=True, check=True, timeout=1).stdout
+            return next((r for r in history.decode("ascii").splitlines() if r in revisions), None)
+    except (OSError, sqlite3.Error, UnicodeError, subprocess.SubprocessError):
+        pass
+    return None
 
 
 def lookup(cache_dir, revision, terms, *, kinds=(), limit=24):

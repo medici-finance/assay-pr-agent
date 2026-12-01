@@ -717,7 +717,9 @@ configuration and other source formats. A Python compiler symbol-table pass also
 direct unshadowed calls to supported same-file module-level functions. Other references are candidate locations; an
 identifier match alone cannot establish which implementation is called. A new
 snapshot reuses parsing of unchanged blobs, with a separate parse per language.
-Each checkout retains its two most recently indexed revisions. Run the command for
+Each local repository retains its two most recently indexed revisions. The lookup can
+select the nearest available snapshot on a newer base's first-parent chain (up to 512
+commits), restricted to the same Git common directory. Run the command for
 a PR's base commit explicitly if it needs a different revision.
 
 The index skips symlinks, submodules, generated directories, unsupported file types,
