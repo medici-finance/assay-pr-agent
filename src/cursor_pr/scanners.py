@@ -320,7 +320,7 @@ def _watchdog(parent, deadline, scratch):
     os.killpg(0, signal.SIGKILL)
 
 
-def _bounded_child(send, work, args, scratch, parent, deadline):
+def _bounded_child(send, work, scratch, parent, deadline):
     # A session of its own, so every scanner or Git process this starts can be killed with it. Temporary
     # files go to a directory that is removed, since a killed child cleans up nothing. time.monotonic
     # is system-wide, so the deadline means the same here as in the parent.
@@ -329,7 +329,9 @@ def _bounded_child(send, work, args, scratch, parent, deadline):
     tempfile.tempdir = scratch
     threading.Thread(target=_watchdog, args=(parent, deadline, scratch), daemon=True).start()
     try:
-        result = work(*args)
+        # The arguments come from a file, so starting this process never waits on a full pipe.
+        with open(os.path.join(scratch, "args.pickle"), "rb") as stream:
+            result = work(*pickle.load(stream))
     except BaseException:
         result = None
     try:
@@ -351,8 +353,10 @@ def bounded(work, args, deadline):
         context = multiprocessing.get_context("spawn")
         receive, send = context.Pipe(duplex=False)
         scratch = tempfile.mkdtemp(prefix="review-recovery-")
+        with open(os.path.join(scratch, "args.pickle"), "wb") as stream:
+            pickle.dump(args, stream)
         process = context.Process(target=_bounded_child, daemon=True,
-                                  args=(send, work, args, scratch, os.getpid(), deadline))
+                                  args=(send, work, scratch, os.getpid(), deadline))
         process.start()
         child = process
         send.close()
@@ -369,7 +373,8 @@ def bounded(work, args, deadline):
                 # The child had not yet started its own session, or has already left with it.
                 with contextlib.suppress(OSError):
                     child.kill()
-            child.join(REAP_SECONDS)
+            # Bounded by the deadline itself, so the directory removal below is all that follows it.
+            child.join(max(0, min(REAP_SECONDS, deadline - time.monotonic())))
         for end in (receive, send):
             if end is not None:
                 end.close()

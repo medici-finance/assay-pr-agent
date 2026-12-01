@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import pickle
 from pathlib import Path
 import shutil
 import subprocess
@@ -1029,6 +1030,27 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             result = scanners.local(self.root, self.head, "hadolint", DOCKER, self.root / "state" / "osv-db")
         tmpdir, home = result["findings"][0]["message"].split(" ")
         self.assertEqual(tmpdir, home)
+
+    def test_a_large_finding_list_does_not_delay_the_start(self):
+        # Under spawn, start() writes the process arguments into a pipe the child reads only after its
+        # imports; a large argument would block the parent there, before any deadline applies.
+        many = [dict(rule="PYSEC-%d" % n, line=None, message="package%d 1.0.0 " % n + "x" * 200) for n in range(2000)]
+        unprofiled = scanners.completed("osv-scanner", LOCK, "local", many)
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        real_start = scanners.multiprocessing.context.SpawnProcess.start
+        sizes = []
+
+        def start(process):
+            sizes.append(len(pickle.dumps(process._args)))
+            return real_start(process)
+
+        with patch.object(scanners.scan_cache, "reachable", return_value=True), \
+                patch.object(scanners, "recover", recover_quickly), \
+                patch.object(scanners.multiprocessing.context.SpawnProcess, "start", start):
+            scanners.compare_base({("osv-scanner", LOCK): unprofiled}, [file], self.root, self.root, self.head,
+                                  self.root, time.monotonic() + 30, head=self.head)
+        self.assertEqual(unprofiled["comparison"], "complete")
+        self.assertLess(max(sizes), 4096)
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
