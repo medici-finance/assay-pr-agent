@@ -276,17 +276,22 @@ def defining_line(parsed, hint):
         if hint == "default" or default:
             # A default export binds only the default name, whatever its declaration is called.
             if hint == "default" and default:
-                return first_line(node)
+                return export_line(node)
             continue
         declaration = node.child_by_field_name("declaration")
         if declaration is not None and hint in js_declared(parsed, declaration):
-            return first_line(node)
+            return export_line(node)
         for clause in node.named_children:
             if clause.type == "export_clause" and any(
                     item.type == "export_specifier" and item.child_by_field_name("alias") is None
                     and parsed.node_text(item.child_by_field_name("name")) == hint for item in clause.named_children):
-                return first_line(node)
+                return export_line(node)
     return None
+
+
+def export_line(node):
+    """The line of an export statement's `export` keyword: decorators before it are part of the node."""
+    return next((first_line(child) for child in node.children if child.type == "export"), first_line(node))
 
 
 def js_declared(parsed, node):
@@ -720,6 +725,15 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         if ancestor and ancestor not in exact:
             yield ancestor
 
+    callers = {}
+
+    def calls(target, term, source):
+        """Lines of the head `target` that call `term` from `source`, computed once per file and name."""
+        if (target, term, source) not in callers:
+            parsed = blobs.parsed(target)[1]
+            callers[target, term, source] = (call_lines(parsed, term, source), parsed)
+        return callers[target, term, source]
+
     def related(kind, source, term):
         is_route = kind == "route"
         words = IDENTIFIER.findall(term) if is_route else [term]
@@ -742,8 +756,10 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             if eligible(path) and locations:
                 for number, text in locations.items():
                     # A line the prompt already shows would take the slot of one it cannot see.
+                    # Checked as it would be shown, so lines that only mention the name take no candidate slot.
                     if (number in getattr(locations, "added", ()) and number not in anchors.get(path, ())
-                            and any(re.search(r"(?<!\w)" + re.escape(word) + r"(?!\w)", text) for word in words)
+                            and (reference_pattern(term).search(text) if is_route
+                                 else readable(path) and number in calls(path, term, source)[0])
                             and fresh(path, number)):
                         yield path, number
         terms = [max(words, key=len)]
@@ -827,8 +843,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                             add("Route config", target, number, content[number-1])
                             break
                     else:
-                        _, parsed = blobs.parsed(target)
-                        if parsed is not None and number in call_lines(parsed, term, path):
+                        lines, parsed = calls(target, term, path)
+                        if number in lines:
                             add("Possible caller", target, number, parsed.lines[number-1])
                             break
         except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError, IndexError):

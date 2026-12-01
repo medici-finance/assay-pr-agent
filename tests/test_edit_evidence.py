@@ -830,5 +830,22 @@ class EditEvidenceTest(unittest.TestCase):
         _, anchors, _, _ = engine.pack(files, [])
         self.assertNotIn("route", [signal[0] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))])
 
+    def test_lines_that_only_mention_a_caller_or_route_word_take_no_candidate_slot(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": "pass\n", "app.py": 'route("/v1/previous")\n', "routes.yaml": "x: 1\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n",
+                            "other.py": "".join(f"data{i} = json.load(f)  # load\n" for i in range(14))
+                            + "cfg = config.load(name)\n",
+                            "app.py": 'route("/v1/orders")\n',
+                            "routes.yaml": "".join(f"orders{i}: v1\n" for i in range(14)) + "path: /v1/orders\n"})
+        evidence = self.evidence(base, head, shown="config.py")
+        self.assertIn("Possible caller other.py:15: cfg = config.load(name)", evidence)
+        self.assertEqual(self.evidence(base, head, shown="app.py")[-1:], ["Route config routes.yaml:15: path: /v1/orders"])
+
+    def test_a_decorated_export_shows_its_export_line(self):
+        base = self.commit({"app.ts": "export {};\n", "x.ts": "@Injectable()\nexport class OrderService {}\n"})
+        head = self.commit({"app.ts": 'import { OrderService } from "./x";\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target x.ts:2: export class OrderService {}"])
+
 if __name__ == "__main__":
     unittest.main()
