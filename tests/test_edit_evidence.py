@@ -1638,6 +1638,8 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertIsNone(line("def loads(): pass\nif SANDBOX:\n    loads = fake\n"))
         self.assertIsNone(line("def loads(): pass\nfrom ._speedups import *\n"))
         self.assertEqual(line("from ._base import *\ndef loads(): pass\n"), 2)  # The later def wins.
+        # A def that may not run does not replace what the star import bound.
+        self.assertIsNone(line("from ._base import *\nif TYPE_CHECKING:\n    def loads(): pass\n"))
         self.assertIsNone(line("loads: Callable\n"))
         self.assertEqual(line("def run():\n    loads = 1\nloads = 2\n"), 3)  # A local of a function is not the module's.
 
@@ -1782,6 +1784,30 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertNotIn(4, anchors["app.py"])
         # The setter and its check are gone; the getter's own check, above the hunk, does not replace it.
         self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head)), [])
+
+    def test_a_source_however_deep_has_few_names_and_a_route_is_short(self):
+        deep = "/".join(f"d{i}" for i in range(40)) + "/config.py"
+        stems = edit_evidence.module_stems(deep)
+        self.assertEqual(len(stems), 8)
+        self.assertLessEqual({deep[:-3], "d39/config", "d33/d34/d35/d36/d37/d38/d39/config"}, stems)
+        self.assertNotIn("d32/d33/d34/d35/d36/d37/d38/d39/config", stems)
+        long = "/" + "a" * 200
+        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.py", f'route("{long}")\nroute("{long}a")\n')), [(1, long)])
+        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.ts", f'route("{long}");\nroute("{long}a");\n')), [(1, long)])
+
+    def test_python_scopes_nested_too_deeply_give_no_evidence(self):
+        def text(depth):
+            return "import config\nf = " + "lambda: " * depth + 'config.load(route("/orders"))\n'
+        within = edit_evidence.parse("app.py", text(edit_evidence.MAX_NESTING))
+        self.assertEqual(edit_evidence.routes(within), [(2, "/orders")])
+        self.assertEqual(edit_evidence.call_lines(within, "load", "config.py"), {2})
+        beyond = edit_evidence.parse("app.py", text(edit_evidence.MAX_NESTING + 1))
+        for read in (edit_evidence.routes, lambda parsed: edit_evidence.call_lines(parsed, "load", "config.py")):
+            with self.assertRaises(ValueError):
+                read(beyond)
+        base = self.commit({"app.py": "pass\n", "lib.py": "def calc(): pass\n"})
+        head = self.commit({"app.py": "from lib import calc\n" + text(edit_evidence.MAX_NESTING + 1)})
+        self.assertEqual(self.evidence(base, head), [])  # Not even the import: the file is dropped.
 
 
 if __name__ == "__main__":

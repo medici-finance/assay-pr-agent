@@ -33,7 +33,7 @@ CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 # A relative JS/TS module specifier: ./x or ../x.
 RELATIVE = re.compile(r"\.{1,2}/[^\"'\s\\]+")
 # A route call's first argument: route("/x"), app.get("/x"), @Get("/x").
-ROUTE_PATH = re.compile(r"/[A-Za-z0-9_.:/{}-]+")
+ROUTE_PATH = re.compile(r"/[A-Za-z0-9_.:/{}-]{1,200}")  # Searched for in every changed line: kept short.
 ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mapping", "add_url_rule",
                "Route", "Get", "Post", "Put", "Delete", "Patch"}
 # A method call is a route only on a receiver named like a router or an app, or as a decorator, so
@@ -322,9 +322,11 @@ def defining_line(parsed, hint):
                  if not (isinstance(node, ast.AnnAssign) and node.value is None)
                  and not (isinstance(node, SCOPES) and any(dotted_tail(item) == "overload" for item in node.decorator_list))]
         # Bound once: that line. Bound again (a second def, charge = wrap(charge), a fallback in a try),
-        # re-imported, or followed by a star import: which binding wins is not this line's.
-        if len(found) != 1 or isinstance(found[0], ast.alias) or any(
-                alias.lineno > found[0].lineno for alias in parsed.bound.get("*", ())):
+        # re-imported, or beside a star import that follows it or that it may not replace (a def under
+        # if TYPE_CHECKING): which binding wins is not this line's.
+        stars = parsed.bound.get("*", ())
+        if len(found) != 1 or isinstance(found[0], ast.alias) or stars and (
+                found[0] not in parsed.tree.body or any(alias.lineno > found[0].lineno for alias in stars)):
             return None
         return found[0].lineno
     for node in parsed.tree.root_node.named_children:
@@ -557,6 +559,8 @@ def with_scopes(tree):
     stack = [(child, (module,), (module,)) for child in tree.body]
     while stack:
         node, envs, outer = stack.pop()  # outer: the scopes a function defined here closes over, which no class body is.
+        if len(outer) > MAX_NESTING + 1:  # The module's and 128 more. Each lookup walks these, and each scope copies them.
+            raise ValueError("Scopes nested too deeply")
         yield node, envs
         if isinstance(node, (*FUNCTIONS, ast.Lambda)):
             inner = (scope_bindings(node),) + outer
@@ -594,11 +598,12 @@ def resolve(envs, name):
 
 def module_stems(path):
     """The paths, less their suffix, a repository module can be imported by: its whole path, that
-    path below a leading src/, or any tail of two or more parts (backend/app/config.py as
-    app/config). Any other one-part tail (config) could be any module."""
+    path below a leading src/, or a tail of two to eight parts (backend/app/config.py as
+    app/config). Any other one-part tail (config) could be any module. At most ten, however deep
+    the path."""
     parts = path.removesuffix(".py").removesuffix("/__init__").split("/")
     return ({"/".join(parts), "/".join(parts[parts[0] == "src":])}
-            | {"/".join(parts[start:]) for start in range(1, len(parts) - 1)}) - {""}
+            | {"/".join(parts[start:]) for start in range(max(1, len(parts) - 8), len(parts) - 1)}) - {""}
 
 
 def module_names(path):
