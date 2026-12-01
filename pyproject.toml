@@ -9,7 +9,9 @@ description = "Bounded reviewer for GitHub pull requests and GitLab merge reques
 license = "Apache-2.0"
 license-files = ["LICENSE"]
 requires-python = ">=3.12"
-dependencies = ["httpx", "jsonschema==4.26.0", "markdown-it-py==4.3.0", "pyyaml==6.0.3", "tiktoken==0.14.0", "unidiff==1.0.1"]
+dependencies = ["httpx", "jsonschema==4.26.0", "markdown-it-py==4.3.0", "pyyaml==6.0.3", "tiktoken==0.14.0", "unidiff==1.0.1",
+    "tree-sitter==0.25.2", "tree-sitter-go==0.25.0", "tree-sitter-python==0.25.0",
+    "tree-sitter-java==0.23.5", "tree-sitter-javascript==0.25.0", "tree-sitter-typescript==0.23.2"]
 
 [project.scripts]
 cursor-review-setup = "cursor_pr.setup:main"
@@ -20,6 +22,7 @@ cursor-review = "cursor_pr.cli:main"
 cursor-review-usage = "cursor_pr.usage:main"
 cursor-review-laya-examples = "cursor_pr.laya_examples:main"
 cursor-review-rerun = "cursor_pr.native_rerun:main"
+cursor-review-index = "cursor_pr.repo_index:main"
 review-bench = "cursor_pr.bench:main"
 
 [tool.setuptools.packages.find]
