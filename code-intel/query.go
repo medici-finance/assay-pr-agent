@@ -46,6 +46,8 @@ type Head struct {
 	byPath map[string][]int
 	defs   map[string][]occRef
 	refs   map[string][]occRef
+	// external holds the symbols an index declares as defined outside it.
+	external map[string]bool
 	// spans lists, per document, the definitions that carry an enclosing range.
 	spans [][]int
 	bytes int64
@@ -63,8 +65,12 @@ func symbolKey(doc int, symbol string) string {
 // file seen by scip-typescript and, say, a future indexer) keeps both documents.
 func NewHead(ctx context.Context, indexes []*Index, size int64) (*Head, error) {
 	h := &Head{byPath: map[string][]int{}, defs: map[string][]occRef{}, refs: map[string][]occRef{}, bytes: size}
+	h.external = map[string]bool{}
 	for _, ix := range indexes {
 		h.docs = append(h.docs, ix.Documents...)
+		for _, sym := range ix.External {
+			h.external[sym] = true
+		}
 	}
 	h.spans = make([][]int, len(h.docs))
 	for d := range h.docs {
@@ -244,7 +250,7 @@ func (h *Head) collect(ctx context.Context, refs []occRef, limit int, enclose bo
 
 func (h *Head) Definition(ctx context.Context, p Position, limit int) (Result, error) {
 	key, sym, ok := h.resolve(p)
-	if !ok {
+	if !ok || !h.known(key) {
 		return Result{Status: StatusNotFound}, nil
 	}
 	defs := h.defs[key]
@@ -252,16 +258,24 @@ func (h *Head) Definition(ctx context.Context, p Position, limit int) (Result, e
 	if err != nil {
 		return Result{}, err
 	}
-	// A symbol with no definition here is defined outside the indexed code (a dependency or
-	// the standard library). The symbol string still names it exactly.
-	return Result{Status: StatusOK, Symbol: sym, External: len(defs) == 0, Results: locs, Truncated: truncated}, nil
+	// external only when the index itself declares the symbol external (a dependency or the
+	// standard library). A symbol used here but neither defined nor declared answers ok with
+	// no results: where it is defined is unknown.
+	return Result{Status: StatusOK, Symbol: sym, External: len(defs) == 0 && h.external[key], Results: locs,
+		Truncated: truncated}, nil
+}
+
+// known reports whether the head has any trace of a symbol: a definition, an occurrence, or an
+// external declaration. A symbol from another commit, or a typo, is not_found.
+func (h *Head) known(key string) bool {
+	return len(h.defs[key]) > 0 || len(h.refs[key]) > 0 || h.external[key]
 }
 
 // References lists the symbol's other occurrences (imports included), each with the definition
 // that encloses it where the index records enclosing ranges: the callers of a function.
 func (h *Head) References(ctx context.Context, p Position, limit int) (Result, error) {
 	key, sym, ok := h.resolve(p)
-	if !ok {
+	if !ok || !h.known(key) {
 		return Result{Status: StatusNotFound}, nil
 	}
 	locs, truncated, err := h.collect(ctx, h.refs[key], limit, true)

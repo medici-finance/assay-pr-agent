@@ -387,7 +387,7 @@ func TestReadyHeadIsNotReindexed(t *testing.T) {
 func TestFailedUnitsMakeNoSymbolExternal(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	ready(t, store) // its typescript run failed
-	_, out := call(t, api.Handler(), "POST", "/v1/definition", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`","symbol":"npm pkg 1 x/y()."}`)
+	_, out := call(t, api.Handler(), "POST", "/v1/definition", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`","symbol":"ext sym"}`)
 	if out["status"] != StatusOK || out["external"] != nil {
 		t.Fatalf("%v", out)
 	}

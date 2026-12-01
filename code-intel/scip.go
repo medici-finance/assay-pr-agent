@@ -70,6 +70,8 @@ var errTooManyOccurrences = errors.New("too many occurrences")
 type Index struct {
 	// Occurrences is the total over all documents.
 	Occurrences int
+	// External lists the symbols the index declares as defined outside it (external_symbols).
+	External []string
 	// ProjectRoot is the metadata's project_root URI: document paths are relative to it.
 	ProjectRoot string
 	Tool        string
@@ -358,6 +360,24 @@ func DecodeIndexLimit(ctx context.Context, b []byte, limit int) (*Index, error) 
 			}
 			ix.Occurrences += len(d.Occurrences)
 			ix.Documents = append(ix.Documents, d)
+		case 3: // SymbolInformation of an external symbol: only its symbol string is kept
+			if len(ix.External) >= limit {
+				return nil, fmt.Errorf("%w: over %d external symbols", errTooManyOccurrences, limit)
+			}
+			sr := reader{b: payload}
+			for !sr.done() {
+				n, _, _, p, err := sr.field()
+				if err != nil {
+					return nil, err
+				}
+				if n == 1 {
+					sym, err := str(p)
+					if err != nil {
+						return nil, err
+					}
+					ix.External = append(ix.External, sym)
+				}
+			}
 		}
 	}
 	return ix, nil

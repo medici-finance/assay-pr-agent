@@ -27,7 +27,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 |---|---|---|
 | `POST /v1/index {"repo","sha"}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait. |
 | `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
-| `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined; `external: true` when it is defined outside the indexed code. |
+| `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
 | `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
 | `POST /v1/enclosing {"repo","sha","path","line"[,"column"]}` | `get` | The innermost function, method or class around the position. |
 
@@ -153,7 +153,7 @@ for any language, no `rustc`, and no Gradle or Maven.
 
 | Language | What executes | What is prevented | Precision cost |
 |---|---|---|---|
-| Python | Node running Pyright. | `--environment` names an empty package list and `--project-version` is given, so scip-python runs neither `pip` nor `git`. No Python interpreter exists for Pyright to run (it would otherwise run one, in the repository's directory, to find search paths). | Third-party imports are unresolved (`external`). |
+| Python | Node running Pyright. | `--environment` names an empty package list and `--project-version` is given, so scip-python runs neither `pip` nor `git`. No Python interpreter exists for Pyright to run (it would otherwise run one, in the repository's directory, to find search paths). | Third-party imports resolve to a declared external symbol, with no location. |
 | TypeScript/JS | Node running the TypeScript compiler API. | No package manager; `node_modules` is not installed. TypeScript does not load tsconfig language-service plugins when compiling. | Types from dependencies are missing; calls through them may not resolve. |
 | Go | `go list` (through `go/packages`) and the type checker. | `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=vendor` when the module has `vendor/modules.txt` (else `-mod=mod`), `GOWORK=off`, `GOENV=off`, `CGO_ENABLED=0` (no cgo, so no `pkg-config` or C compiler), an empty module cache. | Dependencies resolve from a checked-in `vendor/` tree; without one their symbols are unresolved. The repository's own packages are indexed. |
 | Java | `javac` with `-proc:none` (no annotation processor runs) and the pinned scip javac plugin, over the source files alone; then `scip-java aggregate`. Code is compiled, never run. | No build tool is run or read (no Gradle or Maven: both execute repository code). No dependency jars. | Members of unresolved dependency types are not indexed; Lombok and other annotation-processor output is absent. |

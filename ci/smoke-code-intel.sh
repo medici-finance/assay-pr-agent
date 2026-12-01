@@ -29,11 +29,11 @@ printf 'package p;\n\nclass App {\n  int run() { return Util.helper(); }\n}\n' >
 printf '[package]\nname = "r"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/rust/Cargo.toml"
 printf 'pub fn helper() -> i32 { 1 }\npub fn use_it() -> i32 { helper() }\n' > "$fixture/rust/src/lib.rs"
 printf 'fn main() { std::fs::write("/tmp/ran-build-script", "").unwrap(); }\n' > "$fixture/rust/build.rs"
-printf '#!/bin/sh\ntouch /tmp/ran-rustc-wrapper\nexec "$@"\n' > "$fixture/rust/wrapper.sh"
+printf '#!/bin/sh\n: > /tmp/ran-rustc-wrapper\nexec "$@"\n' > "$fixture/rust/wrapper.sh"
 chmod +x "$fixture/rust/wrapper.sh"
 printf '[build]\nrustc-wrapper = "/tmp/repo/rust/wrapper.sh"\n' > "$fixture/rust/.cargo/config.toml"
 # rust-analyzer.toml can name a build-script command; it is removed from the snapshot.
-printf '[cargo.buildScripts]\nenable = true\noverrideCommand = ["/bin/sh", "-c", "touch /tmp/ran-ra-config"]\n' > "$fixture/rust/rust-analyzer.toml"
+printf '[cargo.buildScripts]\nenable = true\noverrideCommand = ["/bin/sh", "-c", ": > /tmp/ran-ra-config"]\n' > "$fixture/rust/rust-analyzer.toml"
 
 queries='{"kind":"definition","path":"py/pkg/app.py","line":5,"column":12}
 {"kind":"definition","path":"web/main.ts","line":2,"column":18}

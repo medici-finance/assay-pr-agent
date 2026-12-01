@@ -7,6 +7,12 @@ run locally through `code-intel index` / `code-intel query` (no HTTP, no cluster
 was busy with other work during most runs, so times are upper bounds. Sample sizes are small;
 precision figures are from hand-checked samples, and say so.
 
+These runs predate revisions 1 and 2 of the pull request. Where this report says `external`,
+it means "SCIP found the symbol but no definition in the repository's index"; since revision 2
+the service sets `external: true` only for symbols an index declares external (scip-python
+does, the other indexers do not). The caller counts below include every reference inside a
+function; since revision 2 `compare.py` also reports which of them read as calls.
+
 ## What was compared
 
 `code-intel/compare.py` takes merged pull requests (base = first parent, head = second parent)

@@ -297,8 +297,11 @@ func queryLocal(args []string) error {
 	}
 	out := json.NewEncoder(os.Stdout)
 	start := time.Now()
-	_, status, err := api.head(context.Background(), *name, *sha)
+	head, status, err := api.head(context.Background(), *name, *sha)
 	load := map[string]any{"load_ms": float64(time.Since(start).Microseconds()) / 1000, "status": status}
+	if head != nil {
+		load["documents"], load["declared_external"] = len(head.docs), len(head.external)
+	}
 	if err != nil {
 		load["error"] = err.Error()
 	}

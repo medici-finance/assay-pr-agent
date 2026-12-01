@@ -105,6 +105,26 @@ def locations(result):
     return sorted({(r["path"], r["line"]) for r in result.get("results") or []})
 
 
+_lines = {}
+
+
+def is_call(checkout, head, result, name):
+    """Whether the reference reads as a call of name, inside a function: `name(` at its column."""
+    if not name or not result.get("enclosing"):
+        return False
+    key = (head, result["path"])
+    if key not in _lines:
+        try:
+            _lines[key] = git(checkout, "show", f"{head}:{result['path']}").split("\n")
+        except subprocess.CalledProcessError:
+            _lines[key] = []
+    lines = _lines[key]
+    if not 1 <= result["line"] <= len(lines):
+        return False
+    text = lines[result["line"] - 1]
+    return re.search(r"(?<![\w$])" + re.escape(name) + r"\s*\(", text) is not None
+
+
 def reference_rows(result):
     """(path, line, enclosing symbol or None) per reference, sorted; a module-level reference has
     no enclosing symbol, and None must not be compared with a string."""
@@ -175,8 +195,10 @@ def compare_merge(args, ci, merge):
                     break
         elif kind == "guard":
             line = int(hint.split(":")[0])
+            # The current answer is recorded now, whatever SCIP answers: a guard SCIP cannot
+            # place still counts when the current evidence shows a caller.
             ask({"type": "signal", "kind": "guard", "path": path, "line": line, "term": term,
-                 "evidence": current[signal]},
+                 "current": [evidence_location(i)[1:] for i in current[signal]]},
                 {"kind": "enclosing", "path": path, "line": line})
         else:
             questions.append(({"type": "signal", "kind": kind, "path": path, "term": term,
@@ -252,14 +274,15 @@ def compare_merge(args, ci, merge):
         _, answers = ci.query(head, [{"kind": "references", "symbol": symbol, "limit": 100} for _, symbol in followups])
         for (question, symbol), answer in zip(followups, answers):
             res = answer["result"]
-            callers = reference_rows(res)
-            question["scip"] = {"status": res["status"], "symbol": symbol, "references": callers,
-                                "truncated": res.get("truncated", False), "ms": answer["ms"]}
             name = symbol_name(symbol)
+            # References include imports and uses that are not calls (a function passed as a
+            # value); only those that read as a call of the name count as callers.
+            calls = reference_rows({"results": [r for r in res.get("results") or []
+                                                 if is_call(checkout, head, r, name)]})
+            question["scip"] = {"status": res["status"], "symbol": symbol, "references": reference_rows(res),
+                                "calls": calls, "truncated": res.get("truncated", False), "ms": answer["ms"]}
             question["term"] = name
-            if question.get("kind") == "guard":
-                question["current"] = [evidence_location(i)[1:] for i in question.pop("evidence")]
-            elif name:
+            if question.get("kind") != "guard" and name:
                 start = time.monotonic()
                 hits = repo_index.lookup(args.cache_dir, head, [name], kinds=("caller",))
                 question["current"] = {"locations": sorted({(p, n) for p, n, _ in hits}),

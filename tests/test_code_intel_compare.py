@@ -39,5 +39,19 @@ class ReferenceRowTests(unittest.TestCase):
                          [("a.py", 1, None), ("a.py", 3, None), ("a.py", 3, "m().f().")])
 
 
+class CallTests(unittest.TestCase):
+    def setUp(self):
+        compare._lines.clear()
+        compare._lines[("h", "a.py")] = ["from m import helper", "def f():", "    return helper(1)",
+                                         "def g():", "    use(helper)"]
+
+    def test_only_calls_inside_a_function_count(self):
+        inside = {"enclosing": {"symbol": "f()."}}
+        self.assertTrue(compare.is_call(None, "h", {"path": "a.py", "line": 3, **inside}, "helper"))
+        self.assertFalse(compare.is_call(None, "h", {"path": "a.py", "line": 1}, "helper"))  # the import
+        self.assertFalse(compare.is_call(None, "h", {"path": "a.py", "line": 5, **inside}, "helper"))  # passed as a value
+        self.assertFalse(compare.is_call(None, "h", {"path": "a.py", "line": 9, **inside}, "helper"))
+
+
 if __name__ == "__main__":
     unittest.main()

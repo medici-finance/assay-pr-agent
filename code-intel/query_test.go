@@ -46,9 +46,26 @@ func TestDefinitionNotFoundAndExternal(t *testing.T) {
 			t.Errorf("%+v: %+v", p, res)
 		}
 	}
-	res, _ := h.Definition(context.Background(), Position{Symbol: "scip-python python os 3 `os`/getenv()."}, 10)
+	// A symbol the index declares external (encodeIndex adds "ext sym").
+	res, _ := h.Definition(context.Background(), Position{Symbol: "ext sym"}, 10)
 	if res.Status != StatusOK || !res.External || len(res.Results) != 0 {
 		t.Fatalf("external: %+v", res)
+	}
+	// A symbol this head has no trace of (a typo, another commit's) is not found, not external.
+	for _, sym := range []string{"scip-python python os 3 `os`/getenv().", symHelper + "x"} {
+		if res, _ := h.Definition(context.Background(), Position{Symbol: sym}, 10); res.Status != StatusNotFound {
+			t.Fatalf("%s: %+v", sym, res)
+		}
+		if res, _ := h.References(context.Background(), Position{Symbol: sym}, 10); res.Status != StatusNotFound {
+			t.Fatalf("references %s: %+v", sym, res)
+		}
+	}
+	// Used here, defined nowhere in the index and not declared external: ok, but not external.
+	ix, _ := DecodeIndex(context.Background(), encodeIndex("file:///src",
+		fixtureDoc{"u.py", []fixtureOcc{{rng: []int32{0, 0, 3}, symbol: "npm lib 1 `lib`/f()."}}}))
+	h2, _ := NewHead(context.Background(), []*Index{ix}, 0)
+	if res, _ := h2.Definition(context.Background(), Position{Path: "u.py", Line: 1, Column: 1}, 10); res.Status != StatusOK || res.External {
+		t.Fatalf("undeclared: %+v", res)
 	}
 }
 
