@@ -191,17 +191,24 @@ def file_strings(f, hunks, whole):
 
 
 def wanted(files):
-    """The paths of the Python files to order that `read` is asked for, per side, in the files' order."""
-    out = {"head": [], "base": []}
+    """The paths `read` is asked for, per side, in the files' order: the Python files whose definitions
+    can order others (schema and logic), none of them if the change has too many files to order."""
+    out, ordered = {"head": [], "base": []}, 0
     for f in files:
-        if f.absent or not f.patch or not python(f.path):
+        if f.absent or not f.patch:
+            continue
+        kind = visual.category(f.path, f.patch, f.status)
+        if kind in FOLDED or visual.BOILERPLATE.search(f.path):
+            continue
+        ordered += 1
+        if kind not in visual.READ or not python(f.path):
             continue
         lines = [line for hunk in parsed(f) for line in hunk]
         if any(line.is_added for line in lines):
             out["head"].append(f.path)
         if any(line.is_removed for line in lines):
             out["base"].append(f.previous or f.path)
-    return out
+    return out if ordered <= MAX_FILES else {"head": [], "base": []}
 
 
 def reader(checkout, head, base, base_roots=()):
@@ -220,40 +227,52 @@ def reader(checkout, head, base, base_roots=()):
 
     def read(side, paths):
         commit = head if side == "head" else base
-        roots = [root for root in ((checkout,) if side == "head" else (*base_roots, checkout)) if root]
+        roots = dict.fromkeys(str(root) for root in ((checkout,) if side == "head" else (*base_roots, checkout)) if root)
         paths = [path for path in dict.fromkeys(paths) if "\n" not in path and "\0" not in path]
-        out, used = {}, 0
         if not valid_sha(commit) or not paths:
-            return out
-        for root in dict.fromkeys(str(root) for root in roots):
+            return {}
+        # Where each path is and how large, from the first root that has it; then the budget, in order.
+        found, left = {}, paths
+        for root in roots:
             try:
-                found = git(root, "".join(f"{commit}:{path}\n" for path in paths).encode(),
-                            "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
+                rows = git(root, "".join(f"{commit}:{path}\n" for path in left).encode(),
+                           "--batch-check=%(objectname) %(objecttype) %(objectsize)").decode().split("\n")
             except (ReviewError, OSError, UnicodeDecodeError):
                 continue  # Not a repository, or no such commit here: the next root may have it.
-            chosen, left = {}, []
-            for path, row in zip(paths, found):
+            missing = []
+            for path, row in zip(left, rows):
                 parts = row.split()
-                if len(parts) != 3 or parts[1] != "blob":
-                    left.append(path)  # Missing here: perhaps in the next root.
-                elif int(parts[2]) <= MAX_READ and used + int(parts[2]) <= READ_TOTAL:
-                    chosen[path], used = parts[0], used + int(parts[2])
-            if chosen:
-                data = git(root, "".join(f"{oid}\n" for oid in chosen.values()).encode(), "--batch")
-                position = 0
-                for path, oid in chosen.items():
-                    header_end = data.index(b"\n", position)
-                    size = int(data[position:header_end].split()[2])
-                    blob = data[header_end + 1:header_end + 1 + size]
-                    position = header_end + 1 + size + 1
-                    if b"\0" not in blob:
-                        try:
-                            out[path] = blob.decode("utf8")
-                        except UnicodeDecodeError:
-                            pass
-            paths = left
-            if not paths:
+                if len(parts) == 3 and parts[1] == "blob":
+                    found[path] = root, parts[0], int(parts[2])
+                elif len(parts) != 3:
+                    missing.append(path)
+            left = missing
+            if not left:
                 break
+        chosen, used = {}, 0
+        for path in paths:
+            if path in found and found[path][2] <= MAX_READ and used + found[path][2] <= READ_TOTAL:
+                chosen[path], used = found[path], used + found[path][2]
+        out = {}
+        for root in roots:
+            wanted_here = [(path, oid) for path, (where, oid, _) in chosen.items() if where == root]
+            if not wanted_here:
+                continue
+            data, position = git(root, "".join(f"{oid}\n" for _, oid in wanted_here).encode(), "--batch"), 0
+            for path, oid in wanted_here:
+                header_end = data.index(b"\n", position)
+                header = data[position:header_end].split()
+                if len(header) != 3:
+                    position = header_end + 1  # Gone since it was found: read from the hunks alone.
+                    continue
+                size = int(header[2])
+                blob = data[header_end + 1:header_end + 1 + size]
+                position = header_end + 1 + size + 1
+                if b"\0" not in blob:
+                    try:
+                        out[path] = blob.decode("utf8")
+                    except UnicodeDecodeError:
+                        pass
         return out
 
     return read

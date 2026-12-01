@@ -502,10 +502,58 @@ class PlanTests(unittest.TestCase):
                 read = walkthrough.reader(tmp, head, base)
                 self.assertEqual(read("head", ["c.py", "a.py"]), {"c.py": "y = 3\n"})
                 self.assertEqual(read("head", ["a.py", "c.py"]), {"a.py": "x = 2\n"})
-            # A git read that times out is not taken for a missing file.
+            # A git read that times out is not taken for a missing file, through the real `run` too.
             with patch.object(walkthrough, "run", side_effect=subprocess.TimeoutExpired("git", 30)), \
                     self.assertRaises(subprocess.TimeoutExpired):
                 walkthrough.reader(tmp, head, base)("head", ["a.py"])
+            with patch.object(source.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 30)), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                walkthrough.reader(tmp, head, base)("head", ["a.py"])
+
+    def test_reader_charges_the_budget_in_the_order_asked_whichever_root_holds_a_file(self):
+        sha = "c" * 40
+        blobs = {"first": {"b.py": ("2" * 40, b"y = 2\n")},
+                 "second": {"a.py": ("1" * 40, b"x = 1\n"), "b.py": ("2" * 40, b"y = 2\n")}}
+
+        def git(args, *, data=None, timeout=None, env=None):
+            root, mode = args[2], args[4]
+            held = blobs[Path(root).name]
+            if mode.startswith("--batch-check"):
+                rows = []
+                for spec in data.decode().splitlines():
+                    path = spec.split(":", 1)[1]
+                    rows.append(f"{held[path][0]} blob {len(held[path][1])}" if path in held else f"{spec} missing")
+                return ("\n".join(rows) + "\n").encode()
+            by_oid = {oid: text for oid, text in held.values()}
+            return b"".join(f"{oid} blob {len(by_oid[oid])}\n".encode() + by_oid[oid] + b"\n"
+                            for oid in data.decode().split())
+        with patch.object(walkthrough, "run", side_effect=git), patch.object(walkthrough, "READ_TOTAL", 6):
+            read = walkthrough.reader("/r/second", sha, sha, ("/r/first",))
+            # a.py comes first and only the second root has it: it takes the budget, not b.py from the first.
+            self.assertEqual(read("base", ["a.py", "b.py"]), {"a.py": "x = 1\n"})
+
+    def test_reader_skips_a_blob_gone_between_its_two_reads(self):
+        def git(args, *, data=None, timeout=None, env=None):
+            if args[4].startswith("--batch-check"):
+                return b"1111111111111111111111111111111111111111 blob 6\n2222222222222222222222222222222222222222 blob 6\n"
+            return (b"1111111111111111111111111111111111111111 missing\n"
+                    b"2222222222222222222222222222222222222222 blob 6\ny = 2\n\n")
+        with patch.object(walkthrough, "run", side_effect=git):
+            self.assertEqual(walkthrough.reader("/r", "c" * 40, "")("head", ["a.py", "b.py"]), {"b.py": "y = 2\n"})
+
+    def test_only_files_to_order_are_read_and_none_past_the_file_limit(self):
+        asked = []
+
+        def read(side, paths):
+            asked.append((side, list(paths)))
+            return {}
+        generated = File("src/app/schema_pb2.py", added_patch(["# @generated", "class Generated: pass"]), "added")
+        walkthrough.plan([STORE, TEST, generated, DOCS], HEAD, "", read)
+        self.assertEqual(asked, [("head", ["src/app/store.py"])])
+        asked.clear()
+        with patch.object(walkthrough, "MAX_FILES", 1), self.assertRaises(ValueError):
+            walkthrough.plan([STORE, API], HEAD, "", read)
+        self.assertEqual(asked, [])
 
     def test_a_walkthrough_that_misplaces_a_line_is_refused(self):
         with patch.object(walkthrough, "atoms", side_effect=lambda f, strings=None: ATOMS(f) * 2), \
@@ -804,10 +852,10 @@ class RequestTests(unittest.TestCase):
             result, _, _, _ = self.review("always")
         self.assertIn("walkthrough", result)
         self.assertEqual([(Path(args[0]).resolve(), args[1]) for args in made], [(self.tmp.resolve(), HEAD)])
-        # Only the Python files to order are read, each side that has changed lines.
+        # Only the Python files whose definitions order others are read, each side that has changed lines.
         self.assertEqual(sorted((side, sorted(paths)) for side, paths in asked),
                          [("base", ["src/app/api.py", "src/app/old.py"]),
-                          ("head", ["src/app/api.py", "src/app/store.py", "tests/test_store.py"])])
+                          ("head", ["src/app/api.py", "src/app/store.py"])])
 
     def test_a_routine_first_review_in_auto_mode_ends_the_offer(self):
         result, _, posts, _ = self.review("auto", HEAD, [STORE])
