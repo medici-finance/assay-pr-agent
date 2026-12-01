@@ -4,6 +4,7 @@ Source is read with a parser: Python's ast, and the repository index's tree-sitt
 JavaScript and TypeScript. Each changed file is parsed once per side. A file that does not parse
 gives no evidence; its patch is still reviewed as before."""
 import ast
+from bisect import bisect_left
 from collections import Counter
 from functools import lru_cache
 import os
@@ -32,7 +33,7 @@ CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 RELATIVE = re.compile(r"\.{1,2}/[^\"'\s\\]+")
 # A route call's first argument: route("/x"), app.get("/x"), @Get("/x").
 ROUTE_PATH = re.compile(r"/[A-Za-z0-9_.:/{}-]+")
-ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mapping",
+ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mapping", "add_url_rule",
                "Route", "Get", "Post", "Put", "Delete", "Patch"}
 # A method call is a route only on a receiver named like a router or an app, or as a decorator, so
 # sftp.get("/var/log/app.log") and storage.delete("/tmp/x") are not routes.
@@ -40,6 +41,10 @@ ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mappin
 ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?|fastify|app|application)$|router$")
 # A bare call is a route only by these names, or as a decorator: post("/orders") is an imported client helper.
 BARE_ROUTES = {"route", "path", "Route"}
+# A receiver bound in the same file to one of these is an app or a router, whatever it is called:
+# const api = express.Router(), api = Blueprint("api", __name__).
+ROUTER_FACTORIES = {"express", "Router", "fastify", "Fastify", "Hono", "Elysia", "Flask", "Blueprint", "FastAPI",
+                    "APIRouter", "Sanic", "Quart", "Starlette"}
 IDENTIFIER = re.compile(r"[A-Za-z_]\w{1,80}")
 GUARDS = (ast.If, ast.Assert, ast.Raise)
 FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
@@ -110,18 +115,21 @@ def last_line(node):
 # Imports ------------------------------------------------------------------------------------------
 
 def imports(parsed):
-    """(first line, last line, module, name) for each import, in source order.
+    """(first line, last line, module, name, scope) for each import, in source order.
 
     Python: a bare import names the module itself (""). JS/TS: only relative specifiers; the name is
-    "default" for a default import, "" for the whole module, and otherwise the imported name."""
+    "default" for a default import, "" for the whole module, and otherwise the imported name. The scope
+    names the enclosing functions and classes, so the same import in another function is another one."""
     rows = []
     if parsed.python:
-        for node in ast.walk(parsed.tree):
+        for node, chain, _ in statements(parsed.tree):
+            scope = tuple(item.name for item in chain)
             if isinstance(node, ast.ImportFrom):
                 module = "." * node.level + (node.module or "")
-                rows.extend((node.lineno, node.end_lineno, module, alias.name) for alias in node.names if alias.name != "*")
+                rows.extend((node.lineno, node.end_lineno, module, alias.name, scope)
+                            for alias in node.names if alias.name != "*")
             elif isinstance(node, ast.Import):
-                rows.extend((node.lineno, node.end_lineno, alias.name, "") for alias in node.names)
+                rows.extend((node.lineno, node.end_lineno, alias.name, "", scope) for alias in node.names)
         return sorted(rows, key=lambda row: (row[0], row[1]))  # sorted() is stable: names keep their order
     if parsed.go:
         return rows
@@ -132,7 +140,7 @@ def imports(parsed):
             if clause is not None:  # import x = require("./x") binds the whole module.
                 spec = js_specifier(parsed, clause.child_by_field_name("source"))
                 if spec is not None:
-                    rows.append((first_line(node), last_line(node), spec, ""))
+                    rows.append((first_line(node), last_line(node), spec, "", js_scope(parsed, node)))
                 continue
             spec = js_specifier(parsed, source)
             if spec is None:
@@ -155,7 +163,8 @@ def imports(parsed):
                     whole = True
             if whole or not names:
                 names.append("")
-            rows.extend((first_line(node), last_line(node), spec, name) for name in dict.fromkeys(names))
+            rows.extend((first_line(node), last_line(node), spec, name, js_scope(parsed, node))
+                        for name in dict.fromkeys(names))
         elif node.type == "call_expression":
             function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
             if function is None or function.type != "identifier" or parsed.node_text(function) != "require":
@@ -174,8 +183,28 @@ def imports(parsed):
                                               else item.child_by_field_name("key"))
                              for item in pattern.named_children
                              if item.type in ("shorthand_property_identifier_pattern", "pair_pattern")] or [""]
-            rows.extend((first_line(holder), last_line(holder), spec, name) for name in dict.fromkeys(names))
+            scope = js_scope(parsed, holder)
+            rows.extend((first_line(holder), last_line(holder), spec, name, scope) for name in dict.fromkeys(names))
     return rows
+
+
+JS_FUNCTIONS = {"function_declaration", "generator_function_declaration", "function_expression", "function",
+                "generator_function", "arrow_function", "method_definition", "class_declaration", "class"}
+
+
+def js_scope(parsed, node):
+    """Names of the functions and classes around a JS/TS node, outermost first ("" when anonymous)."""
+    names = []
+    node = node.parent
+    while node is not None:
+        if node.type in JS_FUNCTIONS:
+            name = node.child_by_field_name("name")
+            if name is None and node.parent is not None and node.parent.type == "variable_declarator":
+                name = node.parent.child_by_field_name("name")
+            # An anonymous one is told apart by where it starts.
+            names.append(parsed.node_text(name) if name is not None else f"@{first_line(node)}")
+        node = node.parent
+    return tuple(reversed(names))
 
 
 def js_specifier(parsed, node):
@@ -188,7 +217,7 @@ def js_specifier(parsed, node):
 def import_signals(path, text):
     """Import signals for every import in a piece of source, read with the parser."""
     parsed = parse(path, text)
-    return [("import", path, module, name) for _, _, module, name in imports(parsed)] if parsed else []
+    return [("import", path, module, name) for _, _, module, name, _ in imports(parsed)] if parsed else []
 
 
 def import_paths(path, spec, hint=""):
@@ -325,6 +354,7 @@ def mentions(parsed, name, skip=()):
                  or (isinstance(node, ast.alias) and name in (node.name.split(".") + [node.asname]))
                  or (isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
                  or (isinstance(node, ast.Constant) and node.value == name)
+                 or (isinstance(node, ast.keyword) and node.arg == name)  # globals().update(helper=...)
                  # from .helper import * can bind the name without spelling it.
                  or (isinstance(node, ast.ImportFrom) and any(alias.name == "*" for alias in node.names)))
         if found:
@@ -366,14 +396,6 @@ def function_counts(parsed):
     """How many module-level defs each name has; typing.overload stubs are not separate functions."""
     return Counter(node.name for node in parsed.tree.body if isinstance(node, FUNCTIONS)
                    and not any(dotted_tail(item) == "overload" for item in node.decorator_list))
-
-
-def import_scopes(parsed):
-    """First line -> enclosing def/class names of each Python import statement."""
-    if not parsed.python:
-        return {}
-    return {item.lineno: tuple(scope.name for scope in chain) for item, chain, _ in statements(parsed.tree)
-            if isinstance(item, (ast.Import, ast.ImportFrom))}
 
 
 def owner(chain, base, head):
@@ -459,9 +481,36 @@ def call_lines(parsed, name, source):
 
 # Routes -------------------------------------------------------------------------------------------
 
+def route_receivers(parsed):
+    """Names this file binds to an app or router factory call (express(), express.Router(), Flask())."""
+    bound = set()
+    if parsed.python:
+        for node in ast.walk(parsed.tree):
+            if isinstance(node, (ast.Assign, ast.AnnAssign)) and isinstance(node.value, ast.Call):
+                if dotted_tail(node.value.func) in ROUTER_FACTORIES:
+                    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+                    bound.update(target.id for target in targets if isinstance(target, ast.Name))
+        return bound
+    for node in preorder(parsed.tree.root_node):
+        if node.type != "variable_declarator":
+            continue
+        name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
+        if name is None or value is None or name.type != "identifier":
+            continue
+        callee = (value.child_by_field_name("function") if value.type == "call_expression"
+                  else value.child_by_field_name("constructor") if value.type == "new_expression" else None)
+        if callee is not None and js_receiver(parsed, callee) in ROUTER_FACTORIES:
+            bound.add(parsed.node_text(name))
+    return bound
+
+
 def routes(parsed):
     """(line, route) for each route call: route("/x"), app.get("/x"), @Get("/x")."""
     rows = []
+    bound = route_receivers(parsed) if not parsed.go else set()
+
+    def router(name):
+        return name in bound or bool(ROUTE_RECEIVER.search(name))
     if parsed.python:
         decorators = {id(item) for node in ast.walk(parsed.tree) if isinstance(node, SCOPES)
                       for item in node.decorator_list}
@@ -474,7 +523,7 @@ def routes(parsed):
                 named = function.id in BARE_ROUTES or (function.id in ROUTE_CALLS and id(node) in decorators)
             else:
                 named = (isinstance(function, ast.Attribute) and function.attr in ROUTE_CALLS
-                         and (id(node) in decorators or bool(ROUTE_RECEIVER.search(receiver(function.value)))))
+                         and (id(node) in decorators or router(receiver(function.value))))
             if named:
                 rows.append((node.args[0].lineno, node.args[0].value))
         return sorted(rows)
@@ -499,7 +548,7 @@ def routes(parsed):
             held = function.child_by_field_name("property") or function.child_by_field_name("field")
             named = held is not None and parsed.node_text(held) in ROUTE_CALLS and (
                 (node.parent is not None and node.parent.type == "decorator")
-                or bool(ROUTE_RECEIVER.search(js_receiver(parsed, target))))
+                or router(js_receiver(parsed, target)))
         else:
             named = False
         if named:
@@ -654,11 +703,23 @@ def signals_of(file, parsed, shown, blobs, deadline):
     base_exists, base = blobs.parsed(previous, "base") if blobs.roots["base"] and not added_file else (False, None)
     if base_exists and base is None:
         return
-    head_imports = imports(head)
     # Names the base already imported in the same scope are not new, wherever they were: a moved
     # import is not looked up, but the same import added to another function is.
-    head_scopes, base_scopes = import_scopes(head), import_scopes(base) if base else {}
-    known = {(base_scopes.get(first, ()), module, name) for first, _, module, name in imports(base)} if base else set()
+    known = {(scope, module, name) for _, _, module, name, scope in imports(base)} if base else set()
+    # Each new import statement, keyed by its first added line: one bisect per statement, so a hunk of
+    # thousands of imports is read in n log n, and the deadline is checked as it goes.
+    added = sorted(line.target_line_no for hunk in parsed for line in hunk if line.is_added)
+    pending = {}
+    for count, (first, last, module, name, scope) in enumerate(imports(head)):
+        if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
+            yield None
+            return
+        if (scope, module, name) in known:
+            continue
+        index = bisect_left(added, first)
+        if index < len(added) and added[index] <= last:
+            names = pending.setdefault(added[index], {}).setdefault((first, last), [])
+            names.append((module, name))
     head_routes, base_routes = {}, {}
     for line, route in routes(head):
         head_routes.setdefault(line, []).append(route)
@@ -666,14 +727,7 @@ def signals_of(file, parsed, shown, blobs, deadline):
         base_routes.setdefault(line, []).append(route)
     base_guards = guards(base) if base and head.python else {}
     counts = (function_counts(base), function_counts(head)) if base_guards else None
-    emitted = set()
     for hunk in parsed:
-        added = {line.target_line_no for line in hunk if line.is_added}
-        statements_here = {}
-        for first, last, module, name in head_imports:
-            if ((head_scopes.get(first, ()), module, name) not in known
-                    and any(first <= number <= last for number in added)):
-                statements_here.setdefault((first, last), []).append((module, name))
         previous_line = hunk.target_start - 1  # Last head line seen, which a removed line follows.
         first_guard = None
         for line in hunk:
@@ -692,11 +746,9 @@ def signals_of(file, parsed, shown, blobs, deadline):
                 for route in base_routes.get(line.source_line_no, ()):
                     yield ("route", path, route, "")
             elif line.is_added:
-                for (first, last), names in statements_here.items():
-                    if first <= line.target_line_no <= last and (first, last) not in emitted:
-                        emitted.add((first, last))
-                        for module, name in names[:NAMES_PER_IMPORT]:
-                            yield ("import", path, module, name)
+                for names in pending.get(line.target_line_no, {}).values():
+                    for module, name in names[:NAMES_PER_IMPORT]:
+                        yield ("import", path, module, name)
                 for route in head_routes.get(line.target_line_no, ()):
                     yield ("route", path, route, "")
         if first_guard is not None:

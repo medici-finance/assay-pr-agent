@@ -931,5 +931,48 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"src/app.py": "from utils.money import charge\n"})
         self.assertEqual(self.evidence(base, head), [])
 
+    # Follow-ups from the deployed review of #209 revision 1.
+
+    def test_thousands_of_added_imports_are_matched_in_one_pass_with_the_deadline(self):
+        size = 3000
+        base = self.commit({"app.py": "pass\n"})
+        head = self.commit({"app.py": "".join(f"import mod{i}\n" for i in range(size))})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        with patch.object(edit_evidence, "bisect_left", wraps=edit_evidence.bisect_left) as searched:
+            found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        self.assertEqual(len(found), edit_evidence.MAX_SIGNALS)
+        self.assertLessEqual(searched.call_count, size)  # One search per import statement.
+        clock = iter([0] + [10**9] * 10)
+        with patch.object(edit_evidence.time, "monotonic", side_effect=lambda: next(clock)), \
+             patch.object(edit_evidence, "bisect_left", wraps=edit_evidence.bisect_left) as searched:
+            self.assertEqual(edit_evidence.signals(files, anchors, self.blobs(base, head), deadline=1), [])
+        self.assertEqual(searched.call_count, 0)  # The deadline is checked inside the pass.
+
+    def test_receivers_bound_to_an_app_or_router_are_routers(self):
+        base = self.commit({"web.js": "x;\n", "app.py": "pass\n"})
+        head = self.commit({"web.js": 'const api = express.Router();\nconst http = axios.create();\n'
+                                      'api.get("/orders", h);\nhttp.get("/users");\n',
+                            "app.py": 'api = Blueprint("api", __name__)\napi.add_url_rule("/items", view_func=v)\n'
+                                      'client = Client()\nclient.get("/tmp/x")\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual([signal for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))
+                          if signal[0] == "route"],
+                         [("route", "app.py", "/items", ""), ("route", "web.js", "/orders", "")])
+
+    def test_a_require_added_to_another_function_is_new(self):
+        base = self.commit({"config.js": "export const a = 1;\n",
+                            "app.js": 'function a() {\n  const c = require("./config");\n}\nfunction b() {\n}\n'})
+        head = self.commit({"app.js": 'function a() {\n  const c = require("./config");\n}\n'
+                                      'function b() {\n  const c = require("./config");\n}\n'})
+        self.assertEqual(self.evidence(base, head), ["Import target config.js:1: export const a = 1;"])
+
+    def test_a_keyword_binding_in_the_package_makes_the_submodule_ambiguous(self):
+        base = self.commit({"app.py": "pass\n", "pkg/__init__.py": "globals().update(helper=legacy)\n",
+                            "pkg/helper.py": "def fetch(): pass\n"})
+        head = self.commit({"app.py": "from pkg import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+
 if __name__ == "__main__":
     unittest.main()
