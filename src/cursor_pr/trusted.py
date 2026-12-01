@@ -74,7 +74,7 @@ def dotenv_value(text):
         match = ASSIGNMENT.fullmatch(line)
         if not match or match[1] != NAME:
             # A line that mentions the variable but does not assign it plainly is a mistake in the list.
-            if NAME in line and not line.startswith("#"):
+            if re.split(r"[=:\s]", line.removeprefix("export").strip(), maxsplit=1)[0] == NAME:
                 raise TrustError(f"{NAME} in the trusted file is not a NAME=value line")
             continue
         if found is not None:

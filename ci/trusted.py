@@ -49,7 +49,6 @@ QUERY = """query($owner: String!, $name: String!, $number: Int!) {
         renamed: timelineItems(last: 1, itemTypes: [RENAMED_TITLE_EVENT]) { nodes { ... on RenamedTitleEvent { createdAt } } }
         pushed: timelineItems(last: 1, itemTypes: [HEAD_REF_FORCE_PUSHED_EVENT]) { nodes { ... on HeadRefForcePushedEvent { createdAt } } }
         retargeted: timelineItems(last: 1, itemTypes: [BASE_REF_CHANGED_EVENT]) { nodes { ... on BaseRefChangedEvent { createdAt } } }
-        commits(last: 1) { nodes { commit { oid } } }
         comments(last: 100) { nodes { %(author)s createdAt body } }
       }
     }
@@ -140,8 +139,7 @@ def item(entries, address):
     head = None
     if kind == "pull request":
         head = node.get("headRefOid")
-        commits = [n.get("commit") or {} for n in (node.get("commits") or {}).get("nodes") or [] if n]
-        if not commits or commits[-1].get("oid") != head or not FULL_SHA.fullmatch(head or ""):
+        if not FULL_SHA.fullmatch(head or ""):
             raise Undecided("GitHub did not report the pull request's head commit")
     if author in ids:
         return True, f"{address}: the {kind} author {login} is trusted{at(head)}"

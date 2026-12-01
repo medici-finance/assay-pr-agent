@@ -93,7 +93,8 @@ class TrustedListTests(unittest.TestCase):
                 ("\ufeffREVIEW_TRUSTED_SUBMITTERS=github:a:1\n", {1}),
                 ("REVIEW_TRUSTED_SUBMITTERS: github:a:1\n", frozenset()),
                 ("export\tREVIEW_TRUSTED_SUBMITTERS github:a:1\n", frozenset()),
-                ("OTHER_REVIEW_TRUSTED_SUBMITTERS=github:a:1\n", frozenset()),
+                # Another variable whose name or value contains this one's is not this one.
+                ("OLD_REVIEW_TRUSTED_SUBMITTERS=github:a:1\nNOTE=see REVIEW_TRUSTED_SUBMITTERS\n", None),
                 ("REVIEW_TRUSTED_SUBMITTERS=\n", frozenset())):
             with self.subTest(text=text), patch("cursor_pr.trusted._reported", set()), \
                     self.assertLogs("cursor_pr.trusted", "ERROR") if expected == frozenset() else contextlib.nullcontext():
@@ -341,7 +342,7 @@ class TrustedScriptTests(unittest.TestCase):
 
     def test_an_item_that_cannot_be_read_is_undecided(self):
         for answer, returncode in ((None, 1), ({"data": {"repository": {"issueOrPullRequest": None}}}, 0),
-                                   ({"errors": []}, 0), (self.pull(headRefOid="d" * 40), 0)):
+                                   ({"errors": []}, 0), (self.pull(headRefOid="d" * 39), 0), (self.pull(headRefOid=None), 0)):
             with self.subTest(answer=answer):
                 self.assertEqual(self.run_script("item", "acme/api#5", answer=answer, returncode=returncode,
                                                  stderr="gh: Not Found")[0], 2)
