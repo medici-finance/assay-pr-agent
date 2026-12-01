@@ -1,0 +1,33 @@
+# Opt-in patch: the trusted submitters list (README, "Trusted submitters"). The bundled manifest
+# does not use it, so without it nothing changes. To opt in:
+#   1. Create the Secret from a git-ignored file holding the one line
+#      REVIEW_TRUSTED_SUBMITTERS=github.com:login:123,...
+#        kubectl -n pr-agent create secret generic pr-agent-trusted --from-file=trusted.env=<file>
+#   2. Uncomment the `patches` lines in kustomization.yaml (or add this file to the patches of your
+#      own Kustomization) and apply it.
+# The reviewer reads the file at every check, and Kubernetes updates a mounted Secret in place, so
+# adding or removing an account takes effect within a minute or two, without a rollout. Once
+# applied, a missing Secret or a broken list trusts nobody for automatic reviews.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-agent
+  namespace: pr-agent
+spec:
+  template:
+    spec:
+      containers:
+        - name: reviewer
+          env:
+            - name: REVIEW_TRUSTED_FILE
+              value: /run/pr-agent-trusted/trusted.env
+          volumeMounts:
+            - name: trusted
+              mountPath: /run/pr-agent-trusted
+              readOnly: true
+      volumes:
+        - name: trusted
+          secret:
+            secretName: pr-agent-trusted
+            optional: true
+            defaultMode: 0440

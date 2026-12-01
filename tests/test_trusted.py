@@ -113,6 +113,14 @@ class TrustedListTests(unittest.TestCase):
             self.assertIn("nobody is trusted", logs.output[0])
             self.assertNotIn("github.com:a:1", logs.output[0])
 
+    def test_without_a_list_each_project_keeps_its_own_settings(self):
+        from types import SimpleNamespace
+        for contributors in (None, frozenset(), frozenset({7, 8})):
+            with self.subTest(contributors=contributors):
+                project = SimpleNamespace(url="https://github.com/acme/api",
+                                          auto_review=SimpleNamespace(contributors=contributors))
+                self.assertEqual(trusted.automatic_contributors(project), contributors or frozenset())
+
     def test_the_environment_wins_over_the_file(self):
         (self.dir / ".env").write_text("OTHER=1\nREVIEW_TRUSTED_SUBMITTERS=github.com:file:1\n")
         self.assertEqual(trusted.ids("github.com"), {1})
@@ -204,22 +212,38 @@ class DeploymentTests(unittest.TestCase):
         self.assertIn(trusted.NAME, reviewer["environment"])
         self.assertIsNone(reviewer["environment"][trusted.NAME])
 
-    def test_kubernetes_reads_the_list_from_a_mounted_secret_file(self):
+    def test_the_bundled_kubernetes_manifest_has_no_list_and_the_opt_in_mounts_one(self):
         import yaml
         documents = [d for d in yaml.safe_load_all((ROOT / "k8s" / "pr-agent.yaml").read_text()) if d]
-        pod = next(d["spec"]["template"]["spec"] for d in documents if d.get("kind") in ("Deployment", "StatefulSet")
-                   and any(c["name"] == "reviewer" for c in d["spec"]["template"]["spec"]["containers"]))
-        reviewer = next(c for c in pod["containers"] if c["name"] == "reviewer")
-        # A file, not an environment variable: Kubernetes updates a mounted Secret in place, and the
-        # list is read at every check, so a removal takes effect without a rollout.
-        self.assertNotIn(trusted.NAME, [e["name"] for e in reviewer["env"]])
-        path = next(e["value"] for e in reviewer["env"] if e["name"] == trusted.FILE)
+        base = next(d for d in documents if d.get("kind") == "Deployment"
+                    and any(c["name"] == "reviewer" for c in d["spec"]["template"]["spec"]["containers"]))
+        # Opt-in: upgrading with the bundled manifest changes nothing.
+        text = (ROOT / "k8s" / "pr-agent.yaml").read_text()
+        self.assertNotIn(trusted.NAME, text)
+        self.assertNotIn(trusted.FILE, text)
+        self.assertNotIn("pr-agent-trusted", text)
+        kustomization = yaml.safe_load((ROOT / "k8s" / "kustomization.yaml").read_text())
+        self.assertNotIn("patches", kustomization)
+        self.assertIn("#   - path: trusted-submitters.yaml", (ROOT / "k8s" / "kustomization.yaml").read_text())
+        # The opt-in patch targets the bundled Deployment's reviewer and mounts the Secret as a file:
+        # Kubernetes updates a mounted Secret in place, and the list is read at every check.
+        patch_ = yaml.safe_load((ROOT / "k8s" / "trusted-submitters.yaml").read_text())
+        self.assertEqual((patch_["kind"], patch_["metadata"]), (base["kind"], {
+            "name": base["metadata"]["name"], "namespace": base["metadata"]["namespace"]}))
+        pod = patch_["spec"]["template"]["spec"]
+        self.assertEqual([c["name"] for c in pod["containers"]], ["reviewer"])
+        reviewer = pod["containers"][0]
+        self.assertEqual([e["name"] for e in reviewer["env"]], [trusted.FILE])
+        path = reviewer["env"][0]["value"]
         mount = next(m for m in reviewer["volumeMounts"] if path.startswith(m["mountPath"] + "/"))
         self.assertTrue(mount["readOnly"])
         self.assertNotIn("subPath", mount)  # a subPath mount is never updated
+        self.assertEqual(path, mount["mountPath"] + "/trusted.env")
         volume = next(v for v in pod["volumes"] if v["name"] == mount["name"])
         self.assertEqual(volume["secret"]["secretName"], "pr-agent-trusted")
-        self.assertEqual(path, mount["mountPath"] + "/trusted.env")
+        # The base's own volumes and mounts keep their names: the patch adds, it replaces nothing.
+        base_pod = base["spec"]["template"]["spec"]
+        self.assertNotIn(volume["name"], [v["name"] for v in base_pod["volumes"]])
 
 
 class ManualRequestTests(unittest.TestCase):

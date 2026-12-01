@@ -152,13 +152,6 @@ spec:
               value: "1"
             - name: REVIEW_LOGIN_DIR
               value: /model-auth
-            # Trusted submitters (README), read from the mounted Secret at every check, so an update
-            # to the Secret takes effect without a rollout. Without the Secret nobody is trusted for
-            # automatic reviews. Create it from a git-ignored file holding the one line
-            # REVIEW_TRUSTED_SUBMITTERS=github.com:login:123,... with
-            # kubectl -n pr-agent create secret generic pr-agent-trusted --from-file=trusted.env=<that file>
-            - name: REVIEW_TRUSTED_FILE
-              value: /run/pr-agent-trusted/trusted.env
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -174,9 +167,6 @@ spec:
               readOnly: true
             - name: model-auth
               mountPath: /model-auth
-            - name: trusted
-              mountPath: /run/pr-agent-trusted
-              readOnly: true
       volumes:
         - name: state
           persistentVolumeClaim:
@@ -190,11 +180,6 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 1Gi
-        - name: trusted
-          secret:
-            secretName: pr-agent-trusted
-            optional: true
-            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service

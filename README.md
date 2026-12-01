@@ -325,22 +325,37 @@ After a confirmed close, automatic reviews wait for a complete, verified read of
 
 #### Trusted submitters
 
-Keep a list of the accounts you trust in `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `host:login:numeric-id` entries, for example `github.com:octocat:583231,gitlab.example.com:jdoe:12`. The host is the forge host of the projects the entry applies to: an account ID means something only on its own host, so an entry for gitlab.com never trusts the account with the same ID on a self-hosted GitLab. Write the host in lowercase and without a port. An older entry that names the forge (`github:…`) is refused with a message saying what to write instead. The numeric ID is what the reviewer checks; the login is for the people who read the list.
+The trusted list is optional, and off unless you set it. It is one global filter on top of each project's own settings: `auto_review.contributors` and `requester_ids` keep working as before, and the list can only narrow which authors get automatic reviews. Agent loops working on this repository check the same list with `ci/trusted.py` before they act on an issue or pull request (see [AGENTS.md](AGENTS.md#trusted-submitters)). Without the list, nothing changes.
 
-The process environment wins. Otherwise the reviewer reads the variable from the file named by `REVIEW_TRUSTED_FILE`, an absolute path, or from `.env` at the root of a source checkout, never from the current directory. `.env` is git-ignored and left out of the image: copy [`.env.example`](.env.example), and never commit the list. The list is read again at every check, so a change to the file takes effect at the next poll without a restart. A list set in the environment changes only when the process restarts. Compose passes the variable to the `reviewer` service when your shell or the `.env` beside `compose.yaml` sets it; restart the service after you change it. Compose does not pass `REVIEW_TRUSTED_FILE` or mount a file, so set the variable itself there. The Kubernetes manifest mounts the Secret `pr-agent-trusted` as a file and points `REVIEW_TRUSTED_FILE` at it. Kubernetes updates a mounted Secret in place, so adding or removing an account takes effect within a minute or two, without a rollout:
+The list is `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `host:login:numeric-id` entries, for example `github.com:octocat:583231,gitlab.example.com:jdoe:12`. The host is the forge host of the projects the entry applies to. An account ID means something only on its own host, so an entry for gitlab.com never trusts the account with the same ID on a self-hosted GitLab. Write the host in lowercase and without a port. An older entry that names the forge (`github:…`) is refused with a message saying what to write instead. The numeric ID is what the reviewer checks; the login is for the people who read the list.
 
-```sh
-# trusted.env holds one line: REVIEW_TRUSTED_SUBMITTERS=github.com:octocat:583231
-kubectl -n pr-agent create secret generic pr-agent-trusted --from-file=trusted.env=trusted.env
-```
+With a list:
 
-Until the Secret exists, the named file is missing, and the Kubernetes reviewer trusts nobody for automatic reviews. To run without a list, as before, remove `REVIEW_TRUSTED_FILE` from the manifest.
+- An automatic review also requires the change author to be on it for the project's host, and this holds for subscribed changes too.
+- A project that omits `contributors` from `auto_review` takes the trusted list for its host as its contributors. A project that lists them reviews only those that are also trusted on its host, so the list never widens a project's own contributors. Without a list, a project without `contributors` gets no automatic reviews, as before.
+- A list that is set but cannot be used trusts nobody, and automatic reviews stop until it is fixed. That covers a named file that is missing, unreadable or does not set the variable, an empty value and a malformed entry. The log says what is wrong, without quoting the entries, when the problem appears and again when it is fixed.
+- The list follows the change's author, not the author of each commit on the branch. Anyone who can push to a pull request's branch already has write access to the base repository, which trusts them, or to the author's fork, which is the author's own responsibility.
+- Manual requests are not affected. Listed requesters can still ask for `/review`, `/review-mid`, `/review-max`, `/security-review` and `/visual-review` on any author's change, and an author outside `requester_ids` still cannot start one.
+- For an agent loop, a trusted person admits an untrusted issue with a comment that is exactly `/admit`. A pull request is admitted for one head commit, with `/admit <full commit ID>` or an `/admit` review. A later change lapses the admission.
 
-With a list, an automatic review also requires the change author to be on it for the project's host, and this holds for subscribed changes too. A project that omits `contributors` from `auto_review` takes the trusted list for its host as its contributors. A project that lists them reviews only those that are also trusted on its host, so the list never widens a project's own contributors. Without a list, nothing changes, and a project without `contributors` gets no automatic reviews. A list that is set but cannot be used trusts nobody: automatic reviews stop until it is fixed. That covers a named file that is missing, unreadable or does not set the variable, an empty value and a malformed entry. The log says what is wrong, without quoting the entries, when the problem appears and again when it is fixed.
+Where the reviewer reads it:
 
-The list follows the change's author, not the author of each commit on the branch. Anyone who can push to a pull request's branch already has write access to the base repository, which trusts them, or to the author's fork, which is the author's own responsibility.
+- The process environment wins.
+- Otherwise the file named by `REVIEW_TRUSTED_FILE`, an absolute path.
+- Otherwise `.env` at the root of a source checkout, never the current directory. `.env` is git-ignored and left out of the image: copy [`.env.example`](.env.example), and never commit the list.
 
-The list governs only automatic reviews. Listed requesters can still ask for `/review`, `/review-mid`, `/review-max`, `/security-review` and `/visual-review` on any author's change, and an author outside `requester_ids` still cannot start one. Agent loops working on this repository check the same list before they act, with `ci/trusted.py` (see [AGENTS.md](AGENTS.md#trusted-submitters)). For a loop, a trusted person admits an untrusted issue with a comment that is exactly `/admit`. A pull request is admitted for one head commit, with `/admit <full commit ID>` or an `/admit` review. A later change lapses the admission.
+The list is read again at every check, so a change to the file takes effect at the next poll without a restart. A list set in the environment changes only when the process restarts.
+
+- **Compose:** Compose passes the variable to the `reviewer` service when your shell or the `.env` beside `compose.yaml` sets it. Restart the service after you change it. Compose does not pass `REVIEW_TRUSTED_FILE` or mount a file, so set the variable itself there.
+- **Kubernetes:** the bundled manifest does not use the list. To opt in, create the Secret, then enable the patch [`k8s/trusted-submitters.yaml`](k8s/trusted-submitters.yaml) by uncommenting its `patches` lines in `k8s/kustomization.yaml`, or by adding it to your own Kustomization, and apply:
+
+  ```sh
+  # trusted.env holds one line: REVIEW_TRUSTED_SUBMITTERS=github.com:octocat:583231
+  kubectl -n pr-agent create secret generic pr-agent-trusted --from-file=trusted.env=trusted.env
+  kubectl apply -k k8s
+  ```
+
+  The patch mounts the Secret as a file and points `REVIEW_TRUSTED_FILE` at it. Kubernetes updates a mounted Secret in place, so adding or removing an account takes effect within a minute or two, without a rollout. Once the patch is applied, a missing Secret means nobody is trusted for automatic reviews.
 
 #### Review only what changed since the last automatic review
 
@@ -497,7 +512,7 @@ Mount the checkout for each project read-only and a writable volume at `/state` 
 | `REVIEW_GITLAB_BASE_URL` | HTTPS GitLab installation URL, including optional port and path prefix. An entry in `REVIEW_PROJECTS` can specify `gitlab_base`. |
 | `REVIEW_GITLAB_CA_FILE`, `REVIEW_GITLAB_CRL_FILE` | Optional absolute paths to a PEM private CA bundle and PEM CRL. The corresponding variables without `_FILE` accept inline PEM. Supply the same paths to setup, sync and reviewer. |
 | `REVIEW_WITHHELD_IDENTIFIERS` | Optional comma-separated identifiers to block in comments on internal and public projects. |
-| `REVIEW_TRUSTED_SUBMITTERS` | Optional comma-separated `host:login:numeric-id` list of trusted submitters, which narrows automatic reviews to their changes. See [Trusted submitters](#trusted-submitters). |
+| `REVIEW_TRUSTED_SUBMITTERS` | Optional, off by default: a comma-separated `host:login:numeric-id` list of trusted submitters, a global filter that narrows automatic reviews to their changes on top of each project's settings. See [Trusted submitters](#trusted-submitters). |
 | `REVIEW_TRUSTED_FILE` | Optional absolute path of a dotenv file that sets `REVIEW_TRUSTED_SUBMITTERS`, read at every check when the environment does not set it. A missing file trusts nobody. |
 | `REVIEW_PROJECTS` | JSON project list. Each entry has a forge, full HTTPS URL, checkout path, allowed human account IDs and optional `visibility` (`private` by default, `internal`, or `public`). Set the actual visibility to authorize posting on public or internal projects. |
 
