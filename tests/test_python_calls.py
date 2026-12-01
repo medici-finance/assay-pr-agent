@@ -1,3 +1,4 @@
+import sys
 import unittest
 import warnings
 from unittest.mock import patch
@@ -102,3 +103,37 @@ callback = lambda z=check(): z
     def test_invalid_source_leaves_syntax_index_available(self):
         for data in (b"def broken(:", b"\xff", b"a\x00b", b"def f(): pass\nx = " + b"-" * 7000 + b"1\nf()\n"):
             self.assertEqual(local_calls(data), set())
+
+    def test_lambda_and_comprehension_bodies_are_callers(self):
+        source = b"""def check(): pass
+callback = lambda: check()
+rows = [check() for item in items]
+pairs = {key: check() for key in items}
+lazy = (check() for item in items if check())
+def run():
+    return [check() for item in items], (lambda value: check())
+nested = [[check() for b in a] for a in items]
+"""
+        self.assertEqual(local_calls(source), {("check", n, "caller") for n in (2, 3, 4, 5, 7, 8)})
+        # A loop target, a lambda parameter or an enclosing local still hides the module function.
+        self.assertEqual(local_calls(b"def check(): pass\n[check() for check in items]\n"
+                                    b"lambda check: check()\ndef run(check):\n    return [check() for x in y]\n"
+                                    b"{a: check() for a in b for check in a}\n"), set())
+
+    def test_eager_annotations_are_callers(self):
+        source = b"def check(): return int\ndef run(x: check(), *args: check()) -> check(): pass\nlimit: check() = 1\n" \
+                 b"def body():\n    local: check() = 1\n"
+        # Python 3.14 defers annotations (PEP 649): there they never run when `def` does.
+        eager = {("check", 2, "caller"), ("check", 3, "caller")} if sys.version_info < (3, 14) else set()
+        self.assertEqual(local_calls(source), eager)
+        with patch.object(python_calls.sys, "version_info", (3, 12)):
+            self.assertEqual(local_calls(source), {("check", 2, "caller"), ("check", 3, "caller")})
+        lazy = b"from __future__ import annotations\n" + source
+        self.assertEqual(local_calls(lazy), set())
+        with patch.object(python_calls.sys, "version_info", (3, 14)):
+            self.assertEqual(local_calls(source), set())
+
+    def test_a_function_named_like_a_scope_table_is_told_apart_from_it(self):
+        source = b"def check(): pass\ndef genexpr(value=(item for item in items)): return check()\n" \
+                 b"class lambda_box: pass\ndef listcomp(v=[x for x in y]): return check()\n"
+        self.assertEqual(local_calls(source), {("check", 2, "caller"), ("check", 4, "caller")})

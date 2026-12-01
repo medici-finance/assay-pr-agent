@@ -746,7 +746,8 @@ def check(project, number, head, paths):
     except (Capped, TimeoutError):
         result["capped"] = True
     except FAILURES:
-        result["unavailable"] += 1
+        if not result.get("read_failed"):  # A forge read failure is already disclosed as such.
+            result["unavailable"] += 1
     return result
 
 
