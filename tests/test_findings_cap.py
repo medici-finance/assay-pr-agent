@@ -286,9 +286,9 @@ class MoreFindingsTests(unittest.TestCase):
         for n in range(1, 10):
             self.assertEqual(body.count(f"` Finding {n} `"), 1)
         # The first six keep their place ahead of the section.
-        self.assertLess(body.index("` Finding 6 `"), body.index("More findings"))
-        self.assertLess(body.index("More findings"), body.index("` Finding 7 `"))
-        self.assertNotIn("follow-up", body)
+        self.assertLess(body.index("` Finding 6 `"), body.index("<details><summary>More findings"))
+        self.assertLess(body.index("<details><summary>More findings"), body.index("` Finding 7 `"))
+        self.assertNotIn("follow-up comments below", body)
         self.assertIn("Model severity counts: 0 critical, 0 high, 9 medium", body)
 
     def test_verification_rows_name_a_finding_past_the_cap_as_its_section_counts_it(self):
@@ -489,8 +489,9 @@ class MoreFindingsTests(unittest.TestCase):
         report = {"provider": "cursor", "state": "reviewed", "head": self.head, "findings": findings,
                   "dropped": [], "omitted": [], "security": {"answered": True}}
         text = "\n".join(security.comment(report))
-        self.assertIn("**Findings**\n\n1 more finding past the cap left out: they held text the forge does not "
-                      "publish.\n", text)
+        self.assertIn("**Findings**\n\n1 more finding past the 8-finding cap follows the others, under More "
+                      "findings below, and in follow-up comments when this one cannot hold them.\n\n1 more finding past the cap left out: they "
+                      "held text the forge does not publish.\n", text)
 
     def test_a_follow_up_is_the_reviewers_own_comment_not_discussion(self):
         from cursor_pr import context
@@ -506,6 +507,13 @@ class MoreFindingsTests(unittest.TestCase):
         body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
         self.assertNotIn("2025550123", json.dumps(body))
 
+    def test_refused_text_past_what_an_annotation_quotes_does_not_withhold_it(self):
+        report = dict(self.report(6, 3), head=self.head)
+        report["findings"][7]["message"] = "x " * 400 + "Mail admin@example.com for access."
+        body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
+        self.assertEqual(len(body["output"]["annotations"]), 9)
+        self.assertNotIn("admin@example.com", json.dumps(body))
+
     def test_findings_past_the_cap_take_no_annotation_slot_from_a_policy_finding(self):
         report = dict(self.report(6, 60), head=self.head)
         report["policy_findings"] = [dict(path="ci/policy.yml", line=1, end_line=1, title="Policy changed",
@@ -515,6 +523,27 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual(len(annotations), 50)
         self.assertEqual(annotations[6]["path"], "ci/policy.yml")
         self.assertIn("Annotations mark 49 of the 66 model findings with a line", body["output"]["summary"])
+
+    def test_the_summary_points_to_findings_past_the_cap_when_it_has_no_room_for_their_section(self):
+        report = self.report(6, 3, message="m" * 900)
+        with patch.object(more_findings, "fitted_section", return_value=[]):
+            summary, *follow = self.posts(report)
+        self.assertNotIn("<details>", summary)
+        self.assertIn("3 more findings past the 6-finding cap follow the others, under More findings below, and "
+                      "in follow-up comments when this one cannot hold them.", summary)
+        self.assertEqual(len(follow), 1)
+
+    def test_findings_past_the_cap_leave_room_to_the_reading_order(self):
+        report = self.report(6, 40, message="m" * 900)
+        reading = "\n<details><summary>Suggested reading order</summary>\n\nStep 1.\n\n</details>\n"
+        with patch.object(cli, "walkthrough_section",
+                          side_effect=lambda report, spare: reading if spare >= len(reading) else ""):
+            summary, *follow = self.posts(report)
+        self.assertIn(reading, summary)
+        self.assertLess(summary.index("More findings:"), summary.index("Suggested reading order"))
+        joined = "".join([summary, *follow])
+        for n in range(7, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
 
     def test_line_comments_stay_within_the_cap(self):
         rows, left = inline.comments(self.report(6, 3))

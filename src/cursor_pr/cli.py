@@ -1183,6 +1183,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     shown_past_cap = [issue for issue, row in zip(past_cap, all_more_rows) if row is not None]
     cap = report.get("max_findings", len(capped))
     findings = [finding_line(issue, withheld=withheld) for issue in capped]
+    if more_rows:
+        # In the header, which every shortened form of the comment keeps, even one with no room for the section.
+        header.append(more_findings.pointer(len(more_rows), cap))
     if refused_more := len(all_more_rows) - len(more_rows):
         # In the header, which every shortened form of the comment keeps.
         header.append(f"{refused_more} more finding{'s' if refused_more > 1 else ''} past the cap left out: "
@@ -1311,13 +1314,12 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,
                                     receipt.advisory_line(report.get("receipt") or {}))
         text = text.removesuffix(ending) + advisory + ending
-        # The findings past the cap take what the sections above leave, which have no other place to go: what
+        # The suggested reading order is last and takes what the sections above leave. The findings past the
+        # cap come before it and take what it leaves: every section above has no other place to go, and what
         # does not fit here follows in the follow-up comments.
-        if section := more_findings.fitted_section(more_rows, cap, FORGE_COMMENT_BYTES - size_of(text)):
-            text = text.removesuffix(ending) + more_findings.text(section) + ending
-        # The suggested reading order is last: it takes only what every other part of the comment leaves.
         reading = walkthrough_section(report, FORGE_COMMENT_BYTES - size_of(text))
-        return text.removesuffix(ending) + reading + ending
+        section = more_findings.fitted_section(more_rows, cap, FORGE_COMMENT_BYTES - size_of(text) - size_of(reading))
+        return text.removesuffix(ending) + more_findings.text(section) + reading + ending
 
     # Ledger counts stay out of the comment: the ledger records this review only after the post.
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)

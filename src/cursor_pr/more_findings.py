@@ -29,6 +29,14 @@ def plural(count, noun):
     return f"{count} {noun}" + ("" if count == 1 else "s")
 
 
+def pointer(count, cap):
+    """The line a summary always keeps, even when it has no room for the section: where the findings past the
+    cap are."""
+    return (f"{plural(count, 'more finding')} past the {cap}-finding cap "
+            f"{'follows' if count == 1 else 'follow'} the others, under {TITLE} below, and in follow-up comments "
+            "when this one cannot hold them.")
+
+
 def section(rows, cap, shown):
     """The section's lines with the first `shown` rows and a pointer to the follow-up comments for the rest."""
     lines = ["", f"<details><summary>{TITLE}: {len(rows)} past the {cap}-finding cap</summary>", "", *rows[:shown]]

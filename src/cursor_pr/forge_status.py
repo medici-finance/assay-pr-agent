@@ -93,9 +93,11 @@ def annotation_rows(findings, withheld):
 def annotated(findings):
     """The model findings an annotation may carry. One past the cap whose text the forge helper refuses is left
     out, as the comment leaves it out: the helper refuses the whole check for one such annotation. The text is
-    tested as the annotation quotes it, with its line breaks joined, as the helper reads it."""
+    tested as the annotation quotes it, cut and with its line breaks joined, as the helper reads it: the cut also
+    keeps the refusal test linear in what is sent, however long the model's message."""
     return [f for f in findings if not (f.get("beyond_cap") and any(
-        isinstance(f.get(key), str) and refused(fence(f[key])) for key in ("path", "title", "message")))]
+        isinstance(f.get(key), str) and refused(fence(f[key], limit))
+        for key, limit in (("path", None), ("title", 255), ("message", 700))))]
 
 
 def annotation_groups(value, withheld=()):
@@ -134,10 +136,11 @@ def attribution(value):
     return "\n\n" + footer_line(receipt) if isinstance(receipt, dict) and "agent_version" in receipt else ""
 
 
-def limit_note(value):
+def limit_note(value, groups=None):
     """Fixed text and counts, when GitHub's annotation limit leaves out model findings with a line."""
-    count = len(annotation_rows(annotated(value["findings"]), ()))  # Those with a line an annotation can mark.
-    capped, _, past = annotation_groups(value)
+    capped, _, past = groups if groups is not None else annotation_groups(value)
+    # Those with a line an annotation can mark: the groups hold them all unless the limit cut them.
+    count = len(annotation_rows(annotated(value["findings"]), ()))
     if count <= (marked := len(capped) + len(past)):
         return ""
     return (f"\n\nAnnotations mark {marked} of the {count} model findings with a line, those within the cap "
@@ -145,11 +148,13 @@ def limit_note(value):
 
 
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):
+    groups = annotation_groups(value, withheld)
     body = {"name": NAME, "head_sha": head, "status": "completed",
             "conclusion": "success" if value["state"] in COMPLETE else "failure", "details_url": url,
-            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}{limit_note(value)}"
-                                                  f"{attribution(value)}",
-                       "annotations": annotations(value, withheld=withheld)}}
+            "output": {"title": title,
+                       "summary": f"Assay PR Agent review of {head}\n\n{detail}{limit_note(value, groups)}"
+                                  f"{attribution(value)}",
+                       "annotations": [row for group in groups for row in group]}}
     if external_id is not None:
         body["external_id"] = external_id  # Lets a failed rerun tell its own check from another review's.
     return body

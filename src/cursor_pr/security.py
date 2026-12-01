@@ -509,6 +509,8 @@ def comment(report, *, receipt_lines=(), attribution=True):
     refused = sum(row is None for row in more)
     refusal = ([f"{refused} more finding{'s' if refused > 1 else ''} past the cap left out: "
                 "they held text the forge does not publish.", ""] if refused else [])
+    if shown := sum(row is not None for row in more):
+        refusal = [more_findings.pointer(shown, MAX_FINDINGS), "", *refusal]
     # attribution=False: the plain line, which the retry keys are fitted with.
     footer = receipt.footer(receipt_lines, report.get("receipt") if attribution else None)
     sections = []  # (heading lines, rows): headings are always kept, rows only as room allows.
