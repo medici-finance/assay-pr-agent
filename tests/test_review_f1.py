@@ -340,6 +340,53 @@ class F1Tests(unittest.TestCase):
             f1_navigator.serve(nav, [ask(limit=12), ask(start_line=13)], io.StringIO(), log)
             self.assertEqual(entries(), [{"path": "x.py", "complete": False}, {"path": "x.py", "complete": True}])
 
+    def test_long_changed_line_needs_every_horizontal_slice(self):
+        (self.repo / "x.py").write_text("a" * 2000 + "\n")
+        self.git("commit", "-qam", "long line")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            log = self.root / "served"
+            def ask(**arguments):
+                return json.dumps({"jsonrpc":"2.0", "id":1, "method":"tools/call",
+                                   "params":{"name":"diff","arguments":dict(path="x.py", **arguments)}})
+            def complete():
+                return [json.loads(line)["complete"] for line in log.read_text().splitlines()]
+            first = nav.call("diff", {"path": "x.py"})
+            row = next(r for r in first["rows"] if r["text"].startswith("+a"))
+            f1_navigator.serve(nav, [ask()], io.StringIO(), log)
+            self.assertEqual(complete(), [False])
+            # A slice that skips bytes does not count; contiguous slices to the end do.
+            f1_navigator.serve(nav, [ask(column=row["next_column"] + 10)], io.StringIO(), log)
+            self.assertFalse(any(complete()[1:]))
+            log.unlink()
+            column, pages = 1, []
+            while column:
+                pages.append(ask(start_line=row["line"], limit=1, column=column))
+                page = nav.call("diff", {"path": "x.py", "start_line": row["line"], "limit": 1, "column": column})
+                column = page["rows"][0].get("next_column")
+            f1_navigator.serve(nav, [ask()] + pages[1:], io.StringIO(), log)
+            self.assertEqual(complete(), [False, True])
+
+    def test_mode_change_can_be_named_as_the_cause(self):
+        (self.repo / "y.py").write_text("subprocess.run(['./x.py'])\n")
+        (self.repo / "z.py").write_text("unchanged\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "caller")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "x.py").chmod(0o755)
+        (self.repo / "z.py").write_text("changed\n")
+        self.git("commit", "-qam", "mode")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def item(cause):
+                return dict(file="y.py", start_line=1, end_line=1, message=cause, severity="high",
+                            changed_file=cause, changed_line=0)
+            findings, dropped = f1.validated([item("x.py"), item("y.py")], nav)
+            self.assertEqual([f["message"] for f in findings], ["x.py"])
+            self.assertEqual(len(dropped), 1)
+            # A changed text file still needs a changed head line.
+            self.assertEqual(f1.validated([item("z.py")], nav)[0], [])
+
     def test_header_only_read_is_partial(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         profile = self.root / "login/codex"

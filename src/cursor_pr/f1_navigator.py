@@ -245,12 +245,13 @@ class Navigator:
                 yield row
 
     def patch_shape(self, path):
-        """Return the patch rows that add or remove a line, and the head lines the edit touches.
+        """Return the patch rows that add or remove a line, the head lines the edit touches, and
+        whether the patch changes the file mode.
 
         An added line is its own head line. A removed line touches the head lines on either side of the gap."""
         if path not in self.shapes:
-            rows, heads = set(), set()
-            following = 1
+            rows, heads, mode = set(), set(), False
+            following, in_hunks = 1, False
             for row in self.line_rows("diff", path, None, 1):
                 if "head_line" in row:
                     following = row["head_line"] + 1
@@ -263,7 +264,10 @@ class Navigator:
                 elif h := HUNK.match(row["text"].encode()):
                     # "+N,0" places a deletion after head line N; otherwise the hunk starts at line N.
                     following = int(h[3]) + (h[4] == b"0")
-            self.shapes[path] = (frozenset(rows), frozenset(heads))
+                    in_hunks = True
+                elif not in_hunks and row["text"].startswith("old mode "):
+                    mode = True
+            self.shapes[path] = (frozenset(rows), frozenset(heads), mode)
         return self.shapes[path]
 
     def lines(self, name, args):
@@ -387,9 +391,26 @@ def main():
         serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log)
 
 
+def credit(progress, changed, rows, column):
+    """Record the bytes of changed rows one diff page delivered; return whether every row is whole.
+
+    A row is whole once slices starting at its first byte reach its end, each beginning no later than
+    the end of what was already delivered. A diff without changed rows (binary, mode-only) needs any
+    non-empty row."""
+    if not changed:
+        return any(row["text"] for row in rows)
+    for row in rows:
+        line = row["line"]
+        covered = progress.get(line, 0)
+        if line not in changed or covered is True or column > covered + 1:
+            continue
+        progress[line] = max(covered, row["next_column"] - 1) if "next_column" in row else True
+    return sum(value is True for value in progress.values()) == len(changed)
+
+
 def serve(nav, requests, output, diff_log):
-    # A path counts as opened only once this pass has received every added and removed
-    # row of its patch. A diff without such rows (binary, mode-only) needs any non-empty row.
+    # A path counts as opened only once this pass has received every added and removed row of its
+    # patch in full, including the horizontal slices of a long line.
     served, touched, received = set(), set(), {}
     for line in requests:
         try:
@@ -407,17 +428,15 @@ def serve(nav, requests, output, diff_log):
             if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
                 page = json.loads(payload["content"][0]["text"])
                 path = page["path"]
-                rows = {row["line"] for row in page["rows"] if row["text"]}
-                if path in served or not rows:
+                if path in served or not page["rows"]:
                     continue
                 try:
-                    changed, _ = nav.patch_shape(path)
+                    changed = nav.patch_shape(path)[0]
                 except (ValueError, OSError, subprocess.SubprocessError):
                     continue
-                got = received.setdefault(path, set())
-                got.update(rows & changed)
-                complete = len(got) == len(changed)
-                if complete or path not in touched:
+                complete = credit(received.setdefault(path, {}), changed, page["rows"],
+                                  params["arguments"].get("column", 1))
+                if complete or (path not in touched and any(row["text"] for row in page["rows"])):
                     with open(diff_log, "a", encoding="utf-8") as log:
                         log.write(json.dumps({"path": path, "complete": complete}) + "\n")
                     touched.add(path)
