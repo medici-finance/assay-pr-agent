@@ -1,0 +1,77 @@
+"""Recompute the two historical baselines from their compact, public assignment ledgers."""
+import csv
+import json
+import math
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+def rows(path):
+    with path.open(newline="") as stream:
+        return list(csv.DictReader(stream))
+
+
+def total(records, field):
+    return sum(int(row[field] or 0) for row in records)
+
+
+def verify(actual, expected, label):
+    if not math.isclose(actual, expected, rel_tol=1e-12):
+        raise ValueError(f"{label}: calculated {actual}, expected {expected}")
+
+
+def regular():
+    path = ROOT / "reviewbench-219/results"
+    summary = json.loads((path / "results.json").read_bytes())
+    records = rows(path / "assignments.csv")
+    cohorts = []
+    for tier in ("regular", "max"):
+        selected = [row for row in records if row["tier"] == tier]
+        cases = {row["case"] for row in selected}
+        if len(cases) != 219 or len(selected) != 219:
+            raise ValueError(f"incomplete or duplicate {tier} records")
+        cohorts.append(cases)
+        published = summary["tiers"][tier]
+        verify(total(selected, "findings"), published["paired_findings"], "findings")
+        verify(total(selected, "calls"), published["paired_model_calls"], "calls")
+        for key, value in published["reported_tokens"].items():
+            verify(total(selected, key), value, key)
+        for severity, scores in published["grounded"].items():
+            for key in ("matchedTP", "matched", "coveredTP", "goldenTP"):
+                verify(total(selected, f"{severity}_{key}"), scores[key], key)
+            p = scores["matchedTP"] / scores["matched"]
+            r = scores["coveredTP"] / scores["goldenTP"]
+            f1 = 2 * p * r / (p + r) if p + r else 0
+            for key, value in (("precision", p), ("recall", r), ("f1", f1)):
+                verify(value, scores["micro"][key], f"{tier}/{severity}/{key}")
+        print(f"{tier}: 219 PRs, {published['grounded']['all']['micro']['f1']:.2%} grounded F1")
+    if cohorts[0] != cohorts[1] or len(records) != 438:
+        raise ValueError("Regular and Max must cover the same cases")
+
+
+def security():
+    path = ROOT / "security-pr/runs/2026-12-01-basic-sol62"
+    records = rows(path / "assignments.csv")
+    summary = json.loads((path / "summary.json").read_bytes())
+    ledger, = rows(path / "ledger.csv")
+    positives = [r for r in records if r["arm"] == "buggy"]
+    if len(records) != 28 or len({r["instance"] for r in records}) != 28 or len(positives) != 14:
+        raise ValueError("unexpected security cohort")
+    hits = sum(r["target_hit"] == "True" for r in positives)
+    findings = total(records, "findings")
+    for field, value in (("target_recall", hits / len(positives)),
+                         ("target_match_precision", hits / findings),
+                         ("target_match_f1", 2 * hits / (findings + len(positives)))):
+        verify(value, summary[field], field)
+        verify(value, float(ledger[field]), field)
+    for key in ("calls", "input_tokens", "cached_input_tokens", "output_tokens"):
+        verify(total(records, key), summary["reviewer"][key], key)
+    for col, key in (("judge_calls", "calls"), ("judge_input", "input_tokens"), ("judge_output", "output_tokens")):
+        verify(total(records, col), summary["judge"][key], col)
+    print(f"security: {hits}/14 target hits, {summary['target_match_f1']:.2%} target-match F1")
+
+
+if __name__ == "__main__":
+    regular()
+    security()

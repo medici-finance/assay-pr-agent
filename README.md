@@ -1083,3 +1083,5 @@ Before proposing a change to this repository, coding agents follow [AGENTS.md](A
 ## License
 
 This repository is licensed under the [Apache License 2.0](LICENSE). The license covers this project's own source. Third-party software that the image downloads or bundles keeps its own license and terms: the provider CLIs, PR-Agent, Assay’s forge library and Qualgen, and the scanners. The `/visual-review` command takes its format from THORChain's MIT-licensed [visual-review](https://gitlab.com/thorchain/misc/visual-review); none of its code is included.
+
+External benchmark rigs, archived results and reproduction commands are in the [benchmark guide](benchmarks/README.md).

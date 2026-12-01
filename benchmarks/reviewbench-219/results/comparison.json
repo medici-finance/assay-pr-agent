@@ -1,0 +1,812 @@
+{
+  "archived_baseline_attempts_excluded_from_cost": {
+    "regular": [
+      {
+        "key": "dotnet_sdk_53906-a2a01660",
+        "state": "findings-dropped",
+        "model_calls": 1,
+        "usage": {
+          "input_tokens": 20938,
+          "cached_input_tokens": 14208,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 396,
+          "reasoning_output_tokens": 130
+        },
+        "included_in_paired_roster": true
+      },
+      {
+        "key": "hughdidit_DAISy-Agency_309-ac6e2196",
+        "state": "over-budget",
+        "model_calls": 0,
+        "usage": null,
+        "included_in_paired_roster": true
+      },
+      {
+        "key": "ls1intum_Artemis_12479-237b3656",
+        "state": "findings-dropped",
+        "model_calls": 1,
+        "usage": {
+          "input_tokens": 20827,
+          "cached_input_tokens": 14208,
+          "cache_write_input_tokens": 0,
+          "output_tokens": 311,
+          "reasoning_output_tokens": 31
+        },
+        "included_in_paired_roster": false
+      }
+    ],
+    "max": []
+  },
+  "updated": "2026-12-01T21:05:42+00:00",
+  "target_prs": 219,
+  "upstream": {
+    "repo": "the-pr-agent/pr-agent",
+    "version": "0.50.0",
+    "command": "/review",
+    "max_model_tokens": 6000
+  },
+  "reviewer_and_judge_model": "Codex GPT-6.2 Sol via ChatGPT subscription",
+  "matcher": "ReviewBench 86b8fd643e7bbcf41d1cdddd54cc450a420075d1",
+  "scorer": "1647dbd747a2ccac70adeb30a70052ea4598cda924a4a95fcbce5b5748ce056d",
+  "progress": {
+    "original-6k": {
+      "completed": 136,
+      "scored": 136,
+      "outcomes": {
+        "partial": 96,
+        "reviewed": 26,
+        "over-budget": 14
+      },
+      "actually_called": 122,
+      "failed_cases": {
+        "konturio_disaster-ninja-fe_1237-09807d0d": "blocked"
+      },
+      "awaiting_review": 82
+    },
+    "regular": {
+      "completed": 219,
+      "scored": 219,
+      "outcomes": {
+        "degraded": 148,
+        "reviewed": 69,
+        "over-budget": 2
+      }
+    },
+    "max": {
+      "completed": 219,
+      "scored": 219,
+      "outcomes": {
+        "reviewed": 163,
+        "degraded": 55,
+        "partial": 1
+      }
+    }
+  },
+  "cohorts": {
+    "all": {
+      "prs": 136,
+      "keys": [
+        "AA-Factory_aafactory-prototype_17-a1978cb7",
+        "AY2526S2-CS2103T-W14-3_tp_152-e0a9ce03",
+        "AgentParadise_agent-paradise-standards-system_61-fbdecd6b",
+        "Alan-Jowett_sonde_148-c58a06a5",
+        "AntManThePro_TwistedsCommandCenter_13-78f6157e",
+        "Asjas_course-platform_946-ef3adc91",
+        "CLJunge_REFW.Umbra_88-600fa7cb",
+        "CommunityToolkit_Maui_3181-1e8d2e2f",
+        "ComposioHQ_agent-orchestrator_1277-76652c7c",
+        "DisciplinedSoftware_Codebase-Conversion_1-4b46d68c",
+        "EdV4H_usketch_534-719aa834",
+        "EtienneLescot_n8n-as-code_295-c85d30b5",
+        "FreeRTOS_FreeRTOS-Kernel_1379-c926adcf",
+        "Gibbs-Morris_mississippi_471-fdc4ff8d",
+        "Hermione-Granger-1176_artifacts_24-5d880a71",
+        "Imageomics_catalog_75-a8a7cdc7",
+        "JacobPEvans_ansible-splunk_120-252ddc57",
+        "LegionIO_legion-interlink_16-c3dafce0",
+        "LittleAndi_FileHorizon_19-958f48b3",
+        "Martian-Engineering_lossless-claw_307-9b9a04b6",
+        "Marvell-Consulting_statswales-frontend_626-30ba27a5",
+        "MatthewPeterKelly_fractal-renderer_163-0d3f5f18",
+        "Mirkiux_featkit_17-de0187b0",
+        "NCATSTranslator_translator-ingests_336-efb31e9c",
+        "NKUST-ITC_NKUST-AP-Flutter_349-9586cd0a",
+        "NestDevLab_nestjs-yalc_123-3ce6ba57",
+        "NightHawkATL_ntp-dashboard_84-2f4b8699",
+        "NightHawkATL_ntp-dashboard_96-23782271",
+        "Nixbug_entebus-android-operator_67-21b50bbb",
+        "Nixbug_entebus-web-executive_120-630b29d5",
+        "OpenDevicePartnership_embedded-services_793-f63a0246",
+        "PaulStSmith_PostmanOpenAPIConverter_7-41a95f20",
+        "PaulStSmith_figlet-comment-generator_32-1d0b6642",
+        "PierreJanineh_TechDebtMCP_135-16a54f0f",
+        "Pushedskydiver_chief-clancy_216-6baec2ab",
+        "ROCm_TransferBench_256-1cfd8bd9",
+        "RobertAgterhuis_myAgentic-IT-Project-team-V2_331-980b84fa",
+        "Serapieum-of-alex_statista_130-31bd61f4",
+        "SiaFoundation_indexd_939-933dc46d",
+        "SpanPanel_span_207-212c534d",
+        "T-K-233_Actuator-Control_7-87a346b7",
+        "TrossenRobotics_trumi_7-65b522c8",
+        "Tzeusy_butlers_1021-403e15fe",
+        "Tzeusy_butlers_990-d66a3fe8",
+        "Tzeusy_butlers_997-6890b2bc",
+        "UniverseCitiz3n_msgraph-kb-mcp_2-3e0bfe72",
+        "VeyronSakai_UniCortex_162-e74a1d69",
+        "Waferguard_waferguard-ml_17-62d4f66f",
+        "WhatIfWeDigDeeper_application-tracker_261-c1bdc879",
+        "YasserShkeir_django-smart-ratelimit_25-d7c5c7c2",
+        "ZhuoZhuoCrayon_throttled-py_135-94c7df60",
+        "agent-sh_agentsys_298-a5224fae",
+        "alexbol99_flatten-js_244-2f55807e",
+        "allan-mobley-jr_gimmes_468-e1477f8b",
+        "andresharpe_dotbot_131-cf5016a1",
+        "anokye-labs_kbexplorer_38-cf24fe27",
+        "ardevd_jadx-collaboration_3-853179dc",
+        "arolariu_arolariu.ro_615-ef4814f4",
+        "auspatious_ldn-lulc_44-bc5877c7",
+        "basecamp_basecamp-cli_415-f78f6fb8",
+        "basecamp_omarchy_5203-617eca58",
+        "biralavor_42_transcendence_115-928703e9",
+        "bitmovin_bitmovin-player-ui_848-9d3d63c3",
+        "blamechris_chroxy_2266-7febfc48",
+        "bndF1_wavely_133-70f0d898",
+        "bndF1_wavely_198-38986612",
+        "brendanjerwin_simple_wiki_766-dc1bd9ae",
+        "brianc_node-postgres_3650-b922f0dd",
+        "burglekitt_worktree_17-276940da",
+        "caasi_town-zero_6-f6ef91ce",
+        "calkit_calkit_757-872db6c9",
+        "capawesome-team_cli_126-2d997db6",
+        "capawesome-team_cli_127-5c1cc1c9",
+        "cardstack_boxel_4369-e9a6ef34",
+        "cds-snc_notification-terraform_2458-f3a830d5",
+        "chrisdevchroma_gsd-ng_16-3a6681c0",
+        "cjolivier01_hm-cupano_14-03aa0246",
+        "cli_cli_13175-75909ed2",
+        "cmik_apilix_12-0c34439a",
+        "concord-consortium_collaborative-learning_2816-16329ddc",
+        "confluentinc_mcp-confluent_143-abcb5d9f",
+        "cybershoe_PingBar_4-e40744b3",
+        "davidortinau_SentenceStudio_68-ac86e5c3",
+        "davidortinau_SentenceStudio_72-8941b5da",
+        "demaconsulting_BuildMark_137-74a4b88d",
+        "demaconsulting_TemplateDotNetLibrary_84-917f008d",
+        "dotnet_android_11084-ac02d09a",
+        "dotnet_efcore_38115-009f4190",
+        "dotnet_sdk_53693-e993b64d",
+        "dotnet_sdk_53906-a2a01660",
+        "dougborg_katana-openapi-client_309-dfc5d17b",
+        "edercnj_ia-dev-environment_134-986305ff",
+        "edercnj_ia-dev-environment_198-76a99258",
+        "edercnj_ia-dev-environment_202-7e51d062",
+        "evdboom_Bindery_63-3dd03d66",
+        "everruns_bashkit_1314-9afc1db1",
+        "fentas_b_136-6423e610",
+        "fernando-msa_bacula-log-archiver_1-bc9e7308",
+        "fivetran_fivetran-csdk-connectors_6-7449da11",
+        "franklesniak_PSStyleGuide_47-3dfce1e3",
+        "fredericboyer_dev-team_797-3bc9ea25",
+        "gagneurlab_PROTRIDER_10-b462b109",
+        "github_copilot-sdk_1049-4f18d31b",
+        "github_gh-aw_26515-b028adc4",
+        "godaddy_antares_142-12f376d0",
+        "godotengine_godot-angle-static_18-71c01496",
+        "gtronset_tablo-legacy-m3u_30-051c9cf3",
+        "hackforla_devops-security_154-dabde0cb",
+        "handlebars-lang_handlebars.js_2132-dcaafb42",
+        "haoling_diary-notebook-blog-transformer_24-876934a6",
+        "heyitsaamir_teamscli_31-ec0e9d9a",
+        "hoangsonww_Claude-Code-Agent-Monitor_58-cd6b385a",
+        "hughdidit_DAISy-Agency_274-1c88a238",
+        "hughdidit_DAISy-Agency_294-690f26b6",
+        "hughdidit_DAISy-Agency_309-ac6e2196",
+        "iTwin_presentation_1288-31c0f13a",
+        "indice-co_Indice.Cryptography_18-5c0b52a3",
+        "jannekbuengener_Claire_de_Binare_1550-67c39c63",
+        "jeduden_mdsmith_112-ac0127ef",
+        "jeduden_mdsmith_125-06f9d050",
+        "jenreh_appkit_48-0c634d30",
+        "jongalloway_DiagramForge_101-8be727e4",
+        "joshjohanning_bulk-github-repo-settings-sync-action_120-7d62e090",
+        "joshjohanning_npm-version-check-action_92-a9fce756",
+        "k1LoW_gh-copilot-review_9-f9828193",
+        "khanjal_gig-logger_430-f5e5bf9b",
+        "kodrunhq_opencode-autopilot_86-3bb1ca09",
+        "konturio_disaster-ninja-fe_1081-d2c0c636",
+        "konturio_disaster-ninja-fe_1082-a54020e9",
+        "konturio_disaster-ninja-fe_1115-f5f539ca",
+        "konturio_disaster-ninja-fe_1128-421e2dbe",
+        "konturio_disaster-ninja-fe_1166-72806601",
+        "konturio_disaster-ninja-fe_1203-65f8e8d6",
+        "konturio_disaster-ninja-fe_1208-04c27fe9",
+        "konturio_disaster-ninja-fe_1230-d169e9da",
+        "konturio_disaster-ninja-fe_1234-2271e590"
+      ],
+      "arms": {
+        "original-6k": {
+          "findings": 133,
+          "unmatched": 68,
+          "states": {
+            "reviewed": 26,
+            "partial": 96,
+            "over-budget": 14
+          },
+          "grounded": {
+            "high": {
+              "goldenTP": 111,
+              "coveredTP": 6,
+              "matched": 6,
+              "matchedTP": 6,
+              "micro": {
+                "precision": 1.0,
+                "recall": 0.05405405405405406,
+                "f1": 0.10256410256410257
+              },
+              "macro": {
+                "precision": 1.0,
+                "recall": 0.06504065040650406,
+                "f1": 0.12213740458015267
+              }
+            },
+            "all": {
+              "goldenTP": 1623,
+              "coveredTP": 63,
+              "matched": 65,
+              "matchedTP": 51,
+              "micro": {
+                "precision": 0.7846153846153846,
+                "recall": 0.038817005545286505,
+                "f1": 0.07397430584334852
+              },
+              "macro": {
+                "precision": 0.7659574468085106,
+                "recall": 0.0614966424374548,
+                "f1": 0.11385238611029912
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 3243866,
+            "cached_input_tokens": 2089984,
+            "output_tokens": 52027,
+            "total_tokens": 3295893,
+            "model_calls": 122,
+            "tool_calls": 0,
+            "elapsed_seconds": 2180.926,
+            "per_pr_total_tokens": 24234.507352941175,
+            "median_sequential_seconds": 16.128,
+            "metered_prs": 136,
+            "missing_usage_prs": 0
+          },
+          "native_prompt_tokens": {
+            "model_called_prs": 122,
+            "maximum_submitted": 4952,
+            "sum_submitted": 498995,
+            "cap": 6000
+          }
+        },
+        "regular": {
+          "findings": 235,
+          "unmatched": 121,
+          "states": {
+            "reviewed": 44,
+            "degraded": 91,
+            "over-budget": 1
+          },
+          "grounded": {
+            "high": {
+              "goldenTP": 111,
+              "coveredTP": 10,
+              "matched": 8,
+              "matchedTP": 8,
+              "micro": {
+                "precision": 1.0,
+                "recall": 0.09009009009009009,
+                "f1": 0.1652892561983471
+              },
+              "macro": {
+                "precision": 1.0,
+                "recall": 0.13211382113821138,
+                "f1": 0.2333931777378815
+              }
+            },
+            "all": {
+              "goldenTP": 1623,
+              "coveredTP": 103,
+              "matched": 114,
+              "matchedTP": 87,
+              "micro": {
+                "precision": 0.7631578947368421,
+                "recall": 0.06346272335181762,
+                "f1": 0.11718091053529746
+              },
+              "macro": {
+                "precision": 0.7407407407407407,
+                "recall": 0.0887869264643405,
+                "f1": 0.15856757110677452
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 2725501,
+            "cached_input_tokens": 1771264,
+            "output_tokens": 56568,
+            "total_tokens": 2782069,
+            "model_calls": 135,
+            "tool_calls": null,
+            "elapsed_seconds": 3338.57,
+            "per_pr_total_tokens": 20456.389705882353,
+            "median_sequential_seconds": 19.61,
+            "metered_prs": 136,
+            "missing_usage_prs": 0
+          }
+        },
+        "max": {
+          "findings": 595,
+          "unmatched": 322,
+          "states": {
+            "reviewed": 102,
+            "degraded": 34
+          },
+          "grounded": {
+            "high": {
+              "goldenTP": 111,
+              "coveredTP": 24,
+              "matched": 22,
+              "matchedTP": 21,
+              "micro": {
+                "precision": 0.9545454545454546,
+                "recall": 0.21621621621621623,
+                "f1": 0.35257082896117525
+              },
+              "macro": {
+                "precision": 0.9705882352941176,
+                "recall": 0.2769918699186992,
+                "f1": 0.43098643380393986
+              }
+            },
+            "all": {
+              "goldenTP": 1623,
+              "coveredTP": 251,
+              "matched": 273,
+              "matchedTP": 224,
+              "micro": {
+                "precision": 0.8205128205128205,
+                "recall": 0.15465187923598275,
+                "f1": 0.2602511138112596
+              },
+              "macro": {
+                "precision": 0.7947826086956522,
+                "recall": 0.18020327602026973,
+                "f1": 0.2937938529286972
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 11933564,
+            "cached_input_tokens": 5154688,
+            "output_tokens": 320429,
+            "total_tokens": 12253993,
+            "model_calls": 398,
+            "tool_calls": null,
+            "elapsed_seconds": 9705.86,
+            "per_pr_total_tokens": 90102.88970588235,
+            "median_sequential_seconds": 73.53,
+            "metered_prs": 136,
+            "missing_usage_prs": 0
+          }
+        }
+      },
+      "improvement_over_original_pp": {
+        "regular": {
+          "high": {
+            "micro": {
+              "precision": 0.0,
+              "recall": 3.6036036036036028,
+              "f1": 6.2725153634244535
+            },
+            "macro": {
+              "precision": 0.0,
+              "recall": 6.707317073170732,
+              "f1": 11.125577315772885
+            }
+          },
+          "all": {
+            "micro": {
+              "precision": -2.1457489878542457,
+              "recall": 2.464571780653111,
+              "f1": 4.320660469194894
+            },
+            "macro": {
+              "precision": -2.5216706067769934,
+              "recall": 2.72902840268857,
+              "f1": 4.471518499647541
+            }
+          }
+        },
+        "max": {
+          "high": {
+            "micro": {
+              "precision": -4.545454545454541,
+              "recall": 16.216216216216218,
+              "f1": 25.00067263970727
+            },
+            "macro": {
+              "precision": -2.941176470588236,
+              "recall": 21.195121951219512,
+              "f1": 30.88490292237872
+            }
+          },
+          "all": {
+            "micro": {
+              "precision": 3.589743589743588,
+              "recall": 11.583487369069626,
+              "f1": 18.627680796791108
+            },
+            "macro": {
+              "precision": 2.882516188714157,
+              "recall": 11.870663358281492,
+              "f1": 17.99414668183981
+            }
+          }
+        }
+      }
+    },
+    "within_budget": {
+      "prs": 122,
+      "keys": [
+        "AA-Factory_aafactory-prototype_17-a1978cb7",
+        "AY2526S2-CS2103T-W14-3_tp_152-e0a9ce03",
+        "AgentParadise_agent-paradise-standards-system_61-fbdecd6b",
+        "Alan-Jowett_sonde_148-c58a06a5",
+        "AntManThePro_TwistedsCommandCenter_13-78f6157e",
+        "CLJunge_REFW.Umbra_88-600fa7cb",
+        "CommunityToolkit_Maui_3181-1e8d2e2f",
+        "ComposioHQ_agent-orchestrator_1277-76652c7c",
+        "DisciplinedSoftware_Codebase-Conversion_1-4b46d68c",
+        "EdV4H_usketch_534-719aa834",
+        "EtienneLescot_n8n-as-code_295-c85d30b5",
+        "FreeRTOS_FreeRTOS-Kernel_1379-c926adcf",
+        "Gibbs-Morris_mississippi_471-fdc4ff8d",
+        "Hermione-Granger-1176_artifacts_24-5d880a71",
+        "Imageomics_catalog_75-a8a7cdc7",
+        "JacobPEvans_ansible-splunk_120-252ddc57",
+        "LegionIO_legion-interlink_16-c3dafce0",
+        "LittleAndi_FileHorizon_19-958f48b3",
+        "Martian-Engineering_lossless-claw_307-9b9a04b6",
+        "Marvell-Consulting_statswales-frontend_626-30ba27a5",
+        "MatthewPeterKelly_fractal-renderer_163-0d3f5f18",
+        "Mirkiux_featkit_17-de0187b0",
+        "NCATSTranslator_translator-ingests_336-efb31e9c",
+        "NKUST-ITC_NKUST-AP-Flutter_349-9586cd0a",
+        "NestDevLab_nestjs-yalc_123-3ce6ba57",
+        "NightHawkATL_ntp-dashboard_84-2f4b8699",
+        "NightHawkATL_ntp-dashboard_96-23782271",
+        "Nixbug_entebus-android-operator_67-21b50bbb",
+        "Nixbug_entebus-web-executive_120-630b29d5",
+        "OpenDevicePartnership_embedded-services_793-f63a0246",
+        "PaulStSmith_PostmanOpenAPIConverter_7-41a95f20",
+        "PaulStSmith_figlet-comment-generator_32-1d0b6642",
+        "PierreJanineh_TechDebtMCP_135-16a54f0f",
+        "Pushedskydiver_chief-clancy_216-6baec2ab",
+        "ROCm_TransferBench_256-1cfd8bd9",
+        "RobertAgterhuis_myAgentic-IT-Project-team-V2_331-980b84fa",
+        "Serapieum-of-alex_statista_130-31bd61f4",
+        "SiaFoundation_indexd_939-933dc46d",
+        "SpanPanel_span_207-212c534d",
+        "T-K-233_Actuator-Control_7-87a346b7",
+        "TrossenRobotics_trumi_7-65b522c8",
+        "UniverseCitiz3n_msgraph-kb-mcp_2-3e0bfe72",
+        "VeyronSakai_UniCortex_162-e74a1d69",
+        "Waferguard_waferguard-ml_17-62d4f66f",
+        "WhatIfWeDigDeeper_application-tracker_261-c1bdc879",
+        "YasserShkeir_django-smart-ratelimit_25-d7c5c7c2",
+        "ZhuoZhuoCrayon_throttled-py_135-94c7df60",
+        "agent-sh_agentsys_298-a5224fae",
+        "alexbol99_flatten-js_244-2f55807e",
+        "allan-mobley-jr_gimmes_468-e1477f8b",
+        "andresharpe_dotbot_131-cf5016a1",
+        "anokye-labs_kbexplorer_38-cf24fe27",
+        "ardevd_jadx-collaboration_3-853179dc",
+        "auspatious_ldn-lulc_44-bc5877c7",
+        "basecamp_basecamp-cli_415-f78f6fb8",
+        "basecamp_omarchy_5203-617eca58",
+        "biralavor_42_transcendence_115-928703e9",
+        "bitmovin_bitmovin-player-ui_848-9d3d63c3",
+        "blamechris_chroxy_2266-7febfc48",
+        "bndF1_wavely_133-70f0d898",
+        "bndF1_wavely_198-38986612",
+        "brianc_node-postgres_3650-b922f0dd",
+        "burglekitt_worktree_17-276940da",
+        "caasi_town-zero_6-f6ef91ce",
+        "calkit_calkit_757-872db6c9",
+        "capawesome-team_cli_126-2d997db6",
+        "capawesome-team_cli_127-5c1cc1c9",
+        "cds-snc_notification-terraform_2458-f3a830d5",
+        "chrisdevchroma_gsd-ng_16-3a6681c0",
+        "cjolivier01_hm-cupano_14-03aa0246",
+        "cli_cli_13175-75909ed2",
+        "cmik_apilix_12-0c34439a",
+        "concord-consortium_collaborative-learning_2816-16329ddc",
+        "confluentinc_mcp-confluent_143-abcb5d9f",
+        "cybershoe_PingBar_4-e40744b3",
+        "demaconsulting_BuildMark_137-74a4b88d",
+        "demaconsulting_TemplateDotNetLibrary_84-917f008d",
+        "dotnet_android_11084-ac02d09a",
+        "dotnet_efcore_38115-009f4190",
+        "dotnet_sdk_53693-e993b64d",
+        "dotnet_sdk_53906-a2a01660",
+        "dougborg_katana-openapi-client_309-dfc5d17b",
+        "evdboom_Bindery_63-3dd03d66",
+        "everruns_bashkit_1314-9afc1db1",
+        "fentas_b_136-6423e610",
+        "fernando-msa_bacula-log-archiver_1-bc9e7308",
+        "fivetran_fivetran-csdk-connectors_6-7449da11",
+        "franklesniak_PSStyleGuide_47-3dfce1e3",
+        "fredericboyer_dev-team_797-3bc9ea25",
+        "gagneurlab_PROTRIDER_10-b462b109",
+        "github_copilot-sdk_1049-4f18d31b",
+        "godaddy_antares_142-12f376d0",
+        "godotengine_godot-angle-static_18-71c01496",
+        "gtronset_tablo-legacy-m3u_30-051c9cf3",
+        "hackforla_devops-security_154-dabde0cb",
+        "handlebars-lang_handlebars.js_2132-dcaafb42",
+        "haoling_diary-notebook-blog-transformer_24-876934a6",
+        "heyitsaamir_teamscli_31-ec0e9d9a",
+        "hoangsonww_Claude-Code-Agent-Monitor_58-cd6b385a",
+        "hughdidit_DAISy-Agency_274-1c88a238",
+        "hughdidit_DAISy-Agency_294-690f26b6",
+        "hughdidit_DAISy-Agency_309-ac6e2196",
+        "iTwin_presentation_1288-31c0f13a",
+        "indice-co_Indice.Cryptography_18-5c0b52a3",
+        "jannekbuengener_Claire_de_Binare_1550-67c39c63",
+        "jeduden_mdsmith_112-ac0127ef",
+        "jeduden_mdsmith_125-06f9d050",
+        "jongalloway_DiagramForge_101-8be727e4",
+        "joshjohanning_bulk-github-repo-settings-sync-action_120-7d62e090",
+        "joshjohanning_npm-version-check-action_92-a9fce756",
+        "k1LoW_gh-copilot-review_9-f9828193",
+        "khanjal_gig-logger_430-f5e5bf9b",
+        "kodrunhq_opencode-autopilot_86-3bb1ca09",
+        "konturio_disaster-ninja-fe_1081-d2c0c636",
+        "konturio_disaster-ninja-fe_1082-a54020e9",
+        "konturio_disaster-ninja-fe_1115-f5f539ca",
+        "konturio_disaster-ninja-fe_1128-421e2dbe",
+        "konturio_disaster-ninja-fe_1166-72806601",
+        "konturio_disaster-ninja-fe_1203-65f8e8d6",
+        "konturio_disaster-ninja-fe_1208-04c27fe9",
+        "konturio_disaster-ninja-fe_1230-d169e9da",
+        "konturio_disaster-ninja-fe_1234-2271e590"
+      ],
+      "arms": {
+        "original-6k": {
+          "findings": 133,
+          "unmatched": 68,
+          "states": {
+            "reviewed": 26,
+            "partial": 96
+          },
+          "grounded": {
+            "high": {
+              "goldenTP": 95,
+              "coveredTP": 6,
+              "matched": 6,
+              "matchedTP": 6,
+              "micro": {
+                "precision": 1.0,
+                "recall": 0.06315789473684211,
+                "f1": 0.11881188118811882
+              },
+              "macro": {
+                "precision": 1.0,
+                "recall": 0.07407407407407407,
+                "f1": 0.13793103448275862
+              }
+            },
+            "all": {
+              "goldenTP": 1391,
+              "coveredTP": 63,
+              "matched": 65,
+              "matchedTP": 51,
+              "micro": {
+                "precision": 0.7846153846153846,
+                "recall": 0.04529115744069015,
+                "f1": 0.08563889333120102
+              },
+              "macro": {
+                "precision": 0.7659574468085106,
+                "recall": 0.06867125072182453,
+                "f1": 0.12604228929026026
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 3243866,
+            "cached_input_tokens": 2089984,
+            "output_tokens": 52027,
+            "total_tokens": 3295893,
+            "model_calls": 122,
+            "tool_calls": 0,
+            "elapsed_seconds": 2172.36,
+            "per_pr_total_tokens": 27015.516393442624,
+            "median_sequential_seconds": 16.8555,
+            "metered_prs": 122,
+            "missing_usage_prs": 0
+          },
+          "native_prompt_tokens": {
+            "model_called_prs": 122,
+            "maximum_submitted": 4952,
+            "sum_submitted": 498995,
+            "cap": 6000
+          }
+        },
+        "regular": {
+          "findings": 208,
+          "unmatched": 108,
+          "states": {
+            "reviewed": 44,
+            "degraded": 77,
+            "over-budget": 1
+          },
+          "grounded": {
+            "high": {
+              "goldenTP": 95,
+              "coveredTP": 10,
+              "matched": 8,
+              "matchedTP": 8,
+              "micro": {
+                "precision": 1.0,
+                "recall": 0.10526315789473684,
+                "f1": 0.1904761904761905
+              },
+              "macro": {
+                "precision": 1.0,
+                "recall": 0.15046296296296297,
+                "f1": 0.26156941649899396
+              }
+            },
+            "all": {
+              "goldenTP": 1391,
+              "coveredTP": 93,
+              "matched": 100,
+              "matchedTP": 77,
+              "micro": {
+                "precision": 0.77,
+                "recall": 0.06685837526959022,
+                "f1": 0.123033838171244
+              },
+              "macro": {
+                "precision": 0.7486772486772487,
+                "recall": 0.09413219160204307,
+                "f1": 0.16723740113120517
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 2434041,
+            "cached_input_tokens": 1575936,
+            "output_tokens": 50051,
+            "total_tokens": 2484092,
+            "model_calls": 121,
+            "tool_calls": null,
+            "elapsed_seconds": 2889.77,
+            "per_pr_total_tokens": 20361.409836065573,
+            "median_sequential_seconds": 19.16,
+            "metered_prs": 122,
+            "missing_usage_prs": 0
+          }
+        },
+        "max": {
+          "findings": 525,
+          "unmatched": 278,
+          "states": {
+            "reviewed": 93,
+            "degraded": 29
+          },
+          "grounded": {
+            "high": {
+              "goldenTP": 95,
+              "coveredTP": 23,
+              "matched": 21,
+              "matchedTP": 20,
+              "micro": {
+                "precision": 0.9523809523809523,
+                "recall": 0.24210526315789474,
+                "f1": 0.3860679815358791
+              },
+              "macro": {
+                "precision": 0.96875,
+                "recall": 0.3085185185185185,
+                "f1": 0.467994490557831
+              }
+            },
+            "all": {
+              "goldenTP": 1391,
+              "coveredTP": 227,
+              "matched": 247,
+              "matchedTP": 203,
+              "micro": {
+                "precision": 0.8218623481781376,
+                "recall": 0.16319194823867722,
+                "f1": 0.2723125380419688
+              },
+              "macro": {
+                "precision": 0.8080906148867314,
+                "recall": 0.18882954704727015,
+                "f1": 0.3061255867996246
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 10581911,
+            "cached_input_tokens": 4624768,
+            "output_tokens": 278335,
+            "total_tokens": 10860246,
+            "model_calls": 356,
+            "tool_calls": null,
+            "elapsed_seconds": 8474.93,
+            "per_pr_total_tokens": 89018.40983606558,
+            "median_sequential_seconds": 70.39500000000001,
+            "metered_prs": 122,
+            "missing_usage_prs": 0
+          }
+        }
+      },
+      "improvement_over_original_pp": {
+        "regular": {
+          "high": {
+            "micro": {
+              "precision": 0.0,
+              "recall": 4.210526315789473,
+              "f1": 7.166430928807167
+            },
+            "macro": {
+              "precision": 0.0,
+              "recall": 7.638888888888889,
+              "f1": 12.363838201623533
+            }
+          },
+          "all": {
+            "micro": {
+              "precision": -1.4615384615384586,
+              "recall": 2.156721782890007,
+              "f1": 3.739494484004298
+            },
+            "macro": {
+              "precision": -1.7280198131261915,
+              "recall": 2.546094088021854,
+              "f1": 4.11951118409449
+            }
+          }
+        },
+        "max": {
+          "high": {
+            "micro": {
+              "precision": -4.761904761904767,
+              "recall": 17.894736842105264,
+              "f1": 26.725610034776032
+            },
+            "macro": {
+              "precision": -3.125,
+              "recall": 23.444444444444446,
+              "f1": 33.006345607507235
+            }
+          },
+          "all": {
+            "micro": {
+              "precision": 3.7246963562753033,
+              "recall": 11.790079079798707,
+              "f1": 18.66736447107678
+            },
+            "macro": {
+              "precision": 4.213316807822077,
+              "recall": 12.01582963254456,
+              "f1": 18.008329750936433
+            }
+          }
+        }
+      }
+    }
+  }
+}

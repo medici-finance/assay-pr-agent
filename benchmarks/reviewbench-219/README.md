@@ -1,0 +1,30 @@
+# ReviewBench-219
+
+The frozen pilot used Codex Sol 6.2 via ChatGPT subscription for both the Assay reviewer and the semantic matching judge. Regular and Max each reviewed the same 219 public PR revisions once. The official leaderboard uses a different judging configuration. The runnable experiment here reproduces those two arms. [Upstream methodology](https://github.com/review-bench/ReviewBench/blob/86b8fd643e7bbcf41d1cdddd54cc450a420075d1/docs/METHODOLOGY.md)
+
+## Rerun from a fresh full Git clone
+
+Use a POSIX host with Git, Python 3.12, uv, Node.js 22 or later, npm and the Codex CLI. Authenticate Codex with a ChatGPT subscription for live review and judging. The preparation step downloads the pinned dataset and dependencies, validates all PR identities and installs the Assay revision used for the published run. It makes no model calls. The parent directory of the chosen run path must exist.
+
+```sh
+rig="$PWD/benchmarks/reviewbench-219"
+run="$PWD/.benchmark-runs/reviewbench-219"
+mkdir -p "$(dirname "$run")"
+"$rig/prepare.sh" "$run"
+```
+
+The following commands consume subscription usage. Both roles require the model ID `gpt-6.2-sol`. Keep the run directory to resume after interruptions. The review phase fetches the public benchmark mirrors or original PR repositories at the pinned base and head, makes a disposable checkout for each case, and writes per-tier receipts and findings. The matcher requires both PR identity and same-file anchors, and records the provider-reported usage for each uncached judgment.
+
+```sh
+"$run/reviewer/.venv/bin/python" "$run/run.py"
+(cd "$run/judge-source" && node --import tsx grounded-local.ts "$run")
+python3 "$run/status.py"
+```
+
+For a two-tier smoke, pass `0` to `run.py` and `--first` after the run directory to the matcher. Run `status.py` to see the paired denominator. Successful cases and matching judgments are checkpointed. Use a new run directory for an independent replicate. Differences in model outputs and CLI versions can change live results.
+
+## Recorded results
+
+[Full Regular/Max report](results/results.md) · [Structured results](results/results.json) · [438 assignment receipts and per-severity counts](results/assignments.csv). Grounded precision counts matches to positive references among findings matched to a reviewed reference. Grounded recall counts positive reference defects covered. Unmatched predictions are recorded separately. Actual input includes the cached portion.
+
+[Frontier comparison snapshot](results/cost-quality.md) and [upstream PR-Agent comparison snapshot](results/comparison.md) capture separate ongoing trials at their recorded timestamps and denominators. They are historical comparisons; this entry point runs the completed Regular/Max baseline. [Cross-experiment ledgers](../run-ledger/README.md)

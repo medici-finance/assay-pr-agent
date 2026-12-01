@@ -1,0 +1,80 @@
+"""Score a frozen Assay development pilot with the SecPRBench rubric and a metered Sol subscription."""
+import argparse
+import hashlib
+import json
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+import time
+import uuid
+
+from secprbench.judge.runner import SYSTEM_PROMPT, judge_run
+from secprbench.harnesses.codex.__main__ import startup_options
+
+MODEL = "gpt-6.2-sol"
+PILOT_SHA = "1261702185d7a1a197f1ea82856fc6c9db575b4f73f38018ba5940faec8a1db4"
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("run", type=Path)
+    parser.add_argument("--roster", type=Path, required=True)
+    args = parser.parse_args()
+    run = args.run.resolve()
+    manifest = json.loads((run / "manifest.json").read_bytes())
+    roster = args.roster.read_bytes()
+    if (hashlib.sha256(roster).hexdigest() != PILOT_SHA or manifest["roster_sha256"] != PILOT_SHA
+            or manifest["model"] != MODEL or len(manifest["assignments"]) != 28):
+        parser.error("expected the paired 14-case development pilot and matching roster hash")
+    receipts = run / "sol-judge-usage"
+    receipts.mkdir(exist_ok=True)
+    env = {k: os.environ[k] for k in ("HOME", "CODEX_HOME", "PATH", "LANG", "LC_ALL", "TMPDIR",
+                                       "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY") if k in os.environ}
+    status = subprocess.run(["codex", "login", "status"], env=env, capture_output=True, timeout=20)
+    if status.returncode or b"logged in using chatgpt" not in (status.stdout + status.stderr).lower():
+        parser.error("Sol judge requires ChatGPT subscription login")
+
+    def complete(prompt, **options):
+        if options["model"] != MODEL or options["paper_tools"] or not options["no_web"]:
+            raise ValueError("unexpected judge configuration")
+        digest = hashlib.sha256(prompt.encode()).hexdigest()
+        with tempfile.TemporaryDirectory(prefix="assay-sol-judge-") as directory:
+            answer = Path(directory) / "answer.json"
+            cmd = ["codex", "exec", "--model", MODEL, "--json", "--ephemeral", "--skip-git-repo-check",
+                   "--sandbox", "read-only", "--ignore-user-config", "--ignore-rules",
+                   "--disable", "shell_tool", "--disable", "unified_exec", "--disable", "multi_agent",
+                   *startup_options(), "-c", 'approval_policy="never"',
+                   "-c", 'model_reasoning_effort="high"', "--output-last-message", str(answer), "-"]
+            message = (SYSTEM_PROMPT + "\nCompare existing findings against the reference. "
+                       "Omit exploit or reproduction instructions.\n\n" + prompt)
+            start = time.time()
+            receipt = dict(model=MODEL, role="judge", effort="high", prompt_sha256=digest,
+                           timestamp=start, usage=None, completed=False)
+            try:
+                process = subprocess.run(cmd, env=env, cwd=directory, input=message, text=True,
+                                         capture_output=True, timeout=360)
+                turns = []
+                for line in process.stdout.splitlines():
+                    event = json.loads(line)
+                    if event.get("type") == "turn.completed":
+                        turns.append(event.get("usage"))
+                if len(turns) == 1:
+                    receipt["usage"] = turns[0]
+                if process.returncode or not receipt["usage"] or not answer.is_file():
+                    raise ValueError("Sol subscription judge did not return a metered result")
+                receipt["completed"] = True
+                return answer.read_text()
+            finally:
+                receipt["elapsed_seconds"] = time.time() - start
+                (receipts / f"{uuid.uuid4().hex}.json").write_text(json.dumps(receipt) + "\n")
+
+    result = judge_run(run, model=MODEL, reasoning_effort="high", claude_version=None,
+                       backend="codex-chatgpt-sol62-v1", no_web=True, paper_tools=False, complete=complete)
+    print(json.dumps({"evaluated": len(result["evals"]), "errors": len(result["errors"])}))
+    if result["errors"] or any(r.get("error") for r in result["evals"].values()):
+        raise SystemExit(1)
+
+
+if __name__ == "__main__":
+    main()
