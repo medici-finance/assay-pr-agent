@@ -38,7 +38,8 @@ spec:
               image: ghcr.io/medici-finance/assay-pr-agent:main
               imagePullPolicy: Always
               command: ["cursor-review-index"]
-              args: ["--projects", "/config/projects.json", "--cache-dir", "/cache"]
+              # Below activeDeadlineSeconds, so the run ends on its own and releases removed projects.
+              args: ["--projects", "/config/projects.json", "--cache-dir", "/cache", "--time-limit", "3300"]
               resources:
                 requests: {cpu: 100m, memory: 128Mi}
                 limits: {cpu: "1", memory: 512Mi}

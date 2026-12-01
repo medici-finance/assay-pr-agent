@@ -393,6 +393,32 @@ class TestSiblingContracts(unittest.TestCase):
         self.assertIn("left out 1 advisory(ies) not confirmed against the final target", text)
         self.assertNotIn("time limit", text)
 
+    def test_one_failed_forge_read_is_reported_once(self):
+        project = Project("github", "https://github.com/org/repo", "org/repo", Path("."), frozenset({1}))
+
+        async def failing(forge, number, head, paths, result):
+            raise httpx.ConnectError("refused")
+        with patch.object(contracts, "reviewer_token", return_value="fixture"), \
+             patch.object(contracts, "compare", failing):
+            report = contracts.check(project, 1, PRODUCER, {CONFIG: "modified"})
+        self.assertEqual(report["unavailable"], 0)
+        self.assertEqual(contracts.summary(report), ["Sibling configuration comparison did not finish: a forge read failed."])
+
+    def test_snapshots_unread_before_a_failed_forge_read_are_still_counted(self):
+        project = Project("github", "https://github.com/org/repo", "org/repo", Path("."), frozenset({1}))
+
+        async def failing(forge, number, head, paths, result):
+            result["unavailable"] += 1
+            raise httpx.ConnectError("refused")
+        with patch.object(contracts, "reviewer_token", return_value="fixture"), \
+             patch.object(contracts, "compare", failing):
+            report = contracts.check(project, 1, PRODUCER, {CONFIG: "modified"})
+        self.assertEqual(report["unavailable"], 1)
+        self.assertEqual(contracts.summary(report), [
+            "Sibling configuration comparison did not finish: a forge read failed.",
+            "Sibling configuration comparison could not read 1 snapshot(s).",
+        ])
+
     def test_an_ending_that_is_not_a_read_failure_is_not_reported_as_one(self):
         report = {"advisories": [], "capped": False, "stale": 0, "unavailable": 0}
 
