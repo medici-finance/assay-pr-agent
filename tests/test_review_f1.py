@@ -246,7 +246,7 @@ class F1Tests(unittest.TestCase):
             with self.assertRaises(BrokenPipeError):
                 f1_navigator.serve(nav, [json.dumps(call)], Disconnected(), log)
             # The receipt was written before sending and retracted when the send failed.
-            self.assertEqual(f1_navigator.receipts(log.read_text()), [])
+            self.assertEqual(list(f1_navigator.receipts(log.read_text())), [])
             call["params"]["arguments"]["column"] = 10000
             f1_navigator.serve(nav, [json.dumps(call)], io.StringIO(), log)
             self.assertEqual(self.opened(nav, log), (set(), set()))
@@ -650,7 +650,7 @@ class F1Tests(unittest.TestCase):
             self.assertEqual(self.opened(nav, log), (set(), set()))
             # Torn records and confirmations of unknown receipts count for nothing either.
             text = log.read_text() + '\n{"confirm":"9:9"}\n\n{"id":"7:1","path":"x.'
-            self.assertEqual(f1_navigator.receipts(text), [])
+            self.assertEqual(list(f1_navigator.receipts(text)), [])
 
     def test_one_binary_window_for_read_diff_and_search(self):
         late = b"late needle\n" + b"a" * 8100 + b"\0\n"
@@ -972,6 +972,86 @@ class F1Tests(unittest.TestCase):
                 tracemalloc.stop()
         self.assertEqual((len(rows), heads, mode), (2, {1}, False))
         self.assertLess(peak, 1_000_000)
+
+    def test_shape_deadline_covers_the_binary_checks(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            original = nav.small
+            def slow(*args, timeout=45):
+                # A cold object store: each tree lookup takes longer than the time left.
+                time.sleep(min(timeout, 1.5))
+                if timeout < 1.5:
+                    raise subprocess.TimeoutExpired(args, timeout)
+                return original(*args)
+            started = time.monotonic()
+            with patch.object(nav, "small", slow), self.assertRaises((ValueError, subprocess.SubprocessError)):
+                nav.patch_shape("x.py", seconds=0.3)
+            self.assertLess(time.monotonic() - started, 1.2)
+            # Running out of a short budget is not a failure of the diff, and no binary answer was guessed.
+            self.assertEqual((nav.shape_failures, nav.binary), (set(), {}))
+            self.assertTrue(nav.patch_shape("x.py")[0])
+
+    def test_receipts_stream_and_are_capped_per_pass(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            log = self.root / "served"
+            call = {"jsonrpc":"2.0", "id":1, "method":"tools/call", "params":{"name":"diff","arguments":{"path":"x.py"}}}
+            with patch.object(f1_navigator, "MAX_RECEIPTS", 2):
+                f1_navigator.serve(nav, [json.dumps(call)] * 3, io.StringIO(), log)
+            records = [json.loads(line) for line in log.read_text().splitlines() if line]
+            self.assertEqual((sum("id" in r for r in records), sum("confirm" in r for r in records)), (2, 2))
+        # Receipts are read one line at a time, never as one text.
+        def lines():
+            yield json.dumps({"id": "1:0", "path": "x.py", "column": 1, "rows": [[1, None, True]]}) + "\n"
+            yield json.dumps({"confirm": "1:0"}) + "\n"
+            raise AssertionError("read past the first receipt")
+        self.assertEqual(next(iter(f1_navigator.receipts(lines())))["id"], "1:0")
+
+    def test_parsing_the_receipts_draws_on_the_replay_budget(self):
+        os.environ["REVIEW_F1_ENABLED"] = "1"
+        budgets = []
+        original_receipts, original_coverage = f1_navigator.receipts, f1_navigator.coverage
+        def slow_receipts(lines):
+            time.sleep(0.25)
+            return original_receipts(lines)
+        def watched(nav, receipts, seconds=f1_navigator.SHAPE_SECONDS):
+            budgets.append(seconds)
+            return original_coverage(nav, receipts, seconds=seconds)
+        with (patch.object(f1, "REPLAY_SECONDS", 0.3), patch.object(f1_navigator, "receipts", slow_receipts),
+              patch.object(f1_navigator, "coverage", watched)):
+            self.call()
+        self.assertEqual(len(budgets), 2)
+        self.assertLess(budgets[1], 0.1)
+
+    def test_a_shape_with_too_many_changed_rows_is_a_cached_failure(self):
+        self.git("checkout", "--", "x.py")
+        (self.repo / "many.txt").write_text("".join(f"old {n}\n" for n in range(20)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "many")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "many.txt").write_text("".join(f"new {n}\n" for n in range(20)))
+        self.git("commit", "-qam", "rewrite")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 10):
+                with self.assertRaises(f1_navigator.InputError):
+                    nav.patch_shape("many.txt")
+            self.assertEqual((nav.shape_failures, nav.shapes), ({"many.txt"}, {}))
+
+    def test_an_interrupt_skips_the_coverage_replay(self):
+        work = self.root / "work"
+        work.mkdir()
+        (work / "served.jsonl").write_text("")
+        replays = []
+        for error, raised in ((KeyboardInterrupt(), KeyboardInterrupt),
+                              (subprocess.TimeoutExpired("codex", 1), f1.ReviewError)):
+            row = {}
+            with (patch.object(f1, "run_provider", side_effect=error),
+                  patch.object(f1_navigator, "coverage", side_effect=lambda *a, **k: replays.append(1) or (set(), set()))):
+                with self.assertRaises(raised):
+                    f1.invoke(work, [], "", {}, row, SimpleNamespace(shown=str))
+        # Only the timed-out pass, whose pages may still count, was replayed.
+        self.assertEqual((replays, row["model_invocations"]), ([1], 1))
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

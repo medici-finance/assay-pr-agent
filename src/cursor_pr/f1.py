@@ -1,4 +1,5 @@
 """Assay F1: independent, tool-assisted General and Contracts reviews of frozen Git objects."""
+import contextlib
 from contextlib import closing
 import json
 import os
@@ -233,23 +234,39 @@ def invoke(work, argv, prompt, env, row, navigator, opened=None, replay=None):
     # Each pass gets an empty working directory and a distinct transcript. Long navigator
     # responses go to a temporary file rather than accumulating in the poller's memory.
     (work / "schema.json").write_text(json.dumps(SCHEMA))
+    replay = {"seconds": REPLAY_SECONDS} if replay is None else replay
+
+    def replayed():
+        # The log is read one receipt at a time, and reading it draws on the shared replay budget.
+        audit = work / "served.jsonl"
+        started = time.monotonic()
+        try:
+            with open(audit, encoding="utf-8", errors="replace") if audit.exists() else contextlib.nullcontext([]) as log:
+                return f1_navigator.coverage(navigator, f1_navigator.receipts(log),
+                                             seconds=min(replay["seconds"], REPLAY_SECONDS))
+        finally:
+            replay["seconds"] -= time.monotonic() - started
+
     with tempfile.TemporaryFile(dir=work) as events:
         try:
             status = run_provider(work, argv, prompt, env, events)
-        except subprocess.TimeoutExpired:
-            row["model_invocations"] = 1
-            raise ReviewError("The F1 pass timed out.") from None
-        finally:
-            audit = work / "served.jsonl"
-            entries = f1_navigator.receipts(audit.read_text()) if audit.exists() else []
-            replay = {"seconds": REPLAY_SECONDS} if replay is None else replay
-            started = time.monotonic()
-            complete, touched = f1_navigator.coverage(navigator, entries, seconds=min(replay["seconds"], REPLAY_SECONDS))
-            replay["seconds"] -= time.monotonic() - started
-            # Report lists use the navigator's reversible spelling, so no two files print the same.
-            row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
-            if opened is not None:
-                opened.update(complete)
+        except BaseException as error:
+            # A failed pass may still have read diffs. An interrupt or exit is not a pass result:
+            # it stops here, without the replay.
+            if isinstance(error, Exception):
+                complete, _ = replayed()
+                row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
+                if opened is not None:
+                    opened.update(complete)
+            if isinstance(error, subprocess.TimeoutExpired):
+                row["model_invocations"] = 1
+                raise ReviewError("The F1 pass timed out.") from None
+            raise
+        complete, touched = replayed()
+        # Report lists use the navigator's reversible spelling, so no two files print the same.
+        row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
+        if opened is not None:
+            opened.update(complete)
         row["model_invocations"] = 1
         inspect_events(events, row)
         # A pass that read part of a diff keeps its answer; its unopened count marks the review partial.

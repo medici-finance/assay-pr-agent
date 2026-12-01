@@ -703,8 +703,10 @@ once that pass has received every added and removed line of it in full, includin
 findings and the review is marked partial. `/help` lists `/review-f1` only when it is enabled. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Both passes receive the
 target commit's [repository review guidance](#repository-review-guidance) for the changed paths, under the same
 default-branch condition as other reviews, and the comment reports it. Each pass can run
-for up to one hour, and working out coverage after the passes shares one ten-minute budget; diffs it does not
-reach count as unread. There is no configured input-token or finding-count budget. An installation or repository monthly
+for up to one hour, and working out coverage after the passes shares one ten-minute budget, including reading the
+log of served pages; diffs it does not reach count as unread. Only a pass's first 10,000 diff pages count toward its
+coverage, and a diff that adds or removes more than a million lines is never counted as opened and cannot be cited
+by line. There is no configured input-token or finding-count budget. An installation or repository monthly
 input allowance precludes this mode because its input cannot be reserved in advance.
 
 The report records each pass and its provider-reported input, cached input and output tokens. Its prompt estimate

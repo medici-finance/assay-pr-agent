@@ -20,6 +20,12 @@ ROW_BYTES = 768
 BINARY_WINDOW = 8000
 # A patch shape is computed once per path, outside any tool call, so it may take longer than one page.
 SHAPE_SECONDS = 600
+# A diff with more changed rows than this has no shape: its coverage is not credited and its lines
+# cannot be cited, so the parent never holds an unbounded set of row numbers.
+MAX_SHAPE_ROWS = 1_000_000
+# Receipts one pass's server writes. Pages read after this are not credited, so the log the parent
+# replays stays bounded however many pages a pass reads.
+MAX_RECEIPTS = 10_000
 GIT = shutil.which("git", path="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin")
 PROTOCOLS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 RECEIPTS = itertools.count()
@@ -202,9 +208,9 @@ class Navigator:
                 index += 1
         return os.fsdecode(bytes(raw))
 
-    def small(self, *args):
+    def small(self, *args, timeout=45):
         p = subprocess.run(self.command+list(args), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                           env=self.env, cwd=self.cwd, timeout=45)
+                           env=self.env, cwd=self.cwd, timeout=timeout)
         if p.returncode:
             raise InputError(f"Git could not read the requested frozen object ({p.returncode})")
         return p.stdout
@@ -244,34 +250,57 @@ class Navigator:
             raise InputError("Only regular tracked files can be read; symlinks and gitlinks are not followed")
         return oid.decode("ascii")
 
-    def blob_binary(self, tree, path):
+    @staticmethod
+    def left(deadline):
+        """Seconds a Git call may take: 45, or less when a deadline is nearer."""
+        if deadline is None:
+            return 45
+        remaining = min(45, deadline - time.monotonic())
+        if remaining <= 0:
+            raise InputError("The time for this frozen diff ran out.")
+        return remaining
+
+    def blob_binary(self, tree, path, deadline=None):
         """Whether path at tree is a blob with a NUL byte in its first BINARY_WINDOW bytes, as Git judges
         binary content. Decided here from the object alone, so no attribute can change the answer."""
         if (tree, path) not in self.binary:
             found = False
-            record = self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", path).rstrip(b"\0")
+            record = self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", path,
+                                timeout=self.left(deadline)).rstrip(b"\0")
             metadata, _, name = record.partition(b"\t")
             if record and name == os.fsencode(path) and metadata.split()[1] == b"blob":
                 with subprocess.Popen(self.command + ["cat-file", "blob", metadata.split()[2].decode("ascii")],
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
                                       cwd=self.cwd) as proc:
-                    try:
-                        found = b"\0" in proc.stdout.read(BINARY_WINDOW)
-                    finally:
+                    expired = threading.Event()
+                    def expire():
+                        expired.set()
                         proc.kill()
+                    timer = threading.Timer(self.left(deadline), expire)
+                    timer.daemon = True
+                    timer.start()
+                    try:
+                        window = proc.stdout.read(BINARY_WINDOW)
+                    finally:
+                        timer.cancel()
+                        proc.kill()
+                    # A read cut short by the deadline answers nothing and is not cached.
+                    if b"\0" not in window and expired.is_set():
+                        raise InputError("The time for this frozen diff ran out.")
+                    found = b"\0" in window
             self.binary[(tree, path)] = found
         return self.binary[(tree, path)]
 
-    def has_binary_side(self, path):
+    def has_binary_side(self, path, deadline=None):
         """Whether either side of path's diff holds binary content."""
-        return any(self.blob_binary(self.trees[side], path) for side in ("diff_base", "head"))
+        return any(self.blob_binary(self.trees[side], path, deadline) for side in ("diff_base", "head"))
 
     def close(self):
         if self.cursor is not None:
             self.cursor.close()
         self.cursor = self.next_row = None
 
-    def diff_command(self, path):
+    def diff_command(self, path, deadline=None):
         if path not in self.changes:
             raise InputError("Path is outside the pull request diff")
         # A Git literal path also selects descendants. Exclude them so a file-to-directory
@@ -279,7 +308,7 @@ class Navigator:
         escaped = re.sub(r"([\\?*\[\]])", r"\\\1", path)
         # --text keeps a "-diff" or "binary" attribute, from any source on any Git version, from
         # replacing changed text with a summary. Only content that is actually binary gets one.
-        text = [] if self.has_binary_side(path) else ["--text"]
+        text = [] if self.has_binary_side(path, deadline) else ["--text"]
         return ["diff", *text, "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
                 "--no-relative", "--ignore-submodules=none", "--unified=3",
                 self.trees["diff_base"], self.trees["head"], "--", f":(top,literal){path}",
@@ -333,11 +362,14 @@ class Navigator:
             raise InputError("Git could not finish reading this frozen diff.")
         rows, heads, mode, n = set(), set(), False, 0
         head = base = head_left = base_left = 0
-        in_hunks, pending = False, None
+        in_hunks, pending, too_many = False, None, False
+        # One deadline from the start covers the tree lookups and binary checks as well as the diff.
+        deadline = time.monotonic() + seconds
+        command = self.diff_command(path, deadline)
         with tempfile.TemporaryFile(dir=self.cwd) as diagnostics:
-            proc = subprocess.Popen(self.command + self.diff_command(path), stdout=subprocess.PIPE,
+            proc = subprocess.Popen(self.command + command, stdout=subprocess.PIPE,
                                     stderr=diagnostics, env=self.env, cwd=self.cwd)
-            timer = threading.Timer(seconds, proc.kill)
+            timer = threading.Timer(max(deadline - time.monotonic(), 0.001), proc.kill)
             timer.daemon = True
             timer.start()
             try:
@@ -360,6 +392,9 @@ class Navigator:
                                 pending = None
                             if marker == b"+":
                                 rows.add(n)
+                                if len(rows) > MAX_SHAPE_ROWS:
+                                    too_many = True
+                                    break
                                 heads.add(head)
                             head += 1
                             head_left -= 1
@@ -368,6 +403,9 @@ class Navigator:
                                 base_left -= 1
                         elif base_left and marker == b"-":
                             rows.add(n)
+                            if len(rows) > MAX_SHAPE_ROWS:
+                                too_many = True
+                                break
                             if head > 1:
                                 heads.add(head - 1)
                             pending = head
@@ -378,6 +416,8 @@ class Navigator:
                     elif not in_hunks and raw.startswith((b"old mode ", b"deleted file mode ")):
                         # A mode change, or one side of a file-type change (regular file, symlink, gitlink).
                         mode = mode or raw.startswith(b"old mode ") or self.changes[path] == "T"
+                if too_many:
+                    proc.kill()
                 status = proc.wait()
             finally:
                 timer.cancel()
@@ -385,6 +425,10 @@ class Navigator:
                     proc.kill()
                 proc.stdout.close()
                 proc.wait()
+            if too_many:
+                rows = heads = None  # Released before the error, never cached.
+                self.shape_failures.add(path)
+                raise InputError("This frozen diff changes too many lines to be checked.")
             if status or os.fstat(diagnostics.fileno()).st_size:
                 # A Git error, or a diff that outran the full shape limit, is not tried again: each later
                 # attempt would cost as long again. Running out of a shorter budget, such as what is left
@@ -579,11 +623,12 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
     return complete, touched
 
 
-def receipts(text):
-    """The receipts of pages whose response was confirmed sent. A receipt still pending when the
-    server stopped counts as unread: coverage can be understated, never overstated."""
-    pending, confirmed = {}, []
-    for line in text.splitlines():
+def receipts(lines):
+    """The receipts of pages whose response was confirmed sent, one at a time as the log is read. A
+    receipt still pending when the server stopped counts as unread: coverage can be understated, never
+    overstated. lines is the log's text or an open log, which is then read line by line."""
+    pending = {}
+    for line in lines.splitlines() if isinstance(lines, str) else lines:
         try:
             entry = json.loads(line)
         except ValueError:
@@ -592,10 +637,9 @@ def receipts(text):
             continue
         if "confirm" in entry:
             if entry["confirm"] in pending:
-                confirmed.append(pending.pop(entry["confirm"]))
+                yield pending.pop(entry["confirm"])
         elif "id" in entry:
             pending[entry["id"]] = entry
-    return confirmed
 
 
 def serve(nav, requests, output, diff_log):
@@ -603,7 +647,8 @@ def serve(nav, requests, output, diff_log):
     # confirmed only after the response has been flushed. A server stopped in between leaves the page
     # pending, which counts as unread. Coverage is computed from the confirmed receipts afterwards,
     # outside any tool call. Each record starts on a fresh line, so one cut short by a stopped server
-    # cannot swallow the next.
+    # cannot swallow the next. At most MAX_RECEIPTS are written, so the log stays bounded.
+    written = 0
     for line in requests:
         try:
             message = json.loads(line)
@@ -617,9 +662,11 @@ def serve(nav, requests, output, diff_log):
         if diff_log and isinstance(message, dict) and message.get("method") == "tools/call":
             params = message.get("params")
             payload = result.get("result") or {}
-            if isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False:
+            if (isinstance(params, dict) and params.get("name") == "diff" and payload.get("isError") is False
+                    and written < MAX_RECEIPTS):
                 page = json.loads(payload["content"][0]["text"])
                 if page["rows"]:
+                    written += 1
                     receipt = {"id": f"{os.getpid()}:{next(RECEIPTS)}", "path": page["path"],
                                "column": params["arguments"].get("column", 1),
                                "rows": [[row["line"], row["next_column"] - 1 if "next_column" in row else None,
