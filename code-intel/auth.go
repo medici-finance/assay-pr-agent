@@ -138,13 +138,17 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
 	a.mu.Lock()
-	c, ok := a.cache[key]
-	if !ok {
-		c, ok = a.refused[key]
-	}
-	if ok && a.clock().Before(c.expires) {
-		a.mu.Unlock()
-		return c.decision, c.reason
+	now := a.clock()
+	// Each map is checked for a live entry in turn: an expired allow must not hide a newer
+	// refusal (or the reverse). Expired entries go.
+	for _, m := range []map[[32]byte]cached{a.cache, a.refused} {
+		if c, ok := m[key]; ok {
+			if now.Before(c.expires) {
+				a.mu.Unlock()
+				return c.decision, c.reason
+			}
+			delete(m, key)
+		}
 	}
 	a.mu.Unlock()
 	d, reason, cacheable := a.review(ctx, token, verb, repo)
@@ -163,6 +167,12 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 			*m = map[[32]byte]cached{} // simple bound: start over when full
 		}
 		(*m)[key] = cached{d, reason, a.clock().Add(ttl)}
+		// The decision supersedes whatever the other map held for this key.
+		if d == Allowed {
+			delete(a.refused, key)
+		} else {
+			delete(a.cache, key)
+		}
 		a.mu.Unlock()
 	}
 	return d, reason

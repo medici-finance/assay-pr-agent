@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -200,5 +201,33 @@ func TestTokenReviewErrorsRefuseWithoutCaching(t *testing.T) {
 	a2.Authorize(context.Background(), "tok", "get", "r")
 	if len(k2.calls) != 1 {
 		t.Fatalf("calls %v", k2.calls)
+	}
+}
+
+func TestAnExpiredAllowDoesNotShadowANewerRefusal(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	a.Authorize(context.Background(), "tok", "get", "r") // allowed, cached for 30 s
+	now = now.Add(31 * time.Second)
+	k.allowed = false
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+		t.Fatal(d)
+	}
+	calls := len(k.calls)
+	// Within the refusal's 5 s, the refusal is reused: the expired allow must not hide it.
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden || len(k.calls) != calls {
+		t.Fatalf("%v; reviewed again (%d calls, was %d)", d, len(k.calls), calls)
+	}
+	// And the other way round: a refusal superseded by an allow is gone.
+	now = now.Add(6 * time.Second)
+	k.allowed = true
+	a.Authorize(context.Background(), "tok", "get", "r")
+	a.mu.Lock()
+	_, stale := a.refused[sha256.Sum256([]byte("get\x00r\x00tok"))]
+	a.mu.Unlock()
+	if stale {
+		t.Fatal("a superseded refusal is still cached")
 	}
 }
