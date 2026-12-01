@@ -47,10 +47,10 @@ def import_go_report(value, head, *, repository=None):
     if value.get("state") != "complete" or value.get("errors") != []:
         return incomplete
     coverage, rows = value.get("coverage"), value.get("findings")
-    if not isinstance(coverage, list) or not all(isinstance(scan, dict) for scan in coverage):
+    if (type(value.get("expected_scans")) is not int
+            or not isinstance(coverage, list) or not all(isinstance(scan, dict) for scan in coverage)):
         return unreadable
-    if (type(value.get("expected_scans")) is not int or len(coverage) != value["expected_scans"]
-            or any(scan.get("state") != "complete" for scan in coverage)):
+    if len(coverage) != value["expected_scans"] or any(scan.get("state") != "complete" for scan in coverage):
         return incomplete
     if (not isinstance(rows, list)
             or not all(isinstance(row, dict) and isinstance(row.get("disposition"), str) for row in rows)):

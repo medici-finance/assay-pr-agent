@@ -306,7 +306,8 @@ class ReviewTest(unittest.TestCase):
         for malformed in [[value], "report", dict(value, findings=["x"]), dict(value, findings=[no_line]),
                           dict(value, findings=[no_line], totals={}),
                           dict(value, findings=[dict(row, disposition=["new"])]), dict(value, findings={"x": 1}),
-                          dict(value, coverage=["s"])]:
+                          dict(value, coverage=["s"]), dict(value, expected_scans="1"),
+                          {k: v for k, v in dict(value, findings=[no_line]).items() if k != "expected_scans"}]:
             with self.subTest(malformed=malformed):
                 report.write_text(json.dumps(malformed))
                 self.assertEqual(cli.go_report(report, self.head), unchecked)
