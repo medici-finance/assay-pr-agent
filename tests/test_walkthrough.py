@@ -294,6 +294,44 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(code("a.py", ['SQL = """', "class NotCode:", '"""', "class Code:"]), [True, False, False, True])
         self.assertEqual(code("a.py", ['run(f"""', "def not_code():", '""")', "def code():"]), [True, False, False, True])
 
+    def test_a_docstring_after_a_wrapped_or_commented_header_is_a_string(self):
+        code = walkthrough.defining_lines
+        doc = ['    """Format an order.', "    class Invoice:", '    """', "    return 1"]
+        for header in (["def render(order):"],
+                       ["def render(order):  # pragma: no cover"],
+                       ["class Render(Base):  # noqa: D101"],
+                       # Black-wrapped: the closing line ends the header, with or without a return annotation.
+                       ["def render(", "    order,", "    *,", "    currency,", "):"],
+                       ["def render(", "    order: Order,", ") -> dict[str, int]:  # cached"],
+                       ["async def render(order,", "                 currency) -> str:"],
+                       ["class Render(", "    Base,", "):"],
+                       # A hunk that starts inside the signature shows only its closing line.
+                       ["    currency,", ") -> str:"],
+                       # A comment line between the header and its docstring.
+                       ["def render(order):", "    # A note."]):
+            with self.subTest(header=header):
+                flags = code("a.py", header + doc)
+                self.assertEqual(flags[len(header):], [True, False, False, True])
+        # A `#` inside a string on the header line is no comment: the header still ends with its colon.
+        self.assertEqual(code("a.py", ['def split(sep="#"):', '    """', "    class Doc:", '    """']),
+                         [True, True, False, False])
+        # Ending a call with `)` on its own line opens no block: a triple quote after it still closes one.
+        self.assertEqual(code("a.py", ["    total=1,", ")", '"""', "class After:"]), [True, True, True, True])
+
+    def test_a_wrapped_header_docstring_creates_no_reading_order(self):
+        def patch(lines):
+            return f"@@ -0,0 +1,{len(lines)} @@\n" + "".join(f"+{line}\n" for line in lines)
+        body = ['    """Format an order.', "", "    Example:", "", "    class Invoice:", "        pass", '    """',
+                "    return str(order)"]
+        user = File("app/totals.py", patch(["from billing import Invoice", "", "def total(invoice: Invoice):",
+                                            "    return invoice.amount"]), "added")
+        for header in (["def render(order, *, currency):"], ["def render(order):  # pragma: no cover"],
+                       ["def render(", "    order,", "    *,", "    currency,", "):"]):
+            with self.subTest(header=header):
+                plan = walkthrough.plan([File("app/format.py", patch(header + body), "added"), user], HEAD)
+                self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
+                self.assertFalse(plan["meaningful"])
+
     def test_other_languages_are_read_line_by_line_without_string_or_comment_state(self):
         # Only Python tracks strings and comments. Elsewhere every line is read as it stands: a definition
         # inside a block comment still counts (a documented limit), and nothing a string or a regular
