@@ -761,7 +761,8 @@ explicit runs do not evict it: at most four. The lookup can
 select the nearest available snapshot on a newer base's first-parent chain (up to 512
 commits), restricted to the same Git common directory. Run the command for
 a PR's base commit explicitly if it needs a different revision. When a project leaves
-`projects.json`, the next daily run deletes its snapshots and the blobs only they used.
+`projects.json`, or its path now holds another repository, the next daily run deletes the
+old snapshots and the blobs only they used.
 Checkouts indexed only by explicit `--repo` runs are not affected.
 
 The daily job shares `--time-limit` (3300 s, below the Job's deadline) between the
@@ -778,10 +779,13 @@ a snapshot to 25,000 eligible paths, 256 MiB of source and one million locations
 If a snapshot cannot be completed, the last published snapshots remain available.
 In a partial clone, blobs Git has not fetched are left out (the index never fetches), and
 the snapshot is marked partial. A review never uses a partial snapshot, and any later
-build of the same commit indexes it again.
+build of the same commit indexes it again. A missing blob in a repository that is not a
+partial clone is corruption, and that build fails.
 Each combination of extraction rules, Python version and grammar versions has its own
 database file under `repository-index/`, so images with different rules can share the cache
 without reading or overwriting each other's snapshots. The index never deletes another
 version's file, since an image still running may have it open: once no image of that version
-runs, delete its files (and the `v1.sqlite3` of earlier builds) by hand. Releasing removed
-projects stops at the time limit and keeps what it has released; the next run finishes it.
+runs, delete its files (and the `v1*.sqlite3` files of earlier builds) by hand. A snapshot that is no
+longer kept stops being served at once; its files and blobs are deleted afterwards, in small
+steps after a build has published (at most 30 seconds per build) and in the daily cleanup. A run that reaches its time limit
+keeps the steps it finished, and the next run does the rest.

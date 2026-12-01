@@ -1,6 +1,7 @@
 import io
 import os
 import json
+import re
 import sqlite3
 import sys
 import subprocess
@@ -429,6 +430,10 @@ class RepositoryIndexTest(unittest.TestCase):
         configured.unlink()
         configured.symlink_to(other)
         index.build(configured, "HEAD", self.cache, scheduled=True)
+        # The build does not release the old repository inside its own transaction, where a
+        # large release could run past its deadline and roll the build back every day.
+        self.assertEqual(index.lookup(self.cache, old, ["payable"]), [("a.py", 1, "definition")])
+        index.reconcile(self.cache, [configured])
         self.assertFalse(index.lookup(self.cache, old, ["payable"]))
         self.assertEqual(index.lookup(self.cache, new, ["refundable"]), [("b.py", 1, "definition")])
 
@@ -456,8 +461,9 @@ class RepositoryIndexTest(unittest.TestCase):
                 if statement.lstrip().upper().startswith(("SELECT", "DELETE")):
                     plans += [row[-1] for row in db.execute("EXPLAIN QUERY PLAN " + statement)]
         self.assertTrue(any("postings" in plan for plan in plans))
-        self.assertFalse([plan for plan in plans if plan.startswith("SCAN") and
-                          any(table in plan for table in ("postings", "blobs", "files"))])
+        # The queues (`expired`, `dead_blobs`) are read one row at a time; the large tables never scanned.
+        # SQLite before 3.36 writes `SCAN TABLE postings`.
+        self.assertFalse([plan for plan in plans if re.match(r"SCAN (TABLE )?(postings|blobs|files)\b", plan)])
 
     def test_explicit_base_runs_keep_the_scheduled_snapshot(self):
         daily = self.commit(**{"a.py": "def payable(): pass\n"})
@@ -682,29 +688,53 @@ class RepositoryIndexTest(unittest.TestCase):
 
     def test_cleanup_stops_at_its_deadline_and_keeps_what_it_released(self):
         other = self.second_repository()
-        for n in range(3):
-            self.commit_in(other, **{"b.py": f"def refundable_{n}(): pass\n"})
-            index.build(other, "HEAD", self.cache, scheduled=True)
-        self.assertEqual(self.counts()["owners"], 2)
+        self.commit_in(other, **{f"m{n}.py": f"def refundable_{n}(): pass\n" for n in range(4)})
+        index.build(other, "HEAD", self.cache, scheduled=True)
         now, clock = index.time.monotonic(), [0]
-        real = index.drop_owners
+        real = index.release_blobs
 
         def slow(*args):
             real(*args)
-            clock[0] += 60
+            clock[0] += 10  # each step of the release takes a while
 
-        with patch.object(index, "drop_owners", slow), \
+        with patch.object(index, "DRAIN_ROWS", 1), patch.object(index, "release_blobs", slow), \
                 patch.object(index.time, "monotonic", lambda: now + clock[0]), \
                 self.assertRaises(index.IndexLimit):
-            index.reconcile(self.cache, [], now + 30)
-        # The first snapshot's release was committed; the path is kept for the next run.
-        self.assertEqual(self.counts()["owners"], 1)
-        with closing(sqlite3.connect(self.cache / index.database())) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM scheduled").fetchone()[0], 1)
-        self.assertEqual(index.reconcile(self.cache, []), 1)
+            index.reconcile(self.cache, [], now + 25)
+        # The snapshot is no longer served, and the steps done before the deadline were kept.
+        self.assertEqual(self.counts()["owners"], 0)
+        self.assertEqual(self.counts()["files"], 1)
+        self.assertEqual(index.reconcile(self.cache, []), 0)
         self.assertEqual(self.counts(), {"owners": 0, "files": 0, "blobs": 0, "postings": 0})
         with closing(sqlite3.connect(self.cache / index.database())) as db:
-            self.assertEqual(db.execute("SELECT count(*) FROM scheduled").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM orphans").fetchone()[0], 0)
+            self.assertEqual(db.execute("SELECT count(*) FROM expired").fetchone()[0], 0)
+
+    def test_a_build_publishes_before_it_deletes_what_expired(self):
+        # Deleting an expired snapshot is never part of the build's transaction: a build that
+        # runs out of time while deleting keeps its snapshot, and the next run deletes the rest.
+        self.commit(**{f"m{n}.py": f"def payable_{n}(): pass\n" for n in range(4)})
+        index.build(self.repo, "HEAD", self.cache)
+        for n in range(2):
+            self.commit(**{"z.py": f"def later_{n}(): pass\n"})
+            index.build(self.repo, "HEAD", self.cache)
+        head = self.commit(**{"z.py": "def refundable(): pass\n"})
+        now, clock = index.time.monotonic(), [0]
+        real = index.release_blobs
+
+        def slow(*args):
+            real(*args)
+            clock[0] += 10
+
+        with patch.object(index, "DRAIN_ROWS", 1), patch.object(index, "release_blobs", slow), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]):
+            self.assertEqual(index.build(self.repo, head, self.cache, deadline=now + 25)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["refundable"]), [("z.py", 1, "definition")])
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM expired").fetchone()[0], 1)
+        index.build(self.repo, head, self.cache)
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM expired").fetchone()[0], 0)
 
     def test_no_build_starts_once_the_time_limit_is_spent(self):
         projects = self.repo.parent / "projects.json"
@@ -815,8 +845,9 @@ class RepositoryIndexTest(unittest.TestCase):
         real_drop, real_connect = index.drop_owners, sqlite3.connect
 
         def slow(*args):
-            real_drop(*args)
+            dropped = real_drop(*args)
             clock[0] += 1000
+            return dropped
 
         def traced(*args, **kwargs):
             db = real_connect(*args, **kwargs)
@@ -828,4 +859,427 @@ class RepositoryIndexTest(unittest.TestCase):
             index.reconcile(self.cache, [], now + 3000)
         waits = [int(s.split("=")[1]) for s in statements if s.startswith("PRAGMA busy_timeout")]
         # Each batch waits for the lock only as long as the run has left: 3000 s, then 2000 s, ...
-        self.assertEqual(waits[:2], [3_000_000, 2_000_000])
+        self.assertIn(2_000_000, waits)
+        self.assertEqual(waits, sorted(waits, reverse=True))
+        self.assertEqual(waits[0], 3_000_000)
+
+    def test_cleanup_leaves_a_path_a_build_has_repointed(self):
+        old = self.second_repository()
+        self.commit_in(old, **{"b.py": "def refundable(): pass\n"})
+        configured = self.repo.parent / "current"
+        configured.symlink_to(old)
+        index.build(configured, "HEAD", self.cache, scheduled=True)
+        new_key = index.repository_key(*index.local_git(self.repo.resolve()))
+        real = index.drop_owners
+
+        where = os.fsencode(os.path.abspath(configured))
+
+        def drop_then_repoint(db, *args):
+            dropped = real(db, *args)
+            # Meanwhile a scheduled build points the same path at another repository.
+            db.execute("INSERT OR REPLACE INTO scheduled VALUES(?,?,NULL)", (where, new_key))
+            return dropped
+
+        with patch.object(index, "drop_owners", drop_then_repoint):
+            index.reconcile(self.cache, [])
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT checkout FROM scheduled").fetchall(), [(new_key,)])
+
+    def test_pruning_past_the_deadline_publishes_nothing(self):
+        for n in range(2):
+            self.commit(**{"a.py": f"def payable_{n}(): pass\n"})
+            index.build(self.repo, "HEAD", self.cache)
+        head = self.commit(**{"a.py": "def refundable(): pass\n"})
+        now, clock = index.time.monotonic(), [0]
+        real = index.drop_owners
+
+        def slow(*args):
+            clock[0] += 100  # retention runs past the deadline
+            return real(*args)
+
+        with patch.object(index, "drop_owners", slow), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]), \
+                self.assertRaises(index.IndexLimit):
+            index.build(self.repo, head, self.cache, deadline=now + 90)
+        self.assertEqual(index.lookup(self.cache, head, ["refundable"]), [])
+        self.assertEqual(self.counts()["owners"], 2)
+
+    def test_a_missing_blob_outside_a_partial_clone_fails_the_build(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        oid = self.git("rev-parse", "HEAD:a.py")
+        (self.repo / ".git" / "objects" / oid[:2] / oid[2:]).unlink()
+        with self.assertRaises(index.ReviewError) as caught:
+            index.build(self.repo, "HEAD", self.cache)
+        self.assertNotIsInstance(caught.exception, index.IndexLimit)
+        self.assertEqual(self.counts()["owners"], 0)
+
+    def test_promisor_settings_are_read_as_git_reads_booleans(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        self.assertFalse(index.partial_clone(args, env))
+        for value in ("yes", "on", "1", "TRUE", "+1", "1k"):
+            with self.subTest(value=value):
+                self.git("config", "remote.my remote.promisor", value)
+                self.assertTrue(index.partial_clone(args, env))
+        for value in ("false", "--1"):  # Git rejects a malformed value; it is not true
+            self.git("config", "remote.my remote.promisor", value)
+            self.assertFalse(index.partial_clone(args, env))
+        with open(self.repo / ".git" / "config", "a") as config:
+            config.write('[remote "bare"]\n\tpromisor\n')
+        self.assertTrue(index.partial_clone(args, env))
+
+    def test_a_build_spends_little_time_on_cleanup_and_never_fails_on_it(self):
+        first = self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        for n in range(2):
+            self.commit(**{"a.py": f"def later_{n}(): pass\n"})
+            # A backlog is left for the daily cleanup, not drained in the build's own time.
+            with patch.object(index, "BUILD_DRAIN_SECONDS", 0):
+                index.build(self.repo, "HEAD", self.cache, deadline=index.time.monotonic() + 3000)
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT revision FROM expired").fetchall(), [(first,)])
+        # An expired snapshot is not served while its files wait to be deleted.
+        self.assertEqual(index.lookup(self.cache, first, ["payable"]), [])
+        head = self.commit(**{"a.py": "def refundable(): pass\n"})
+        with patch.object(index, "drain", side_effect=sqlite3.OperationalError("database is locked")):
+            self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["refundable"]), [("a.py", 1, "definition")])
+        # With nothing left to do, a cleanup whose time is spent is not a failure.
+        self.assertEqual(index.reconcile(self.cache, [], None), 0)
+        self.assertEqual(index.reconcile(self.cache, [], index.time.monotonic() - 1), 0)
+
+    def test_a_git_config_timeout_is_a_refusal(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        with patch.object(index.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 10)), \
+                self.assertRaises(index.ReviewError):
+            index.partial_clone(args, env)
+
+    def test_lookup_reads_one_snapshot_of_the_cache(self):
+        head = self.commit(**{"a.py": "def payable(): pass\n", "b.py": "def payable_too(): pass\n"})
+        index.build(self.repo, head, self.cache)
+        real = sqlite3.connect
+
+        def connect(*args, **kwargs):
+            db = real(*args, **kwargs)
+            # A build expires and drains the revision while the lookup runs.
+            writer = real(self.cache / index.database(), isolation_level=None)
+            db.set_trace_callback(lambda sql: sql.lstrip().startswith("SELECT DISTINCT") and expire(writer))
+            return db
+
+        def expire(writer):
+            writer.execute("INSERT OR IGNORE INTO expired VALUES(?)", (head,))
+            writer.execute("DELETE FROM files WHERE revision=? AND path='b.py'", (head,))
+
+        with patch.object(index.sqlite3, "connect", connect):
+            found = index.lookup(self.cache, head, ["payable", "payable_too"])
+        self.assertEqual(found, [("a.py", 1, "definition"), ("b.py", 1, "definition")])
+
+    def test_the_partial_clone_extension_counts_only_from_the_repositorys_own_config(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        # Git honours it in a format-0 repository too (older Git wrote it there).
+        self.git("config", "core.repositoryformatversion", "0")
+        self.git("config", "extensions.partialclone", "origin")
+        self.assertTrue(index.partial_clone(args, env))
+        self.git("config", "--unset", "extensions.partialclone")
+        # A user-level setting is not the repository's.
+        user = self.repo.parent / "user.gitconfig"
+        user.write_text("[extensions]\n\tpartialclone = origin\n")
+        self.assertFalse(index.partial_clone(args, env | {"GIT_CONFIG_GLOBAL": str(user)}))
+
+    def test_a_null_checkout_is_never_queued_for_release(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        with closing(sqlite3.connect(self.cache / index.database())) as db, db:
+            db.execute("UPDATE scheduled SET checkout=NULL")
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM orphans").fetchone()[0], 0)
+        self.assertEqual(index.reconcile(self.cache, [], index.time.monotonic() + 5), 1)  # ends, and releases it
+
+    def test_an_explicit_snapshot_built_after_queueing_survives_the_release(self):
+        old = self.second_repository()
+        self.commit_in(old, **{"b.py": "def refundable(): pass\n"})
+        configured = self.repo.parent / "current"
+        configured.symlink_to(old)
+        index.build(configured, "HEAD", self.cache, scheduled=True)
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        configured.unlink()
+        configured.symlink_to(self.repo)
+        index.build(configured, "HEAD", self.cache, scheduled=True)  # queues the old checkout
+        later = self.commit_in(old, **{"b.py": "def refund_base(): pass\n"})
+        index.build(old, "HEAD", self.cache)  # an explicit run for a PR base, after queueing
+        index.reconcile(self.cache, [configured])
+        self.assertEqual(index.indexed_ancestor(self.cache, old, later), later)
+        self.assertEqual(index.lookup(self.cache, later, ["refund_base"]), [("b.py", 1, "definition")])
+
+    def test_any_true_promisor_entry_counts(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        self.git("config", "--add", "remote.origin.promisor", "true")
+        self.git("config", "--add", "remote.origin.promisor", "false")
+        self.assertTrue(index.partial_clone(args, env))
+
+    def test_an_empty_drain_never_waits_for_the_write_lock(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        holder = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        with closing(sqlite3.connect(self.cache / index.database(), timeout=0.5, isolation_level=None)) as db:
+            self.assertTrue(index.drain(db))
+
+    def test_each_cleanup_step_deletes_a_bounded_number_of_postings(self):
+        names = " ".join(f"name_{n:05}" for n in range(3000))
+        self.commit(**{"words.txt": names + "\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        for n in range(2):
+            self.commit(**{"words.txt": f"other_{n}\n"})
+            with patch.object(index, "BUILD_DRAIN_SECONDS", 0):
+                index.build(self.repo, "HEAD", self.cache)
+        self.assertGreater(self.counts()["postings"], 3000)
+        steps = []
+        real = index.drain_step
+
+        def counted(db):
+            before = db.execute("SELECT count(*) FROM postings").fetchone()[0]
+            more = real(db)
+            steps.append(before - db.execute("SELECT count(*) FROM postings").fetchone()[0])
+            return more
+
+        with patch.object(index, "POSTINGS_PER_STEP", 100), patch.object(index, "drain_step", counted):
+            self.assertEqual(index.reconcile(self.cache, []), 0)
+        self.assertLessEqual(max(steps), 100)
+        self.assertGreaterEqual(len(steps), 30)
+        self.assertEqual(self.counts()["postings"], 2)
+        # A blob parsed again while its old postings wait is indexed afresh.
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dead_blobs").fetchone()[0], 0)
+
+    def test_an_idle_cleanup_does_not_wait_behind_a_build(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache, scheduled=True)
+        holder = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")  # a build holds the write lock
+        started = index.time.monotonic()
+        self.assertEqual(index.reconcile(self.cache, [self.repo], started + 60), 0)
+        self.assertLess(index.time.monotonic() - started, 10)
+
+    def test_a_retired_blob_parsed_again_is_indexed_afresh(self):
+        self.commit(**{"a.py": "def payable(): pass\nCONSTANT = 1\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        oid = self.git("rev-parse", "HEAD:a.py")
+        with closing(sqlite3.connect(self.cache / index.database())) as db, db:
+            # Retired, with one of its postings already deleted and the other still waiting.
+            db.execute("DELETE FROM owners")
+            db.execute("DELETE FROM files")
+            db.execute("DELETE FROM blobs")
+            db.execute("INSERT INTO dead_blobs VALUES('python', ?)", (oid,))
+            db.execute("DELETE FROM postings WHERE term='CONSTANT'")
+        head = self.commit(**{"b.py": "x = 1\n"})
+        index.build(self.repo, head, self.cache)
+        self.assertEqual(index.lookup(self.cache, head, ["payable", "CONSTANT"]),
+                         [("a.py", 1, "definition"), ("a.py", 2, "definition")])
+
+    def test_a_partial_clone_filter_makes_a_promisor(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        self.git("config", "remote.origin.partialclonefilter", "blob:none")
+        self.assertTrue(index.partial_clone(args, env))
+
+    def test_a_cleanup_stopped_by_time_still_reports_what_it_released(self):
+        other = self.second_repository()
+        self.commit_in(other, **{f"m{n}.py": f"def refundable_{n}(): pass\n" for n in range(3)})
+        index.build(other, "HEAD", self.cache, scheduled=True)
+        projects = self.repo.parent / "projects.json"
+        projects.write_text(json.dumps({"projects": []}))
+        argv = ["cursor-review-index", "--projects", str(projects), "--cache-dir", str(self.cache), "--time-limit", "100"]
+        now, clock = index.time.monotonic(), [0]
+        real = index.drop_owners
+
+        def slow(*args):
+            dropped = real(*args)
+            clock[0] += 1000  # the release is committed; the time is then spent
+            return dropped
+
+        with patch.object(sys, "argv", argv), patch.object(index, "RESERVE_SECONDS", 0), \
+                patch.object(index, "drop_owners", slow), patch.object(index.time, "monotonic", lambda: now + clock[0]), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(index.main(), 0)
+        self.assertIn("released the snapshots of 1 checkouts", out.getvalue())
+        self.assertIn("index cleanup deferred", out.getvalue())
+
+    def retire_with_postings(self, source):
+        """Index `source` as a.py, then retire its blob with its postings still queued."""
+        self.commit(**{"a.py": source})
+        index.build(self.repo, "HEAD", self.cache)
+        oid = self.git("rev-parse", "HEAD:a.py")
+        with closing(sqlite3.connect(self.cache / index.database())) as db, db:
+            db.execute("DELETE FROM owners")
+            db.execute("DELETE FROM files")
+            db.execute("DELETE FROM blobs")
+            db.execute("INSERT INTO dead_blobs VALUES('python', ?)", (oid,))
+        return oid
+
+    def test_a_build_clears_a_needed_retired_blob_before_publishing(self):
+        source = "".join(f"name_{n:04} = {n}\n" for n in range(1000))
+        self.retire_with_postings(source)
+        head = self.commit(**{"b.py": "x = 1\n"})
+        steps, real_delete, real_publish = [], index.delete_dead_postings, index.publish
+
+        def counted(db, blob):
+            before = db.execute("SELECT count(*) FROM postings").fetchone()[0]
+            real_delete(db, blob)
+            steps.append(before - db.execute("SELECT count(*) FROM postings").fetchone()[0])
+
+        def checked(db, *args):
+            # The publication itself never deletes postings: nothing is queued when it starts.
+            self.assertIsNone(db.execute("SELECT 1 FROM dead_blobs").fetchone())
+            return real_publish(db, *args)
+
+        with patch.object(index, "POSTINGS_PER_STEP", 100), patch.object(index, "delete_dead_postings", counted), \
+                patch.object(index, "publish", checked):
+            self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertLessEqual(max(steps), 100)
+        self.assertGreaterEqual(len(steps), 10)
+        self.assertEqual(index.lookup(self.cache, head, ["name_0999"]), [("a.py", 1000, "definition")])
+
+    def test_a_build_out_of_time_while_clearing_publishes_nothing_and_keeps_progress(self):
+        source = "".join(f"name_{n:04} = {n}\n" for n in range(1000))
+        self.retire_with_postings(source)
+        head = self.commit(**{"b.py": "x = 1\n"})
+        before = self.counts()["postings"]
+        now, clock = index.time.monotonic(), [0]
+        real = index.delete_dead_postings
+
+        def slow(db, blob):
+            real(db, blob)
+            clock[0] += 10
+
+        with patch.object(index, "POSTINGS_PER_STEP", 100), patch.object(index, "delete_dead_postings", slow), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]), self.assertRaises(index.IndexLimit):
+            index.build(self.repo, head, self.cache, deadline=now + 35)
+        self.assertEqual(index.lookup(self.cache, head, ["name_0999"]), [])
+        self.assertLess(self.counts()["postings"], before)  # committed steps are kept
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM dead_blobs").fetchone()[0], 1)
+        self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["name_0999"]), [("a.py", 1000, "definition")])
+
+    def test_a_cleanup_stopped_between_orphans_reports_what_it_released(self):
+        for name in ("first", "second"):
+            other = self.second_repository(name)
+            self.commit_in(other, **{"b.py": f"def {name}_refund(): pass\n"})
+            index.build(other, "HEAD", self.cache, scheduled=True)
+        now, clock = index.time.monotonic(), [0]
+        real = index.drop_owners
+
+        def slow(*args):
+            dropped = real(*args)
+            clock[0] += 1000  # the first release commits; then the time is spent
+            return dropped
+
+        with patch.object(index, "drop_owners", slow), patch.object(index.time, "monotonic", lambda: now + clock[0]), \
+                self.assertRaises(index.IndexLimit) as stopped:
+            index.reconcile(self.cache, [], now + 100)
+        self.assertEqual(stopped.exception.released, 1)
+
+    def test_a_build_restarts_rather_than_parse_a_blob_retired_meanwhile(self):
+        oid = self.retire_with_postings("def payable(): pass\n")
+        head = self.commit(**{"b.py": "x = 1\n"})
+        real = index.publish
+        calls = []
+
+        def retire_again(db, *args):
+            calls.append(1)
+            if len(calls) == 1:  # a cleanup retires the blob between revive and publication
+                db.execute("INSERT OR IGNORE INTO dead_blobs VALUES('python', ?)", (oid,))
+                db.commit()
+            return real(db, *args)
+
+        with patch.object(index, "publish", retire_again), patch.object(index, "index_blobs") as parse:
+            parse.side_effect = AssertionError("parsed under the lock while the blob was retired")
+            with self.assertRaises(AssertionError):
+                index.build(self.repo, head, self.cache)
+        self.assertEqual(len(calls), 2)  # restarted before parsing
+
+    def test_revive_never_deletes_the_postings_of_a_blob_republished_meanwhile(self):
+        oid = self.retire_with_postings("def payable(): pass\n")
+        with closing(sqlite3.connect(self.cache / index.database(), isolation_level=None)) as db:
+            real = index.check_deadline
+            calls = []
+
+            def republish_first(deadline):
+                if not calls:
+                    # Between revive's look at the marker and its lock, another build clears the
+                    # marker and publishes the blob again with fresh postings.
+                    other = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+                    other.execute("BEGIN IMMEDIATE")
+                    other.execute("DELETE FROM dead_blobs")
+                    other.execute("DELETE FROM postings")
+                    other.execute("INSERT INTO blobs VALUES('python', ?, 1)", (oid,))
+                    other.execute("INSERT INTO postings VALUES('python', ?, 'payable', 1, 'definition')", (oid,))
+                    other.execute("COMMIT")
+                    other.close()
+                calls.append(1)
+                return real(deadline)
+
+            with patch.object(index, "check_deadline", republish_first):
+                index.revive(db, {oid: {"python": 20}}, None)
+            self.assertEqual(db.execute("SELECT term FROM postings").fetchall(), [("payable",)])
+            # A marker left on a blob that is in use again is dropped, and nothing is deleted.
+            db.execute("INSERT INTO dead_blobs VALUES('python', ?)", (oid,))
+            with index.release_batch(db, None):
+                index.delete_dead_postings(db, ("python", oid))
+            self.assertEqual(db.execute("SELECT term FROM postings").fetchall(), [("payable",)])
+            self.assertIsNone(db.execute("SELECT 1 FROM dead_blobs").fetchone())
+
+    def test_the_publication_waits_for_the_lock_only_for_the_time_left(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        now, clock, statements = index.time.monotonic(), [0], []
+        real_inventory, real_connect = index.inventory, sqlite3.connect
+
+        def slow_inventory(*args):
+            clock[0] += 600  # reading the tree takes most of the time
+            return real_inventory(*args)
+
+        def traced(*args, **kwargs):
+            db = real_connect(*args, **kwargs)
+            db.set_trace_callback(statements.append)
+            return db
+
+        with patch.object(index, "inventory", slow_inventory), patch.object(index.sqlite3, "connect", traced), \
+                patch.object(index.time, "monotonic", lambda: now + clock[0]):
+            index.build(self.repo, "HEAD", self.cache, deadline=now + 1000)
+        # The publication's transaction: the last BEGIN IMMEDIATE before its files are written.
+        first_insert = next(n for n, sql in enumerate(statements) if sql.startswith("INSERT INTO files"))
+        begin = max(n for n, sql in enumerate(statements[:first_insert]) if sql == "BEGIN IMMEDIATE")
+        waits = [int(s.split("=")[1]) for s in statements[:begin] if s.startswith("PRAGMA busy_timeout")]
+        self.assertEqual(waits[-1], 400_000)  # 1000 s less the 600 s spent, not the wait set at connect
+
+    def test_a_build_racing_another_revival_still_publishes_the_blob_once(self):
+        oid = self.retire_with_postings("def payable(): pass\n")
+        head = self.commit(**{"b.py": "x = 1\n"})
+        real = index.release_batch
+        calls = []
+
+        def racing(db, deadline):
+            if not calls:  # revive has read the marker; another build republishes before this one locks
+                other = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+                other.execute("BEGIN IMMEDIATE")
+                other.execute("DELETE FROM dead_blobs")
+                other.execute("DELETE FROM postings")
+                other.execute("INSERT INTO blobs VALUES('python', ?, 1)", (oid,))
+                other.execute("INSERT INTO postings VALUES('python', ?, 'payable', 1, 'definition')", (oid,))
+                other.execute("COMMIT")
+                other.close()
+            calls.append(1)
+            return real(db, deadline)
+
+        with patch.object(index, "release_batch", racing):
+            self.assertEqual(index.build(self.repo, head, self.cache)[0], head)
+        self.assertEqual(index.lookup(self.cache, head, ["payable"]), [("a.py", 1, "definition")])
+        with closing(sqlite3.connect(self.cache / index.database())) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM postings WHERE term='payable'").fetchone()[0], 1)

@@ -28,7 +28,7 @@ PRESERVED_SETTINGS = (*FINDINGS_SETTINGS.values(), "REVIEW_SYNC_SECONDS", "REVIE
                       "REVIEW_HISTORY_SIGNALS", "REVIEW_CLAIM_CHECKS", "REVIEW_SECURITY_MAX_INPUT_TOKENS")
 SETTINGS = ("REVIEW_OPERATOR", APP_ID, INSTALL_ID, "REVIEW_MODEL", "REVIEW_MAX_INPUT_TOKENS",
             "REVIEW_VISUAL_MAX_INPUT_TOKENS", "REVIEW_POLL_SECONDS", "REVIEW_QUALGEN_INTERVAL_SECONDS", "REVIEW_PROVIDER",
-            "REVIEW_CURSOR_TEAM_ID", "REVIEW_AUTH_MODE", "REVIEW_LOGIN_PROFILE", *PRESERVED_SETTINGS)
+            "REVIEW_CURSOR_TEAM_ID", "REVIEW_AUTH_MODE", "REVIEW_LOGIN_PROFILE", "REVIEW_F1_ENABLED", *PRESERVED_SETTINGS)
 
 
 def state_dir():
@@ -422,6 +422,11 @@ def configure_locked(state, force_login):
         default_mode = previous.get("REVIEW_AUTH_MODE", "api-key")
     mode = retry(lambda: auth_mode(backend, ask("Authentication method (login/api-key)", default_mode)))
     settings["REVIEW_AUTH_MODE"] = mode
+    settings["REVIEW_F1_ENABLED"] = "0"
+    if backend == "codex" and mode == "login":
+        default = "y" if previous.get("REVIEW_F1_ENABLED") == "1" else "n"
+        answer = ask("Enable /review-f1 (two Codex passes with no input-token budget)? (y/n)", default)
+        settings["REVIEW_F1_ENABLED"] = "1" if answer.lower() in ("y", "yes") else "0"
     bundle = Path(tempfile.mkdtemp(dir=state, prefix=".review-setup-"))
     committed = False
     pending = []

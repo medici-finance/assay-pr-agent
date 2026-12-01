@@ -2,6 +2,8 @@
 from dataclasses import replace
 from datetime import datetime
 
+from . import trusted
+
 COMMANDS = {"/review subscribe": "auto-subscribe", "/review unsubscribe": "auto-unsubscribe",
             "/review status": "auto-status"}
 RETRY_COMMANDS = {"auto-retry-subscribe": "/review subscribe", "auto-retry-unsubscribe": "/review unsubscribe"}
@@ -30,9 +32,15 @@ def retry_line(command):
             "conversation has been checked.")
 
 
-def receipt(comment, preference, mode, allowed, *, retry=None):
+def pause_line(reason):
+    return f"Automatic reviews are paused: {trusted.PAUSES[reason]}."
+
+
+def receipt(comment, preference, mode, allowed, *, retry=None, paused=None):
     lines = [f"{RECEIPT_HEADING}{comment}", "", f"Change preference is {preference}.",
              f"Effective scheduling is `{mode}`.", RECEIPT_RULES[allowed]]
+    if paused:
+        lines.append(pause_line(paused))
     if retry:
         lines.append(retry_line(retry))
     return "\n".join(lines) + "\n"
@@ -40,8 +48,11 @@ def receipt(comment, preference, mode, allowed, *, retry=None):
 
 def is_receipt(body):
     lines = body.removesuffix("\n").split("\n")
-    if len(lines) not in (5, 6):
+    if len(lines) not in (5, 6, 7):
         return False
+    extra = lines[5:]
+    if extra and extra[0] in {pause_line(reason) for reason in trusted.PAUSES}:
+        extra = extra[1:]
     heading, blank, preference, mode, rules = lines[:5]
     comment = heading.removeprefix(RECEIPT_HEADING)
     return (comment != heading and comment.isascii() and comment.isdecimal() and comment[0] != "0"
@@ -49,12 +60,12 @@ def is_receipt(body):
                 f"Change preference is {name}." for name in ("subscribed", "stopped", "undecided", "project default")}
             and mode in {f"Effective scheduling is `{name}`." for name in ("on-push", "once-when-ready", "manual")}
             and rules in RECEIPT_RULES
-            and (len(lines) == 5 or lines[5] in {retry_line(command) for command in RETRY_COMMANDS.values()}))
+            and (not extra or (len(extra) == 1
+                               and extra[0] in {retry_line(command) for command in RETRY_COMMANDS.values()})))
 
 
 def permitted(project):
-    policy = project.auto_review
-    return bool(policy.contributors and policy.target_branches)
+    return bool(trusted.automatic_contributors(project) and project.auto_review.target_branches)
 
 
 def read(db, project, number):

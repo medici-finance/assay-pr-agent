@@ -20,6 +20,7 @@ from unidiff import PatchSet
 from .credentials import SECRET_INPUTS, durable_private_file, private_file, validate_token
 from .gitlab_tls import client_options
 from .providers import KEYS
+from . import trusted
 
 log = logging.getLogger(__name__)
 
@@ -384,14 +385,17 @@ class Change:
 
 
 def eligible_automatic_context(project, number, context):
-    """An automatic request requires known author, open state, readiness and same-repository IDs."""
+    """An automatic request requires known author, open state, readiness and same-repository IDs.
+
+    The author must be one of the project's automatic contributors, which a configured trusted list
+    narrows or, when the project lists none, supplies."""
     policy = project.auto_review
     author = context.get("authorId")
     source, target = context.get("sourceRepoId"), context.get("targetRepoId")
     head, base = context.get("headSha"), context.get("baseRef")
     return (policy.mode != "manual" and context.get("url") == project.change_url(number)
             and context.get("state") in ("open", "opened") and context.get("draft") is False
-            and type(author) is int and author in policy.contributors
+            and type(author) is int and author in trusted.automatic_contributors(project)
             and type(source) is int and type(target) is int and source == target and target > 0
             and isinstance(base, str) and base in policy.target_branches and valid_sha(head))
 
