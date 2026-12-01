@@ -43,13 +43,17 @@ def import_go_report(value, head, *, repository=None):
     if value.get("schema") != "go-analysis/v1" or value.get("source_sha") != head:
         raise ReviewError("Go analysis report schema or source SHA does not match")
     incomplete = {"tool": "go-analysis", "state": "could-not-check", "findings": []}
-    # A failed or partial run is incomplete, whatever it left in its findings and coverage.
+    # A failed or partial run is incomplete, whatever it left in its findings.
     if value.get("state") != "complete" or value.get("errors") != []:
         return incomplete
     coverage, rows = value.get("coverage"), value.get("findings")
+    if not isinstance(coverage, list) or not all(isinstance(scan, dict) for scan in coverage):
+        return unreadable
+    if (type(value.get("expected_scans")) is not int or len(coverage) != value["expected_scans"]
+            or any(scan.get("state") != "complete" for scan in coverage)):
+        return incomplete
     if (not isinstance(rows, list)
-            or not all(isinstance(row, dict) and isinstance(row.get("disposition"), str) for row in rows)
-            or not isinstance(coverage, list) or not all(isinstance(scan, dict) for scan in coverage)):
+            or not all(isinstance(row, dict) and isinstance(row.get("disposition"), str) for row in rows)):
         return unreadable
     findings = [{key: row.get(key) for key in ("path", "line", "rule", "analyzer", "disposition")}
                 for row in rows if row["disposition"] in ("new", "worsened")]
@@ -57,9 +61,6 @@ def import_go_report(value, head, *, repository=None):
            or any(not isinstance(f[k], str) or not f[k] for k in ("path", "rule", "analyzer"))
            for f in findings):
         return unreadable
-    if (type(value.get("expected_scans")) is not int or len(coverage) != value["expected_scans"]
-            or any(scan.get("state") != "complete" for scan in coverage)):
-        return incomplete
     dispositions = ("existing", "new", "worsened", "resolved")
     counts = dict.fromkeys(dispositions, 0)
     for item in rows:

@@ -315,9 +315,14 @@ class ReviewTest(unittest.TestCase):
             with self.subTest(malformed=malformed[:20]):
                 report.write_bytes(malformed)
                 self.assertEqual(cli.go_report(report, self.head), unchecked)
-        # A failed run that left no findings or coverage is incomplete, not malformed.
-        report.write_text(json.dumps(dict(value, state="failed", findings=None, coverage=None)))
-        self.assertEqual(cli.go_report(report, self.head), {k: v for k, v in unchecked.items() if k != "reason"})
+        # A failed or partial run is incomplete, not malformed, whatever it left in its findings.
+        incomplete = {k: v for k, v in unchecked.items() if k != "reason"}
+        for partial in [dict(value, state="failed", findings=None, coverage=None),
+                        dict(value, expected_scans=2, findings=[no_line]),
+                        dict(value, coverage=[{"state": "failed"}], findings=["x"])]:
+            with self.subTest(partial=partial):
+                report.write_text(json.dumps(partial))
+                self.assertEqual(cli.go_report(report, self.head), incomplete)
         report.write_text(json.dumps(dict(value, findings=[no_line])))
         code, result = self.check("--base", self.base, "--go-report", str(report))
         self.assertIn(unchecked, result["checks"], result)
