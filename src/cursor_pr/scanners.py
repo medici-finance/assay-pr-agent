@@ -331,11 +331,13 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
 
 
 def located(file, baseline, rows, identity):
-    """Pair head and base occurrences on lines the patch leaves unchanged.
+    """Pair head and base occurrences that the patch keeps on the same line or edits in place.
 
-    Paired head rows are marked as also reported on base. Returns the ids of the base rows left to
-    compare by count, without those on lines the patch removed: a removed occurrence was fixed and does
-    not account for one elsewhere. None when the patch cannot map lines; then every row is counted.
+    A line the patch leaves unchanged pairs with its base line. An edited line pairs within its change
+    region: the removed and added lines between two context lines. Paired head rows are marked as also
+    reported on base. Returns the ids of the base rows left to compare by count, without those on removed
+    lines: an occurrence removed and not re-added in its region was fixed, and does not account for one
+    elsewhere. None when the patch cannot map lines; then every row is counted.
     """
     for row in rows:
         row.pop("change", None)
@@ -343,18 +345,34 @@ def located(file, baseline, rows, identity):
         return None
     try:
         patch = hunks(file)
-        removed = {line.source_line_no for hunk in patch for line in hunk if line.is_removed}
-        places = defaultdict(list)
+        removed, added, region = {}, {}, 0
+        for hunk in patch:
+            region += 1
+            for line in hunk:
+                if line.is_context:
+                    region += 1
+                elif line.is_removed:
+                    removed[line.source_line_no] = region
+                elif line.is_added:
+                    added[line.target_line_no] = region
+        places, edited = defaultdict(list), defaultdict(list)
         for row in baseline:
             if type(row["line"]) is int:
-                places[row["line"], identity(row)].append(row)
+                if row["line"] in removed:
+                    edited[removed[row["line"]], identity(row)].append(row)
+                else:
+                    places[row["line"], identity(row)].append(row)
         paired = set()
         for row in rows:
-            if type(row["line"]) is int and row["line"] > 0:
-                old = base_line(patch, row["line"])
-                if old is not None and places[old, identity(row)]:
-                    paired.add(id(places[old, identity(row)].pop()))
-                    row["change"] = "also reported on base"
+            if type(row["line"]) is not int or row["line"] < 1:
+                continue
+            if row["line"] in added:
+                candidates = edited[added[row["line"]], identity(row)]
+            else:
+                candidates = places[base_line(patch, row["line"]), identity(row)]
+            if candidates:
+                paired.add(id(candidates.pop(0)))
+                row["change"] = "also reported on base"
     except (ReviewError, ValueError, TypeError, AttributeError, IndexError):
         for row in rows:
             row.pop("change", None)

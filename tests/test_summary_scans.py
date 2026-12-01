@@ -513,6 +513,22 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                          [("DL2","also reported on base"),("DL1","introduced")])
         self.assertEqual(scanners.model_checks({("hadolint",DOCKER):head})[0]["findings"][0]["rule"], "DL1")
 
+    def test_an_edited_line_keeps_its_existing_finding(self):
+        # The line changes in place, and a block of two lines is edited with its findings kept.
+        patch_text = ("@@ -1,5 +1,5 @@\n FROM a\n-RUN apt-get install -y curl\n+RUN apt-get install -y curl jq\n"
+                      " RUN ok\n-RUN one\n-RUN two\n+RUN one again\n+RUN two again\n")
+        file = source.File(DOCKER, patch_text, "modified")
+        def lint(rule, line):
+            return dict(rule=rule, line=line, message="same message")
+        head = dict(scanners.completed("hadolint",DOCKER,"local",[lint("DL3008",2),lint("DL4",4),lint("DL4",5)]),
+                    profile="tool1")
+        base = dict(scanners.completed("hadolint",DOCKER,"local",[lint("DL3008",2),lint("DL4",4)]), profile="tool1")
+        with patch.object(scanners,"local",return_value=base):
+            scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15)
+        self.assertEqual([r["change"] for r in head["findings"]],
+                         ["also reported on base","also reported on base","introduced"])
+
     def test_operator_hadolint_config_reaches_the_scan_and_the_profile(self):
         binary = self.root / "bin" / "hadolint"
         binary.parent.mkdir()
