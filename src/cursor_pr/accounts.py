@@ -10,6 +10,7 @@ from .credentials import TOKEN, read_secret, validate_operator
 GITHUB = "https://api.github.com"
 LOGIN = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_.-]{0,62}")
 cache = {}
+INSTEAD = "Enter numeric IDs instead, or username:numeric-id for the operator."
 
 
 def requester_id(value):
@@ -36,13 +37,27 @@ def body(response):
         return None
 
 
+def unanswered(forge, response):
+    """Raise when the forge did not answer the lookup, so it is not mistaken for an unknown user."""
+    status = response.status_code
+    if status in (401, 403):
+        reason = "the reviewer token was not accepted or lacks access" if forge == "GitLab" else \
+            "usually its hourly limit for unauthenticated requests"
+        raise ValueError(f"{forge} refused the username lookup ({reason}). {INSTEAD}")
+    if status == 429:
+        raise ValueError(f"{forge} is limiting requests, so the username lookup could not be done. {INSTEAD}")
+    raise ValueError(f"{forge} could not answer the username lookup (HTTP {status}). {INSTEAD}")
+
+
 def github_id(login):
     key = ("github", login.lower())
     if key not in cache:
         try:
             response = httpx.get(f"{GITHUB}/users/{login}", timeout=30, follow_redirects=False)
         except httpx.RequestError:
-            raise ValueError("Could not reach GitHub to look up usernames. Enter numeric IDs instead.") from None
+            raise ValueError(f"Could not reach GitHub to look up usernames. {INSTEAD}") from None
+        if not response.is_success and response.status_code != 404:
+            unanswered("GitHub", response)
         user = body(response)
         if not response.is_success or not isinstance(user, dict) or user.get("type") != "User" or type(user.get("id")) is not int:
             raise ValueError(f"GitHub has no user account named {login!r}")
@@ -57,10 +72,12 @@ def gitlab_id(login, base, token, *, verify=True):
             response = httpx.get(f"{base}/api/v4/users", params={"username": login},
                                  headers={"PRIVATE-TOKEN": token}, verify=verify, timeout=30, follow_redirects=False)
         except httpx.RequestError:
-            raise ValueError("Could not reach GitLab to look up usernames. Enter numeric IDs instead.") from None
+            raise ValueError(f"Could not reach GitLab to look up usernames. {INSTEAD}") from None
+        if not response.is_success:
+            unanswered("GitLab", response)
         users = body(response)
         matches = [u for u in users if isinstance(u, dict) and str(u.get("username", "")).casefold() == login.casefold()] if isinstance(users, list) else []
-        if not response.is_success or len(matches) != 1 or type(matches[0].get("id")) is not int:
+        if len(matches) != 1 or type(matches[0].get("id")) is not int:
             raise ValueError(f"GitLab has no user named {login!r} visible to the reviewer token")
         cache[key] = matches[0]["id"]
     return cache[key]

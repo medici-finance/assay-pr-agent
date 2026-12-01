@@ -43,6 +43,16 @@ class AccountTests(unittest.TestCase):
         self.assertEqual([str(c.args[0]) for c in notice.call_args_list],
                          ["GitHub has no user account named 'ghost'", "Resolved GitHub user alice to account 13."])
 
+    def test_prompt_reasks_with_the_reason_when_github_refuses_the_lookup(self):
+        from cursor_pr.config import prompt_config
+        _, stop = serve(403, {"message": "API rate limit exceeded"})
+        self.addCleanup(stop)
+        answers = ["github", "https://github.com/org/repo", "/repos/x", "octocat", "583231", "", "n"]
+        with patch("builtins.input", side_effect=answers), patch("cursor_pr.config.notice") as notice:
+            rows = prompt_config()["projects"]
+        self.assertEqual(rows[0]["requester_ids"], [583231])
+        self.assertRegex(str(notice.call_args_list[0].args[0]), "^GitHub refused the username lookup .* Enter numeric IDs instead")
+
     def test_runtime_config_still_requires_numeric_ids(self):
         row = dict(provider="github", url="https://github.com/org/repo", requester_ids=["alice"], managed=True)
         with self.assertRaisesRegex(ValueError, "positive numeric IDs"):
@@ -78,6 +88,41 @@ class AccountTests(unittest.TestCase):
                 self.addCleanup(stop)
                 with self.assertRaisesRegex(ValueError, "no user named 'alice'"):
                     accounts.gitlab_id("alice", "https://gitlab.example", "pat")
+
+    def test_failed_lookups_are_not_reported_as_unknown_users(self):
+        cases = [
+            ("github", 403, {"message": "API rate limit exceeded for 203.0.113.9."}, "GitHub refused the username lookup"),
+            ("github", 401, {"message": "Bad credentials"}, "GitHub refused the username lookup"),
+            ("github", 429, {"message": "Too Many Requests"}, "GitHub is limiting requests"),
+            ("github", 502, {"message": "Server Error"}, r"GitHub could not answer the username lookup \(HTTP 502\)"),
+            ("github", 400, {"message": "Bad Request"}, r"GitHub could not answer the username lookup \(HTTP 400\)"),
+            ("gitlab", 401, {"message": "401 Unauthorized"}, "GitLab refused the username lookup"),
+            ("gitlab", 403, {"message": "403 Forbidden"}, "GitLab refused the username lookup"),
+            ("gitlab", 429, {"message": "Retry later"}, "GitLab is limiting requests"),
+            ("gitlab", 503, {"message": "Service Unavailable"}, r"GitLab could not answer the username lookup \(HTTP 503\)"),
+            ("gitlab", 404, {"message": "404 Not Found"}, r"GitLab could not answer the username lookup \(HTTP 404\)"),
+        ]
+        for forge, status, payload, message in cases:
+            with self.subTest(forge=forge, status=status):
+                accounts.cache.clear()
+                _, stop = serve(status, payload)
+                self.addCleanup(stop)
+                with self.assertRaises(ValueError) as caught:
+                    if forge == "github":
+                        accounts.github_id("octocat")
+                    else:
+                        accounts.gitlab_id("alice", "https://gitlab.example", "pat")
+                error = str(caught.exception)
+                self.assertRegex(error, message)
+                self.assertNotIn("no user", error)
+                self.assertIn("numeric", error)
+                self.assertEqual(accounts.cache, {})
+
+    def test_failed_operator_lookup_suggests_the_explicit_form(self):
+        _, stop = serve(403, {"message": "API rate limit exceeded"})
+        self.addCleanup(stop)
+        with self.assertRaisesRegex(ValueError, "username:numeric-id"):
+            accounts.resolve_operator("octocat", {"github"})
 
     def test_resolve_leaves_gitlab_names_pending_until_a_token_exists(self):
         _, stop = serve(200, {"id": 1024025, "type": "User"})
