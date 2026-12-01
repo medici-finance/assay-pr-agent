@@ -27,15 +27,27 @@ def validate(name, pem):
 
 def certificates(pem):
     # Python ssl and OpenSSL skip text outside PEM blocks, such as "# Issuer:" comments or
-    # `openssl x509 -text` output. Accept that, but return only the certificates, re-encoded,
-    # and refuse any other PEM block (a private key, say) instead of passing over it.
-    bodies = re.findall(r"-----BEGIN CERTIFICATE-----([A-Za-z0-9+/=\s]+)-----END CERTIFICATE-----", pem)
-    if not bodies or not pem.count("-----BEGIN") == pem.count("-----END") == len(bodies):
+    # `openssl x509 -text` output. Accept that, but return only the certificates, re-encoded.
+    # Each marker must be alone on its line and a block may hold only base64 lines. Any other
+    # line that mentions a marker (a private key, a commented-out certificate) refuses the input.
+    bodies, body = [], None
+    for line in pem.splitlines():
+        text = line.strip()
+        if body is None and text == "-----BEGIN CERTIFICATE-----":
+            body = []
+        elif body is not None and text == "-----END CERTIFICATE-----":
+            bodies.append("".join(body))
+            body = None
+        elif body is not None and re.fullmatch(r"[A-Za-z0-9+/=]*", text):
+            body.append(text)
+        elif body is not None or "-----BEGIN" in line or "-----END" in line:
+            raise ValueError("Expected PEM CERTIFICATE data")
+    if body is not None or not bodies:
         raise ValueError("Expected PEM CERTIFICATE data")
     blocks = []
     for body in bodies:
         try:
-            der = base64.b64decode("".join(body.split()), validate=True)
+            der = base64.b64decode(body, validate=True)
             if sequence_length(der) != len(der):  # one DER certificate and no bytes after it
                 raise ValueError("Expected PEM CERTIFICATE data")
             single = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)

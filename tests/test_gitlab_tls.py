@@ -182,6 +182,13 @@ class CertificateBundleTests(unittest.TestCase):
                        garbage, self.pem["root"] + garbage, two_in_one, trailing_bytes,
                        wrap(self.der["root"] + b"\x30"), wrap(self.der["root"] + b"\x30\x82"),
                        "-----BEGIN CERTIFICATE-----\n \n-----END CERTIFICATE-----",
+                       "# retired CA: -----BEGIN CERTIFICATE-----" + body + "-----END CERTIFICATE-----\n",
+                       "# retired CA: -----BEGIN CERTIFICATE-----" + body + "-----END CERTIFICATE-----\n" + self.pem["root"],
+                       "# Each certificate sits between -----BEGIN CERTIFICATE----- and -----END lines\n" + self.pem["root"],
+                       self.pem["root"] + "".join("# " + line + "\n" for line in self.pem["intermediate"].splitlines()),
+                       "-----BEGIN CERTIFICATE-----" + body + "-----END CERTIFICATE-----",
+                       self.pem["root"].replace("-----\n", "----- trailing\n", 1),
+                       self.pem["root"].replace("-----BEGIN", "x -----BEGIN"),
                        self.pem["root"] + "-----END CERTIFICATE-----\n"):
             with self.subTest(bundle=bundle[:60]), self.assertRaisesRegex(ValueError, "Expected PEM CERTIFICATE data"):
                 gitlab_tls.validate(gitlab_tls.CA, bundle)
