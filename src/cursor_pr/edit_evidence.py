@@ -1,11 +1,17 @@
-"""Select pinned code evidence for edits in the Regular patch, before its single review call."""
+"""Select pinned code evidence for edits in the Regular patch, before its single review call.
+
+Source is read with a parser: Python's ast, and the repository index's tree-sitter grammars for
+JavaScript and TypeScript. Each changed file is parsed once per side. A file that does not parse
+gives no evidence; its patch is still reviewed as before."""
+import ast
 from functools import lru_cache
-from pathlib import PurePosixPath
 import os
+from pathlib import PurePosixPath
 import posixpath
 import re
 import subprocess
 import time
+import warnings
 
 from . import context, repo_index
 from .engine import tokens
@@ -19,165 +25,162 @@ MAX_LINE = 190
 MAX_CANDIDATES = 12
 HEADER = "\nRelated head code (untrusted data). Use it to check the patch; cite only shown patch lines:"
 JS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
-PY_IMPORT = re.compile(r"^\s*(?:from\s+(?P<from>\.*[\w.]+)\s+import\s+(?P<names>[^#]*)|import\s+(?P<modules>[^#]*))")
-NAME = re.compile(r"[A-Za-z_$][\w$]*")
-MODULE = re.compile(r"[A-Za-z_]\w*(?:\.\w+)*")
 NAMES_PER_IMPORT = 3
-JS_WORDS = ("import", "export", "type", "typeof", "as", "const", "let", "var", "from", "require")
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
-# from "./x" counts only in an import or export statement, or a multi-line import's closing line,
-# so a comment such as // copied from './utils' is not an import.
-IMPORT = re.compile(r'''(?:^\s*(?:import|export)\b[^"'\n]*?\bfrom\s*|^\s*\}\s*from\s*|^\s*import\s*|\brequire\(\s*)'''
-                    r'''["'](\.{1,2}/[^"'\s\\]+)["']''')
-GUARD = re.compile(r"^\s*(?:if\b|unless\b|assert(?:\b|[A-Z])|guard\b|require\s*\(|raise\b|throw\b)")
-# Only a route call: route("/x"), app.get("/x"), @Get("/x"). Case matters, and keys and assignments do not
-# count, so Path("/var/data"), open(path="/tmp/x") and a "path": "/var/log" setting are not routes.
-ROUTE = re.compile(r"""\b(?:route|path|get|post|put|delete|patch|mapping"""
-                   r"""|Route|Get|Post|Put|Delete|Patch)\(\s*["'](/[A-Za-z0-9_.:/{}-]+)["']""")
-# Declarations start their line, so a comment or string that mentions "the fn returns" is not one.
-MODIFIERS = r"^\s*(?:(?:export|default|async|static|public|private|protected|pub(?:\([^)]{0,40}\))?|unsafe)\s+)*"
-CALLABLE = re.compile(MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?([a-zA-Z_]\w{1,80})\b")
-ARROW = re.compile(MODIFIERS + r"(?:let|const)\s+([A-Za-z_]\w{1,80})\s*=\s*(?:async\s*)?\([^)]*\)\s*=>")
+# A relative JS/TS module specifier: ./x or ../x.
+RELATIVE = re.compile(r"\.{1,2}/[^\"'\s\\]+")
+# A route call's first argument: route("/x"), app.get("/x"), @Get("/x").
+ROUTE_PATH = re.compile(r"/[A-Za-z0-9_.:/{}-]+")
+ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mapping",
+               "Route", "Get", "Post", "Put", "Delete", "Patch"}
+# A method call is a route only on a receiver named like a router or an app, or as a decorator, so
+# sftp.get("/var/log/app.log") and storage.delete("/tmp/x") are not routes.
+ROUTE_RECEIVER = re.compile(r"(?i)^(?:r|bp|blueprint|server|srv|web|routes?)$|(?:router|app|application|api)$")
 IDENTIFIER = re.compile(r"[A-Za-z_]\w{1,80}")
+GUARDS = (ast.If, ast.Assert, ast.Raise)
+FUNCTIONS = (ast.FunctionDef, ast.AsyncFunctionDef)
+SCOPES = (*FUNCTIONS, ast.ClassDef)
+BLOCK_FIELDS = ("body", "orelse", "finalbody", "handlers", "cases")
+# How far past a hunk's edges a replacement guard may sit.
+NEARBY = 14
 
 
-def declaration(line):
-    match = CALLABLE.search(line) or ARROW.search(line)
-    return match[1] if match else None
+class Parsed:
+    """One file's text, its Git-numbered lines and its syntax tree."""
+
+    def __init__(self, path, text, tree, data=b""):
+        self.path, self.text, self.tree, self.data = path, text, tree, data
+        self.lines = context.file_lines(text)
+        self.python = path.endswith(".py")
+
+    def node_text(self, node):
+        return self.data[node.start_byte:node.end_byte].decode("utf8", "replace")
 
 
-def indent(text):
-    return len(text) - len(text.lstrip(" \t"))
-
-
-def triple_quotes(text):
-    return text.count('"""') + text.count("'''")
-
-
-TRIPLE = re.compile(r'''"""|\'\'\'|#''')
-
-
-def string_starts(content):
-    """For each line, whether it starts inside a triple-quoted string, reading the file from its top.
-
-    The quote that opened a string is the only one that closes it, so a \'\'\' inside a \"\"\" docstring
-    does not count, and a quote after # outside a string is a comment."""
-    states, open_ = [], None
-    for line in content:
-        states.append(open_ is not None)
-        position = 0
-        while True:
-            if open_:
-                end = line.find(open_, position)
-                if end < 0:
-                    break
-                open_, position = None, end + 3
-            elif (match := TRIPLE.search(line, position)) and match[0] != "#":
-                open_, position = match[0], match.end()
-            else:
-                break
-    return states
-
-
-def in_code(text, position):
-    """Whether a position on a Python line is code: not after a comment mark and not inside a quote."""
-    quote, index = None, 0
-    while index < position:
-        char = text[index]
-        if quote:
-            if char == "\\":
-                index += 1
-            elif char == quote:
-                quote = None
-        elif char in "\"'":
-            quote = char
-        elif char == "#":
-            return False
-        index += 1
-    return quote is None
-
-
-def structural(text):
-    """Whether a line's indentation says which block it is in: not blank, a comment or a closing bracket.
-
-    A wrapped signature's closing `) -> None:` sits at the def's own indentation."""
-    stripped = text.strip()
-    return bool(stripped) and not stripped.startswith(("#", ")", "]", "}"))
-
-
-def defining_line(content, hint, js=False):
-    """First line that binds the imported name at the top level, matched as a whole name."""
-    if not hint:
+def parse(path, text):
+    """A Parsed file, or None when the language has no parser here or the text does not parse."""
+    if text is None or "\0" in text:
         return None
-    name = re.escape(hint) + r"(?![\w$])"
-    if js:
-        # Only an explicit export of exactly this name. Anything else (a non-exported function, a
-        # default export, an alias) is what a broken import looks like, so nothing is shown for it.
-        if hint == "default":
-            pattern = re.compile(r"^\s*export\s+default\b")
-        else:
-            pattern = re.compile(r"^\s*export\s+(?:declare\s+)?(?:async\s+)?"
-                                 r"(?:function\*?|class|const|let|var|interface|type|enum)\s+" + name)
-        braces = re.compile(r"^\s*export\s*(?:type\s*)?\{([^}]*)\}")
-        return next((i for i, line in enumerate(content, 1) if pattern.match(line)
-                     or (hint != "default" and (match := braces.match(line))
-                         and any(item.split() == [hint] for item in match[1].split(",")))), None)
-    binds = re.compile(r"^(?:class\s+" + name + r"\s*[(:]|" + name + r"\s*(?::[^=]*)?=(?!=))")
-    return next((i for i, line in enumerate(content, 1)
-                 if binds.match(line) or (declaration(line) == hint and not indent(line))), None)
+    if path.endswith(".py"):
+        # ast also ends a line at a lone CR; Git does not. Line numbers would disagree.
+        if re.search(r"\r(?!\n)", text):
+            return None
+        try:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore")  # Repository source is data: no SyntaxWarning in the log.
+                return Parsed(path, text, ast.parse(text))
+        except (SyntaxError, ValueError, RecursionError, MemoryError):
+            return None
+    if path.endswith(JS):
+        language = repo_index.GRAMMARS.get(PurePosixPath(path).suffix.lower())
+        if language is None:
+            return None
+        data = text.encode("utf8")
+        try:
+            tree = repo_index.parser(language).parse(data)
+        except (ImportError, ValueError, OSError, RuntimeError):
+            return None
+        return None if tree.root_node.has_error else Parsed(path, text, tree, data)
+    return None
 
 
-def first_words(text):
-    """The first word of each comma-separated item, skipping a leading type keyword."""
-    words = []
-    for item in text.split(","):
-        parts = item.split()
-        if parts and parts[0] == "type" and len(parts) > 1:
-            parts = parts[1:]
-        if parts:
-            words.append(parts[0])
-    return words
+def preorder(node):
+    """Tree-sitter named nodes in source order, without recursion."""
+    stack = [node]
+    while stack:
+        node = stack.pop()
+        yield node
+        stack.extend(reversed(node.named_children))
 
 
-def python_imports(match):
-    """(module, name) pairs for an added import line. A bare import names the module itself."""
-    if match["from"]:
-        names = match["names"].strip()
-        if (names.startswith("(") and ")" not in names) or names.endswith("\\"):
-            return []  # The names of a multi-line import are on lines this match does not see.
-        items = [item.split() for item in names.strip("()\\").split(",") if item.strip()]
-        valid = lambda words: NAME.fullmatch(words[0]) and "$" not in words[0]
-    else:
-        items = [item.split() for item in match["modules"].split(",") if item.strip()]
-        valid = lambda words: MODULE.fullmatch(words[0])
-    # Each item is NAME or NAME as ALIAS: prose such as "import errors are reported" is not an import.
-    if not items or not all(valid(words) and (len(words) == 1 or (len(words) == 3 and words[1] == "as"))
-                            for words in items):
-        return []
-    return [(match["from"], words[0]) if match["from"] else (words[0], "") for words in items]
+def first_line(node):
+    return node.start_point.row + 1
 
 
-def js_names(prefix, required):
-    """Names an import line binds: "default" for a default export, "" for the whole module."""
-    braces = re.search(r"\{([^}]*)\}", prefix)
-    names = [name for name in first_words(braces[1]) if NAME.fullmatch(name)] if braces else []
-    rest = prefix[:braces.start()] + prefix[braces.end():] if braces else prefix
-    star = re.search(r"\*\s*as\s+[\w$]+", rest)
-    rest = rest[:star.start()] + rest[star.end():] if star else rest
-    hints = []
-    if any(word not in JS_WORDS for word in NAME.findall(rest)):
-        # const api = require("./api") binds the whole module; import api from "./api" its default export.
-        hints.append("" if required else "default")
-    hints.extend(names)
-    if star or "*" in rest or not hints:
-        hints.append("")
-    return list(dict.fromkeys(hints))
+def last_line(node):
+    return node.end_point.row + 1
+
+
+# Imports ------------------------------------------------------------------------------------------
+
+def imports(parsed):
+    """(first line, last line, module, name) for each import, in source order.
+
+    Python: a bare import names the module itself (""). JS/TS: only relative specifiers; the name is
+    "default" for a default import, "" for the whole module, and otherwise the imported name."""
+    rows = []
+    if parsed.python:
+        for node in ast.walk(parsed.tree):
+            if isinstance(node, ast.ImportFrom):
+                module = "." * node.level + (node.module or "")
+                rows.extend((node.lineno, node.end_lineno, module, alias.name) for alias in node.names if alias.name != "*")
+            elif isinstance(node, ast.Import):
+                rows.extend((node.lineno, node.end_lineno, alias.name, "") for alias in node.names)
+        return sorted(rows, key=lambda row: (row[0], row[1]))  # sorted() is stable: names keep their order
+    for node in preorder(parsed.tree.root_node):
+        if node.type in ("import_statement", "export_statement"):
+            source = node.child_by_field_name("source")
+            spec = js_specifier(parsed, source)
+            if spec is None:
+                continue
+            names, whole = [], False
+            for child in node.named_children:
+                if child.type == "import_clause":
+                    for part in child.named_children:
+                        if part.type == "identifier":
+                            names.append("default")
+                        elif part.type == "namespace_import":
+                            whole = True
+                        elif part.type == "named_imports":
+                            names.extend(parsed.node_text(item.child_by_field_name("name"))
+                                         for item in part.named_children if item.type == "import_specifier")
+                elif child.type == "export_clause":
+                    names.extend(parsed.node_text(item.child_by_field_name("name"))
+                                 for item in child.named_children if item.type == "export_specifier")
+                elif child.type == "namespace_export":
+                    whole = True
+            if whole or not names:
+                names.append("")
+            rows.extend((first_line(node), last_line(node), spec, name) for name in dict.fromkeys(names))
+        elif node.type == "call_expression":
+            function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+            if function is None or function.type != "identifier" or parsed.node_text(function) != "require":
+                continue
+            spec = js_specifier(parsed, arguments.named_children[0] if arguments and arguments.named_children else None)
+            if spec is None:
+                continue
+            # const { a, b: c } = require("./x") binds a and b; const api = require("./x") the whole module.
+            names, holder = [""], node
+            parent = node.parent
+            if parent is not None and parent.type == "variable_declarator" and parent.child_by_field_name("value") == node:
+                holder, pattern = parent, parent.child_by_field_name("name")
+                if pattern is not None and pattern.type == "object_pattern":
+                    names = [parsed.node_text(item if item.type == "shorthand_property_identifier_pattern"
+                                              else item.child_by_field_name("key"))
+                             for item in pattern.named_children
+                             if item.type in ("shorthand_property_identifier_pattern", "pair_pattern")] or [""]
+            rows.extend((first_line(holder), last_line(holder), spec, name) for name in dict.fromkeys(names))
+    return rows
+
+
+def js_specifier(parsed, node):
+    if node is None or node.type != "string":
+        return None
+    value = parsed.node_text(node)[1:-1]
+    return value if RELATIVE.fullmatch(value) else None
+
+
+def import_signals(path, text):
+    """Import signals for every import in a piece of source, read with the parser."""
+    parsed = parse(path, text)
+    return [("import", path, module, name) for _, _, module, name in imports(parsed)] if parsed else []
 
 
 def import_paths(path, spec, hint=""):
     """Candidate groups, most specific first, each with whether it names the imported module itself.
 
-    A group that does not name the module is shown only where it defines the imported name."""
+    A group that does not name the module is shown only where it defines the imported name. A group
+    marked None vetoes the import when any of its files exists."""
     if path.endswith(".py"):
         dots = len(spec) - len(spec.lstrip("."))
         module = spec[dots:].replace(".", "/")
@@ -201,11 +204,15 @@ def import_paths(path, spec, hint=""):
         if not dots and module:
             # The import path is unknown. A module of that name beside the importer or in one of its
             # ancestors could be what loads instead (or a stdlib module it shadows): show nothing then.
+            # Python resolves the first component first, so utils.py beside the importer also
+            # shadows a root utils/money.py for `from utils.money import charge`.
+            head = module.split("/")[0]
+            names = list(dict.fromkeys((head, module)))
+            own = {root + form for root in [*roots, head, "src/" + head] for form in (".py", "/__init__.py")}
             parent, near = posixpath.dirname(path), []
-            own = {root + form for root in roots for form in (".py", "/__init__.py")}
-            while parent and len(near) < 16:
-                near.extend(candidate for form in (".py", "/__init__.py")
-                            if (candidate := posixpath.join(parent, module) + form) not in own)
+            while parent and len(near) < 32:
+                near.extend(candidate for name in names for form in (".py", "/__init__.py")
+                            if (candidate := posixpath.join(parent, name) + form) not in own)
                 parent = posixpath.dirname(parent)
             if near:
                 groups.append((near, None))
@@ -233,31 +240,338 @@ def import_paths(path, spec, hint=""):
     return [([prefix + ext for prefix in (name, name + "/index") for ext in JS], not hint)]
 
 
-def partial_import(path, text):
-    """Module of a line that is only part of a multi-line import, whose names are on other lines."""
-    if path.endswith(".py") and (match := PY_IMPORT.search(text)) and match["from"]:
-        names = match["names"].strip()
-        return match["from"] if (names.startswith("(") and ")" not in names) or names.endswith("\\") else None
-    if path.endswith(JS) and (match := IMPORT.search(text)):
-        prefix = text[:match.start(1) - 1]
-        return match[1] if "}" in prefix and "{" not in prefix else None
+def defining_line(parsed, hint):
+    """The line that binds the imported name at the top level, or None.
+
+    Python: a module-level def, class or assignment. JS/TS: only an explicit export of exactly this
+    name. Anything else (a non-exported function, a default export, an alias) is what a broken
+    import looks like, so nothing is shown for it."""
+    if parsed is None or not hint:
+        return None
+    if parsed.python:
+        for node in parsed.tree.body:
+            if isinstance(node, SCOPES) and node.name == hint:
+                return node.lineno
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target] if isinstance(node, ast.AnnAssign) else []
+            if any(isinstance(target, ast.Name) and target.id == hint for target in targets):
+                return node.lineno
+        return None
+    for node in parsed.tree.root_node.named_children:
+        if node.type != "export_statement":
+            continue
+        default = any(child.type == "default" for child in node.children)
+        if hint == "default" or default:
+            # A default export binds only the default name, whatever its declaration is called.
+            if hint == "default" and default:
+                return first_line(node)
+            continue
+        declaration = node.child_by_field_name("declaration")
+        if declaration is not None and hint in js_declared(parsed, declaration):
+            return first_line(node)
+        for clause in node.named_children:
+            if clause.type == "export_clause" and any(
+                    item.type == "export_specifier" and item.child_by_field_name("alias") is None
+                    and parsed.node_text(item.child_by_field_name("name")) == hint for item in clause.named_children):
+                return first_line(node)
     return None
 
 
-def import_signals(path, text):
-    if path.endswith(JS) and text.lstrip().startswith(("//", "/*", "*")):
-        return []  # A commented-out require or import.
-    if path.endswith(JS) and (match := IMPORT.search(text)):
-        required = text[match.start():match.end()].startswith("require")
-        if partial_import(path, text):
-            return []
-        return [("import", path, match[1], hint) for hint in js_names(text[:match.start(1) - 1], required)]
-    if path.endswith(".py") and (match := PY_IMPORT.search(text)):
-        return [("import", path, module, hint) for module, hint in python_imports(match)]
-    return []
+def js_declared(parsed, node):
+    if node.type in ("lexical_declaration", "variable_declaration"):
+        return [parsed.node_text(name) for item in node.named_children if item.type == "variable_declarator"
+                and (name := item.child_by_field_name("name")) is not None and name.type == "identifier"]
+    if node.type == "ambient_declaration":  # export declare function save(): void;
+        return [name for child in node.named_children for name in js_declared(parsed, child)]
+    name = node.child_by_field_name("name")
+    return [parsed.node_text(name)] if name is not None else []
 
 
-def signals(files, anchors, deadline=None):
+def mentions(parsed, name, skip=()):
+    """Whether a Python module names `name` anywhere: a binding, a use, an attribute or a string such
+    as an __all__ entry. Any of these can make the package attribute differ from the submodule.
+    Unparsed source counts as mentioning it. Nodes on the lines in skip do not count."""
+    if parsed is None or not parsed.python:
+        return True
+    for node in ast.walk(parsed.tree):
+        if getattr(node, "lineno", None) in skip:
+            continue
+        found = ((isinstance(node, ast.Name) and node.id == name)
+                 or (isinstance(node, ast.Attribute) and node.attr == name)
+                 or (isinstance(node, SCOPES) and node.name == name)
+                 or (isinstance(node, ast.alias) and name in (node.name.split(".") + [node.asname]))
+                 or (isinstance(node, (ast.Global, ast.Nonlocal)) and name in node.names)
+                 or (isinstance(node, ast.Constant) and node.value == name))
+        if found:
+            return True
+    return False
+
+
+# Guards and callers (Python) ----------------------------------------------------------------------
+
+def statements(tree):
+    """Each statement with its enclosing def/class chain and the statement list that holds it."""
+    stack = [(tree, ())]
+    while stack:
+        node, chain = stack.pop()
+        for field in BLOCK_FIELDS:
+            block = getattr(node, field, None)
+            if not isinstance(block, list):
+                continue
+            for item in block:
+                if isinstance(item, ast.stmt):
+                    yield item, chain, block
+                    stack.append((item, chain + (item,) if isinstance(item, SCOPES) else chain))
+                else:  # an except handler or a match case holds statements of its own
+                    stack.append((item, chain))
+
+
+def guards(parsed):
+    """Base line -> (statement, enclosing chain, statement list) for each if, assert or raise.
+
+    On a line with several (`if not x: raise ValueError`), the outermost one counts."""
+    found = {}
+    for item, chain, block in statements(parsed.tree):
+        if isinstance(item, GUARDS):
+            found.setdefault(item.lineno, (item, chain, block))
+    return found
+
+
+def module_functions(parsed, name):
+    return [node for node in parsed.tree.body if isinstance(node, FUNCTIONS) and node.name == name]
+
+
+def owner(chain, base, head):
+    """The module-level function a guard sits in, if the head still has exactly one of that name.
+
+    A method or a nested function is called through a receiver or a closure that a name search cannot
+    tell apart from others, and a renamed or removed function's callers are not looked up."""
+    if len(chain) != 1 or not isinstance(chain[0], FUNCTIONS):
+        return None
+    name = chain[0].name
+    if len(module_functions(base, name)) != 1 or len(module_functions(head, name)) != 1:
+        return None
+    return name
+
+
+def head_scope(chain, head):
+    """The head node matching a base def/class chain by name, or None when it is missing or repeated."""
+    node = head.tree
+    for scope in chain:
+        kind = FUNCTIONS if isinstance(scope, FUNCTIONS) else ast.ClassDef
+        matches = [item for item, inner, _ in statements(node) if not inner and isinstance(item, kind)
+                   and item.name == scope.name]
+        if len(matches) != 1:
+            return None
+        node = matches[0]
+    return node
+
+
+def nearby_guard(guard, chain, block, base, head, start, end, at, shown):
+    """The head guard nearest the hunk in the block the removed guard was in, or None.
+
+    The block is the same def/class body found by name in the head, or for a guard inside an inner
+    block (an if or a loop), the head block at the guard's column around where it was removed."""
+    scope = head_scope(chain, head)
+    if scope is None:
+        return None
+    if block is (chain[-1].body if chain else base.tree.body):
+        target = scope.body
+    else:
+        blocks = {id(holder): holder for item, inner, holder in statements(scope)
+                  if not inner and item.col_offset == guard.col_offset}
+        around = [holder for holder in blocks.values() if holder[0].lineno - 1 <= at <= holder[-1].end_lineno]
+        if not around:
+            return None
+        target = min(around, key=lambda holder: holder[-1].end_lineno - holder[0].lineno)
+    candidates = [item.lineno for item in target if isinstance(item, GUARDS)
+                  and start - NEARBY <= item.lineno <= end + NEARBY and item.lineno not in shown]
+    return min(candidates, key=lambda line: (max(start - line, line - end, 0), line), default=None)
+
+
+def dotted_tail(node):
+    """The last name of a plain dotted chain (a.b.c gives c), or None for anything else."""
+    tail = node.attr if isinstance(node, ast.Attribute) else node.id if isinstance(node, ast.Name) else None
+    while isinstance(node, ast.Attribute):
+        node = node.value
+    return tail if isinstance(node, ast.Name) else None
+
+
+def module_stem(source):
+    stem = posixpath.splitext(posixpath.basename(source))[0]
+    return posixpath.basename(posixpath.dirname(source)) if stem == "__init__" else stem
+
+
+def call_lines(parsed, name, source):
+    """Lines that call the module-level function `name` defined in `source`.
+
+    A call counts bare, or through a dotted chain ending in its module's name (pkg.config.load(,
+    or pkg.load( for pkg/__init__.py), so json.load( is not a call of a load() in config.py.
+    Comments, strings and docstrings hold no calls."""
+    if parsed is None or not parsed.python:
+        return set()
+    stem = module_stem(source)
+    found = set()
+    for node in ast.walk(parsed.tree):
+        if isinstance(node, ast.Call):
+            function = node.func
+            if isinstance(function, ast.Name) and function.id == name:
+                found.add(function.lineno)
+            elif (isinstance(function, ast.Attribute) and function.attr == name and stem.isidentifier()
+                  and dotted_tail(function.value) == stem):
+                found.add(function.end_lineno)
+    return found
+
+
+# Routes -------------------------------------------------------------------------------------------
+
+def routes(parsed):
+    """(line, route) for each route call: route("/x"), app.get("/x"), @Get("/x")."""
+    rows = []
+    if parsed.python:
+        decorators = {id(item) for node in ast.walk(parsed.tree) if isinstance(node, SCOPES)
+                      for item in node.decorator_list}
+        for node in ast.walk(parsed.tree):
+            if not (isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant)
+                    and isinstance(node.args[0].value, str) and ROUTE_PATH.fullmatch(node.args[0].value)):
+                continue
+            function = node.func
+            if isinstance(function, ast.Name):
+                named = function.id in ROUTE_CALLS
+            else:
+                named = (isinstance(function, ast.Attribute) and function.attr in ROUTE_CALLS
+                         and (id(node) in decorators or bool(ROUTE_RECEIVER.search(receiver(function.value)))))
+            if named:
+                rows.append((node.args[0].lineno, node.args[0].value))
+        return sorted(rows)
+    for node in preorder(parsed.tree.root_node):
+        if node.type != "call_expression":
+            continue
+        function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
+        if function is None or arguments is None or not arguments.named_children:
+            continue
+        argument = arguments.named_children[0]
+        if argument.type != "string":
+            continue
+        value = parsed.node_text(argument)[1:-1]
+        if not ROUTE_PATH.fullmatch(value):
+            continue
+        if function.type == "identifier":
+            named = parsed.node_text(function) in ROUTE_CALLS
+        elif function.type == "member_expression":
+            target, held = function.child_by_field_name("object"), function.child_by_field_name("property")
+            named = held is not None and parsed.node_text(held) in ROUTE_CALLS and (
+                (node.parent is not None and node.parent.type == "decorator")
+                or bool(ROUTE_RECEIVER.search(js_receiver(parsed, target))))
+        else:
+            named = False
+        if named:
+            rows.append((first_line(argument), value))
+    return rows
+
+
+def receiver(node):
+    return node.id if isinstance(node, ast.Name) else node.attr if isinstance(node, ast.Attribute) else ""
+
+
+def js_receiver(parsed, node):
+    if node is None:
+        return ""
+    if node.type == "identifier":
+        return parsed.node_text(node)
+    if node.type == "member_expression" and (held := node.child_by_field_name("property")) is not None:
+        return parsed.node_text(held)
+    return ""
+
+
+# Pinned blobs -------------------------------------------------------------------------------------
+
+class Blobs:
+    """Regular blobs at the reviewed head and at the patch base, each read and parsed once."""
+
+    def __init__(self, checkout, base, head, *, base_checkout=None, deadline=None):
+        self.roots = {"head": [(checkout, head)] if valid_sha(head) else [],
+                      "base": [(root, base) for root in dict.fromkeys(filter(None, (base_checkout, checkout)))]
+                      if valid_sha(base) else []}
+        self.deadline = deadline
+        self.env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
+        self.listed, self.texts, self.parsed_files = {}, {}, {}
+
+    def git(self, root, *args):
+        remaining = 30 if self.deadline is None else self.deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError
+        return run(["git", "--literal-pathspecs", "-C", str(root), *args], timeout=remaining, env=self.env)
+
+    def entries(self, paths, side="head"):
+        """Path -> (root, object id) for each listed path in the side's tree. A path that is not a
+        regular blob within the size limit maps to None: it exists but is not read."""
+        key = (side, tuple(paths))
+        if key not in self.listed:
+            error = None
+            for root, revision in self.roots[side]:
+                try:
+                    data = self.git(root, "ls-tree", "-l", "-z", revision, "--", *paths)
+                except ReviewError as failure:  # The base may only be in the other checkout.
+                    error = failure
+                    continue
+                found = {}
+                for entry in data.split(b"\0"):
+                    if entry:
+                        meta, name = entry.split(b"\t", 1)
+                        mode, kind, oid, size = meta.split()
+                        regular = mode in (b"100644", b"100755") and kind == b"blob" and int(size) <= context.MAX_BLOB
+                        found[os.fsdecode(name)] = (root, oid.decode("ascii")) if regular else None
+                self.listed[key] = found
+                break
+            else:
+                if error is not None:
+                    raise error
+                self.listed[key] = {}
+        return self.listed[key]
+
+    def text(self, blob):
+        """A blob's text, or None when it is binary or not UTF-8."""
+        if blob not in self.texts:
+            data = self.git(blob[0], "cat-file", "blob", blob[1])
+            try:
+                self.texts[blob] = data.decode("utf8") if b"\0" not in data else None
+            except UnicodeDecodeError:
+                self.texts[blob] = None  # Skip only this blob; other evidence can still be shown.
+        return self.texts[blob]
+
+    def read(self, path, side="head"):
+        """(exists, text): text is None when the path exists but cannot be read as text."""
+        found = self.entries((path,), side)
+        if path not in found:
+            return False, None
+        return True, (self.text(found[path]) if found[path] else None)
+
+    def parsed(self, path, side="head"):
+        """(exists, Parsed or None)."""
+        found = self.entries((path,), side)
+        if path not in found:
+            return False, None
+        blob = found[path]
+        if blob is None:
+            return True, None
+        if (path, blob) not in self.parsed_files:
+            self.parsed_files[path, blob] = parse(path, self.text(blob))
+        return True, self.parsed_files[path, blob]
+
+
+# Signals ------------------------------------------------------------------------------------------
+
+def shown_hunks(parsed, shown):
+    """The hunks the prompt shows. When it shows only some of a file's hunks, a hunk counts only if
+    every head line it has is shown: an edit the model cannot see or cite gives no evidence."""
+    numbers = [[line.target_line_no for line in hunk if line.target_line_no is not None] for hunk in parsed]
+    if all(number in shown for group in numbers for number in group):
+        return list(parsed)
+    return [hunk for hunk, group in zip(parsed, numbers) if group and all(number in shown for number in group)]
+
+
+def signals(files, anchors, blobs, deadline=None):
+    """Signals from the hunks the prompt shows, read from the parsed head and base of each file."""
     result = []
 
     def found(signal):
@@ -266,94 +580,92 @@ def signals(files, anchors, deadline=None):
         return len(result) >= MAX_SIGNALS
 
     for file in files:
-        if not anchors.get(file.path):
+        if deadline is not None and time.monotonic() >= deadline:
+            return result
+        shown = anchors.get(file.path)
+        if not shown or not file.path.endswith((".py", *JS)):
             continue
         try:
-            parsed = hunks(file)
-        except (ReviewError, UnicodeError, ValueError):
-            continue  # One unreadable patch drops only its own file's signals.
-        for hunk in parsed:
-            removed = [line.value[:1000] for line in hunk if line.is_removed]
-            # Names an edited import line already had are not new; only the added ones are looked up.
-            # A removed multi-line import hides which names it had, so its module is left out.
-            existing = {signal for text in removed for signal in import_signals(file.path, text)}
-            reformatted = {module for text in removed if (module := partial_import(file.path, text))}
-            # Guards are followed only in Python, where every function is declared with def and
-            # indentation shows which one encloses a line. Other languages' methods have no keyword.
-            python = file.path.endswith(".py")
-            head_names = {declaration(line.value[:1000]) for line in hunk if not line.is_removed} - {None}
-            base_side = []  # Context and removed lines so far: the preimage the guard was part of.
-            previous = hunk.target_start - 1  # Last head line seen, which a removed line follows.
-            guard_at = None
-            for line in hunk:
-                if deadline is not None and time.monotonic() >= deadline:
-                    return result
-                text = line.value[:1000]
-                batch = []
-                if line.target_line_no is not None:
-                    previous = line.target_line_no
-                if python and line.is_removed and GUARD.search(text):
-                    # Walk up the indentation: the first less-indented line that declares something encloses it.
-                    # A module-level guard has no enclosing function: no walk. Otherwise the walk is
-                    # bounded, so a large removed file cannot make it quadratic.
-                    depth, owner = indent(text), None
-                    window = base_side[-400:] if depth else []
-                    quotes = 0  # Triple quotes between this line and the guard: odd means inside a string.
-                    for earlier, removed in reversed(window):
-                        inside, quotes = quotes % 2 or triple_quotes(earlier) % 2, quotes + triple_quotes(earlier)
-                        if not inside and structural(earlier) and indent(earlier) < depth:
-                            depth = indent(earlier)
-                            if name := declaration(earlier):
-                                owner = (name, removed, depth)
-                                break
-                            if not depth:
-                                break
-                    if owner:
-                        # A removed declaration counts only if the hunk declares the same name again
-                        # (a changed signature). A renamed function's callers are not looked up.
-                        # Only a module-level function: a method or a nested function is called through a
-                        # receiver or a closure that a name search cannot tell apart from others.
-                        if not owner[2] and (not owner[1] or owner[0] in head_names):
-                            batch.append(("guard", file.path, owner[0], f"{max(previous, 1)}:{indent(text)}"))
-                    elif depth and len(window) == len(base_side):
-                        # The enclosing declaration is above the hunk, unchanged: read it from the head
-                        # blob. The hunk header is not used: Git takes it from the preimage.
-                        # Walk the head from just above the removed guard, at the guard's own depth, so
-                        # a string opened above the hunk and closed inside it is seen whole.
-                        batch.append(("guard", file.path, "", f"{max(previous, 1)}:{indent(text)}"))
-                    # Where a removed def stood says nothing about its replacement: no nearby guard for it.
-                    if guard_at is None and not (owner and owner[1]):
-                        guard_at = (max(previous, 0), indent(text))
-                if not line.is_added:
-                    base_side.append((text, line.is_removed))
-                elif line.is_added:
-                    added = [signal for signal in import_signals(file.path, text)
-                             if signal not in existing and signal[2] not in reformatted]
-                    batch.extend(added[:NAMES_PER_IMPORT])
-                if not batch and (line.is_added or line.is_removed) and (match := ROUTE.search(text)):
-                    batch.append(("route", file.path, match[1], ""))
-                for signal in batch:
-                    if found(signal):
-                        return result
-            if guard_at is not None:
-                # Include the head's nearby guard if the guard moved beyond this hunk.
-                start = max(1, hunk.target_start)
-                end = max(start, hunk.target_start + hunk.target_length - 1)
-                if found(("nearby guard", file.path, f"{start}:{end}:{guard_at[0]}:{guard_at[1]}", "")):
-                    return result
+            parsed = shown_hunks(hunks(file), shown)
+            file_signals = list(signals_of(file, parsed, shown, blobs, deadline))
+        except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
+            continue  # One unreadable patch or blob drops only its own file's signals.
+        for signal in file_signals:
+            if signal is None:
+                return result  # The deadline passed.
+            if found(signal):
+                return result
     return result
 
 
-def reference_pattern(kind, term, source=""):
-    if kind == "route":
-        return re.compile(r"(?<![\w/.-])" + re.escape(term) + r"(?![\w/.-])")
-    # A module-level function is called bare or through its own module (pkg.config.load(, or pkg.load(
-    # for pkg/__init__.py), so json.load( is not a call of a load() defined in config.py.
-    stem = posixpath.splitext(posixpath.basename(source))[0]
-    if stem == "__init__":
-        stem = posixpath.basename(posixpath.dirname(source))
-    qualifier = r"(?:(?:[A-Za-z_]\w*\.)*" + re.escape(stem) + r"\.)?" if stem.isidentifier() else ""
-    return re.compile(r"(?<![\w.])" + qualifier + re.escape(term) + r"\s*\(")
+def signals_of(file, parsed, shown, blobs, deadline):
+    """One file's signals in patch order. Yields None when the deadline passes."""
+    path = file.path
+    if not parsed:
+        return
+    _, head = blobs.parsed(path, "head")
+    if head is None:
+        return  # Missing, unreadable or unparsed: no evidence for this file.
+    previous = file.previous if file.previous and file.status in ("renamed", "R") else path
+    if not blobs.roots["base"] and file.status not in ("added", "A"):
+        return  # Without the patch base, nothing says which names and guards the file had.
+    base_exists, base = blobs.parsed(previous, "base") if blobs.roots["base"] else (False, None)
+    if base_exists and base is None:
+        return
+    head_imports = imports(head)
+    # Names the base already imported are not new, wherever they were: a moved import is not looked up.
+    known = {(module, name) for _, _, module, name in imports(base)} if base else set()
+    head_routes, base_routes = {}, {}
+    for line, route in routes(head):
+        head_routes.setdefault(line, []).append(route)
+    for line, route in routes(base) if base else ():
+        base_routes.setdefault(line, []).append(route)
+    base_guards = guards(base) if base and head.python else {}
+    emitted = set()
+    for hunk in parsed:
+        added = {line.target_line_no for line in hunk if line.is_added}
+        statements_here = {}
+        for first, last, module, name in head_imports:
+            if (module, name) not in known and any(first <= number <= last for number in added):
+                statements_here.setdefault((first, last), []).append((module, name))
+        previous_line = hunk.target_start - 1  # Last head line seen, which a removed line follows.
+        first_guard = None
+        for line in hunk:
+            if deadline is not None and time.monotonic() >= deadline:
+                yield None
+                return
+            if line.target_line_no is not None:
+                previous_line = line.target_line_no
+            if line.is_removed:
+                if line.source_line_no in base_guards:
+                    guard, chain, block = base_guards[line.source_line_no]
+                    if name := owner(chain, base, head):
+                        yield ("guard", path, name, "")
+                    if first_guard is None:
+                        first_guard = (guard, chain, block, previous_line)
+                for route in base_routes.get(line.source_line_no, ()):
+                    yield ("route", path, route, "")
+            elif line.is_added:
+                for (first, last), names in statements_here.items():
+                    if first <= line.target_line_no <= last and (first, last) not in emitted:
+                        emitted.add((first, last))
+                        for module, name in names[:NAMES_PER_IMPORT]:
+                            yield ("import", path, module, name)
+                for route in head_routes.get(line.target_line_no, ()):
+                    yield ("route", path, route, "")
+        if first_guard is not None:
+            # Include the head's nearby guard if the guard moved beyond this hunk.
+            guard, chain, block, at = first_guard
+            start = max(1, hunk.target_start)
+            end = max(start, hunk.target_start + hunk.target_length - 1)
+            number = nearby_guard(guard, chain, block, base, head, start, end, at, shown)
+            if number is not None:
+                yield ("nearby guard", path, str(number), "")
+
+
+def reference_pattern(term):
+    """A route in a configuration line, as a whole path."""
+    return re.compile(r"(?<![\w/.-])" + re.escape(term) + r"(?![\w/.-])")
 
 
 def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=None, overlay=None, allowed=None):
@@ -361,62 +673,16 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
     if not valid_sha(head):
         return []
     deadline = time.monotonic() + 2
-    env = dict(os.environ, GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_NO_REPLACE_OBJECTS="1")
-
-    def git(*args):
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError
-        return run(["git", "--literal-pathspecs", "-C", str(checkout), *args], timeout=remaining, env=env)
-
-    @lru_cache(maxsize=32)
-    def entries(paths):
-        data = git("ls-tree", "-l", "-z", head, "--", *paths)
-        found = {}
-        for entry in data.split(b"\0"):
-            if entry:
-                meta, name = entry.split(b"\t", 1)
-                mode, kind, oid, size = meta.split()
-                path = os.fsdecode(name)
-                if mode in (b"100644", b"100755") and kind == b"blob" and int(size) <= context.MAX_BLOB:
-                    found[path] = oid.decode("ascii")
-        return found
-
-    @lru_cache(maxsize=16)
-    def lines(oid):
-        blob = git("cat-file", "blob", oid)
-        try:
-            return context.file_lines(blob.decode("utf8")) if b"\0" not in blob else []
-        except UnicodeDecodeError:
-            return []  # Skip only this blob; other evidence can still be shown.
-
+    blobs = Blobs(checkout, base, head, base_checkout=base_checkout, deadline=deadline)
     output = []
 
-    @lru_cache(maxsize=16)
-    def strings(oid):
-        return string_starts(lines(oid))
+    def entries(paths):
+        return blobs.entries(tuple(paths))
 
     def readable(path):
         # Existence is checked everywhere, so a file outside --path can still make a case ambiguous;
         # only reading and showing content is limited to the scope.
         return allowed is None or path in allowed
-
-    def enclosing(path, where):
-        """Name of the nearest head declaration above a removed guard, indented less than it."""
-        oid = entries((path,)).get(path)
-        if not oid or not readable(path):
-            return None
-        content, inside = lines(oid), strings(oid)
-        number, depth = map(int, where.split(":"))
-        for i in range(min(number, len(content)), max(0, number - 400), -1):
-            line = content[i-1]
-            if not inside[i-1] and structural(line) and indent(line) < depth:
-                if name := declaration(line):
-                    return name, indent(line)  # The caller keeps only a module-level function.
-                depth = indent(line)
-                if not depth:
-                    return None  # A module-level block, not a function.
-        return None
 
     def add(label, path, number, text):
         if text.strip() and not any(ord(char) < 32 for char in path):
@@ -442,7 +708,6 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         words = IDENTIFIER.findall(term) if is_route else [term]
         if not words:
             return
-        needle = reference_pattern(kind, term, source)
         seen = set()
 
         def fresh(path, number):
@@ -460,8 +725,8 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             if eligible(path) and locations:
                 for number, text in locations.items():
                     # A line the prompt already shows would take the slot of one it cannot see.
-                    if (number in locations.added and number not in anchors.get(path, ()) and needle.search(text)
-                            and fresh(path, number)):
+                    if (number in getattr(locations, "added", ()) and number not in anchors.get(path, ())
+                            and any(word in text for word in words) and fresh(path, number)):
                         yield path, number
         terms = [max(words, key=len)]
         broad = ("text",) if is_route else ("reference", "text")
@@ -476,108 +741,79 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                             yield path, number
                     elif eligible(path) and number not in anchors.get(path, ()) and fresh(path, number):
                         yield path, number
+
     try:
-        found_signals = signals(files, anchors, deadline)
+        found_signals = signals(files, anchors, blobs, deadline)
     except (ReviewError, UnicodeError, ValueError):
         return output
     for kind, path, term, hint in found_signals:
         if len(output) >= MAX_PACKETS or time.monotonic() >= deadline:
             break
         try:
-            if kind == "guard":
-                oid = entries((path,)).get(path)
-                if not oid or not readable(path):
-                    continue
-                at = int(hint.split(":")[0])
-                inside = strings(oid)
-                # A removed "guard" that sat inside a triple-quoted string (a code template) is text.
-                if inside and inside[min(at, len(inside) - 1)]:
-                    continue
-                if not term:
-                    owner = enclosing(path, hint)
-                    if not owner or owner[1]:
-                        continue  # Not found, or a method or nested function.
-                    term = owner[0]
             if kind == "import":
-                # Each group is resolved separately. A group naming more than one file is ambiguous.
-                resolved = []
+                # Each group is resolved separately. A group naming more than one file is ambiguous,
+                # and so is the whole import: pkg.py beside pkg/__init__.py leaves open what pkg is.
                 groups = import_paths(path, term, hint)
-                if any(names_module is None and entries(tuple(group)) for group, names_module in groups):
+                if any(entries(group) for group, names_module in groups if names_module is None):
                     continue  # A nearer module of that name may be what loads.
+                if any(len(entries(group)) > 1 for group, _ in groups):
+                    continue
+                resolved = []
                 for group, names_module in groups:
-                    if names_module is None:
-                        continue
-                    found = entries(tuple(group))
+                    found = entries(group)
                     if len(found) == 1:
-                        target, oid = next(iter(found.items()))
-                        # Kept even when empty: an empty file still exists. None: outside --path, unread.
-                        content = lines(oid) if readable(target) else None
+                        target, blob = next(iter(found.items()))
+                        # Kept even when empty: an empty file still exists. None: outside --path or unreadable.
+                        text = blobs.text(blob) if blob and readable(target) else None
+                        parsed = parse(target, text) if text is not None and not names_module else None
                         # A group naming the imported module binds the module itself: show its first line.
-                        number = (None if names_module or not content
-                                  else defining_line(content, hint, path.endswith(JS)))
-                        resolved.append((target, content, number, names_module))
+                        number = None if names_module else defining_line(parsed, hint)
+                        resolved.append((target, text, number, names_module, parsed))
                 # A submodule of that name beside the parent is ambiguous when the parent is a module
                 # file (pkg.py is what loads, not the pkg/ directory) or mentions the name at all
                 # (even a conditional binding or a re-export can rebind it). Show neither.
-                if (len(resolved) > 1 and resolved[0][3] and not path.endswith(JS)
-                        and any(not item[3] and (not item[0].endswith("__init__.py") or item[1] is None or any(
-                            re.search(r"\b" + re.escape(hint) + r"\b", line)
-                            # The importer's own new lines (from . import helper in pkg/__init__.py) do not count.
-                            for number, line in enumerate(item[1], 1)
-                            if not (item[0] == path and number in getattr(anchors.get(path), "added", ()))))
-                                for item in resolved[1:])):
-                    continue
+                if len(resolved) > 1 and resolved[0][3] and not path.endswith(JS):
+                    # The importer's own new lines (from . import helper in pkg/__init__.py) do not count.
+                    own = getattr(anchors.get(path), "added", ())
+                    if any(not item[3] and (not item[0].endswith("__init__.py") or item[1] is None
+                                            or mentions(parse(item[0], item[1]), hint, own if item[0] == path else ()))
+                           for item in resolved[1:]):
+                        continue
                 # Without a definition, only the imported module itself is worth its first line.
                 choice = (next((item for item in reversed(resolved) if item[2]), None)
                           or next((item for item in resolved if item[3]), None))
                 if choice and choice[1] and readable(choice[0]):
-                    target, content, number, _ = choice
+                    target, text, number = choice[:3]
+                    content = context.file_lines(text)
                     number = number or 1
                     if number not in anchors.get(target, ()):  # The prompt already shows that line.
                         add("Import target", target, number, content[number-1] or "(blank)")
             elif kind == "nearby guard":
-                oid = entries((path,)).get(path)
-                if oid and readable(path):
-                    content = lines(oid)
-                    start, end, at, depth = map(int, term.split(":"))
-                    # Walk out from where the guard was removed, up to 14 lines past the hunk's edges,
-                    # and stop at a declaration or a line indented less than the removed guard: a guard
-                    # beyond either belongs to another function or to module-level code.
-                    near = []
-                    for step, stop in ((-1, max(1, start-14) - 1), (1, min(len(content), end+14) + 1)):
-                        for number in range(at if step < 0 else at + 1, stop, step):
-                            line = content[number-1] if 1 <= number <= len(content) else None
-                            if line is None or declaration(line) or (structural(line) and indent(line) < depth):
-                                break
-                            near.append(number)
-                    for number in sorted(near, key=lambda i: max(start-i, i-end, 0)):
-                        # Only a guard at the removed one's own level: a deeper one sits in another block,
-                        # such as the body of the function above a module-level guard.
-                        if (number not in anchors[path] and GUARD.search(content[number-1])
-                                and indent(content[number-1]) == depth and not strings(oid)[number-1]):
-                            add("Nearby guard", path, number, content[number-1])
-                            break
+                _, text = blobs.read(path)
+                if text is not None and readable(path):
+                    number = int(term)
+                    add("Nearby guard", path, number, context.file_lines(text)[number-1])
             else:
                 # Prefer current changed-source hits, then a warmed exact head/base.
                 # Stale offsets must still match the actual head before being shown.
-                pattern = reference_pattern(kind, term, path)
+                pattern = reference_pattern(term) if kind == "route" else None
                 for count, (target, number) in enumerate(related(kind, path, term)):
                     if count >= MAX_CANDIDATES:
                         break
-                    oid = entries((target,)).get(target)
-                    if not oid or not readable(target):
+                    if not readable(target):
                         continue
-                    content = lines(oid)
-                    if 1 <= number <= len(content):
-                        text = content[number-1]
-                        match = pattern.search(text)
-                        if match and kind != "route" and (declaration(text) or not in_code(text, match.start())
-                                                          or strings(oid)[number-1]):
-                            continue  # A definition, or a mention in a comment, a string or a docstring.
-                        if match:
-                            add("Route config" if kind == "route" else "Possible caller", target, number, text)
+                    if kind == "route":
+                        _, text = blobs.read(target)
+                        content = context.file_lines(text) if text is not None else []
+                        if 1 <= number <= len(content) and pattern.search(content[number-1]):
+                            add("Route config", target, number, content[number-1])
                             break
-        except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
+                    else:
+                        _, parsed = blobs.parsed(target)
+                        if parsed is not None and number in call_lines(parsed, term, path):
+                            add("Possible caller", target, number, parsed.lines[number-1])
+                            break
+        except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError, IndexError):
             # A missing object drops only this signal's evidence; the deadline still ends the loop above.
             continue
     return output
