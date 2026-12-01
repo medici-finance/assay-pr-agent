@@ -19,7 +19,7 @@ import re
 import threading
 import time
 
-from .config import FINDINGS_SETTINGS, MAX_INTERVAL_SECONDS, MAX_TOKENS, environment_integer, integer_setting, load_config
+from .config import FINDINGS_SETTINGS, MAX_INTERVAL_SECONDS, integer_setting, load_config, shepherd_input_tokens
 from .shepherd_evidence import diagnostic_finding, model_finding
 from .shepherd_recheck import policy as recheck_policy, review_parameters
 from .source import valid_sha
@@ -953,7 +953,7 @@ def shepherd_reviews(queue, projects, state, pending):
         job = key, number, comment
         project = projects[key]
         base = setup.max_input_tokens(state)
-        limit = environment_integer("SHEPHERD_MAX_INPUT_TOKENS", min(5 * base, MAX_TOKENS), MAX_TOKENS)
+        limit = shepherd_input_tokens(base)
         if (key, number) not in fresh:
             try:
                 # The cycle's command read is from before its public reviews, which can take long.
@@ -1455,7 +1455,7 @@ def main():
                 resolved = Path(directory).resolve()
                 if state.is_relative_to(resolved) or resolved.is_relative_to(state):
                     raise ValueError("SHEPHERD_STATE_DIR and reviewer state must be disjoint directories")
-                environment_integer("SHEPHERD_MAX_INPUT_TOKENS", min(5 * base_tokens, MAX_TOKENS), MAX_TOKENS)
+                shepherd_input_tokens(base_tokens)
                 shepherd_directory = ShepherdQueue.directory(directory)
             setup.visual_max_input_tokens(state)
             setup.max_findings(state)

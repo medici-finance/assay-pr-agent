@@ -12,7 +12,7 @@ import sqlite3
 import ssl
 import sys
 
-from .config import DEFAULT_MAX_INPUT_TOKENS, MAX_TOKENS, environment_integer, parse_projects
+from .config import DEFAULT_MAX_INPUT_TOKENS, MAX_TOKENS, environment_integer, parse_projects, shepherd_input_tokens
 from .shepherd_client import NOT_COMMITTED, recovery_receipt
 from .shepherd_evidence import complete_review, corroborated_review, open_policy_findings
 from .shepherd_queue import ShepherdQueue
@@ -61,7 +61,7 @@ def authenticate(header, identities):
 
 
 def positive(value):
-    return type(value) is int and 0 < value < 2**63
+    return type(value) is int and 0 < value <= MAX_TOKENS
 
 
 class Service:
@@ -269,7 +269,7 @@ def main():
         projects = parse_projects([row | {"managed": True} if isinstance(row, dict) else row for row in rows]
                                   if isinstance(rows, list) else rows)
         base = environment_integer("REVIEW_MAX_INPUT_TOKENS", DEFAULT_MAX_INPUT_TOKENS, MAX_TOKENS)
-        total = environment_integer("SHEPHERD_MAX_INPUT_TOKENS", min(5 * base, MAX_TOKENS), MAX_TOKENS)
+        total = shepherd_input_tokens(base)
     except ValueError as err:
         print(f"Handoff configuration: {err}", file=sys.stderr)
         return 2

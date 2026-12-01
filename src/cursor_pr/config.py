@@ -59,6 +59,13 @@ def environment_integer(name, default, upper, lower=1):
     return default if value is None else integer_setting(name, value, upper, lower)
 
 
+def shepherd_input_tokens(base):
+    """The Shepherd token ceiling: SHEPHERD_MAX_INPUT_TOKENS, or five review budgets up to MAX_TOKENS.
+
+    The poller, the handoff service and the worker all read it here, so one accepts what the others do."""
+    return environment_integer("SHEPHERD_MAX_INPUT_TOKENS", min(5 * base, MAX_TOKENS), MAX_TOKENS)
+
+
 @dataclass(frozen=True)
 class AutoReview:
     mode: str = "manual"
