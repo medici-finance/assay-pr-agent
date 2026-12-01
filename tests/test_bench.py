@@ -864,6 +864,13 @@ class NativeScanEvidenceTests(unittest.TestCase):
         self.assertEqual((record["outcome"], len(record["calls"])), ("failed", 1))
         self.assertEqual(record["native_scan_evidence"],
                          {"setting": True, "first_prompt_hints": None, "first_prompt_delivery": None})
+        # Every review prompt the packer writes, with or without the pre-existing request, is recognised.
+        self.assertIn("__MAX_FINDINGS__", engine.RUBRIC)
+        files = [File("Dockerfile", "@@ -1 +1 @@\n-FROM a\n+FROM ubuntu:latest\n", "modified")]
+        prompt = engine.pack(files, [], max_findings=3)[0]
+        self.assertTrue(prompt.startswith(bench.REVIEW_PROMPT))
+        self.assertTrue(engine.with_pre_existing(prompt, 2).startswith(bench.REVIEW_PROMPT))
+        self.assertFalse(engine.verification([], files).startswith(bench.REVIEW_PROMPT))
 
     def test_delivery_is_what_a_started_provider_reported_reading(self):
         def missing(*args, **kwargs):
