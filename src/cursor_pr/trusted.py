@@ -124,7 +124,11 @@ def source(environ=None):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         raise TrustError("the trusted file is not UTF-8") from None
-    return dotenv_value(text)
+    value = dotenv_value(text)
+    if value is None and named is not None:
+        # A file named for the list that holds none is a mistake, not an absent list.
+        raise TrustError(f"the file {FILE} names does not set {NAME}")
+    return value
 
 
 def load(environ=None):
@@ -150,7 +154,7 @@ def submitters(environ=None):
         return frozenset()
     if _reported["last"] is not None:
         _reported["last"] = None
-        log.warning("%s can be used again", NAME)
+        log.warning("%s can be used again" if entries is not None else "%s is no longer configured", NAME)
     return entries
 
 

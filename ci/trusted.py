@@ -12,17 +12,19 @@ login that changed hands is not trusted. `check <host>:id:<n>` names an account 
 value is always a login, even one made of digits. Accounts on other hosts are named by ID.
 
 `item` (github.com) accepts an issue or pull request whose author is trusted, or one a trusted
-person admitted with a comment that is exactly `/admit`, posted after the item's last change: its
-creation, a body edit, a title change, and for a pull request a force-push or a new base branch.
-A bot's comment never admits. For a pull request the admission covers only the head it was given
-for, and the accepted head is printed: act on that commit only. That head is
+person admitted with a comment that is exactly `/admit`, never edited, posted after the item's last
+change: its creation or reopening, a body edit, a title change, and for a pull request a
+force-push, a deleted or restored head branch, or a new base branch. A bot's comment never admits.
+For a pull request the admission covers only the head it was given for, and the accepted head is
+printed: act on that commit only. That head is
   - the commit named in `/admit <full 40-character commit ID>`, or
   - the commit GitHub recorded for an `/admit` review, or
   - for a plain `/admit` comment, the head GitHub's own records show on the pull request when the
-    comment was posted: the commit of the last force-push before it, or a workflow run or check
-    suite GitHub created for the commit on this pull request's branch after that force-push and
-    before the comment. Commit dates are never used: whoever makes a commit sets them. When no such
-    record exists, the admission is refused and the output says how to give one that binds.
+    comment was posted: the commit of the last force-push before it, or else a pull_request
+    workflow run GitHub started for the commit on this pull request's branch after the last of the
+    pull request's opening, reopening, head-branch restore and force-push, and before the comment.
+    Commit dates are never used: whoever makes a commit sets them. When no such record exists, the
+    admission is refused and the output says how to give one that binds.
 Every comment, review and event is read, page by page. The item's code is never fetched, built or
 run: every fact comes from GitHub's metadata through the gh CLI, with whatever account the caller
 has set for it.
@@ -62,6 +64,7 @@ EVENTS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: St
         nodes {
           __typename
           ... on RenamedTitleEvent { createdAt }
+          ... on ReopenedEvent { createdAt }
           %(more)s
         }
       }
@@ -69,7 +72,22 @@ EVENTS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: St
   }
 }"""
 PULL_EVENTS = """... on HeadRefForcePushedEvent { createdAt afterCommit { oid } }
-          ... on BaseRefChangedEvent { createdAt }"""
+          ... on BaseRefChangedEvent { createdAt }
+          ... on HeadRefDeletedEvent { createdAt }
+          ... on HeadRefRestoredEvent { createdAt }"""
+CONNECTION = """query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    %(field)s(number: $number) {
+      %(connection)s(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { author { __typename ... on User { databaseId } ... on Bot { databaseId } } %(fields)s }
+      }
+    }
+  }
+}"""
+# One row per comment or review: who, when, what, and whether it was ever edited.
+ROW = ("{id: .author.databaseId, type: .author.__typename, at: .createdAt, edited: .lastEditedAt, "
+       "body: .body, commit: .commit.oid}")
 USAGE = "usage: trusted.py check <host:login|host:id:N> | trusted.py item <owner/repo#N>"
 
 
@@ -107,7 +125,7 @@ def gh(args, what):
 def rows(args, what):
     """Each JSON value gh printed on a line of its own (a --jq filter over --paginate pages)."""
     try:
-        return [json.loads(line) for line in gh(args, what).splitlines() if line.strip()]
+        return [json.loads(line) for line in gh(args, what).split("\n") if line.strip()]
     except ValueError:
         raise Undecided(f"gh returned {what} in a form this script does not recognise") from None
 
@@ -148,37 +166,44 @@ def meta(owner, name, number):
 
 def events(owner, name, number, pull):
     field = "pullRequest" if pull else "issue"
-    types = "RENAMED_TITLE_EVENT" + (", HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT" if pull else "")
+    types = "RENAMED_TITLE_EVENT, REOPENED_EVENT" + (
+        ", HEAD_REF_FORCE_PUSHED_EVENT, BASE_REF_CHANGED_EVENT, HEAD_REF_DELETED_EVENT, HEAD_REF_RESTORED_EVENT"
+        if pull else "")
     query = EVENTS % {"field": field, "types": types, "more": PULL_EVENTS if pull else ""}
     return rows(["api", "graphql", "--paginate", "-f", f"query={query}", "-f", f"owner={owner}",
                  "-f", f"name={name}", "-F", f"number={number}",
                  "--jq", f".data.repository.{field}.timelineItems.nodes[]"], "the item's events")
 
 
-def comments(repo, number):
-    return rows(["api", "--paginate", f"repos/{repo}/issues/{number}/comments?per_page=100", "--jq",
-                 ".[] | {id: .user.id, type: .user.type, at: .created_at, body: .body}"], "the comments")
+def connection(owner, name, number, field, connection, fields, what):
+    """Every node of one of the item's connections, page by page, as rows of plain values."""
+    query = CONNECTION % {"field": field, "connection": connection, "fields": fields}
+    return rows(["api", "graphql", "--paginate", "-f", f"query={query}", "-f", f"owner={owner}",
+                 "-f", f"name={name}", "-F", f"number={number}", "--jq",
+                 f".data.repository.{field}.{connection}.nodes[] | {ROW}"], what)
 
 
-def reviews(repo, number):
-    return rows(["api", "--paginate", f"repos/{repo}/pulls/{number}/reviews?per_page=100", "--jq",
-                 ".[] | {id: .user.id, type: .user.type, at: .submitted_at, body: .body, commit: .commit_id}"],
-                "the reviews")
+def comments(owner, name, number, field):
+    return connection(owner, name, number, field, "comments", "body createdAt lastEditedAt", "the comments")
 
 
-def head_records(repo, head):
-    """Times GitHub itself recorded the commit: its workflow runs and its check suites."""
-    runs = rows(["api", "--paginate", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100", "--jq",
+def reviews(owner, name, number):
+    return connection(owner, name, number, "pullRequest", "reviews",
+                      "body createdAt lastEditedAt commit { oid }", "the reviews")
+
+
+def head_runs(repo, head):
+    """When GitHub started workflow runs for the commit: its record of when the commit was pushed."""
+    return rows(["api", "--paginate", f"repos/{repo}/actions/runs?head_sha={head}&per_page=100", "--jq",
                  ".workflow_runs[] | {event: .event, branch: .head_branch, "
                  "repository: .head_repository.full_name, at: .created_at}"], "the workflow runs")
-    suites = rows(["api", "--paginate", f"repos/{repo}/commits/{head}/check-suites?per_page=100", "--jq",
-                   ".check_suites[] | {at: .created_at, pulls: [.pull_requests[]?.number]}"], "the check suites")
-    return runs, suites
 
 
 def admits(row, ids, after):
     """The /admit command of a trusted person's comment or review made after the last change, or None."""
-    if not isinstance(row, dict) or row.get("type") != "User" or row.get("id") not in ids or row.get("at") is None:
+    # An edited comment may have been changed by anyone with write access, so it admits nothing.
+    if (not isinstance(row, dict) or row.get("type") != "User" or row.get("id") not in ids
+            or row.get("at") is None or row.get("edited") is not None):
         return None
     if instant(row["at"]) <= after:
         return None
@@ -211,7 +236,9 @@ def item(entries, address):
     timeline = events(owner, name, number, pull)
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
     changed = max(instant(value) for value in changes if value is not None)
-    commands = [(row, command) for row in comments(repo, number) if (command := admits(row, ids, changed))]
+    field = "pullRequest" if pull else "issue"
+    commands = [(row, command) for row in comments(owner, name, number, field)
+                if (command := admits(row, ids, changed))]
     if not pull:
         if any(command[1] is None for _, command in commands):
             return True, f"{address}: a trusted person admitted the issue by {login} after its last change"
@@ -219,12 +246,12 @@ def item(entries, address):
                        "has posted /admit since its last change")
     if any(command[1] == head for _, command in commands):
         return True, f"{address}: a trusted person admitted the pull request by {login} at its head{at(head)}"
-    for row in reviews(repo, number):
+    for row in reviews(owner, name, number):
         command = admits(row, ids, changed)
         if command and row.get("commit") == head and command[1] in (None, head):
             return True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}"
     plain = [instant(row["at"]) for row, command in commands if command[1] is None]
-    if plain and head_at_any(repo, number, node, timeline, head, plain):
+    if plain and head_at_any(repo, node, timeline, head, plain):
         return True, (f"{address}: a trusted person admitted the pull request by {login} while this was "
                       f"its head{at(head)}")
     if plain:
@@ -237,25 +264,31 @@ def item(entries, address):
                    "has posted /admit since its last change")
 
 
-def head_at_any(repo, number, node, timeline, head, times):
-    """Whether GitHub's records show `head` as the pull request's head at one of these times."""
+def head_at_any(repo, node, timeline, head, times):
+    """Whether GitHub's records show `head` as the pull request's head at one of these times.
+
+    The record is the last force-push before the time, when it left this head, or else a
+    pull_request workflow run for the head on the pull request's own branch, started after the last
+    opening, reopening, head-branch restore or force-push before the time, and before the time. A
+    run started earlier, even on the same branch, may belong to another pull request or to a head
+    the branch was moved away from, so it says nothing about this pull request at that time."""
     forced = sorted((instant(e["createdAt"]), (e.get("afterCommit") or {}).get("oid"))
                     for e in timeline if e.get("__typename") == "HeadRefForcePushedEvent")
-    runs = suites = None
+    resets = [instant(node.get("createdAt"))] + [instant(e["createdAt"]) for e in timeline if e.get("__typename") in
+                                                 ("ReopenedEvent", "HeadRefRestoredEvent", "HeadRefDeletedEvent")]
+    runs = None
     branch = node.get("headRefName")
     source = (node.get("headRepository") or {}).get("nameWithOwner")
     for moment in times:
         before = [event for event in forced if event[0] < moment]
         if before and before[-1][1] == head:
             return True
-        floor = before[-1][0] if before else None
+        floor = max([t for t in resets if t < moment] + [event[0] for event in before])
         if runs is None:
-            runs, suites = head_records(repo, head)
-        seen = [instant(r["at"]) for r in runs
-                if r.get("event") in ("pull_request", "pull_request_target")
-                and r.get("branch") == branch and source and r.get("repository") == source]
-        seen += [instant(s["at"]) for s in suites if number in (s.get("pulls") or [])]
-        if any(t < moment and (floor is None or t > floor) for t in seen):
+            runs = head_runs(repo, head)
+        if any(floor < instant(r["at"]) < moment for r in runs
+               if r.get("event") in ("pull_request", "pull_request_target")
+               and source and r.get("repository") == source and r.get("branch") == branch):
             return True
     return False
 

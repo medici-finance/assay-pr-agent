@@ -92,6 +92,11 @@ class TrustedListTests(unittest.TestCase):
                 named.unlink()
                 self.assertEqual(trusted.ids("github.com"), frozenset())
             self.assertEqual([line.split(":", 1)[0] for line in logs.output], ["ERROR", "WARNING", "ERROR"])
+            self.assertIn("can be used again", logs.output[1])
+        # A list that goes away after a problem is reported as gone, not as working.
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            self.assertEqual(trusted.ids("github.com"), None)
+        self.assertIn("is no longer configured", logs.output[0])
 
     def test_no_list_keeps_the_old_behaviour_and_a_broken_one_trusts_nobody(self):
         self.assertIsNone(trusted.submitters())
@@ -147,7 +152,15 @@ class TrustedListTests(unittest.TestCase):
             with self.subTest(value=value), patch.dict(os.environ, {trusted.FILE: value}), \
                     self.assertRaisesRegex(trusted.TrustError, problem):
                 trusted.load()
-        # The default file may be absent: then there is no list.
+        # A named file that does not set the variable is a mistake, such as a Secret holding only the list.
+        named.write_text("github.com:a:5\n")
+        with patch.dict(os.environ, {trusted.FILE: str(named)}), \
+                self.assertRaisesRegex(trusted.TrustError, "does not set REVIEW_TRUSTED_SUBMITTERS"):
+            trusted.load()
+        # The default file may be absent, or hold only other settings: then there is no list.
+        self.assertIsNone(trusted.load())
+        DEFAULT = self.dir / ".env"
+        DEFAULT.write_text("OTHER=1\n")
         self.assertIsNone(trusted.load())
 
     def test_the_current_directory_is_never_read(self):
@@ -264,7 +277,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.calls = []
         self.failing = None
-        self.answers = dict(user="100\n", comments=[], reviews=[], events=[], runs=[], suites=[])
+        self.answers = dict(user="100\n", comments=[], reviews=[], events=[], runs=[])
         self.pull()
 
     def pull(self, author=7, **changes):
@@ -281,9 +294,9 @@ class TrustedScriptTests(unittest.TestCase):
     def gh(self, argv, **options):
         self.calls.append(argv)
         joined = " ".join(argv)
-        kind = ("user" if argv[2].startswith("users/") else "comments" if "/comments" in joined
-                else "reviews" if "/reviews" in joined else "runs" if "actions/runs" in joined
-                else "suites" if "check-suites" in joined else "events" if "--paginate" in argv else "meta")
+        kind = ("user" if argv[2].startswith("users/") else "runs" if "actions/runs" in joined
+                else "events" if "timelineItems" in joined else "comments" if "comments(first" in joined
+                else "reviews" if "reviews(first" in joined else "meta")
         if self.failing == kind:
             return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found")
         answer = self.answers[kind]
@@ -306,8 +319,8 @@ class TrustedScriptTests(unittest.TestCase):
         return self.run_script("item", "acme/api#5")
 
     @staticmethod
-    def comment(at, body="/admit", account=100, kind="User"):
-        return dict(id=account, type=kind, at=at, body=body)
+    def comment(at, body="/admit", account=100, kind="User", edited=None):
+        return dict(id=account, type=kind, at=at, body=body, edited=edited, commit=None)
 
     def test_check_answers_by_id_and_looks_a_github_login_up(self):
         for account, code in (("github.com:id:100", 0), ("github.com:id:200", 1), ("gitlab.example.com:id:200", 0),
@@ -372,6 +385,8 @@ class TrustedScriptTests(unittest.TestCase):
                 ([self.comment(self.LATE, account=7)], 1),                 # the author
                 ([self.comment(self.LATE, account=200)], 1),               # an ID trusted on another host
                 ([self.comment(self.LATE, kind="Bot")], 1),
+                # An edited comment may have been edited by someone else with write access.
+                ([self.comment(self.LATE, edited="2026-11-03T10:05:00Z")], 1),
                 ([self.comment("2026-11-02T09:00:00Z")], 1)):              # before the body edit
             with self.subTest(comments=comments):
                 self.answers["comments"] = comments
@@ -379,18 +394,20 @@ class TrustedScriptTests(unittest.TestCase):
                 self.assertEqual(code_, code, output)
                 self.assertEqual(len(output.strip().splitlines()), 1)
         self.answers["comments"] = [self.comment(self.LATE)]
-        self.answers["events"] = [dict(__typename="RenamedTitleEvent", createdAt="2026-11-04T00:00:00Z")]
-        self.assertEqual(self.item()[0], 1)
+        for event in ("RenamedTitleEvent", "ReopenedEvent"):
+            with self.subTest(event=event):
+                self.answers["events"] = [dict(__typename=event, createdAt="2026-11-04T00:00:00Z")]
+                self.assertEqual(self.item()[0], 1)
 
     def test_every_page_of_comments_is_read(self):
         self.issue()
         # The admission is the first of more than a hundred later comments.
         self.answers["comments"] = [self.comment(self.LATE)] + [self.comment(self.LATE, "noise", account=7)] * 150
         self.assertEqual(self.item()[0], 0)
-        comments = next(call for call in self.calls if any("/comments" in arg for arg in call))
-        self.assertIn("--paginate", comments)
-        events = next(call for call in self.calls if "graphql" in call and "--paginate" in call)
-        self.assertIn("$endCursor", next(arg for arg in events if arg.startswith("query=")))
+        for marker in ("comments(first", "timelineItems"):
+            call = next(call for call in self.calls if marker in " ".join(call))
+            self.assertIn("--paginate", call)
+            self.assertIn("$endCursor", next(arg for arg in call if arg.startswith("query=")))
 
     def test_an_admit_naming_the_full_head_admits_that_head_only(self):
         for body, code in ((f"/admit {HEAD}", 0), (f"/admit {HEAD[:7]}", 1), (f"/admit {'d' * 40}", 1)):
@@ -406,8 +423,14 @@ class TrustedScriptTests(unittest.TestCase):
             with self.subTest(commit=commit):
                 self.answers["reviews"] = [self.comment(self.LATE) | dict(commit=commit)]
                 self.assertEqual(self.item()[0], code)
-        self.answers["reviews"] = [self.comment(self.LATE, "LGTM") | dict(commit=HEAD)]
-        self.assertEqual(self.item()[0], 1)
+        for review in (self.comment(self.LATE, "LGTM") | dict(commit=HEAD),
+                       self.comment(self.LATE, edited=self.LATE) | dict(commit=HEAD),
+                       self.comment(self.LATE, kind="Bot") | dict(commit=HEAD)):
+            with self.subTest(review=review):
+                self.answers["reviews"] = [review]
+                self.assertEqual(self.item()[0], 1)
+        reviews = next(call for call in self.calls if "reviews(first" in " ".join(call))
+        self.assertIn("--paginate", reviews)
 
     def test_a_plain_admit_binds_to_the_head_github_recorded_before_it(self):
         self.answers["comments"] = [self.comment(self.LATE)]
@@ -416,15 +439,22 @@ class TrustedScriptTests(unittest.TestCase):
             # No record of the head before the comment: refused, with how to bind one.
             (dict(), 1, f"Post `/admit {HEAD}`"),
             (dict(runs=[run]), 0, "while this was its head"),
-            (dict(suites=[dict(at="2026-11-02T10:00:00Z", pulls=[5])]), 0, "while this was its head"),
             # A record made after the comment: the commit was pushed after the admission.
             (dict(runs=[run | dict(at="2026-11-04T00:00:00Z")]), 1, "no record"),
             # Records of the commit on another branch, repository or pull request do not count.
             (dict(runs=[run | dict(branch="other")]), 1, "no record"),
             (dict(runs=[run | dict(repository="someone/api")]), 1, "no record"),
             (dict(runs=[run | dict(event="push")]), 1, "no record"),
-            (dict(suites=[dict(at="2026-11-02T10:00:00Z", pulls=[6])]), 1, "no record"),
-            (dict(suites=[dict(at="2026-11-02T10:00:00Z", pulls=[])]), 1, "no record"),
+            # A run from before this pull request was opened, reopened or had its branch restored may
+            # belong to another pull request from the same branch, at a head this one never had.
+            (dict(runs=[run | dict(at="2026-11-01T09:00:00Z")]), 1, "no record"),
+            (dict(runs=[run], events=[dict(__typename="ReopenedEvent", createdAt="2026-11-02T12:00:00Z")]),
+             1, "no record"),
+            (dict(runs=[run], events=[dict(__typename="HeadRefRestoredEvent", createdAt="2026-11-02T12:00:00Z")]),
+             1, "no record"),
+            (dict(runs=[run | dict(at="2026-11-02T13:00:00Z")],
+                  events=[dict(__typename="ReopenedEvent", createdAt="2026-11-02T12:00:00Z")]),
+             0, "while this was its head"),
             # A force-push before the comment that left this head binds it.
             (dict(events=[dict(__typename="HeadRefForcePushedEvent", createdAt="2026-11-02T00:00:00Z",
                                afterCommit=dict(oid=HEAD))]), 0, "while this was its head"),
@@ -434,7 +464,7 @@ class TrustedScriptTests(unittest.TestCase):
         )
         for answers, code, reason in cases:
             with self.subTest(answers=answers):
-                self.answers.update(dict(runs=[], suites=[], events=[]) | answers)
+                self.answers.update(dict(runs=[], events=[]) | answers)
                 code_, output = self.item()
                 self.assertEqual(code_, code, output)
                 self.assertIn(reason, output)
@@ -448,7 +478,9 @@ class TrustedScriptTests(unittest.TestCase):
                        dict(events=[dict(__typename="RenamedTitleEvent", createdAt=later)]),
                        dict(events=[dict(__typename="HeadRefForcePushedEvent", createdAt=later,
                                          afterCommit=dict(oid=HEAD))]),
-                       dict(events=[dict(__typename="BaseRefChangedEvent", createdAt=later)])):
+                       dict(events=[dict(__typename="BaseRefChangedEvent", createdAt=later)]),
+                       dict(events=[dict(__typename="HeadRefDeletedEvent", createdAt=later)]),
+                       dict(events=[dict(__typename="HeadRefRestoredEvent", createdAt=later)])):
             with self.subTest(change=change):
                 self.pull(**change.get("meta", {}))
                 self.answers["events"] = change.get("events", [])
@@ -456,7 +488,7 @@ class TrustedScriptTests(unittest.TestCase):
 
     def test_an_item_that_cannot_be_read_is_undecided(self):
         self.answers["comments"] = [self.comment(self.LATE)]
-        for failing in ("meta", "events", "comments", "reviews", "runs", "suites"):
+        for failing in ("meta", "events", "comments", "reviews", "runs"):
             with self.subTest(failing=failing):
                 self.failing = failing
                 self.assertEqual(self.item()[0], 2)
