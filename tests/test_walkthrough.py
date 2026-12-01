@@ -226,6 +226,84 @@ class PlanTests(unittest.TestCase):
             with self.subTest(line=line):
                 self.assertEqual(walkthrough.symbols([line]), set())
 
+    def test_a_definition_inside_a_string_or_comment_defines_nothing(self):
+        docstring = File("src/billing.py", "@@ -1,3 +1,8 @@\n def total():\n+    \"\"\"Sum the lines.\n+\n"
+                                          "+    class Invoice:\n+        def render(self): ...\n+    \"\"\"\n     return 1\n"
+                                          " # end\n", "modified")
+        user = File("src/api.py", "@@ -0,0 +1 @@\n+Invoice().render()\n", "added")
+        plan = walkthrough.plan([docstring, user], HEAD)
+        self.assertEqual([row["after"] for row in plan["steps"]], [[], []])
+        self.assertFalse(plan["meaningful"])
+        # The same text outside the string is a definition.
+        real = File("src/billing.py", "@@ -0,0 +1,2 @@\n+class Invoice:\n+    pass\n", "added")
+        self.assertEqual(walkthrough.plan([real, user], HEAD)["steps"][-1]["after"], ["src/billing.py"])
+        # A hunk that opens inside a docstring: the closing quotes come first, the definition after them.
+        inside = File("src/late.py", "@@ -10,3 +10,4 @@\n     words in a docstring\n     \"\"\"\n+class Ledger:\n"
+                                     "     pass\n", "modified")
+        ledger = File("src/use.py", "@@ -0,0 +1 @@\n+Ledger()\n", "added")
+        self.assertEqual(walkthrough.plan([inside, ledger], HEAD)["steps"][-1]["after"], ["src/late.py"])
+        # A definition between two strings that each open and close is code.
+        self.assertEqual(walkthrough.defining_lines("src/ok.py", ["x = \"\"\" a \"\"\"", "class Kept:", "y = 1"]),
+                         [True, True, True])
+        # Removed lines are read on the base side the same way.
+        removed = File("src/gone.py", "@@ -1,4 +1,1 @@\n def f():\n-    \"\"\"\n-    class Invoice:\n-    \"\"\"\n", "modified")
+        self.assertEqual([row["after"] for row in walkthrough.plan([removed, user], HEAD)["steps"]], [[], []])
+
+    def test_code_lines_survive_hunks_cut_inside_brackets_and_docstrings(self):
+        code = walkthrough.defining_lines
+        # A hunk that opens inside a call and ends inside another still reads its definitions.
+        self.assertEqual(code("a.py", ["    total=1,", ")", "class Ledger:", "    x = call(a,"]), [True, True, True, True])
+        # A hunk wholly inside a long docstring, with no quotes in view, cannot be told from code; its prose
+        # still defines nothing, because a definition must be followed by code.
+        self.assertEqual(walkthrough.symbols(["    Sum every line of the invoice and", "    class names are listed here",
+                                              "    for each tenant in the system."]), set())
+        # A hunk that closes one docstring and opens the next: the code between them is code, the second
+        # docstring (after a block header) is string; the prose before the first closer reads as code but
+        # defines nothing.
+        lines = ["    the end of a docstring for the first function.", '    """', "class Ledger:",
+                 "    def total(self):", '        """Sum every line.', "        and more words here", '        """']
+        self.assertEqual(code("a.py", lines), [True, True, True, True, True, False, False])
+        # Strings that open and close on one line, and comments, change nothing.
+        self.assertEqual(code("a.py", ["x = 'it''s'  # don't", "class Real:"]), [True, True])
+
+    def test_comment_lines_and_string_literals_do_not_hide_definitions(self):
+        code = walkthrough.defining_lines
+        # Prose comments above a short definition: the comments are not code, the definition is.
+        self.assertEqual(code("a.py", ["# Compute the tenant budget for each", "# region in the plan and", "# return totals",
+                                       "def budget(region):", "    return totals[region]"]),
+                         [False, False, False, True, True])
+
+    def test_docstring_sections_regex_literals_lifetimes_and_comment_lines(self):
+        code = walkthrough.defining_lines
+        # A Google-style docstring closing above a definition: the definition is code.
+        self.assertEqual(code("a.py", ["        path (str): the file to read.", "    Args:", '    """', "    def load(path):"]),
+                         [True, True, True, True])
+        # A whole-line comment is never code.
+        self.assertEqual(code("a.py", ["# def old_handler(path):", "def handler(path):"]), [False, True])
+
+    def test_a_string_counts_only_where_it_visibly_opens(self):
+        code = walkthrough.defining_lines
+        # A closer with prose before it, or code after it, opens nothing: what follows is code.
+        self.assertEqual(code("a.py", ["    the end of the explanation.\x22\x22\x22", "def after():"]), [True, True])
+        self.assertEqual(code("a.py", ["    SELECT 1", '""")', "class After:"]), [True, True, True])
+        # A bare closer followed by statements opens nothing either.
+        self.assertEqual(code("a.py", ["Module notes here.", '"""', "import re", "def first():"]), [True] * 4)
+        # Openers in plain view: a docstring after a header, an assignment, an argument.
+        self.assertEqual(code("a.py", ["def f():", '    """', "    class Doc:", '    """', "class Real:"]),
+                         [True, True, False, False, True])
+        self.assertEqual(code("a.py", ['SQL = """', "class NotCode:", '"""', "class Code:"]), [True, False, False, True])
+        self.assertEqual(code("a.py", ['run(f"""', "def not_code():", '""")', "def code():"]), [True, False, False, True])
+
+    def test_other_languages_are_read_line_by_line_without_string_or_comment_state(self):
+        # Only Python tracks strings and comments. Elsewhere every line is read as it stands: a definition
+        # inside a block comment still counts (a documented limit), and nothing a string or a regular
+        # expression holds can hide a later definition.
+        code = walkthrough.defining_lines
+        self.assertEqual(code("a.ts", ["/*", "class Shadow {", "*/"]), [True, True, True])
+        self.assertEqual(code("a.ts", ['const q = "quote: \\" /*";', "export function load() {"]), [True, True])
+        self.assertEqual(code("a.ts", ["function ok(value) {", "  return /[*/]/.test(value);", "}"]), [True, True, True])
+        self.assertEqual(walkthrough.symbols(["// export function legacyLoad() {"]), set())
+
     def test_a_cycle_that_waits_on_another_cycle_is_broken_after_it(self):
         def logic(name, defines, uses):
             body = f"+def {defines}():\n" + "".join(f"+    {use}()\n" for use in uses)
