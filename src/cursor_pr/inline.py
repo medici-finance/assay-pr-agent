@@ -51,7 +51,7 @@ class Progress:
 
 def comments(value, *, withheld=()):
     """(path, line, body, display prefix) per placeable model finding, plus the refusal count."""
-    rows, seen, left = [], set(), 0
+    rows, seen, placed, left = [], set(), set(), 0
     for f in sorted(value["findings"], key=severity.rank):
         line = f["line"]
         if not (safe_path(f["path"]) and type(line) is int and line > 0 and isinstance(f["title"], str) and f["title"].strip()
@@ -61,11 +61,16 @@ def comments(value, *, withheld=()):
         body = "\n\n".join(fence(part, cap) for part, cap in zip((f["title"], f["message"]), CAPS))
         identity = (f["path"], line, body)
         # Two findings can read the same on one line, for example when only their end lines differ
-        # or titles share the capped prefix. A severity label does not create a new thread.
+        # or titles share the capped prefix. A severity label does not create a new thread. A twin
+        # whose own title and message the placed comment already carries is neither refused nor
+        # left out; one whose text was cut to match is left out.
+        text = (f["path"], line, *(fence(part) for part in (f["title"], f["message"])))
         if identity in seen:
-            left += 1
+            left += text not in placed
+            placed.add(text)
             continue
         seen.add(identity)
+        placed.add(text)
         rows.append((*identity, severity.label(f, withheld=withheld)))
     return rows, left
 
