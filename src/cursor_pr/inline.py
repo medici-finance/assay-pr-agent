@@ -61,9 +61,9 @@ def comments(value, *, withheld=()):
         body = "\n\n".join(fence(part, cap) for part, cap in zip((f["title"], f["message"]), CAPS))
         identity = (f["path"], line, body)
         # Two findings can read the same on one line, for example when only their end lines differ
-        # or titles share the capped prefix. A severity label does not create a new thread.
+        # or titles share the capped prefix. A severity label does not create a new thread. The
+        # comment already placed carries the twin, so it is neither refused nor left out.
         if identity in seen:
-            left += 1
             continue
         seen.add(identity)
         rows.append((*identity, severity.label(f, withheld=withheld)))

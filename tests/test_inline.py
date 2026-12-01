@@ -333,12 +333,17 @@ class InlineTests(unittest.TestCase):
     def test_findings_that_read_the_same_on_one_line_are_sent_once(self):
         twin = dict(FINDINGS[0], end_line=5, severity="high")
         long = [dict(FINDINGS[1], title="T" * 300 + suffix) for suffix in ("a", "b")]
-        with self.assertLogs(LOG, level="WARNING") as logs:
+        with self.assertNoLogs(LOG, level="WARNING"):
             report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], twin, *long])
         self.assertEqual([c["Path"] for c in self.calls[0]["review"]["Comments"]], ["src/app.py", "src/util.py"])
         self.assertEqual(self.calls[0]["review"]["Comments"][0]["DisplayPrefix"], "[High] ")
-        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 2})
-        self.assertIn("2 posted, 2 refused", logs.output[0])
+        # A finding folded into the comment that reads the same is neither refused nor left out.
+        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 0})
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0])]})
+        self.assertEqual((len(rows), refused), (1, 0))
+        # A folded twin does not hide a finding that is left out.
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0]), UNPLACEABLE[0]]})
+        self.assertEqual((len(rows), refused), (1, 1))
 
     def test_severity_is_display_metadata_and_reuses_legacy_receipts(self):
         for provider in ("github", "gitlab"):
