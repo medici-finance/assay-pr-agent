@@ -1335,13 +1335,13 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         files = [self._lockfile(), source.File(DOCKER, "@@ -1 +1 @@\n-a\n+b\n", "modified")]
 
         def slow_base_scan(*args, **options):
-            time.sleep(8)  # A later ordinary base scan uses up the whole budget.
+            time.sleep(12)  # A later ordinary base scan uses up the whole budget.
             return dict(scanners.completed("osv-scanner", LOCK, "local", []), profile="snapshot")
 
         with patch.object(scanners, "recover", recover_quickly), \
                 patch.object(scanners, "local", side_effect=slow_base_scan):
             scanners.compare_base({("hadolint", DOCKER): unprofiled, ("osv-scanner", LOCK): profiled}, files,
-                                  self.root, self.root, self.head, self.root, time.monotonic() + 8, head=self.head)
+                                  self.root, self.root, self.head, self.root, time.monotonic() + 12, head=self.head)
         self.assertEqual(unprofiled["comparison"], "complete")
 
     def test_every_recovery_has_its_own_bounded_slot(self):
@@ -1390,6 +1390,29 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                                   head=self.head)
         # Ten files share 20 s: the first recovery gets about 2 s, raised to the 3 s floor, not 20 or 30.
         self.assertLessEqual(limits[0], scanners.RECOVERY_FLOOR + 0.1)
+
+    def test_the_fair_share_counts_only_local_checks_with_work_left(self):
+        advisory = dict(rule="PYSEC-1", line=None, message="fixturelib 1.0.0")
+        checks = {("osv-scanner", "a/requirements.txt"): scanners.completed("osv-scanner", "a/requirements.txt", "local",
+                                                                            [dict(advisory)])}
+        # Twenty clean or CI checks after it cost nothing and take no share.
+        for n in range(10):
+            checks["zizmor", ".github/workflows/w%02d.yml" % n] = scanners.completed(
+                "zizmor", ".github/workflows/w%02d.yml" % n, "local", [])
+            checks["zizmor", ".github/workflows/c%02d.yml" % n] = scanners.completed(
+                "zizmor", ".github/workflows/c%02d.yml" % n, "ci", [dict(rule="r", line=1, message="m")])
+        files = [source.File(path, "@@ -1 +1 @@\n-a\n+b\n", "modified") for _, path in checks]
+        limits = []
+
+        def run(work, args, limit):
+            limits.append(limit - time.monotonic())
+            return None
+
+        with patch.object(scanners, "git", return_value=b"100644 blob 0000000000000000000000000000000000000000\tx"), \
+                patch.object(scanners, "bounded", side_effect=run):
+            scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, time.monotonic() + 20,
+                                  head=self.head)
+        self.assertGreater(limits[0], 19)
 
     def test_a_fast_recovery_restores_the_comparison(self):
         advisory, unprofiled = self._unprofiled()

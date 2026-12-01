@@ -603,8 +603,10 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
         if check["state"] != "complete" or not check["findings"]:
             continue
         check["comparison"] = "unavailable"
-        # A recovery gets at most a fair share of what is left, so it cannot starve the files after it.
-        share = (deadline - time.monotonic()) / (len(pending) - index)
+        # Local checks still to compare, this one included: a recovery gets at most an even share of the
+        # time left among them, so it cannot starve the files after it.
+        left = sum(c["state"] == "complete" and bool(c["findings"]) and c["source"] == "local"
+                   for _, c in pending[index:])
         file = files[path]
         if not base:
             continue
@@ -636,7 +638,7 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
             if not check.get("profile"):
                 baseline = _recovered(check, head_root, head, root, base, tool, path, old_path, cache, None,
-                                      deadline, share)
+                                      deadline, left)
                 if baseline is None:
                     continue
                 label(tool, file, check, baseline)
@@ -650,7 +652,7 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             if before.get("profile") != check["profile"]:
                 # A base scan without a profile cannot be matched however often it runs.
                 baseline = before.get("profile") and _recovered(check, head_root, head, root, base, tool, path,
-                                                                old_path, cache, before, deadline, share)
+                                                                old_path, cache, before, deadline, left)
                 if not isinstance(baseline, list):
                     continue
                 label(tool, file, check, baseline)
@@ -664,13 +666,15 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
     _sweep_leftovers()
 
 
-def _recovered(check, head_root, head, base_root, base, tool, path, old_path, cache, base_scan, deadline, share):
-    """Recover a head scan that cannot be compared as it is, as soon as that is found, in a bounded slot
-    of at most RECOVERY_SECONDS and the file's fair share of the time left (but no less than
-    RECOVERY_FLOOR, or what is left). Returns the baseline and updates the head check, or None."""
-    if not head:
+def _recovered(check, head_root, head, base_root, base, tool, path, old_path, cache, base_scan, deadline, left):
+    """Recover a head scan that cannot be compared as it is, as soon as that is found, in a bounded slot:
+    at most RECOVERY_SECONDS and an even share of the time left now among the `left` local checks still
+    to compare, this one included, but no less than RECOVERY_FLOOR (less cannot start a child), and
+    never past the deadline. Returns the baseline and updates the head check, or None."""
+    remaining = deadline - time.monotonic()
+    if not head or remaining <= 0:
         return None
-    slot = min(RECOVERY_SECONDS, max(share, RECOVERY_FLOOR))
+    slot = min(RECOVERY_SECONDS, max(remaining / max(left, 1), RECOVERY_FLOOR))
     result = bounded(recover, (head_root, head, base_root, base, tool, path, old_path, cache,
                                base_scan and base_scan["profile"]), min(deadline, time.monotonic() + slot))
     # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
