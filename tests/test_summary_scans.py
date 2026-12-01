@@ -711,6 +711,30 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         # The clock passes the limit after the first entry of the other shard.
         self.assertEqual(sum(entry.exists() for entry in stale), 2)
 
+    def test_a_head_rescan_never_drops_a_reported_advisory(self):
+        def advisory(name):
+            return dict(rule=name, line=None, message="fixturelib 1.0.0")
+        head = dict(scanners.completed("osv-scanner",LOCK,"local",[advisory("PYSEC-1")]), profile="snapshot1")
+        base = dict(scanners.completed("osv-scanner",LOCK,"local",[]), profile="snapshot0")
+        older = dict(scanners.completed("osv-scanner",LOCK,"local",[]), profile="snapshot0")
+        file = source.File(LOCK, "@@ -1 +1 @@\n-a\n+b\n", "modified")
+        with patch.object(scanners,"local",side_effect=[base, older]):
+            scanners.compare_base({("osv-scanner",LOCK):head},[file],self.root,self.root,self.head,self.root,
+                                  time.monotonic()+15, head=self.head)
+        self.assertEqual([r["rule"] for r in head["findings"]], ["PYSEC-1"])
+        self.assertEqual((head["comparison"], head["profile"]), ("unavailable", "snapshot1"))
+
+    def test_an_added_file_is_classified_after_the_deadline(self):
+        tree = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
+        empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",
+            "user.email=t@example.org", "commit-tree", tree, "-m", "empty"], text=True).strip()
+        file = source.File(DOCKER, "@@ -0,0 +1 @@\n+FROM ubuntu:latest\n", "added")
+        head = dict(scanners.completed("hadolint",DOCKER,"local",[dict(rule="DL3007",line=1,message="m")]),
+                    profile="tool1")
+        scanners.compare_base({("hadolint",DOCKER):head},[file],self.root,self.root,empty,self.root,
+                              time.monotonic()-1)
+        self.assertEqual(head["findings"][0]["change"], "introduced")
+
     def test_native_hints_keep_an_interrupted_regular_review_retryable(self):
         base = subprocess.check_output(["git", "-C", str(self.root), "mktree"], input=b"").decode().strip()
         empty = subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Test", "-c",

@@ -285,7 +285,7 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             continue
         check["comparison"] = "unavailable"
         file = files[path]
-        if not base or time.monotonic() >= deadline:
+        if not base:
             continue
         # A copy is a new path: its source still exists, so its findings are new occurrences.
         copied = file.status in ("copied", "C")
@@ -294,8 +294,10 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             continue
         for root in dict.fromkeys((base_root, head_root)):
             try:
+                # A tree lookup is cheap: an added, copied or renamed-in file is still classified after
+                # the deadline. Only a base scan needs the remaining budget.
                 entry = git(root, "ls-tree", "-z", "--full-tree", base, "--", old_path,
-                            timeout=max(0.01, deadline - time.monotonic()))
+                            timeout=max(2, deadline - time.monotonic()))
                 break
             except READ_ERRORS:
                 continue
@@ -322,6 +324,10 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
                     continue
                 again = local(head_root, head, tool, path, cache, timeout=min(90, remaining), offline=True)
                 if again["state"] != "complete" or again.get("profile") != before["profile"]:
+                    continue
+                # The rescan only aligns the snapshots: it never drops a finding the head scan reported.
+                if not ({(r["rule"], r["message"]) for r in check["findings"]}
+                        <= {(r["rule"], r["message"]) for r in again["findings"]}):
                     continue
                 check["findings"], check["profile"] = again["findings"], again["profile"]
             baseline = before["findings"]
