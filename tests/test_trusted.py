@@ -333,7 +333,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.addCleanup(self.env.stop)
         self.calls = []
         self.failing = None
-        self.answers = dict(user="100\n", comments=[], reviews=[], events=[], runs=[])
+        self.answers = dict(user="100\n", comments=[], reviews=[], events=[], runs=[], edits=[])
         self.pull()
 
     def pull(self, author=7, **changes):
@@ -352,7 +352,8 @@ class TrustedScriptTests(unittest.TestCase):
         self.calls.append(argv)
         joined = " ".join(argv)
         kind = ("user" if argv[4].startswith("users/") else "runs" if "actions/runs" in joined
-                else "events" if "timelineItems" in joined else "comments" if "comments(first" in joined
+                else "events" if "timelineItems" in joined else "edits" if "userContentEdits" in joined
+                else "comments" if "comments(first" in joined
                 else "reviews" if "reviews(first" in joined else "meta")
         if self.failing == kind:
             return subprocess.CompletedProcess(argv, 1, "", "gh: Not Found")
@@ -435,6 +436,18 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertIn("number=5", self.calls[0])
 
     def test_a_trusted_authors_item_edited_by_someone_off_the_list_needs_an_admission(self):
+        # Someone off the list edited the body, then a trusted person edited it again: the history shows it.
+        self.pull(author=100, lastEditedAt="2026-11-02T00:00:00Z", editor=dict(databaseId=100))
+        self.answers["edits"] = [dict(id=100), dict(id=7)]
+        self.assertEqual(self.item()[0], 1)
+        edits = next(call for call in self.calls if "userContentEdits" in " ".join(call))
+        self.assertIn("--paginate", edits)
+        self.answers["edits"] = [dict(id=100)]
+        self.assertEqual(self.item()[0], 0)
+        self.failing = "edits"
+        self.assertEqual(self.item()[0], 2)
+        self.failing = None
+        self.answers["edits"] = []
         for meta, events, code in (
                 (dict(lastEditedAt="2026-11-02T00:00:00Z", editor=dict(databaseId=100)), [], 0),
                 (dict(lastEditedAt="2026-11-02T00:00:00Z", editor=dict(databaseId=7)), [], 1),

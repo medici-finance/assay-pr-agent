@@ -50,7 +50,11 @@ import subprocess
 import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-from cursor_pr import trusted  # noqa: E402  (standard library only)
+try:
+    from cursor_pr import trusted  # noqa: E402  (standard library only)
+except Exception as err:  # noqa: BLE001  Without the list's reader nothing can be decided: exit 2, not 1.
+    print(f"trusted: cannot load the trusted list's reader ({type(err).__name__})", file=sys.stderr)
+    sys.exit(2)
 
 HOST = "github.com"
 ACCOUNT = re.compile(rf"(?:id:([1-9][0-9]{{0,18}})|({trusted.LOGIN}))@({trusted.INSTALLATION})")
@@ -103,6 +107,16 @@ CONNECTION = """query($owner: String!, $name: String!, $number: Int!, $endCursor
 # One row per comment or review: who, when, what, and whether it was ever edited.
 ROW = ("{id: .author.databaseId, type: .author.__typename, at: .createdAt, edited: .lastEditedAt, "
        "body: .body, commit: .commit.oid, state: .state}")
+EDITS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: String) {
+  repository(owner: $owner, name: $name) {
+    %(field)s(number: $number) {
+      userContentEdits(first: 100, after: $endCursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { editor { __typename ... on User { databaseId } ... on Bot { databaseId } } }
+      }
+    }
+  }
+}"""
 USAGE = ("usage: trusted.py check <login@github.com|id:N@installation> | "
          "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX] | trusted.py digest <file.json>")
 
@@ -229,10 +243,20 @@ def admits(row, ids, after):
     return ADMIT.fullmatch((row.get("body") or "").strip())
 
 
-def edited_by_others(node, timeline, ids):
-    """Whether someone not on the list last edited the body, or renamed the title. Anyone with write
-    access can do either, so the text is no longer only what the trusted author wrote."""
-    if node.get("lastEditedAt") is not None and account_id(node.get("editor")) not in ids:
+def editors(owner, name, number, field):
+    """Every account that ever edited the body, from its full edit history, page by page."""
+    query = EDITS % {"field": field}
+    return rows(["api", "graphql", "--paginate", "-f", f"query={query}", "-f", f"owner={owner}",
+                 "-f", f"name={name}", "-F", f"number={number}", "--jq",
+                 f".data.repository.{field}.userContentEdits.nodes[] | {{id: .editor.databaseId}}"], "the edit history")
+
+
+def edited_by_others(node, timeline, ids, history):
+    """Whether someone not on the list ever edited the body or renamed the title. Anyone with write
+    access can do either, so the text is no longer only what trusted people wrote. A later edit by
+    a trusted person does not undo an earlier one: the history is read, not only the last editor."""
+    if node.get("lastEditedAt") is not None and (
+            account_id(node.get("editor")) not in ids or any(row.get("id") not in ids for row in history())):
         return True
     return any(e.get("__typename") == "RenamedTitleEvent" and account_id(e.get("actor")) not in ids
                for e in timeline)
@@ -273,7 +297,8 @@ def decide(entries, address):
     source = (node.get("headRepository") or {}).get("nameWithOwner") or ""
     own = not pull or source.lower() == repo.lower() or source.split("/")[0].lower() == login.lower()
     timeline = events(owner, name, number, pull)
-    if account_id(author) in ids and own and not edited_by_others(node, timeline, ids):
+    history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
+    if account_id(author) in ids and own and not edited_by_others(node, timeline, ids, history):
         return True, f"{address}: the {kind} author {login} is trusted{at(head)}", node
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
     changed = max(instant(value) for value in changes if value is not None)
