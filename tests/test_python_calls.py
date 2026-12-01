@@ -36,21 +36,18 @@ def attr(obj):
         self.assertEqual(local_calls(b"def run(): pass\n[run() for run in choices]\n"
                                     b"callback = lambda run: run()\nrun()\n"), {("run", 4, "caller")})
 
-    def test_module_body_call_before_definition_reaches_another_binding(self):
-        source = b"""data = open('f')
-class Early:
-    handle = open('g')
-    def later(self):
-        return open('h')
-def open(path): pass
-def use():
-    return open('x')
-open('y')
-class Late:
-    handle = open('z')
-"""
-        self.assertEqual(local_calls(source), {("open", 5, "caller"), ("open", 8, "caller"),
-                                               ("open", 9, "caller"), ("open", 11, "caller")})
+    def test_function_named_like_a_builtin_is_never_a_call_target(self):
+        # Module init can reach the builtin before the definition, directly or through a helper.
+        for source in (b"data = open('f')\ndef open(path): pass\ndef use():\n    return open('x')\nopen('y')\n",
+                       b"def load():\n    return open('cfg')\nCONFIG = load()\ndef open(path): pass\n"):
+            with self.subTest(source=source):
+                self.assertFalse({row for row in local_calls(source) if row[0] == "open"})
+        self.assertEqual(local_calls(b"def check(): pass\ndef load():\n    return check()\nCONFIG = load()\n"),
+                         {("check", 3, "caller"), ("load", 4, "caller")})
+
+    def test_caller_must_be_spelled_as_the_definition(self):
+        source = "def check(): pass\nｃｈｅｃｋ()\ncheck()\n".encode()
+        self.assertEqual(local_calls(source), {("check", 3, "caller")})
 
     def test_lone_carriage_return_keeps_git_line_numbers(self):
         self.assertEqual(local_calls(b"def check(): pass\nx = 1 # note\rmore = 2\ncheck()\r\ncheck()\n"),
@@ -73,7 +70,7 @@ rows = [x for x in check()]
 callback = lambda z=check(): z
 """
         self.assertEqual(local_calls(source), {("check", n, "caller") for n in (2, 3, 4, 5, 6)})
-        self.assertEqual(local_calls(b"@register(check())\ndef decorated(): pass\ndef check(): pass\n"), set())
+        self.assertEqual(local_calls(b"def check(): pass\ndef generic[T](x=check()): pass\n"), {("check", 2, "caller")})
 
     def test_invalid_escape_prints_no_warning(self):
         with warnings.catch_warnings(record=True) as caught:

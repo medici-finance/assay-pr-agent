@@ -219,6 +219,29 @@ class RepositoryIndexTest(unittest.TestCase):
         index.build(self.repo, base, self.cache)
         self.assertEqual(index.lookup(self.cache, base, ["bad\udcff", "payable"]), [("a.py", 1, "definition")])
 
+    def test_late_definitions_survive_a_file_over_the_row_limit(self):
+        body = b"".join(b"    other_%05d(value_%05d)\n" % (n, n) for n in range(index.MAX_RECORDS))
+        values = index.postings("python", b"def run():\n" + body + b"def payable(): pass\n")
+        self.assertEqual(len(values), index.MAX_RECORDS)
+        self.assertIn(("run", 1, "definition"), values)
+        self.assertIn(("payable", index.MAX_RECORDS + 2, "definition"), values)
+
+    def test_blobless_clone_skips_unfetched_blobs(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        self.git("config", "uploadpack.allowFilter", "true")
+        clone = self.repo.parent / "blobless"
+        subprocess.run(["git", "clone", "-q", "--filter=blob:none", "--no-checkout", self.repo.as_uri(), str(clone)],
+                       check=True, stderr=subprocess.DEVNULL)
+        commit, files, _ = index.build(clone, "HEAD", self.cache)
+        self.assertEqual(files, 0)
+
+    def test_cli_continues_after_any_error_in_one_repository(self):
+        argv = ["cursor-review-index", "--repo", str(self.repo), "--cache-dir", str(self.cache)]
+        with patch.object(sys, "argv", argv), patch.object(index, "build", side_effect=ValueError("bad")), \
+                patch("sys.stdout", new_callable=io.StringIO) as out:
+            self.assertEqual(index.main(), 1)
+        self.assertIn("index unavailable (ValueError)", out.getvalue())
+
     def test_destructured_and_dotted_names_are_definitions(self):
         values = index.postings("javascript", b"const { payout, rename: alias_name, deflt = fallback_value } = load();\n")
         self.assertTrue({("payout", 1, "definition"), ("alias_name", 1, "definition"),

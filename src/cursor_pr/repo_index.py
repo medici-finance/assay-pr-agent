@@ -72,22 +72,26 @@ def postings(language, data):
                 if len(result) == MAX_RECORDS:
                     return result
         return result
-    syntax(language, data, result)
+    rows = syntax(language, data)
     if language == "python":
-        # Calls fill what the syntax walk left, so a call-heavy file keeps its definitions.
         # A caller row replaces the plain reference at the same place.
-        for term, line, kind in sorted(local_calls(data)):
-            result.discard((term, line, "reference"))
-            if len(result) >= MAX_RECORDS:
-                break
-            result.add((term, line, kind))
+        for term, line, kind in local_calls(data):
+            rows.pop((term, line, "reference"), None)
+            rows[term, line, kind] = None
+    # When a large file has more rows than fit, keep definitions and imports, then callers,
+    # then references, each in file order, so a late definition is not lost behind them.
+    rank = {"definition": 0, "import": 0, "caller": 1}
+    ordered = sorted(enumerate(rows), key=lambda item: (rank.get(item[1][2], 2), item[0]))
+    result.update(row for _, row in ordered[:MAX_RECORDS])
     return result
 
 
-def syntax(language, data, result):
+def syntax(language, data):
+    """Every identifier location in the file, in file order. The file size bounds the walk."""
+    result = {}
     tree = parser(language).parse(data)
     stack = [(tree.root_node, False, False, False)]
-    while stack and len(result) < MAX_RECORDS:
+    while stack:
         node, in_import, definition, local = stack.pop()
         name = node.type
         # An inline exported declaration still has ordinary definition/reference children.
@@ -99,13 +103,11 @@ def syntax(language, data, result):
             if name.endswith(IDENTIFIERS):
                 # `$total`, `total$net` and `#total` are other names than `total`.
                 if TERM.fullmatch(token):
-                    result.add((token.decode(), node.start_point.row + 1, kind))
+                    result[token.decode(), node.start_point.row + 1, kind] = None
                 continue
             for offset, line in enumerate(data[node.start_byte:node.end_byte].split(b"\n"), node.start_point.row + 1):
                 for word in WORD.finditer(line):
-                    result.add((word[0].decode(), offset, kind))
-                    if len(result) == MAX_RECORDS:
-                        return
+                    result[word[0].decode(), offset, kind] = None
         else:
             declared = () if local and name in VARIABLES else declared_names(language, node)
             local = local or name in FUNCTION_BODIES
@@ -114,6 +116,7 @@ def syntax(language, data, result):
             stack.extend((child, in_import, child in declared or definition and
                           node.field_name_for_named_child(position) not in {"key", "right"}, local)
                          for position, child in reversed(list(enumerate(node.named_children))))
+    return result
 
 
 def declared_names(language, node):
@@ -163,7 +166,8 @@ def inventory(commit, args, env):
             continue
         meta, _, path_bytes = entry.partition(b"\t")
         mode, kind, oid, size = meta.split()
-        if mode not in (b"100644", b"100755") or kind != b"blob" or int(size) > MAX_FILE:
+        # A blobless partial clone reports an unfetched blob's size as `BAD`: skip it.
+        if mode not in (b"100644", b"100755") or kind != b"blob" or not size.isdigit() or int(size) > MAX_FILE:
             continue
         try:
             path = path_bytes.decode()
@@ -370,7 +374,7 @@ def main():
         try:
             commit, files, parsed = build(repo, options.revision, options.cache_dir)
             print(f"{shown}: {commit} ({files} files, {parsed} new blobs)")
-        except (OSError, ReviewError, sqlite3.Error, subprocess.SubprocessError, UnicodeError) as error:
+        except Exception as error:  # one repository must never stop the others
             print(f"{shown}: index unavailable ({type(error).__name__})")
             failed = True
     return int(failed)
