@@ -286,8 +286,9 @@ def partial_clone(args, env, deadline=None):
             if version.returncode == 0 and version.stdout.strip() not in (b"", b"0"):
                 return True
             continue
-        value = git("--type=bool", "--get", os.fsdecode(name))
-        if value.returncode == 0 and value.stdout.strip() == b"true":
+        # Every entry, not only the last: Git registers a promisor if any of them is true.
+        values = git("--type=bool", "--get-all", os.fsdecode(name))
+        if values.returncode == 0 and b"true" in values.stdout.split():
             return True
     return False
 
@@ -309,7 +310,8 @@ CREATE TABLE IF NOT EXISTS scheduled(path BLOB PRIMARY KEY, checkout BLOB, revis
 -- Revisions indexed without some blobs (a partial clone). A later build indexes them again.
 CREATE TABLE IF NOT EXISTS partial(revision TEXT PRIMARY KEY) WITHOUT ROWID;
 -- Checkouts whose scheduled path went away or now holds another repository, still to release.
-CREATE TABLE IF NOT EXISTS orphans(checkout BLOB PRIMARY KEY);
+-- `seq`: the newest owner row when it was queued; later snapshots (an explicit run) are kept.
+CREATE TABLE IF NOT EXISTS orphans(checkout BLOB PRIMARY KEY, seq INTEGER NOT NULL);
 -- Revisions no checkout owns any more, whose files and unused blobs are still to delete.
 CREATE TABLE IF NOT EXISTS expired(revision TEXT PRIMARY KEY) WITHOUT ROWID;
 """
@@ -446,7 +448,7 @@ def publish(db, repo, checkout, commit, args, env, scheduled, deadline):
         if before is not None and before[0] is not None and before[0] != checkout:
             # The path now holds another repository. The old one's snapshots are released by
             # the run's cleanup, in batches, not inside this build's transaction.
-            db.execute("INSERT OR IGNORE INTO orphans VALUES(?)", (before[0],))
+            queue_orphans(db, [before[0]])
     # Keep the two latest complete snapshots, the scheduled one, and the latest partial one
     # while it is newer than every complete one (a later build may complete it): a partial
     # snapshot, which reviews never use, must not evict a complete one, nor outlive them.
@@ -489,6 +491,8 @@ def drain(db, deadline=None):
     used. Each step commits, so stopping at the deadline or on a busy cache keeps what was
     done. Returns whether everything expired is gone. `db` must be in autocommit mode."""
     while deadline is None or time.monotonic() < deadline:
+        if not db.execute("SELECT 1 FROM expired LIMIT 1").fetchone():
+            return True  # nothing to do: never wait for the write lock
         try:
             with release_batch(db, deadline):
                 if not drain_step(db):
@@ -515,6 +519,13 @@ def drain_step(db):
     return True
 
 
+def queue_orphans(db, checkouts):
+    """Queue checkouts for release, with their snapshots as they are now."""
+    for checkout in checkouts:
+        db.execute("""INSERT INTO orphans VALUES(?, (SELECT coalesce(max(seq), 0) FROM owners WHERE checkout=?))
+                      ON CONFLICT(checkout) DO UPDATE SET seq=max(seq, excluded.seq)""", (checkout, checkout))
+
+
 def reconcile(cache_dir, configured, deadline=None):
     """Release the snapshots of scheduled checkouts that projects.json no longer lists, and
     of checkouts a configured path no longer holds, then drain what expired. Checkouts indexed
@@ -533,18 +544,18 @@ def reconcile(cache_dir, configured, deadline=None):
             gone = [(where, checkout) for where, checkout in db.execute("SELECT path, checkout FROM scheduled")
                     if where not in keep]
             db.executemany("DELETE FROM scheduled WHERE path=?", ((where,) for where, _ in gone))
-            db.executemany("INSERT OR IGNORE INTO orphans VALUES(?)",
-                           ((checkout,) for _, checkout in gone if checkout is not None))
+            queue_orphans(db, [checkout for _, checkout in gone if checkout is not None])
         while db.execute("SELECT 1 FROM orphans LIMIT 1").fetchone():
             check_deadline(deadline)
             with release_batch(db, deadline):
-                row = db.execute("SELECT checkout FROM orphans LIMIT 1").fetchone()
+                row = db.execute("SELECT checkout, seq FROM orphans LIMIT 1").fetchone()
                 if row is None:
                     break
-                checkout, = row
-                # A scheduled path that holds it again keeps its snapshots.
+                checkout, cutoff = row
+                # A scheduled path that holds it again keeps its snapshots, and so does a snapshot
+                # an explicit run built after the checkout was queued.
                 if not db.execute("SELECT 1 FROM scheduled WHERE checkout=?", (checkout,)).fetchone():
-                    released += drop_owners(db, "checkout=?", (checkout,))
+                    released += drop_owners(db, "checkout=? AND seq<=?", (checkout, cutoff))
                 db.execute("DELETE FROM orphans WHERE checkout=?", (checkout,))
         if not drain(db, deadline):
             raise IndexLimit("the rest is released by the next run")

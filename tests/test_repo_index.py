@@ -991,3 +991,35 @@ class RepositoryIndexTest(unittest.TestCase):
         with closing(sqlite3.connect(self.cache / index.database())) as db:
             self.assertEqual(db.execute("SELECT count(*) FROM orphans").fetchone()[0], 0)
         self.assertEqual(index.reconcile(self.cache, [], index.time.monotonic() + 5), 1)  # ends, and releases it
+
+    def test_an_explicit_snapshot_built_after_queueing_survives_the_release(self):
+        old = self.second_repository()
+        self.commit_in(old, **{"b.py": "def refundable(): pass\n"})
+        configured = self.repo.parent / "current"
+        configured.symlink_to(old)
+        index.build(configured, "HEAD", self.cache, scheduled=True)
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        configured.unlink()
+        configured.symlink_to(self.repo)
+        index.build(configured, "HEAD", self.cache, scheduled=True)  # queues the old checkout
+        later = self.commit_in(old, **{"b.py": "def refund_base(): pass\n"})
+        index.build(old, "HEAD", self.cache)  # an explicit run for a PR base, after queueing
+        index.reconcile(self.cache, [configured])
+        self.assertEqual(index.indexed_ancestor(self.cache, old, later), later)
+        self.assertEqual(index.lookup(self.cache, later, ["refund_base"]), [("b.py", 1, "definition")])
+
+    def test_any_true_promisor_entry_counts(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        args, env = index.local_git(self.repo)
+        self.git("config", "--add", "remote.origin.promisor", "true")
+        self.git("config", "--add", "remote.origin.promisor", "false")
+        self.assertTrue(index.partial_clone(args, env))
+
+    def test_an_empty_drain_never_waits_for_the_write_lock(self):
+        self.commit(**{"a.py": "def payable(): pass\n"})
+        index.build(self.repo, "HEAD", self.cache)
+        holder = sqlite3.connect(self.cache / index.database(), isolation_level=None)
+        self.addCleanup(holder.close)
+        holder.execute("BEGIN IMMEDIATE")
+        with closing(sqlite3.connect(self.cache / index.database(), timeout=0.5, isolation_level=None)) as db:
+            self.assertTrue(index.drain(db))
