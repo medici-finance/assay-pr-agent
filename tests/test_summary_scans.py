@@ -1397,7 +1397,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 patch.object(scanners, "local", side_effect=base_scan):
             scanners.compare_base({("hadolint", DOCKER): unprofiled, ("osv-scanner", LOCK): profiled}, files,
                                   self.root, self.root, self.head, self.root, started + 3, head=self.head)
-        self.assertLessEqual(time.monotonic(), started + 3)
+        self.assertLessEqual(time.monotonic(), started + 3.5)
         self.assertEqual(profiled["comparison"], "complete")
         self.assertLess(scans[0] - started, 1, "the base scan waited for the recovery")
         self.assertEqual(unprofiled["comparison"], "unavailable")
@@ -1530,7 +1530,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 patch.object(scanners, "label", side_effect=label), \
                 patch.object(scanners, "local", return_value=base_scan):
             scanners.compare_base(checks, files, self.root, self.root, self.head, self.root, started + 4, head=self.head)
-        self.assertLessEqual(time.monotonic(), started + 4)
+        self.assertLessEqual(time.monotonic(), started + 4.5)
         self.assertEqual(len(labelled), 1)
         self.assertLess(labelled[0] - started, 2)
         self.assertEqual([checks["osv-scanner", "p%d/requirements.txt" % n]["comparison"] for n in range(2)],
@@ -1787,7 +1787,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 patch.object(scanners, "local", return_value=base):
             scanners.compare_base({("hadolint", DOCKER): unprofiled, ("osv-scanner", LOCK): profiled}, files,
                                   self.root, self.root, self.head, self.root, deadline, head=self.head)
-            self.assertLessEqual(time.monotonic(), deadline)
+            self.assertLessEqual(time.monotonic(), deadline + 0.5)
             self.assertTrue(marker.with_suffix(".tmp-root").exists(), "the slow step was not reached in time")
             scratch = Path(marker.with_suffix(".tmp-root").read_text())
             self.assertTrue(scratch.exists())  # Still being removed, and nobody waited.

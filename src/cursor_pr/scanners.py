@@ -634,7 +634,8 @@ class _Lane:
     One background thread runs them in the order they are handed over, each in a child process of its
     own (see bounded), one at a time: a recovery, once started, is never ended to make room for another.
     The reviewer's own thread hands a recovery over and goes on with its base scans; when those are done
-    it takes the results as they come, until the deadline at most. It runs no step of a recovery, so no
+    it takes the results as they come and waits for them until the deadline at most. A result that is
+    there by then is still applied, which is labelling and no scan. It runs no step of a recovery, so no
     recovery can hold a base scan up or hold the review past the deadline, and a recovery waits for no
     base scan, only for the recoveries handed over before it. Base scans and recoveries all scan
     offline: neither changes the advisory archive the other reads. What the two do share is the
@@ -711,9 +712,10 @@ class _Lane:
                 >= RECOVERY_SECONDS - REAP_SECONDS - PARSE_SECONDS)
 
     def results(self):
-        """The base scans are done: yield each recovery's job and result as it finishes, until none is
-        left or the deadline has come. A result is given away as it is yielded: the lane keeps only those
-        not yet taken, so the results of a comparison are never all held at once, however many and large."""
+        """The base scans are done: yield each recovery's job and result as it finishes, waiting until
+        none is left or the deadline has come; what has finished by then is yielded all the same. A result
+        is given away as it is yielded: the lane keeps only those not yet taken, which are the ones that
+        finished while the base scans still ran or while an earlier result was being applied."""
         with self.state:
             self.closed_at = time.monotonic()
             self.closed = True
