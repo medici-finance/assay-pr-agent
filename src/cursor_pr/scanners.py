@@ -332,41 +332,77 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_
     return {"findings": again["findings"], "profile": again["profile"], "baseline": before["findings"]}
 
 
-def _end_own_group(scratch):
-    """End this process's group: scanners, Git commands and this process. A forked helper outside the
-    group removes the scratch directory once the group is gone, so nothing still writing races it."""
-    group = os.getpgrp()
+def _group_running(group):
+    """Whether a live process is left in the group. Zombies, which a PID 1 that does not reap may keep,
+    write nothing: where /proc exists they do not count."""
+    if os.path.isdir("/proc/self"):
+        for entry in os.listdir("/proc"):
+            try:
+                with open("/proc/%s/stat" % entry) as stream:
+                    fields = stream.read().rsplit(")", 1)[1].split()
+            except (OSError, ValueError, IndexError):
+                continue
+            if fields[2] == str(group) and fields[0] != "Z":
+                return True
+        return False
+    try:
+        os.killpg(group, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        pass
+    return True
+
+
+def _remove_after_group(scratch, group):
+    end = time.monotonic() + 10
+    while _group_running(group) and time.monotonic() < end:
+        time.sleep(0.05)
+    shutil.rmtree(scratch, ignore_errors=True)
+
+
+def _kill_own_group():
+    # Only a group this process leads: never the reviewer's, if making its own group did not happen.
+    if os.getpgrp() == os.getpid():
+        os.killpg(0, signal.SIGKILL)
+    os._exit(1)
+
+
+def _abandoned(scratch):
+    """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
+    removes the scratch directory once the group is gone, then the group is ended."""
     with contextlib.suppress(OSError):
         ready, told = os.pipe()
         if os.fork() == 0:
             try:
                 os.setsid()
                 os.write(told, b"x")  # Out of the group: the kill below cannot reach it now.
-                _remove_after_group(scratch, group)
+                _remove_after_group(scratch, os.getpgid(os.getppid()))
             finally:
                 os._exit(0)
         os.close(told)
         select.select([ready], [], [], 1)
         os.close(ready)
-    os.killpg(group, signal.SIGKILL)
+    _kill_own_group()
 
 
 def _bounded_child(send, work, args, limit, scratch, parent):
-    """The recovery's only process apart from the scanners and Git commands it runs.
+    """The recovery's process, in a group of its own with the scanners and Git commands it runs.
 
-    Its own process group, so the reviewer can end all of it at once. It ends that group itself when it
-    is done or fails, at its limit, or as soon as the reviewer is gone (a group kill of the review no
-    longer reaches it). Its temporary files go to an unpredictable directory the reviewer named.
+    It ends that group itself when it is done or fails, and the reviewer reaps it. At its limit, or as
+    soon as the reviewer is gone (a group kill of the review no longer reaches it), it first forks one
+    helper outside the group that removes its temporary directory once the group is gone (after 10 s at
+    most) and then exits. Its temporary files go to an unpredictable directory the reviewer named.
     """
     try:
         os.setpgid(0, 0)
-        signal.signal(signal.SIGALRM, lambda *_: _end_own_group(scratch))
+        signal.signal(signal.SIGALRM, lambda *_: _abandoned(scratch))
         signal.setitimer(signal.ITIMER_REAL, max(0.01, limit - time.monotonic()))
 
         def watch():
             while os.getppid() == parent:
                 time.sleep(0.1)
-            _end_own_group(scratch)
+            _abandoned(scratch)
 
         threading.Thread(target=watch, daemon=True).start()
         os.mkdir(scratch, 0o700)
@@ -382,23 +418,13 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         view = memoryview(data)
         while view:
             view = view[os.write(send.fileno(), view):]
-        send.close()
     finally:
-        # Done or failed: end the group, this process and anything a scanner left behind.
-        _end_own_group(scratch)
-
-
-def _remove_after_group(scratch, group):
-    end = time.monotonic() + 10
-    while time.monotonic() < end:
-        try:
-            os.killpg(group, 0)
-        except ProcessLookupError:
-            break
-        except PermissionError:
-            pass
-        time.sleep(0.05)
-    shutil.rmtree(scratch, ignore_errors=True)
+        # Done or failed. The scanners ran under subprocess.run, which waited for them, so nothing is
+        # writing to scratch now: remove it, then end the group and anything a scanner left behind.
+        with contextlib.suppress(Exception):
+            send.close()
+        shutil.rmtree(scratch, ignore_errors=True)
+        _kill_own_group()
 
 
 def _end_session(child):
@@ -448,7 +474,7 @@ def _result(data):
         return None
     value = json.loads(data)
     if (not isinstance(value, dict) or not isinstance(value.get("profile"), str) or not _rows(value.get("findings"))
-            or not (value.get("baseline") is None or _rows(value.get("baseline")))):
+            or "baseline" not in value or not (value["baseline"] is None or _rows(value["baseline"]))):
         return None
     return value
 
@@ -504,21 +530,26 @@ def bounded(work, args, deadline):
         return None
     finally:
         # Also on an interrupt, even one that came while the child was starting.
-        if child is not None and child.pid is not None:
-            # Not yet reaped (returncode is set only by reaping), so the group ID is still held: kill the
-            # group whether the child is running or already dead, then reap.
-            if child._popen.returncode is None:
-                _end_session(child)
-            child.join(max(0, deadline - REAP_MARGIN - time.monotonic()))
-            # Removed in the background once the group is gone: a dying scanner may still be writing,
-            # and a scanner can leave many files, while the review goes on now.
-            threading.Thread(target=_remove_after_group, args=(scratch, child.pid), daemon=True).start()
-            if child.exitcode is not None:
-                _reap_group(child.pid, deadline - REAP_MARGIN)
-        _subreaper(False)
-        for end in (receive, send):
-            if end is not None:
-                end.close()
+        try:
+            if child is not None and child.pid is not None:
+                # Not yet reaped (returncode is set only by reaping), so the group ID is still held: kill
+                # the group whether the child is running or already dead, then reap.
+                if child._popen.returncode is None:
+                    _end_session(child)
+                child.join(max(0, deadline - REAP_MARGIN - time.monotonic()))
+                if child.exitcode is not None:
+                    _reap_group(child.pid, deadline - REAP_MARGIN)
+                # Removed in the background once the group is gone: a dying scanner may still be writing,
+                # and a scanner can leave many files, while the review goes on now.
+                try:
+                    threading.Thread(target=_remove_after_group, args=(scratch, child.pid), daemon=True).start()
+                except RuntimeError:
+                    shutil.rmtree(scratch, ignore_errors=True)
+        finally:
+            _subreaper(False)
+            for end in (receive, send):
+                if end is not None:
+                    end.close()
 
 
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):

@@ -1157,8 +1157,13 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                 self.assertIsNone(scanners.bounded(recover_with_slow_scan, (self.root, self.head, self.root, self.head,
                                   "osv-scanner", LOCK, LOCK, self.root / "db"), time.monotonic() + 3))
                 self.assertTrue(eventually(lambda: not_running(int(marker.with_suffix(".grandchild").read_text()))))
+            # Recoveries that finish or fail by themselves leave nothing either.
+            for _ in range(4):
+                self.assertIsNotNone(scanners.bounded(recover_quickly, (), time.monotonic() + 30))
+                self.assertIsNone(scanners.bounded(recover_and_fail, (), time.monotonic() + 30))
+                self.assertTrue(eventually(lambda: not_running(int(marker.with_suffix(".grandchild").read_text()))))
         self.assertEqual(scanners.multiprocessing.active_children(), [])
-        self.assertEqual(zombie_children(), before)
+        self.assertTrue(eventually(lambda: zombie_children() == before), "zombies were left behind")
 
     def test_a_recovery_ends_itself_when_the_reviewer_dies(self):
         # A real reviewer process runs the recovery and is SIGKILLed mid-way, as when the supervisor ends
