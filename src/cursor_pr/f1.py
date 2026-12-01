@@ -122,7 +122,8 @@ def file_level(navigator, path, budget=None):
     """Whether the frozen diff changes path as a whole: deleted, its file mode or type changed, its
     content binary, or no head line to cite at all (an added empty file)."""
     return (isinstance(path, str) and path in navigator.changes and
-            (navigator.changes[path] == "D" or shape(navigator, path, budget)[2] or navigator.has_binary_side(path)
+            # Facts that need no shape first, so a spent shape budget cannot hide them.
+            (navigator.changes[path] == "D" or navigator.has_binary_side(path) or shape(navigator, path, budget)[2]
              or not shape(navigator, path, budget)[1]))
 
 

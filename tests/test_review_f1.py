@@ -499,6 +499,11 @@ class F1Tests(unittest.TestCase):
                 return len(f1.validated([item], nav)[0])
             self.assertEqual([kept("blob.bin", 0), kept("blob.bin", 1), kept("gone.py", 0), kept("gone.py", 1),
                               kept("gone.py", 2)], [1, 0, 1, 0, 0])
+            # A spent shape budget does not hide what the blob or the status already prove.
+            nav.shapes.clear()
+            item = dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="blob.bin", changed_line=0)
+            self.assertEqual(len(f1.validated([item], nav, {"seconds": 0})[0]), 1)
 
     def test_added_empty_file_is_a_line_zero_cause(self):
         self.git("checkout", "--", "x.py")
