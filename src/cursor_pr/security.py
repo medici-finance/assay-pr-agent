@@ -574,16 +574,17 @@ def comment(report, *, receipt_lines=(), attribution=True):
     out = list(body)
     for (heading, rows), share in zip(sections, shares):
         out += heading + rows_within(rows, share)
-    # The findings past the cap take what the sections leave; the follow-up comments carry the rest.
-    section = more_findings.fitted_section([row for row in more if row is not None], MAX_FINDINGS, room)
-    out += section
-    room -= size(section)
     # The unsent diagnostics come last and only when what is left holds their heading and one row: their
     # count is already in the candidates heading, so leaving them out never costs a finding or coverage row.
     heading = ["", "**Diagnostics not sent to the model**", ""]
     first = next((row for row in unsent if row is not None), None)
     if first is not None and room - size(heading) - 120 >= size([first]):
-        out += heading + rows_within(unsent, room - size(heading))
+        listed = heading + rows_within(unsent, room - size(heading))
+        out += listed
+        room -= size(listed)
+    # The findings past the cap take what is left, after the rows that have no other place to go: the
+    # follow-up comments carry the rest.
+    out += more_findings.fitted_section([row for row in more if row is not None], MAX_FINDINGS, room)
     return out + footer
 
 

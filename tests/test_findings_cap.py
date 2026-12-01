@@ -278,6 +278,27 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertNotIn("follow-up", body)
         self.assertIn("Model severity counts: 0 critical, 0 high, 9 medium", body)
 
+    def test_verification_rows_name_a_finding_past_the_cap_as_its_section_counts_it(self):
+        report = self.report(2, 2)
+        summary = {"line": 1, "quote": "x", "trigger": "When called", "consequence": "It fails"}
+        for row in (report["findings"][0], report["findings"][3]):
+            row.update(verification_status="confirmed", verification_summary=summary)
+        body = self.posts(report)[0]
+        self.assertIn("Verification details for finding 1 (head line 1).", body)
+        self.assertIn("Verification details for finding 2 past the cap (head line 1).", body)
+
+    def test_findings_past_the_cap_leave_room_to_the_sections_that_have_no_follow_up(self):
+        report = self.report(6, 40, message="m" * 900)
+        report["pre_existing_model_advisories"] = {"state": "complete", "cap": 1, "omitted": {}, "items": [
+            {"path": "src/old.py", "title": "Old defect", "message": "It predates the change.", "severity": "low",
+             "base": {"line": 3}, "head": {"line": 4}}]}
+        summary, *follow = self.posts(report)
+        self.assertIn("` Old defect ` at base line 3 and head line 4.", summary)
+        self.assertLess(summary.index("Old defect"), summary.index("<details><summary>More findings"))
+        joined = "".join([summary, *follow])
+        for n in range(7, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
     def test_findings_that_overflow_the_comment_continue_in_follow_ups(self):
         report = self.report(6, 40, message="m" * 900)
         bodies = self.posts(report)
@@ -366,9 +387,11 @@ class MoreFindingsTests(unittest.TestCase):
         for count, noted in ((50, False), (51, True)):
             with self.subTest(count=count):
                 report = dict(self.report(6, count - 6), head=self.head)
+                # A finding without a line gets no annotation and is not counted as one the limit left out.
+                report["findings"].append(dict(self.finding(0), line=None))
                 body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
                 self.assertEqual(len(body["output"]["annotations"]), 50)
-                self.assertEqual(f"Annotations mark 50 of the {count} model findings" in body["output"]["summary"], noted)
+                self.assertEqual(f"Annotations mark 50 of the {count} model findings with a line" in body["output"]["summary"], noted)
 
     def test_line_comments_stay_within_the_cap(self):
         rows, left = inline.comments(self.report(6, 3))

@@ -1178,7 +1178,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
     more_rows = [more_row(issue, withheld) for issue in more]
     cap = report.get("max_findings", len(listed))
     findings = [finding_line(issue, withheld=withheld) for issue in listed]
-    verification = [verification_line(issue, position) for position, issue in enumerate([*listed, *more], 1)
+    # A finding past the cap is named by its place among those, as its section and follow-ups count them.
+    verification = [verification_line(issue, position) for position, issue in
+                    [*enumerate(listed, 1), *((f"{n} past the cap", issue) for n, issue in enumerate(more, 1))]
                     if "verification_summary" in issue]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
@@ -1288,9 +1290,6 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         ending = comment_text(footer)
         if verification and spare >= size_of(omission_notice(len(verification), label)):
             text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
-        # The findings past the cap come next: what does not fit here follows in the follow-up comments.
-        if section := more_findings.fitted_section(more_rows, cap, FORGE_COMMENT_BYTES - size_of(text)):
-            text = text.removesuffix(ending) + more_findings.text(section) + ending
         # Pre-existing advisories come next, from what is left: they never shorten a finding or verification row.
         # Each section keeps its order, so an item never shows without the heading that qualifies it.
         # The count is of lines (heading, items and omission reasons), not of advisories.
@@ -1302,6 +1301,10 @@ def publish(address, head, report, *, project=None, state=None, recovery=None):
         advisory = proposed_section(report.get("proposed_guidance"), FORGE_COMMENT_BYTES - size_of(text), withheld,
                                     receipt.advisory_line(report.get("receipt") or {}))
         text = text.removesuffix(ending) + advisory + ending
+        # The findings past the cap take what the sections above leave, which have no other place to go: what
+        # does not fit here follows in the follow-up comments.
+        if section := more_findings.fitted_section(more_rows, cap, FORGE_COMMENT_BYTES - size_of(text)):
+            text = text.removesuffix(ending) + more_findings.text(section) + ending
         # The suggested reading order is last: it takes only what every other part of the comment leaves.
         reading = walkthrough_section(report, FORGE_COMMENT_BYTES - size_of(text))
         return text.removesuffix(ending) + reading + ending

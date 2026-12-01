@@ -117,12 +117,12 @@ def attribution(value):
 
 
 def limit_note(value):
-    """Fixed text and counts, when the model findings are more than GitHub's annotation limit."""
-    count = len(value["findings"])
+    """Fixed text and counts, when the model findings with a line are more than GitHub's annotation limit."""
+    count = len(annotation_rows(value["findings"], ()))  # Those with a line an annotation can mark.
     if count <= ANNOTATIONS:
         return ""
-    return (f"\n\nAnnotations mark {ANNOTATIONS} of the {count} model findings, the most severe first; the review "
-            "comment lists the others.")
+    return (f"\n\nAnnotations mark {ANNOTATIONS} of the {count} model findings with a line, the most severe "
+            "first; the review comment lists the others.")
 
 
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):
