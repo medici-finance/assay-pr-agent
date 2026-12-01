@@ -4,10 +4,11 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import signal
 import sys
 import tempfile
 
-from . import engine, f1_navigator, monthly_budget, policy, providers, receipt, severity
+from . import engine, f1_navigator, monthly_budget, policy, providers, severity, supervise
 from .login import auth_mode, login_directory, login_env
 from .setup import saved_integer, state_dir
 from .source import ReviewError, valid_sha
@@ -101,14 +102,39 @@ def validated(items, navigator):
     return findings, dropped
 
 
+def run_provider(work, argv, prompt, env, events):
+    # The installed CLI may launch a native child and MCP servers. Give each pass
+    # its own supervised group; a dead reviewer also closes the supervisor's lifeline.
+    read_fd, life = os.pipe()
+    try:
+        # The supervisor terminates its whole group even on success. A fixed shell
+        # wrapper saves the actual CLI status first. All arguments are passed verbatim.
+        wrapper = ["/bin/sh", "-c", '"$@"; echo "$?" > provider-status', "assay-f1", *argv]
+        command = [sys.executable, "-I", supervise.__file__, str(read_fd), str(PASS_SECONDS), "", *wrapper]
+        with subprocess.Popen(command, cwd=work, stdin=subprocess.PIPE, stdout=events, stderr=subprocess.DEVNULL,
+                              env=env, process_group=0, pass_fds=(read_fd,)) as process:
+            try:
+                process.communicate(prompt.encode(), timeout=PASS_SECONDS + supervise.GRACE_SECONDS + 10)
+            finally:
+                if process.poll() is None:
+                    try:
+                        os.killpg(process.pid, signal.SIGKILL)
+                    except ProcessLookupError:
+                        pass
+        status = work / "provider-status"
+        return int(status.read_text()) if status.is_file() else -1
+    finally:
+        os.close(read_fd)
+        os.close(life)
+
+
 def invoke(work, argv, prompt, env, row, navigator):
     # Each pass gets an empty working directory and a distinct transcript. Long navigator
     # responses go to a temporary file rather than accumulating in the poller's memory.
     (work / "schema.json").write_text(json.dumps(SCHEMA))
     with tempfile.TemporaryFile(dir=work) as events:
         try:
-            result = subprocess.run(argv, cwd=work, input=prompt.encode(), env=env, stdout=events,
-                                    stderr=subprocess.DEVNULL, timeout=PASS_SECONDS)
+            status = run_provider(work, argv, prompt, env, events)
         except subprocess.TimeoutExpired:
             row["model_invocations"] = 1
             raise ReviewError("The F1 pass timed out.") from None
@@ -120,7 +146,7 @@ def invoke(work, argv, prompt, env, row, navigator):
         if not row["diff_paths"]:
             raise ReviewError("Codex did not read a frozen diff.")
         answer = work / "answer"
-        if result.returncode or not answer.is_file() or answer.stat().st_size > 1024 * 1024:
+        if status or not answer.is_file() or answer.stat().st_size > 1024 * 1024:
             raise ReviewError("Codex did not return a usable F1 answer.")
         items = json.loads(answer.read_text())["findings"]
         if not isinstance(items, list):

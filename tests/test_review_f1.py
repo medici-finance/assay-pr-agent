@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cursor_pr import cli, discovery, f1_navigator, poll, settings, setup
+from cursor_pr import cli, discovery, f1, f1_navigator, poll, settings, setup
 
 
 # A subscription CLI double. Drive the shipped navigator over stdio and inspect real Git
@@ -175,6 +175,37 @@ class F1Tests(unittest.TestCase):
                     offset = page["next_start_line"]
                 self.assertEqual(stream.call_count, 1)
             self.assertEqual(next(row["head_line"] for row in rows if row["text"] == "+changed"), 3)
+
+    def test_timeout_stops_the_cli_descendants(self):
+        import sys
+        import time
+        marker = self.root / "survived"
+        child = "import pathlib,sys,time;time.sleep(1.3);pathlib.Path(sys.argv[1]).touch()"
+        launcher = "import subprocess,sys,time;subprocess.Popen(sys.argv[1:]);time.sleep(30)"
+        with patch.object(f1, "PASS_SECONDS", 0.5), tempfile.TemporaryFile() as events:
+            status = f1.run_provider(self.root, [sys.executable, "-c", launcher, sys.executable, "-c", child,
+                                                str(marker)], "", os.environ.copy(), events)
+            self.assertNotEqual(status, 0)
+        time.sleep(1.4)
+        self.assertFalse(marker.exists())
+
+    def test_file_to_directory_has_exact_diff_even_with_glob_characters(self):
+        path = self.repo / "a[1]"
+        path.write_text("old\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "file")
+        base = self.git("rev-parse", "HEAD")
+        path.unlink()
+        path.mkdir()
+        (path / "child").write_text("new child\n")
+        self.git("add", ".")
+        self.git("commit", "-qm", "directory")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            removed = nav.call("diff", {"path": "a[1]"})
+            self.assertEqual(sum(row["text"].startswith("diff --git") for row in removed["rows"]), 1)
+            self.assertFalse(any("head_line" in row for row in removed["rows"]))
+            self.assertIn("+new child", [row["text"] for row in nav.call("diff", {"path": "a[1]/child"})["rows"]])
 
     def test_settings_and_saved_setup(self):
         field = next(field for field in settings.FIELDS if field["name"] == "REVIEW_F1_ENABLED")

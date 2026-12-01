@@ -127,7 +127,7 @@ class Navigator:
                     "GIT_CONFIG_GLOBAL": os.devnull, "GIT_ATTR_NOSYSTEM": "1",
                     "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1",
                     "GIT_ALLOW_PROTOCOL": "", "GIT_OPTIONAL_LOCKS": "0",
-                    "GIT_NO_REPLACE_OBJECTS": "1", "GIT_LITERAL_PATHSPECS": "1"}
+                    "GIT_NO_REPLACE_OBJECTS": "1"}
         self.command = [GIT, "--no-pager", "-c", "safe.directory=*", "-c", "core.fsmonitor=false",
                         "-c", "core.hooksPath="+os.devnull, "-c", "protocol.allow=never",
                         "-c", "color.ui=false", "-c", "diff.suppressBlankEmpty=false", "-c", "submodule.recurse=false"]
@@ -181,7 +181,7 @@ class Navigator:
                 proc.wait()
 
     def resolve_file(self, tree, path):
-        record = self.small("ls-tree", "-z", "--full-tree", tree, "--", path).rstrip(b"\0")
+        record = self.small("--literal-pathspecs", "ls-tree", "-z", "--full-tree", tree, "--", path).rstrip(b"\0")
         metadata, _, found = record.partition(b"\t")
         if not record or found != os.fsencode(path):
             raise InputError("Path does not name a tracked file in this tree")
@@ -201,9 +201,13 @@ class Navigator:
         else:
             if path not in self.changes:
                 raise InputError("Path is outside the pull request diff")
+            # A Git literal path also selects descendants. Exclude them so a file-to-directory
+            # replacement produces one patch per inventory entry, including metacharacter paths.
+            escaped = re.sub(r"([\\?*\[\]])", r"\\\1", path)
             cmd = ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--no-renames",
                    "--no-relative", "--ignore-submodules=none", "--unified=3",
-                   self.trees["diff_base"], self.trees["head"], "--", path]
+                   self.trees["diff_base"], self.trees["head"], "--", f":(top,literal){path}",
+                   f":(top,exclude,glob){escaped}/**"]
         n = 0
         head = base = 0
         head_left = base_left = 0
@@ -261,7 +265,7 @@ class Navigator:
     def search(self, args):
         tree = self.trees[args.get("tree","head")]
         offset, limit = args.get("offset",0), args.get("limit",40)
-        cmd = ["grep","--threads=1","--no-color","--no-recurse-submodules","--no-textconv",
+        cmd = ["--literal-pathspecs", "grep","--threads=1","--no-color","--no-recurse-submodules","--no-textconv",
                "-I","--full-name","-n","--column","-z","-F","-e",args["query"],tree,"--"]
         if "path" in args:
             cmd.append(args["path"])
