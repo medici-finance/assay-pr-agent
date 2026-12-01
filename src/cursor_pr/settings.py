@@ -15,6 +15,10 @@ from .credentials import APP_ID, INSTALL_ID, KEY, TOKEN, private_file, read_secr
 from .login import login_directory, login_env
 
 FIELDS = (
+    {"name": "REVIEW_F1_ENABLED", "section": "Timing and limits", "label": "Enable /review-f1",
+     "help": "Two independent General and Contracts passes can read the frozen repository without an input-token "
+             "budget. Requires a Codex subscription login and no monthly input allowance.",
+     "kind": "choice", "default": "0", "choices": (("0", "No"), ("1", "Yes"))},
     {"name": "REVIEW_MAX_INPUT_TOKENS", "section": "Timing and limits", "label": "Maximum input tokens per review",
      "help": "Reviews whose estimated prompt exceeds this many tokens are skipped as over-budget.",
      "default": str(DEFAULT_MAX_INPUT_TOKENS)},
@@ -229,6 +233,7 @@ VALIDATORS = {
     **dict.fromkeys(FINDINGS_SETTINGS.values(), plain(setup.findings_cap)),
     "REVIEW_SYNC_SECONDS": plain(setup.seconds), "REVIEW_QUALGEN_INTERVAL_SECONDS": plain(setup.nonnegative),
     "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_PROPOSED_GUIDANCE_PASS": plain(choice(("0", "1"))),
+    "REVIEW_F1_ENABLED": plain(choice(("0", "1"))),
     "REVIEW_HISTORY_SIGNALS": plain(choice(("0", "1"))), "REVIEW_MODEL": model,
     "REVIEW_CLAIM_CHECKS": plain(choice(("1", "0"))),
     "REVIEW_CURSOR_TEAM_ID": cursor_team, "REVIEW_OPERATOR": operator,

@@ -138,7 +138,7 @@ In `REVIEW_PROJECTS`, use `"managed": true` in place of a checkout path for a ma
 
 ## Request a review in a PR or MR
 
-Post a new comment containing just `/review` on an open GitHub PR or GitLab MR to use the project’s default review depth. Use `/review-regular`, `/review-mid` or `/review-max` to select a specific depth. See [Review tiers](#review-tiers). The service polls the configured projects every two minutes by default. It accepts new requests from the human accounts you configure and posts the result on the reviewed head. Setup takes GitHub or GitLab usernames and stores their numeric account IDs. A poll uses zero model tokens. Requests run one at a time with the selected tier’s budget and the shared cache.
+Post a new comment containing just `/review` on an open GitHub PR or GitLab MR to use the project’s default review depth. Use `/review-regular`, `/review-mid` or `/review-max` to select a specific depth. Installations with Assay F1 enabled also accept `/review-f1`. See [Review tiers](#review-tiers). The service polls the configured projects every two minutes by default. It accepts new requests from the human accounts you configure and posts the result on the reviewed head. Setup takes GitHub or GitLab usernames and stores their numeric account IDs. A poll uses zero model tokens. Requests run one at a time with the selected tier’s budget and the shared cache.
 
 The helper lists open changes on every cycle and reads their conversations, including changes with no new commits, but no longer all of them on every cycle. A change the poller has not read before is read at once. After that it is read again after the poll interval, and each complete read that finds nothing new and sees the same number of comments and the same newest comment doubles that wait, up to `REVIEW_POLL_IDLE_MAX_SECONDS` (900 seconds by default, set as an environment variable on the reviewer). A change whose comments changed since the previous read, or that just had a request, goes back to the poll interval. A value no larger than the poll interval turns this off: every change is read on every cycle, and the saved waits are dropped at that start. A new `/review` on a quiet change is picked up on the next cycle that reads it. The change is due within 15 minutes by default, and the time to detect the request also includes any time spent running the previous cycle, including queued reviews, and waiting for the next cycle to start. An incomplete read is repeated on the next cycle and never lengthens the wait. The schedule is stored in the state volume, so a restart keeps it. Each cycle logs how many changes it read and how many it left for later. Set `REVIEW_POLL_IDLE_MAX_SECONDS` equal to the poll interval to read every open change on every cycle, as before. The poller skips old commands, edits detectable from the forge timestamps, bot responses and ordinary messages. For GitLab, an otherwise eligible command gets a single [GitLab note lookup](https://docs.gitlab.com/api/notes/#retrieve-a-merge-request-note), using the configured GitLab reviewer credential and instance. Internal and system notes cannot start a review.
 
@@ -628,6 +628,29 @@ Code context comes from Git objects at the reviewed head. Earlier comments come 
 Each tier's findings cap is a setting: `REVIEW_MAX_FINDINGS` for regular, `REVIEW_MAX_FINDINGS_MID` for mid and `REVIEW_MAX_FINDINGS_MAX` for max, each an integer from 1 to 12 and 6 by default. The container environment overrides the saved setup, which the settings page edits, and `--max-findings` overrides the requested tier's cap for one run. Each review pass validates findings, ranks them by severity and applies its limit. A max review's first and deep passes ask for the mid cap, and the report keeps up to the max cap across them. The deep pass can update the severity of a repeated finding and still contribute up to the mid cap in new findings. The cap is part of the prompt text, so a cached answer is reused only under the same cap. The upper bound of 12 keeps every finding in the 16 KiB comment even when each is shortened to its compact form and written in four-byte characters.
 
 The first prompt of a mid or max review can use up to 1.75 times the configured limit. Max planning reserves half the configured limit for verification. Verification can use all remaining tier tokens once the review prompts are sized. The first call may run for 240 seconds, the deep pass for 480 and verification for 120. Every provider reads its prompt on standard input. The JSON includes `tier`, `delivered`, `base_input_tokens`, `passes`, `context` and `verification`. The `max_input_tokens` field is the tier’s whole budget. Any allowed requester can use any tier.
+
+### Assay F1
+
+With the **Codex** provider and **login** authentication, choose **Yes** when the installer asks whether to enable
+`/review-f1`. The default for new and existing installations is **No**. You can change it later in **Settings →
+Timing and limits → Enable /review-f1**, or set `REVIEW_F1_ENABLED=1` in the reviewer environment.
+
+Post `/review-f1` on a configured PR or MR. For a local checkout with the reviewer's subscription login configured,
+run `cursor-review --f1 --base main --head HEAD` with `REVIEW_PROVIDER=codex` and `REVIEW_AUTH_MODE=login`.
+The reviewer uses the configured Codex model, defaulting to `gpt-6.2-sol`, with `xhigh` reasoning. General and
+Contracts independently read the diff and search base and head through a read-only Git navigator. The output combines
+their findings, validates cited ranges against the frozen head, and removes exact duplicates. Each finding must
+cover an added head line, or one next to a removal, or name such a line, a deleted, binary, or mode- or type-changed file (with line 0) as its cause, so a
+pre-existing defect found by search in unchanged code is dropped. The navigator diffs and searches text as text whatever its
+Git attributes say, so a change cannot mark its own files `-diff` or binary to hide their diffs or search matches;
+only content with a NUL byte is treated as binary. A diff counts as opened for a pass only
+once that pass has received every added and removed line of it in full, including every slice of a long line in any order; a pass that read only part of the diffs keeps its
+findings and the review is marked partial. `/help` lists `/review-f1` only when it is enabled. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Each pass can run
+for up to one hour. There is no configured input-token or finding-count budget. An installation or repository monthly
+input allowance precludes this mode because its input cannot be reserved in advance.
+
+The report records each pass and its provider-reported input, cached input and output tokens. Its prompt estimate
+covers only the initial instructions and metadata. A partial result identifies missing passes or unopened diffs.
 
 ### Repository review guidance
 

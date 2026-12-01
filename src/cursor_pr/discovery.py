@@ -47,7 +47,7 @@ COMMAND_LIST_SECONDS = 15
 # "dropped-<tier>" reruns a review at that tier and explains why its findings failed validation.
 # The queue stores the requested mode alongside the tier.
 DROPPED_COMMANDS = {"regular": "/review-dropped", "mid": "/review-dropped mid", "max": "/review-dropped max"}
-COMMANDS = {"/review": "default", "/review-regular": "regular", "/review-mid": "mid", "/review-max": "max",
+COMMANDS = {"/review": "default", "/review-regular": "regular", "/review-mid": "mid", "/review-max": "max", "/review-f1": "f1",
             "/visual-review": "visual",
             "/security-review": "security",
             **{command: "dropped-" + tier for tier, command in DROPPED_COMMANDS.items()},
@@ -60,6 +60,7 @@ HELP = {
     "mid": "Reviews more context and verifies findings at 2 times the regular limit, in up to 2 model calls.",
     "max": "Adds a deep pass over changed files, tests and earlier comments, then verifies findings. "
            "Up to 3 calls at 10 times the regular limit.",
+    "f1": "Opt-in Assay F1 review. General and Contracts independently inspect the frozen change without an input-token budget.",
     "visual": "Explains where the diff is, what changed and what to check in at most one call with its own limit.",
     "security": "Advisory security review of the patch, scanner candidates and the target's trust boundary, in at most "
                 "one call with its own limit. Never a merge gate. Answered only where the project enables it.",
@@ -80,7 +81,8 @@ def retry_command(tier):
 
 def help_text():
     """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it."""
-    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items()]
+    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items()
+            if kind != "f1" or os.getenv("REVIEW_F1_ENABLED") == "1"]
     return "\n".join([HELP_HEADING, "", "Post a new comment that holds one of these commands and nothing else. "
                       "Only the accounts configured as requesters are answered.", "", *rows, "", ATTRIBUTION]) + "\n"
 
@@ -191,6 +193,8 @@ def is_request(project, number, note, since, commands=COMMANDS):
             or type(comment) is not int or not 0 < comment < 2**63 or not isinstance(note.get("body"), str)
             or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
+        return False
+    if commands is COMMANDS and note["body"].strip() == "/review-f1" and os.getenv("REVIEW_F1_ENABLED") != "1":
         return False
     if (commands is COMMANDS and COMMANDS[note["body"].strip()] == "security"
             and not getattr(project, "security_review", False)):
