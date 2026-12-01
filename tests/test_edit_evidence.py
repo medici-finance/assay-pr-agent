@@ -291,7 +291,7 @@ class EditEvidenceTest(unittest.TestCase):
                             "            pass\n" + body + "        return 1\n"})
         files = local_change(self.repo, nightly, head).files
         _, anchors, _, _ = engine.pack(files, [])
-        self.assertIn(("guard", "svc.py", "", "9:8"), edit_evidence.signals(files, anchors))
+        self.assertIn(("guard", "svc.py", "", "12:8"), edit_evidence.signals(files, anchors))
         evidence = edit_evidence.select(self.repo, nightly, head, Path(cache_tmp.name), files, anchors)
         self.assertNotIn("Possible caller", str(evidence))  # A method's receiver cannot be matched.
 
@@ -551,6 +551,66 @@ class EditEvidenceTest(unittest.TestCase):
                             + "    if not data:\n        return\n"})
         head = self.commit({"lib.py": "def before():\n    pass\n\n\ndef long(data):\n" + body_new})
         self.assertEqual(self.guards(base, head), [])
+
+    def test_src_layout_absolute_import_is_not_its_own_veto(self):
+        base = self.commit({"src/pkg/__init__.py": "\n", "src/pkg/cli.py": "pass\n",
+                            "src/pkg/engine.py": "def tokens(text): pass\n"})
+        head = self.commit({"src/pkg/cli.py": "from pkg.engine import tokens\n"})
+        self.assertEqual(self.evidence(base, head), ["Import target src/pkg/engine.py:1: def tokens(text): pass"])
+
+    def test_path_scope_does_not_hide_a_nearer_module(self):
+        base = self.commit({"services/billing/app.py": "pass\n", "services/billing/utils.py": "def charge(a, b): pass\n",
+                            "utils.py": "def charge(a): pass\n"})
+        head = self.commit({"services/billing/app.py": "from utils import charge\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors,
+                                              allowed={"services/billing/app.py", "utils.py"}), [])
+
+    def test_one_unreadable_patch_keeps_other_files_signals(self):
+        base = self.commit({"a.py": "pass\n", "b.py": "pass\n", "lib.py": "def calculate(): pass\n"})
+        head = self.commit({"a.py": "import os\n", "b.py": "from lib import calculate\n"})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        real = edit_evidence.hunks
+
+        def broken(file):
+            if file.path == "a.py":
+                raise edit_evidence.ReviewError("Incomplete or unrecognized patch in a.py")
+            return real(file)
+        with patch.object(edit_evidence, "hunks", side_effect=broken):
+            self.assertEqual(edit_evidence.signals(files, anchors), [("import", "b.py", "lib", "calculate")])
+
+    def test_def_inside_a_string_template_does_not_own_a_guard(self):
+        base = self.commit({"gen.py": 'def build(data):\n    template = """\ndef handler(event):\n    pass\n    """\n'
+                            "    if not data:\n        return\n    emit(template)\n"})
+        head = self.commit({"gen.py": 'def build(data):\n    template = """\ndef handler(event):\n    pass\n    """\n'
+                            "    emit(template)\n"})
+        self.assertNotIn("handler", str(self.guards(base, head)))
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("use.py", 1, "reference")] if "build" in terms else [("use.py", 2, "reference")]
+        self.commit({"use.py": "build(data)\nhandler(event)\n"})
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            head = self.git("rev-parse", "HEAD")
+            files = [f for f in local_change(self.repo, base, head).files if f.path == "gen.py"]
+            _, anchors, _, _ = engine.pack(files, [])
+            evidence = edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors)
+        self.assertEqual([item for item in evidence if item.startswith("Possible caller")],
+                         ["Possible caller use.py:1: build(data)"])
+
+    def test_mentions_in_comments_strings_and_docstrings_are_not_callers(self):
+        base = self.commit({"config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
+                            "other.py": '# load(path) returns None\nnote = "call load(path)"\n"""\nload(path) docs\n"""\n'
+                            "cfg = config.load(name)\n"})
+        head = self.commit({"config.py": "def load(path):\n    return read(path)\n"})
+
+        def lookup(cache, revision, terms, *, kinds):
+            return [("other.py", number, "reference") for number in (1, 2, 4, 6)]
+        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
+            evidence = self.evidence(base, head)
+        self.assertEqual([item for item in evidence if item.startswith("Possible caller")],
+                         ["Possible caller other.py:6: cfg = config.load(name)"])
 
 
 if __name__ == "__main__":

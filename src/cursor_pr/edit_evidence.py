@@ -50,6 +50,10 @@ def indent(text):
     return len(text) - len(text.lstrip(" \t"))
 
 
+def triple_quotes(text):
+    return text.count('"""') + text.count("'''")
+
+
 def structural(text):
     """Whether a line's indentation says which block it is in: not blank, a comment or a closing bracket.
 
@@ -143,8 +147,10 @@ def import_paths(path, spec, hint=""):
             # The import path is unknown. A module of that name beside the importer or in one of its
             # ancestors could be what loads instead (or a stdlib module it shadows): show nothing then.
             parent, near = posixpath.dirname(path), []
+            own = {root + form for root in roots for form in (".py", "/__init__.py")}
             while parent and len(near) < 16:
-                near.extend(posixpath.join(parent, module) + form for form in (".py", "/__init__.py"))
+                near.extend(candidate for form in (".py", "/__init__.py")
+                            if (candidate := posixpath.join(parent, module) + form) not in own)
                 parent = posixpath.dirname(parent)
             if near:
                 groups.append((near, None))
@@ -205,7 +211,11 @@ def signals(files, anchors, deadline=None):
     for file in files:
         if not anchors.get(file.path):
             continue
-        for hunk in hunks(file):
+        try:
+            parsed = hunks(file)
+        except (ReviewError, UnicodeError, ValueError):
+            continue  # One unreadable patch drops only its own file's signals.
+        for hunk in parsed:
             removed = [line.value[:1000] for line in hunk if line.is_removed]
             # Names an edited import line already had are not new; only the added ones are looked up.
             # A removed multi-line import hides which names it had, so its module is left out.
@@ -231,8 +241,10 @@ def signals(files, anchors, deadline=None):
                     # bounded, so a large removed file cannot make it quadratic.
                     depth, owner = indent(text), None
                     window = base_side[-400:] if depth else []
+                    quotes = 0  # Triple quotes between this line and the guard: odd means inside a string.
                     for earlier, removed in reversed(window):
-                        if structural(earlier) and indent(earlier) < depth:
+                        inside, quotes = quotes % 2, quotes + triple_quotes(earlier)
+                        if not inside and structural(earlier) and indent(earlier) < depth:
                             depth = indent(earlier)
                             if name := declaration(earlier):
                                 owner = (name, removed, depth)
@@ -249,7 +261,9 @@ def signals(files, anchors, deadline=None):
                     elif depth and len(window) == len(base_side):
                         # The enclosing declaration is above the hunk, unchanged: read it from the head
                         # blob. The hunk header is not used: Git takes it from the preimage.
-                        batch.append(("guard", file.path, "", f"{max(hunk.target_start - 1, 1)}:{depth}"))
+                        # Walk the head from just above the removed guard, at the guard's own depth, so
+                        # a string opened above the hunk and closed inside it is seen whole.
+                        batch.append(("guard", file.path, "", f"{max(previous, 1)}:{indent(text)}"))
                     # Where a removed def stood says nothing about its replacement: no nearby guard for it.
                     if guard_at is None and not (owner and owner[1]):
                         guard_at = (max(previous, 0), indent(text))
@@ -307,8 +321,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                 meta, name = entry.split(b"\t", 1)
                 mode, kind, oid, size = meta.split()
                 path = os.fsdecode(name)
-                if (mode in (b"100644", b"100755") and kind == b"blob" and int(size) <= context.MAX_BLOB
-                        and (allowed is None or path in allowed)):
+                if mode in (b"100644", b"100755") and kind == b"blob" and int(size) <= context.MAX_BLOB:
                     found[path] = oid.decode("ascii")
         return found
 
@@ -322,16 +335,23 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
 
     output = []
 
+    def readable(path):
+        # Existence is checked everywhere, so a file outside --path can still make a case ambiguous;
+        # only reading and showing content is limited to the scope.
+        return allowed is None or path in allowed
+
     def enclosing(path, where):
         """Name of the nearest head declaration above a removed guard, indented less than it."""
         oid = entries((path,)).get(path)
-        if not oid:
+        if not oid or not readable(path):
             return None
         content = lines(oid)
         number, depth = map(int, where.split(":"))
+        quotes = 0
         for i in range(min(number, len(content)), max(0, number - 400), -1):
             line = content[i-1]
-            if structural(line) and indent(line) < depth:
+            inside, quotes = quotes % 2, quotes + triple_quotes(line)
+            if not inside and structural(line) and indent(line) < depth:
                 if name := declaration(line):
                     return name, indent(line)  # The caller keeps only a module-level function.
                 depth = indent(line)
@@ -413,29 +433,31 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     found = entries(tuple(group))
                     if len(found) == 1:
                         target, oid = next(iter(found.items()))
-                        content = lines(oid)  # Kept even when empty: an empty file still exists.
+                        # Kept even when empty: an empty file still exists. None: outside --path, unread.
+                        content = lines(oid) if readable(target) else None
                         # A group naming the imported module binds the module itself: show its first line.
-                        number = None if names_module or not content else defining_line(content, hint, path.endswith(JS))
+                        number = (None if names_module or not content
+                                  else defining_line(content, hint, path.endswith(JS)))
                         resolved.append((target, content, number, names_module))
                 # A submodule of that name beside the parent is ambiguous when the parent is a module
                 # file (pkg.py is what loads, not the pkg/ directory) or mentions the name at all
                 # (even a conditional binding or a re-export can rebind it). Show neither.
                 if (len(resolved) > 1 and resolved[0][3] and not path.endswith(JS)
-                        and any(not item[3] and (not item[0].endswith("__init__.py") or any(
+                        and any(not item[3] and (not item[0].endswith("__init__.py") or item[1] is None or any(
                             re.search(r"\b" + re.escape(hint) + r"\b", line) for line in item[1]))
                                 for item in resolved[1:])):
                     continue
                 # Without a definition, only the imported module itself is worth its first line.
                 choice = (next((item for item in reversed(resolved) if item[2]), None)
                           or next((item for item in resolved if item[3]), None))
-                if choice and choice[1]:
+                if choice and choice[1] and readable(choice[0]):
                     target, content, number, _ = choice
                     number = number or 1
                     if number not in anchors.get(target, ()):  # The prompt already shows that line.
                         add("Import target", target, number, content[number-1] or "(blank)")
             elif kind == "nearby guard":
                 oid = entries((path,)).get(path)
-                if oid:
+                if oid and readable(path):
                     content = lines(oid)
                     start, end, at, depth = map(int, term.split(":"))
                     # Walk out from where the guard was removed, up to 14 lines past the hunk's edges,
@@ -463,12 +485,18 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                     if count >= MAX_CANDIDATES:
                         break
                     oid = entries((target,)).get(target)
-                    if not oid:
+                    if not oid or not readable(target):
                         continue
                     content = lines(oid)
                     if 1 <= number <= len(content):
                         text = content[number-1]
-                        if pattern.search(text) and (kind == "route" or not declaration(text)):
+                        match = pattern.search(text)
+                        if match and kind != "route" and (declaration(text) or "#" in text[:match.start()]
+                                                          or text[:match.start()].count('"') % 2
+                                                          or text[:match.start()].count("'") % 2
+                                                          or sum(map(triple_quotes, content[:number-1])) % 2):
+                            continue  # A definition, or a mention in a comment, a string or a docstring.
+                        if match:
                             add("Route config" if kind == "route" else "Possible caller", target, number, text)
                             break
         except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
