@@ -23,8 +23,9 @@ NAMESPACE = "pr-agent"
 REVIEWER_DEPLOYMENT = "pr-agent"
 POLICY = "ValidatingAdmissionPolicy"
 BINDING = "ValidatingAdmissionPolicyBinding"
-# Not applied with the rest: the patch that lets the reviewer call the service.
-OPTIONAL = {"reviewer-client.yaml"}
+# Not applied with the rest: the patch that lets the reviewer call the service, and the one that
+# takes that back.
+OPTIONAL = {"reviewer-client.yaml", "reviewer-client-remove.yaml"}
 
 
 def documents(names=None):
@@ -42,11 +43,15 @@ class CodeIntelManifestTests(unittest.TestCase):
         applied = {p.name for p in MANIFESTS.glob("*.yaml")} - OPTIONAL
         cls.docs = list(documents(applied))
         cls.by = {(d["kind"], d["metadata"]["name"]): d for d in cls.docs}
+        # No object is written twice: a second copy would be read here in place of the first.
+        assert len(cls.by) == len(cls.docs), sorted((d["kind"], d["metadata"]["name"]) for d in cls.docs)
         cls.pod = cls.by[("Deployment", "code-intel")]["spec"]["template"]["spec"]
         cls.containers = {c["name"]: c for c in cls.pod["containers"]}
 
     def test_kustomization_lists_every_manifest_but_the_client_patch(self):
         kustomization = yaml.safe_load((MANIFESTS / "kustomization.yaml").read_text())
+        # Nothing but the list and the namespace: no patch, prefix or generator changes what the files say.
+        self.assertEqual(set(kustomization), {"apiVersion", "kind", "namespace", "resources"})
         self.assertEqual(kustomization["namespace"], "pr-agent")
         self.assertEqual(sorted(kustomization["resources"]),
                          sorted(p.name for p in MANIFESTS.glob("*.yaml") if p.name not in {"kustomization.yaml", *OPTIONAL}))
@@ -108,9 +113,13 @@ class CodeIntelManifestTests(unittest.TestCase):
         granted = [d["metadata"]["name"] for d in self.docs if d["kind"] in ("RoleBinding", "ClusterRoleBinding")]
         self.assertEqual(sorted(granted), ["code-intel-auth-delegator", "code-intel-client"])
         api = {e["name"]: e.get("value") for e in self.containers["api"]["env"]}
+        self.assertEqual(len(api), len(self.containers["api"]["env"]))  # each setting once
         self.assertEqual(api["CODE_INTEL_AUDIENCE"], AUDIENCE)
         # The service itself accepts that one account and no other subject, whatever RBAC grants.
+        # The account is of the service's own namespace, which the pod is told, not a written one.
         self.assertEqual(api["CODE_INTEL_CALLER_SERVICEACCOUNT"], CALLER)
+        [namespace] = [e for e in self.containers["api"]["env"] if e["name"] == "CODE_INTEL_NAMESPACE"]
+        self.assertEqual(namespace, {"name": "CODE_INTEL_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}})
         self.assertIn(("ServiceAccount", CALLER), self.by)
         self.assertNotIn("CODE_INTEL_CALLER_SERVICEACCOUNT", {e["name"] for e in self.containers["worker"].get("env", [])})
         for document in self.docs:
@@ -202,6 +211,22 @@ class CodeIntelManifestTests(unittest.TestCase):
         token = spec["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]
         self.assertEqual(token["audience"], AUDIENCE)
         self.assertLessEqual(token["expirationSeconds"], 3600)
+
+    def test_the_removal_patch_takes_back_all_the_client_patch_gives(self):
+        [given] = documents({"reviewer-client.yaml"})
+        [taken] = documents({"reviewer-client-remove.yaml"})
+        for key in ("apiVersion", "kind", "metadata"):
+            self.assertEqual(taken[key], given[key])
+        gives, takes = given["spec"]["template"]["spec"], taken["spec"]["template"]["spec"]
+        self.assertEqual(set(takes), {"serviceAccountName", "serviceAccount", "containers", "volumes"})
+        # Both spellings of the account: the API server keeps either one alive from the other.
+        self.assertIsNone(takes["serviceAccountName"])
+        self.assertIsNone(takes["serviceAccount"])
+        self.assertEqual(takes["volumes"], [{"name": volume["name"], "$patch": "delete"} for volume in gives["volumes"]])
+        self.assertEqual(takes["containers"], [
+            {"name": container["name"], "volumeMounts": [{"mountPath": mount["mountPath"], "$patch": "delete"}
+                                                          for mount in container["volumeMounts"]]}
+            for container in gives["containers"]])
 
     def test_network_policy(self):
         policy = self.by[("NetworkPolicy", "code-intel")]["spec"]

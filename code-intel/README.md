@@ -148,12 +148,14 @@ split a name into extra javac arguments in the `@argfile`).
   in a user namespace.
 - **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
   for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
+  The admission policies do not change this: a pod that took the `code-intel` Service's labels
+  would be sent the reviewer's requests, token included.
 - **The reviewer's pod.** Whoever may change the `pr-agent` Deployment, its ReplicaSets or its
   pods, or exec into or debug its pods, can use the reviewer's token: the admission policies stop
-  other pods and `kubectl create token`, not these. They need Kubernetes 1.30 or later; on an
-  older cluster, or applied without cluster-wide rights, the service runs without them and
-  nothing says so (`k8s/README.md` has the check). They do not look again at pods, ReplicaSets
-  and tokens from before they were applied.
+  other pods and `kubectl create token`, not these. They need Kubernetes 1.30 or later: on an
+  older cluster the apply reports errors for them and the service still runs, without the
+  pinning (`k8s/README.md` has the check). They do not look again at pods, ReplicaSets and tokens
+  from before they were applied.
 - **No eviction.** Old heads are never deleted from the index volume.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
