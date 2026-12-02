@@ -925,14 +925,14 @@ class MoreFindingsTests(unittest.TestCase):
         for n in (7, 8, 9):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
 
-    def test_a_finding_past_the_cap_whose_path_the_forge_refuses_is_counted_not_posted(self):
-        # Redaction covers the title and message only: a row still refused is left out as before.
+    def test_a_finding_past_the_cap_whose_path_has_an_address_shape_is_posted_with_it_redacted(self):
         report = self.report(6, 3)
         report["findings"][7]["path"] = "docs/admin@example.com.md"
         bodies = self.posts(report)
         joined = "".join(bodies)
         self.assertNotIn("admin@example.com", joined)
-        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", bodies[0])
+        self.assertNotIn("left out", bodies[0])
+        self.assertIn("- ` docs/[withheld] `:8 — [Medium] ` Finding 8 `", joined)
 
     def test_a_follow_up_that_fails_leaves_the_summary_published(self):
         report = self.report(6, 40, message="m" * 900)

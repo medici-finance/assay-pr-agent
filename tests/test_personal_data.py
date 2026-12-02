@@ -68,6 +68,14 @@ class RedactionTests(unittest.TestCase):
         self.assertFalse(scanners.withheld(line))
         self.assertIn("[withheld]", line)
 
+    def test_a_path_with_an_address_shape_is_shown_redacted_and_keeps_its_finding(self):
+        # A change author names the file: a shaped path must not make the helper refuse, or hide the finding.
+        body = self.posted(report(finding(1), dict(finding(2), path="src/ops@corp.io/handler.py")))
+        self.assertFalse(scanners.withheld(body))
+        self.assertIn("- ` src/[withheld]/handler.py `:2 — [Medium] ` Finding 2 `. ", body)
+        long = dict(finding(3), path="ops@corp.io/" + "d" * 100 + "/f.py")
+        self.assertFalse(scanners.withheld(cli.finding_line(long, compact=True, shorten_path=True)))
+
     def test_a_redaction_never_leaves_a_new_address_shape_behind(self):
         for text in ("a@b.com@c.org", "x[y]@z.io", "mail a@b.co.uk, c@d.io"):
             with self.subTest(text):
@@ -116,6 +124,9 @@ class FallbackTests(unittest.TestCase):
             self.assertEqual(summary.count(f"` Finding {n} `"), 1, n)
         self.assertNotIn("` Finding 2 `", summary)
         self.assertTrue(asked)
+        # Nor is it sent again as a line comment or a check-run annotation.
+        self.assertEqual([row[1] for row in inline.comments(value)[0]], [1, 3])
+        self.assertNotIn("HELPER-ONLY", str(forge_status.annotations(value)))
 
     def test_a_refusal_no_finding_explains_still_fails_the_publication(self):
         value = report(finding(1), finding(2))
@@ -135,13 +146,13 @@ class FallbackTests(unittest.TestCase):
         long_dir = "/".join(["d" * 60] * 32)
         value = report(finding(1, "It names HELPER-ONLY."),
                        *[dict(finding(n), path=f"{long_dir}/f{n}.py") for n in range(2, 12)],
-                       dict(finding(12), path=f"ops@corp.dev/{long_dir}/f12.py"))
+                       dict(finding(12), path=f"PATH-ONLY/{long_dir}/f12.py"))
         value["max_findings"] = 12
         sent, refused_bodies = [], []
 
         def forge(verb, project, *, publication, **_):
             body = publication["Body"]
-            if "HELPER-ONLY" in body or "@corp.dev" in body:  # The helper refuses both, the path as an address.
+            if "HELPER-ONLY" in body or "PATH-ONLY" in body:  # Text only the helper refuses.
                 refused_bodies.append(body)
                 raise ReviewError(REFUSAL.replace("comment", verb, 1))
             if verb == "comment" and not publication["AlreadyPosted"]:
@@ -149,7 +160,7 @@ class FallbackTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
             cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
-        self.assertNotIn("@corp.dev", refused_bodies[0])  # The first summary held finding 12 abbreviated.
+        self.assertNotIn("PATH-ONLY", refused_bodies[0])  # The first summary held finding 12 abbreviated.
         self.assertEqual(len(sent), 1)
         self.assertIn("1 finding left out", sent[0])
         self.assertNotIn("` Finding 1 `", sent[0])

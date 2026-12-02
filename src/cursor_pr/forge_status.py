@@ -94,7 +94,8 @@ def annotations(value, *, withheld=()):
     """Model annotations ranked and capped as they always were; policy findings take only the slots left over.
     Only the findings within the cap: the ones past it are in the review comment, the JSON report and SARIF, and
     as annotations they could take the check run past what the forge helper publishes."""
-    rows = annotation_rows([f for f in value["findings"] if not f.get("beyond_cap")], withheld)[:ANNOTATIONS]
+    rows = annotation_rows([f for f in value["findings"] if not f.get("beyond_cap") and not f.get("refused")],
+                           withheld)[:ANNOTATIONS]
     spare = ANNOTATIONS - len(rows)
     return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 

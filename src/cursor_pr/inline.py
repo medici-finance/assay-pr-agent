@@ -53,7 +53,9 @@ def comments(value, *, withheld=()):
     """(path, line, body, display prefix) per placeable model finding, plus the refusal count."""
     rows, seen, placed, left = [], set(), set(), 0
     # The cap is the line-comment budget: a finding past it is in the summary and its follow-ups only.
-    for f in sorted((f for f in value["findings"] if not f.get("beyond_cap")), key=severity.rank):
+    # A finding the forge helper refused in the summary is not sent again here.
+    for f in sorted((f for f in value["findings"] if not f.get("beyond_cap") and not f.get("refused")),
+                    key=severity.rank):
         line = f["line"]
         # An F1 finding whose path the forge cannot represent is reported only in the summary.
         if not (f.get("anchored", True) and safe_path(f["path"]) and type(line) is int and line > 0

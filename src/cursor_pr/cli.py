@@ -468,10 +468,12 @@ def total_usage(passes):
 
 def row_head(issue, *, compact=False, shorten_path=False, withheld=()):
     """A finding's row up to its message: path, line, severity and title."""
-    # Fence displayed text after clipping so the shortened value stays literal.
-    path = issue["path"]
+    # Fence displayed text after clipping so the shortened value stays literal. The path is the change author's
+    # and is redacted like the model's text, whole before it is abbreviated: a file named with an address shape
+    # must neither make the helper refuse the summary nor hide the finding.
+    path = scanners.redact(issue["path"], withheld)
     if shorten_path and len(path) > 80:
-        tag = hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]
+        tag = hashlib.sha256(issue["path"].encode("utf-8")).hexdigest()[:12]
         path = f"…/{path[-80:]} [{tag}]"
     status = issue.get("verification_status")
     prefix = {"confirmed": "Confirmed ", "unverified": "Unverified "}.get(status, "")
@@ -1376,7 +1378,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             raise
         if before_post is not None:
             before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
-        capped = [issue for issue in capped if not any(issue is out for out in left_out)]
+        for issue in left_out:
+            issue["refused"] = True  # Left out of the line comments and check-run annotations as well.
+        capped = [issue for issue in capped if not issue.get("refused")]
         findings = [finding_line(issue, withheld=withheld) for issue in capped]
         verification = [verification_line(issue, position) for position, issue in enumerate(capped, 1)
                         if "verification_summary" in issue]
@@ -1715,8 +1719,8 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
 
 def more_row(issue, withheld):
     """One finding past the cap, whole when it fits a follow-up comment with room to spare, or None when it
-    holds text the forge helper refuses: that would make it refuse the whole comment the row is in. Its title
-    and message are redacted as within the cap, so only text redaction does not reach, such as a path, can."""
+    holds text the forge helper refuses: that would make it refuse the whole comment the row is in. Its path, title
+    and message are redacted as within the cap, so only text redaction does not mirror can."""
     if issue.get("refused"):
         return None
     row = comment_text([finding_line(issue, withheld=withheld)])
