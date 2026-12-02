@@ -420,7 +420,14 @@ func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Hea
 				a.drop(key)
 			} else {
 				if len(a.resident) >= 4096 {
-					a.resident = map[string]int64{}
+					// Forget all but what is loaded now: those are the estimates searches need.
+					kept := map[string]int64{}
+					for k := range a.loaded {
+						if n, ok := a.resident[k]; ok {
+							kept[k] = n
+						}
+					}
+					a.resident = kept
 				}
 				a.resident[key] = head.Resident()
 				a.touch(key)

@@ -395,3 +395,85 @@ func TestAnUnknownFileOnAGoOnlyHeadIsNotFound(t *testing.T) {
 		t.Fatalf("loads %v", got)
 	}
 }
+
+func TestASearchLeavesHalfTheCacheToOtherQueries(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	st, _ := store.Status(repoName, sha1)
+	dir := store.HeadDir(repoName, sha1)
+	ha, _ := api.load(context.Background(), dir, groupStatus(st, "go:a"))
+	hb, _ := api.load(context.Background(), dir, groupStatus(st, "go:b"))
+	// Both fit the whole budget, not half of it.
+	api.cfg.MaxResident = ha.Resident() + hb.Resident() + 1
+	query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+}
+
+func TestResettingTheRememberedHeapKeepsWhatIsLoaded(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	query(t, api, "definition", `"path":"a/f.go","line":1,"column":6`)
+	api.mu.Lock()
+	for i := len(api.resident); i < 4096; i++ {
+		api.resident[fmt.Sprint(i)] = 1
+	}
+	api.mu.Unlock()
+	query(t, api, "definition", `"path":"b/main.go","line":1,"column":6`) // loads b: the map is reset
+	st, _ := store.Status(repoName, sha1)
+	for _, id := range []string{"go:a", "go:b"} {
+		if _, ok := api.knownResident(store.HeadDir(repoName, sha1), st, id); !ok {
+			t.Fatalf("%s forgotten", id)
+		}
+	}
+	api.mu.Lock()
+	n := len(api.resident)
+	api.mu.Unlock()
+	if n != 2 {
+		t.Fatalf("%d remembered", n)
+	}
+}
+
+func TestAFileNoIndexerReadsLoadsNothing(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// With other units in the head, and with only failed ones.
+	for _, failed := range []bool{false, true} {
+		if failed {
+			st, _ := store.Status(repoName, sha1)
+			st.Indexers[0].State = "failed"
+			store.WriteStatus(st)
+		}
+		for file, want := range map[string]string{"go.mod": StatusNotFound, "a/README.md": StatusNotFound} {
+			if out := query(t, api, "definition", `"path":"`+file+`","line":1,"column":1`); out["status"] != want {
+				t.Errorf("failed=%v %s: %v", failed, file, out)
+			}
+		}
+	}
+	if out := query(t, api, "definition", `"path":"pkg/app.py","line":1,"column":1`); out["status"] != StatusNotIndexed {
+		t.Errorf("python unit failed: %v", out)
+	}
+	if got := groups(); len(got) != 0 {
+		t.Fatalf("loads %q", got)
+	}
+}
+
+func TestADefinitionNamesOnlyTheModulesThatCouldDefineIt(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:c", State: "ok", File: "go-c.scip", Prefix: "c", Bytes: 1,
+		Occurrences: 1, Module: "example.com/c"})
+	st.Indexers[1].Module = "" // a's path unknown; c's known
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"path":"b/main.go","line":4,"column":6`)
+	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("%v", out)
+	}
+}

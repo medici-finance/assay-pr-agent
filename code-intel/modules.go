@@ -300,14 +300,19 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	if homeID == "" {
 		return Result{Status: StatusNotIndexed}, nil, nil, nil
 	}
-	if homeID == baseGroup && len(groupStatus(st, baseGroup).Indexers) == 0 {
-		// A head of Go modules only: nothing to load for another file. As a whole head would
-		// answer: a file of a language this service indexes was not indexed; any other file
-		// has nothing at that position.
-		if languageOf[path.Ext(p.Path)] != "" {
-			return Result{Status: StatusNotIndexed}, nil, nil, nil
+	if homeID == baseGroup {
+		// Nothing to load for a file no indexer reads (go.mod, a Makefile, a README), or when the
+		// head's other units all failed or there are none. As a whole head would answer: a file
+		// of a language this service indexes was not indexed; any other has nothing there.
+		if p.Path != "" && languageOf[path.Ext(p.Path)] == "" {
+			return Result{Status: StatusNotFound}, nil, nil, nil
 		}
-		return Result{Status: StatusNotFound}, nil, nil, nil
+		if !slices.ContainsFunc(groupStatus(st, baseGroup).Indexers, func(r IndexerRun) bool { return r.State == "ok" }) {
+			if p.Path != "" {
+				return Result{Status: StatusNotIndexed}, nil, nil, nil
+			}
+			return Result{Status: StatusNotFound}, nil, nil, nil
+		}
 	}
 	home, err := a.group(ctx, dir, st, homeID)
 	if err != nil {
@@ -325,12 +330,18 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	ids, all := searchSet(st, module, homeID)
 	var unsearched []string
 	switch {
-	case !all && (kind == "references" || p.Path == "" || slices.ContainsFunc(st.Indexers, unknownModule)):
-		// No go.mod names the module: any module may refer to it. A definition asked by
-		// position is complete from its own module (no module of the head defines such a
-		// symbol, when every module's path is known); references, and a query by symbol that
-		// started from an arbitrary module, are not.
+	case !all && (kind == "references" || p.Path == ""):
+		// No go.mod names the module: any module may refer to it. References, and a query by
+		// symbol that started from an arbitrary module, are not complete from one module.
 		unsearched = otherModules(st, homeID)
+	case !all:
+		// A definition asked by position: no module of the head with a known path defines a
+		// symbol of a module no go.mod names; one whose path is unknown might.
+		for _, run := range st.Indexers {
+			if unknownModule(run) && run.Language != homeID {
+				unsearched = append(unsearched, run.Language)
+			}
+		}
 	case kind == "definition" && p.Path == "" && moduleUnit(st, module) == "":
 		// A dependency's symbol, asked by name: the answer comes from the first module that
 		// requires it, which may not mention it; the others that require it may.
@@ -392,6 +403,9 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	// times the heap-per-byte the modules already searched show (at least residentPerIndexByte),
 	// so at most the first search can overshoot. The first module that would not fit ends the
 	// search: the answer has what fitted, and names the rest as not searched.
+	// A search takes at most half the cache, so it does not evict what the head's other queries
+	// (its other modules, its other languages) keep loaded.
+	budget := float64(a.cfg.MaxResident) / 2
 	var used, usedBytes int64
 	for i, id := range ids {
 		var run IndexerRun
@@ -400,15 +414,16 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		}
 		h := home
 		if id != homeID && a.cfg.MaxResident > 0 {
-			next, known := a.knownResident(dir, st, id)
-			if !known {
+			n, measured := a.knownResident(dir, st, id)
+			next := float64(n)
+			if !measured {
 				ratio := residentPerIndexByte
 				if usedBytes > 0 {
 					ratio = max(ratio, float64(used)/float64(usedBytes))
 				}
-				next = int64(float64(run.Bytes) * ratio)
+				next = float64(run.Bytes) * ratio
 			}
-			if used+next > a.cfg.MaxResident {
+			if float64(used)+next > budget {
 				unsearched = append(unsearched, ids[i:]...)
 				break
 			}
