@@ -217,16 +217,16 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   repository's own modules with the commit as their version, so a symbol reads the same in
   every module;
 - `references` searches the defining module and every module whose `go.mod` requires it, and
-  merges their answers in path order. The worker records each module's path and requires in
-  the head's status (at most 64 per module, each at most 512 bytes; past that a module is
-  taken to require anything). A symbol of a module no `go.mod` names (the standard library) is
+  merges their answers in path order. The worker records each module's path and the modules
+  its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
+  512 bytes; past that a module is taken to require anything). A symbol of a module no `go.mod` names (the standard library) is
   searched in the asking module only, and the other modules are listed in `incomplete`;
 - a `references` search whose modules would not fit the cache together (by their index sizes)
   searches only the asking and the defining module, and lists the others in `incomplete`:
-  otherwise each retry would evict what the last one loaded. So does a search that finds every
-  waiting place for a load taken, for the modules it could not load;
-- a query by symbol starts from the module that defines it, or else one that requires it, or
-  else (the standard library) the first module, with the others in `incomplete`.
+  otherwise each retry would evict what the last one loaded;
+- a query by symbol starts from the module that defines it, or else one that requires it (with
+  the others that do in `incomplete`), or else (the standard library) the first module, with
+  the others in `incomplete`.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

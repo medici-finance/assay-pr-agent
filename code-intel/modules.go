@@ -10,6 +10,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path"
 	"slices"
@@ -35,11 +36,16 @@ const (
 // goModFile reads a go.mod's module path and required module paths. It reads only the
 // module and require directives, line by line: no other part of go.mod matters here.
 func goModFile(file string) (module string, requires []string) {
-	info, err := os.Stat(file)
-	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGoModBytes {
+	fh, err := os.Open(file)
+	if err != nil {
 		return "", nil
 	}
-	b, err := os.ReadFile(file)
+	defer fh.Close()
+	// Checked on the open file, so what is read is what was checked.
+	if info, err := fh.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > maxGoModBytes {
+		return "", nil
+	}
+	b, err := io.ReadAll(io.LimitReader(fh, maxGoModBytes+1))
 	if err != nil || len(b) > maxGoModBytes {
 		return "", nil
 	}
@@ -49,23 +55,32 @@ func goModFile(file string) (module string, requires []string) {
 		if i := strings.Index(line, "//"); i >= 0 {
 			line = line[:i]
 		}
-		f := strings.Fields(line)
+		// "(" is a token of its own, with or without a space before it ("require(").
+		f := strings.Fields(strings.Replace(line, "(", " ( ", 1))
 		switch {
 		case len(f) == 0:
 		case block != "":
 			if f[0] == ")" {
 				block = ""
-			} else if block == "require" {
+			} else if block == "require" || block == "replace" {
 				requires = append(requires, unquote(f[0]))
 			}
 		case len(f) >= 2 && f[1] == "(":
 			block = f[0]
 		case f[0] == "module" && len(f) >= 2:
 			module = unquote(f[1])
-		case f[0] == "require" && len(f) >= 2:
+		case (f[0] == "require" || f[0] == "replace") && len(f) >= 2:
+			// A replaced module counts as required: before Go 1.17 a go.mod need not require a
+			// module it reaches only through another, but it must replace an in-repository one.
 			requires = append(requires, unquote(f[1]))
 		}
 	}
+	seen := map[string]bool{}
+	requires = slices.DeleteFunc(requires, func(r string) bool {
+		dup := seen[r]
+		seen[r] = true
+		return dup
+	})
 	for _, r := range requires {
 		anything = anything || len(r) > maxModulePath
 	}
@@ -266,8 +281,21 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	}
 	ids, all := searchSet(st, module, homeID)
 	var unsearched []string
-	if !all {
+	switch {
+	case !all && (kind == "references" || p.Path == ""):
+		// No go.mod names the module: any module may refer to it. A definition asked by
+		// position is complete from its own module (no module of the head defines such a
+		// symbol); references, and a query by symbol that started from an arbitrary module,
+		// are not.
 		unsearched = otherModules(st, homeID)
+	case kind == "definition" && p.Path == "" && moduleUnit(st, module) == "":
+		// A dependency's symbol, asked by name: the answer comes from the first module that
+		// requires it, which may not mention it; the others that require it may.
+		for _, id := range ids {
+			if id != homeID {
+				unsearched = append(unsearched, id)
+			}
+		}
 	}
 	if kind == "definition" {
 		target := moduleUnit(st, module)
@@ -297,7 +325,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			size += float64(run.Bytes) * residentPerIndexByte
 		}
 	}
-	if a.cfg.MaxResident > 0 && size > float64(a.cfg.MaxResident) || len(ids) > a.cfg.MaxLoaded {
+	if a.cfg.MaxResident > 0 && size > float64(a.cfg.MaxResident) {
 		keep := []string{homeID}
 		if target := moduleUnit(st, module); target != "" && target != homeID {
 			keep = append(keep, target)
@@ -351,14 +379,12 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 }
 
 // other loads another module of the head for a cross-module answer. A module that cannot be
-// loaded (over the load limit, or every waiting place for a load taken) is left out of the
-// answer and named in incomplete, rather than failing it: only the deadline is returned.
+// loaded (over the load limit) is left out of the answer and named in incomplete, rather than
+// failing it. The deadline, or every waiting place for a load taken, is returned: the answer
+// is then timeout, and a retry finds the loads done.
 func (a *API) other(ctx context.Context, dir string, st Status, id string) (*Head, error) {
 	h, err := a.group(ctx, dir, st, id)
 	if err != nil {
-		if errors.Is(err, errBusy) {
-			return nil, nil
-		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return nil, err
 		}

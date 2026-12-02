@@ -218,33 +218,12 @@ func TestASearchOverTheResidentBudgetIsCutToTheAskingAndDefiningModules(t *testi
 	}
 }
 
-func TestABusyLoadSlotLeavesAModuleOutRatherThanTheAnswer(t *testing.T) {
+func TestAStandardLibraryDefinitionAskedByPositionIsComplete(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	modularHead(t, api, store)
-	query(t, api, "definition", `"path":"a/f.go","line":1,"column":6`) // module a is loaded
-	// Two loads of other heads hold every pending place.
-	release := make(chan struct{})
-	defer close(release)
-	load := api.loader
-	api.mu.Lock()
-	api.loader = func(ctx context.Context, dir string, st Status) (*Head, error) {
-		if st.SHA != sha1 {
-			<-release
-		}
-		return load(ctx, dir, st)
-	}
-	api.mu.Unlock()
-	for _, c := range "cd" {
-		sha := strings.Repeat(string(c), 40)
-		os.MkdirAll(store.HeadDir(repoName, sha), 0o750)
-		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady})
-		short, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
-		api.head(short, repoName, sha)
-		cancel()
-	}
-	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
-	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
+	out := query(t, api, "definition", `"path":"b/main.go","line":4,"column":6`)
+	if out["status"] != StatusOK || out["symbol"] != symStd || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}
 }
@@ -259,6 +238,15 @@ func TestASymbolOfAModuleNoGoModNamesIsAnsweredFromOneModule(t *testing.T) {
 	}
 	out = query(t, api, "definition", `"symbol":"`+symStd+`"`)
 	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	// A dependency both modules require: the first is asked, and the other, which may mention
+	// it where the first does not, is named as not searched.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires = []string{"gopkg.in/yaml.v3"}
+	store.WriteStatus(st)
+	out = query(t, api, "definition", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:b"]` {
 		t.Fatalf("%v", out)
 	}
 }
@@ -286,6 +274,16 @@ func TestGoModFileIsBounded(t *testing.T) {
 	many.WriteString(")\n")
 	if _, r := goModFile(write(many.String())); strings.Join(r, ",") != "*" {
 		t.Fatalf("many requires: %d", len(r))
+	}
+	// A replaced module is a dependency too: before Go 1.17 a go.mod need not require a module
+	// it reaches only through another.
+	if _, r := goModFile(write("module m\nrequire example.com/b v1\nreplace example.com/a => ../a\nreplace (\n\texample.com/b => ../b\n\texample.com/c v1 => ../c\n)\n")); strings.Join(r, ",") != "example.com/b,example.com/a,example.com/c" {
+		t.Fatalf("replace: %v", r)
+	}
+	// "require(" with no space opens a block too, as Go's own go.mod lexer has it.
+	if m, r := goModFile(write("module m\nrequire(\n\texample.com/a v1\n)\nreplace(\n\texample.com/a => ../a\n)\n")); m != "m" ||
+		strings.Join(r, ",") != "example.com/a" {
+		t.Fatalf("require(: %q %v", m, r)
 	}
 	if m, r := goModFile(write("module m\n" + strings.Repeat("// padding\n", 30000))); m != "" || r != nil {
 		t.Fatalf("oversized go.mod read: %q %v", m, r)

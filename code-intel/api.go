@@ -382,7 +382,7 @@ func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Hea
 		// finishes. Waiting entries hold no memory and evict nothing.
 		if a.pending() >= maxPending {
 			a.mu.Unlock()
-			return nil, errBusy
+			return nil, context.DeadlineExceeded
 		}
 		l = &loading{done: make(chan struct{})}
 		a.loaded[key] = l
@@ -435,10 +435,6 @@ func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Hea
 
 // maxPending bounds the heads waiting for or running a load.
 const maxPending = 2
-
-// errBusy turns a new load away while maxPending are waiting or running. It is a deadline
-// error, so a query that needs the load answers timeout.
-var errBusy = fmt.Errorf("%w: every waiting place for a load is taken", context.DeadlineExceeded)
 
 // pending counts entries whose load has not finished. Called with mu held.
 func (a *API) pending() int {
