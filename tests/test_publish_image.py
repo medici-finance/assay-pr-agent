@@ -356,10 +356,6 @@ class WorkflowTests(unittest.TestCase):
             self.assertRegex(archive, r"\s%s\s" % re.escape(path))
 
 
-if __name__ == "__main__":
-    unittest.main()
-
-
 class CheckOnlyTests(unittest.TestCase):
     def test_check_only_builds_and_runs_the_suite_and_pushes_nothing(self):
         calls = []
@@ -377,3 +373,7 @@ class CheckOnlyTests(unittest.TestCase):
         calls = []
         self.assertEqual(publish("pull_request", "7/merge", calls), [])
         self.assertEqual([c for c in calls if c.startswith("build ")], [])
+
+
+if __name__ == "__main__":
+    unittest.main()
