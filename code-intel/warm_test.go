@@ -295,20 +295,83 @@ func TestTheWorkerDropsAWarmHeadWhenTheVolumeIsLow(t *testing.T) {
 	}
 }
 
+// The head the worker is running keeps its entry: a newer warm head of the repository does not
+// replace it, and a review needing room does not take it, so a review asking for the running head
+// can always promote it.
+func TestTheRunningHeadKeepsItsEntry(t *testing.T) {
+	store := testStore(t)
+	running := strings.Repeat("a", 40)
+	store.EnqueueWarm(repoName, running, 4, 1, time.Now())
+	store.WriteStatus(Status{Repo: repoName, SHA: running, State: StateRunning, Updated: time.Now()})
+	for _, sha := range []string{"b", "c", "d"} {
+		enqueue := store.Enqueue
+		if sha == "b" {
+			enqueue = store.EnqueueWarm // a newer warm head: it must not replace the running one
+		}
+		if err := enqueue(repoName, strings.Repeat(sha, 40), 4, 1, time.Now()); err != nil {
+			t.Fatalf("%s: %v", sha, err)
+		}
+	}
+	// A full queue: a review takes the newer warm head's place, not the running one's.
+	if err := store.Enqueue(repoName, strings.Repeat("e", 40), 4, 1, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Promote(repoName, running); err != nil {
+		t.Fatal(err)
+	}
+	if _, promoted := store.ReviewWaiting(store.queuePath(repoName, running)); !promoted {
+		t.Fatal("the running head's entry was replaced or taken, so promotion found nothing")
+	}
+	// No room left but the running head's: a review is refused, not given it.
+	if err := store.Enqueue(repoName, strings.Repeat("f", 40), 4, 1, time.Now()); !errors.Is(err, errQueueFull) &&
+		!errors.Is(err, errRepoQueueFull) {
+		t.Fatalf("%v", err)
+	}
+}
+
+// A replacement warm entry is written before the one it supersedes goes: a failed write keeps it.
+func TestAFailedReplacementKeepsTheOlderWarmEntry(t *testing.T) {
+	store := testStore(t)
+	old := strings.Repeat("a", 40)
+	store.EnqueueWarm(repoName, old, 8, 1, time.Now())
+	writeEntry = func(string, []byte) error { return errors.New("no inode left") }
+	defer func() { writeEntry = writeAtomic }()
+	if err := store.EnqueueWarm(repoName, strings.Repeat("b", 40), 8, 1, time.Now()); err == nil {
+		t.Fatal("the failed write was not reported")
+	}
+	if _, err := os.Stat(store.queuePath(repoName, old)); err != nil {
+		t.Fatalf("the older warm entry went with the failed replacement: %v", err)
+	}
+}
+
 // A yielded warm run whose entry a review took the place of is queued again behind the reviews,
-// unless a newer warm head of the repository supersedes it.
+// unless a newer warm head of the repository supersedes it or the queue has no room for it.
 func TestAYieldedRunWhoseEntryWasDisplacedRunsLater(t *testing.T) {
 	store := testStore(t)
 	req := Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}
 	path := store.queuePath(repoName, sha1)
-	store.Restore(req, path)
+	store.Restore(req, path, 8)
 	if e := store.entries(); len(e) != 1 || !e[0].req.Warm || e[0].req.SHA != sha1 {
 		t.Fatalf("%+v", e)
 	}
 	os.Remove(path)
 	store.EnqueueWarm(repoName, strings.Repeat("b", 40), 8, 1, time.Now())
-	store.Restore(req, path)
+	store.Restore(req, path, 8)
 	if e := store.entries(); len(e) != 1 || e[0].req.SHA == sha1 {
 		t.Fatalf("a superseded head came back: %+v", e)
+	}
+}
+
+// Restore never fills the queue past its limit: the warm head is dropped instead.
+func TestRestoreRespectsTheQueueLimit(t *testing.T) {
+	store := testStore(t)
+	for _, sha := range []string{"b", "c"} {
+		if err := store.Enqueue("other", strings.Repeat(sha, 40), 2, 1, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Restore(Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}, store.queuePath(repoName, sha1), 2)
+	if e := store.entries(); len(e) != 2 {
+		t.Fatalf("the queue holds %d entries past its limit of 2", len(e))
 	}
 }

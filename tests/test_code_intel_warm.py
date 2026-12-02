@@ -43,6 +43,9 @@ class WarmRequestTests(unittest.TestCase):
                 self.assertIsNone(warm.settings())
         with patch.dict(os.environ, {warm.URL: "http://code-intel:8080/", warm.TOKEN: "/t"}, clear=True):
             self.assertEqual(warm.settings(), ("http://code-intel:8080", Path("/t")))
+        with patch.dict(os.environ, {warm.URL: "http://[::1/", warm.TOKEN: "/t"}, clear=True), \
+                self.assertLogs("cursor_pr.code_intel_warm", "WARNING"):
+            self.assertIsNone(warm.settings())  # malformed: warming off, never an exception
 
     def test_a_warm_request_names_the_repository_and_carries_the_token(self):
         response = httpx.Response(202, json={"state": "queued"}, request=httpx.Request("POST", "http://x"))

@@ -40,8 +40,13 @@ def settings():
     url, token = os.environ.get(URL, "").strip(), os.environ.get(TOKEN, "").strip()
     if not url or not token:
         return None
-    parts = urlsplit(url)
-    if parts.scheme not in ("http", "https") or not parts.netloc or parts.query or parts.fragment:
+    try:
+        parts = urlsplit(url)
+        valid = parts.scheme in ("http", "https") and parts.netloc and not parts.query and not parts.fragment
+        parts.port  # an out-of-range or non-numeric port raises here
+    except ValueError:
+        valid = False
+    if not valid:
         log.warning("Code-intel warming is off: %s must be an http(s) base URL", URL)
         return None
     return url.rstrip("/"), Path(token)

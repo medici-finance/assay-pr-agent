@@ -331,16 +331,35 @@ func (s *Store) entries() []queueEntry {
 	return out
 }
 
+// writeEntry writes a queue entry; tests replace it.
+var writeEntry = writeAtomic
+
+// running reports the head of a queue entry the worker is indexing: its entry is never superseded
+// or taken for room, so a review asking for that head can always promote it.
+func (s *Store) running(e queueEntry) bool {
+	st, err := s.Status(e.req.Repo, e.req.SHA)
+	return err == nil && st.State == StateRunning
+}
+
 // Restore puts back the entry of a yielded warm run that a review took the place of meanwhile,
-// so the head runs after the reviews. A newer warm entry for the repository supersedes it.
-func (s *Store) Restore(req Request, path string) {
+// so the head runs after the reviews. A newer warm entry for the repository supersedes it, and a
+// queue of limit entries, or with its warm half taken, drops it: warming is best-effort.
+func (s *Store) Restore(req Request, path string, limit int) {
 	if _, err := os.Stat(path); err == nil {
 		return
 	}
-	for _, e := range s.entries() {
+	entries := s.entries()
+	warm := 0
+	for _, e := range entries {
 		if e.req.Warm && e.req.Repo == req.Repo {
 			return
 		}
+		if e.req.Warm {
+			warm++
+		}
+	}
+	if len(entries) >= limit || warm >= max(1, limit/2) {
+		return
 	}
 	b, _ := json.Marshal(req)
 	writeAtomic(path, b)
@@ -374,7 +393,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 	var superseded []string
 	if warm {
 		for _, e := range s.entries() {
-			if e.req.Warm && e.req.Repo == repo && e.path != path {
+			if e.req.Warm && e.req.Repo == repo && e.path != path && !s.running(e) {
 				superseded = append(superseded, e.path)
 			}
 		}
@@ -395,7 +414,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 		// the oldest of any.
 		var oldest *queueEntry
 		for _, e := range s.entries() {
-			if e.req.Warm && (mine < share || e.req.Repo == repo) &&
+			if e.req.Warm && (mine < share || e.req.Repo == repo) && !s.running(e) &&
 				(oldest == nil || e.req.Requested.Before(oldest.req.Requested)) {
 				oldest = &e
 			}
@@ -425,12 +444,16 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 		if warmWaiting >= max(1, limit/2) {
 			return errQueueFull
 		}
-		for _, old := range superseded {
-			os.Remove(old)
-		}
 	}
 	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC(), Warm: warm})
-	return writeAtomic(path, b)
+	// The replacement first: a failed write keeps the entry it would have superseded.
+	if err := writeEntry(path, b); err != nil {
+		return err
+	}
+	for _, old := range superseded {
+		os.Remove(old)
+	}
+	return nil
 }
 
 // Next returns the oldest waiting request and its queue file.

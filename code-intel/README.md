@@ -189,8 +189,10 @@ warm request never stands in a review's way:
 - a warm run gives the worker up to a review-time request: within one poll (2 s) the run is
   stopped, then its indexer killed and its job directory removed, which can take some seconds
   more. It goes back to the queue, not counted as an attempt, the indexes it had published are
-  removed, and it starts again after the review;
-- it replaces the repository's older warm entry, whose head the new one supersedes;
+  removed, and it starts again after the review (dropped instead if the queue has filled);
+- it replaces the repository's older warm entry, whose head the new one supersedes, once the new
+  entry is written. The entry of the head being indexed is never replaced or dropped, so a review
+  asking for that head always moves it ahead;
 - it never queues a failed head again, so it spends none of a head's three attempts;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot
   be read), and the worker drops a warm head instead of running it when the volume has filled
@@ -211,7 +213,7 @@ unreachable request is logged and dropped, never retried on the spot.
   project's synced head. It catches what the sync missed: a full warm queue, a restart, a new
   indexer image (whose toolset has no index for the head yet).
 
-Both read `REVIEW_CODE_INTEL_URL` (the service's base URL) and `REVIEW_CODE_INTEL_TOKEN` (the path
+Both read `REVIEW_CODE_INTEL_URL` (the service's base URL; a malformed one turns warming off) and `REVIEW_CODE_INTEL_TOKEN` (the path
 of a projected token for the service's audience). A repository is named as `repos.json` lists it,
 the host and path of its URL (`github.com/o/r`), so list each managed project under that name.
 
