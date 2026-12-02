@@ -1089,6 +1089,23 @@ class RevisionThreeFinalTests(TriageCase):
         self.assertIsNone(report["paths"][0]["in_history"])
 
 
+class BranchCheckTimeoutTests(TriageCase):
+    def test_a_slow_branch_check_leaves_the_branch_unknown(self):
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git(self.repo, "checkout", "-q", "--detach")
+        real = triage.Git.run
+
+        def run(self, *args, **options):
+            if args[0] == "merge-base" and "refs/remotes/origin/HEAD" in args:
+                raise triage.CallTimeout("git merge-base timed out")
+            return real(self, *args, **options)
+
+        with patch.object(triage.Git, "run", run):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertIsNone(report["branch"])
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),

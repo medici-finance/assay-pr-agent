@@ -220,15 +220,20 @@ class Git:
             code, name = self.run("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
             name = name.strip().removeprefix(b"refs/remotes/origin/")
             # Detached: the name holds only if origin/HEAD contains this commit, not for a feature or bisect commit.
-            if code == 0 and self.run("merge-base", "--is-ancestor", self.head, "refs/remotes/origin/HEAD",
-                                      ok=(0, 1, 128))[0]:
-                code = 1
+            if code == 0:
+                try:
+                    contained = self.run("merge-base", "--is-ancestor", self.head, "refs/remotes/origin/HEAD",
+                                         ok=(0, 1, 128))[0] == 0
+                except CallTimeout:
+                    contained = False  # Not known in time: the branch is unknown, the run goes on.
+                if not contained:
+                    code = 1
         self.branch = clean(name.decode("utf-8", "replace").strip(), 200) if code == 0 else None
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
         output, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%s%x1f%b",
                                               self.head)
-        # Parsed record by record from the bytes, each field decoded on its own after the cut, so memory stays near
-        # the bytes read.
+        # Parsed record by record from the bytes, each field decoded on its own after the cut. Memory stays within a
+        # few times the bytes read (a non-ASCII character makes Python store a string at up to 4 bytes per character).
         entries = output.split(b"\0")
         del output
         if self.log_capped:
@@ -261,8 +266,9 @@ class Git:
         if self.history_capped:
             names.pop()
         self.touched, self.touched_dirs = set(), set()
-        for name in names:
-            name = name.strip(b"\n").decode("utf-8", "replace")
+        names.reverse()
+        while names:  # Each name's bytes are freed as soon as it is decoded.
+            name = names.pop().strip(b"\n").decode("utf-8", "replace")
             if not name or name in self.touched:
                 continue
             if len(self.touched) + len(self.touched_dirs) >= MAX_TOUCHED:
