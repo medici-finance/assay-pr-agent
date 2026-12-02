@@ -32,6 +32,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -119,8 +120,9 @@ func (s *Store) TipSeq(repo string) int64 {
 
 // tipIntentsDir holds the warm requests that named a head that already had a state (indexed,
 // queued or running): the API adds one there, the worker records it as the tip once the head is
-// indexed (ApplyTipIntents). So the API never rewrites a queue entry, which the worker in the
-// other container may be rewriting or removing at the same moment.
+// indexed (ApplyTipIntents). So the API never rewrites a queue entry to carry a tip, which the
+// worker in the other container may be rewriting or removing at the same moment. (A review's
+// promotion of a warm entry is the one rewrite left, and keeps the entry's tip.)
 func (s *Store) tipIntentsDir() string { return filepath.Join(s.root, "tip-intents") }
 
 // tipIntentMaxAge is how long an intent waits for its head to be indexed: one for a head that
@@ -185,6 +187,14 @@ func (s *Store) ApplyTipIntents(now time.Time) {
 	if err != nil {
 		return
 	}
+	// Failures logged for notes gone since (applied, replaced or expired) are forgotten.
+	s.tipMu.Lock()
+	for p := range s.tipLogged {
+		if !slices.Contains(paths, p) {
+			delete(s.tipLogged, p)
+		}
+	}
+	s.tipMu.Unlock()
 	for _, p := range paths {
 		info, err := os.Stat(p)
 		if err != nil {

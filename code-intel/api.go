@@ -257,7 +257,7 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 	}
 	// A warm request names its repository's default-branch head. For a repository code-intel
 	// fetches, eviction keeps that head's index as a checkout's ref tip would be kept. The API
-	// never writes the tip, nor rewrites a queue entry: a new queue entry for the head carries
+	// never writes the tip, nor puts one into an existing queue entry: a new queue entry for the head carries
 	// this request's sequence number, and the worker records the tip once the head is indexed.
 	// A head that already has a state (indexed, queued or running, for a review or warm) gets a
 	// record of the request's number of its own instead (NoteTip), which the worker applies once

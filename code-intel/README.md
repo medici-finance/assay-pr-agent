@@ -128,12 +128,14 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   reserve, or leaves it there, other clones make room first: those of no repository `repos.json`
   still names (a repository dropped from it, or one whose remote changed), oldest first, then
   other repositories' clones, least recently used first. A clone is never removed while its
-  repository's fetch runs or a snapshot is being streamed from it, and none once the volume's
-  free space cannot be read. While another request's reclaim is running, a request does not wait
+  repository's fetch runs or a snapshot is being streamed from it, and no other clone once the
+  volume's free space cannot be read. While another request's reclaim is running, a request does not wait
   for it: it is answered as a full volume, uncharged, and keeps its clone. If the reclaim is not
   enough, or the fetch was killed for eating into the reserve (then every clone of no configured
   repository goes, and the least recently used idle clone of one other repository, so a retry
-  usually has more room, though not when another reclaim was running at the kill), that
+  usually has more room, though not when another reclaim was running at the kill, and only for
+  the first two kills in a row of that repository, so one that never fits the volume does not
+  empty it of every other clone), that
   repository's own clone is removed whole (removing needs no free space) and the
   head is answered as a full volume, uncharged; the next request clones again. So the volume
   does not stay full: the cost, once it is near the reserve, is a repository cloned again from
@@ -256,7 +258,7 @@ Eviction fails closed. These heads are always kept:
   only by one with a higher number, so runs that end out of order cannot move it back. A warm
   request for a head that is already indexed, queued or running (for a review or an older warm
   request) is noted under `tip-intents/` with its own number instead, for the worker to record
-  once the head is indexed; the api never rewrites a queue entry. A note waits while its head is
+  once the head is indexed; the api never rewrites a queue entry to carry a tip. A note waits while its head is
   queued or running; one older than a day whose head is neither is dropped.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
