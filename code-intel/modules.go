@@ -203,10 +203,12 @@ func groupName(id string) string {
 func short(sha string) string { return sha[:min(12, len(sha))] }
 
 // stdlibModule is the module scip-go names the standard library with. Every module may refer
-// to it and none defines it, so a query on it is answered from the asking module rather than
-// loading them all: references, and any query by symbol, list the other modules as not
-// searched (a definition the asking module knows lists none when no module's path is unknown);
-// a definition by position lists the modules whose path is unknown.
+// to it and none defines it, so a query on its symbols is answered from the asking module
+// rather than loading them all: references, and any query by symbol, list the other modules as
+// not searched (a definition the asking module knows lists none when no module's path is
+// unknown); a definition by position lists the modules whose path is unknown. A module of the
+// head that declares its path names its own symbols with the commit: those are not the
+// standard library's.
 const stdlibModule = "github.com/golang/go/src"
 
 // goModuleOf is the module of a scip-go symbol ("scip-go gomod <module> <version> ..."), or "".
@@ -265,8 +267,8 @@ func moduleUnit(st Status, module string) string {
 // go.mod could not be read, or another module declares the same path): it may be the symbol's
 // module. A module whose path is unknown but whose requires were read lists every dependency
 // it imports from, as any other module does; one from a status written before RequiresAny was
-// recorded is searched whatever it lists, as it was then. named is false when no go.mod names the module
-// (the standard library, or a module that only modules metadata cannot rule out may require):
+// recorded is searched whatever it lists, as it was then. named is false when no go.mod names
+// the module (the standard library, or a module that only modules metadata cannot rule out may require):
 // any module may then refer to it, and for references, or a query by symbol, the caller lists
 // those not in ids as not searched.
 func searchSet(st Status, module, home string, inRepo bool) (ids []string, named bool) {
@@ -287,18 +289,12 @@ func searchSet(st Status, module, home string, inRepo bool) (ids []string, named
 		}
 		if names {
 			ids = append(ids, run.Language)
-		} else if mayRefer(run, inRepo, unowned) {
+		} else if run.RequiresAny != nil && *run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
+			run.Module == "" && (unowned || len(run.Requires) == 0 || run.RequiresAny == nil) {
 			possible = append(possible, run.Language)
 		}
 	}
 	return append(ids, possible...), named
-}
-
-// mayRefer reports whether metadata leaves open that a module whose go.mod does not name a
-// module refers to it: see searchSet.
-func mayRefer(run IndexerRun, inRepo, unowned bool) bool {
-	return run.RequiresAny != nil && *run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
-		run.Module == "" && (unowned || len(run.Requires) == 0 || run.RequiresAny == nil)
 }
 
 // homeGroup is the group a query starts from: the Go module holding its file or naming its
@@ -317,18 +313,28 @@ func homeGroup(st Status, p Position) string {
 	if id := moduleUnit(st, module); id != "" {
 		return id
 	}
-	// A module that requires it, else one whose metadata cannot rule it out.
-	if ids, _ := searchSet(st, module, "", inRepository(st, p.Symbol)); len(ids) > 0 && module != stdlibModule {
-		return ids[0]
-	}
-	// No go.mod names the module (the standard library): any module may refer to it. The
-	// answer comes from the first, and names the others as not searched.
+	// When a go.mod names the module, the first module whose go.mod may: one that names it, is
+	// taken to require anything, or whose path is unknown. Else (the standard library, or a
+	// dependency only an unlisted requirement brings in) any module may refer to it: the first.
+	// Metadata only adds modules to search after this one; it never moves where a query starts.
+	first, firstMay, named := "", "", false
 	for _, run := range st.Indexers {
-		if isGo(run) && run.State == "ok" {
-			return run.Language
+		if !isGo(run) || run.State != "ok" {
+			continue
+		}
+		names := slices.Contains(run.Requires, module)
+		named = named || names
+		if first == "" {
+			first = run.Language
+		}
+		if firstMay == "" && (names || slices.Contains(run.Requires, "*") || run.Module == "") {
+			firstMay = run.Language
 		}
 	}
-	return ""
+	if named {
+		return firstMay
+	}
+	return first
 }
 
 // residentPerIndexByte is how much heap a loaded module keeps per byte of its index, about
@@ -396,14 +402,10 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		return res, home, nil, err
 	}
 	ids, named := searchSet(st, module, homeID, inRepository(st, sym))
-	if module == stdlibModule {
+	if module == stdlibModule && !inRepository(st, sym) {
+		// The standard library's own symbols (a module of the head that declares its path
+		// names its symbols with the commit, and is searched as any other).
 		ids, named = ids[:min(len(ids), 1)], false
-	} else if first, ok := firstRun(st); !named && p.Path == "" && ok && !slices.Contains(ids, first.Language) &&
-		mayUseUnlisted(st, first, module, inRepository(st, sym)) {
-		// Asked by name, and no go.mod names the module: the first module, where such a query
-		// started before searchSet ordered the modules, may use it through a dependency its go.mod
-		// does not list. It is searched after those that may require it.
-		ids = append(ids, first.Language)
 	}
 	var unsearched []string
 	if !named && (kind == "references" || p.Path == "") {
@@ -413,7 +415,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		unsearched = otherModules(st, ids...)
 	}
 	if kind == "definition" {
-		return a.definitionByModule(ctx, dir, st, home, homeID, p, key, sym, module, ids, named, unsearched, limit)
+		return a.definitionByModule(ctx, dir, st, home, homeID, p, key, sym, module, ids, unsearched, limit)
 	}
 	// The defining module is searched right after the asking one.
 	if target := moduleUnit(st, module); target != "" && target != homeID {
@@ -442,7 +444,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 // those in unsearched (modules that may mention a symbol no go.mod names) unless the home
 // module knows the symbol and no module that may define it is left.
 func (a *API) definitionByModule(ctx context.Context, dir string, st Status, home *Head, homeID string, p Position,
-	key, sym, module string, ids []string, named bool, unsearched []string, limit int) (Result, *Head, []string, error) {
+	key, sym, module string, ids, unsearched []string, limit int) (Result, *Head, []string, error) {
 	if len(home.defs[key]) > 0 {
 		res, err := ask(ctx, home, "definition", p, limit)
 		return res, home, nil, err
@@ -492,12 +494,11 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			candidates = append(candidates, run.Language)
 		}
 	}
-	var rest, searched []string
-	othersKnow, candidateSearch := false, false
+	var rest []string
+	othersKnow := false
 	if !inRepository(st, sym) {
 		rest = candidates[1:]
 	} else if len(candidates) > 1 {
-		candidateSearch = true
 		locs, truncated, known, left, err := a.search(ctx, dir, st, home, homeID, candidates, key, true, limit)
 		if err != nil {
 			return Result{}, home, nil, err
@@ -507,11 +508,6 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, left, nil
 		}
 		rest = left
-		for _, id := range candidates[1:] {
-			if !slices.Contains(left, id) {
-				searched = append(searched, id)
-			}
-		}
 		// Searched for a definition, none found: not left out, so not listed.
 		unsearched = slices.DeleteFunc(unsearched, func(id string) bool {
 			return slices.Contains(candidates, id) && !slices.Contains(left, id)
@@ -532,52 +528,8 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		// unknown, as a module that uses a symbol it neither defines nor declares answers.
 		return Result{Status: StatusOK, Symbol: sym}, home, unsearched, nil
 	}
-	if fr, ok := firstRun(st); p.Path == "" && !named && !home.known(key) && ok && fr.Language != homeID &&
-		!slices.Contains(searched, fr.Language) && mayUseUnlisted(st, fr, module, inRepository(st, sym)) {
-		// Asked by name, no go.mod names the module, and the module the query started from does
-		// not know the symbol: the first module, where such a query started before searchSet
-		// ordered the modules, may (through a dependency its go.mod does not list). It is asked
-		// when it is loaded, or, when no module of unknown path was searched, fits beside the home module;
-		// else listed, so it never evicts what this query just searched.
-		first := fr.Language
-		if a.isLoaded(dir, st, first) || !candidateSearch && a.queryEntries() >= 2 &&
-			a.fits(dir, st, first, home.Resident()) {
-			fh, err := a.other(ctx, dir, st, first)
-			if fh == nil && err != nil {
-				return Result{}, home, nil, err
-			}
-			if fh != nil {
-				unsearched = slices.DeleteFunc(unsearched, func(id string) bool { return id == first })
-				if fh.known(key) {
-					res, err := ask(ctx, fh, "definition", p, limit)
-					return res, home, unsearched, err
-				}
-			} else if !slices.Contains(unsearched, first) {
-				unsearched = append(unsearched, first)
-			}
-		} else if !slices.Contains(unsearched, first) {
-			unsearched = append(unsearched, first)
-		}
-	}
 	res, err := ask(ctx, home, "definition", p, limit)
 	return res, home, unsearched, err
-}
-
-// firstRun is the first indexed Go module of the head.
-func firstRun(st Status) (IndexerRun, bool) {
-	for _, run := range st.Indexers {
-		if isGo(run) && run.State == "ok" {
-			return run, true
-		}
-	}
-	return IndexerRun{}, false
-}
-
-// mayUseUnlisted reports whether a module's metadata leaves open that it uses a symbol of a
-// module its go.mod does not name: as searchSet rules, or its status was written before
-// RequiresAny was recorded, when such a query started from it whatever it listed.
-func mayUseUnlisted(st Status, run IndexerRun, module string, inRepo bool) bool {
-	return run.RequiresAny == nil || mayRefer(run, inRepo, inRepo && moduleUnit(st, module) == "")
 }
 
 // search looks a symbol key up in modules ids, the home module (already loaded) among them: its
