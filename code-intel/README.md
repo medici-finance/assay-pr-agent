@@ -282,8 +282,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
   head's other queries (a module loaded before counts at its measured estimate, one never
   loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
-  A module already loaded always fits, by heap and by entries: using it loads and evicts
-  nothing.
+  A module already loaded is always searched, as using it loads and evicts nothing; its heap
+  and its entry still count toward what a later load must fit beside.
   The first that would not fit ends the search, and the rest are listed in
   `incomplete`: otherwise each retry would evict what the last one loaded, and time out;
 - a query by symbol starts from the module that defines it, or else one that requires it (a

@@ -407,7 +407,8 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	// A search takes at most half the cache, so it does not evict what the head's other queries
 	// (its other modules, its other languages) keep loaded. It loads at most half the cache's
 	// entries too (queryEntries): the default (128) leaves 64, the Go modules a head may have,
-	// so that binds only when it is set lower. A module already loaded costs neither.
+	// so that binds only when it is set lower. A module already loaded is always searched; its
+	// heap still counts toward what a later load must fit beside.
 	var used int64
 	loads := 1 // the home module
 	for i, id := range ids {
