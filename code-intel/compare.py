@@ -21,6 +21,7 @@ The code-intel binary runs locally (`code-intel index` / `code-intel query`) wit
 CODE_INTEL_* environment names; no HTTP and no cluster.
 """
 import argparse
+import ast
 import json
 import keyword
 from pathlib import Path
@@ -28,6 +29,7 @@ import re
 import subprocess
 import sys
 import time
+import unicodedata
 from unittest import mock
 
 from cursor_pr import edit_evidence, engine, repo_index, source
@@ -147,22 +149,34 @@ def char_index(path, text, column):
     return len(prefix) if prefix == text[:len(prefix)] else None
 
 
-def is_call(checkout, head, result, name):
-    """Whether the reference is a call of name, inside a function: `name(` at the occurrence's
-    own column, not merely somewhere on its line."""
-    if not name or not result.get("enclosing"):
+def is_call(checkout, head, result):
+    """Whether the reference is a call, inside a function: an identifier then `(` at the
+    occurrence's own column, not merely somewhere on its line. The identifier is not compared
+    with the symbol's name: SCIP reports a call through an alias (`import helper as h`) as a
+    reference to the original."""
+    if not result.get("enclosing"):
         return False
     lines = head_lines(checkout, head, result["path"])
     if not 1 <= result["line"] <= len(lines):
         return False
     text = lines[result["line"] - 1]
     at = char_index(result["path"], text, result.get("column", 0))
-    return at is not None and re.match(re.escape(name) + r"\s*\(", text[at:]) is not None
+    if at is None or not re.match(r"[^\W\d]|\$", text[at:at + 1]):
+        return False
+    # Continued by word characters, $, combining marks (\w leaves out Unicode category M*, which
+    # JavaScript and Java allow) and the zero-width joiners: not each language's full rules.
+    end = at + 1
+    while end < len(text) and (text[end] in "$\u200c\u200d" or re.match(r"\w", text[end])
+                               or unicodedata.category(text[end]).startswith("M")):
+        end += 1
+    return re.match(r"\s*\(", text[end:]) is not None
 
 
-# A function declaration at the start of a line: edit_evidence's rule for callables, and for
-# Java a method header (modifiers and a return type before the name, a body brace after).
-DECLARATION = re.compile(edit_evidence.MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?"
+# A function declaration at the start of a line: the line rule edit_evidence used for callables
+# before it read them with a parser, and for Java a method header (modifiers and a return type
+# before the name, a body brace after).
+MODIFIERS = r"^\s*(?:(?:export|default|async|static|public|private|protected|pub(?:\([^)]{0,40}\))?|unsafe)\s+)*"
+DECLARATION = re.compile(MODIFIERS + r"(?:def|function\*?|func|fn)\s+(?:\([^)]{0,100}\)\s*)?"
                          r"([A-Za-z_]\w{1,80})\s*\(")
 JAVA_METHOD = re.compile(r"^\s*(?:(?:public|protected|private|static|final|abstract|synchronized|native|default)\s+)*"
                          r"(?:<[^>]{1,80}>\s+)?[\w<>\[\],.?]+\s+([A-Za-z_]\w{1,80})\s*\([^;]*$")
@@ -175,6 +189,20 @@ def declared(path, line):
     if path.endswith(".java") and (match := JAVA_METHOD.match(line)) and line.split()[0] not in NOT_A_TYPE:
         return match[1]
     return None
+
+
+def module_function_line(path, lines, name):
+    """Line of the def of the module-level Python function name, with the file parsed by
+    edit_evidence's own parser (a byte-order mark, a lone CR, a file that does not parse): the
+    only kind of function it names in a guard signal, and only when it has one such def apart
+    from typing.overload stubs. None when the file does not parse or has no such def."""
+    parsed = edit_evidence.parse(path, "\n".join(lines))
+    if parsed is None:
+        return None
+    found = [node.lineno for node in parsed.tree.body
+             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name == name
+             and not any(edit_evidence.dotted_tail(d) == "overload" for d in node.decorator_list)]
+    return found[-1] if found else None
 
 
 def function_around(lines, number, path=""):
@@ -209,6 +237,16 @@ def evidence_location(item):
     return (match[1], match[2], int(match[3])) if match else (None, None, None)
 
 
+def ask_scip(ci, status, sha, queries, timing):
+    """SCIP's answers to queries. A head SCIP could not index answers each one not_indexed, so its
+    questions stay in the comparison with the current answer, which may be the only one."""
+    if status["state"] != "ready":
+        return [{"ms": 0, "result": {"status": "not_indexed"}} for _ in queries]
+    load, answers = ci.query(sha, queries)
+    timing["scip_load_ms"] = load["load_ms"]
+    return answers
+
+
 def compare_merge(args, ci, merge):
     _lines.clear()  # file lines are cached per merge only
     checkout = Path(args.checkout)
@@ -228,7 +266,7 @@ def compare_merge(args, ci, merge):
         timing["repo_index_error"] = str(error)
     timing["repo_index_build_s"] = time.monotonic() - start
     start = time.monotonic()
-    found = edit_evidence.signals(change.files, anchors)
+    found = edit_evidence.signals(change.files, anchors, edit_evidence.Blobs(checkout, change.patch_base, head))
     # The reviewer's answer to each signal on its own: select() with signals() returning just it.
     current = {}
     for signal in found:
@@ -242,9 +280,6 @@ def compare_merge(args, ci, merge):
     timing["scip"] = {"state": status["state"], "wall_s": status["wall_seconds"],
                       "indexers": [{k: r.get(k) for k in ("language", "state", "seconds", "bytes", "documents", "peak_rss")}
                                    for r in status.get("indexers", [])]}
-    if status["state"] != "ready":
-        return [], timing
-
     questions, queries = [], []
 
     def ask(question, *qs):
@@ -272,12 +307,16 @@ def compare_merge(args, ci, merge):
                                    "scip": {"status": "not_asked", "locations": []},
                                    "current": [evidence_location(i)[1:] for i in current[signal]]}, 0))
         elif kind == "guard":
-            line = int(hint.split(":")[0])
-            # The current answer is recorded now, whatever SCIP answers: a guard SCIP cannot
-            # place still counts when the current evidence shows a caller.
-            ask({"type": "signal", "kind": "guard", "path": path, "line": line, "term": term,
-                 "current": [evidence_location(i)[1:] for i in current[signal]]},
-                {"kind": "enclosing", "path": path, "line": line})
+            # The signal names the function that lost a guard: SCIP is asked at its declaration
+            # in the head. The current answer is recorded now, whatever SCIP answers: a guard SCIP
+            # cannot place still counts when the current evidence shows a caller.
+            question = {"type": "signal", "kind": "guard", "path": path, "term": term,
+                        "current": [evidence_location(i)[1:] for i in current[signal]]}
+            line = module_function_line(path, head_lines(checkout, head, path), term)
+            if line:
+                ask({**question, "line": line}, {"kind": "enclosing", "path": path, "line": line})
+            else:
+                questions.append(({**question, "scip_enclosing": {"status": "not_asked"}}, 0))
         else:
             questions.append(({"type": "signal", "kind": kind, "path": path, "term": term,
                                "evidence": current[signal]}, 0))
@@ -326,16 +365,15 @@ def compare_merge(args, ci, merge):
                                        "ms": (time.monotonic() - start) * 1000}
             ask(question, *({"kind": "enclosing", "path": f.path, "line": number} for number in added))
 
-    load, answers = ci.query(head, queries)
-    timing["scip_load_ms"] = load["load_ms"]
+    answers = ask_scip(ci, status, head, queries, timing)
     rows, at = [], 0
     followups = []
     for question, count in questions:
         answer = answers[at:at + count]
         at += count
         question["merge"], question["head"] = merge, head
-        if question["type"] == "signal" and question["kind"] == "import" and "scip" in question:
-            pass  # not asked: already complete
+        if "scip" in question or "scip_enclosing" in question:
+            pass  # not asked (an import no added line names, a guard SCIP cannot place): complete
         elif question["type"] == "signal" and question["kind"] == "import":
             res = answer[0]["result"]
             question["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),
@@ -370,9 +408,9 @@ def compare_merge(args, ci, merge):
             res = answer["result"]
             name = symbol_name(symbol)
             # References include imports and uses that are not calls (a function passed as a
-            # value); only those that read as a call of the name count as callers.
+            # value); only those that read as a call count as callers.
             calls = reference_rows({"results": [r for r in res.get("results") or []
-                                                 if is_call(checkout, head, r, name)]})
+                                                 if is_call(checkout, head, r)]})
             question["scip"] = {"status": res["status"], "symbol": symbol, "references": reference_rows(res),
                                 "calls": calls, "truncated": res.get("truncated", False), "ms": answer["ms"]}
             # The reviewer's own term stays in "term"; SCIP's name for the function is apart.
@@ -396,8 +434,6 @@ def compare_calls(args, ci, sha, count):
     timing["scip"] = {"state": status["state"], "wall_s": status["wall_seconds"],
                       "indexers": [{k: r.get(k) for k in ("language", "state", "seconds", "bytes", "documents", "peak_rss")}
                                    for r in status.get("indexers", [])]}
-    if status["state"] != "ready":
-        return [], timing
     # The directories the worker skips (code-intel/indexers.go): anywhere, or only at the top.
     anywhere = {".git", "node_modules", "__pycache__", ".venv", "venv", ".tox", "testdata"}
     at_top = {"dist", "build", "target", "vendor", "third_party"}
@@ -427,8 +463,7 @@ def compare_calls(args, ci, sha, count):
     for path, number, name, col, text in chosen:
         rows.append({"type": "definition", "path": path, "line": number, "term": name, "text": text, "head": sha})
         queries.append({"kind": "definition", "path": path, "line": number, "column": col})
-    load, answers = ci.query(sha, queries)
-    timing["scip_load_ms"] = load["load_ms"]
+    answers = ask_scip(ci, status, sha, queries, timing)
     for row, answer in zip(rows, answers):
         res = answer["result"]
         row["scip"] = {"status": res["status"], "symbol": res.get("symbol"), "external": res.get("external"),

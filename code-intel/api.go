@@ -287,8 +287,9 @@ func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int
 		!head.HasPath(q.Path) && languageOf[path.Ext(q.Path)] != "") {
 		// The head is ready, but no indexer covered this file, its indexer failed, or the
 		// indexer emitted nothing for it (outside tsconfig's include, another GOOS's build
-		// constraint, a file the snapshot skipped): say so rather than "nothing there".
-		return Result{Status: StatusNotIndexed}
+		// constraint, a file the snapshot skipped): say so rather than "nothing there". The
+		// answer goes on through the shared checks below, so it names the failed units.
+		res = Result{Status: StatusNotIndexed}
 	}
 	// Some units failed: references (or a symbol's definition) there are missing, so the
 	// answer says which, rather than passing for complete. All from the status the load used:

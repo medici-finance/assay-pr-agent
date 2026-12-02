@@ -120,9 +120,8 @@ type KubeAuthorizer struct {
 	MaxCached int
 	now       func() time.Time
 
-	mu      sync.Mutex
-	cache   map[[32]byte]cached // allows
-	refused map[[32]byte]cached
+	mu    sync.Mutex
+	cache map[[32]byte]cached // one entry per key: the latest decision written for it
 }
 
 func (a *KubeAuthorizer) clock() time.Time {
@@ -138,13 +137,15 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
 	a.mu.Lock()
-	c, ok := a.cache[key]
-	if !ok {
-		c, ok = a.refused[key]
-	}
-	if ok && a.clock().Before(c.expires) {
-		a.mu.Unlock()
-		return c.decision, c.reason
+	// One entry per key, so an expired decision has nothing behind it to fall through to: past
+	// its expiry the answer comes from a fresh review. Two misses for one key that overlap
+	// write in either order, so the earlier decision can stand for one TTL (#250).
+	if c, ok := a.cache[key]; ok {
+		if a.clock().Before(c.expires) {
+			a.mu.Unlock()
+			return c.decision, c.reason
+		}
+		delete(a.cache, key)
 	}
 	a.mu.Unlock()
 	d, reason, cacheable := a.review(ctx, token, verb, repo)
@@ -154,15 +155,31 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	if d != Unavailable && cacheable && ttl > 0 {
 		a.mu.Lock()
-		// Refusals live in their own map, so a stream of bad tokens cannot flush the allows.
-		m := &a.cache
-		if d != Allowed {
-			m = &a.refused
+		if a.cache == nil {
+			a.cache = map[[32]byte]cached{}
 		}
-		if *m == nil || len(*m) >= a.MaxCached {
-			*m = map[[32]byte]cached{} // simple bound: start over when full
+		store := true
+		if _, ok := a.cache[key]; !ok && len(a.cache) >= a.MaxCached {
+			// Full: expired entries and refusals go first. If live allows still fill the map, an
+			// allow starts over and a refusal is not cached, so a stream of bad tokens cannot
+			// flush the allows.
+			now := a.clock()
+			for k, c := range a.cache {
+				if c.decision != Allowed || !now.Before(c.expires) {
+					delete(a.cache, k)
+				}
+			}
+			if len(a.cache) >= a.MaxCached {
+				if d == Allowed {
+					a.cache = map[[32]byte]cached{}
+				} else {
+					store = false
+				}
+			}
 		}
-		(*m)[key] = cached{d, reason, a.clock().Add(ttl)}
+		if store {
+			a.cache[key] = cached{d, reason, a.clock().Add(ttl)}
+		}
 		a.mu.Unlock()
 	}
 	return d, reason
