@@ -1362,13 +1362,21 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                   "class Send:\n"
                   "    fileno = staticmethod(lambda: write)\n"
                   "    close = staticmethod(lambda: os.close(write))\n"
+                  "real_watch = scanners._watch\n"
+                  "def watch(parent, scratch, group, held=()):\n"
+                  "    real_watch(parent, scratch, group, held)\n"
+                  "    if parent != group:  # The supervisor's, called once its handlers are in place.\n"
+                  "        open(marker + '.ready', 'w').close()\n"
+                  "scanners._watch = watch\n"
                   "limit = time.monotonic() + 3\n"
                   "open(marker + '.limit', 'w').write(repr(limit))\n"
                   "scanners._bounded_child(Send(), time.sleep, (30,), limit, marker + '.scratch', os.getppid())\n")
         process = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
                                     str(marker)], stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait(), process.stderr.close()))
-        # The worker is in its sleep once the scratch directory exists; told to end before the limit.
+        # The supervisor has its handlers once it says so, and the worker is in its sleep once the scratch
+        # directory exists; told to end before the limit.
+        self.assertTrue(eventually(Path(str(marker) + ".ready").exists, 60), "the supervisor never got ready")
         self.assertTrue(eventually(Path(str(marker) + ".scratch").exists, 60), "the worker never started")
         # The monotonic clock is the system's: compared with the child's own limit.
         if time.monotonic() > float(Path(str(marker) + ".limit").read_text()) - 0.5:
@@ -1994,6 +2002,56 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         actual = sum(sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
                      for row in result["findings"] + result["baseline"])
         self.assertGreaterEqual(estimate, actual * 0.8)
+
+    def test_a_refusal_notice_that_blocks_holds_nothing_up(self):
+        # Fails when the notice is written while the lane holds its lock: a stderr that blocks would hold
+        # results() and stop(), and the review, past its deadline.
+        row = dict(rule="PYSEC-1", line=None, message="x" * 400)
+        written, release = threading.Event(), threading.Event()
+
+        class Stuck:
+            def write(self, text):
+                written.set()
+                release.wait(10)
+
+            def flush(self):
+                pass
+
+        self.addCleanup(release.set)
+        with patch.object(scanners, "bounded", return_value={"findings": [row], "profile": "p", "baseline": []}), \
+                patch.object(scanners, "RESULT_BACKLOG", 1000), patch.object(scanners.sys, "stderr", Stuck()):
+            lane = scanners._Lane(time.monotonic() + 30)
+            lane.add(0, (0,))
+            lane.add(1, (1,))
+            self.assertTrue(written.wait(10), "the second result was not refused")
+            free = lane.state.acquire(timeout=2)
+            if free:
+                lane.state.release()
+            release.set()
+            lane.stop()
+        self.assertTrue(free, "the lane held its lock while the notice was written")
+
+    def test_a_result_of_wide_characters_is_counted_at_what_it_costs(self):
+        # Fails when a string is counted by its characters: one character beyond the basic plane makes
+        # every character of the string take four bytes.
+        rows = [dict(rule="R%d" % n, line=n, message="\U0001F600" + "x" * 2000) for n in range(20)]
+        result = scanners._result(json.dumps({"findings": rows, "profile": "p", "baseline": []}).encode())
+        actual = sum(sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
+                     for row in result["findings"])
+        self.assertGreaterEqual(scanners._size(result), actual * 0.8)
+
+    def test_the_removal_helper_keeps_none_of_the_reviewers_output(self):
+        # Fails when the helper keeps the standard descriptors: a supervisor reading the reviewer's
+        # output to its end would wait for the helper, up to 10 s.
+        group = subprocess.Popen(["sleep", "8"], start_new_session=True)
+        self.addCleanup(lambda: (group.poll() is None and group.kill(), group.wait()))
+        script = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "scanners._hand_over(sys.argv[2], int(sys.argv[3]))\n")
+        began = time.monotonic()
+        subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                        str(self.root / "quiet.scratch"), str(group.pid)], capture_output=True, timeout=60)
+        self.assertLess(time.monotonic() - began, 5)
 
     def test_a_single_result_over_the_backlog_is_still_kept(self):
         row = dict(rule="PYSEC-1", line=None, message="x" * 4000)

@@ -425,6 +425,12 @@ def _hand_over(scratch, group, held=()):
             try:
                 os.setsid()
                 os.write(told, b"x")  # Out of the group: a kill of the group cannot reach it now.
+                # Nor the reviewer's output: a supervisor that reads it to its end must not wait for this
+                # helper.
+                with contextlib.suppress(OSError):
+                    null = os.open(os.devnull, os.O_RDWR)
+                    for fd in (0, 1, 2):
+                        os.dup2(null, fd)
                 # Not the result pipe: the reviewer must see it close when the recovery ends, not when
                 # this helper does. Only the named descriptors, which takes no time whatever the limit.
                 for fd in held:
@@ -500,7 +506,11 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         # process. If that fails, or the kill comes before it, this process dies with the group and
         # reaps nothing. So too where the reviewer's group cannot be named (it reads as 0 when its
         # leader is outside this PID namespace): 0 names this process's own group, so the call changes
-        # nothing.
+        # nothing. That is a known limit, not handled: there, ending the group ends this process too, and
+        # the worker and the scanners' orphans go to PID 1, which may not reap them. Likewise, a kill of
+        # the reviewer's whole group that comes after the worker has exited and before this process ends
+        # the group can leave a scanner helper running. Keeping this process out of both groups would
+        # need the reviewer to learn the worker's group, which is more code than it saves.
         with contextlib.suppress(OSError):
             os.setpgid(0, home)
         send.close()
@@ -709,11 +719,12 @@ def bounded(work, args, deadline, ended=None):
 
 
 def _size(result):
-    """What holding a decoded recovery result costs, roughly, in bytes: its row text and ROW_BYTES a row.
-    The rows were checked by _result: their values are strings."""
+    """What holding a decoded recovery result costs, roughly, in bytes: the size of its strings, which take
+    1, 2 or 4 bytes a character by the widest one, and ROW_BYTES a row. The rows were checked by _result:
+    their values are strings."""
     if not isinstance(result, dict):
         return 0
-    return sum(len(row.get("rule", "")) + len(row.get("message", "")) + len(row.get("advisory_summary", "")) + ROW_BYTES
+    return sum(sum(sys.getsizeof(row.get(key, "")) for key in ("rule", "message", "advisory_summary")) + ROW_BYTES
                for rows in (result.get("findings"), result.get("baseline")) if isinstance(rows, list)
                for row in rows if isinstance(row, dict))
 
@@ -781,17 +792,20 @@ class _Lane:
                 result = bounded(recover, args, self.deadline, lambda started=time.monotonic(), args=args: (
                     self.stopped or self._had_its_time(started, args)))
                 size = _size(result)
+                refused = False
                 with self.state:
                     # The results not yet taken are bounded, whatever the number of recoveries: past
                     # RESULT_BACKLOG a result is refused, as one that failed, and its baseline stays
                     # unavailable.
                     if self.held and self.held + size > RESULT_BACKLOG:
-                        print("cursor-review: a scanner recovery result was not kept: too many results waited "
-                              "to be compared", file=sys.stderr)
-                        result, size = None, 0
+                        refused, result, size = True, None, 0
                     self.held += size
                     self.done.append((job, result, size))
                     self.state.notify_all()
+                if refused:
+                    # Written with the lock released: a stderr that blocks holds up no results() or stop().
+                    print("cursor-review: a scanner recovery result was not kept: too many results waited "
+                          "to be compared", file=sys.stderr)
         except Exception as error:
             # A defect, not a recovery that failed: raised in the reviewer's thread by results().
             with self.state:
