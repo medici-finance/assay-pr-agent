@@ -314,12 +314,12 @@ def decide(entries, address, loops=frozenset()):
     if not base_repository:
         raise Undecided("GitHub did not name the repository")
     own = not pull or source.lower() == base_repository or source.split("/")[0].lower() == login.lower()
-    timeline = events(owner, name, number, pull)
-    history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
     if not pull and account_id(author) in loop_ids:
         # No loop dispatches work from what a loop wrote; a pull request it opened still passes, below,
-        # so loops can review and fix it, but never as a trusted author's.
+        # so loops can review and fix it, but never as a trusted author's. Refused before any other read.
         return False, f"{address}: the issue was opened by a loop account {login}; what it wrote is data", node
+    timeline = events(owner, name, number, pull)
+    history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
     # A loop account's edit is not a person's: it counts as an edit by someone off the list.
     if account_id(author) in ids and own and not edited_by_others(node, timeline, admitters, history):
         if account_id(author) in loop_ids:
