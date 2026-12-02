@@ -399,9 +399,10 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	truncated, known := false, false
 	// The modules searched must fit the cache together, by their estimated heap: otherwise each
 	// load evicts one this search already used, and every retry times out reloading them. A
-	// module loaded before counts at its estimated heap; one never loaded, at its index size
-	// times the heap-per-byte the modules already searched show (at least residentPerIndexByte),
-	// so at most the first search can overshoot. The first module that would not fit ends the
+	// module loaded before counts at its estimated heap, remembered past eviction; one never
+	// loaded, at its index size times residentPerIndexByte (another module's heap-per-byte says
+	// little: a small module's is mostly fixed overhead), so a search that loads it may overshoot
+	// once, and later ones use what it measured. The first module that would not fit ends the
 	// search: the answer has what fitted, and names the rest as not searched.
 	// A search takes at most half the cache, so it does not evict what the head's other queries
 	// (its other modules, its other languages) keep loaded.
@@ -417,11 +418,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			n, measured := a.knownResident(dir, st, id)
 			next := float64(n)
 			if !measured {
-				ratio := residentPerIndexByte
-				if usedBytes > 0 {
-					ratio = max(ratio, float64(used)/float64(usedBytes))
-				}
-				next = float64(run.Bytes) * ratio
+				next = float64(run.Bytes) * residentPerIndexByte
 			}
 			if float64(used)+next > budget {
 				unsearched = append(unsearched, ids[i:]...)

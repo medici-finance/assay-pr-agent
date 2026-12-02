@@ -477,3 +477,26 @@ func TestADefinitionNamesOnlyTheModulesThatCouldDefineIt(t *testing.T) {
 		t.Fatalf("%v", out)
 	}
 }
+
+func TestAModuleNeverLoadedIsCostedByItsOwnSizeNotTheAskingModules(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	st, _ := store.Status(repoName, sha1)
+	dir := store.HeadDir(repoName, sha1)
+	ha, _ := api.load(context.Background(), dir, groupStatus(st, "go:a"))
+	// b's index is large as status records it; a, the asking module, is small and dense.
+	st.Indexers[2].Bytes = 10 * ha.Resident()
+	store.WriteStatus(st)
+	b := float64(st.Indexers[2].Bytes)
+	ratioA := float64(ha.Resident()) / float64(st.Indexers[1].Bytes)
+	// Half the cache holds a and b at 1.5 bytes per index byte, not at a's own ratio.
+	api.cfg.MaxResident = 2 * int64(float64(ha.Resident())+b*residentPerIndexByte+1)
+	if float64(ha.Resident())+b*ratioA <= float64(api.cfg.MaxResident)/2 {
+		t.Fatal("fixture: a's ratio must put b over half the cache")
+	}
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+}

@@ -222,13 +222,16 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - `references` searches the defining module and every module whose `go.mod` requires it, and
   merges their answers in path order. The worker records each module's path and the modules
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
-  512 bytes; past that a module is taken to require anything). A symbol of a module no `go.mod` names (the standard library) is
-  searched in the asking module only, and the other modules are listed in `incomplete`;
+  512 bytes; past that a module is taken to require anything). References to a symbol of a
+  module no `go.mod` names (the standard library) search the asking module only, and list the
+  other modules in `incomplete`. Its definition asked by position comes from the asking module
+  alone: no module of the head defines it, unless one whose `go.mod` could not be read does,
+  and those are listed;
 - a `references` search searches the asking module, then the defining one, then the others,
   while together they fit half the cache by their estimated heap, leaving the rest to the
-  head's other queries (a module loaded before counts at
-  its measured estimate, one never loaded at its index size times the heap-per-byte of those
-  already searched). The first that would not fit ends the search, and the rest are listed in
+  head's other queries (a module loaded before counts at its measured estimate, one never
+  loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
+  The first that would not fit ends the search, and the rest are listed in
   `incomplete`: otherwise each retry would evict what the last one loaded, and time out;
 - a query by symbol starts from the module that defines it, or else one that requires it (with
   the others that do in `incomplete`), or else (the standard library) the first module, with
