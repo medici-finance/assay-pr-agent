@@ -20,6 +20,7 @@ from urllib.parse import urlsplit
 
 import httpx
 
+from . import failures
 from .source import ReviewError, git
 
 log = logging.getLogger(__name__)
@@ -29,6 +30,9 @@ TOKEN = "REVIEW_CODE_INTEL_TOKEN"
 SECONDS = 5
 # Heads waiting to be asked for; more are dropped, not queued without bound.
 WAITING = 16
+# A refusal or an outage repeats every sync: it is said once per repository and cause, and again
+# when the cause changes, it lasts, or the repository was accepted in between.
+SAID = failures.Throttle()
 
 
 def settings():
@@ -69,18 +73,24 @@ def request(config, project, sha):
         response = httpx.post(url + "/v1/index", json={"repo": name, "sha": sha, "warm": True},
                               headers={"Authorization": "Bearer " + token}, timeout=SECONDS,
                               follow_redirects=False, trust_env=False)
-    except (OSError, httpx.HTTPError) as err:
-        log.warning("Code-intel warming skipped %s: %s", name, type(err).__name__)
+    except (OSError, ValueError, httpx.HTTPError) as err:
+        if SAID(name, type(err).__name__):
+            log.warning("Code-intel warming skipped %s: %s", name, type(err).__name__)
         return None
     if response.status_code not in (200, 202):
-        # 429: the warm half of the queue is full; the next sync or the nightly run asks again.
-        log.warning("Code-intel warming refused for %s: HTTP %s", name, response.status_code)
+        # 429: the warm half of the queue is full, or the index volume is short of room; 404: the
+        # service does not list the repository. The next sync or the nightly run asks again.
+        if SAID(name, f"HTTP {response.status_code}"):
+            log.warning("Code-intel warming refused for %s: HTTP %s", name, response.status_code)
         return None
     try:
         state = response.json().get("state")
     except (ValueError, AttributeError):
         return None
-    return state if isinstance(state, str) else None
+    if isinstance(state, str):
+        SAID.recovered(name)
+        return state
+    return None
 
 
 class Warmer:

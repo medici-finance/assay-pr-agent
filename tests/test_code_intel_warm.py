@@ -60,6 +60,7 @@ class WarmRequestTests(unittest.TestCase):
         self.assertEqual(warm.repo_name(gitlab), "git.example.com/base/group/proj")
 
     def test_a_refused_or_unreachable_service_is_dropped_without_raising(self):
+        warm.SAID.said.clear()
         refused = httpx.Response(429, json={"error": "full"}, request=httpx.Request("POST", "http://x"))
         for effect in (refused, httpx.ConnectError("down"), httpx.ReadTimeout("slow")):
             with self.subTest(effect=effect), \
@@ -71,6 +72,20 @@ class WarmRequestTests(unittest.TestCase):
         self.token.unlink()
         with patch.object(warm.httpx, "post") as post, self.assertLogs("cursor_pr.code_intel_warm", "WARNING"):
             self.assertIsNone(warm.request(self.config, project(), HEAD))
+        post.assert_not_called()
+
+    def test_a_repeated_refusal_is_said_once(self):
+        warm.SAID.said.clear()
+        refused = httpx.Response(404, json={"error": "unknown"}, request=httpx.Request("POST", "http://x"))
+        with patch.object(warm.httpx, "post", return_value=refused), \
+                self.assertLogs("cursor_pr.code_intel_warm", "WARNING") as said:
+            for _ in range(5):
+                warm.request(self.config, project(), HEAD)
+        self.assertEqual(len(said.output), 1)
+        undecodable = Path(self.token.parent, "binary")
+        undecodable.write_bytes(b"\xff\xfe")
+        with patch.object(warm.httpx, "post") as post, self.assertLogs("cursor_pr.code_intel_warm", "WARNING"):
+            self.assertIsNone(warm.request(("http://x", undecodable), project(), HEAD))
         post.assert_not_called()
 
     def test_head_reads_the_synced_commit(self):
