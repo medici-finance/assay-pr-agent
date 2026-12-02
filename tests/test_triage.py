@@ -162,7 +162,7 @@ class DeliveredTests(TriageCase):
 
 
 class StaleTests(TriageCase):
-    def test_cited_commits_report_how_far_behind_and_off_branch_citations_flag_stale(self):
+    def test_cited_commits_report_how_far_behind_and_whether_they_are_on_the_default_branch(self):
         cited = commit(self.repo, "Cited")
         commit(self.repo, "After one")
         commit(self.repo, "After two")
@@ -176,8 +176,8 @@ class StaleTests(TriageCase):
         rows = {row["commit"]: row for row in report["cited_commits"]}
         self.assertEqual(rows[short], {"commit": short, "resolved": cited, "on_default_branch": True, "behind": 2})
         self.assertFalse(rows[side]["on_default_branch"])
-        self.assertTrue(report["stale"])
-        self.assertTrue(any(side[:12] in line for line in report["evidence"]["stale"]))
+        # A commit off the default branch may be a squash-merged change's own commit: reported, never flagged.
+        self.assertFalse(report["stale"])
 
     def test_a_citation_unknown_to_local_git_is_reported_but_not_flagged(self):
         # It may name another repository's commit, or an ambiguous prefix: unknown is not evidence of staleness.
@@ -198,12 +198,13 @@ class StaleTests(TriageCase):
         git(self.repo, "checkout", "-q", "-b", "side")
         side = commit(self.repo, "Side work")
         git(self.repo, "checkout", "-q", "main")
+        short = side[:next(n for n in range(10, 41) if any(c in "abcdef" for c in side[:n]))]
         for provider, link in (("github", f"{URLS['github']}/commit/{side}"),
-                               ("gitlab", f"{URLS['gitlab']}/-/commit/{side[:10]}")):
+                               ("gitlab", f"{URLS['gitlab']}/-/commit/{short}")):
             with self.subTest(forge=provider):
                 report = triage.report_issue(self.project(provider), 5, FakeForge([issue(5, "Bug", f"See {link}")]))
-                self.assertEqual([row["resolved"] for row in report["cited_commits"]], [side])
-                self.assertTrue(report["stale"])
+                self.assertEqual([(row["resolved"], row["on_default_branch"]) for row in report["cited_commits"]],
+                                 [(side, False)])
 
     def test_paths_removed_since_flag_stale_and_paths_never_present_do_not(self):
         commit(self.repo, "Remove old", **{"src/old.py": None})
@@ -450,13 +451,17 @@ class RoundTwoTests(TriageCase):
         self.assertEqual(report["branch"], "main")
         self.assertTrue(report["delivered"])
 
-    def test_a_detached_checkout_with_no_known_branch_says_the_target_was_not_checked(self):
+    def test_a_detached_checkout_takes_the_most_common_target_of_merged_changes(self):
+        # A managed checkout is git-sync's detached fetch of the remote HEAD: no branch and no origin/HEAD.
         git(self.repo, "checkout", "-q", "--detach")
-        report = triage.report_issue(self.project("github"), 5, FakeForge(
-            [issue(5, "Widget")], [change(9, "Work", "Closes #5")]))
-        self.assertIsNone(report["branch"])
+        changes = [change(9, "Work", "Closes #5"), change(10, "More", base="main"), change(11, "Stacked", base="feature/a"),
+                   change(12, "Stacked", "Closes #6", base="feature/a"), change(13, "Other", base="main")]
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget"), issue(6, "Gadget")], changes))
+        self.assertEqual(report["branch"], "main")
         self.assertTrue(report["delivered"])
-        self.assertIn("the checkout's branch is unknown", report["evidence"]["delivered"][0])
+        self.assertIn("the default branch is taken as the most common target of merged changes", report["incomplete"])
+        report = triage.report_issue(self.project("github"), 6, FakeForge([issue(5, "Widget"), issue(6, "Gadget")], changes))
+        self.assertFalse(report["delivered"])
 
     def test_a_local_merge_commit_delivers_whatever_the_target_branch(self):
         merge = commit(self.repo, merge_message("github", 9))
@@ -473,7 +478,7 @@ class RoundTwoTests(TriageCase):
                 self.assertTrue(report["delivered"])
 
     def test_a_trailer_after_a_long_commit_body_is_still_read(self):
-        merge = commit(self.repo, "Merge branch 'f' into 'main'\n\n" + "x" * 6000 + "\n\nCloses #5\n\n"
+        merge = commit(self.repo, "Merge branch 'f' into 'main'\n\n" + "x" * (triage.COMMIT_BODY + 6000) + "\n\nCloses #5\n\n"
                        "See merge request org/repo!2")
         report = triage.report_issue(self.project("gitlab"), 5, FakeForge(
             [issue(5, "Widget")], [change(2, "Work", base="other")]))
@@ -505,15 +510,18 @@ class RoundTwoTests(TriageCase):
             sweep = triage.sweep(self.project("gitlab"), forge)
         rows = sweep["issues"][0]["mentions"]
         self.assertEqual({row["state"] for row in rows}, {"not shown"})
+        # No note tied to one issue: only the run says its read budget ran out.
         self.assertEqual(sweep["issues"][0]["incomplete"], [])
+        self.assertIn("the issue read budget is spent: some references and closest titles are not shown",
+                      sweep["incomplete"])
 
     def test_a_slow_call_marks_one_issue_and_the_sweep_goes_on(self):
-        forge = FakeForge([issue(n, f"Issue {n}", "`name_x`") for n in range(1, 4)])
+        forge = FakeForge([issue(n, f"Issue {n}", "since commit abc1234") for n in range(1, 4)])
         real = triage.Git.run
 
         def run(self, *args, **options):
-            if args[0] == "grep":
-                raise triage.CallTimeout("git grep timed out")
+            if args[0] == "rev-parse" and "--quiet" in args:
+                raise triage.CallTimeout("git rev-parse timed out")
             return real(self, *args, **options)
 
         with patch.object(triage.Git, "run", run):
@@ -525,10 +533,10 @@ class RoundTwoTests(TriageCase):
         forge = FakeForge([issue(n, f"Issue {n}") for n in range(1, 4)])
         real = triage.facts
 
-        def facts(ctx, target):
+        def facts(ctx, target, **options):
             if target["number"] == 2:
                 raise triage.source.ReviewError("pr-agent-forge issues exited 1")
-            return real(ctx, target)
+            return real(ctx, target, **options)
 
         with patch.object(triage, "facts", side_effect=facts):
             sweep = triage.sweep(self.project("github"), forge)
@@ -563,6 +571,96 @@ class RoundTwoTests(TriageCase):
         self.assertEqual(sorted(path.name for path in state.iterdir()), ["hooks.json"])
 
 
+class RoundThreeTests(TriageCase):
+    def test_a_reverted_closing_commit_or_change_does_not_deliver(self):
+        closing = commit(self.repo, "Fix widget\n\nCloses #5")
+        commit(self.repo, f'Revert "Fix widget"\n\nThis reverts commit {closing}.')
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertFalse(report["delivered"])
+        self.assertEqual(report["commits"][-1]["reverted"], True)
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix", "Closes #5"),
+                                                 change(10, 'Revert "Fix"', "Reverts org/repo#9")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertFalse(report["delivered"])
+        self.assertTrue(report["linked_changes"][0]["reverted"])
+        forge = FakeForge([issue(5, "Widget")], [change(2, "Fix", "Closes #5"),
+                                                 change(3, "Revert", "This reverts merge request !2")])
+        self.assertFalse(triage.report_issue(self.project("gitlab"), 5, forge)["delivered"])
+
+    def test_a_submodule_path_exists(self):
+        sub = Path(self.repo).parent / "sub"
+        sub.mkdir()
+        git(sub, "init", "-q", "-b", "main")
+        commit(sub, "Sub")
+        git(self.repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", str(sub), "vendor/lib")
+        git(self.repo, "commit", "-q", "-m", "Add submodule")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`vendor/lib` and `src/`")]))
+        self.assertEqual([(row["path"], row["exists"]) for row in report["paths"]],
+                         [("vendor/lib", True), ("src", True)])
+        self.assertFalse(report["stale"])
+
+    def test_a_ref_named_like_a_prefix_is_not_the_citation(self):
+        git(self.repo, "checkout", "-q", "-b", "side")
+        side = commit(self.repo, "Side")
+        git(self.repo, "checkout", "-q", "main")
+        git(self.repo, "tag", "cafe123", side)
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "since commit cafe123")]))
+        self.assertEqual(report["cited_commits"][0]["resolved"], None)
+
+    def test_git_never_fetches_from_the_remote(self):
+        env = Path(self.repo).parent
+        commit(self.repo, "Content", **{"src/more.py": "def far_name():\n    pass\n"})
+        clone = env / "partial"
+        git(self.repo, "config", "uploadpack.allowfilter", "true")
+        subprocess.run(["git", "-c", "protocol.file.allow=always", "clone", "-q", "--filter=blob:none", "--no-checkout",
+                        f"file://{self.repo}", str(clone)], check=True, capture_output=True, env={**os.environ, **GIT_ENV})
+        self.assertEqual(git(clone, "config", "remote.origin.partialclonefilter"), "blob:none")
+        before = git(clone, "count-objects", "-v")
+        project = Project("github", URLS["github"], "org/repo", clone, frozenset({1}))
+        report = triage.report_issue(project, 5, FakeForge([issue(5, "Bug", "`far_name` in `src/more.py`")]))
+        self.assertEqual(git(clone, "count-objects", "-v"), before)
+        self.assertEqual(report["identifiers"], [{"name": "far_name", "exists": None}])
+
+    def test_a_link_to_another_repository_inside_html_is_not_a_reference(self):
+        commit(self.repo, 'Bump lib\n\n<a href="https://github.com/up/lib/issues/5">#5</a>')
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertEqual(report["commits"], [])
+
+    def test_several_commits_after_one_keyword_are_all_cited(self):
+        one = commit(self.repo, "One")
+        two = commit(self.repo, "Two")
+        short = lambda sha: sha[:next(n for n in range(10, 41) if any(c in "abcdef" for c in sha[:n]))]
+        body = f"See commits {short(one)}, {short(two)}. Pinned actions/checkout@{'a' * 40}."
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", body)]))
+        self.assertEqual([row["resolved"] for row in report["cited_commits"]], [one, two])
+
+    def test_on_github_a_failed_target_read_falls_back_to_the_listing(self):
+        class Failing(FakeForge):
+            def issues(self, numbers):
+                raise triage.CallTimeout("the forge read issues timed out")
+        report = triage.report_issue(self.project("github"), 5, Failing([issue(5, "Widget", "`src/app.py`")]))
+        self.assertEqual((report["number"], report["paths"][0]["exists"]), (5, True))
+
+    def test_a_sweep_does_not_grep_for_identifiers(self):
+        forge = FakeForge([issue(5, "Widget", "`present_name`")])
+        sweep = triage.sweep(self.project("github"), forge)
+        self.assertEqual(sweep["issues"][0]["identifiers"], [])
+
+    def test_credentials_are_prepared_for_the_addressed_project_only(self):
+        other = Project("github", "https://github.com/org/other", "org/other", self.repo, frozenset({1}))
+        projects = {"github/github.com/org/repo": self.project("github"), "github/github.com/org/other": other}
+        seen = []
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": "[]"}), \
+                patch.object(triage, "load_config", return_value=projects), \
+                patch.object(triage, "apply_saved_setup"), \
+                patch.object(triage, "forge_credentials",
+                             side_effect=lambda chosen: seen.append(sorted(chosen)) or contextlib.nullcontext()), \
+                patch.object(triage.source, "run_forge", side_effect=serve(FakeForge([issue(5, "Widget")]))), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(triage.main(["--issue", "org/repo#5"]), 0)
+        self.assertEqual(seen, [["github/github.com/org/repo"]])
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),
@@ -586,11 +684,11 @@ class SweepLimitTests(TriageCase):
         real = triage.facts
         calls = []
 
-        def facts(ctx, target):
+        def facts(ctx, target, **options):
             calls.append(target["number"])
             if len(calls) == 3:
                 raise triage.DeadlineError("the run's time budget is spent")
-            return real(ctx, target)
+            return real(ctx, target, **options)
 
         with patch.object(triage, "facts", side_effect=facts):
             sweep = triage.sweep(self.project("github"), forge)

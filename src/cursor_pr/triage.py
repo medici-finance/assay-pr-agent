@@ -4,6 +4,7 @@ review-triage is advisory and read only: it makes no model call and no forge wri
 assigns anything. Every forge read goes through the pr-agent-forge helper's read operations.
 """
 import argparse
+from collections import Counter
 import difflib
 import json
 import os
@@ -34,6 +35,9 @@ READ_SECONDS = 60
 GIT_SECONDS = 60
 COMMIT_SCAN = 10000
 COMMIT_BODY = 64 << 10
+# The end of a long commit body is kept too, since merge trailers and closing lines come last.
+COMMIT_TAIL = 4 << 10
+MAX_TOUCHED = 500000
 MAX_MENTIONS = 40
 MAX_CITED = 20
 MAX_NAMES = 40
@@ -53,8 +57,9 @@ GITLAB_REF = rf"(?:issues?[ \t]+)?{REF}"
 REF_LIST = rf"({GITLAB_REF}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+|[ \t]+){GITLAB_REF})*+)"
 # A cited commit: a full ID standing alone, a shorter prefix where the text says it is a commit, or a link to one of
 # the project's own commits. A prefix needs a hex letter: a run of digits alone is read as a number.
-FULL_SHA = re.compile(r"(?<![\w#!.:/-])([0-9a-f]{40})(?![\w-])")
-SHORT_SHA = re.compile(r"(?i:\bcommits?\b|\bsha\b)[ \t:]*`?([0-9a-f]{7,40})(?![\w-])|`([0-9a-f]{7,40})`")
+FULL_SHA = re.compile(r"(?<![\w#!.:/@-])([0-9a-f]{40})(?![\w-])")
+SHORT_SHA = re.compile(r"(?i:\bcommits?\b|\bsha\b)[ \t:]*`?([0-9a-f]{7,40}(?:`?(?:[ \t]*,[ \t]*|[ \t]+and[ \t]+)`?"
+                       r"[0-9a-f]{7,40}){0,19}+)(?![\w-])|`([0-9a-f]{7,40})`")
 SPAN = re.compile(r"`([^`\n]{1,200})`")
 PATH = re.compile(r"[\w.@+-]+(?:/[\w.@+-]+)*/?")
 FILE_SUFFIX = re.compile(r"\.(?:py|go|md|js|mjs|ts|tsx|jsx|json|ya?ml|toml|sh|bash|txt|html|css|cfg|ini|lock|sql|rs|rb"
@@ -91,7 +96,7 @@ def remaining(deadline, limit):
     if deadline is None:
         return limit
     left = deadline - time.monotonic()
-    if left <= 0:
+    if left <= 1:  # Too little left to start a call that could finish.
         raise DeadlineError("the run's time budget is spent")
     return min(limit, left)
 
@@ -122,7 +127,10 @@ class Forge:
 
 def git_env():
     # No GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_* or other Git variables from the caller: Git reads only the checkout.
-    return {key: value for key, value in source.child_env().items() if not key.startswith("GIT_")}
+    env = {key: value for key, value in source.child_env().items() if not key.startswith("GIT_")}
+    # Never fetch a missing object of a partial clone, prompt, or take an optional lock: local objects only.
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    return env
 
 
 class Git:
@@ -156,7 +164,7 @@ class Git:
         self.checks += 1
         try:
             value = lookup()
-        except CallTimeout:
+        except TriageError:  # A call past its limit, or an object a partial clone lacks: not checked.
             value = None
         self.cache[key] = value
         return value
@@ -169,23 +177,42 @@ class Git:
             code, name = self.run("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
             name = name.removeprefix(b"origin/")
         self.branch = clean(name.decode("utf-8", "replace").strip(), 200) if code == 0 else None
+        self.branch_inferred = False
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
         output = self.run("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%s%x1f%b", self.head)[1]
         self.commits = []
         for entry in output.decode("utf-8", "replace").split("\0"):
             parts = entry.strip("\n").split("\x1f", 2)
             if len(parts) == 3:
-                self.commits.append((parts[0], parts[1], parts[2][:COMMIT_BODY]))
+                body = parts[2]
+                if len(body) > COMMIT_BODY:
+                    body = body[:COMMIT_BODY - COMMIT_TAIL] + "\n" + body[-COMMIT_TAIL:]
+                self.commits.append((parts[0], parts[1], body))
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
         # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
         listed = self.run("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames", "--name-only", "--format=",
                           self.head)[1]
-        self.touched = {name for name in listed.decode("utf-8", "replace").split("\0") if name.strip("\n")}
-        self.touched = {name.strip("\n") for name in self.touched}
+        self.touched, self.touched_dirs = set(), set()
+        self.history_capped = False
+        for name in listed.decode("utf-8", "replace").split("\0"):
+            name = name.strip("\n")
+            if not name or name in self.touched:
+                continue
+            if len(self.touched) >= MAX_TOUCHED:
+                self.history_capped = True
+                break
+            self.touched.add(name)
+            parent = name.rpartition("/")[0]
+            while parent and parent not in self.touched_dirs:
+                self.touched_dirs.add(parent)
+                parent = parent.rpartition("/")[0]
+        del listed
+        self.reverted = set()
         merged, squashed = {}, {}
         # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
         for sha, subject, body in self.commits:
+            self.reverted.update(re.findall(r"This reverts commit ([0-9a-f]{40})", body))
             if project.provider == "github":
                 if found := re.match(r"Merge pull request #([0-9]+) from ", subject):
                     merged[int(found.group(1))] = sha
@@ -201,25 +228,28 @@ class Git:
         def lookup():
             code, out = self.run("rev-parse", "--verify", "--quiet", "--end-of-options", prefix + "^{commit}",
                                  ok=(0, 1, 128))
-            if code:
-                return ("unknown",)
             sha = out.decode().strip()
+            # A ref named like the prefix resolves first; only the object the prefix names is the citation.
+            if code or not sha.startswith(prefix):
+                return ("unknown",)
             if self.run("merge-base", "--is-ancestor", sha, self.head, ok=(0, 1))[0]:
                 return (sha, False, None)
             return (sha, True, int(self.run("rev-list", "--count", f"{sha}..{self.head}")[1]))
         return self.check(("commit", prefix), lookup)
 
     def exists(self, paths):
-        query = "".join(f"{self.head}:{path.rstrip('/')}\n" for path in paths).encode()
-        lines = self.run("cat-file", "--batch-check", data=query)[1].decode().splitlines()
-        return [not line.endswith(" missing") for line in lines]
+        """Whether each path is an entry of the default branch's tree. Trees only: no blob is read."""
+        names = [path.rstrip("/") for path in paths]
+        listed = self.run("ls-tree", "-z", "--name-only", self.head, "--", *names)[1]
+        found = set(listed.decode("utf-8", "replace").split("\0"))
+        return [name in found for name in names]
 
     def in_history(self, path):
         """Whether a commit of the scan touched the path; None when the scan cannot rule it out."""
         path = path.rstrip("/")
-        if path in self.touched or any(name.startswith(path + "/") for name in self.touched):
+        if path in self.touched or path in self.touched_dirs:
             return True
-        return None if self.scan_capped or self.shallow else False
+        return None if self.scan_capped or self.history_capped or self.shallow else False
 
     def has_identifier(self, name):
         return self.check(("name", name), lambda: self.run(
@@ -235,7 +265,7 @@ def references(project, text, limit=500):
     pattern = re.compile(
         rf"(?i:{re.escape(project.url)})/(?:-/)?(issues|pull|merge_requests)/{NUMBER}"
         rf"|(?<![\w./-])(?i:{slug})([#!]){NUMBER}"
-        rf"|(?<![\w./#!&-])([#!]){NUMBER}")
+        rf"|(?<![\w./#!&>-])([#!]){NUMBER}")
     found, seen = [], set()
     for match in pattern.finditer(text or ""):
         if match.group(1):
@@ -301,17 +331,31 @@ class Context:
         self.issues = {row["number"]: row for row in issues.get("records", [])
                        if not (project.provider == "github" and row["number"] in self.changes)}
         self.git.load(project)
+        if self.git.branch is None:
+            # A managed checkout is detached with no origin/HEAD: the default branch is the usual merge target.
+            bases = Counter(row.get("base") for row in self.changes.values() if state_of(row) == "merged" and row.get("base"))
+            if bases:
+                self.git.branch, self.git.branch_inferred = clean(bases.most_common(1)[0][0], 200), True
+                self.notes.append("the default branch is taken as the most common target of merged changes")
         if self.git.shallow:
             self.notes.append("local history is shallow: commit facts may be missing")
         if self.git.scan_capped:
             self.notes.append(f"scanned the latest {COMMIT_SCAN} commits of the default branch")
         # Indexed once per run, so each issue costs a lookup, not a scan of every change and commit.
         self.change_links, self.commit_links = {}, {}
-        for change in self.changes.values():
+        reverts = (rf"(?im)^Reverts[ \t]+(?:{re.escape(project.slug)})?#([0-9]+)" if project.provider == "github"
+                   else r"(?i)\breverts?[ \t]+merge[ \t]+request[ \t]+!([0-9]+)")
+        self.reverted_changes = set()
+        for index, change in enumerate(self.changes.values()):
+            if index % 500 == 0:
+                remaining(deadline, 1)
             if state_of(change) == "merged":
+                self.reverted_changes.update(int(n) for n in re.findall(reverts, change.get("body") or ""))
                 for number, how in links(project, f"{change.get('title', '')}\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
-        for sha, subject, body in self.git.commits:
+        for index, (sha, subject, body) in enumerate(self.git.commits):
+            if index % 500 == 0:
+                remaining(deadline, 1)
             for number, how in links(project, f"{subject}\n{body}").items():
                 self.commit_links.setdefault(number, []).append((sha, subject, how))
         self.titles = [("issue", n, row, tokens(row.get("title"))) for n, row in self.issues.items()]
@@ -334,6 +378,12 @@ class Context:
             for n in batch:
                 self.known.setdefault(n, None)
         return len(wanted) - len(allowed)
+
+    def budget_note(self):
+        """One note for the run, about the budget alone, so it tells nothing about any one issue."""
+        if self.project.provider == "gitlab" and self.reads >= MAX_ISSUE_READS:
+            return ["the issue read budget is spent: some references and closest titles are not shown"]
+        return []
 
     def visible(self, number):
         """Whether an issue may be shown: on GitLab only once read and found not confidential."""
@@ -385,15 +435,19 @@ def mentions(ctx, target, notes):
 def linked_changes(ctx, number):
     rows = []
     for change, how in ctx.change_links.get(number, []):
+        merge = ctx.git.merges.get(change["number"])
         rows.append({"number": change["number"], "title": clean(change.get("title")), "relation": how,
-                     "base": clean(change.get("base"), 100), "merged_at": change.get("mergedAt"),
-                     "merge_commit": ctx.git.merges.get(change["number"])})
+                     "base": clean(change.get("base"), 200), "merged_at": change.get("mergedAt"),
+                     "merge_commit": merge,
+                     "reverted": change["number"] in ctx.reverted_changes or merge in ctx.git.reverted})
     return sorted(rows, key=lambda row: row["number"])
 
 
 def cited_commits(ctx, body, notes):
     own = re.compile(rf"(?i:{re.escape(ctx.project.url)})/(?:-/)?commits?/([0-9a-f]{{7,40}})(?![\w-])")
-    found = FULL_SHA.findall(body or "") + [a or b for a, b in SHORT_SHA.findall(body or "")] + own.findall(body or "")
+    found = FULL_SHA.findall(body or "") + own.findall(body or "")
+    for listed, single in SHORT_SHA.findall(body or ""):
+        found += re.findall(r"[0-9a-f]{7,40}", listed) if listed else [single]
     cited = [sha for sha in dict.fromkeys(found) if len(sha) == 40 or re.search(r"[a-f]", sha)]
     if len(cited) > MAX_CITED:
         notes.append(f"only the first {MAX_CITED} cited commits were checked")
@@ -429,11 +483,18 @@ def named(body, notes):
     return paths, identifiers
 
 
-def check_names(ctx, body, notes):
+def check_names(ctx, body, notes, with_identifiers=True):
     paths, identifiers = named(body, notes)
+    if not with_identifiers:
+        identifiers = []
     path_rows = []
+    try:
+        existing = ctx.git.exists(paths) if paths else []
+    except TriageError:
+        notes.append("the named paths were not checked: Git did not answer")
+        paths, existing = [], []
     if paths:
-        for path, exists in zip(paths, ctx.git.exists(paths)):
+        for path, exists in zip(paths, existing):
             path_rows.append({"path": path.rstrip("/") or path, "exists": exists,
                               "in_history": True if exists else ctx.git.in_history(path)})
     identifier_rows = [{"name": name, "exists": ctx.git.has_identifier(name)} for name in identifiers]
@@ -481,30 +542,28 @@ def candidates(ctx, target, notes):
     return picked
 
 
-def facts(ctx, target):
-    """Everything review-triage reports about one issue it may show."""
+def facts(ctx, target, with_identifiers=True):
+    """Everything review-triage reports about one issue it may show. A sweep leaves identifiers out: each one is a
+    search of the whole tree, and no flag depends on them."""
     notes = []
     number, body = target["number"], target.get("body") or ""
     linked = linked_changes(ctx, number)
     named_by = ctx.commit_links.get(number, [])
-    commits = [{"sha": sha, "subject": clean(subject), "relation": how} for sha, subject, how in named_by]
+    commits = [{"sha": sha, "subject": clean(subject), "relation": how, "reverted": sha in ctx.git.reverted}
+               for sha, subject, how in named_by]
     cited = cited_commits(ctx, body, notes)
-    paths, identifiers = check_names(ctx, body, notes)
+    paths, identifiers = check_names(ctx, body, notes, with_identifiers)
     delivered = []
     for row in linked:
-        if row["relation"] != "closes":
-            continue
-        name = f"change {ctx.change_ref(row['number'])} (merged into {row['base'] or 'its base'}) closes it"
-        if row["merge_commit"] is not None or (ctx.git.branch is not None and row["base"] == ctx.git.branch):
-            delivered.append(name)
-        elif ctx.git.branch is None:
-            delivered.append(name + "; the checkout's branch is unknown, so its target was not checked")
+        if row["relation"] == "closes" and not row["reverted"] and (
+                row["merge_commit"] is not None or (ctx.git.branch is not None and row["base"] == ctx.git.branch)):
+            delivered.append(f"change {ctx.change_ref(row['number'])} (merged into {row['base'] or 'its base'}) closes it")
     delivered += [f"commit {row['sha'][:12]} on the default branch closes it" for row in commits
-                  if row["relation"] == "closes"]
-    stale = [f"cited commit {row['commit'][:12]} is not on the default branch" for row in cited
-             if row["resolved"] and not row["on_default_branch"]]
-    stale += [f"{row['path']} existed in history but not at the default branch" for row in paths
-              if not row["exists"] and row["in_history"]]
+                  if row["relation"] == "closes" and not row["reverted"]]
+    # Only a removed path flags stale. A cited commit off the default branch may be the branch commit of a change
+    # that was squash-merged, so it is reported without a flag.
+    stale = [f"{row['path']} existed in history but not at the default branch" for row in paths
+             if not row["exists"] and row["in_history"]]
     return {
         "number": number, "title": clean(target.get("title")), "state": state_of(target),
         "delivered": bool(delivered), "stale": bool(stale), "evidence": {"delivered": delivered, "stale": stale},
@@ -519,12 +578,14 @@ def report_issue(project, number, forge, deadline=None):
     ctx = Context(project, forge, deadline)
     ctx.read([number])
     target = ctx.known.get(number)
+    if target is None and project.provider == "github":
+        target = ctx.issues.get(number)  # GitHub has no confidential issues: a failed read falls back to the listing
     # One answer for a confidential issue, a pull request and a number that is not an issue, so none is told apart.
     if (target is None or (project.provider == "gitlab" and target.get("confidential"))
             or (project.provider == "github" and number in ctx.changes)):
         raise TriageError(f"#{number} cannot be reported as an issue of {project.slug}")
     report = facts(ctx, target)
-    report["incomplete"] = ctx.notes + report["incomplete"]
+    report["incomplete"] = ctx.notes + report["incomplete"] + ctx.budget_note()
     report["head"], report["branch"] = ctx.git.head, ctx.git.branch
     return report
 
@@ -566,13 +627,14 @@ def sweep(project, forge, deadline=None):
     for index, target in enumerate(targets):
         try:
             remaining(deadline, 1)
-            rows.append(facts(ctx, target))
+            rows.append(facts(ctx, target, with_identifiers=False))
         except DeadlineError as exc:
             notes.append(f"{len(targets) - index} open issues were not reported: {exc}")
             break
         except (TriageError, source.ReviewError) as exc:
             # One issue's failure, such as a call past its own time limit, leaves the others to report.
             notes.append(f"#{target['number']} could not be reported: {clean(exc, 200)}")
+    notes += ctx.budget_note()
     complete = not notes and not any(row["incomplete"] for row in rows)
     return {"project": project.slug, "head": ctx.git.head, "branch": ctx.git.branch, "open_issues": len(targets),
             "reported": len(rows), "skipped_confidential": skipped, "unread": unread + failed, "complete": complete,
@@ -597,8 +659,10 @@ def render_issue(report, provider):
     sections = (
         ("linked merged changes", [f"{ref}{row['number']} {row['relation']}, into {row['base'] or '?'}, merge commit "
                                    f"{(row['merge_commit'] or 'not found in local Git')[:12]}"
+                                   + (", reverted" if row["reverted"] else "")
                                    for row in report["linked_changes"]]),
-        ("commits naming it", [f"{row['sha'][:12]} {row['relation']}: {row['subject']}" for row in report["commits"]]
+        ("commits naming it", [f"{row['sha'][:12]} {row['relation']}{' (reverted)' if row['reverted'] else ''}: "
+                               f"{row['subject']}" for row in report["commits"]]
          + ([f"and {report['commits_total'] - len(report['commits'])} older"]
             if report["commits_total"] > len(report["commits"]) else [])),
         ("references", [f"{ref if row['kind'] == 'change' else '#'}{row['number']} {row['state']}"
@@ -608,7 +672,9 @@ def render_issue(report, provider):
                            f"{row['behind']} commits behind" if row["on_default_branch"] else "not on the default branch")
                            for row in report["cited_commits"]]),
         ("paths", [f"{row['path']} " + ("exists" if row["exists"] else
-                                        checked(row["in_history"], "removed since", "never in history"))
+                                        "removed since" if row["in_history"] else
+                                        "never touched by the scanned commits" if row["in_history"] is False else
+                                        "history unknown")
                    for row in report["paths"]]),
         ("identifiers", [f"{row['name']} " + checked(row["exists"], "found", "not found")
                          for row in report["identifiers"]]),
@@ -659,7 +725,7 @@ def main(argv=None):
         return 2
     deadline = time.monotonic() + RUN_SECONDS
     try:
-        with forge_credentials(projects):
+        with forge_credentials({project.key: project}):
             forge = Forge(project, deadline=deadline)
             if args.issue:
                 report = report_issue(project, int(number), forge, deadline)
