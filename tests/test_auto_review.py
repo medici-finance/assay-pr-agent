@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -19,6 +20,11 @@ from cursor_pr.poll import Jobs, cycle, run_automatic, run_review
 from cursor_pr.source import ReviewError, automatic_git_change, automatic_snapshot
 from cursor_pr.sync import scan_checkout, target_checkout
 
+from cursor_pr.auto_preferences import pause_line as auto_preferences_pause_line
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_env  # noqa: E402  (a helper beside the tests)
+
 
 HEAD = "a" * 40
 NEXT = "b" * 40
@@ -29,6 +35,7 @@ class AutomaticReviewTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
+        trusted_env.isolate(self, temp.name)
         self.row = dict(provider="github", url="https://github.com/acme/api", checkout=temp.name,
                         requester_ids=[9], auto_review=dict(mode="on-push", contributors=[7], target_branches=["main"]))
         self.project = project_from(self.row)
@@ -194,6 +201,28 @@ class AutomaticReviewTests(unittest.TestCase):
                 self.assertLogs("cursor_pr.trusted", "WARNING") as logs, self.assertRaises(Started):
             poll.main()
         self.assertIn("are paused: the project lists no contributors and no trusted list is configured", logs.output[0])
+
+    def test_status_reads_the_list_once(self):
+        from cursor_pr import poll, trusted
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        reads = []
+        real = trusted.source
+
+        def counted(environ=None):
+            reads.append(environ)
+            return real(environ)
+
+        jobs = SimpleNamespace(auto_preference=lambda project, number: None, auto_mode=lambda project, number: "manual")
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "alice:7@gitlab.com"}), \
+                patch("cursor_pr.trusted.source", side_effect=counted), \
+                patch("cursor_pr.poll.open_change", return_value=([3], dict(headSha=HEAD))), \
+                patch("cursor_pr.poll.post_comment") as post:
+            poll.answer_auto_preference(unlisted, self.state, jobs, 3, 5, "auto-status")
+        text = post.call_args.args[3]
+        self.assertIn(auto_preferences_pause_line("no-entry"), text)
+        self.assertIn("needs explicit contributor and target branch allowlists", text)
+        # Every answer came from one read: the first, unpinned one.
+        self.assertEqual(sum(1 for environ in reads if not (type(environ) is dict and trusted._PINNED in environ)), 1)
 
     def test_status_says_why_automatic_reviews_are_paused(self):
         from cursor_pr import auto_preferences, trusted

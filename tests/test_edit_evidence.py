@@ -18,6 +18,9 @@ class EditEvidenceTest(unittest.TestCase):
         self.repo = Path(tmp.name)
         self.git("init", "-q")
         self.git("config", "core.autocrlf", "false")  # The CRLF cases need their bytes kept as written.
+        # The image has no global Git identity: without these, every fixture commit fails in CI.
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
         # Tests check what is selected, not how fast: a loaded machine must not cut the 2 s budget short.
         budget = patch.object(edit_evidence, "BUDGET", 120)
         budget.start()

@@ -1176,8 +1176,10 @@ def answer_auto_preference(project, state, jobs, number, comment, kind):
     name = preference[0] if preference else "project default"
     mode = jobs.auto_mode(project, number)
     retry = auto_preferences.RETRY_COMMANDS.get(kind)
-    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry,
-                                    paused=trusted.pause(project))
+    # One read of the list for both answers, so the receipt cannot say permitted and paused at once.
+    once = trusted.pinned()
+    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project, once), retry=retry,
+                                    paused=trusted.pause(project, once))
     post_comment(project, number, change["headSha"], text, state)
     return "undecided" if retry else "reviewed"
 
@@ -1253,6 +1255,7 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
 
 
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
+    trusted.remember_configuration(state)  # a list that appeared while running applies from this cycle on
     if ack is not None:
         ack.settle(projects)
     queue = jobs.shepherd
@@ -1477,6 +1480,7 @@ def main():
         # A project whose automatic reviews would review nobody is paused and said so; nothing else stops.
         trusted.warn_paused(projects)
         jobs = Jobs(state)
+        trusted.note_configuration(state)  # after Jobs, which creates the state directory
         jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)
         since = {key: jobs.activated(key) for key in projects}
