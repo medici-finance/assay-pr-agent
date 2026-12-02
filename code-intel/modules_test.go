@@ -565,3 +565,48 @@ func TestALoadInternsSymbolsAcrossItsIndexes(t *testing.T) {
 		t.Fatal("each index keeps its own copy of a shared symbol")
 	}
 }
+
+func TestAQueryTakesAtMostHalfTheLoadedEntries(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// Three entries: a query of two would leave one to every other query, which evicts its home.
+	api.cfg.MaxLoaded = 3
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	out = query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
+	if jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestAModuleAlreadyLoadedIsSearchedWithoutRoomForALoad(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	st, _ := store.Status(repoName, sha1)
+	dir := store.HeadDir(repoName, sha1)
+	ha, _ := api.load(context.Background(), dir, groupStatus(st, "go:a"))
+	hb, _ := api.load(context.Background(), dir, groupStatus(st, "go:b"))
+	// Both fit the whole cache, not the half one query may load.
+	api.cfg.MaxResident = ha.Resident() + hb.Resident() + 1
+	query(t, api, "enclosing", `"path":"a/f.go","line":1`)
+	query(t, api, "enclosing", `"path":"b/main.go","line":1`)
+	// Both are loaded: searching them loads nothing and evicts nothing.
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	out = query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
+	if strings.Join(paths(out), ",") != "a/f.go:1" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}

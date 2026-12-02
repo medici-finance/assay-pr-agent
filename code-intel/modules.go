@@ -370,7 +370,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			res, err := ask(ctx, home, kind, p, limit)
 			return res, home, unsearched, err
 		}
-		if a.cfg.MaxLoaded < 2 || !a.fits(dir, st, target, home.Resident()) {
+		if a.queryEntries() < 2 || !a.fits(dir, st, target, home.Resident()) {
 			// Loading the target would evict the asking module, so each retry would load both
 			// again: the home module answers, and names the target as not searched.
 			res, err := ask(ctx, home, kind, p, limit)
@@ -395,11 +395,11 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			ids = slices.Insert(slices.Delete(ids, i, i+1), 1, target)
 		}
 	}
-	// Past MaxLoaded entries, eviction is by count. The default (128) is above the 64 Go modules
-	// a head may have, so this binds only when it is set lower.
-	if len(ids) > a.cfg.MaxLoaded {
-		unsearched = append(unsearched, ids[max(a.cfg.MaxLoaded, 1):]...)
-		ids = ids[:max(a.cfg.MaxLoaded, 1)]
+	// A search takes at most half the cache's entries too, as by heap (fits). The default (128)
+	// leaves 64, the Go modules a head may have, so this binds only when it is set lower.
+	if n := a.queryEntries(); len(ids) > n {
+		unsearched = append(unsearched, ids[n:]...)
+		ids = ids[:n]
 	}
 	var locs []Location
 	truncated, known := false, false
@@ -457,13 +457,27 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, unsearched, nil
 }
 
-// fits reports whether module id, loaded beside modules of one query holding used bytes of
+// queryEntries is how many cache entries one query may load: half of MaxLoaded, so that the
+// head's other queries, loading into the rest, do not evict the modules it is using. At least
+// the one module it asks from.
+func (a *API) queryEntries() int { return max(a.cfg.MaxLoaded/2, 1) }
+
+// isLoaded reports whether module id is in the cache now: using it adds no heap and evicts
+// nothing.
+func (a *API) isLoaded(dir string, st Status, id string) bool {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	l, ok := a.loaded[groupKey(dir, st, id)]
+	return ok && done(l) && l.head != nil
+}
+
+// fits reports whether module id, already loaded or loaded beside modules of one query holding used bytes of
 // heap, keeps them within half the cache: a query takes at most half, so it does not evict
 // what the head's other queries keep loaded, nor, by its own loads, the modules it uses. A
 // module loaded before counts at its estimated heap, remembered past eviction; one never
 // loaded, at its index size times residentPerIndexByte.
 func (a *API) fits(dir string, st Status, id string, used int64) bool {
-	if a.cfg.MaxResident <= 0 {
+	if a.cfg.MaxResident <= 0 || a.isLoaded(dir, st, id) {
 		return true
 	}
 	n, measured := a.knownResident(dir, st, id)

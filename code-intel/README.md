@@ -263,7 +263,7 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - `definition` of a symbol another module defines loads that module too: scip-go names the
   repository's own modules with the commit as their version, so a symbol reads the same in
   every module. When the two would not fit half the cache together (the same rule as a
-  `references` search, below), or `CODE_INTEL_MAX_LOADED` is under 2, the asking module answers
+  `references` search, below), or half of `CODE_INTEL_MAX_LOADED` is under 2, the asking module answers
   and the defining one is listed in `incomplete`: loading it would evict the asking module, and
   every retry would load both again;
 - `references` searches the defining module and every module whose `go.mod` requires it, and
@@ -275,7 +275,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   alone: no module of the head defines it, unless one whose `go.mod` could not be read does,
   and those are listed;
 - a `references` search searches the asking module, then the defining one, then the others,
-  while together they fit half the cache by their estimated heap, leaving the rest to the
+  while together they fit half the cache by their estimated heap and by its entries
+  (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
   head's other queries (a module loaded before counts at its measured estimate, one never
   loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
   The first that would not fit ends the search, and the rest are listed in
