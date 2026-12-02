@@ -147,7 +147,7 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   by a repository since dropped stays until removed by hand, as do the `.drop-*` and `.init-*`
   directories an earlier version left at the volume's top when a pod stopped mid-way. The service
   logs each of these at start (one may be what keeps the volume in its reserve), and any
-  `.code-intel-new-*` it began but did not finish making (empty, safe to remove). Marked clones of no repository
+  `.code-intel-new-*` it began but did not finish making (it holds at most an empty marker file and is safe to remove). Marked clones of no repository
   `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
   first, until the volume is out of the reserve. If it is still inside, one request takes at
   most one clone in use: the least recently used idle, marked clone of another repository, or the

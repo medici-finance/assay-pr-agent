@@ -884,7 +884,7 @@ func (f *Fetcher) clearAllLeftovers() {
 		for _, e := range entries {
 			switch name := e.Name(); {
 			case strings.HasPrefix(name, workDirName+"-new-"):
-				f.logf("left alone on the clones volume: %s, a work directory this service began but did not finish (empty; safe to remove)", name)
+				f.logf("left alone on the clones volume: %s, likely a work directory this service began but did not finish (at most an empty marker file; safe to remove if so)", name)
 			case strings.HasPrefix(name, ".drop-") || strings.HasPrefix(name, ".init-"):
 				f.logf("left alone on the clones volume (an earlier version's leftover, or not this service's): %s", name)
 			}
