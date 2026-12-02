@@ -22,7 +22,7 @@ import httpx
 
 from . import forge_status, providers, severity
 from .credentials import private_file
-from .scanners import fence, safe_path
+from .scanners import fence, redact, safe_path
 from .setup import state_dir
 from .source import ReviewError, publication, reviewer_token, run_forge, valid_sha, withheld_identifiers
 
@@ -61,13 +61,13 @@ def comments(value, *, withheld=()):
                 and isinstance(f["message"], str) and f["message"].strip()):
             left += 1
             continue
-        body = "\n\n".join(fence(part, cap) for part, cap in zip((f["title"], f["message"]), CAPS))
+        body = "\n\n".join(fence(redact(part, withheld), cap) for part, cap in zip((f["title"], f["message"]), CAPS))
         identity = (f["path"], line, body)
         # Two findings can read the same on one line, for example when only their end lines differ
         # or titles share the capped prefix. A severity label does not create a new thread. A twin
         # whose own title and message the placed comment already carries is neither refused nor
         # left out; one whose text was cut to match is left out.
-        text = (f["path"], line, *(fence(part) for part in (f["title"], f["message"])))
+        text = (f["path"], line, *(fence(redact(part, withheld)) for part in (f["title"], f["message"])))
         if identity in seen:
             left += text not in placed
             placed.add(text)

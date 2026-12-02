@@ -474,9 +474,9 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withhel
         path = f"…/{path[-80:]} [{tag}]"
     status = issue.get("verification_status")
     prefix = {"confirmed": "Confirmed ", "unverified": "Unverified "}.get(status, "")
-    title_text = prefix + issue["title"]
-    title = fence(title_text, 60 if compact else None)
-    message = fence(issue["message"], COMPACT_FINDING_MESSAGE if compact else clip)
+    # Redacted whole, before clipping: a refused span cut at the limit would no longer match.
+    title = fence(scanners.redact(prefix + issue["title"], withheld), 60 if compact else None)
+    message = fence(scanners.redact(issue["message"], withheld), COMPACT_FINDING_MESSAGE if compact else clip)
     earlier = issue.get("carried_from")
     return (f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. {message}"
             + (" (shortened)" if clip else "")
@@ -1346,17 +1346,39 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                                                held=held if attribution else None)
         return text.removesuffix(ending) + more_findings.text(section) + reading + ending
 
-    # Ledger counts stay out of the comment: the ledger records this review only after the post.
-    text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
-    if size_of(text) > FORGE_COMMENT_BYTES:
-        raise ReviewError("Review exceeded the forge comment limit")
-    if recovery is not None:
-        options["recovery"] = recovery
-    # Kept whenever there are findings past the cap, accepted or not, so the record is always this summary's.
-    mine = [key for key, _ in items[:held.get("shown", 0)]]
-    if past_cap:
-        options["keep"] = json.dumps(mine)
-    recorded = post_comment(project, int(number), head, text, state, **options)
+    def post_summary():
+        # Ledger counts stay out of the comment: the ledger records this review only after the post.
+        text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
+        if size_of(text) > FORGE_COMMENT_BYTES:
+            raise ReviewError("Review exceeded the forge comment limit")
+        if recovery is not None:
+            options["recovery"] = recovery
+        # Kept whenever there are findings past the cap, accepted or not, so the record is always this summary's.
+        mine = [key for key, _ in items[:held.get("shown", 0)]]
+        if past_cap:
+            options["keep"] = json.dumps(mine)
+        return post_comment(project, int(number), head, text, state, **options), text, options, mine
+
+    try:
+        recorded, text, options, mine = post_summary()
+    except ForgeCommentError as err:
+        # Redaction mirrors only part of the helper's rules. When it refuses the summary for its content anyway,
+        # the findings within the cap it refuses are left out and counted, and the rest is posted.
+        left_out = refused_within_cap(err, project, int(number), head, capped, withheld)
+        if not left_out:
+            raise
+        if before_post is not None:
+            before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
+        capped = [issue for issue in capped if not any(issue is out for out in left_out)]
+        findings = [finding_line(issue, withheld=withheld) for issue in capped]
+        verification = [verification_line(issue, position) for position, issue in enumerate(capped, 1)
+                        if "verification_summary" in issue]
+        top.append(f"{len(left_out)} finding{'s' if len(left_out) > 1 else ''} left out: "
+                   f"{'they' if len(left_out) > 1 else 'it'} could not be cleared for publication.")
+        if recovery is not None and recovery[0] is not None and recovery[0].is_symlink():
+            # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
+            recovery[0].unlink(missing_ok=True)
+        recorded, text, options, mine = post_summary()
     record = follow_up_record(project, int(number), head, state, text, options) if past_cap else None
     # A released-build body is matched against every finding past the cap, whatever this run's screening.
     every = [(finding_id(issue), row) for issue in past_cap
@@ -1411,13 +1433,20 @@ def screen_past_cap(project, number, head, report, withheld=()):
                 issue["refused"] = True  # The local check refused it: left out everywhere as well.
             else:
                 pending.append((issue, row))
-    state = {"asks": 0, "stopped": False, "until": time.monotonic() + SCREEN_BUDGET_SECONDS}
 
     def refuse(group, why):
         for issue, _ in group:
             issue["refused"] = True
         print(f"cursor-review: {len(group)} finding{'s' if len(group) > 1 else ''} past the cap left out: {why}",
               file=sys.stderr)
+
+    return screen_rows(project, number, head, pending, refuse)
+
+
+def screen_rows(project, number, head, pending, refuse):
+    """Ask the forge helper about the (finding, row) pairs of `pending`, and call `refuse(group, why)` with those
+    it refuses or could not be asked about. Returns how many asks were made."""
+    state = {"asks": 0, "stopped": False, "until": time.monotonic() + SCREEN_BUDGET_SECONDS}
 
     def screen(group):
         left = state["until"] - time.monotonic()
@@ -1454,6 +1483,27 @@ def screen_past_cap(project, number, head, report, withheld=()):
     if group:
         screen(group)
     return state["asks"]
+
+
+# How the forge helper refuses a comment body for its content (Assay's checkComment), naming only a rule and line.
+CONTENT_REFUSAL = re.compile(r"\bcomment body refused by [a-z][a-z0-9.-]* at line \d+\b")
+
+
+def refused_within_cap(err, project, number, head, capped, withheld):
+    """The findings within the cap whose rows the forge helper refuses, after it refused a summary for its content.
+    Empty when the refusal was not about content or no finding explains it: the summary then cannot be posted."""
+    if project is None or not isinstance(err, ForgeCommentError) or not CONTENT_REFUSAL.search(str(err)):
+        return []
+    refused = []
+
+    def refuse(group, why):
+        refused.extend(issue for issue, _ in group)
+        print(f"cursor-review: {len(group)} finding{'s' if len(group) > 1 else ''} left out of the summary: {why}",
+              file=sys.stderr)
+
+    screen_rows(project, number, head, [(issue, comment_text([finding_line(issue, withheld=withheld)]).removesuffix("\n"))
+                                        for issue in capped], refuse)
+    return refused
 
 
 def finding_id(issue):
@@ -1628,7 +1678,8 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
 
 def more_row(issue, withheld):
     """One finding past the cap, whole when it fits a follow-up comment with room to spare, or None when it
-    holds text the forge helper refuses: that would make it refuse the whole comment the row is in."""
+    holds text the forge helper refuses: that would make it refuse the whole comment the row is in. Its title
+    and message are redacted as within the cap, so only text redaction does not reach, such as a path, can."""
     if issue.get("refused"):
         return None
     row = comment_text([finding_line(issue, withheld=withheld)])

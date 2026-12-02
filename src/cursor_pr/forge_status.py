@@ -11,7 +11,7 @@ import httpx
 from . import severity
 from .receipt import attribution as footer_line
 from .gitlab_tls import client_options
-from .scanners import fence, safe_path
+from .scanners import fence, redact, safe_path
 from .source import ReviewError, check_publication, reviewer_token, withheld_identifiers
 
 log = logging.getLogger(__name__)
@@ -85,7 +85,7 @@ def annotation_rows(findings, withheld):
         label = severity.label(f, withheld=withheld)
         rows.append({"path": f["path"], "start_line": line, "end_line": end if type(end) is int and end >= line else line,
                      "annotation_level": ANNOTATION_LEVELS.get(severity.value(f), "warning"),
-                     "message": f"{label}{fence(title, 255)}. {fence(message, 700)}"})
+                     "message": f"{label}{fence(redact(title, withheld), 255)}. {fence(redact(message, withheld), 700)}"})
     # GitHub renders annotations as Markdown, so each untrusted value sits in its own code span.
     return rows
 

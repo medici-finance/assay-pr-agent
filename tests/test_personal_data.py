@@ -1,0 +1,168 @@
+"""A finding that quotes text shaped like personal data still publishes: the span is redacted, a finding the
+forge helper refuses anyway is left out and counted, and a refusal that stops the summary is named."""
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from cursor_pr import acknowledge, cli, failures, forge_status, inline, scanners, source
+from cursor_pr.config import project_from
+from cursor_pr.source import ForgeCommentError, ReviewError
+
+HEAD = "a" * 40
+# What the forge helper prints for a body its personal-data scan refuses.
+REFUSAL = "pr-agent-forge comment exited 1: comment body refused by pii.email at line 7"
+
+
+def finding(n, message="A finding.", **extra):
+    return dict(dict(path="src/cursor_pr/trusted.py", line=n, end_line=n, title=f"Finding {n}", message=message,
+                     severity="medium"), **extra)
+
+
+def report(*findings):
+    return {"provider": "codex", "state": "reviewed", "tier": "regular", "findings": list(findings), "checks": [],
+            "omitted": [], "degraded": [], "max_findings": 6, "head": HEAD,
+            "severity_counts": dict(critical=0, high=0, medium=len(findings), low=0, unknown=0)}
+
+
+def project(tmp):
+    return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))
+
+
+class RedactionTests(unittest.TestCase):
+    def posted(self, value):
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", HEAD, value)
+        return post.call_args.args[3]
+
+    def test_a_finding_within_the_cap_quoting_an_address_shape_publishes_with_the_span_redacted(self):
+        body = self.posted(report(finding(1), finding(2, "An entry such as `x:1@github.com` is accepted off the list.")))
+        self.assertNotIn("1@github.com", body)
+        self.assertFalse(scanners.withheld(body))
+        # The finding keeps its file, line, severity, title and the rest of its text.
+        self.assertIn("- ` src/cursor_pr/trusted.py `:2 — [Medium] ` Finding 2 `. ", body)
+        self.assertIn("An entry such as `x:[withheld]` is accepted off the list.", body)
+
+    def test_the_reported_case_publishes(self):
+        # The case of the issue: a model finding about the trusted-submitter entry form.
+        body = self.posted(report(dict(finding(10), title="Loop entry not validated", message=(
+            "An entry such as `bot:12345@github.com` in REVIEW_LOOP_ACCOUNTS is accepted off the list."))))
+        self.assertFalse(scanners.withheld(body))
+        self.assertIn("` Loop entry not validated `", body)
+        self.assertIn("An entry such as `bot:[withheld]` in REVIEW_LOOP_ACCOUNTS", body)
+
+    def test_a_telephone_shape_and_a_withheld_identifier_in_a_title_are_redacted(self):
+        issue = finding(1, "Call +44 20 7946 0958 to reset it.", title="Acme-Internal key leaks")
+        line = cli.finding_line(issue, withheld=["acme-internal"])
+        with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "acme-internal"}):
+            self.assertFalse(scanners.withheld(line))
+        self.assertIn("` [withheld] key leaks `", line)
+        self.assertIn("Call [withheld] to reset it.", line)
+        # A private project withholds no identifier: only the personal-data shape is redacted there.
+        self.assertIn("` Acme-Internal key leaks `", cli.finding_line(issue))
+
+    def test_a_span_split_across_lines_is_redacted_as_the_comment_joins_it(self):
+        line = cli.finding_line(finding(1, "Dial +44 20\n7946 0958 now."))
+        self.assertFalse(scanners.withheld(line))
+        self.assertIn("[withheld]", line)
+
+    def test_a_redaction_never_leaves_a_new_address_shape_behind(self):
+        for text in ("a@b.com@c.org", "x[y]@z.io", "mail a@b.co.uk, c@d.io"):
+            with self.subTest(text):
+                self.assertFalse(scanners.withheld(scanners.redact(text)))
+
+    def test_a_finding_past_the_cap_keeps_its_row_with_the_span_redacted(self):
+        row = cli.more_row(finding(8, "Mail admin@corp.dev for access.", beyond_cap=True), ())
+        self.assertIsNotNone(row)
+        self.assertIn("Mail [withheld] for access.", row)
+
+    def test_line_comments_and_check_run_annotations_carry_the_redacted_text(self):
+        value = report(finding(1, "Mail admin@corp.dev for access."))
+        rows, _ = inline.comments(value)
+        self.assertNotIn("admin@corp.dev", rows[0][2])
+        self.assertIn("[withheld]", rows[0][2])
+        annotation = forge_status.annotations(value)[0]["message"]
+        self.assertNotIn("admin@corp.dev", annotation)
+        self.assertIn("[withheld]", annotation)
+
+
+class FallbackTests(unittest.TestCase):
+    def test_a_finding_the_helper_still_refuses_is_left_out_and_the_rest_is_posted(self):
+        # The helper's allow-list and rules are not all mirrored here: it can refuse what redaction kept.
+        value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+        sent, asked = [], []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication":
+                asked.append(publication["Body"])
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(sent), 1)
+        summary = sent[0]
+        self.assertNotIn("HELPER-ONLY", summary)
+        self.assertIn("1 finding left out: it could not be cleared for publication.", summary)
+        for n in (1, 3):
+            self.assertEqual(summary.count(f"` Finding {n} `"), 1, n)
+        self.assertNotIn("` Finding 2 `", summary)
+        self.assertTrue(asked)
+
+    def test_a_refusal_no_finding_explains_still_fails_the_publication(self):
+        value = report(finding(1), finding(2))
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment":
+                raise ReviewError(REFUSAL)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError) as caught:
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(failures.classify(caught.exception)[0], failures.PERSONAL_DATA)
+
+    def test_a_failure_that_is_no_refusal_is_not_retried(self):
+        value = report(finding(1))
+        calls = []
+
+        def forge(verb, project, *, publication, **_):
+            calls.append(verb)
+            raise ReviewError("pr-agent-forge comment exited 1: reviewed head x differs from current head y")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(calls, ["comment"])
+
+
+class CategoryTests(unittest.TestCase):
+    def test_a_personal_data_refusal_has_its_own_category_and_no_quoted_text(self):
+        for rule in ("pii.email", "pii.phone"):
+            with self.subTest(rule):
+                category, detail = failures.classify(ForgeCommentError(REFUSAL.replace("pii.email", rule)))
+                self.assertEqual(category, failures.PERSONAL_DATA)
+                self.assertEqual(detail, "pr-agent-forge comment exited 1; matched personal-data refusal")
+        # Another of the helper's content refusals is not named as personal data.
+        other = "pr-agent-forge comment exited 1: comment body refused by withheld.identifier at line 2"
+        self.assertEqual(failures.classify(ForgeCommentError(other))[0], failures.INTERNAL)
+        # Nor is a model's text that only mentions the rule outside a helper error.
+        self.assertEqual(failures.classify(ReviewError("refused by pii.email"))[0], failures.INTERNAL)
+
+    def test_the_notice_says_what_happened(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            gh = project_from(dict(provider="github", url="https://github.com/acme/repo", requester_ids=[7],
+                                   checkout=tmp, visibility="public"))
+            with patch.object(acknowledge, "run_forge", return_value=dict(headSha=HEAD)), \
+                    patch.object(acknowledge, "post_comment") as post:
+                acknowledge.notify(gh, 3, 81, Path(tmp), command="/review-mid", category=failures.PERSONAL_DATA)
+        body = post.call_args.args[3]
+        self.assertIn(failures.sentence(failures.PERSONAL_DATA), body)
+        self.assertIn("personal data", body)
+        self.assertNotIn("could not be finished or published", body)
+
+
+if __name__ == "__main__":
+    unittest.main()

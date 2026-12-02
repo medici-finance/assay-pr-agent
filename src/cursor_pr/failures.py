@@ -34,6 +34,7 @@ PROVIDER_RATE_LIMITED = "provider-rate-limited"
 PROVIDER_TIMEOUT = "provider-timeout"
 MONTHLY_ALLOWANCE = "monthly-allowance"
 REPOSITORY_UNAVAILABLE = "repository-unavailable"
+PERSONAL_DATA = "personal-data"
 INTERNAL = "internal"
 
 # What a pull request is told. Fixed sentences only: never a host, account, token or error text.
@@ -50,6 +51,8 @@ PLAIN = {
     PROVIDER_TIMEOUT: "The model provider did not answer within the time limit.",
     MONTHLY_ALLOWANCE: "This deployment's monthly model allowance is used up.",
     REPOSITORY_UNAVAILABLE: "Assay PR Agent could not fetch the repository's code.",
+    PERSONAL_DATA: "Its answer quoted text shaped like personal data, such as an e-mail address or a telephone "
+                   "number, which Assay PR Agent does not publish.",
     INTERNAL: None,
 }
 CATEGORIES = tuple(PLAIN)
@@ -312,6 +315,8 @@ def forge_category(text):
 
 
 HELPER = re.compile(r"(pr-agent-forge|git|git-sync) ([a-z][a-z-]{0,31}) exited (-?\d{1,4})\b")
+# How the forge helper refuses a comment for its personal-data scan (Assay's checkComment): the rule and line only.
+PERSONAL_DATA_REFUSAL = re.compile(r"\bcomment body refused by pii\.(?:email|phone) at line \d+\b")
 
 
 def response_text(response):
@@ -396,6 +401,8 @@ def classify(err):
         if helper:
             name, verb, code = helper.groups()
             command = f"{name} {verb} exited {code}"
+            if name == "pr-agent-forge" and PERSONAL_DATA_REFUSAL.search(text):
+                return PERSONAL_DATA, joined(command, "matched personal-data refusal")
             if name == "pr-agent-forge":
                 category, phrase = forge_match(text)
                 return category, joined(command, phrase and "matched " + phrase)

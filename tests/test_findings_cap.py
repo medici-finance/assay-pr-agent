@@ -847,10 +847,10 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         self.assertIn("A second finding.", sent[1])
 
-    def test_a_finding_past_the_cap_naming_a_withheld_identifier_is_counted_not_posted(self):
+    def test_a_finding_past_the_cap_naming_a_withheld_identifier_is_posted_with_the_name_redacted(self):
         report = self.report(6, 3)
         report["findings"][7]["message"] = "The Acme-Internal token leaks."
-        self.assertIsNone(cli.more_row(report["findings"][7], ["acme-internal"]))
+        self.assertIn("The [withheld] token leaks.", cli.more_row(report["findings"][7], ["acme-internal"]))
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "acme-internal"}), \
                 patch.object(cli, "post_comment") as post, patch.object(cli, "check_publication"):
             project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
@@ -858,7 +858,8 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
         joined = "".join(call.args[3] for call in post.call_args_list)
         self.assertNotIn("Acme-Internal", joined)
-        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", joined)
+        self.assertNotIn("left out", joined)
+        self.assertIn("The [withheld] token leaks.", joined)
 
     def test_a_security_review_shows_findings_past_its_cap(self):
         rows = [{"file": "app.py", "line": n, "end_line": n, "relevant_code": f"line {n}", "severity": "high",
@@ -912,16 +913,26 @@ class MoreFindingsTests(unittest.TestCase):
         for n in range(1, 7):
             self.assertIn(f"` Finding {n} `", summary)
 
-    def test_a_finding_past_the_cap_with_text_the_forge_refuses_is_counted_not_posted(self):
+    def test_a_finding_past_the_cap_with_text_the_forge_refuses_is_posted_with_the_span_redacted(self):
         report = self.report(6, 3)
         report["findings"][7]["message"] = "Mail admin@example.com for access."
         bodies = self.posts(report)
         joined = "".join(bodies)
         self.assertNotIn("admin@example.com", joined)
-        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", bodies[0])
-        self.assertIn("<details><summary>More findings: 2 past the 6-finding cap</summary>", bodies[0])
-        for n in (7, 9):
+        self.assertNotIn("left out", bodies[0])
+        self.assertIn("<details><summary>More findings: 3 past the 6-finding cap</summary>", bodies[0])
+        self.assertIn("Mail [withheld] for access.", joined)
+        for n in (7, 8, 9):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_a_finding_past_the_cap_whose_path_the_forge_refuses_is_counted_not_posted(self):
+        # Redaction covers the title and message only: a row still refused is left out as before.
+        report = self.report(6, 3)
+        report["findings"][7]["path"] = "docs/admin@example.com.md"
+        bodies = self.posts(report)
+        joined = "".join(bodies)
+        self.assertNotIn("admin@example.com", joined)
+        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", bodies[0])
 
     def test_a_follow_up_that_fails_leaves_the_summary_published(self):
         report = self.report(6, 40, message="m" * 900)
