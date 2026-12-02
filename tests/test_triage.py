@@ -1979,6 +1979,10 @@ class RevisionTwoTests(TriageCase):
 
 
 
+UNTIED = ("change #9 merged into another branch has a default-branch commit ending in its number that local Git "
+          "does not show to be its squash: no merge commit is shown for it")
+
+
 class FollowUpsFrom287Tests(TriageCase):
     MERGED = "2026-11-03T00:00:00Z"  # change()'s default merge time
 
@@ -2013,6 +2017,7 @@ class FollowUpsFrom287Tests(TriageCase):
         report = self.widget_report()
         self.assertEqual(report["linked_changes"][0]["merge_commit"], pick)
         self.assertTrue(report["delivered"])
+        self.assertNotIn(UNTIED, report["incomplete"])
 
     def test_a_release_squash_merged_into_main_ties_its_change(self):
         squash = self.release_squash()
@@ -2061,15 +2066,6 @@ class FollowUpsFrom287Tests(TriageCase):
                 self.assertIsNone(self.widget_report(base)["linked_changes"][0]["merge_commit"])
                 self.assertFalse([args for args in seen if any(base in str(arg) for arg in args)])
         self.assertTrue(triage.branch_name("release+hotfix/über"))
-
-    def test_an_unknown_default_branch_still_ties_a_squash_on_the_changes_base(self):
-        squash = commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
-        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
-        git(self.repo, "checkout", "-q", "--detach")
-        report = self.widget_report("main")
-        self.assertIsNone(report["branch"])
-        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
-        self.assertFalse(report["delivered"])  # Withheld while the default branch is unknown, as before.
 
     def test_the_raw_read_limit_keeps_the_same_commits_however_the_output_is_read(self):
         for n in range(20):
@@ -2130,8 +2126,45 @@ class FollowUpsFrom287Tests(TriageCase):
         with patch.object(triage, "MAX_GIT_CHECKS", 0):
             report = self.widget_report()
         self.assertIsNone(report["linked_changes"][0]["merge_commit"])
-        self.assertIn("a change merged into another branch was not checked against that branch's history: "
-                      "its merge commit may be missing", report["incomplete"])
+        self.assertIn(UNTIED, report["incomplete"])
+
+
+    def test_an_untied_change_merged_elsewhere_says_why_it_shows_no_merge_commit(self):
+        # The release branch was deleted after its merge: local Git has no origin/release to read.
+        commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
+        report = self.widget_report()
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertIn(UNTIED, report["incomplete"])
+
+    def test_a_change_no_report_links_costs_no_base_branch_lookup(self):
+        squash = self.release_squash()
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "cherry-pick", squash)
+        forge = FakeForge([issue(5, "Widget"), issue(6, "Other")],
+                          [change(9, "Fix widget", "Closes #5", base="release")])
+        with patch.object(triage.Git, "base_line", side_effect=AssertionError("looked up")):
+            report = triage.report_issue(self.project("github"), 6, forge)
+        self.assertEqual(report["linked_changes"], [])
+
+    def test_a_merge_time_without_an_offset_is_utc(self):
+        self.assertEqual(triage.epoch("2026-11-03T00:00:00"), triage.epoch("2026-11-03T00:00:00Z"))
+        self.assertIsNone(triage.epoch("not a time"))
+
+
+    def test_only_the_commit_nearest_the_merge_time_stands_for_the_squash(self):
+        # An earlier release commit dated into the window reaches main; the real squash, at the merge time, does not.
+        git(self.repo, "checkout", "-q", "-b", "release")
+        early = self.dated_commit("Prepare widget (#9)", "2026-11-03T00:08:00Z", **{"NOTES.md": "widget\n"})
+        git(self.repo, "checkout", "-q", "main")
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge branch 'release'", "release")
+        git(self.repo, "checkout", "-q", "release")
+        self.dated_commit("Widget fix (#9)", self.MERGED, **{"src/widget.py": "fixed\n"})
+        git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        report = self.widget_report()
+        self.assertNotEqual(report["linked_changes"][0]["merge_commit"], early)
+        self.assertFalse(report["delivered"])
 
 
 if __name__ == "__main__":

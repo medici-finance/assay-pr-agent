@@ -155,9 +155,12 @@ def branch_name(name):
 def epoch(stamp):
     """Seconds since the epoch of a forge's ISO 8601 time, or None."""
     try:
-        return datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp() if stamp else None
+        moment = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")) if stamp else None
     except ValueError:
         return None
+    if moment is not None and moment.tzinfo is None:
+        moment = moment.replace(tzinfo=datetime.timezone.utc)  # A forge's time without an offset is UTC.
+    return None if moment is None else moment.timestamp()
 
 
 def git_env(root):
@@ -449,8 +452,8 @@ class Git:
         self.merges, self.squashed = merged, squashed
         # Each change's one commit, which a revert of the change marks: filled in by tie_squashes.
         self.own = dict(merged)
-        # Changes merged into another branch whose squash could not be checked against that branch.
-        self.unchecked_ties, self.base_lines, self.compared = set(), {}, 0
+        # Changes merged into another branch still to be checked against it, and those that stayed untied.
+        self.pending, self.untied, self.base_indexes, self.compared = {}, set(), {}, 0
 
     def tie_squashes(self, changes):
         """Tie each change to exactly one commit: its merge commit, else the oldest commit whose subject repeats its
@@ -459,7 +462,9 @@ class Git:
 
         That commit stands for delivery (merges) only when the change shows it may: a merge commit, a squash that
         repeats the title, or a change merged into the default branch. A change merged into another branch whose number
-        a default-branch subject only cites, and an unlisted change, are not delivered by it."""
+        a default-branch subject only cites, and an unlisted change, are not delivered by it. A change merged into
+        another branch is checked against that branch's history only when a report asks for its merge commit
+        (merge_of), so a run never spends Git lookups on changes it does not report."""
         for number, found in self.squashed.items():
             if number in self.merges:
                 continue
@@ -473,15 +478,23 @@ class Git:
             base = str(row.get("base") or "")
             if tied is None and self.branch is not None and base == self.branch:
                 tied = self.own[number]
-            if tied is None and base:
-                tied, checked = self.from_base_branch(number, base, row.get("mergedAt"),
-                                                      [self.commits[at][0] for at in found])
-                if tied is not None:
-                    self.own[number] = tied
-                if not checked:
-                    self.unchecked_ties.add(number)
+            if tied is None and base and self.branch is not None:
+                self.pending[number] = (base, row.get("mergedAt"), [self.commits[at][0] for at in found])
             if tied is not None:
                 self.merges[number] = tied
+
+    def merge_of(self, number):
+        """The commit a merged change's delivery rests on, or None. A change merged into another branch is checked
+        against that branch on first ask; one left untied there although a default-branch subject ends in its number
+        is recorded in untied, so its report can say why no merge commit is shown."""
+        if number in self.pending:
+            base, merged_at, candidates = self.pending.pop(number)
+            tied = self.from_base_branch(number, base, merged_at, candidates)
+            if tied is None:
+                self.untied.add(number)
+            else:
+                self.merges[number] = tied
+        return self.merges.get(number)
 
     def base_line(self, base):
         """[(sha, committer time, subject)] on the first-parent line of base as local Git has it (origin/<base>),
@@ -506,15 +519,16 @@ class Git:
 
     def base_squashes(self, base):
         """{N: [(sha, committer time)]} for the commits ending in "(#N)" on base's first-parent line before it meets
-        the default branch's first-parent line, newest first; {} when there is no such evidence. None when it could not
-        be checked: the run's Git budget or a timeout stopped a lookup, a scan was cut, or the line never met the
-        default branch's within the scanned window. Built once per branch."""
-        if base not in self.base_lines:
-            line = self.check(("base-line", base), lambda: self.base_line(base))
-            own = self.check(("first-parents",), lambda: set(self.run(
+        the default branch's first-parent line, newest first. None when there is no such evidence to read: local Git
+        lacks the branch, a lookup was stopped (the run's Git budget or a timeout), a scan was cut, or the line never
+        met the default branch's within the scanned window. Built once per branch; only the index is kept."""
+        if base not in self.base_indexes:
+            # One kind for every lookup of this check, so one timeout stops them all.
+            line = self.check(("base-branch", "line", base), lambda: self.base_line(base))
+            own = self.check(("base-branch", "first-parents"), lambda: set(self.run(
                 "rev-list", "--first-parent", f"--max-count={COMMIT_SCAN}", self.head, "--")[1].decode().split()))
             index = None
-            if line is not None and own is not None:
+            if line and own is not None:
                 index, met = {}, False
                 for sha, when, subject in line:
                     if sha in own:
@@ -522,10 +536,10 @@ class Git:
                         break
                     if found := SQUASH_SUFFIX.search(subject.strip(" \t\r")):
                         index.setdefault(int(found.group(1)), []).append((sha, when))
-                if not met and line and (len(line) >= COMMIT_SCAN or len(own) >= COMMIT_SCAN):
+                if not met and (len(line) >= COMMIT_SCAN or len(own) >= COMMIT_SCAN):
                     index = None  # The shared history may lie past a window: what is the branch's own is unknown.
-            self.base_lines[base] = (line, index)
-        return self.base_lines[base]
+            self.base_indexes[base] = index
+        return self.base_indexes[base]
 
     def patch_ids(self, shas):
         """{sha: patch id} for commits whose diff Git can show within the scan's byte limit, else None."""
@@ -540,39 +554,32 @@ class Git:
         return ids
 
     def from_base_branch(self, number, base, merged_at, candidates):
-        """(the default-branch commit ending in "(#N)" that local Git shows to be the change's own squash on its base
-        branch, or None; whether that could be checked). candidates are those commits, newest first.
+        """The default-branch commit ending in "(#N)" that local Git shows to be the change's own squash on its base
+        branch, else None. candidates are those commits, newest first.
 
         A squash merged into another branch is taken only on evidence of that branch. Its first-parent line, before it
         meets the default branch's, holds a commit ending in "(#N)" committed within SQUASH_WINDOW of the change's
         merge, as the forge's squash is; the default-branch candidate is that very commit (the branch was merged in)
         or has the same patch (it was picked). A commit that only cites the change has neither its own place on the
-        base branch's line at the merge time nor, on the default branch, a copy of one. With the default branch
-        unknown, a candidate on the change's base line stands, as one on the default branch does."""
-        line, index = self.base_squashes(base)
-        if self.branch is None:
-            if line is None:
-                return None, False
-            on_line = {sha for sha, _, _ in line}
-            return next((sha for sha in reversed(candidates) if sha in on_line), None), True
-        if index is None:
-            return None, False
-        when = epoch(merged_at)
-        picks = [sha for sha, at in index.get(number, []) if when is not None and abs(at - when) <= SQUASH_WINDOW]
+        base branch's line at the merge time nor, on the default branch, a copy of one."""
+        index, when = self.base_squashes(base), epoch(merged_at)
+        if not index or when is None:
+            return None
+        # Only the one nearest the merge time stands for the forge's squash, not another commit dated into the window.
+        picks = [sha for sha, at in sorted(index.get(number, []), key=lambda pick: abs(pick[1] - when))
+                 if abs(at - when) <= SQUASH_WINDOW][:1]
         if not picks:
-            return None, True
-        merged = next((sha for sha in reversed(candidates) if sha in picks), None)
-        if merged is not None:
-            return merged, True
-        if self.compared >= MAX_PATCH_COMPARISONS:
-            return None, False
+            return None
+        merged = next((sha for sha in picks if sha in candidates), None)
+        if merged is not None or self.compared >= MAX_PATCH_COMPARISONS:
+            return merged
         self.compared += 1
         ours, theirs = list(reversed(candidates))[:BASE_PICKS], picks[:BASE_PICKS]
-        ids = self.check(("patch-ids", number), lambda: self.patch_ids(ours + theirs))
-        if ids is None:
-            return None, False
+        ids = self.check(("base-branch", "patch", number), lambda: self.patch_ids(ours + theirs))
+        if not ids:
+            return None
         wanted = {ids[sha] for sha in theirs if sha in ids}
-        return next((sha for sha in ours if ids.get(sha) in wanted), None), True
+        return next((sha for sha in ours if ids.get(sha) in wanted), None)
 
     def revert_merges(self):
         """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
@@ -1048,8 +1055,9 @@ class Context:
             if state_of(change) == "merged":
                 # A revert line quoted as code or in a block quote is an example, not a revert.
                 undone = re.findall(reverts, without_code(change.get("body") or ""))
-                if self.on_default(change):
-                    # Only a revert that reached the default branch clears a fix there.
+                if undone and self.on_default(change):
+                    # Only a revert that reached the default branch clears a fix there. Asked only of a revert, so a
+                    # change merged elsewhere is checked against its branch only when it matters.
                     self.reverted_changes.update(int(n) for n in undone)
                 if undone or is_revert(change.get("title"), change.get("body")):
                     continue  # A revert quotes the title it undoes: its keywords deliver nothing.
@@ -1120,7 +1128,7 @@ class Context:
 
     def on_default(self, change):
         """Whether a merged change reached the default branch: its target is the branch, or Git shows its merge."""
-        return change["number"] in self.git.merges or (
+        return self.git.merge_of(change["number"]) is not None or (
             self.git.branch is not None and str(change.get("base") or "") == self.git.branch)
 
     def branch(self):
@@ -1169,7 +1177,7 @@ def mentions(ctx, target, notes):
             state = state_of(row) if row else "not listed"
             entry = {"kind": "change", "number": number, "state": state}
             if state == "merged":
-                entry["merge_commit"] = ctx.git.merges.get(number)
+                entry["merge_commit"] = ctx.git.merge_of(number)
             rows.append(entry)
         elif kind == "unknown":
             rows.append({"kind": "unknown", "number": number, "state": "not listed"})
@@ -1186,7 +1194,7 @@ def mentions(ctx, target, notes):
 def linked_changes(ctx, number):
     rows = []
     for change, how in ctx.change_links.get(number, []):
-        merge = ctx.git.merges.get(change["number"])
+        merge = ctx.git.merge_of(change["number"])
         rows.append({"number": change["number"], "title": clean(change.get("title")), "relation": how,
                      "base": clean(change.get("base"), 200), "merged_at": change.get("mergedAt"),
                      "merge_commit": merge,
@@ -1311,9 +1319,11 @@ def facts(ctx, target, with_identifiers=True):
     similar = candidates(ctx, target, notes)
     cited = cited_commits(ctx, body, notes)
     paths, identifiers = check_names(ctx, body, notes, with_identifiers)
-    if any(row["number"] in ctx.git.unchecked_ties for row in linked):
-        notes.append("a change merged into another branch was not checked against that branch's history: "
-                     "its merge commit may be missing")
+    for row in linked:
+        if row["number"] in ctx.git.untied:
+            notes.append(f"change {ctx.change_ref(row['number'])} merged into another branch has a default-branch "
+                         "commit ending in its number that local Git does not show to be its squash: no merge commit "
+                         "is shown for it")
     delivered = []
     for row in linked if not ctx.git.revert_capped else []:
         if row["relation"] == "closes" and not row["reverted"] and (
