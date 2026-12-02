@@ -29,8 +29,10 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -45,51 +47,94 @@ func (p EvictPolicy) enabled() bool { return p.MaxAge > 0 || p.MaxBytes > 0 }
 // evictEvery is how often the idle worker runs an eviction pass.
 const evictEvery = time.Hour
 
+// evictTimeout bounds one pass, so it delays the next request by at most this. A pass cut short
+// keeps every head it had not yet removed; tests shorten it.
+var evictTimeout = 5 * time.Minute
+
 // usedMarker is the file the API touches when it uses a head; its time is the head's last use.
 const usedMarker = "used"
 
+// markerMode lets the group write a use mark, so the api can refresh a mark the worker made even
+// when the two run as different users that share the volume's group.
+const markerMode = 0o660
+
 // MarkUsed records that a head was used at t. A ready head already has its mark, made with its
 // status, so this only changes a time and needs no new file. It never creates a head directory.
+// Setting an explicit time needs the file's owner; when the api does not own the mark, it sets the
+// mark to the current time, which needs only write permission.
 func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 	dir := s.HeadDir(repo, sha)
 	if _, err := os.Stat(dir); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, usedMarker)
-	if err := os.Chtimes(path, t, t); !errors.Is(err, fs.ErrNotExist) {
+	err := os.Chtimes(path, t, t)
+	if errors.Is(err, fs.ErrPermission) {
+		return touchNow(path)
+	} else if !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o640)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, markerMode)
 	if err != nil {
 		return err
 	}
 	if err := f.Close(); err != nil {
 		return err
 	}
+	os.Chmod(path, markerMode) // the umask may have taken the group's write bit
 	return os.Chtimes(path, t, t)
 }
 
-// restore puts a head moved out by a pass that stopped before confirming it back where its status
-// says it belongs. It never replaces a head that is there.
+// touchNow sets a file's times to the current time (utimensat with UTIME_NOW), which a user who
+// may write the file can do without owning it.
+func touchNow(path string) error {
+	now := int64(-1) // UTIME_NOW on the BSDs and macOS
+	if runtime.GOOS == "linux" {
+		now = 1<<30 - 1
+	}
+	ts := []syscall.Timespec{{Nsec: now}, {Nsec: now}}
+	if err := syscall.UtimesNano(path, ts); err != nil {
+		return &fs.PathError{Op: "touch", Path: path, Err: err}
+	}
+	return nil
+}
+
+// fromFile, in a pending trash entry, holds the head's place relative to the store's root. It is
+// written before the head is moved in, so a pass that stopped can put the head back without
+// reading the head's status.
+const fromFile = "from"
+
+var headPlace = regexp.MustCompile(`^indexes/[0-9a-f]{24}/(?:[0-9a-f]{40}|[0-9a-f]{64})/[0-9a-f]{16}$`)
+
+// restore puts a head moved out by a pass that stopped before confirming it back where it was taken
+// from: the place the pass recorded, or, for an entry without one, where its status says it belongs.
+// It never replaces a head that is there.
 func (s *Store) restore(moved string) error {
-	b, err := os.ReadFile(filepath.Join(moved, "status.json"))
-	if err != nil {
-		return err
+	var dst string
+	if b, err := os.ReadFile(filepath.Join(filepath.Dir(moved), fromFile)); err == nil &&
+		headPlace.MatchString(string(b)) {
+		dst = filepath.Join(s.root, filepath.FromSlash(string(b)))
+	} else {
+		b, err := os.ReadFile(filepath.Join(moved, "status.json"))
+		if err != nil {
+			return err
+		}
+		var st Status
+		if err := json.Unmarshal(b, &st); err != nil {
+			return err
+		}
+		if st.Repo == "" || !fullSHA.MatchString(st.SHA) || !toolsetID.MatchString(st.Toolset) {
+			return errors.New("the status does not say where the head belongs")
+		}
+		dst = filepath.Join(s.root, "indexes", repoID(st.Repo), st.SHA, st.Toolset)
 	}
-	var st Status
-	if err := json.Unmarshal(b, &st); err != nil {
-		return err
-	}
-	if st.Repo == "" || !fullSHA.MatchString(st.SHA) || !toolsetID.MatchString(st.Toolset) {
-		return errors.New("the status does not say where the head belongs")
-	}
-	dst := filepath.Join(s.root, "indexes", repoID(st.Repo), st.SHA, st.Toolset)
 	if _, err := os.Lstat(dst); err == nil {
 		// Only a ready head of the same commit makes this copy redundant; anything else in its place
 		// (a failed or partial run) leaves the copy kept and reported.
 		if b, err := os.ReadFile(filepath.Join(dst, "status.json")); err == nil {
 			var there Status
-			if json.Unmarshal(b, &there) == nil && there.State == StateReady && there.Repo == st.Repo && there.SHA == st.SHA {
+			if json.Unmarshal(b, &there) == nil && there.State == StateReady &&
+				there.SHA == filepath.Base(filepath.Dir(dst)) && repoID(there.Repo) == filepath.Base(filepath.Dir(filepath.Dir(dst))) {
 				return errPlaceTaken
 			}
 		}
@@ -188,6 +233,9 @@ type evictable struct {
 	size                              int64
 	lastUse                           time.Time
 	kept, judged                      bool
+	// current is a head of this toolset. The api serves only those, so a ref tip protects only
+	// them: a copy an older toolset built of the same commit is never served again.
+	current bool
 }
 
 // errOverBudget reports a pass that kept more than the budget: every head left was protected.
@@ -219,9 +267,6 @@ func (s *Store) queuedHead(repoKey, sha string) bool {
 // Evict runs one pass and returns the heads it removed, as repo@sha.
 func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	tips func(context.Context, string) (map[string]bool, error), now time.Time) ([]string, error) {
-	if !p.enabled() {
-		return nil, nil
-	}
 	var failures []error
 	trash := filepath.Join(s.root, "evicting")
 	// What an interrupted pass left in the trash. A head is moved to pending-* and renamed delete-* only
@@ -243,7 +288,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			if _, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
 				err = os.RemoveAll(entry) // stopped before the head moved in, or after it went back
 			} else if err = s.restore(moved); err == nil {
-				os.Remove(entry)
+				err = os.RemoveAll(entry) // the head is back in its place: only the record of it is left
 			} else if errors.Is(err, errPlaceTaken) {
 				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
 			}
@@ -258,6 +303,10 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 				total += left
 			}
 		}
+	}
+	// Recovery runs even with both rules off: a head a stopped pass left pending is put back.
+	if !p.enabled() {
+		return nil, errors.Join(failures...)
 	}
 	byID := map[string]Repo{}
 	for _, r := range repos {
@@ -294,12 +343,20 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			continue
 		}
 		repo, known := byID[rd.Name()]
-		shaDirs, _ := os.ReadDir(filepath.Join(root, rd.Name()))
+		// A directory that cannot be listed hides heads the pass can neither judge nor count: they
+		// are kept, and the failure is reported.
+		shaDirs, err := os.ReadDir(filepath.Join(root, rd.Name()))
+		if err != nil {
+			failures = append(failures, err)
+		}
 		for _, sd := range shaDirs {
 			if !sd.IsDir() {
 				continue
 			}
-			toolDirs, _ := os.ReadDir(filepath.Join(root, rd.Name(), sd.Name()))
+			toolDirs, err := os.ReadDir(filepath.Join(root, rd.Name(), sd.Name()))
+			if err != nil {
+				failures = append(failures, err)
+			}
 			for _, td := range toolDirs {
 				if ctx.Err() != nil {
 					return nil, errors.Join(append(failures, ctx.Err())...)
@@ -308,7 +365,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 					continue
 				}
 				h := &evictable{dir: filepath.Join(root, rd.Name(), sd.Name(), td.Name()), repoKey: rd.Name(),
-					sha: sd.Name(), checkout: repo.Checkout, name: repo.Name + "@" + sd.Name()}
+					sha: sd.Name(), checkout: repo.Checkout, name: repo.Name + "@" + sd.Name(),
+					current: td.Name() == s.toolset.ID()}
 				var sizeErr error
 				if p.MaxBytes > 0 {
 					h.size, sizeErr = treeSize(ctx, h.dir)
@@ -320,12 +378,19 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 					// (its earlier use was never recorded). Only heads this pass judges are touched.
 					// Dated first under another name, then linked into place: a link never replaces a mark
 					// the api made meanwhile.
-					if f, err := os.CreateTemp(h.dir, ".used-*"); err == nil {
+					// The mark is left group-writable, so an api of another user can refresh it.
+					f, err := os.CreateTemp(h.dir, ".used-*")
+					if err == nil {
 						f.Close()
-						if os.Chtimes(f.Name(), now, now) == nil {
-							os.Link(f.Name(), filepath.Join(h.dir, usedMarker))
+						if err = os.Chmod(f.Name(), markerMode); err == nil {
+							if err = os.Chtimes(f.Name(), now, now); err == nil {
+								err = os.Link(f.Name(), filepath.Join(h.dir, usedMarker))
+							}
 						}
 						os.Remove(f.Name())
+					}
+					if err != nil && !errors.Is(err, fs.ErrExist) {
+						failures = append(failures, fmt.Errorf("marking %s, kept until it has a mark: %w", h.name, err))
 					}
 				}
 				h.lastUse = use
@@ -361,8 +426,12 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	// idle checks a candidate again just before it is removed: the scan may be minutes old.
 	idle := func(h *evictable) bool {
-		t := tipsOf(h)
-		if t == nil || t[h.sha] || ctx.Err() != nil {
+		if h.current {
+			if t := tipsOf(h); t == nil || t[h.sha] {
+				return false
+			}
+		}
+		if ctx.Err() != nil {
 			return false
 		}
 		st, use, err := lastUse(h.dir)
@@ -384,12 +453,23 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			failures = append(failures, err)
 			return
 		}
+		// Where the head came from is recorded before it moves, so a stop at any point after can put
+		// it back without reading its status.
+		rel, err := filepath.Rel(s.root, h.dir)
+		if err == nil {
+			err = os.WriteFile(filepath.Join(out, fromFile), []byte(filepath.ToSlash(rel)), 0o640)
+		}
+		if err != nil {
+			os.RemoveAll(out) // the head is not in it
+			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+			return
+		}
 		if s.beforeRename != nil {
 			s.beforeRename(h.dir)
 		}
 		moved := filepath.Join(out, "head")
 		if err := os.Rename(h.dir, moved); err != nil {
-			os.Remove(out)
+			os.RemoveAll(out) // the head is not in it
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return
 		}
@@ -402,7 +482,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			if err := os.Rename(moved, h.dir); err != nil {
 				failures = append(failures, fmt.Errorf("%s was marked used while it was removed: %w", h.name, err))
 			} else {
-				os.Remove(out)
+				os.RemoveAll(out) // the head is back: only the record of its place is left
 			}
 			return
 		}
@@ -420,6 +500,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			left, _ := treeSize(ctx, out)
 			total -= max(h.size-left, 0)
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+			// As for trash found at the start of a pass: no removal can give those bytes back, so the
+			// size rule stops here rather than take another head for them.
+			stuck = true
 			return
 		}
 		os.Remove(filepath.Dir(h.dir))               // the commit's directory, once empty
@@ -448,7 +531,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	if sizeRule {
 		sort.SliceStable(heads, func(i, j int) bool { return heads[i].lastUse.Before(heads[j].lastUse) })
 		for _, h := range heads {
-			if total <= p.MaxBytes || ctx.Err() != nil {
+			if total <= p.MaxBytes || stuck || ctx.Err() != nil {
 				break
 			}
 			if !h.kept {

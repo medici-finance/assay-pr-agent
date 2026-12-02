@@ -16,6 +16,9 @@ func TestMain(m *testing.M) {
 	if name := filepath.Base(os.Args[0]); strings.HasPrefix(name, "stub-") {
 		os.Exit(stubIndexer(strings.TrimPrefix(name, "stub-"), os.Args[1:]))
 	}
+	if root := os.Getenv("CODE_INTEL_TEST_MARK_ROOT"); root != "" {
+		os.Exit(markAsAnotherUser(root)) // started by TestTheApiRefreshesAMarkItDoesNotOwn
+	}
 	os.Exit(m.Run())
 }
 

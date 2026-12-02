@@ -228,10 +228,12 @@ func (s *Store) WriteStatus(st Status) error {
 	}
 	if st.State == StateReady {
 		// The use mark comes with a ready status, so marking the head later needs no new file. If it
-		// cannot be made, eviction keeps the head until it has one.
-		path := filepath.Join(s.HeadDir(st.Repo, st.SHA), "used")
-		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640); err == nil {
+		// cannot be made, eviction keeps the head until it has one. It is group-writable whatever the
+		// umask, so an api running as another user of the volume's group can refresh it.
+		path := filepath.Join(s.HeadDir(st.Repo, st.SHA), usedMarker)
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, markerMode); err == nil {
 			f.Close()
+			os.Chmod(path, markerMode)
 			when := st.Updated
 			if when.IsZero() {
 				when = time.Now()

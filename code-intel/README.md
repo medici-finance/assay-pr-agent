@@ -135,7 +135,8 @@ For each request the worker:
 ### Eviction
 
 Between requests, at most once an hour (so under steady load too), the worker removes old
-heads from the index volume.
+heads from the index volume. A pass stops after five minutes, keeping every head it has not yet
+removed, so it delays the next request by at most that.
 A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the heads the worker
 can judge hold more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently
 used heads are removed. Setting either to 0 turns that rule off. The budget is checked once an
@@ -143,7 +144,10 @@ hour, not before each request, so a burst of indexing can take the volume past i
 pass. Heads of a repository no longer configured are not counted: remove them by hand. If any
 repository's refs cannot be read, the size rule waits for the next pass and the worker logs why. A head's last use is its latest
 index or status write, or the last time the api container served a query from it or answered
-an index request for it. The api marks a head each time, at most once a minute.
+an index request for it. The api marks a head each time, at most once a minute. The worker makes
+each mark group-writable, and an api that does not own a mark sets it to the current time, which
+needs only write permission: the two containers may run as different users that share the
+volume's group (`fsGroup`).
 
 Eviction fails closed. These heads are always kept:
 
@@ -152,7 +156,8 @@ Eviction fails closed. These heads are always kept:
   from being run again;
 - the tip of any ref in its repository's checkout: the default branch, and the pull request
   heads the checkout has fetched. If the refs cannot be read, or the checkout has none, every
-  head of that repository is kept;
+  head of that repository is kept. This holds for heads of the current toolset only: a copy an
+  older toolset built is never served again, so it goes by the other rules;
 - a head used in the last hour. A query or an index request marks its head before it reads the
   head's status. The worker checks that mark just before it renames a head away, and again just
   after, putting the head back if the mark arrived in between, or if it cannot tell. So an index
@@ -171,17 +176,21 @@ renamed out of the index tree in one step and deleted. A query that races the re
 `not_indexed`, never a wrong result. A removed head answers `not_indexed` from then on, even if
 the api still holds it in memory, until a new index request indexes it again. When protected
 heads alone exceed the budget, nothing more is removed and the worker logs it, as it logs a head
-it failed to remove. What a deletion leaves behind still counts toward the budget until a later pass deletes it, and
-while that leftover cannot be deleted the size rule waits, as it does for unreadable refs. Ref tips
+it failed to remove, a directory it cannot list and a use mark it cannot make. What a deletion
+leaves behind still counts toward the budget until a later pass deletes it, and while that
+leftover cannot be deleted the size rule waits, from the failed deletion on, as it does for
+unreadable refs. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
 and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
 Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable
 refs. That includes a harmless one: a dangling `origin/HEAD` left after the upstream default branch
 was renamed. Run `git remote set-head origin --auto` in that checkout to clear it.
 
-A head is first moved into the trash as pending, and marked for deletion only after its last
-check. If the worker stops in between, the next pass puts the pending head back where its status
-says it belongs, and finishes only the deletions that were confirmed. A pending entry with no head
+A head is first moved into the trash as pending, with a record of where it came from written
+before it moves, and marked for deletion only after its last check. If the worker stops in
+between, the next pass puts the pending head back where it came from, whether or not its status
+can still be read, and finishes only the deletions that were confirmed. This recovery runs even
+while both rules are off. A pending entry with no head
 in it, or whose place now holds a ready head of the same commit, is removed; one whose place holds
 anything else is kept and reported.
 
