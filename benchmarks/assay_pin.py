@@ -8,7 +8,7 @@ import subprocess
 
 
 def git(repo, *args):
-    return subprocess.check_output(["git", "-C", str(repo), *args])
+    return subprocess.check_output(["git", "--no-replace-objects", "-C", str(repo), *args])
 
 
 def make_pin(repo, default, tag):
@@ -16,6 +16,7 @@ def make_pin(repo, default, tag):
     if tag is not None:
         ref = "refs/tags/" + tag
         git(repo, "check-ref-format", ref)
+        ref = git(repo, "show-ref", "--verify", "--hash", ref).decode().strip()
     commit = git(repo, "rev-parse", "--verify", ref + "^{commit}").decode().strip()
     tree = git(repo, "ls-tree", "-rz", commit + ":src/cursor_pr")
     blobs = {}
@@ -58,9 +59,17 @@ if __name__ == "__main__":
     parser.add_argument("repo", type=Path)
     parser.add_argument("default_commit")
     parser.add_argument("output", type=Path)
-    parser.add_argument("--tag")
+    source = parser.add_mutually_exclusive_group()
+    source.add_argument("--tag")
+    source.add_argument("--from-pin", type=Path)
     args = parser.parse_args()
-    result = make_pin(args.repo, args.default_commit, args.tag)
+    if args.from_pin:
+        result = load_pin(args.from_pin)
+        expected = make_pin(args.repo, result["commit"], None)
+        if dict(result, tag=None) != expected:
+            parser.error("saved pin differs from its Git tree")
+    else:
+        result = make_pin(args.repo, args.default_commit, args.tag)
     with args.output.open("x") as stream:
         json.dump(result, stream, sort_keys=True)
         stream.write("\n")

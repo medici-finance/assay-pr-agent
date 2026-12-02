@@ -10,6 +10,12 @@ import uuid
 from unittest.mock import patch
 
 from assay_pin import load_pin, verify_package
+# A restored source tree can share mtimes with stale bytecode from a different revision.
+import tempfile
+_bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
+sys.pycache_prefix = _bytecode.name
+sys.dont_write_bytecode = True
+
 from cursor_pr import bench, cli, engine
 
 root = Path(__file__).resolve().parent

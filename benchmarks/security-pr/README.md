@@ -63,7 +63,7 @@ For the live pilot, install Docker, npm and Codex CLI, then sign in with a ChatG
 
 ```sh
 "$rig/build-helpers.sh" "$host"
-"$rig/build-image.sh" ${tag:+--tag "$tag"}
+"$rig/build-image.sh" --from-pin "$work/assay-pin.json"
 export SECPRBENCH_REPOS_ROOT="$work/repos"
 "$envdir/bin/python" "$rig/stage-dev.py" "$host" pilot --prepare-sources
 ```

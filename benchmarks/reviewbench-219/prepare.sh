@@ -8,7 +8,7 @@ work=$(CDPATH='' cd -- "$1" && pwd)
 shift
 commit=$(python3 "$rig/../assay_pin.py" "$repo" 14d0db62bfb9a418f8ce411446f2f3b769ff63ac "$work/assay-pin.json" "$@")
 mkdir "$work/reviewer"
-git -C "$repo" archive "$commit" -- src LICENSE README.md pyproject.toml uv.lock > "$work/assay.tar"
+git --no-replace-objects -C "$repo" archive "$commit" -- src LICENSE README.md pyproject.toml uv.lock > "$work/assay.tar"
 tar xf "$work/assay.tar" -C "$work/reviewer"
 rm "$work/assay.tar"
 git init -q "$work/judge-source"

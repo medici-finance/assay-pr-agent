@@ -10,6 +10,12 @@ import subprocess
 import tempfile
 import time
 
+# A restored source tree can share mtimes with stale bytecode from a different revision.
+import sys
+_bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
+sys.pycache_prefix = _bytecode.name
+sys.dont_write_bytecode = True
+
 from cursor_pr import engine, login, security, severity
 from cursor_pr.source import File
 

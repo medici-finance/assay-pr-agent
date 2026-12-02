@@ -1,4 +1,3 @@
-import hashlib
 from pathlib import Path
 import subprocess
 import sys
@@ -25,11 +24,17 @@ class TestReleasePin(unittest.TestCase):
             git("add", "src")
             git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "fixture")
             git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "tag", "-am", "release", "v1")
-            git("branch", "v2")
+            git("branch", "refs/tags/v2")
             pin = assay_pin.make_pin(repo, "", "v1")
             self.assertEqual(pin["commit"], git("rev-parse", "HEAD"))
             with self.assertRaises(subprocess.CalledProcessError):
                 assay_pin.make_pin(repo, "", "v2")
+            init.write_text("replacement = True")
+            git("add", "src")
+            git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "replacement")
+            git("replace", pin["commit"], git("rev-parse", "HEAD"))
+            self.assertEqual(assay_pin.make_pin(repo, "", "v1"), pin)
+            init.write_bytes(b"")
             with patch.dict(sys.modules, {"cursor_pr": types.SimpleNamespace(__file__=str(init))}):
                 self.assertEqual(assay_pin.verify_package(pin), pin["commit"])
                 init.write_text("different = True")
