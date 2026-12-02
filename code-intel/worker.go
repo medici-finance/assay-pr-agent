@@ -46,8 +46,6 @@ func (w *Worker) maybeEvict(ctx context.Context, now time.Time) {
 		return
 	}
 	w.lastEvict = now
-	ctx, cancel := context.WithTimeout(ctx, evictTimeout)
-	defer cancel()
 	evicted, err := w.store.Evict(ctx, w.evict, w.repos, w.tips, now)
 	if err != nil {
 		w.logf("eviction: %v", err)

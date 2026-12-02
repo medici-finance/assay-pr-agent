@@ -831,8 +831,12 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 		if err := os.Symlink(shared, marker); err != nil {
 			t.Fatal(err)
 		}
+		before := time.Now().Add(-time.Second)
 		if err := store.MarkUsed(repoName, sha1, time.Now()); err != nil {
 			t.Fatalf("a mark this user may write but does not own was not refreshed: %v", err)
+		}
+		if info, err := os.Stat(marker); err != nil || info.ModTime().Before(before) {
+			t.Fatalf("the mark's time did not move: %v %v", info.ModTime(), err)
 		}
 		return
 	}
@@ -844,6 +848,7 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 		}
 		if info, err := os.Stat(dir); err == nil && info.Mode().Perm()&0o005 != 0o005 {
 			os.Chmod(dir, info.Mode().Perm()|0o055) // the api's user must reach the head
+			t.Cleanup(func() { os.Chmod(dir, info.Mode().Perm()) })
 		}
 	}
 	if err := os.Chown(marker, worker, group); err != nil {
@@ -963,36 +968,6 @@ func TestAFailedDeletionHoldsTheSizeRuleForThePass(t *testing.T) {
 	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
 	if !exists(b) || !exists(c) || err == nil {
 		t.Fatalf("a head was evicted for bytes a failed deletion left (b=%v c=%v err=%v)", exists(b), exists(c), err)
-	}
-}
-
-func TestAPassStopsAtItsDeadline(t *testing.T) {
-	store := testStore(t)
-	now := time.Now()
-	head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
-	defer func(d time.Duration) { evictTimeout = d }(evictTimeout)
-	evictTimeout = 50 * time.Millisecond
-	slow := func(ctx context.Context, _ string) (map[string]bool, error) {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(5 * time.Second):
-			return map[string]bool{}, nil
-		}
-	}
-	var logged atomic.Value
-	w := &Worker{store: store, repos: evictRepos(), evict: testPolicy, tips: slow,
-		logf: func(f string, a ...any) { logged.Store(fmt.Sprintf(f, a...)) }}
-	start := time.Now()
-	w.maybeEvict(context.Background(), now)
-	if took := time.Since(start); took > 2*time.Second {
-		t.Fatalf("the pass ran %v past its deadline", took)
-	}
-	if !exists(store.HeadDir(repoName, sha1)) {
-		t.Fatal("a pass cut short removed a head it had not judged")
-	}
-	if msg, _ := logged.Load().(string); !strings.Contains(msg, "deadline") {
-		t.Fatalf("the cut-short pass was not reported: %q", msg)
 	}
 }
 

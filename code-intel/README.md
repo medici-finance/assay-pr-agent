@@ -135,8 +135,7 @@ For each request the worker:
 ### Eviction
 
 Between requests, at most once an hour (so under steady load too), the worker removes old
-heads from the index volume. A pass stops after five minutes, keeping every head it has not yet
-removed, so it delays the next request by at most that.
+heads from the index volume.
 A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the heads the worker
 can judge hold more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently
 used heads are removed. Setting either to 0 turns that rule off. The budget is checked once an

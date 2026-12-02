@@ -47,10 +47,6 @@ func (p EvictPolicy) enabled() bool { return p.MaxAge > 0 || p.MaxBytes > 0 }
 // evictEvery is how often the idle worker runs an eviction pass.
 const evictEvery = time.Hour
 
-// evictTimeout bounds one pass, so it delays the next request by at most this. A pass cut short
-// keeps every head it had not yet removed; tests shorten it.
-var evictTimeout = 5 * time.Minute
-
 // usedMarker is the file the API touches when it uses a head; its time is the head's last use.
 const usedMarker = "used"
 
@@ -68,10 +64,7 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 		return err
 	}
 	path := filepath.Join(dir, usedMarker)
-	err := os.Chtimes(path, t, t)
-	if errors.Is(err, fs.ErrPermission) {
-		return touchNow(path)
-	} else if !errors.Is(err, fs.ErrNotExist) {
+	if err := setUse(path, t); !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, markerMode)
@@ -82,17 +75,30 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 		return err
 	}
 	os.Chmod(path, markerMode) // the umask may have taken the group's write bit
-	return os.Chtimes(path, t, t)
+	return setUse(path, t)     // the worker may have made the mark meanwhile
+}
+
+// setUse dates a mark at t, or at the current time when this user may write the mark but does not
+// own it.
+func setUse(path string, t time.Time) error {
+	err := os.Chtimes(path, t, t)
+	if errors.Is(err, fs.ErrPermission) {
+		return touchNow(path)
+	}
+	return err
 }
 
 // touchNow sets a file's times to the current time (utimensat with UTIME_NOW), which a user who
 // may write the file can do without owning it.
 func touchNow(path string) error {
-	now := int64(-1) // UTIME_NOW on the BSDs and macOS
-	if runtime.GOOS == "linux" {
-		now = 1<<30 - 1
+	ts := make([]syscall.Timespec, 2)
+	for i := range ts {
+		if runtime.GOOS == "linux" {
+			ts[i].Nsec = 1<<30 - 1 // UTIME_NOW
+		} else {
+			ts[i].Nsec = -1 // UTIME_NOW on macOS and FreeBSD
+		}
 	}
-	ts := []syscall.Timespec{{Nsec: now}, {Nsec: now}}
 	if err := syscall.UtimesNano(path, ts); err != nil {
 		return &fs.PathError{Op: "touch", Path: path, Err: err}
 	}
@@ -288,7 +294,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			if _, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
 				err = os.RemoveAll(entry) // stopped before the head moved in, or after it went back
 			} else if err = s.restore(moved); err == nil {
-				err = os.RemoveAll(entry) // the head is back in its place: only the record of it is left
+				// The head is back in its place: only the record is left.
+				os.Remove(filepath.Join(entry, fromFile))
+				err = os.Remove(entry)
 			} else if errors.Is(err, errPlaceTaken) {
 				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
 			}
@@ -469,7 +477,10 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		}
 		moved := filepath.Join(out, "head")
 		if err := os.Rename(h.dir, moved); err != nil {
-			os.RemoveAll(out) // the head is not in it
+			// Only the record goes: if the head did move in after all, the entry stays pending and
+			// the next pass puts it back.
+			os.Remove(filepath.Join(out, fromFile))
+			os.Remove(out)
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return
 		}
@@ -482,7 +493,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			if err := os.Rename(moved, h.dir); err != nil {
 				failures = append(failures, fmt.Errorf("%s was marked used while it was removed: %w", h.name, err))
 			} else {
-				os.RemoveAll(out) // the head is back: only the record of its place is left
+				os.Remove(filepath.Join(out, fromFile)) // the head is back: only the record is left
+				os.Remove(out)
 			}
 			return
 		}
