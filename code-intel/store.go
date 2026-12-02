@@ -177,6 +177,8 @@ type Store struct {
 	// lastRepo is the repository Next returned last.
 	mu       sync.Mutex
 	lastRepo string
+	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
+	beforeRename func(dir string)
 }
 
 func repoID(name string) string {

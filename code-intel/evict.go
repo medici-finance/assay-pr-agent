@@ -64,9 +64,10 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 	return os.Chtimes(path, t, t)
 }
 
-// RefTips lists the commits the checkout's refs and HEAD point at, every tag peeled to its commit
-// however deeply tags nest. A checkout with no ref at all is an error: its default branch is unknown,
-// not absent. So is a ref that cannot be peeled to a commit.
+// RefTips lists the commits the checkout's refs and HEAD point at, every tag peeled however deeply
+// tags nest. A tag of a tree or a blob names no commit, so no head, and is skipped. A checkout with no
+// ref at all is an error: its default branch is unknown, not absent. So is a ref whose object is
+// missing.
 func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -84,10 +85,10 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 	if len(objects) == 0 {
 		return nil, errors.New("the checkout has no refs")
 	}
-	// One batch peels every ref: <object>^{commit} follows any chain of tags to the commit.
+	// One batch peels every ref: <object>^{} follows any chain of tags to the object at its end.
 	var in bytes.Buffer
 	for _, oid := range objects {
-		in.WriteString(oid + "^{commit}\n")
+		in.WriteString(oid + "^{}\n")
 	}
 	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "--batch-check")
 	cmd.Env, cmd.Stdin = env, &in
@@ -100,10 +101,16 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 	}
 	for _, line := range lines {
 		f := strings.Fields(line)
-		if len(f) != 3 || f[1] != "commit" || !fullSHA.MatchString(f[0]) {
-			return nil, fmt.Errorf("a ref does not peel to a commit: %q", line)
+		if len(f) != 3 || !fullSHA.MatchString(f[0]) {
+			return nil, fmt.Errorf("a ref could not be peeled: %q", line)
 		}
-		tips[f[0]] = true
+		switch f[1] {
+		case "commit":
+			tips[f[0]] = true
+		case "tree", "blob":
+		default:
+			return nil, fmt.Errorf("a ref peels to a %s", f[1])
+		}
 	}
 	// A detached HEAD is on no ref; an unborn one names nothing.
 	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "rev-parse", "-q", "--verify",
@@ -161,10 +168,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// What an interrupted pass had already taken out of the tree. What cannot be removed is reported
 	// and left; it does not stop the pass.
 	var total int64
+	// Trash that cannot be emptied still takes room, but no removal can give it back: the size rule
+	// waits until it can be emptied, as it waits for unreadable refs.
+	stuck := false
 	if err := os.RemoveAll(trash); err != nil {
 		failures = append(failures, err)
+		stuck = true
 		if p.MaxBytes > 0 {
-			left, _ := treeSize(ctx, trash) // bytes still on the volume count toward the budget
+			left, _ := treeSize(ctx, trash)
 			total += left
 		}
 	}
@@ -279,14 +290,31 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			failures = append(failures, err)
 			return
 		}
-		if err := os.Rename(h.dir, filepath.Join(out, "head")); err != nil {
+		if s.beforeRename != nil {
+			s.beforeRename(h.dir)
+		}
+		moved := filepath.Join(out, "head")
+		if err := os.Rename(h.dir, moved); err != nil {
 			os.Remove(out)
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return
 		}
+		// The api marks a head before it reads the head's status. A mark made between the last check
+		// and the rename is seen here, and the head goes back, so a request that read it as ready was
+		// right; one that reads the status after the rename finds it gone and queues it again.
+		if _, use, err := lastUse(moved); err == nil && now.Sub(use) < p.Recent {
+			if err := os.Rename(moved, h.dir); err != nil {
+				failures = append(failures, fmt.Errorf("%s was marked used while it was removed: %w", h.name, err))
+			} else {
+				os.Remove(out)
+				return
+			}
+		}
 		if err := os.RemoveAll(out); err != nil {
-			// Out of the tree, so no longer served, but its bytes are still on the volume: they stay in
-			// the budget, and the next pass tries again to delete them.
+			// Out of the tree, so no longer served. What could not be deleted stays in the budget, and
+			// the next pass tries again.
+			left, _ := treeSize(ctx, out)
+			total -= max(h.size-left, 0)
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return
 		}
@@ -307,7 +335,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	// The size rule needs every counted repository's refs: a repository it cannot judge would hold
 	// bytes it can never give back, and the rule would take them from the others instead.
-	sizeRule := p.MaxBytes > 0 && total > p.MaxBytes
+	sizeRule := p.MaxBytes > 0 && total > p.MaxBytes && !stuck
 	for _, h := range heads {
 		if sizeRule && h.judged && tipsOf(h) == nil {
 			sizeRule = false

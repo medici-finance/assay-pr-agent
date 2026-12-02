@@ -535,3 +535,88 @@ func TestBytesLeftInTheTrashStillCount(t *testing.T) {
 		t.Fatalf("the pass stopped as if a's bytes were reclaimed (evicted %v)", evicted)
 	}
 }
+
+func TestTagsOfTreesAndBlobsNameNoHeadButDoNotFail(t *testing.T) {
+	repo, sha := gitRepo(t)
+	run := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(gitEnv(t.TempDir()), "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("tag", "-a", "tree-tag", "-m", "a tree", sha+"^{tree}")
+	run("tag", "-a", "blob-tag", "-m", "a blob", run("rev-parse", sha+":pkg/a.py"))
+	tips, err := RefTips(context.Background(), repo, t.TempDir())
+	if err != nil {
+		t.Fatalf("a tag of a tree or a blob made the refs unreadable: %v", err)
+	}
+	if !tips[sha] {
+		t.Fatalf("%s not among %v", sha, tips)
+	}
+}
+
+func TestAHeadMarkedJustBeforeItsRenameIsPutBack(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	// The api marks the head after the worker's last check, before the rename.
+	store.beforeRename = func(string) { store.MarkUsed(repoName, sha1, time.Now()) }
+	evicted, _ := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if !exists(old) || len(evicted) != 0 {
+		t.Fatalf("kept=%v evicted=%v", exists(old), evicted)
+	}
+}
+
+func TestOnlyTheBytesAPartialDeletionLeftStillCount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	a := head(t, store, sha1, StateReady, 4000, now.Add(-5*24*time.Hour))
+	b := head(t, store, sha2, StateReady, 400, now.Add(-4*24*time.Hour))
+	locked := filepath.Join(a, "locked")
+	os.MkdirAll(locked, 0o750)
+	os.WriteFile(filepath.Join(locked, "f"), make([]byte, 10), 0o640)
+	os.Chmod(locked, 0o500)
+	t.Cleanup(func() {
+		filepath.WalkDir(store.root, func(p string, d os.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				os.Chmod(p, 0o750)
+			}
+			return nil
+		})
+	})
+	sb, _ := treeSize(context.Background(), b)
+	policy := testPolicy
+	policy.MaxAge = 0
+	policy.MaxBytes = sb + 100 // b and a's 10 undeletable bytes fit once a's 4000 are gone
+	store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(b) {
+		t.Fatal("b was evicted for bytes a's deletion had already freed")
+	}
+}
+
+func TestATrashThatCannotBeEmptiedHoldsTheSizeRule(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	stuck := filepath.Join(store.root, "evicting", "head-x", "locked")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "f"), make([]byte, 5000), 0o640)
+	os.Chmod(stuck, 0o500)
+	defer os.Chmod(stuck, 0o750)
+	recent := head(t, store, sha1, StateReady, 10, now.Add(-2*24*time.Hour))
+	policy := testPolicy
+	policy.MaxBytes = 1000
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(recent) || err == nil {
+		t.Fatalf("a head was evicted for bytes no eviction can free (kept=%v, err=%v)", exists(recent), err)
+	}
+}
