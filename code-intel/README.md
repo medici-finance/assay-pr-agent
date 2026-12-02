@@ -145,10 +145,11 @@ Eviction fails closed. These heads are always kept:
   head of that repository is kept;
 - a head used in the last hour. A query or an index request marks its head before it reads the
   head's status. The worker checks that mark just before it renames a head away, and again just
-  after, putting the head back if the mark arrived in between. So either the head is kept, or the
-  request finds it gone: a query then answers `not_indexed`, and an index request queues it again
-  rather than answering `ready`. A load already under way when the head is removed answers
-  `not_indexed`;
+  after, putting the head back if the mark arrived in between, or if it cannot tell. So an index
+  request never answers `ready` for a head that is then removed. A request that reads the status
+  in that moment may find the head missing even though it is put back: a query then answers
+  `not_indexed`, and an index request queues it, which the worker skips once it sees the head
+  ready. A load already under way when a head is removed answers `not_indexed`;
 - a head whose status cannot be read, or whose repository is no longer configured.
 
 A pull request head fetched by id is on no ref, so it is kept only while it is used. Asking for
