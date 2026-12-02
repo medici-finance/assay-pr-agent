@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -306,8 +307,8 @@ func TestStartClearsWhatAKilledFetchLeftInEveryClone(t *testing.T) {
 	// a stale lock, and a clone half made.
 	packs := filepath.Join(ClonePath(f.root, b, false), "objects", "pack")
 	left := []string{filepath.Join(packs, "tmp_pack_x"), filepath.Join(packs, "pack-dead.pack"),
-		filepath.Join(ClonePath(f.root, b, false), "shallow.lock"), filepath.Join(f.root, ".init-x", "objects"),
-		filepath.Join(f.root, ".drop-x", "objects", "pack", "pack-a.pack")}
+		filepath.Join(ClonePath(f.root, b, false), "shallow.lock"), filepath.Join(f.root, ".init-1234567", "objects"),
+		filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36), "objects", "pack", "pack-a.pack")}
 	for _, p := range left {
 		os.MkdirAll(filepath.Dir(p), 0o750)
 		os.WriteFile(p, []byte("partial"), 0o640)
@@ -789,7 +790,7 @@ func TestAFullVolumeGivesUpRetiredClonesFirst(t *testing.T) {
 	retired := filepath.Join(f.root, strings.Repeat("ab", 16)+".git")
 	os.MkdirAll(filepath.Join(retired, "objects", "pack"), 0o750)
 	// What an earlier removal could not finish goes too, not only at the next start.
-	dropped := filepath.Join(f.root, ".drop-x")
+	dropped := filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36))
 	os.MkdirAll(filepath.Join(dropped, "objects"), 0o750)
 	f.minFree = 1 << 20
 	f.free = fullWhile(retired, dropped)
@@ -825,6 +826,98 @@ func TestAFullVolumeTakesOnlyItsOwnClones(t *testing.T) {
 	}
 	if _, err := os.Stat(mirror); err != nil {
 		t.Fatalf("a directory this service did not make was removed: %v", err)
+	}
+}
+
+// What the service sweeps as its own leftovers is only what it names so: a removal renamed out
+// of the way, an init a kill cut short. Other entries that share a prefix stay.
+func TestOnlyThisServicesLeftoversAreSwept(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	foreign := []string{filepath.Join(f.root, ".drop-backup"), filepath.Join(f.root, ".init-notes")}
+	for _, dir := range foreign {
+		os.MkdirAll(dir, 0o750)
+	}
+	ours := func() (string, string) {
+		drop := filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+		os.MkdirAll(filepath.Join(drop, "objects"), 0o750)
+		init, err := os.MkdirTemp(f.root, ".init-")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return drop, init
+	}
+	drop, init := ours()
+	clearAllLeftovers(f.root)
+	for _, dir := range []string{drop, init} {
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s was kept at the start: %v", dir, err)
+		}
+	}
+	for _, dir := range foreign {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("%s was removed at the start: %v", dir, err)
+		}
+	}
+	drop, _ = ours()
+	f.minFree = 1 << 20
+	f.free = fullWhile(drop)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatalf("%v", err)
+	}
+	for _, dir := range foreign {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("%s was removed by a reclaim: %v", dir, err)
+		}
+	}
+}
+
+// A fetch that begins as a reclaim is about to take a clone in use is seen by it: the clone is
+// never taken once another fetch has begun.
+func TestAFetchBeginningAsAReclaimTakesACloneKeepsIt(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, c.Name: c}
+	for _, r := range []Repo{a, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.minFree = 1 << 20
+	f.free = func(string) (uint64, error) { return 0, nil }
+	f.beforeTake = func() { // another repository's fetch begins
+		f.mu.Lock()
+		f.fetching++
+		f.mu.Unlock()
+	}
+	if err := f.Ensure(context.Background(), a, prSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(ClonePath(f.root, c, false)); err != nil {
+		t.Fatalf("a clone in use was taken after another fetch began: %v", err)
+	}
+}
+
+// A failed fetch counts as running until its partial pack is cleared: until then that pack may be
+// what holds the volume in its reserve.
+func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	running := -1
+	f.afterClear = func() { running = f.fetchesRunning() }
+	if err := f.Ensure(context.Background(), repo, strings.Repeat("1", 40)); err == nil {
+		t.Fatal("a missing commit was fetched")
+	}
+	if running != 1 {
+		t.Fatalf("fetches running as the leftovers were cleared: %d", running)
+	}
+	if n := f.fetchesRunning(); n != 0 {
+		t.Fatalf("fetches running after: %d", n)
 	}
 }
 
