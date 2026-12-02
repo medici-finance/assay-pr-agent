@@ -223,3 +223,22 @@ func TestWarmingStopsWhenTheIndexVolumeRunsLow(t *testing.T) {
 		t.Fatalf("freeShare: %v %v", share, err)
 	}
 }
+
+// A refused warm request leaves the repository's older warm entry where it was.
+func TestARefusedWarmRequestKeepsTheOlderEntry(t *testing.T) {
+	store := testStore(t)
+	store.EnqueueWarm(repoName, strings.Repeat("a", 40), 2, 1, time.Now())
+	store.Enqueue(repoName, strings.Repeat("b", 40), 2, 1, time.Now())
+	store.Enqueue(repoName, strings.Repeat("c", 40), 2, 1, time.Now()) // takes the warm entry's place
+	store.EnqueueWarm(repoName, strings.Repeat("d", 40), 4, 1, time.Now())
+	if err := store.EnqueueWarm(repoName, strings.Repeat("e", 40), 2, 1, time.Now()); !errors.Is(err, errQueueFull) {
+		t.Fatalf("warm request into a full queue: %v", err)
+	}
+	found := false
+	for _, e := range store.entries() {
+		found = found || e.req.SHA == strings.Repeat("d", 40)
+	}
+	if !found {
+		t.Fatal("the refused request removed the older warm entry")
+	}
+}

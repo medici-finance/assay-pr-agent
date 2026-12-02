@@ -325,16 +325,24 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		stop()
 		if yielded() && ctx.Err() == nil && !complete(st) {
 			// A warm run gave the worker up to a waiting review: it is queued again, not counted as
-			// an attempt, and its entry stays, behind the review. Its job directory goes now.
+			// an attempt, and its entry stays, behind the review. What it wrote goes: the indexes it
+			// published (no status lists them) and, without holding the review, its job directory.
 			st.State, st.Indexers, st.Error, st.Updated = StateQueued, nil, "", time.Now().UTC()
 			st.Attempts--
 			if err := w.store.WriteStatus(st); err != nil {
 				log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
 			}
-			if old, err := filepath.Glob(filepath.Join(w.scratch, "job-*")); err == nil {
-				for _, dir := range old {
-					os.RemoveAll(dir)
+			if published, err := filepath.Glob(filepath.Join(w.store.HeadDir(req.Repo, req.SHA), "*.scip")); err == nil {
+				for _, file := range published {
+					os.Remove(file)
 				}
+			}
+			if old, err := filepath.Glob(filepath.Join(w.scratch, "job-*")); err == nil {
+				go func() {
+					for _, dir := range old {
+						os.RemoveAll(dir)
+					}
+				}()
 			}
 			continue
 		}

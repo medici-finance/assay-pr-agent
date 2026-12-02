@@ -25,7 +25,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 
 | Request | Verb checked | Answer |
 |---|---|---|
-| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait. With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place. |
+| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait and none of them is warm (a review-time request takes a warm one's place). With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place. |
 | `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
 | `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
 | `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
@@ -186,8 +186,9 @@ warm request never stands in a review's way:
 
 - it waits behind every review-time request, and makes way for one (its entry is dropped) when
   the queue or the repository's share is full; warm entries hold at most half the queue;
-- a warm run gives the worker up as soon as a review-time request waits: it goes back to the
-  queue, not counted as an attempt, and starts again after the review;
+- a warm run gives the worker up within one poll (2 s) of a review-time request arriving: it goes
+  back to the queue, not counted as an attempt, the indexes it had published are removed, and it
+  starts again after the review;
 - it replaces the repository's older warm entry, whose head the new one supersedes;
 - it never queues a failed head again, so it spends none of a head's three attempts;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot

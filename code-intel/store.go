@@ -299,11 +299,6 @@ func (s *Store) EnqueueWarm(repo, sha string, limit, repos int, now time.Time) e
 	if _, err := os.Stat(path); err == nil {
 		return nil
 	}
-	for _, e := range s.entries() {
-		if e.req.Warm && e.req.Repo == repo && e.path != path {
-			os.Remove(e.path)
-		}
-	}
 	return s.enqueue(repo, sha, limit, repos, now, true)
 }
 
@@ -353,7 +348,17 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	waiting, mine := 0, 0
+	// A warm request replaces the repository's older warm entries: they are not counted, and go
+	// only once the new one is accepted.
+	var superseded []string
+	if warm {
+		for _, e := range s.entries() {
+			if e.req.Warm && e.req.Repo == repo && e.path != path {
+				superseded = append(superseded, e.path)
+			}
+		}
+	}
+	waiting, mine := -len(superseded), -len(superseded)
 	for _, e := range names {
 		if filepath.Ext(e.Name()) != ".json" {
 			continue
@@ -390,7 +395,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 		return errRepoQueueFull
 	}
 	if warm {
-		warmWaiting := 0
+		warmWaiting := -len(superseded)
 		for _, e := range s.entries() {
 			if e.req.Warm {
 				warmWaiting++
@@ -398,6 +403,9 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 		}
 		if warmWaiting >= max(1, limit/2) {
 			return errQueueFull
+		}
+		for _, old := range superseded {
+			os.Remove(old)
 		}
 	}
 	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC(), Warm: warm})
