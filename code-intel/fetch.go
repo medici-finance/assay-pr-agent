@@ -681,7 +681,7 @@ func (f *Fetcher) initClone(ctx context.Context, dir string, sha256Objects bool)
 	}
 	work := ownWorkDir(f.root)
 	if work == "" {
-		return fmt.Errorf("%s on the clones volume was not made by this service: no clone is made through it", workDirName)
+		return fmt.Errorf("the clones volume's %s cannot be used (it could not be made or read, or this service did not make it): no clone is made through it", workDirName)
 	}
 	tmp, err := os.MkdirTemp(work, initPrefix)
 	if err != nil {
@@ -873,9 +873,11 @@ func (f *Fetcher) clearAllLeftovers() {
 	}
 	if entries, err := os.ReadDir(root); err == nil {
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), ".drop-") || strings.HasPrefix(e.Name(), ".init-") ||
-				strings.HasPrefix(e.Name(), workDirName+"-new-") {
-				f.logf("left alone on the clones volume (an earlier version's leftover, or not this service's): %s", e.Name())
+			switch name := e.Name(); {
+			case strings.HasPrefix(name, workDirName+"-new-"):
+				f.logf("left alone on the clones volume: %s, a work directory this service began but did not finish (empty; safe to remove)", name)
+			case strings.HasPrefix(name, ".drop-") || strings.HasPrefix(name, ".init-"):
+				f.logf("left alone on the clones volume (an earlier version's leftover, or not this service's): %s", name)
 			}
 		}
 	}
