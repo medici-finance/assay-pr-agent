@@ -2023,10 +2023,14 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             for n in range(3):
                 lane.add(n, (n,))
             self.assertTrue(eventually(lambda: len(lane.done) == 3, 10))
-            taken = list(lane.results())
-        self.assertEqual([result is not None for _, result in taken], [True, False, False])
-        self.assertEqual({thread for thread, _ in writers}, {threading.current_thread()})
-        self.assertIn("2 scanner recovery result(s) not kept", "".join(text for _, text in writers))
+            # Even when the reviewer stops taking results early, as on an error while applying one.
+            for _ in lane.results():
+                break
+            lane.stop()
+        notices = [(thread, text) for thread, text in writers if "not kept" in text]
+        self.assertEqual(len(notices), 1)
+        self.assertIs(notices[0][0], threading.current_thread())
+        self.assertIn("2 scanner recovery result(s) not kept", notices[0][1])
 
     def test_a_refusal_notice_that_fails_is_no_defect(self):
         # Fails when a stderr that is closed turns a refused result into a defect raised in the reviewer.
@@ -2047,6 +2051,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             lane.add(2, (2,))
             self.assertTrue(eventually(lambda: len(lane.done) == 3 or lane.failure is not None, 10))
             taken = list(lane.results())
+            lane.stop()  # Where the notice is written: a closed stderr raises nothing.
         self.assertEqual([result is not None for _, result in taken], [True, False, False])
 
     def test_a_result_of_wide_characters_is_counted_at_what_it_costs(self):
