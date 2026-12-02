@@ -262,11 +262,11 @@ func TestGoModFileIsBounded(t *testing.T) {
 		return f
 	}
 	long := "example.com/" + strings.Repeat("x", 600)
-	if m, r := goModFile(write("module " + long + "\nrequire example.com/a v1\n")); m != "" || strings.Join(r, ",") != "example.com/a" {
+	if m, r, _ := goModFile(write("module " + long + "\nrequire example.com/a v1\n")); m != "" || strings.Join(r, ",") != "example.com/a" {
 		t.Fatalf("long module: %q %v", m, r)
 	}
 	// A require too long to record could hide a module that refers to anything: it may.
-	if _, r := goModFile(write("module m\nrequire (\n\texample.com/a v1\n\t" + long + " v1\n)\n")); strings.Join(r, ",") != "*" {
+	if _, r, _ := goModFile(write("module m\nrequire (\n\texample.com/a v1\n\t" + long + " v1\n)\n")); strings.Join(r, ",") != "*" {
 		t.Fatalf("long require: %v", r)
 	}
 	var many strings.Builder
@@ -275,49 +275,51 @@ func TestGoModFileIsBounded(t *testing.T) {
 		fmt.Fprintf(&many, "\texample.com/r%d v1\n", i)
 	}
 	many.WriteString(")\n")
-	if _, r := goModFile(write(many.String())); strings.Join(r, ",") != "*" {
+	if _, r, _ := goModFile(write(many.String())); strings.Join(r, ",") != "*" {
 		t.Fatalf("many requires: %d", len(r))
 	}
 	// A replaced module is a dependency too: before Go 1.17 a go.mod need not require a module
 	// it reaches only through another.
-	if _, r := goModFile(write("module m\nrequire example.com/b v1\nreplace example.com/a => ../a\nreplace (\n\texample.com/b => ../b\n\texample.com/c v1 => ../c\n)\n")); strings.Join(r, ",") != "example.com/b,example.com/a,example.com/c" {
+	if _, r, _ := goModFile(write("module m\nrequire example.com/b v1\nreplace example.com/a => ../a\nreplace (\n\texample.com/b => ../b\n\texample.com/c v1 => ../c\n)\n")); strings.Join(r, ",") != "example.com/b,example.com/a,example.com/c" {
 		t.Fatalf("replace: %v", r)
 	}
 	// An empty block on one line closes there.
-	if _, r := goModFile(write("module m\nrequire ()\nrequire example.com/a v1\n")); strings.Join(r, ",") != "example.com/a" {
+	if _, r, _ := goModFile(write("module m\nrequire ()\nrequire example.com/a v1\n")); strings.Join(r, ",") != "example.com/a" {
 		t.Fatalf("require (): %v", r)
 	}
 	// "require(" with no space opens a block too, as Go's own go.mod lexer has it.
-	if m, r := goModFile(write("module m\nrequire(\n\texample.com/a v1\n)\nreplace(\n\texample.com/a => ../a\n)\n")); m != "m" ||
+	if m, r, _ := goModFile(write("module m\nrequire(\n\texample.com/a v1\n)\nreplace(\n\texample.com/a => ../a\n)\n")); m != "m" ||
 		strings.Join(r, ",") != "example.com/a" {
 		t.Fatalf("require(: %q %v", m, r)
 	}
-	if m, r := goModFile(write("module m\n" + strings.Repeat("// padding\n", 30000))); m != "" || r != nil {
+	if m, r, _ := goModFile(write("module m\n" + strings.Repeat("// padding\n", 30000))); m != "" || r != nil {
 		t.Fatalf("oversized go.mod read: %q %v", m, r)
 	}
 }
 
 func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "go.mod")
-	for version, want := range map[string]string{
-		"":                    "example.com/a,*", // no go directive: Go reads it as 1.16
-		"go 1.16\n":           "example.com/a,*",
-		"go 1.9\n":            "example.com/a,*",
-		"go 1.17\n":           "example.com/a",
-		"go 1.21.0\n":         "example.com/a",
-		"go 1.22rc1\n":        "example.com/a",
-		"go 1.100\n":          "example.com/a",
-		"go one\n":            "example.com/a,*",
-		"go 2.0\n":            "example.com/a,*",
-		"go \"1.22\"\n":       "example.com/a,*",
-		"go 1.22 // padded\n": "example.com/a",
+	// Every one keeps what it lists; an old one may require others beside (requiresAny).
+	for version, anyOther := range map[string]bool{
+		"":                    true, // no go directive: Go reads it as 1.16
+		"go 1.16\n":           true,
+		"go 1.9\n":            true,
+		"go 1.17\n":           false,
+		"go 1.21.0\n":         false,
+		"go 1.22rc1\n":        false,
+		"go 1.100\n":          false,
+		"go one\n":            true,
+		"go 2.0\n":            true,
+		"go \"1.22\"\n":       true,
+		"go 1.22 // padded\n": false,
 	} {
 		os.WriteFile(f, []byte("module m\n"+version+"require example.com/a v1\n"), 0o640)
-		if m, r := goModFile(f); m != "m" || strings.Join(r, ",") != want {
-			t.Errorf("%q: %q %v, want %s", version, m, r, want)
+		if m, r, a := goModFile(f); m != "m" || strings.Join(r, ",") != "example.com/a" || a != anyOther {
+			t.Errorf("%q: %q %v %v, want any=%v", version, m, r, a, anyOther)
 		}
 	}
-	// What an old go.mod lists, plus "*", stays within the bound on what one go.mod records.
+	// An old go.mod at the limit keeps every module it names: that it may require others too
+	// is recorded beside them, not in place of them.
 	var full strings.Builder
 	full.WriteString("module m\nrequire (\n")
 	for i := 0; i < maxRequires; i++ {
@@ -325,12 +327,12 @@ func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 	}
 	full.WriteString(")\n")
 	os.WriteFile(f, []byte(full.String()), 0o640)
-	if _, r := goModFile(f); strings.Join(r, ",") != "*" {
-		t.Errorf("%d requires and no go directive: %d recorded", maxRequires, len(r))
+	if _, r, a := goModFile(f); len(r) != maxRequires || !slices.Contains(r, "example.com/r63") || !a {
+		t.Errorf("%d requires and no go directive: %v recorded", maxRequires, r)
 	}
 	// A go directive after a require that does not decode does not make the requires complete.
 	os.WriteFile(f, []byte("module m\nrequire \"example.com/\\q\" v0\ngo 1.22\n"), 0o640)
-	if _, r := goModFile(f); strings.Join(r, ",") != "*" {
+	if _, r, _ := goModFile(f); strings.Join(r, ",") != "*" {
 		t.Errorf("go after a bad require: %v", r)
 	}
 }
@@ -391,12 +393,12 @@ func TestADefinitionIsCompleteOnlyWhenEveryModulePathIsKnown(t *testing.T) {
 func TestQuotedGoModPathsAreDecodedOrDistrusted(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "go.mod")
 	os.WriteFile(f, []byte("go 1.22\nmodule \"example.com/\\u0062\"\nrequire \"example.com/\\x61\" v0\nrequire `example.com/c` v0\n"), 0o640)
-	if m, r := goModFile(f); m != "example.com/b" || strings.Join(r, ",") != "example.com/a,example.com/c" {
+	if m, r, _ := goModFile(f); m != "example.com/b" || strings.Join(r, ",") != "example.com/a,example.com/c" {
 		t.Fatalf("%q %v", m, r)
 	}
 	// A quoted path that does not decode is not trusted: no module path, and any require.
 	os.WriteFile(f, []byte("go 1.22\nmodule \"example.com/\\q\"\nrequire \"example.com/\\q\" v0\n"), 0o640)
-	if m, r := goModFile(f); m != "" || strings.Join(r, ",") != "*" {
+	if m, r, _ := goModFile(f); m != "" || strings.Join(r, ",") != "*" {
 		t.Fatalf("%q %v", m, r)
 	}
 }
@@ -721,12 +723,13 @@ func TestModulesTakenToRequireAnythingAreSearched(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
-	// a.F's module, example.com/a, is a dependency here: a's own path is example.com/a2. Both
-	// go.mods were over the requires limit, so neither names example.com/a, and either may
-	// require it. A whole head answers from both, and so does a head loaded by module.
+	// a.F's module, example.com/a, is a dependency here: a's own path is example.com/a2. a's
+	// go.mod was over the requires limit, and b's is before Go 1.17 and lists only yaml, so
+	// neither names example.com/a, and either may require it. A whole head answers from both,
+	// and so does a head loaded by module.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Module, st.Indexers[1].Requires = "example.com/a2", []string{"*"}
-	st.Indexers[2].Requires = []string{"*"}
+	st.Indexers[2].Requires, st.Indexers[2].RequiresAny = []string{"gopkg.in/yaml.v3"}, true
 	store.WriteStatus(st)
 	out := query(t, api, "references", `"path":"b/main.go","line":3,"column":4`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
@@ -807,7 +810,9 @@ func TestADependencyAskedByNameStartsFromAModuleThatRequiresIt(t *testing.T) {
 	// taken to require anything. a comes first in the status but cannot know more than b does.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Requires = []string{"*"}
+	// b's go.mod is before Go 1.17: it may require others too, but it names example.com/b.
 	st.Indexers[2].Module, st.Indexers[2].Requires = "example.com/b2", []string{"example.com/b"}
+	st.Indexers[2].RequiresAny = true
 	store.WriteStatus(st)
 	out := query(t, api, "definition", `"symbol":"`+symB+`"`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "b/main.go:1" || out["incomplete"] != nil {

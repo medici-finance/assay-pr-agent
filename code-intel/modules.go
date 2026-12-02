@@ -40,19 +40,19 @@ const (
 
 // goModFile reads a go.mod's module path and required module paths. It reads only the
 // module and require directives, line by line: no other part of go.mod matters here.
-func goModFile(file string) (module string, requires []string) {
+func goModFile(file string) (module string, requires []string, requiresAny bool) {
 	fh, err := os.Open(file)
 	if err != nil {
-		return "", nil
+		return "", nil, false
 	}
 	defer fh.Close()
 	// Checked on the open file, so what is read is what was checked.
 	if info, err := fh.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > maxGoModBytes {
-		return "", nil
+		return "", nil, false
 	}
 	b, err := io.ReadAll(io.LimitReader(fh, maxGoModBytes+1))
 	if err != nil || len(b) > maxGoModBytes {
-		return "", nil
+		return "", nil, false
 	}
 	old := true // until a go directive of 1.17 or later is read
 	block := ""
@@ -97,13 +97,12 @@ func goModFile(file string) (module string, requires []string) {
 	if len(module) > maxModulePath {
 		module = ""
 	}
-	if anything || len(requires) > maxRequires || old && len(requires) >= maxRequires {
-		requires = []string{"*"}
-	} else if old {
-		// What it lists, it requires: those it names stay named, and "*" adds the rest.
-		requires = append(requires, "*")
+	if anything || len(requires) > maxRequires {
+		return module, []string{"*"}, false
 	}
-	return module, requires
+	// What an old go.mod lists, it requires: those it names stay named, and requiresAny adds the
+	// rest beside them, so the list is never cut to make room for it.
+	return module, requires, old
 }
 
 // listsEveryImport reports whether a go.mod's go version ("1.17", "1.21.0", "1.22rc1") is 1.17
@@ -250,7 +249,8 @@ func moduleUnit(st Status, module string) string {
 
 // searchSet lists the indexed Go modules that may refer to a symbol of module: home first, then
 // the module itself and those whose go.mod requires it (named), then those whose metadata
-// cannot rule it out: a go.mod taken to require anything ("*") or whose requires are unknown,
+// cannot rule it out: a go.mod taken to require anything ("*", or RequiresAny beside what it
+// lists) or whose requires are unknown,
 // or, for a symbol of the head's own modules (inRepo), a module whose path is unknown (its
 // go.mod could not be read, or another module declares the same path): it may be the symbol's
 // module. A module whose path is unknown but whose requires were read lists every dependency
@@ -274,7 +274,8 @@ func searchSet(st Status, module, home string, inRepo bool) (ids []string, named
 		}
 		if names {
 			ids = append(ids, run.Language)
-		} else if slices.Contains(run.Requires, "*") || run.Module == "" && (inRepo || len(run.Requires) == 0) {
+		} else if run.RequiresAny || slices.Contains(run.Requires, "*") ||
+			run.Module == "" && (inRepo || len(run.Requires) == 0) {
 			possible = append(possible, run.Language)
 		}
 	}
