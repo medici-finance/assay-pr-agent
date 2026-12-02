@@ -25,7 +25,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 
 | Request | Verb checked | Answer |
 |---|---|---|
-| `POST /v1/index {"repo","sha"}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait. |
+| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait and none of them is warm (a review-time request takes a warm one's place; a warm head being indexed is not waiting and is not counted). With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place; a warm run already started finishes first. |
 | `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
 | `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
 | `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
@@ -79,7 +79,8 @@ The service never falls back to a name search.
    repositories its `resourceNames` list. A repository added to `repos.json` answers 403 until it
    is listed there too.
 
-`k8s/code-intel/admission.yaml` keeps the account to the reviewer: admission policies let only
+Nothing in the default manifests keeps that account to the reviewer's pods.
+`k8s/code-intel/opt-in/admission.yaml` does, when you opt in: admission policies that let only
 the pods of the `pr-agent` Deployment run as it, and only a kubelet take its token for a pod.
 
 The service's own ServiceAccount is bound to `system:auth-delegator` (create TokenReviews and
@@ -159,15 +160,17 @@ split a name into extra javac arguments in the `@argfile`).
   in a user namespace.
 - **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
   for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
-  The admission policies do not change this: a pod that took the `code-intel` Service's labels
+  Admission policies do not change this: a pod that took the `code-intel` Service's labels
   would be sent the reviewer's requests, token included.
-- **The reviewer's pod.** Whoever may change the `pr-agent` Deployment, its ReplicaSets or its
-  pods, or exec into or debug its pods, can use the reviewer's token: the admission policies stop
-  other pods and `kubectl create token`, not these. They need Kubernetes 1.30 or later: on an
-  older cluster the apply reports errors for them and the service still runs, without the
-  pinning (`k8s/README.md` has the check). They do not look again at pods, ReplicaSets and tokens
-  from before they were applied.
-- **No eviction.** Old heads are never deleted from the index volume.
+- **Who may run as the reviewer.** By default nothing keeps the `pr-agent` ServiceAccount to the
+  reviewer: whoever may create a pod or a token in the namespace can call the service as it.
+  `k8s/code-intel/opt-in/admission.yaml` closes that with admission policies. It is opt-in
+  because the policies name the usernames the cluster's controllers act under, and refuse the
+  reviewer's own rollout where those differ (`k8s/README.md`, "Pinning the account"). With it
+  applied, whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or exec into
+  or debug its pods, can still use the reviewer's token, and pods, ReplicaSets and tokens from
+  before it was applied are not looked at again.
+- **No eviction.** Old heads are never deleted from the index volume. Warming adds a head each time a default branch moves.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
   killing the worker then stays failed. Each configured repository may hold its share of the
@@ -204,37 +207,68 @@ language, indexed with no network in the hardened runtime, must resolve a call s
 language, and a Cargo build script and `.cargo/config.toml` rustc wrapper that would leave a
 marker must not run.
 
-## Warming indexes (not implemented)
+## Warming indexes
 
-The spike implements the endpoint and the manual trigger below. Two triggers would keep heads
-indexed before `/review`:
+Two triggers keep default-branch heads indexed before `/review`. Both send `"warm": true`, and a
+warm request waits for every review that is already asking:
 
-- **Nightly, for default branches**: a step in the repository-index CronJob
-  (`k8s/repository-index.yaml`), or a sibling CronJob, that posts `POST /v1/index` for each
-  managed project's synced head.
-- **On push**: the sync service, after it fetches a pull request head, posts the same request
-  asynchronously, so the head is usually indexed by the time `/review` runs. The reviewer then
-  queries with a short deadline and treats `not_indexed` and `timeout` as "no evidence".
+- it waits behind every review-time request, and makes way for one (its entry is dropped) when
+  the queue or the repository's share is full; warm entries hold at most half the queue;
+- it replaces the repository's older warm entry, whose head the new one supersedes, once the new
+  entry is written;
+- a review asking for a head waiting warm moves it ahead, in its place;
+- a warm run, once started, is never stopped for a review. A review that arrives meanwhile, for
+  that head or another, waits until the run finishes, as it would behind any running head. This
+  is the accepted cost of warming: a review may wait up to one warm indexing run (at most the
+  worker's time limit for one head, an hour by default). The running head keeps its queue entry
+  until the run ends, as any head does: a newer warm head does not supersede it, and a review
+  does not take its place, but it is no longer counted against the queue, the repository's share
+  or the warm half. Stopping and re-queuing a warm run instead raced with the
+  API, which runs in another container without a shared lock;
+- it never queues a failed head again, so it spends none of a head's three attempts;
+- it is refused while less than a quarter of the index volume is free (or the free space cannot
+  be read), and the worker drops a warm head instead of running it when the volume has filled
+  since. No warm head starts with less than a quarter free; one run may then write up to one
+  head's indexes (160 MiB) past that. Old heads are still never deleted (see Known gaps).
 
-Neither can call today. The service accepts one caller, the reviewer's ServiceAccount, and
-`reviewer-client.yaml` mounts its token into the `reviewer` container only. A CronJob would need
-the service to accept a second account (a code change: the setting names one), with its own Role
-binding and admission rules; the sync service would need the token mounted into its container.
+Warming loads nothing into the api container: heads are loaded by queries only, within the same
+bounds. Both triggers are off unless configured, and both fail closed: a refused, failed or
+unreachable request is logged and dropped, never retried on the spot.
 
-Manual trigger, from a workstation that may exec into the reviewer's pod, once
-`reviewer-client.yaml` is applied (`k8s/README.md`). The token is the one mounted there:
-`kubectl create token pr-agent` is refused by the admission policies. It is good for at most an
-hour, and no longer than the pod it was read from.
+- **On push**: the sync container (with `k8s/code-intel/reviewer-client.yaml` applied) asks for
+  each managed project's head after it syncs it, from a thread of its own with 5 seconds for each
+  phase of a request, so a slow or absent service never holds the sync loop. A head the service
+  accepted is not asked for again; one it refused, or that could not be asked, is asked for again
+  on the next sync. At most 16 heads wait to be asked for; more are dropped until the next sync.
+- **Nightly**: the `code-intel-warm` CronJob (`k8s/code-intel/warm.yaml`, applied on its own,
+  not by the Kustomization; after the repository-index CronJob) runs `cursor-review-code-intel-warm`, which asks once for each managed
+  project's synced head. It catches what the sync missed: a full warm queue, a restart, a new
+  indexer image (whose toolset has no index for the head yet). Its pod runs as the `pr-agent`
+  ServiceAccount, the one caller the service accepts; with the opt-in admission policies applied
+  (`k8s/code-intel/opt-in/admission.yaml`) that pod is refused, so use one or the other.
+
+Both read `REVIEW_CODE_INTEL_URL` (the service's base URL; a malformed one turns warming off) and `REVIEW_CODE_INTEL_TOKEN` (the path
+of a projected token for the service's audience). A repository is named as `repos.json` lists it,
+the host and path of its URL (`github.com/o/r`), so list each managed project under that name.
+
+Pull request heads are not warmed: the sync service fetches only default branches into the shared
+checkout, and the worker indexes only commits it finds there. The reviewer is meant to query with
+a short deadline and treat `not_indexed` and `timeout` as "no evidence".
+
+Manual trigger, from a workstation with access to the namespace:
 
 ```sh
-TOKEN=$(kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token)
+TOKEN=$(kubectl -n pr-agent create token pr-agent --audience code-intel.assay.medici-finance.dev --duration 10m)
 kubectl -n pr-agent port-forward svc/code-intel 8080:8080 &
 curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"repo":"github.com/medici-finance/assay-pr-agent","sha":"<full sha>"}' http://127.0.0.1:8080/v1/index
 ```
 
 `kubectl port-forward` reaches the pod from the node's side, so the ingress rule does not stop
-it; the token check still applies.
+it; the token check still applies. With the opt-in admission policies applied
+(`k8s/code-intel/opt-in/admission.yaml`), `kubectl create token pr-agent` is refused: read the
+token mounted in the reviewer's pod instead, which is good for at most an hour and no longer than
+that pod (`kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token`).
 
 ## Build and test
 

@@ -21,8 +21,9 @@ subjects:
 ---
 # The caller's identity: the reviewer runs as this ServiceAccount once reviewer-client.yaml is
 # applied. It is the one account the service accepts (CODE_INTEL_CALLER_SERVICEACCOUNT in
-# deployment.yaml). admission.yaml keeps every other pod in the namespace from running as it,
-# and its token from being handed out with `kubectl create token`.
+# deployment.yaml). Nothing here stops another pod in the namespace from running as it, or
+# `kubectl create token` from handing out its token: whoever may create pods or tokens in pr-agent
+# can call the service. opt-in/admission.yaml closes that, for an operator who opts in.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

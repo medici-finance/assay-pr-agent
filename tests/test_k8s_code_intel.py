@@ -17,15 +17,17 @@ DOCKERFILE = ROOT / "code-intel" / "Dockerfile"
 NPM = ROOT / "code-intel" / "indexers" / "package.json"
 GROUP = "code-intel.assay.medici-finance.dev"
 AUDIENCE = "code-intel.assay.medici-finance.dev"
-# The reviewer's ServiceAccount, and the namespace and Deployment it is pinned to.
+# The reviewer's ServiceAccount, and the namespace and Deployment the opt-in policies pin it to.
 CALLER = "pr-agent"
 NAMESPACE = "pr-agent"
 REVIEWER_DEPLOYMENT = "pr-agent"
 POLICY = "ValidatingAdmissionPolicy"
 BINDING = "ValidatingAdmissionPolicyBinding"
-# Not applied with the rest: the patch that lets the reviewer call the service, and the one that
-# takes that back.
-OPTIONAL = {"reviewer-client.yaml", "reviewer-client-remove.yaml"}
+# Not applied with the rest: the patch that lets the reviewer call the service, the one that takes
+# that back, and the nightly warming run.
+OPTIONAL = {"reviewer-client.yaml", "reviewer-client-remove.yaml", "warm.yaml"}
+# Not applied with the rest either, and in a directory of its own: the admission policies.
+ADMISSION = MANIFESTS / "opt-in" / "admission.yaml"
 
 
 def documents(names=None):
@@ -128,9 +130,24 @@ class CodeIntelManifestTests(unittest.TestCase):
                 for rule in document["rules"]:
                     self.assertNotIn("*", rule["verbs"] + rule.get("resources", []) + rule.get("apiGroups", []))
 
-    def test_the_callers_account_is_pinned_to_the_reviewer_deployment(self):
-        policies = {name: d["spec"] for (kind, name), d in self.by.items() if kind == POLICY}
-        bindings = {name: d["spec"] for (kind, name), d in self.by.items() if kind == BINDING}
+    def test_the_admission_policies_are_not_applied_unless_asked_for(self):
+        # They name the controllers a control plane acts under, and refuse the reviewer's own
+        # rollout where it names them otherwise: an operator opts in after looking.
+        self.assertFalse([name for name in self.by if name[0] in (POLICY, BINDING)])
+        for path in MANIFESTS.glob("*.yaml"):
+            self.assertNotIn("admissionregistration", path.read_text(), path.name)
+        kustomization = yaml.safe_load((MANIFESTS / "kustomization.yaml").read_text())
+        self.assertFalse([name for name in kustomization["resources"] if "opt-in" in name or "admission" in name])
+        # The opt-in directory holds that one file, and no kustomization that could pull it in.
+        self.assertEqual([path.name for path in ADMISSION.parent.iterdir()], [ADMISSION.name])
+
+    def test_the_opt_in_policies_pin_the_callers_account_to_the_reviewer_deployment(self):
+        documents_ = [d for d in yaml.safe_load_all(ADMISSION.read_text()) if d]
+        admission = {(d["kind"], d["metadata"]["name"]): d for d in documents_}
+        self.assertEqual(len(admission), len(documents_))  # none written twice
+        self.assertEqual({kind for kind, _ in admission}, {POLICY, BINDING})
+        policies = {name: d["spec"] for (kind, name), d in admission.items() if kind == POLICY}
+        bindings = {name: d["spec"] for (kind, name), d in admission.items() if kind == BINDING}
         prefix = f"{CALLER}-serviceaccount-"
         self.assertEqual(sorted(policies), [prefix + "pods", prefix + "replicasets", prefix + "tokens"])
         # One binding per policy, of the same name. Each refuses (no warn-only or audit-only), in
@@ -140,10 +157,9 @@ class CodeIntelManifestTests(unittest.TestCase):
             with self.subTest(binding=name):
                 self.assertEqual(binding, {"policyName": name, "validationActions": ["Deny"], "matchResources": {
                     "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}}}})
-        for (kind, name), document in self.by.items():
-            if kind in (POLICY, BINDING):
-                self.assertEqual(document["apiVersion"], "admissionregistration.k8s.io/v1")
-                self.assertEqual(set(document["metadata"]), {"name"})  # cluster-wide: no namespace
+        for document in admission.values():
+            self.assertEqual(document["apiVersion"], "admissionregistration.k8s.io/v1")
+            self.assertEqual(set(document["metadata"]), {"name"})  # cluster-wide: no namespace
         rules = {name: policy["matchConstraints"] for name, policy in policies.items()}
         self.assertEqual(rules[prefix + "pods"], {"resourceRules": [
             {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"], "scope": "*"}]})
@@ -204,11 +220,14 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertEqual((patch["metadata"]["name"], patch["metadata"]["namespace"]), (REVIEWER_DEPLOYMENT, NAMESPACE))
         self.assertEqual(patch["spec"]["template"]["spec"]["serviceAccountName"], CALLER)
 
-    def test_client_patch_mounts_an_audience_token_into_the_reviewer_only(self):
+    def test_client_patch_mounts_an_audience_token_into_the_reviewer_and_sync_only(self):
         patch = next(documents({"reviewer-client.yaml"}))
         spec = patch["spec"]["template"]["spec"]
         self.assertEqual(spec["serviceAccountName"], "pr-agent")
-        self.assertEqual([c["name"] for c in spec["containers"]], ["reviewer"])
+        self.assertEqual([c["name"] for c in spec["containers"]], ["reviewer", "sync"])
+        sync = {e["name"]: e["value"] for e in spec["containers"][1]["env"]}
+        self.assertEqual(sync["REVIEW_CODE_INTEL_TOKEN"], "/var/run/code-intel/token")
+        self.assertTrue(sync["REVIEW_CODE_INTEL_URL"].startswith("http://code-intel:"))
         token = spec["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]
         self.assertEqual(token["audience"], AUDIENCE)
         self.assertLessEqual(token["expirationSeconds"], 3600)
@@ -231,6 +250,33 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertIn({"name": setting, "value": CALLER}, self.containers["api"]["env"])
         self.assertEqual(len([c for c in self.containers.values() if "image" in c]), 2)
 
+    def test_the_readme_tells_an_operator_how_to_opt_in_to_the_policies_and_back_out(self):
+        readme = (ROOT / "k8s" / "README.md").read_text()
+        section = readme[readme.index("## Code-intel service (spike)"):]
+        section = section[:section.index("\n## ", 1)]
+        flat = " ".join(section.split())
+        path = ADMISSION.relative_to(ROOT).as_posix()
+        # The install block applies the directory and nothing else, and the upgrade text says so.
+        self.assertEqual(re.findall(r"^kubectl apply .*$", section, re.M), ["kubectl apply -k k8s/code-intel", f"kubectl apply -f {path}"])
+        self.assertIn('The admission policies are not part of the apply: they are opt-in ("Pinning the account" below)', flat)
+        pinning = section[section.index("**Pinning the account (opt-in).**"):]
+        blocks = re.findall(r"```sh\n(.*?)```", pinning, re.S)
+        # Look first, then apply under watch: the check comes before the apply.
+        self.assertEqual(blocks[0], "kubectl -n kube-system get serviceaccount replicaset-controller deployment-controller\n")
+        self.assertIn("`user.username`", pinning)
+        # The names the page says are accepted are the ones the file accepts.
+        for name in ("system:serviceaccount:kube-system:replicaset-controller", "system:kube-controller-manager"):
+            self.assertIn(f"`{name}`", pinning)
+            self.assertTrue(f'"{name}"' in ADMISSION.read_text(), name)
+        restart = [f"kubectl -n {NAMESPACE} rollout restart deploy/{REVIEWER_DEPLOYMENT}\n",
+                   f"kubectl -n {NAMESPACE} rollout status deploy/{REVIEWER_DEPLOYMENT} --timeout=2m\n"]
+        token = f"kubectl -n {NAMESPACE} create token {CALLER} >/dev/null\n"
+        self.assertEqual(blocks[1].splitlines(keepends=True),
+                         [f"kubectl apply -f {path}\n", token, *restart, f"kubectl -n {NAMESPACE} get events --field-selector type=Warning\n"])
+        # Backing out waits for the token to be issued again before it restarts the reviewer.
+        self.assertEqual(blocks[2].splitlines(keepends=True), [f"kubectl delete -f {path}\n", token, *restart])
+        self.assertIn("repeat the second line until it succeeds, and only then restart", " ".join(pinning.split()))
+
     def test_the_removal_patch_takes_back_all_the_client_patch_gives(self):
         [given] = documents({"reviewer-client.yaml"})
         [taken] = documents({"reviewer-client-remove.yaml"})
@@ -242,7 +288,8 @@ class CodeIntelManifestTests(unittest.TestCase):
             self.assertEqual(set(patch), {"apiVersion", "kind", "metadata", "spec"})
             self.assertEqual((set(patch["spec"]), set(patch["spec"]["template"])), ({"template"}, {"spec"}))
             for container in patch["spec"]["template"]["spec"]["containers"]:
-                self.assertEqual(set(container), {"name", "volumeMounts"})
+                self.assertLessEqual({"name", "volumeMounts"}, set(container))
+                self.assertLessEqual(set(container), {"name", "env", "volumeMounts"})
         gives, takes = given["spec"]["template"]["spec"], taken["spec"]["template"]["spec"]
         self.assertEqual(set(gives), {"serviceAccountName", "containers", "volumes"})
         self.assertEqual(set(takes), {"serviceAccountName", "serviceAccount", "containers", "volumes"})
@@ -250,16 +297,34 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertIsNone(takes["serviceAccountName"])
         self.assertIsNone(takes["serviceAccount"])
         self.assertEqual(takes["volumes"], [{"name": volume["name"], "$patch": "delete"} for volume in gives["volumes"]])
-        self.assertEqual(takes["containers"], [
-            {"name": container["name"], "volumeMounts": [{"mountPath": mount["mountPath"], "$patch": "delete"}
-                                                          for mount in container["volumeMounts"]]}
-            for container in gives["containers"]])
+        self.assertEqual({container["name"]: container for container in takes["containers"]}, {container["name"]: {
+            "name": container["name"],
+            **({"env": [{"name": setting["name"], "$patch": "delete"} for setting in container["env"]]} if "env" in container else {}),
+            "volumeMounts": [{"mountPath": mount["mountPath"], "$patch": "delete"} for mount in container["volumeMounts"]]}
+            for container in gives["containers"]})
+        # A patch puts the containers it names in its own order. The removal names them in the
+        # reviewer manifest's order, so the Deployment ends with its containers as that file lists them.
+        [reviewer] = [d for d in yaml.safe_load_all((ROOT / "k8s" / "pr-agent.yaml").read_text())
+                      if d and (d["kind"], d["metadata"]["name"]) == ("Deployment", REVIEWER_DEPLOYMENT)]
+        named = [container["name"] for container in takes["containers"]]
+        self.assertEqual(named, [c["name"] for c in reviewer["spec"]["template"]["spec"]["containers"] if c["name"] in named])
+        self.assertEqual(len(named), len(gives["containers"]))
 
     def test_network_policy(self):
         policy = self.by[("NetworkPolicy", "code-intel")]["spec"]
         self.assertEqual(sorted(policy["policyTypes"]), ["Egress", "Ingress"])
-        self.assertEqual(policy["ingress"], [{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}}}],
+        self.assertEqual(policy["ingress"], [{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}}},
+                                                       {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel-warm"}}}],
                                               "ports": [{"protocol": "TCP", "port": 8080}]}])
+        warm = self.by[("NetworkPolicy", "code-intel-warm")]["spec"]
+        self.assertEqual(sorted(warm["policyTypes"]), ["Egress", "Ingress"])
+        self.assertNotIn("ingress", warm)
+        self.assertEqual(warm["egress"][-1], {"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel"}}}],
+                                              "ports": [{"protocol": "TCP", "port": 8080}]})
+        # Otherwise DNS only.
+        for rule in warm["egress"][:-1]:
+            self.assertEqual(sorted(p["port"] for p in rule["ports"]), [53, 53])
+        self.assertEqual(len(warm["egress"]), 3)
         # One egress rule: a single address (the API server's), on the API server's ports. No DNS.
         [rule] = policy["egress"]
         [destination] = rule["to"]
@@ -269,6 +334,31 @@ class CodeIntelManifestTests(unittest.TestCase):
         client = self.by[("NetworkPolicy", "pr-agent-to-code-intel")]["spec"]
         self.assertEqual(client["egress"], [{"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel"}}}],
                                              "ports": [{"protocol": "TCP", "port": 8080}]}])
+
+    def test_the_nightly_warming_run_is_restricted(self):
+        job = next(documents({"warm.yaml"}))["spec"]
+        self.assertEqual(job["concurrencyPolicy"], "Forbid")
+        template = job["jobTemplate"]["spec"]["template"]
+        # Its own label: the reviewer's Service and policies, which select pr-agent, never reach it.
+        self.assertEqual(template["metadata"]["labels"], {"app.kubernetes.io/name": "code-intel-warm"})
+        pod = template["spec"]
+        self.assertEqual(pod["serviceAccountName"], "pr-agent")
+        self.assertIs(pod["automountServiceAccountToken"], False)
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        [container] = pod["containers"]
+        self.assertEqual(container["command"], ["cursor-review-code-intel-warm"])
+        context = container["securityContext"]
+        self.assertIs(context["allowPrivilegeEscalation"], False)
+        self.assertIs(context["readOnlyRootFilesystem"], True)
+        self.assertEqual(context["capabilities"], {"drop": ["ALL"]})
+        self.assertTrue(all(m["readOnly"] for m in container["volumeMounts"]))
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertFalse([v for v in pod["volumes"] if "secret" in v])
+        self.assertTrue(volumes["state"]["persistentVolumeClaim"]["readOnly"])
+        self.assertTrue(volumes["repos"]["persistentVolumeClaim"]["readOnly"])
+        token = volumes["code-intel-token"]["projected"]["sources"][0]["serviceAccountToken"]
+        self.assertEqual(token["audience"], AUDIENCE)
+        self.assertLessEqual(token["expirationSeconds"], 3600)
 
     def test_repos_config_is_valid(self):
         config = json.loads(self.by[("ConfigMap", "code-intel-repos")]["data"]["repos.json"])

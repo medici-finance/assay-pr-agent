@@ -1,8 +1,20 @@
-# Pins the pr-agent ServiceAccount (rbac.yaml) to the pods of the pr-agent Deployment
-# (../pr-agent.yaml), so that no other pod in the namespace runs as the reviewer's account and
+# Opt-in, and not applied by ../kustomization.yaml: it lives in a directory of its own so that
+# nothing applies it by the way. To opt in, read "Pinning the account" in k8s/README.md first,
+# then: kubectl apply -f k8s/code-intel/opt-in/admission.yaml
+#
+# Pins the pr-agent ServiceAccount (../rbac.yaml) to the pods of the pr-agent Deployment
+# (../../pr-agent.yaml), so that no other pod in the namespace runs as the reviewer's account and
 # nobody is handed its token. Without these, whoever may create a pod or a token in pr-agent can
 # call code-intel as the reviewer: a pod of any kind may name the account, and
 # `kubectl create token pr-agent --audience ...` hands out its token.
+#
+# Why it is opt-in: the policies name the usernames the cluster's own controllers act under. On a
+# control plane that names them otherwise they refuse the reviewer's own ReplicaSet or pod, and
+# the reviewer's Deployment is Recreate, so its old pod is already gone by then. Look at your
+# control plane before you apply this, and make the reviewer's next rollout under watch.
+# To back out: kubectl delete -f k8s/code-intel/opt-in/admission.yaml, wait until
+# `kubectl -n pr-agent create token pr-agent` works again (the delete takes a second or two to
+# take effect), and only then `kubectl -n pr-agent rollout restart deploy/pr-agent`.
 #
 # Three policies, one per way to the account's token. Each looks only at requests that name the
 # account, so no other pod, ReplicaSet or ServiceAccount in the namespace is affected, and each
@@ -11,13 +23,15 @@
 #   pods         A pod may run as pr-agent only when the ReplicaSet controller creates it for a
 #                ReplicaSet. A pod made by hand is refused. A Job, a StatefulSet or a DaemonSet
 #                that names the account is accepted, and gets no pod: its controller is refused
-#                each time, which shows in its events.
+#                each time, which shows in its events. That includes the nightly warming CronJob
+#                (../warm.yaml), which runs as pr-agent: with these policies applied it gets no
+#                pod. Use one or the other; the sync container's warming is not affected.
 #   replicasets  A ReplicaSet may name pr-agent in its pod template only when the Deployment
 #                controller creates it for the Deployment called pr-agent, and no other
 #                ReplicaSet may be changed to name it. Another Deployment that names the account
 #                is accepted and gets no ReplicaSet.
 #   tokens       A token for pr-agent is issued only to a kubelet, for a pod (the projected
-#                volume of reviewer-client.yaml). `kubectl create token pr-agent` is refused.
+#                volume of ../reviewer-client.yaml). `kubectl create token pr-agent` is refused.
 #
 # What they do not cover: whoever may change the pr-agent Deployment, its ReplicaSets or its pods
 # (a pod's image can be changed in place), or exec into or debug its pods, already holds the
@@ -28,24 +42,22 @@
 #
 # The namespace, the account and the Deployment's name are written out here, in the bindings and
 # in the expressions; the account and the Deployment happen to share one. If you deploy to
-# another namespace, set CODE_INTEL_CALLER_SERVICEACCOUNT (deployment.yaml) to another account,
+# another namespace, set CODE_INTEL_CALLER_SERVICEACCOUNT (../deployment.yaml) to another account,
 # or call the reviewer's Deployment something else, change the one you changed here as well.
 # With the old namespace or account left in, the policies match nothing and say nothing; with
 # the old Deployment name they refuse the reviewer's ReplicaSets.
 # The six objects are cluster-wide and have fixed names: a second copy in the same
 # cluster needs other names, or it replaces the first one's.
 #
-# ValidatingAdmissionPolicy is admissionregistration.k8s.io/v1: Kubernetes 1.30 or later. On an
-# older cluster these six objects are refused and the rest of the Kustomization still applies,
-# without the pinning. The policies and their bindings are cluster-wide objects, bound to the
-# pr-agent namespace by its name. Some versions of kustomize write that namespace on them; the
-# API server drops it. A policy without its binding, or a binding without its policy, does
-# nothing.
+# ValidatingAdmissionPolicy is admissionregistration.k8s.io/v1: Kubernetes 1.30 or later, and
+# applying it needs cluster-wide rights. A policy without its binding, or a binding without its
+# policy, does nothing.
 #
 # The controllers are named as a control plane started with --use-service-account-credentials
-# names them (kubeadm does), or as the controller manager itself where it is not; a kubelet is a
-# system:node: user of the group system:nodes. On a control plane that names them otherwise the
-# reviewer gets no new pod once reviewer-client.yaml is applied: k8s/README.md has the way back.
+# names them (kubeadm does: system:serviceaccount:kube-system:replicaset-controller and
+# ...:deployment-controller), or as the controller manager itself where it is not
+# (system:kube-controller-manager); a kubelet is a system:node: user of the group system:nodes.
+# If yours are named otherwise, write their names into the two lists below before applying.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
