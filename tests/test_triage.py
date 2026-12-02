@@ -1875,5 +1875,16 @@ class RevisionTwoTests(TriageCase):
             self.assertEqual(triage.links(project, text), {5: "closes"}, text)
 
 
+    def test_a_padded_message_read_in_small_pieces_still_fits(self):
+        # However Git's output is split into reads, a record waiting for its end is bounded only by the raw limit.
+        commit_from_stdin(self.repo, "\n" * 2500 + "Fix widget" + " " * 2500 + "\n\nCloses #5", "--cleanup=verbatim")
+        real = os.read
+        with patch.object(triage, "MAX_LOG_BYTES", 2000), \
+                patch.object(triage.os, "read", lambda fd, n: real(fd, min(n, 512))):
+            report = triage.report_issue(self.project("github"), 5, FakeForge(
+                [issue(5, "Widget")], [change(9, "Fix", "Closes #5")]))
+        self.assertTrue(report["delivered"])
+
+
 if __name__ == "__main__":
     unittest.main()

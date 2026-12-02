@@ -174,8 +174,8 @@ class Git:
         """Run a git command whose output can be large, reading it as it comes. Returns (output, capped): capped when
         the output passed MAX_LOG_BYTES, in which case the rest is never read and the command is stopped.
         With record, each NUL-ended record is handed to it as it arrives and nothing is returned as output: record
-        returns False once what it keeps passes the limit. Then the raw bytes read are bounded at RAW_LOG_FACTOR times
-        MAX_LOG_BYTES, and one record waiting for its end at MAX_LOG_BYTES."""
+        returns False once what it keeps passes the limit. Then the raw bytes read, a record waiting for its end
+        included, are bounded at RAW_LOG_FACTOR times MAX_LOG_BYTES."""
         limit = remaining(self.deadline, GIT_SECONDS)
         ends = time.monotonic() + limit
         command = ["git", "--literal-pathspecs", "--no-replace-objects", "-c", "log.showSignature=false",
@@ -209,7 +209,7 @@ class Git:
                         if not all(map(record, done.split(b"\0"))):
                             capped = True
                             break
-                    if read > RAW_LOG_FACTOR * MAX_LOG_BYTES or len(output) > MAX_LOG_BYTES:
+                    if read > RAW_LOG_FACTOR * MAX_LOG_BYTES:
                         capped = True
                         break
                 if not capped:
