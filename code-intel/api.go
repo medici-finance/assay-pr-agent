@@ -70,8 +70,9 @@ type API struct {
 	// free is the share of the index volume left free; tests replace it.
 	free func() (float64, error)
 
-	slots chan struct{} // one load at a time
-	queue sync.Mutex    // serializes the queue's count and write
+	slots  chan struct{} // one load at a time
+	queue  sync.Mutex    // serializes the queue's count and write
+	tipSeq int64         // the last warm request's sequence number, under queue
 
 	mu     sync.Mutex
 	loaded map[string]*loading // by head directory
@@ -254,11 +255,32 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 	if a.afterStatus != nil {
 		a.afterStatus()
 	}
+	// A warm request names its repository's default-branch head. For a repository code-intel
+	// fetches, eviction keeps that head's index as a checkout's ref tip would be kept. The API
+	// never writes the tip: a new queue entry for the head carries this request's sequence
+	// number, and the worker records the tip once the head is indexed. A head already indexed is
+	// queued only for that. One already queued or running keeps its entry as it is: a warm one
+	// carries its own number, and a head a review queued is recorded by the next warm request
+	// that finds it indexed.
+	var tip int64
+	if warm {
+		// From the clock, and above the last one and the recorded tip's, whatever the clock did.
+		a.tipSeq = max(time.Now().UnixNano(), a.tipSeq+1, a.store.TipSeq(repo)+1)
+		tip = a.tipSeq
+		if st.State == StateReady {
+			if err := a.store.EnqueueTip(repo, sha, tip, a.cfg.MaxQueue, len(a.repos), time.Now()); err != nil {
+				a.logf("noting the tip of %s: %v", repo, err)
+			}
+		}
+	}
 	switch {
 	case st.State == StateRunning || st.State == StateQueued,
 		// A failed head is retried, but not more often than failedRetry, and not after
 		// maxAttempts: a commit that kills the worker would otherwise stall the queue for good.
-		st.State == StateFailed && (warm || time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
+		// A warm request retries only a failure that spent no attempt (the fetch service or the
+		// forge was unavailable): it never spends one of a head's attempts.
+		st.State == StateFailed && (warm && !st.Unavailable || time.Since(st.Updated) < failedRetry ||
+			st.Attempts >= maxAttempts),
 		// A ready head stays as it is, failed units and all: re-indexing it would take down
 		// the answers that work, and most unit failures repeat.
 		st.State == StateReady:
@@ -278,7 +300,9 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 		if free, err := a.free(); err != nil || free < a.cfg.WarmMinFree {
 			return st, http.StatusTooManyRequests, "the index volume has too little room to warm"
 		}
-		enqueue = a.store.EnqueueWarm
+		enqueue = func(repo, sha string, limit, repos int, now time.Time) error {
+			return a.store.EnqueueTip(repo, sha, tip, limit, repos, now)
+		}
 	}
 	if err := enqueue(repo, sha, a.cfg.MaxQueue, len(a.repos), time.Now()); err != nil {
 		if errors.Is(err, errQueueFull) || errors.Is(err, errRepoQueueFull) {

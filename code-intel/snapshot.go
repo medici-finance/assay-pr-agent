@@ -126,28 +126,9 @@ func gitEnv(home string) []string {
 // mounted read-only.
 func TakeSnapshot(ctx context.Context, checkout, sha, dir, home string, lim SnapshotLimits) (Snapshot, error) {
 	start := time.Now()
-	if !fullSHA.MatchString(sha) {
-		return Snapshot{}, fmt.Errorf("not a full commit id")
-	}
-	if partialClone(ctx, checkout, home) {
-		return Snapshot{}, errors.New("the checkout is a partial clone; its missing objects would be fetched")
-	}
-	if err := ownCommit(ctx, checkout, sha, home); err != nil {
-		return Snapshot{}, err
-	}
-	entries, err := treeEntries(ctx, checkout, sha, home, lim.MaxFiles)
+	entries, err := snapshotEntries(ctx, checkout, sha, home, lim)
 	if err != nil {
 		return Snapshot{}, err
-	}
-	// The sizes are known: refuse a tree over the byte limit before reading any of it.
-	var total int64
-	for _, e := range entries {
-		if e.mode != "120000" && e.size <= lim.MaxFile {
-			total += e.size
-		}
-	}
-	if total > lim.MaxBytes {
-		return Snapshot{}, fmt.Errorf("%w: %d bytes of files, over %d", errSnapshotLimit, total, lim.MaxBytes)
 	}
 	pr, pw := io.Pipe()
 	errc := make(chan error, 1)
@@ -167,6 +148,35 @@ func TakeSnapshot(ctx context.Context, checkout, sha, dir, home string, lim Snap
 		return snap, werr
 	}
 	return snap, nil
+}
+
+// snapshotEntries checks that sha is a commit of the checkout's own and lists its tree, refusing
+// a tree over the limits before any of it is read. The fetch service streams the same entries.
+func snapshotEntries(ctx context.Context, checkout, sha, home string, lim SnapshotLimits) ([]treeEntry, error) {
+	if !fullSHA.MatchString(sha) {
+		return nil, fmt.Errorf("not a full commit id")
+	}
+	if partialClone(ctx, checkout, home) {
+		return nil, errors.New("the checkout is a partial clone; its missing objects would be fetched")
+	}
+	if err := ownCommit(ctx, checkout, sha, home); err != nil {
+		return nil, err
+	}
+	entries, err := treeEntries(ctx, checkout, sha, home, lim.MaxFiles)
+	if err != nil {
+		return nil, err
+	}
+	// The sizes are known: refuse a tree over the byte limit before reading any of it.
+	var total int64
+	for _, e := range entries {
+		if e.mode != "120000" && e.size <= lim.MaxFile {
+			total += e.size
+		}
+	}
+	if total > lim.MaxBytes {
+		return nil, fmt.Errorf("%w: %d bytes of files, over %d", errSnapshotLimit, total, lim.MaxBytes)
+	}
+	return entries, nil
 }
 
 type treeEntry struct {

@@ -16,6 +16,11 @@ func TestMain(m *testing.M) {
 	if name := filepath.Base(os.Args[0]); strings.HasPrefix(name, "stub-") {
 		os.Exit(stubIndexer(strings.TrimPrefix(name, "stub-"), os.Args[1:]))
 	}
+	// Started by TestTheApiRefreshesAMarkItDoesNotOwn, which alone passes this exact first argument;
+	// nothing in the environment can turn a normal run into the helper.
+	if len(os.Args) == 3 && os.Args[1] == markHelperArg {
+		os.Exit(markAsAnotherUser(os.Args[2]))
+	}
 	os.Exit(m.Run())
 }
 
