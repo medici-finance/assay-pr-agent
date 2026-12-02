@@ -346,7 +346,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// anything else is deleted, and the directory goes once empty.
 	legacy := filepath.Join(s.root, "evicting")
 	var entries []os.DirEntry
-	if info, lerr := os.Lstat(legacy); lerr == nil && !info.IsDir() {
+	info, lerr := os.Lstat(legacy)
+	if lerr == nil && !info.IsDir() {
 		// A link (or anything but a directory) in its place is never followed: what it names is not
 		// trash.
 		err = fmt.Errorf("%s is not a directory, so it is left alone", legacy)
@@ -360,6 +361,12 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	for _, e := range entries {
 		if ctx.Err() != nil {
 			return nil, errors.Join(append(failures, ctx.Err())...)
+		}
+		// Checked again before each entry, so a link swapped in after the first look is not followed
+		// either (a narrower window; whoever can do it is trusted with the volume anyway).
+		if now, err := os.Lstat(legacy); err != nil || !os.SameFile(info, now) {
+			failures = append(failures, fmt.Errorf("%s changed during the pass, so it is left for the next", legacy))
+			break
 		}
 		entry := filepath.Join(legacy, e.Name())
 		if strings.HasPrefix(e.Name(), "pending-") {
@@ -381,7 +388,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			left(e.Name(), entry, err)
 		}
 	}
-	os.Remove(legacy)
+	if lerr == nil && info.IsDir() {
+		os.Remove(legacy) // once empty
+	}
 	// Recovery runs even with both rules off: a head a stopped pass left pending is put back.
 	if !p.enabled() {
 		return nil, errors.Join(failures...)

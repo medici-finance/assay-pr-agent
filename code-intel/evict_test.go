@@ -1209,6 +1209,9 @@ func TestALinkInPlaceOfTheOldTrashIsNotFollowed(t *testing.T) {
 	if !exists(filepath.Join(dir, "python.scip")) {
 		t.Fatal("the pass deleted what a link in place of the old trash named")
 	}
+	if _, err := os.Lstat(filepath.Join(store.root, "evicting")); err != nil {
+		t.Fatalf("the link itself was removed: %v", err)
+	}
 }
 
 // A removed repository's leftover the pass cannot list is reported, but its bytes never counted
