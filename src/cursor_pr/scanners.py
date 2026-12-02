@@ -759,7 +759,6 @@ class _Lane:
         self.closed = self.stopped = self.ended = False
         self.failure = self.thread = self.closed_at = None
         self.held = 0  # What the results in done cost (see _size).
-        self.refused = 0  # Results refused past RESULT_BACKLOG: told by results(), on the reviewer's thread.
 
     def add(self, job, args):
         """Hand a recovery over: recover(*args), whose result results() yields with job."""
@@ -799,10 +798,9 @@ class _Lane:
                 with self.state:
                     # The results not yet taken are bounded, whatever the number of recoveries: past
                     # RESULT_BACKLOG a result is refused, as one that failed, and its baseline stays
-                    # unavailable. Only counted here: this thread writes nothing, so it can never be left
-                    # blocked in a write that a full stderr holds, as late as the interpreter's shutdown.
+                    # unavailable, which the summary shows. No notice is written, on this thread or any
+                    # other: a write to a full stderr has no bound, as late as the interpreter's shutdown.
                     if self.held and self.held + size > RESULT_BACKLOG:
-                        self.refused += 1
                         result, size = None, 0
                     self.held += size
                     self.done.append((job, result, size))
@@ -864,16 +862,6 @@ class _Lane:
             self.state.notify_all()
         if self.thread is not None:
             self.thread.join(max(0, min(STOP_SECONDS, self.deadline - time.monotonic())))
-        with self.state:
-            refused, self.refused = self.refused, 0
-        if refused:
-            # Told here, on the reviewer's own thread, as its other notices are, with the lock released, and
-            # however the comparison ended. A refusal after this, possible only when the lane outlives the
-            # wait above, goes untold; its baseline stays unavailable all the same. A notice that fails is
-            # no defect.
-            with contextlib.suppress(OSError, ValueError):
-                print(f"cursor-review: {refused} scanner recovery result(s) not kept: too many results "
-                      "waited to be compared", file=sys.stderr)
 
 
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):

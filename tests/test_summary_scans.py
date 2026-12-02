@@ -2004,9 +2004,10 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                      for row in result["findings"] + result["baseline"])
         self.assertGreaterEqual(estimate, actual * 0.8)
 
-    def test_the_lane_thread_never_writes_a_refusal_notice(self):
-        # Fails when the lane's own thread writes the notice: a full stderr would leave that daemon thread
-        # blocked inside the write, holding stderr's buffer, and the interpreter can abort at shutdown.
+    def test_a_refused_result_writes_nothing_to_stderr(self):
+        # Fails when a refusal writes a notice on any thread: a write to a full stderr has no bound, on the
+        # lane's daemon thread (an abort at shutdown) or the reviewer's (a hang). The refusal shows as the
+        # baseline left unavailable.
         row = dict(rule="PYSEC-1", line=None, message="x" * 400)
         writers = []
 
@@ -2023,36 +2024,11 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             for n in range(3):
                 lane.add(n, (n,))
             self.assertTrue(eventually(lambda: len(lane.done) == 3, 10))
-            # Even when the reviewer stops taking results early, as on an error while applying one.
-            for _ in lane.results():
-                break
-            lane.stop()
-        notices = [(thread, text) for thread, text in writers if "not kept" in text]
-        self.assertEqual(len(notices), 1)
-        self.assertIs(notices[0][0], threading.current_thread())
-        self.assertIn("2 scanner recovery result(s) not kept", notices[0][1])
-
-    def test_a_refusal_notice_that_fails_is_no_defect(self):
-        # Fails when a stderr that is closed turns a refused result into a defect raised in the reviewer.
-        row = dict(rule="PYSEC-1", line=None, message="x" * 400)
-
-        class Closed:
-            def write(self, text):
-                raise BrokenPipeError
-
-            def flush(self):
-                pass
-
-        with patch.object(scanners, "bounded", return_value={"findings": [row], "profile": "p", "baseline": []}), \
-                patch.object(scanners, "RESULT_BACKLOG", 1000), patch.object(scanners.sys, "stderr", Closed()):
-            lane = scanners._Lane(time.monotonic() + 30)
-            lane.add(0, (0,))
-            lane.add(1, (1,))
-            lane.add(2, (2,))
-            self.assertTrue(eventually(lambda: len(lane.done) == 3 or lane.failure is not None, 10))
             taken = list(lane.results())
-            lane.stop()  # Where the notice is written: a closed stderr raises nothing.
+            lane.stop()
         self.assertEqual([result is not None for _, result in taken], [True, False, False])
+        # Neither the reviewer's thread nor the lane's wrote anything (other threads of the test run may).
+        self.assertEqual([text for thread, text in writers if thread in (threading.current_thread(), lane.thread)], [])
 
     def test_a_result_of_wide_characters_is_counted_at_what_it_costs(self):
         # Fails when a string is counted by its characters: one character beyond the basic plane makes
