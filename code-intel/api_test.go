@@ -46,6 +46,7 @@ func testAPI(t *testing.T, d Decision) (*API, *Store) {
 	store := testStore(t)
 	api := NewAPI(DefaultAPIConfig, store, Repos{repoName: {Name: repoName, Checkout: "/repos/r"}}, fixedAuth{d})
 	api.logf = func(string, ...any) {}
+	api.free = func() (float64, error) { return 1, nil } // the test machine's disk is not the index volume
 	return api, store
 }
 
