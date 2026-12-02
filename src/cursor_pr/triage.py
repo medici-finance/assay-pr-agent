@@ -457,7 +457,7 @@ class Git:
         # Each change's one commit, which a revert of the change marks: filled in by tie_squashes.
         self.own = dict(merged)
         # Changes merged into another branch still to be checked against it, and those that stayed untied.
-        self.pending, self.untied, self.base_indexes, self.compared = {}, set(), {}, 0
+        self.pending, self.untied, self.base_indexes, self.base_reach, self.compared = {}, set(), {}, {}, 0
 
     def tie_squashes(self, changes):
         """Tie each change to exactly one commit: its merge commit, else the oldest commit whose subject repeats its
@@ -533,6 +533,8 @@ class Git:
                 met = True
                 return False
             seen += 1
+            # The newest committer time of the branch's own commits: how far its history as fetched reaches.
+            self.base_reach[base] = max(self.base_reach.get(base, 0), int(fields[1]))
             if found := SQUASH_SUFFIX.search(fields[2].decode("utf-8", "replace").strip(" \t\r")):
                 index.setdefault(int(found.group(1)), []).append((sha, int(fields[1])))
             return True
@@ -569,7 +571,7 @@ class Git:
         if capped:
             return None
         ids = {}
-        for line in self.run("patch-id", "--stable", data=out)[1].decode().splitlines():
+        for line in self.run("patch-id", "--verbatim", data=out)[1].decode().splitlines():
             patch, _, sha = line.partition(" ")
             ids[sha] = patch
         return ids
@@ -580,8 +582,8 @@ class Git:
 
         A squash merged into another branch is taken only on evidence of that branch. Its first-parent line, before it
         meets the default branch's, holds a commit ending in "(#N)" committed within SQUASH_WINDOW of the change's
-        merge, as the forge's squash is; the default-branch candidate is that very commit (the branch was merged in)
-        or has the same patch (it was picked). A commit that only cites the change has neither its own place on the
+        merge, as the forge's squash is, and the line as fetched reaches the merge time; the default-branch candidate is
+        that very commit (the branch was merged in) or has the same patch, whitespace included (it was picked). A commit that only cites the change has neither its own place on the
         base branch's line at the merge time nor, on the default branch, a copy of one."""
         index, when = self.base_squashes(base), epoch(merged_at)
         if not index or when is None:
@@ -589,7 +591,9 @@ class Git:
         # Only the one nearest the merge time stands for the forge's squash, not another commit dated into the window.
         picks = [sha for sha, at in sorted(index.get(number, []), key=lambda pick: abs(pick[1] - when))
                  if abs(at - when) <= SQUASH_WINDOW][:1]
-        if not picks:
+        # A ref fetched before the merge may lack the squash, and so offer an earlier commit as the nearest: only a line
+        # whose history reaches the merge time can show which commit is the squash.
+        if not picks or self.base_reach.get(base, 0) < when:
             return None
         merged = next((sha for sha in picks if sha in candidates), None)
         if merged is not None or self.compared >= MAX_PATCH_COMPARISONS:

@@ -2211,6 +2211,32 @@ class FollowUpsFrom287Tests(TriageCase):
         self.assertTrue(any("--raw" in args for args in shown))
         self.assertFalse(any("-p" in args for args in shown))
 
+    # Revision 1 of #294: whitespace inside a changed line counts, and a stale base ref ties nothing.
+    def test_whitespace_inside_a_changed_line_makes_another_patch(self):
+        self.release_squash(**{"src/label.py": 'label = "a b"\n'})
+        commit(self.repo, "Port label (#9)", **{"src/label.py": 'label = "ab"\n'})
+        self.assertIsNone(self.widget_report()["linked_changes"][0]["merge_commit"])
+
+    def test_a_base_ref_fetched_before_the_merge_ties_nothing(self):
+        # origin/release was fetched before #9 was squashed: its newest commit is a notes commit citing #9, five
+        # minutes before the merge, and that commit was picked to main.
+        notes = self.release_squash("Release notes (#9)", "2026-11-02T23:55:00Z", **{"NOTES.md": "notes\n"})
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "cherry-pick", notes)
+        report = self.widget_report()
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertIn(UNTIED, report["incomplete"])
+
+    def test_a_base_ref_that_reaches_the_merge_time_still_ties(self):
+        notes = self.release_squash("Release notes (#9)", "2026-11-02T23:55:00Z", **{"NOTES.md": "notes\n"})
+        git(self.repo, "checkout", "-q", "release")
+        self.dated_commit("Later release work", "2026-11-03T01:00:00Z", **{"src/later.py": "x\n"})
+        git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "cherry-pick", notes)
+        self.assertEqual(self.widget_report()["linked_changes"][0]["merge_commit"], git(self.repo, "rev-parse", "HEAD"))
+
 
 if __name__ == "__main__":
     unittest.main()
