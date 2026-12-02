@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -252,7 +253,8 @@ func TestStartClearsWhatAKilledFetchLeftInEveryClone(t *testing.T) {
 	// a stale lock, and a clone half made.
 	packs := filepath.Join(ClonePath(f.root, b, false), "objects", "pack")
 	left := []string{filepath.Join(packs, "tmp_pack_x"), filepath.Join(packs, "pack-dead.pack"),
-		filepath.Join(ClonePath(f.root, b, false), "shallow.lock"), filepath.Join(f.root, ".init-x", "objects")}
+		filepath.Join(ClonePath(f.root, b, false), "shallow.lock"), filepath.Join(f.root, ".init-x", "objects"),
+		filepath.Join(f.root, ".drop-x", "objects", "pack", "pack-a.pack")}
 	for _, p := range left {
 		os.MkdirAll(filepath.Dir(p), 0o750)
 		os.WriteFile(p, []byte("partial"), 0o640)
@@ -320,14 +322,15 @@ func TestWorkerIndexesFromTheFetchService(t *testing.T) {
 	// A failed fetch fails the head; nothing is indexed from anywhere else.
 	other := strings.Repeat("3", 40)
 	st = w.Index(context.Background(), Request{Repo: repoName, SHA: other})
-	if st.State != StateFailed || !strings.HasPrefix(st.Error, "fetch: ") || len(st.Indexers) != 0 || st.Attempts != 1 {
+	if st.State != StateFailed || !strings.HasPrefix(st.Error, "fetch: ") || len(st.Indexers) != 0 || st.Attempts != 1 ||
+		st.Unavailable {
 		t.Fatalf("%+v", st)
 	}
 	// A fetch service that could not be reached does not use up an attempt.
 	down := &SnapshotClient{URL: "http://127.0.0.1:1", AuthFile: client.AuthFile, Wait: 5 * time.Second}
 	w.remote = down.Snapshot
 	st = w.Index(context.Background(), Request{Repo: repoName, SHA: strings.Repeat("5", 40)})
-	if st.State != StateFailed || st.Attempts != 0 {
+	if st.State != StateFailed || st.Attempts != 0 || !st.Unavailable {
 		t.Fatalf("%+v", st)
 	}
 	w.remote = nil
@@ -477,44 +480,63 @@ func TestOnlyAMissingCommitIsTheCommits(t *testing.T) {
 	}
 }
 
-func TestAFetchThatEndsInsideTheReserveIsTakenBack(t *testing.T) {
+// However a fetch ends, one that left the clones volume inside its reserve gets the room back
+// by removing that repository's clone, which needs no free blocks; the next request clones again.
+func TestAFetchThatEndsInsideTheReserveDropsItsClone(t *testing.T) {
 	bare, mainSHA, prSHA := remoteRepo(t)
 	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	for _, tc := range []struct {
+		name string
+		sha  string
+	}{{"a fetch that worked", prSHA}, {"a fetch of no such commit", strings.Repeat("1", 40)}} {
+		f, _ := testFetcher(t, repo)
+		if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+		dir := ClonePath(f.root, repo, false)
+		// The pack lands between two checks of the watcher: free before, short after.
+		f.minFree = 1 << 20
+		var calls atomic.Int32
+		f.free = func(string) (uint64, error) {
+			if calls.Add(1) > 1 { // every check after the one before the fetch
+				return 0, nil
+			}
+			return 1 << 30, nil
+		}
+		f.logf = func(string, ...any) {}
+		if err := f.Ensure(context.Background(), repo, tc.sha); !errors.Is(err, errVolumeFull) {
+			t.Fatalf("%s: %v", tc.name, err)
+		}
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s: the clone was kept: %v", tc.name, err)
+		}
+		if left, _ := filepath.Glob(filepath.Join(f.root, ".drop-*")); len(left) != 0 {
+			t.Fatalf("%s: %v left", tc.name, left)
+		}
+		// Once there is room, the next request clones again.
+		f.free = func(string) (uint64, error) { return 1 << 30, nil }
+		for _, sha := range []string{mainSHA, prSHA} {
+			if err := f.Ensure(context.Background(), repo, sha); err != nil {
+				t.Fatalf("%s: %s: %v", tc.name, sha, err)
+			}
+		}
+	}
+}
+
+// A repository whose fetch leaves room keeps its clone.
+func TestAFetchThatLeavesRoomKeepsItsClone(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
 	f, _ := testFetcher(t, repo)
+	f.free = func(string) (uint64, error) { return 1 << 30, nil }
+	if err := f.Ensure(context.Background(), repo, strings.Repeat("1", 40)); !errors.Is(err, errNoSuchCommit) {
+		t.Fatal(err)
+	}
 	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
 		t.Fatal(err)
 	}
-	dir := ClonePath(f.root, repo, false)
-	before := takeState(dir)
-	// The pack lands between two checks of the watcher: free before, short after.
-	f.minFree = 1 << 20
-	var calls atomic.Int32
-	f.free = func(string) (uint64, error) {
-		if calls.Add(1) > 1 { // every check after the one before the fetch
-			return 0, nil
-		}
-		return 1 << 30, nil
-	}
-	f.logf = func(string, ...any) {}
-	if err := f.Ensure(context.Background(), repo, prSHA); !errors.Is(err, errVolumeFull) {
-		t.Fatalf("%v", err)
-	}
-	if hasCommit(context.Background(), dir, prSHA, t.TempDir()) {
-		t.Fatal("the fetch was kept")
-	}
-	after := takeState(dir)
-	if len(after.packs) != len(before.packs) || string(after.shallow) != string(before.shallow) || string(after.last) != string(before.last) {
-		t.Fatalf("not put back: %v %q %q", after.packs, after.shallow, after.last)
-	}
-	// The clone still serves what it had, and fetches again once there is room.
-	f.free = func(string) (uint64, error) { return 1 << 30, nil }
-	for _, sha := range []string{mainSHA, prSHA} {
-		if err := f.Ensure(context.Background(), repo, sha); err != nil {
-			t.Fatalf("%s: %v", sha, err)
-		}
-	}
-	if _, err := snapshotEntries(context.Background(), dir, mainSHA, t.TempDir(), DefaultSnapshotLimits); err != nil {
-		t.Fatal(err)
+	if !hasCommit(context.Background(), ClonePath(f.root, repo, false), mainSHA, t.TempDir()) {
+		t.Fatal("the clone was dropped")
 	}
 }
 

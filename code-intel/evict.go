@@ -32,6 +32,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -71,43 +72,51 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 	return os.Chtimes(path, t, t)
 }
 
-// tipsDir holds, per repository fetched from its remote, the default-branch head its last warm
-// request named: what a checkout's refs would say for a repository with one.
+// tipsDir holds, per repository fetched from its remote, the default-branch head of its latest
+// warm request to be indexed: what a checkout's refs would say for a repository with one.
 func (s *Store) tipsDir() string { return filepath.Join(s.root, "tips") }
 
-// RecordTip records sha as the default-branch head of repo: an indexed head a warm request named.
-func (s *Store) RecordTip(repo, sha string) error { return s.recordTipAskedAt(repo, sha, time.Time{}) }
-
-// recordTipAskedAt is RecordTip for a head a warm request asked for at asked: a tip recorded since
-// names a newer head (a warm request for one already indexed), so it is left as it is.
-func (s *Store) recordTipAskedAt(repo, sha string, asked time.Time) error {
-	if !fullSHA.MatchString(sha) {
-		return errors.New("not a full commit id")
+// RecordTip records sha, indexed, as the default-branch head of repo, as a warm request admitted
+// with sequence number seq named it. Only the worker writes tips, one at a time, and a tip only
+// replaces one of a lower sequence: a warm head that finishes after a newer one was recorded
+// does not take the tip back, whatever order the runs end in.
+func (s *Store) RecordTip(repo, sha string, seq int64) error {
+	if !fullSHA.MatchString(sha) || seq <= 0 {
+		return errors.New("not a full commit id and sequence")
 	}
+	s.tipMu.Lock()
+	defer s.tipMu.Unlock()
 	path := filepath.Join(s.tipsDir(), repoID(repo))
-	if fi, err := os.Stat(path); err == nil && !asked.IsZero() && fi.ModTime().After(asked) {
+	if _, old, err := readTip(path); err == nil && old >= seq {
 		return nil
 	}
-	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == sha {
-		return nil // the branch has not moved: most warm requests
+	return writeAtomic(path, []byte(sha+" "+strconv.FormatInt(seq, 10)+"\n"))
+}
+
+// readTip reads a tip file: the head and the sequence of the warm request that named it.
+func readTip(path string) (string, int64, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", 0, err
 	}
-	return writeAtomic(path, []byte(sha+"\n"))
+	sha, n, _ := strings.Cut(strings.TrimSpace(string(b)), " ")
+	seq, err := strconv.ParseInt(n, 10, 64)
+	if !fullSHA.MatchString(sha) || err != nil {
+		return "", 0, fmt.Errorf("recorded tip %q is not a commit id and sequence", b)
+	}
+	return sha, seq, nil
 }
 
 // recordedTip is the head RecordTip last recorded for a repository's index directory, as a ref
 // tip set: none recorded is an empty set (nothing warmed yet), and one that cannot be read keeps
 // every head of the repository, as unreadable refs do.
 func (s *Store) recordedTip(repoKey string) (map[string]bool, error) {
-	b, err := os.ReadFile(filepath.Join(s.tipsDir(), repoKey))
+	sha, _, err := readTip(filepath.Join(s.tipsDir(), repoKey))
 	if errors.Is(err, fs.ErrNotExist) {
 		return map[string]bool{}, nil
 	}
 	if err != nil {
 		return nil, err
-	}
-	sha := strings.TrimSpace(string(b))
-	if !fullSHA.MatchString(sha) {
-		return nil, fmt.Errorf("recorded tip %q is not a commit id", sha)
 	}
 	return map[string]bool{sha: true}, nil
 }

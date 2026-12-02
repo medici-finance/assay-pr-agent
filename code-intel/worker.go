@@ -104,6 +104,7 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		// and failed does. On shutdown Loop gives the attempt back itself.
 		if errors.Is(err, ErrFetchUnavailable) && ctx.Err() == nil {
 			st.Attempts--
+			st.Unavailable = true
 		}
 		return fail(err)
 	}
@@ -357,7 +358,11 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			st.State == StateFailed && req.Requested.Before(st.Updated)) {
 			// Already indexed, or failed since it was asked for: a leftover entry (one a promotion
 			// rewrote just as the run ended, say) must not rebuild it. A failed head is asked for
-			// again only by a new request, which the API admits after failedRetry.
+			// again only by a new request, which the API admits after failedRetry. A warm request
+			// for a head already indexed queues an entry only so that it is recorded as the tip.
+			if st.State == StateReady {
+				w.recordTip(req, path)
+			}
 			removeOrWait(ctx, path, poll)
 			continue
 		}
@@ -403,14 +408,20 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			}
 			continue
 		}
-		if req.Warm && st.State == StateReady {
-			// A warm head is the default branch's: now indexed, it is the tip eviction keeps,
-			// unless a newer one was recorded while it ran.
-			if err := w.store.recordTipAskedAt(req.Repo, req.SHA, req.Requested); err != nil {
-				log.Printf("recording the tip of %s: %v", req.Repo, err)
-			}
+		if st.State == StateReady {
+			w.recordTip(req, path)
 		}
 		removeOrWait(ctx, path, poll)
+	}
+}
+
+// recordTip records a head just found indexed as its repository's tip, when a warm request named
+// it: the entry is read again, since one may have while the head was being indexed.
+func (w *Worker) recordTip(req Request, path string) {
+	if tip := w.store.EntryTip(path, req.Tip); tip > 0 {
+		if err := w.store.RecordTip(req.Repo, req.SHA, tip); err != nil {
+			log.Printf("recording the tip of %s: %v", req.Repo, err)
+		}
 	}
 }
 

@@ -25,7 +25,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 
 | Request | Verb checked | Answer |
 |---|---|---|
-| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait and none of them is warm (a review-time request takes a warm one's place; a warm head being indexed is not waiting and is not counted). With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place; a warm run already started finishes first. |
+| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait and none of them is warm (a review-time request takes a warm one's place; a warm head being indexed is not waiting and is not counted). With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and queues a failed head again only when its failure spent no attempt (the fetch service or the forge was unavailable), after the usual ten minutes. A review-time request for a head waiting warm moves it ahead, in its place; a warm run already started finishes first. |
 | `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
 | `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
 | `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
@@ -126,9 +126,10 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   per fetch, and as long again to stream the snapshot; a transfer that stays under 1 byte/s for
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
-  leave less than 1 GiB free on the clones volume, and one that crossed into that reserve
-  between two checks is taken back (its packs removed, the clone's shallow list and ref put back),
-  so it does not leave every other fetch refused. A peer that stops sending its request, or stops
+  leave less than 1 GiB free on the clones volume. However a fetch ends, if it left the volume
+  inside that reserve, that repository's clone is removed whole (removing needs no free space)
+  and the head is answered as a full volume, uncharged; the next request clones again. So no
+  one fetch leaves every other refused. A peer that stops sending its request, or stops
   reading the snapshot, loses its connection after 30 s, and the service serves at most four
   requests at once. The locks and partial packs a killed fetch
   leaves are removed before the next fetch of that repository, and in every clone when the
@@ -236,6 +237,10 @@ Eviction fails closed. These heads are always kept:
   `repos.json` lists) has no checkout here: its tip is the head its latest warm request named
   (warm requests name the synced default-branch head), recorded under `tips/` on the index
   volume once that head is indexed: until then, and if it never is, the old tip stays kept.
+  Only the worker writes it. Each warm request is numbered when it is admitted, the number rides
+  on the head's queue entry (a review that moves the entry ahead keeps it), and a tip is replaced
+  only by one with a higher number, so runs that end out of order cannot move it back. A warm
+  request for a head already indexed queues it only to be recorded.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
@@ -365,7 +370,9 @@ warm request waits for every review that is already asking:
   does not take its place, but it is no longer counted against the queue, the repository's share
   or the warm half. Stopping and re-queuing a warm run instead raced with the
   API, which runs in another container without a shared lock;
-- it never queues a failed head again, so it spends none of a head's three attempts;
+- it queues a failed head again only when that failure spent no attempt (the fetch service or
+  the forge was unavailable) and ten minutes have passed, so it spends none of a head's three
+  attempts on a commit that failed on its own account;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot
   be read), and the worker drops a warm head instead of running it when the volume has filled
   since. No warm head starts with less than a quarter free; one run may then write up to one

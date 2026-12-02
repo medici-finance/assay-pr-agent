@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -94,7 +95,7 @@ func NewFetcher(root, credentials, home string, timeout time.Duration, repos Rep
 
 // Ensure makes sure the clone of repo holds commit sha, fetching it if it does not. One fetch per
 // repository runs at a time; a caller waiting for another's fetch gives up with its context.
-func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
+func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error) {
 	if !fullSHA.MatchString(sha) {
 		return errors.New("not a full commit id")
 	}
@@ -139,12 +140,18 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	if free, err := f.free(f.root); err != nil || free < f.minFree {
 		return errVolumeFull
 	}
-	// What the clone holds now, so a fetch that ends inside the reserve can be taken back.
-	before := takeState(dir)
+	// However the fetch ends, a clones volume it left inside the reserve gets that room back the
+	// one way that needs no free blocks: this repository's clone goes whole, and the next request
+	// clones it again. Every other repository keeps fetching.
+	defer func() {
+		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
+			f.dropClone(dir)
+			err = fmt.Errorf("%w: the fetch left less than the reserve free; the clone was removed", errVolumeFull)
+		}
+	}()
 	// Watch the volume while the fetch runs: one that eats into the reserve is killed.
 	fctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	full := fmt.Errorf("%w: the fetch would fill it", errVolumeFull)
 	go func() {
 		for {
 			select {
@@ -153,36 +160,28 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 			case <-time.After(time.Second):
 			}
 			if free, err := f.free(f.root); err == nil && free < f.minFree {
-				stop(full)
+				stop(errVolumeFull)
 				return
 			}
 		}
 	}()
-	err := f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...)
-	// Whether the watcher stopped this fetch, read as git returns: the volume crossing the
-	// reserve during the checks below does not turn the forge's answer into a full volume.
-	killedFull := errors.Is(context.Cause(fctx), full)
-	stop(nil)
-	if err != nil {
+	if err := f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...); err != nil {
 		clearLeftovers(dir)
-		// Killed or failed after index-pack had moved the pack into place (a ref lock, the
-		// free-space watcher racing the end): the commit is there whole, since index-pack
-		// writes a pack only once it is complete.
+		// Killed or failed after index-pack had moved the pack into place (a ref lock): the
+		// commit is there whole, since index-pack writes a pack only once it is complete.
 		// Checked on its own clock: the fetch may have failed because ctx ran out.
 		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 		present := hasCommit(cctx, dir, sha, f.home)
 		ccancel()
 		if present {
-			return f.keepReserve(dir, before)
-		}
-		if killedFull {
-			return full
+			return nil
 		}
 		if errors.Is(err, errNoSuchCommit) {
 			return err
 		}
 		// Anything else is the forge or the way to it (DNS, a connection, a 5xx, a refused or
-		// expired token, the deadline), not the commit: the head keeps its attempts.
+		// expired token, the deadline), not the commit: the head keeps its attempts. A fetch the
+		// watcher killed is answered as a full volume by the check above.
 		return fmt.Errorf("%w: %w", errForgeUnavailable, err)
 	}
 	// On its own clock, like the check after a failure: a fetch that finished at the deadline
@@ -198,60 +197,19 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	if !present {
 		return fmt.Errorf("%w: the remote did not send it", errNoSuchCommit)
 	}
-	return f.keepReserve(dir, before)
+	return nil
 }
 
-// cloneState is what a fetch changes in a clone: the packs, the shallow list and the last ref.
-type cloneState struct {
-	packs         map[string]bool
-	shallow, last []byte // nil when absent
-}
-
-func takeState(dir string) cloneState {
-	st := cloneState{packs: map[string]bool{}}
-	if names, err := filepath.Glob(filepath.Join(dir, "objects", "pack", "pack-*")); err == nil {
-		for _, n := range names {
-			st.packs[n] = true
-		}
+// dropClone removes a clone whole. It is renamed out of the way first, in one step, so a clone
+// half removed is never taken for one; what a stop leaves of it goes when the service starts.
+func (f *Fetcher) dropClone(dir string) {
+	gone := filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+	if err := os.Rename(dir, gone); err != nil {
+		gone = dir
 	}
-	st.shallow, _ = os.ReadFile(filepath.Join(dir, "shallow"))
-	st.last, _ = os.ReadFile(filepath.Join(dir, "refs", "code-intel", "last"))
-	return st
-}
-
-// keepReserve takes back a fetch that left the clones volume inside its reserve (it crossed it
-// between two checks of the watcher), so no single fetch leaves every other refused: the packs
-// it added are removed and the shallow list and last ref put back as they were. Nothing reads
-// the new packs: the repository's lock is held, and earlier commits' objects are in older packs.
-func (f *Fetcher) keepReserve(dir string, before cloneState) error {
-	if free, err := f.free(f.root); err != nil || free >= f.minFree {
-		return nil
+	if err := os.RemoveAll(gone); err != nil {
+		f.logf("removing a clone to keep the reserve: %v", err)
 	}
-	restore := func(name string, b []byte) error {
-		path := filepath.Join(dir, filepath.FromSlash(name))
-		if b == nil {
-			if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				return err
-			}
-			return nil
-		}
-		return writeAtomic(path, b)
-	}
-	// The references first: they must never name a commit whose objects are gone.
-	err := errors.Join(restore("refs/code-intel/last", before.last), restore("shallow", before.shallow))
-	if err == nil {
-		if names, gerr := filepath.Glob(filepath.Join(dir, "objects", "pack", "pack-*")); gerr == nil {
-			for _, n := range names {
-				if !before.packs[n] {
-					err = errors.Join(err, os.Remove(n))
-				}
-			}
-		}
-	}
-	if err != nil {
-		f.logf("taking back a fetch that filled the clones volume: %v", err)
-	}
-	return fmt.Errorf("%w: the fetch left less than the reserve free, and was taken back", errVolumeFull)
 }
 
 // initClone creates an empty bare repository at dir if none is there, atomically: a clone half
@@ -429,9 +387,11 @@ func clearLeftovers(dir string) {
 // clearAllLeftovers runs clearLeftovers on every clone, and removes clones half made by an init
 // that was killed. For the start of the fetch service, before any fetch runs.
 func clearAllLeftovers(root string) {
-	if old, err := filepath.Glob(filepath.Join(root, ".init-*")); err == nil {
-		for _, dir := range old {
-			os.RemoveAll(dir)
+	for _, pattern := range []string{".init-*", ".drop-*"} {
+		if old, err := filepath.Glob(filepath.Join(root, pattern)); err == nil {
+			for _, dir := range old {
+				os.RemoveAll(dir)
+			}
 		}
 	}
 	if clones, err := filepath.Glob(filepath.Join(root, "*.git")); err == nil {
