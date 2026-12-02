@@ -2004,36 +2004,29 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                      for row in result["findings"] + result["baseline"])
         self.assertGreaterEqual(estimate, actual * 0.8)
 
-    def test_a_refusal_notice_that_blocks_holds_nothing_up(self):
-        # Fails when the notice is written while the lane holds its lock: a stderr that blocks would hold
-        # results() and stop(), and the review, past its deadline.
+    def test_the_lane_thread_never_writes_a_refusal_notice(self):
+        # Fails when the lane's own thread writes the notice: a full stderr would leave that daemon thread
+        # blocked inside the write, holding stderr's buffer, and the interpreter can abort at shutdown.
         row = dict(rule="PYSEC-1", line=None, message="x" * 400)
-        written, release = threading.Event(), threading.Event()
+        writers = []
 
-        class Stuck:
+        class Recording:
             def write(self, text):
-                written.set()
-                release.wait(10)
+                writers.append((threading.current_thread(), text))
 
             def flush(self):
                 pass
 
-        self.addCleanup(release.set)
         with patch.object(scanners, "bounded", return_value={"findings": [row], "profile": "p", "baseline": []}), \
-                patch.object(scanners, "RESULT_BACKLOG", 1000), patch.object(scanners.sys, "stderr", Stuck()):
+                patch.object(scanners, "RESULT_BACKLOG", 1000), patch.object(scanners.sys, "stderr", Recording()):
             lane = scanners._Lane(time.monotonic() + 30)
-            lane.add(0, (0,))
-            lane.add(1, (1,))
-            self.assertTrue(written.wait(10), "the second result was not refused")
-            free = lane.state.acquire(timeout=2)
-            if free:
-                lane.state.release()
-            began = time.monotonic()
-            lane.stop()  # While the notice is still blocked.
-            stopped = time.monotonic() - began
-            release.set()
-        self.assertTrue(free, "the lane held its lock while the notice was written")
-        self.assertLess(stopped, scanners.STOP_SECONDS + 1)
+            for n in range(3):
+                lane.add(n, (n,))
+            self.assertTrue(eventually(lambda: len(lane.done) == 3, 10))
+            taken = list(lane.results())
+        self.assertEqual([result is not None for _, result in taken], [True, False, False])
+        self.assertEqual({thread for thread, _ in writers}, {threading.current_thread()})
+        self.assertIn("2 scanner recovery result(s) not kept", "".join(text for _, text in writers))
 
     def test_a_refusal_notice_that_fails_is_no_defect(self):
         # Fails when a stderr that is closed turns a refused result into a defect raised in the reviewer.

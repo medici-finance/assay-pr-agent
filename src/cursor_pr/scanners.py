@@ -759,6 +759,7 @@ class _Lane:
         self.closed = self.stopped = self.ended = False
         self.failure = self.thread = self.closed_at = None
         self.held = 0  # What the results in done cost (see _size).
+        self.refused = 0  # Results refused past RESULT_BACKLOG: told by results(), on the reviewer's thread.
 
     def add(self, job, args):
         """Hand a recovery over: recover(*args), whose result results() yields with job."""
@@ -795,22 +796,17 @@ class _Lane:
                 result = bounded(recover, args, self.deadline, lambda started=time.monotonic(), args=args: (
                     self.stopped or self._had_its_time(started, args)))
                 size = _size(result)
-                refused = False
                 with self.state:
                     # The results not yet taken are bounded, whatever the number of recoveries: past
                     # RESULT_BACKLOG a result is refused, as one that failed, and its baseline stays
-                    # unavailable.
+                    # unavailable. Only counted here: this thread writes nothing, so it can never be left
+                    # blocked in a write that a full stderr holds, as late as the interpreter's shutdown.
                     if self.held and self.held + size > RESULT_BACKLOG:
-                        refused, result, size = True, None, 0
+                        self.refused += 1
+                        result, size = None, 0
                     self.held += size
                     self.done.append((job, result, size))
                     self.state.notify_all()
-                if refused:
-                    # Written with the lock released: a stderr that blocks holds up no results() or stop()
-                    # (which waits STOP_SECONDS at most). One that fails is no defect of the lane.
-                    with contextlib.suppress(OSError, ValueError):
-                        print("cursor-review: a scanner recovery result was not kept: too many results waited "
-                              "to be compared", file=sys.stderr)
         except Exception as error:
             # A defect, not a recovery that failed: raised in the reviewer's thread by results().
             with self.state:
@@ -845,14 +841,25 @@ class _Lane:
                 while (not self.done and self.thread is not None and not self.ended
                        and (remaining := self.deadline - time.monotonic()) > 0):
                     self.state.wait(remaining)
-                if not self.done:
-                    # What finished before a defect is applied first, as when recoveries ran one after another.
-                    if self.failure is not None:
-                        raise self.failure
-                    return
-                job, result, size = self.done.popleft()
-                self.held -= size
-            yield job, result
+                finished = not self.done
+                if finished:
+                    refused, self.refused, failure = self.refused, 0, self.failure
+                else:
+                    job, result, size = self.done.popleft()
+                    self.held -= size
+            if not finished:
+                yield job, result
+                continue
+            if refused:
+                # On the reviewer's own thread, as its other notices are, and with the lock released. One
+                # that fails is no defect.
+                with contextlib.suppress(OSError, ValueError):
+                    print(f"cursor-review: {refused} scanner recovery result(s) not kept: too many results "
+                          "waited to be compared", file=sys.stderr)
+            # What finished before a defect is applied first, as when recoveries ran one after another.
+            if failure is not None:
+                raise failure
+            return
 
     def stop(self):
         """Start no further recovery and end the one that runs. Waits for that only while the deadline
