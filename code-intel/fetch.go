@@ -396,6 +396,22 @@ var (
 	initName = regexp.MustCompile(`^\.init-[0-9]+$`)
 )
 
+// cloneDirs lists the entries of root named as ClonePath names clones. Listed, not globbed: the
+// root's own name is never read as a pattern.
+func cloneDirs(root string) []string {
+	entries, err := os.ReadDir(root)
+	if err != nil {
+		return nil
+	}
+	var dirs []string
+	for _, e := range entries {
+		if cloneName.MatchString(e.Name()) {
+			dirs = append(dirs, filepath.Join(root, e.Name()))
+		}
+	}
+	return dirs
+}
+
 // sweep removes the entries under root that name matches.
 func sweep(root string, name *regexp.Regexp) {
 	entries, err := os.ReadDir(root)
@@ -523,10 +539,9 @@ var cloneName = regexp.MustCompile(`^[0-9a-f]{32}(-sha256)?\.git$`)
 // otherClones lists the clones other than keep, those of no configured repository apart from the
 // rest, each least recently used first.
 func (f *Fetcher) otherClones(keep string, owner map[string]string) (retired, inUse []cloneDir) {
-	dirs, _ := filepath.Glob(filepath.Join(f.root, "*.git"))
-	for _, dir := range dirs {
+	for _, dir := range cloneDirs(f.root) {
 		info, err := os.Lstat(dir)
-		if dir == keep || err != nil || !info.IsDir() || !cloneName.MatchString(filepath.Base(dir)) {
+		if dir == keep || err != nil || !info.IsDir() {
 			continue
 		}
 		c := cloneDir{dir, owner[dir], info.ModTime()}
@@ -754,12 +769,8 @@ func clearLeftovers(dir string) {
 func clearAllLeftovers(root string) {
 	sweep(root, initName)
 	sweep(root, dropName)
-	if clones, err := filepath.Glob(filepath.Join(root, "*.git")); err == nil {
-		for _, dir := range clones {
-			if cloneName.MatchString(filepath.Base(dir)) {
-				clearLeftovers(dir)
-			}
-		}
+	for _, dir := range cloneDirs(root) {
+		clearLeftovers(dir)
 	}
 }
 

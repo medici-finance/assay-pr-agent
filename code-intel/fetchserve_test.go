@@ -958,6 +958,30 @@ func TestAnotherRepositorysLockIsFreeWhileItsCloneIsRemoved(t *testing.T) {
 	}
 }
 
+// A clones root whose name holds pattern characters is listed as it is: a directory the pattern
+// would match beside it is never taken for a clone.
+func TestAClonesRootIsListedNotMatched(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	parent := t.TempDir()
+	f.root = filepath.Join(parent, "clones[1]")
+	os.MkdirAll(f.root, 0o750)
+	beside := filepath.Join(parent, "clones1", strings.Repeat("ab", 16)+".git")
+	os.MkdirAll(filepath.Join(beside, "objects"), 0o750)
+	retired := filepath.Join(f.root, strings.Repeat("cd", 16)+".git")
+	os.MkdirAll(filepath.Join(retired, "objects"), 0o750)
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired, beside)
+	f.Ensure(context.Background(), repo, mainSHA)
+	if _, err := os.Stat(beside); err != nil {
+		t.Fatalf("a directory beside the clones root was removed: %v", err)
+	}
+	if _, err := os.Stat(retired); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the retired clone was kept: %v", err)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
