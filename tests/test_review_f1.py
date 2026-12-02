@@ -1101,6 +1101,10 @@ class F1Tests(unittest.TestCase):
             with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 10):
                 receipts = f1_navigator.receipts(log.read_text())
                 self.assertEqual(f1_navigator.coverage(nav, receipts, seconds=-1), (set(), {"many.txt"}))
+                # The first check of the path, as a cause only, learns it is too large and still answers.
+                item = dict(file="x.py", start_line=1, end_line=1, message="m", severity="high",
+                            changed_file="many.txt", changed_line=3)
+                self.assertEqual(len(f1.validated([item], nav)[0]), 1)
                 self.assertEqual((kept(3), kept(19)), (1, 0))
 
     def test_a_timed_out_git_call_is_an_input_error(self):

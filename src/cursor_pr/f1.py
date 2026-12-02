@@ -135,10 +135,14 @@ def in_change(navigator, path, start, end, budget=None):
         return False
     if navigator.changes[path] == "D":
         return False  # A deleted file has no head lines; it is named as a cause with line 0.
-    if path in navigator.too_large:
-        # A diff too large to shape: only an added line a pass was served is known to have changed.
-        return any(start <= line <= end for line in navigator.served_heads.get(path, ()))
-    return shape(navigator, path, budget)[1].between(start, end)
+    try:
+        if path not in navigator.too_large:
+            return shape(navigator, path, budget)[1].between(start, end)
+    except f1_navigator.InputError:
+        if path not in navigator.too_large:  # Only the cap, learned just now, has an answer here.
+            raise
+    # A diff too large to shape: only an added line a pass was served is known to have changed.
+    return any(start <= line <= end for line in navigator.served_heads.get(path, ()))
 
 
 def validated(items, navigator, budget=None):
