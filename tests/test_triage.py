@@ -2142,13 +2142,14 @@ class FollowUpsFrom287Tests(TriageCase):
         git(self.repo, "cherry-pick", squash)
         forge = FakeForge([issue(5, "Widget"), issue(6, "Other")],
                           [change(9, "Fix widget", "Closes #5", base="release")])
-        with patch.object(triage.Git, "base_line", side_effect=AssertionError("looked up")):
+        with patch.object(triage.Git, "base_index", side_effect=AssertionError("looked up")):
             report = triage.report_issue(self.project("github"), 6, forge)
         self.assertEqual(report["linked_changes"], [])
 
     def test_a_merge_time_without_an_offset_is_utc(self):
         self.assertEqual(triage.epoch("2026-11-03T00:00:00"), triage.epoch("2026-11-03T00:00:00Z"))
         self.assertIsNone(triage.epoch("not a time"))
+        self.assertFalse(triage.branch_name("HEAD"))
 
 
     def test_only_the_commit_nearest_the_merge_time_stands_for_the_squash(self):
@@ -2165,6 +2166,50 @@ class FollowUpsFrom287Tests(TriageCase):
         report = self.widget_report()
         self.assertNotEqual(report["linked_changes"][0]["merge_commit"], early)
         self.assertFalse(report["delivered"])
+
+
+    def test_a_different_binary_edit_is_no_copy_of_the_release_squash(self):
+        # The same text hunk on both sides: only the binary file's content tells them apart.
+        self.release_squash(**{"src/widget.py": "fixed\n", "assets/logo.png": "\x00release logo\n"})
+        commit(self.repo, "Port logo (#9)", **{"src/widget.py": "fixed\n", "assets/logo.png": "\x00another logo\n"})
+        self.assertIsNone(self.widget_report()["linked_changes"][0]["merge_commit"])
+
+
+    def test_a_revert_of_the_change_marks_the_pick_a_report_ties(self):
+        squash = self.release_squash("Widget fix (#9)\n\nFixes #5")
+        commit(self.repo, "Port the release notes (#9)\n\nFixes #5", **{"NOTES.md": "notes\n"})
+        cited = git(self.repo, "rev-parse", "HEAD")
+        git(self.repo, "cherry-pick", squash)
+        pick = git(self.repo, "rev-parse", "HEAD")
+        commit(self.repo, 'Revert "Widget fix (#9)"\n\nReverts org/repo#9')
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base="release")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], pick)
+        self.assertTrue(report["linked_changes"][0]["reverted"])
+        marks = {row["sha"]: row["reverted"] for row in report["commits"]}
+        self.assertEqual((marks.get(pick), marks.get(cited)), (True, False))
+
+    def test_a_mentioned_change_left_untied_is_explained_too(self):
+        commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
+        forge = FakeForge([issue(5, "Widget", "See #9")], [change(9, "Fix widget", "", base="release")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertEqual(report["linked_changes"], [])
+        self.assertIn(UNTIED, report["incomplete"])
+
+
+    def test_a_pick_on_other_paths_shows_no_patch(self):
+        self.release_squash()
+        commit(self.repo, "Port notes (#9)", **{"NOTES.md": "notes\n"})
+        shown, stream = [], triage.Git.stream
+
+        def recorded(git, *args, **kwargs):
+            shown.append(args)
+            return stream(git, *args, **kwargs)
+
+        with patch.object(triage.Git, "stream", recorded):
+            self.assertIsNone(self.widget_report()["linked_changes"][0]["merge_commit"])
+        self.assertTrue(any("--raw" in args for args in shown))
+        self.assertFalse(any("-p" in args for args in shown))
 
 
 if __name__ == "__main__":

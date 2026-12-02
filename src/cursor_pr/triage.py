@@ -49,7 +49,8 @@ MAX_LOG_BYTES = 32 << 20
 RAW_LOG_FACTOR = 4
 # One commit message as written, padding included: a longer one stops the commit scan, however Git's output arrives.
 MAX_RECORD_BYTES = 32 << 20
-BASE_PICKS = 8  # commits on each side compared by patch for one change
+BASE_PICKS = 8  # default-branch commits compared by patch for one change
+PATCH_BYTES = 4 << 20  # Git's output for one patch comparison: a larger one leaves the change untied, and says so
 MAX_PATCH_COMPARISONS = 40  # changes compared by patch in one run, within the Git check budget
 # How far a squash commit's committer time may lie from the change's merge time: the forge writes both at the merge.
 SQUASH_WINDOW = 600
@@ -147,20 +148,22 @@ def branch_name(name):
     """Whether a forge's base branch name is one Git accepts (git check-ref-format --branch), so that
     refs/remotes/origin/<name> names that branch and nothing else: no range, reflog or revision syntax."""
     return (0 < len(name) <= 255 and not name.startswith(("-", "/", ".")) and not name.endswith(("/", ".", ".lock"))
-            and ".." not in name and "//" not in name and "@{" not in name and "/." not in name and name != "@"
+            and ".." not in name and "//" not in name and "@{" not in name and "/." not in name and name not in ("@", "HEAD")
             and ".lock/" not in name and not any(ch in name for ch in " ~^:?*[\\\x7f")
             and all(ord(ch) >= 32 for ch in name))
 
 
 def epoch(stamp):
     """Seconds since the epoch of a forge's ISO 8601 time, or None."""
-    try:
-        moment = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")) if stamp else None
-    except ValueError:
+    if not stamp:
         return None
-    if moment is not None and moment.tzinfo is None:
-        moment = moment.replace(tzinfo=datetime.timezone.utc)  # A forge's time without an offset is UTC.
-    return None if moment is None else moment.timestamp()
+    try:
+        moment = datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00"))
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=datetime.timezone.utc)  # A forge's time without an offset is UTC.
+        return moment.timestamp()
+    except (ValueError, OverflowError):
+        return None
 
 
 def git_env(root):
@@ -198,9 +201,10 @@ class Git:
             raise TriageError(f"git {args[0]} exited {result.returncode}" + (f": {reason}" if reason else ""))
         return result.returncode, result.stdout
 
-    def stream(self, *args, record=None):
+    def stream(self, *args, record=None, cap=None):
         """Run a git command whose output can be large, reading it as it comes. Returns (output, capped): capped when
-        the output passed MAX_LOG_BYTES, in which case the rest is never read and the command is stopped.
+        the output passed cap (MAX_LOG_BYTES unless given), in which case the rest is never read and the command is
+        stopped.
         With record, each NUL-ended record is handed to it as it arrives and nothing is returned as output: record
         returns False once what it keeps passes the limit. Then the raw bytes read are bounded at RAW_LOG_FACTOR
         times MAX_LOG_BYTES, and each record, finished or still arriving, at MAX_RECORD_BYTES."""
@@ -237,8 +241,8 @@ class Git:
                         break
                     output += chunk
                     if record is None:
-                        if len(output) > MAX_LOG_BYTES:
-                            del output[MAX_LOG_BYTES:]
+                        if len(output) > (cap or MAX_LOG_BYTES):
+                            del output[cap or MAX_LOG_BYTES:]
                             capped = True
                             break
                         continue
@@ -359,12 +363,12 @@ class Git:
                 return True
             first, body = split_message(parts[1])
             # Git's %b keeps the newlines that end a message: base counted them, so they count here too.
-            ending = TRAILING_NEWLINES.search(entry) if body else None
+            ending = trailing_newlines(entry) if body else 0
             # Each line's trailing whitespace removed, as Git's %s does, before the limit and the cap are counted, so
             # padding never spends either. A regex pass per piece of the paragraph, no Python step per line.
             first, length = without_trailing_space(first, COMMIT_SUBJECT)
             # Counted as base's %H, %s and %b were: a record past the limit is not kept, as the one it cut through.
-            kept += len(parts[0]) + length + len(body) + 3 + (len(ending.group()) if ending else 0)
+            kept += len(parts[0]) + length + len(body) + 3 + ending
             if kept > MAX_LOG_BYTES:
                 return False
             if len(first) > COMMIT_SUBJECT:  # A whole first paragraph is the subject.
@@ -496,55 +500,72 @@ class Git:
                 self.merges[number] = tied
         return self.merges.get(number)
 
-    def base_line(self, base):
-        """[(sha, committer time, subject)] on the first-parent line of base as local Git has it (origin/<base>),
-        newest first, within the commit scan bound: [] when local Git lacks that branch or base is no branch name
-        Git accepts, None when the scan was cut."""
-        if not branch_name(base):
-            return []
-        ref = f"refs/remotes/origin/{base}"
-        if self.run("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", ok=(0, 1, 128))[0]:
-            return []
-        # "--" ends the revisions: no path in the work tree can be taken for one.
-        out, capped = self.stream("log", "--first-parent", f"--max-count={COMMIT_SCAN}", "-z",
-                                  "--format=%H%x1f%ct%x1f%s", ref, "--")
-        if capped:
-            return None
-        line = []
-        for entry in out.split(b"\0"):
-            fields = entry.strip(b"\n").split(b"\x1f", 2)
-            if len(fields) == 3 and fields[1].isdigit():
-                line.append((fields[0].decode(), int(fields[1]), fields[2].decode("utf-8", "replace")))
-        return line
-
     def base_squashes(self, base):
-        """{N: [(sha, committer time)]} for the commits ending in "(#N)" on base's first-parent line before it meets
-        the default branch's first-parent line, newest first. None when there is no such evidence to read: local Git
-        lacks the branch, a lookup was stopped (the run's Git budget or a timeout), a scan was cut, or the line never
-        met the default branch's within the scanned window. Built once per branch; only the index is kept."""
+        """{N: [(sha, committer time)]} for the commits ending in "(#N)" on base's first-parent line (origin/<base>)
+        before it meets the default branch's first-parent line, newest first. None when there is no such evidence to
+        read: base is no branch name Git accepts, local Git lacks the branch, a lookup was stopped (the run's Git
+        budget or a timeout), a scan was cut, or the line never met the default branch's within the scanned window.
+        Built once per branch; only the index is kept. One check kind for every lookup, so one timeout stops them."""
         if base not in self.base_indexes:
-            # One kind for every lookup of this check, so one timeout stops them all.
-            line = self.check(("base-branch", "line", base), lambda: self.base_line(base))
-            own = self.check(("base-branch", "first-parents"), lambda: set(self.run(
-                "rev-list", "--first-parent", f"--max-count={COMMIT_SCAN}", self.head, "--")[1].decode().split()))
-            index = None
-            if line and own is not None:
-                index, met = {}, False
-                for sha, when, subject in line:
-                    if sha in own:
-                        met = True  # From here on the line is the default branch's own history.
-                        break
-                    if found := SQUASH_SUFFIX.search(subject.strip(" \t\r")):
-                        index.setdefault(int(found.group(1)), []).append((sha, when))
-                if not met and (len(line) >= COMMIT_SCAN or len(own) >= COMMIT_SCAN):
-                    index = None  # The shared history may lie past a window: what is the branch's own is unknown.
-            self.base_indexes[base] = index
+            self.base_indexes[base] = self.check(("base-branch", "index", base), lambda: self.base_index(base))
         return self.base_indexes[base]
 
-    def patch_ids(self, shas):
-        """{sha: patch id} for commits whose diff Git can show within the scan's byte limit, else None."""
-        out, capped = self.stream("log", "--no-walk=unsorted", "-p", "--no-renames", "--no-ext-diff", "--no-textconv",
-                                  "--no-color", "--format=commit %H", *shas, "--")
+    def base_index(self, base):
+        if not branch_name(base):
+            return None
+        ref = f"refs/remotes/origin/{base}"
+        if self.run("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", ok=(0, 1, 128))[0]:
+            return None
+        own = self.check(("base-branch", "first-parents"), lambda: set(self.run(
+            "rev-list", "--first-parent", f"--max-count={COMMIT_SCAN}", self.head, "--")[1].decode().split()))
+        if own is None:
+            return None
+        index, met, seen = {}, False, 0
+
+        def record(entry):
+            # Read as Git streams it, and stopped where the line meets the default branch's: shared history after.
+            nonlocal met, seen
+            fields = entry.strip(b"\n").split(b"\x1f", 2)
+            if len(fields) != 3 or not fields[1].isdigit():
+                return True
+            sha = fields[0].decode()
+            if sha in own:
+                met = True
+                return False
+            seen += 1
+            if found := SQUASH_SUFFIX.search(fields[2].decode("utf-8", "replace").strip(" \t\r")):
+                index.setdefault(int(found.group(1)), []).append((sha, int(fields[1])))
+            return True
+
+        # "--" ends the revisions: no path in the work tree can be taken for one.
+        _, stopped = self.stream("log", "--first-parent", f"--max-count={COMMIT_SCAN}", "-z",
+                                 "--format=%H%x1f%ct%x1f%s", ref, "--", record=record)
+        if not met and (stopped or seen >= COMMIT_SCAN or len(own) >= COMMIT_SCAN):
+            return None  # Cut, or the shared history may lie past a window: what is the branch's own is unknown.
+        return index
+
+    def patch_ids(self, ours, theirs):
+        """{sha: patch id} for the commits of ours that change the same paths as one of theirs, and for theirs; {}
+        when none does, None when Git's output passed PATCH_BYTES. The paths are compared first, from Git's short
+        --raw listing, so a large patch is shown only when it may match."""
+        raw, capped = self.stream("log", "--no-walk=unsorted", "--raw", "--no-abbrev", "--no-renames",
+                                  "--format=commit %H", *ours, *theirs, "--", cap=PATCH_BYTES)
+        if capped:
+            return None
+        paths, current = {}, None
+        for line in bytes(raw).split(b"\n"):
+            if line.startswith(b"commit "):
+                current = line[7:].decode()
+                paths[current] = set()
+            elif line.startswith(b":") and current is not None:
+                paths[current].add(line.partition(b"\t")[2])
+        wanted = {frozenset(paths[sha]) for sha in theirs if paths.get(sha)}
+        same = [sha for sha in ours if paths.get(sha) and frozenset(paths[sha]) in wanted]
+        if not same:
+            return {}
+        # --binary: a binary file's content is in the patch id, not only "Binary files differ".
+        out, capped = self.stream("log", "--no-walk=unsorted", "-p", "--binary", "--full-index", "--no-renames",
+                                  "--no-ext-diff", "--no-textconv", "--no-color", "--format=commit %H", *same, *theirs, "--", cap=PATCH_BYTES)
         if capped:
             return None
         ids = {}
@@ -575,7 +596,7 @@ class Git:
             return merged
         self.compared += 1
         ours, theirs = list(reversed(candidates))[:BASE_PICKS], picks[:BASE_PICKS]
-        ids = self.check(("base-branch", "patch", number), lambda: self.patch_ids(ours + theirs))
+        ids = self.check(("base-branch", "patch", number), lambda: self.patch_ids(ours, theirs))
         if not ids:
             return None
         wanted = {ids[sha] for sha in theirs if sha in ids}
@@ -666,8 +687,14 @@ def joined(first):
 WHITESPACE = re.compile(rb"[ \t\n\r]*")
 # A match starts only where a run of whitespace starts, so a long run inside a line is scanned once: linear.
 TRAILING_SPACE = re.compile(rb"(?<![ \t\r])[ \t\r]+\n")
-# The newlines ending a message: a match starts only where a run starts, so the search stays linear.
-TRAILING_NEWLINES = re.compile(rb"(?<!\n)\n+\Z")
+
+
+def trailing_newlines(data):
+    """How many newlines end data, read from its end: its last few KiB unless they are all newlines."""
+    tail = data[-4096:]
+    count = len(tail) - len(tail.rstrip(b"\n"))
+    return count if count < len(tail) else len(data) - len(data.rstrip(b"\n"))
+
 STRIP_PIECE = 256 << 10
 
 
@@ -1070,7 +1097,9 @@ class Context:
             if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
         # A reverted change marks its one commit: another commit that only cites its number did its own work.
-        self.git.reverted.update(self.git.own[n] for n in self.reverted_changes if n in self.git.own)
+        # For a change merged into another branch that is the pick its squash was tied to, when one is.
+        self.git.reverted.update(self.git.merge_of(n) or self.git.own[n] for n in self.reverted_changes
+                                 if n in self.git.own)
         self.git.revert_merges()
         if self.git.revert_capped:
             self.notes.append("some reverted merges were not followed: no delivered flag is raised")
@@ -1319,8 +1348,10 @@ def facts(ctx, target, with_identifiers=True):
     similar = candidates(ctx, target, notes)
     cited = cited_commits(ctx, body, notes)
     paths, identifiers = check_names(ctx, body, notes, with_identifiers)
-    for row in linked:
-        if row["number"] in ctx.git.untied:
+    explained = set()
+    for row in [*linked, *(row for row in shown if row.get("kind") == "change")]:
+        if row["number"] in ctx.git.untied and row["number"] not in explained:
+            explained.add(row["number"])
             notes.append(f"change {ctx.change_ref(row['number'])} merged into another branch has a default-branch "
                          "commit ending in its number that local Git does not show to be its squash: no merge commit "
                          "is shown for it")
