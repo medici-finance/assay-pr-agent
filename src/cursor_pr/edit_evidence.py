@@ -344,41 +344,16 @@ def defining_line(parsed, hint):
             continue
         declaration = node.child_by_field_name("declaration")
         if declaration is not None and hint in js_declared(parsed, declaration):
-            # A const cannot be assigned again, so its module is not walked for an assignment.
-            fixed = declaration.type == "lexical_declaration" and declaration.children[0].type == "const"
-            return None if not fixed and hint in js_reassigned(parsed) else export_line(node)
+            return export_line(node)
         # export { save }, export { impl as save } and export { impl as default } export that name;
         # export { save as persist } does not.
         for clause in node.named_children:
-            for item in clause.named_children if clause.type == "export_clause" else ():
-                if item.type == "export_specifier" and parsed.node_text(
-                        item.child_by_field_name("alias") or item.child_by_field_name("name")) == hint:
-                    # Without a source the clause exports a binding of this module, under its local name.
-                    local = node.child_by_field_name("source") is None and parsed.node_text(item.child_by_field_name("name"))
-                    return None if local in js_reassigned(parsed) else export_line(node)
+            if clause.type == "export_clause" and any(
+                    item.type == "export_specifier"
+                    and parsed.node_text(item.child_by_field_name("alias") or item.child_by_field_name("name")) == hint
+                    for item in clause.named_children):
+                return export_line(node)
     return None
-
-
-def js_reassigned(parsed):
-    """The names a JS/TS module assigns again in a statement of its top level: save = wrap(save);
-    count += 1; count++; [save, load] = pair. An export of such a name is live: its declaration is not
-    what an importer gets, as with a Python name bound twice. Only those statements are read. An
-    assignment inside a function, a block or a loop may be to a name that is the function's or the
-    block's own (let save), which is not worked out here: such an export keeps its declaration's
-    line. Nor is one inside an object or array literal read."""
-    if "reassigned" not in parsed.__dict__:
-        names = set()
-        stack = [node for node in parsed.tree.root_node.named_children if node.type == "expression_statement"]
-        while stack:
-            node = stack.pop()
-            if node.type in JS_FUNCTIONS or node.type in ("object", "array"):
-                continue
-            if node.type in ("assignment_expression", "augmented_assignment_expression", "update_expression"):
-                target = node.child_by_field_name("left") or node.child_by_field_name("argument")
-                names.update(js_pattern_names(parsed, target) if target is not None else ())  # save = b, [save, load] = pair
-            stack.extend(node.named_children)
-        parsed.reassigned = names
-    return parsed.reassigned
 
 
 def export_line(node):
@@ -523,7 +498,9 @@ def blocks_by_line(parsed, scope, column):
     The scope is walked once, whatever columns are asked for, and each column's lists are put in
     order once, so each hunk finds its block with one bisect instead of a scan of every block.
     Statement lists hold one another or share no line, so one pass over them sorted by first line,
-    with the open ones on a stack, gives the innermost at every line.
+    with the open ones on a stack, gives the innermost at every line. Of two over the very same
+    lines (a one-line statement's body that goes on below at the statement's column), it is the one
+    met first, the outer.
     The orelse that holds an elif is not a block of its own: the chain belongs to the list its if is in."""
     cache = parsed.__dict__.setdefault("blocks", {})
     if id(scope) not in cache:
@@ -536,7 +513,7 @@ def blocks_by_line(parsed, scope, column):
         cache[id(scope)] = columns, chained, {}
     columns, chained, built = cache[id(scope)]
     if column not in built:
-        spans = sorted((holder[0].lineno, -holder[-1].end_lineno, order, holder)
+        spans = sorted((holder[0].lineno, -holder[-1].end_lineno, -order, holder)
                        for order, holder in enumerate(columns.get(column, {}).values()) if id(holder) not in chained)
         lines, blocks, opened = [], [], []
 
@@ -547,8 +524,8 @@ def blocks_by_line(parsed, scope, column):
             while opened and opened[-1][0] < first:
                 close()
             lines.append(first)
-            blocks.append((order, holder))
-            opened.append((-last, order, holder))
+            blocks.append((-order, holder))
+            opened.append((-last, -order, holder))
         while opened:
             close()
         built[column] = lines, blocks
@@ -788,7 +765,7 @@ def call_sites(parsed, name, source):
                 dotted = getattr(statement, "level", 0) > 0
                 (relative if dotted else absolute).add(module)
                 bare = bare and module is not None and item.name.rsplit(".", 1)[-1] == name and (
-                    module.rsplit(".", 1)[0] == whole if dotted else module.rsplit(".", 1)[0] in own)
+                    module.rpartition(".")[0] == whole if dotted else module.rsplit(".", 1)[0] in own)
             if parsed.path == source:
                 bare = all(isinstance(item, FUNCTIONS) and id(item) in top for item in bindings)
             verdicts[id(bindings)] = absolute, relative, bare, bare and not (absolute and parsed.path != source)
@@ -840,8 +817,8 @@ def js_made(parsed, value):
 
 
 def js_pattern_names(parsed, pattern):
-    """The names a declaration, a parameter or a destructuring assignment binds: api for api, { api },
-    { v1: api }, [api], ...api and api = fallback. The fallback of a default is not one of them."""
+    """The names a declaration or a parameter binds: api for api, { api }, { v1: api }, [api], ...api
+    and api = fallback. The fallback of a default is not one of them."""
     names, stack = [], [pattern]
     while stack:
         node = stack.pop()

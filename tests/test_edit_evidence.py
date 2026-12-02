@@ -1977,6 +1977,10 @@ class EditEvidenceTest(unittest.TestCase):
                          {5: False})
         self.assertEqual(sites("load(1)\n"), {1: False})
         self.assertEqual(sites("def load(path): pass\nload(1)\n", "pkg/config.py"), {2: True})
+        # From the repository's root, `from .. import load` binds the module load.py, not its function.
+        self.assertEqual(edit_evidence.call_sites(edit_evidence.parse("a/run.py", "from .. import load\nload(1)\n"), "load", "load.py"), {})
+        self.assertEqual(edit_evidence.call_sites(edit_evidence.parse("a/run.py", "from ..load import load\nload(1)\n"), "load", "load.py"),
+                         {2: True})
 
     def test_a_call_in_the_source_itself_is_not_hidden_by_a_module_of_the_same_name(self):
         body = "def load(path):\n{}    return read(path)\n" + "\n" * 8 + "def boot():\n    return load(DEFAULT)\n"
@@ -2086,33 +2090,19 @@ class EditEvidenceTest(unittest.TestCase):
                             "jobs/run.py": "from app.config import load\ncfg = load(name)\n"})
         self.assertEqual(self.evidence(base, head, shown="app/config.py"), ["Possible caller jobs/run.py:2: cfg = load(name)"])
 
-    def test_a_javascript_export_assigned_again_at_the_top_level_has_no_defining_line(self):
-        def line(text, name="save"):
-            return edit_evidence.defining_line(edit_evidence.parse("m.ts", text), name)
-        self.assertEqual(line("export let save = a;\n"), 1)
-        self.assertIsNone(line("export let save = a;\nsave = b;\n"))
-        self.assertIsNone(line("let impl = a;\nexport { impl as save };\nimpl ||= b;\n"))
-        self.assertIsNone(line("export let count = 0;\ncount++;\n", "count"))
-        self.assertEqual(line("let impl = a;\nexport { impl as save };\nsave = b;\n"), 2)  # save is not this module's name.
-        self.assertIsNone(line("export let save = a, load = b;\n[save, load] = wrap(save, load);\n", "load"))
-        self.assertIsNone(line("export let save = a;\n({ fast: save = slow, ...rest } = hooks);\n"))
-        # A const is never assigned again, so its module is not walked; nor is a literal walked into.
-        with patch.object(edit_evidence, "js_reassigned", wraps=edit_evidence.js_reassigned) as walked:
-            self.assertEqual(line("const other = 1;\nexport const save = { a: 1 };\n"), 2)
-        walked.assert_not_called()
-        self.assertEqual(line("export let save = a;\nconst table = { list: [save = b] };\n"), 1)
-        # A function's assignment may be to a name of its own, and so may a block's or a loop's. Which
-        # it is, is not worked out: only a statement of the top level itself is read.
-        self.assertEqual(line("export let save = a;\nfunction reset() { let save; save = b; }\n"), 1)
-        self.assertEqual(line("export function save() {}\n{ let save; save = b; }\n"), 1)
-        self.assertEqual(line("export let index = 0;\nfor (let index = 0; index < n; index++) {}\n", "index"), 1)
-        self.assertEqual(line("const save = 1;\n{ let save; save = 3; }\nexport { save };\n"), 3)
-        self.assertEqual(line("export function save() {}\nif (fast) { save = memo(save); }\n"), 1)
-        self.assertIsNone(line("export let save = a;\nready = true, save = b;\n"))
-        # A re-export binds nothing here.
-        self.assertEqual(line('export { save } from "./impl";\nsave = b;\n'), 1)
-        base = self.commit({"app.ts": "export {};\n", "store.ts": "export let save = slow;\nsave = fast;\n"})
-        head = self.commit({"app.ts": 'import { save } from "./store";\n'})
+    def test_two_blocks_at_one_column_over_the_same_lines_give_the_outer_one(self):
+        # A one-line compound statement whose body goes on, after a string of several lines and a
+        # semicolon, at the statement's own column: its body and the list it is in are two statement
+        # lists at one column over the same lines. The guard removed below them stood in the outer one.
+        tail = ' y = """a\nb\nc\nd\n""";    w = 2\n{}    return x\n'
+        outer = "def f(x):\n    for i in x:\n        if x:" + tail
+        base = self.commit({"m.py": outer.format("        assert i\n")})
+        head = self.commit({"m.py": outer.format("")})
+        self.assertEqual(self.evidence(base, head), ['Nearby guard m.py:3: if x: y = """a'])
+        # And the inner one's guard is not near it.
+        inner = "def f(x):\n    while x:\n        for i in x: assert i;" + tail
+        base = self.commit({"m.py": inner.format("        assert x\n")})
+        head = self.commit({"m.py": inner.format("")})
         self.assertEqual(self.evidence(base, head), [])
 
     def test_an_elif_is_a_guard_of_the_block_its_if_is_in(self):
