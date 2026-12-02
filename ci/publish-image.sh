@@ -2,7 +2,8 @@
 set -eu
 : "${IMAGE_REPOSITORY:?}" "${SOURCE_URL:?}" "${COMMIT_SHA:?}" "${REF_KIND:?}" "${REF_NAME:?}"
 # The Laya service image (laya-service/) reuses this script with BUILD_CONTEXT=laya-service,
-# RUN_SUITE=0 (its Go tests run inside its own Dockerfile) and SMOKE_TEST=ci/smoke-laya.sh.
+# RUN_SUITE=0 (its Go tests run inside its own Dockerfile) and SMOKE_TEST=ci/smoke-laya.sh; the
+# code-intel image (code-intel/) the same way, with SMOKE_TEST=ci/smoke-code-intel.sh.
 build_context=${BUILD_CONTEXT:-.}
 run_suite=${RUN_SUITE:-1}
 # PLATFORMS: the platforms to publish, comma- or space-separated. The GitHub workflows pass the
@@ -85,7 +86,7 @@ if [ "$run_suite" = 1 ]; then
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
     tar --exclude='__pycache__' -cf "$test_archive" tests bench k8s ci/capture-prompt.py ci/trusted.py \
-        ci/smoke-laya.py ci/smoke-laya.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
+        ci/smoke-laya.py ci/smoke-laya.sh ci/smoke-code-intel.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
         Dockerfile laya-service/Dockerfile code-intel/Dockerfile code-intel/indexers/package.json code-intel/compare.py \
         compose.yaml compose.shepherd.yaml compose.trusted.yaml \
         laya-service/cmd/laya-calibrate/questions.json .gitignore .dockerignore .env.example AGENTS.md README.md

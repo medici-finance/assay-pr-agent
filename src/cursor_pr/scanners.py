@@ -28,6 +28,7 @@ import zlib
 import httpx
 
 from . import scan_cache
+from .more_findings import plural
 from .artifacts import LIMIT, fetch_report
 from .source import ReviewError, base_line, git, hunks
 
@@ -328,8 +329,8 @@ RESULT_LIMIT = 8 * 1024 * 1024
 # Most memory, as _size estimates it, of the recovery results a comparison holds before the reviewer takes
 # them. Past it, a further result is refused and its baseline stays unavailable; the first is always kept.
 RESULT_BACKLOG = RESULT_LIMIT
-# What a decoded row costs beyond its text: its dict, its string and number objects.
-ROW_BYTES = 400
+# What a decoded row costs beyond its strings, which _size counts on their own: its dict and line number.
+ROW_BYTES = 260
 
 
 def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_profile=None):
@@ -425,6 +426,14 @@ def _hand_over(scratch, group, held=()):
             try:
                 os.setsid()
                 os.write(told, b"x")  # Out of the group: a kill of the group cannot reach it now.
+                # Nor the reviewer's output: a supervisor that reads it to its end must not wait for this
+                # helper.
+                with contextlib.suppress(OSError):
+                    null = os.open(os.devnull, os.O_RDWR)
+                    for fd in (0, 1, 2):
+                        os.dup2(null, fd)
+                    if null > 2:
+                        os.close(null)
                 # Not the result pipe: the reviewer must see it close when the recovery ends, not when
                 # this helper does. Only the named descriptors, which takes no time whatever the limit.
                 for fd in held:
@@ -500,7 +509,12 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         # process. If that fails, or the kill comes before it, this process dies with the group and
         # reaps nothing. So too where the reviewer's group cannot be named (it reads as 0 when its
         # leader is outside this PID namespace): 0 names this process's own group, so the call changes
-        # nothing.
+        # nothing. That is a known limit, not handled: there, ending the group ends this process too, and
+        # the worker and the scanners' orphans go to the nearest subreaper or the namespace's PID 1, which
+        # may be the reviewer itself and may not reap them. Likewise, a kill of
+        # the reviewer's whole group that comes after the worker has exited and before this process ends
+        # the group can leave a scanner helper running. Keeping this process out of both groups would
+        # need the reviewer to learn the worker's group, which is more code than it saves.
         with contextlib.suppress(OSError):
             os.setpgid(0, home)
         send.close()
@@ -709,11 +723,12 @@ def bounded(work, args, deadline, ended=None):
 
 
 def _size(result):
-    """What holding a decoded recovery result costs, roughly, in bytes: its row text and ROW_BYTES a row.
-    The rows were checked by _result: their values are strings."""
+    """What holding a decoded recovery result costs, roughly, in bytes: the size of its strings, which take
+    1, 2 or 4 bytes a character by the widest one, and ROW_BYTES a row. The rows were checked by _result:
+    their values are strings."""
     if not isinstance(result, dict):
         return 0
-    return sum(len(row.get("rule", "")) + len(row.get("message", "")) + len(row.get("advisory_summary", "")) + ROW_BYTES
+    return sum(sum(sys.getsizeof(row.get(key, "")) for key in ("rule", "message", "advisory_summary")) + ROW_BYTES
                for rows in (result.get("findings"), result.get("baseline")) if isinstance(rows, list)
                for row in rows if isinstance(row, dict))
 
@@ -784,10 +799,9 @@ class _Lane:
                 with self.state:
                     # The results not yet taken are bounded, whatever the number of recoveries: past
                     # RESULT_BACKLOG a result is refused, as one that failed, and its baseline stays
-                    # unavailable.
+                    # unavailable, which the summary shows. No notice is written, on this thread or any
+                    # other: a write to a full stderr has no bound, as late as the interpreter's shutdown.
                     if self.held and self.held + size > RESULT_BACKLOG:
-                        print("cursor-review: a scanner recovery result was not kept: too many results waited "
-                              "to be compared", file=sys.stderr)
                         result, size = None, 0
                     self.held += size
                     self.done.append((job, result, size))
@@ -826,14 +840,19 @@ class _Lane:
                 while (not self.done and self.thread is not None and not self.ended
                        and (remaining := self.deadline - time.monotonic()) > 0):
                     self.state.wait(remaining)
-                if not self.done:
-                    # What finished before a defect is applied first, as when recoveries ran one after another.
-                    if self.failure is not None:
-                        raise self.failure
-                    return
-                job, result, size = self.done.popleft()
-                self.held -= size
-            yield job, result
+                finished = not self.done
+                if finished:
+                    failure = self.failure
+                else:
+                    job, result, size = self.done.popleft()
+                    self.held -= size
+            if not finished:
+                yield job, result
+                continue
+            # What finished before a defect is applied first, as when recoveries ran one after another.
+            if failure is not None:
+                raise failure
+            return
 
     def stop(self):
         """Start no further recovery and end the one that runs. Waits for that only while the deadline
@@ -1101,11 +1120,11 @@ def summary(checks):
             ci = sum(c["source"] == "ci" for c in group)
             count = sum(len(c["findings"]) for c in group)
             incomplete = sum(c["state"] != "complete" for c in group)
-            lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
+            lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {plural(count, 'finding')}, {incomplete} incomplete.")
     # Dependency advisories come before lint, as without a baseline; rows the head adds lead each group.
     entries = unavailable + introduced_advisories + advisories + introduced + findings
     for finding in entries[:30]:
         lines.append(f"- {fence(finding, ROW_LIMIT)}")
     if len(entries) > 30:
-        lines.append(f"{len(entries)-30} additional entries omitted.")
+        lines.append(f"{plural(len(entries) - 30, 'additional entry', 'additional entries')} omitted.")
     return lines

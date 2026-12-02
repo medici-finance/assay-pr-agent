@@ -38,7 +38,8 @@ spec:
                 matchLabels:
                   app.kubernetes.io/name: pr-agent
               topologyKey: kubernetes.io/hostname
-      # The image is not published; build it (code-intel/Dockerfile) and pin it by digest here.
+      # Pin a published ghcr.io/medici-finance/assay-pr-agent-code-intel digest (or your own
+      # build) here. The GHCR package is private until made public: see k8s/README.md.
       # imagePullSecrets:
       #   - name: ghcr-pull
       securityContext:

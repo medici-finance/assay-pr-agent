@@ -200,49 +200,29 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
 `k8s/code-intel/` deploys the [code-intel prototype](../code-intel/README.md) (issue #235): SCIP
 definition, references and enclosing queries for one commit of a configured repository. It is a
-spike for evaluation. It is not listed in `k8s/kustomization.yaml`, its image is not published,
-and the reviewer does not call it. Build the image, pin it by digest on both `image:` lines of
-`deployment.yaml`, set the API server address in `network.yaml`, then:
+spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the reviewer does not call it. Pin
+an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
+digest on both `image:` lines of `deployment.yaml`, set the API server address in `network.yaml`, then:
 
 ```sh
 kubectl apply -k k8s/code-intel
 kubectl -n pr-agent rollout status deploy/code-intel
 ```
 
-The apply needs cluster-wide rights (a ClusterRoleBinding and the admission policies) and
-Kubernetes 1.30 or later. If the `pr-agent` namespace does not exist yet, the cluster is older or
-you lack those rights, it stops with errors, and what did apply runs without the pinning described
-under Admission below. Check before you rely on it:
+- **Pulling the image.** GHCR creates a new package as private, so the
+  `assay-pr-agent-code-intel` package is private until its owner changes its visibility
+  (the package's settings on GitHub). For a private package, as for the reviewer image,
+  create a pull secret in the namespace with a token that has `read:packages`, and
+  uncomment `imagePullSecrets` in `deployment.yaml`:
 
-```sh
-kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding   # three pr-agent-serviceaccount-* of each
-kubectl -n pr-agent create token pr-agent                                # refused by the tokens policy
-```
+  ```sh
+  kubectl -n pr-agent create secret docker-registry ghcr-pull --docker-server=ghcr.io \
+    --docker-username=<github-user> --docker-password="$GHCR_READ_TOKEN"
+  ```
 
-Nothing can call the service until the reviewer runs as the `pr-agent` ServiceAccount. That is
-`reviewer-client.yaml`, which the Kustomization does not apply. It restarts the reviewer:
-
-```sh
-kubectl -n kube-system get serviceaccount replicaset-controller deployment-controller
-kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client.yaml
-kubectl -n pr-agent rollout status deploy/pr-agent
-```
-
-The first line is a check: the admission policies name those two controllers, and both accounts
-exist where the control plane runs its controllers under them. If the reviewer gets no new pod
-(`kubectl -n pr-agent get events` names the policy that refused it), take the account off again.
-Applying `pr-agent.yaml` again does not clear it; this does:
-
-```sh
-kubectl -n pr-agent patch deploy pr-agent --type=json -p '[
-  {"op":"remove","path":"/spec/template/spec/serviceAccountName"},
-  {"op":"remove","path":"/spec/template/spec/serviceAccount"}]'
-```
-
-If the cluster is reconciled from Git, list `reviewer-client.yaml` as a patch there instead of
-running `kubectl patch`. To remove the service, take the account off the reviewer first, then
-`kubectl delete -k k8s/code-intel`. Deleting the namespace alone leaves the cluster-wide objects
-behind: the ClusterRoleBinding and the six admission objects.
+  If `ghcr-pull` already exists for the reviewer image, reuse it: its token reads both
+  packages when its account can. The Deployment pulls with that secret; the `code-intel`
+  ServiceAccount needs none.
 
 - **Identity.** The pod runs as its own `code-intel` ServiceAccount, bound to
   `system:auth-delegator` only. Its token is a projected volume mounted into the `api`
@@ -279,6 +259,41 @@ behind: the ClusterRoleBinding and the six admission objects.
   indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume.
 - Both containers run as UID 65532 with a read-only root filesystem, no capabilities and the
   `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod Security level.
+
+The apply needs cluster-wide rights (a ClusterRoleBinding and the admission policies) and
+Kubernetes 1.30 or later. If the `pr-agent` namespace does not exist yet, the cluster is older or
+you lack those rights, it stops with errors, and what did apply runs without the pinning described
+under Admission above. Check before you rely on it:
+
+```sh
+kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding   # three pr-agent-serviceaccount-* of each
+kubectl -n pr-agent create token pr-agent                                # refused by the tokens policy
+```
+
+Nothing can call the service until the reviewer runs as the `pr-agent` ServiceAccount. That is
+`reviewer-client.yaml`, which the Kustomization does not apply. It restarts the reviewer:
+
+```sh
+kubectl -n kube-system get serviceaccount replicaset-controller deployment-controller
+kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client.yaml
+kubectl -n pr-agent rollout status deploy/pr-agent
+```
+
+The first line is a check: the admission policies name those two controllers, and both accounts
+exist where the control plane runs its controllers under them. If the reviewer gets no new pod
+(`kubectl -n pr-agent get events` names the policy that refused it), take the account off again.
+Applying `pr-agent.yaml` again does not clear it; this does:
+
+```sh
+kubectl -n pr-agent patch deploy pr-agent --type=json -p '[
+  {"op":"remove","path":"/spec/template/spec/serviceAccountName"},
+  {"op":"remove","path":"/spec/template/spec/serviceAccount"}]'
+```
+
+If the cluster is reconciled from Git, list `reviewer-client.yaml` as a patch there instead of
+running `kubectl patch`. To remove the service, take the account off the reviewer first, then
+`kubectl delete -k k8s/code-intel`. Deleting the namespace alone leaves the cluster-wide objects
+behind: the ClusterRoleBinding and the six admission objects.
 
 ## Isolated reviewer and shepherd
 
