@@ -801,18 +801,31 @@ review-triage --sweep org/repo --json      # the same report as JSON
 
 The address must name a configured project. The default branch is the `HEAD` of the project's checkout, so keep that checkout on the integration branch and refreshed (a managed checkout already is). For each issue, the report gives:
 
-- **Merged changes that link to it.** These are merged changes whose title or description closes the issue (`Closes`, `Fixes`, `Resolves`, `Implements`), refers to it (`Addresses part of`, `Part of`, `Refs`, `Relates to`), or mentions it. Each comes with its merge commit when local Git shows one.
-- **Commits that name it.** These are commits on the default branch whose message names the issue.
+- **Merged changes that link to it.** These are merged changes whose title or description closes the issue, refers to it (`Addresses part of`, `Part of`, `Refs`, `Relates to`), or mentions it. Each comes with its target branch and its merge commit when local Git shows one. A closing keyword follows each forge's own rule. GitHub closes the one reference right after `Closes`, `Fixes` or `Resolves`. GitLab also accepts `Closing`, `Fixing`, `Resolving` and `Implements`, and closes a list such as `Closes #1, #2 and #3`. A keyword never reaches a reference on another line.
+- **Commits that name it.** These are commits on the default branch whose message names the issue, newest first, up to 10.
 - **Its references.** Every `#N` and same-project link in the issue, and on GitLab every `!N`, with its state: open, closed or merged. A merged change comes with its merge commit when local Git shows one.
-- **Its cited commits.** Any commit ID the issue cites, whether it is on the default branch, and if so how many commits the branch has moved past it.
+- **Its cited commits.** A cited commit is a full commit ID, or a shorter prefix written as code or after the word "commit". The report says whether it is on the default branch, and if so how many commits the branch has moved past it. A citation local Git does not know, such as another repository's commit, is reported but not flagged.
 - **Its paths and identifiers.** Each path and identifier the issue names in backticks, and whether it exists at the default branch. A missing path is marked either as removed since or as never in history.
 - **Closest titles.** The 8 issues and changes, open or closed, whose titles share the most words with the issue's title. These are candidates, never verdicts.
 
-An issue is flagged `delivered?` when a merged change, or a commit on the default branch, closes it. It is flagged `stale?` when a cited commit is not on the default branch or not in local Git, or when a named path existed in history but is gone from the default branch. Every flag lists its evidence. A sweep prints one line per open issue with its flags and evidence.
+An issue is flagged `delivered?` in two cases. One is a merged change that closes it and that merged into the default branch: its target branch is the checkout's branch, or local Git shows its merge commit. The other is a commit on the default branch that closes it. It is flagged `stale?` when a cited commit exists but is not on the default branch, or when a named path existed in history but is gone from the default branch. Every flag lists its evidence. A sweep prints one line per open issue with its flags and evidence, and marks `[incomplete]` an issue whose own checks were cut short.
 
-The forge reads go through the `pr-agent-forge` helper and Assay's forge library (Assay v1.0.97), with the reviewer credential. On GitHub, the App needs **Issues** read, which setup requests. On GitLab, the Reporter token that setup creates is enough. GitLab confidential issues are excluded everywhere: they are never reported, never shown as references or candidates, and never counted. A sweep reports how many it skipped.
+The forge reads go through the `pr-agent-forge` helper and Assay's forge library (Assay v1.0.97), with the reviewer credential. On GitHub, the App needs **Issues** read, which setup requests. On GitLab, the Reporter token that setup creates is enough. GitLab confidential issues are excluded everywhere:
 
-Each run is bounded. It reads one issue listing and one change listing, each capped by the library at 25 pages of 100 and 8 MiB. It makes at most 200 single-issue reads, which GitLab needs to see the confidential flag; GitHub needs only the listings. It scans the latest 10,000 commits of the default branch and stops after 10 minutes. When a listing stops early, the read budget runs out, or local history is shallow, the report says what is incomplete and does not treat a missing record as evidence of absence.
+- They are never reported and never shown as candidates or linked titles.
+- They are never counted as open.
+- A reference to one reads as "not readable", the same as any issue that could not be read.
+- `--issue` on one gives the same answer as on a number that is not an issue.
+- A sweep reports how many it skipped. GitLab's issue listing carries no confidential flag, so a sweep reads each open issue before it shows or counts it. Issues left unread are reported as not checked, not counted.
+
+Each run is bounded:
+
+- **Listings.** It reads one issue listing and one change listing. The library bounds each at 8 MiB of JSON, and at 100 pages of 100 on GitHub or 25 pages on GitLab. On a busy GitHub repository the 8 MiB limit is usually what stops the change listing.
+- **Issue reads.** It makes at most 200 single-issue reads, which only GitLab needs.
+- **Git.** It scans the latest 10,000 commits of the default branch. It makes at most 400 Git lookups for single cited commits, paths and identifiers.
+- **Time.** It stops after 10 minutes. A sweep then reports the issues it finished.
+
+When a listing stops early, a budget runs out, or local history is shallow, the report says what is incomplete. It does not treat a missing record as evidence of absence.
 
 This is the first cut. It does not read timeline cross-references. It finds linked changes only from the descriptions in the bounded change listing, and it reports a merge commit only when local Git shows one. A fuller report waits for Assay to expose merge commits and the changes that close or cross-reference an issue (medici-finance/assay#8052).
 

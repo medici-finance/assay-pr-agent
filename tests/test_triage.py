@@ -4,6 +4,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
@@ -44,11 +45,28 @@ def issue(number, title, body="", state="open", confidential=False):
     return {"number": number, "title": title, "body": body, "state": state, "confidential": confidential}
 
 
-def change(number, title, body="", state="merged", merged_at="2026-11-03T00:00:00Z"):
-    row = {"number": number, "title": title, "body": body, "state": state}
+def change(number, title, body="", state="merged", merged_at="2026-11-03T00:00:00Z", base="main"):
+    row = {"number": number, "title": title, "body": body, "state": state, "base": base}
     if state == "merged":
         row["mergedAt"] = merged_at
     return row
+
+
+def serve(forge):
+    """A stand-in for source.run_forge that answers the helper's read operations from a FakeForge."""
+    def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None,
+                  timeout=45):
+        assert publication is None and review is None and receipts is None and audit_file is None
+        assert timeout > 0
+        if verb == "issues":
+            return forge.issues(list(numbers))
+        assert not numbers
+        if verb == "issues-updated":
+            return forge.issues_updated()
+        if verb == "changes-updated":
+            return forge.changes_updated()
+        raise AssertionError(f"review-triage asked the helper for {verb}")
+    return run_forge
 
 
 class FakeForge:
@@ -153,7 +171,7 @@ class StaleTests(TriageCase):
         git(self.repo, "checkout", "-q", "main")
         # A short prefix, long enough to hold a hex letter: a run of digits alone is read as a number.
         short = cited[:next(n for n in range(10, 41) if any(c in "abcdef" for c in cited[:n]))]
-        body = f"Broken since {short}; tried {side} too."
+        body = f"Broken since commit {short}; tried {side} too."
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", body)]))
         rows = {row["commit"]: row for row in report["cited_commits"]}
         self.assertEqual(rows[short], {"commit": short, "resolved": cited, "on_default_branch": True, "behind": 2})
@@ -161,12 +179,19 @@ class StaleTests(TriageCase):
         self.assertTrue(report["stale"])
         self.assertTrue(any(side[:12] in line for line in report["evidence"]["stale"]))
 
-    def test_a_citation_unknown_to_local_git_flags_stale(self):
+    def test_a_citation_unknown_to_local_git_is_reported_but_not_flagged(self):
+        # It may name another repository's commit, or an ambiguous prefix: unknown is not evidence of staleness.
         missing = "0123456789abcdef0123456789abcdef01234567"
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", f"see {missing}")]))
         self.assertEqual(report["cited_commits"], [{"commit": missing, "resolved": None, "on_default_branch": False,
                                                     "behind": None}])
-        self.assertTrue(report["stale"])
+        self.assertFalse(report["stale"])
+
+    def test_hex_that_is_not_a_commit_citation_is_ignored(self):
+        body = ("trace 4bf92f3577b34da6a3ce929d0e0e4736, image sha256:9f86d081884c7d65, word defaced, 1e10000, "
+                "upstream https://github.com/other/lib/commit/0123456789abcdef0123456789abcdef01234567")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", body)]))
+        self.assertEqual(report["cited_commits"], [])
 
     def test_paths_removed_since_flag_stale_and_paths_never_present_do_not(self):
         commit(self.repo, "Remove old", **{"src/old.py": None})
@@ -191,7 +216,7 @@ class StaleTests(TriageCase):
 class ConfidentialTests(TriageCase):
     def test_a_confidential_target_is_refused_without_reporting_it(self):
         forge = FakeForge([issue(3, "Secret", "hidden", confidential=True)])
-        with self.assertRaisesRegex(triage.TriageError, "confidential"):
+        with self.assertRaisesRegex(triage.TriageError, "cannot be reported"):
             triage.report_issue(self.project("gitlab"), 3, forge)
 
     def test_confidential_issues_are_skipped_counted_and_never_candidates_or_mentions(self):
@@ -204,7 +229,8 @@ class ConfidentialTests(TriageCase):
         text = json.dumps(sweep)
         self.assertNotIn("secret", text)
         self.assertNotIn("closed plan", text)
-        self.assertEqual(sweep["issues"][0]["mentions"], [])
+        # A reference to it reads as unreadable, the same as any issue that could not be read.
+        self.assertEqual(sweep["issues"][0]["mentions"], [{"kind": "issue", "number": 3, "state": "not readable"}])
         self.assertEqual(sweep["issues"][0]["candidates"], [])
 
 
@@ -262,11 +288,14 @@ class CommandTests(TriageCase):
         stdout, stderr = io.StringIO(), io.StringIO()
         with patch.dict(os.environ, {"REVIEW_PROJECTS": "[]"}), \
                 patch.object(triage, "load_config", return_value=projects), \
-                patch.object(triage, "apply_saved_setup"), \
+                patch.object(triage, "apply_saved_setup") as setup, \
                 patch.object(triage, "forge_credentials", side_effect=lambda _: contextlib.nullcontext()), \
-                patch.object(triage, "Forge", return_value=forge), \
+                patch.object(triage.source, "run_forge", side_effect=serve(forge)), \
                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
             code = triage.main(list(argv))
+        # Forge credentials only: the provider's key is never loaded.
+        setup.assert_called_once()
+        self.assertEqual(setup.call_args.kwargs, {"sync_only": True})
         return code, stdout.getvalue(), stderr.getvalue()
 
     def test_a_run_makes_no_model_call_and_no_forge_write(self):
@@ -278,12 +307,13 @@ class CommandTests(TriageCase):
             commands.append(args)
             return real(args, *rest, **options)
 
-        with patch("subprocess.run", side_effect=record), patch.object(triage.source, "run_forge") as forge_call:
+        with patch("subprocess.run", side_effect=record):
             code, out, _ = self.run_main("--issue", "org/repo#5", forge=forge)
             self.assertEqual(code, 0)
             code, out, _ = self.run_main("--sweep", "org/repo", "--json", forge=forge)
             self.assertEqual(code, 0)
-        forge_call.assert_not_called()
+        # Every forge call went through the real reader to a helper read operation; nothing else ran but Git.
+        self.assertTrue(forge.calls)
         self.assertTrue(commands)
         self.assertEqual({Path(args[0]).name for args in commands}, {"git"})
         self.assertLessEqual({verb for verb, _ in forge.calls}, set(triage.READ_VERBS))
@@ -332,6 +362,119 @@ class CommandTests(TriageCase):
         code, _, err = self.run_main("--sweep", "org/repo", forge=Failing())
         self.assertEqual(code, 1)
         self.assertIn("rate limited", err)
+
+
+class ReferenceTests(TriageCase):
+    def test_a_closing_keyword_does_not_reach_a_reference_on_another_line(self):
+        for provider in self.both():
+            forge = FakeForge([issue(5, "Widget")], [change(2, "Other", "Closes #4\n\n#5 is the follow-up")])
+            report = triage.report_issue(self.project(provider), 5, forge)
+            self.assertFalse(report["delivered"])
+            self.assertEqual([row["relation"] for row in report["linked_changes"]], ["mentions"])
+
+    def test_github_closes_only_the_first_reference_after_a_keyword(self):
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Two", "Closes #4, #5")]))
+        self.assertFalse(report["delivered"])
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Two", "Closes #4, closes #5")]))
+        self.assertTrue(report["delivered"])
+
+    def test_gitlab_closes_a_list_and_its_other_keyword_forms(self):
+        for body in ("Closes #4, #5", "Closes #4 and #5", "Fixing #5", "Implements: #5", "Resolving #5"):
+            with self.subTest(body=body):
+                report = triage.report_issue(self.project("gitlab"), 5, FakeForge(
+                    [issue(5, "Widget")], [change(2, "Work", body)]))
+                self.assertTrue(report["delivered"], report["linked_changes"])
+
+    def test_a_change_merged_into_another_branch_does_not_deliver_without_a_local_merge_commit(self):
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Backport", "Closes #5", base="release/1")]))
+        self.assertFalse(report["delivered"])
+        self.assertEqual(report["linked_changes"][0]["base"], "release/1")
+
+    def test_html_entities_and_duplicate_forms_of_one_reference(self):
+        forge = FakeForge([issue(5, "Widget", "It&#39;s #9 (https://github.com/org/repo/pull/9) and "
+                                              "https://github.com/org/repo/issues/9 again")],
+                          [change(9, "Work", state="open")])
+        mentions = triage.report_issue(self.project("github"), 5, forge)["mentions"]
+        self.assertEqual(mentions, [{"kind": "change", "number": 9, "state": "open"}])
+
+    def test_reference_parsing_stays_linear_on_hostile_bodies(self):
+        project = self.project("gitlab")
+        for body in ("fixes-" * 10900, "refs/" * 13000, "closes " + "#1, " * 15000, "https:" * 10000):
+            with self.subTest(body=body[:12]):
+                started = time.monotonic()
+                triage.links(project, body)
+                self.assertLess(time.monotonic() - started, 1.0)
+
+    def test_an_old_closing_commit_still_delivers_behind_many_newer_references(self):
+        closing = commit(self.repo, "Close it\n\nCloses #5")
+        for n in range(triage.MAX_COMMITS + 2):
+            commit(self.repo, f"Follow-up {n}\n\nRefs #5")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertTrue(report["delivered"])
+        self.assertIn(f"commit {closing[:12]} on the default branch closes it", report["evidence"]["delivered"])
+        self.assertEqual(len(report["commits"]), triage.MAX_COMMITS)
+        self.assertTrue(any("commits name it" in note for note in report["incomplete"]))
+
+    def test_a_squash_commit_is_the_oldest_with_its_suffix(self):
+        squash = commit(self.repo, "Deliver the widget (#9)")
+        commit(self.repo, "Fix lint after (#9)")
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Deliver", "Closes #5")]))
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
+
+
+class SweepLimitTests(TriageCase):
+    def test_unread_gitlab_issues_are_never_counted_as_open(self):
+        forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),
+                           issue(3, "Hidden too", confidential=True)])
+        with patch.object(triage, "MAX_ISSUE_READS", 1):
+            sweep = triage.sweep(self.project("gitlab"), forge)
+        self.assertEqual((sweep["open_issues"], sweep["skipped_confidential"], sweep["unread"]), (1, 0, 2))
+        self.assertNotIn("reads", sweep)
+
+    def test_a_confidential_and_a_missing_target_get_the_same_answer(self):
+        forge = FakeForge([issue(3, "Secret", confidential=True)])
+        messages = []
+        for number in (3, 4):
+            with self.assertRaises(triage.TriageError) as raised:
+                triage.report_issue(self.project("gitlab"), number, forge)
+            messages.append(str(raised.exception).replace(str(number), "N"))
+        self.assertEqual(messages[0], messages[1])
+
+    def test_running_out_of_time_returns_the_issues_reported_so_far(self):
+        forge = FakeForge([issue(n, f"Issue {n}") for n in range(1, 5)])
+        real = triage.facts
+        calls = []
+
+        def facts(ctx, target):
+            calls.append(target["number"])
+            if len(calls) == 3:
+                raise triage.DeadlineError("the run's time budget is spent")
+            return real(ctx, target)
+
+        with patch.object(triage, "facts", side_effect=facts):
+            sweep = triage.sweep(self.project("github"), forge)
+        self.assertEqual([row["number"] for row in sweep["issues"]], [1, 2])
+        self.assertFalse(sweep["complete"])
+        self.assertIn("2 open issues were not reported: the run's time budget is spent", sweep["incomplete"])
+
+    def test_an_issue_with_its_own_gaps_marks_the_sweep_incomplete(self):
+        body = " ".join(f"#{n}" for n in range(100, 100 + triage.MAX_MENTIONS + 5))
+        forge = FakeForge([issue(5, "Widget", body)])
+        sweep = triage.sweep(self.project("github"), forge)
+        self.assertFalse(sweep["complete"])
+        self.assertIn("[incomplete]", triage.render_sweep(sweep))
+
+    def test_git_checks_stop_at_their_run_budget(self):
+        body = " ".join(f"`name_{n}`" for n in range(30))
+        with patch.object(triage, "MAX_GIT_CHECKS", 5):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget", body)]))
+        checked = [row for row in report["identifiers"] if row["exists"] is not None]
+        self.assertLessEqual(len(checked), 5)
+        self.assertTrue(any("budget" in note for note in report["incomplete"]))
 
 
 if __name__ == "__main__":

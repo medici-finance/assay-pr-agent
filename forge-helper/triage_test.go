@@ -81,7 +81,8 @@ func TestTriageChangesUpdatedReportsMergedOnGitHub(t *testing.T) {
 		t.Fatalf("expected one change, got %v", out)
 	}
 	row := records[0].(map[string]any)
-	if row["number"] != float64(9) || row["state"] != "merged" || row["mergedAt"] != "2026-11-03T00:00:00Z" || row["body"] != "Closes #5" {
+	if row["number"] != float64(9) || row["state"] != "merged" || row["mergedAt"] != "2026-11-03T00:00:00Z" || row["body"] != "Closes #5" ||
+		row["base"] != "main" {
 		t.Fatalf("unexpected change record %v", row)
 	}
 }

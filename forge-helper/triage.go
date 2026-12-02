@@ -20,6 +20,8 @@ type triageRecord struct {
 	Body     string `json:"body"`
 	State    string `json:"state"`
 	MergedAt string `json:"mergedAt,omitempty"`
+	// Base is a change's target branch: a change closes an issue only when it merges into the default branch.
+	Base string `json:"base,omitempty"`
 }
 
 type triageListing struct {
@@ -85,7 +87,8 @@ func triage(verb string, client *forgechange.Client, numbers []int) (any, error)
 	}
 	for _, r := range read.Records {
 		out.Records = append(out.Records, triageRecord{Number: r.Number, Title: boundedText(r.Title, maxTriageBody),
-			Body: boundedText(r.Body, maxTriageBody), State: r.State, MergedAt: stamp(r.MergedAt)})
+			Body: boundedText(r.Body, maxTriageBody), State: r.State, MergedAt: stamp(r.MergedAt),
+			Base: r.BaseBranch})
 	}
 	out.Incomplete, out.LimitReason = read.Incomplete, read.LimitReason
 	return out, nil
