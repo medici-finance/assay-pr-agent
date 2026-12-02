@@ -174,8 +174,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the fetch pod
   than the shipped 600 s and 1Gi; a killed first fetch starts again from nothing. Keep the
   per-commit deadline (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`) above three fetch timeouts plus two
-  minutes, the longest the worker waits for a snapshot: a commit deadline that ends the wait
-  first spends one of the head's attempts. A fetch that cannot finish within its timeout is not
+  minutes, the longest the worker waits for a snapshot, plus the indexing itself: the wait counts
+  against the same deadline, and a commit deadline that ends first spends one of the head's
+  attempts. A fetch that cannot finish within its timeout is not
   the commit's fault, so it is retried every ten minutes without end, holding the worker for
   the timeout each time.
 
@@ -240,7 +241,8 @@ Eviction fails closed. These heads are always kept:
   Only the worker writes it. Each warm request is numbered when it is admitted, the number rides
   on the head's queue entry (a review that moves the entry ahead keeps it), and a tip is replaced
   only by one with a higher number, so runs that end out of order cannot move it back. A warm
-  request for a head already indexed queues it only to be recorded.
+  request for a head already indexed queues it only to be recorded; when the
+  queue has no room for that entry, the tip waits for the next warm request.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the

@@ -417,17 +417,16 @@ func TestWarmRequestsCarryTheTipToTheWorker(t *testing.T) {
 	if r, ok := queued(t, store, sha1); !ok || r.Tip != 0 || r.Warm {
 		t.Fatalf("a review request: %+v %v", r, ok)
 	}
-	// Named by a warm request while queued for a review: it stays a review's, and carries the tip.
+	// Named by a warm request while queued for a review: the API leaves the entry as it is.
 	call(t, h, "POST", "/v1/index", "good", warmBody(sha1))
-	first, ok := queued(t, store, sha1)
-	if !ok || first.Tip == 0 || first.Warm {
-		t.Fatalf("a warm request for a queued review head: %+v %v", first, ok)
+	if r, ok := queued(t, store, sha1); !ok || r.Tip != 0 || r.Warm {
+		t.Fatalf("a warm request rewrote a queued entry: %+v %v", r, ok)
 	}
 	// A warm entry promoted by a review keeps its tip.
 	call(t, h, "POST", "/v1/index", "good", warmBody(sha2))
 	call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha2+`"}`)
 	second, ok := queued(t, store, sha2)
-	if !ok || second.Warm || second.Tip <= first.Tip {
+	if !ok || second.Warm || second.Tip == 0 {
 		t.Fatalf("a promoted warm entry: %+v %v", second, ok)
 	}
 	// A head already indexed is queued only to be recorded, with a newer sequence still.

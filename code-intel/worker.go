@@ -361,7 +361,7 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			// again only by a new request, which the API admits after failedRetry. A warm request
 			// for a head already indexed queues an entry only so that it is recorded as the tip.
 			if st.State == StateReady {
-				w.recordTip(req, path)
+				w.recordTip(req)
 			}
 			removeOrWait(ctx, path, poll)
 			continue
@@ -409,17 +409,17 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			continue
 		}
 		if st.State == StateReady {
-			w.recordTip(req, path)
+			w.recordTip(req)
 		}
 		removeOrWait(ctx, path, poll)
 	}
 }
 
 // recordTip records a head just found indexed as its repository's tip, when a warm request named
-// it: the entry is read again, since one may have while the head was being indexed.
-func (w *Worker) recordTip(req Request, path string) {
-	if tip := w.store.EntryTip(path, req.Tip); tip > 0 {
-		if err := w.store.RecordTip(req.Repo, req.SHA, tip); err != nil {
+// it.
+func (w *Worker) recordTip(req Request) {
+	if req.Tip > 0 {
+		if err := w.store.RecordTip(req.Repo, req.SHA, req.Tip); err != nil {
 			log.Printf("recording the tip of %s: %v", req.Repo, err)
 		}
 	}

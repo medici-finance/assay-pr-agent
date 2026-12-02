@@ -238,6 +238,31 @@ func TestFillingTheVolumeMidFetchIsAFullVolume(t *testing.T) {
 	}
 }
 
+// A fetch the watcher killed is a full volume even when removing its partial pack made room again.
+func TestAFetchKilledForTheReserveIsAFullVolume(t *testing.T) {
+	hold := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-hold }))
+	defer srv.Close()
+	defer close(hold)
+	repo := Repo{Name: repoName, Remote: srv.URL + "/o/r.git"}
+	f, _ := testFetcher(t, repo)
+	f.minFree = 1 << 20
+	var calls atomic.Int32
+	f.free = func(string) (uint64, error) {
+		if calls.Add(1) == 2 {
+			return 0, nil // the watcher's first look
+		}
+		return 1 << 30, nil
+	}
+	if err := f.Ensure(context.Background(), repo, strings.Repeat("1", 40)); !errors.Is(err, errVolumeFull) ||
+		errors.Is(err, errForgeUnavailable) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(ClonePath(f.root, repo, false)); err != nil {
+		t.Fatalf("a volume with room again dropped the clone: %v", err)
+	}
+}
+
 func TestStartClearsWhatAKilledFetchLeftInEveryClone(t *testing.T) {
 	bare, _, prSHA := remoteRepo(t)
 	a := Repo{Name: repoName, Remote: "file://" + bare}

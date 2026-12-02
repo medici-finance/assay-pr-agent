@@ -165,7 +165,11 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error)
 			}
 		}
 	}()
-	if err := f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...); err != nil {
+	err = f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...)
+	// Read as git returns, before the watcher can fire during the checks below.
+	killedFull := errors.Is(context.Cause(fctx), errVolumeFull)
+	stop(nil)
+	if err != nil {
 		clearLeftovers(dir)
 		// Killed or failed after index-pack had moved the pack into place (a ref lock): the
 		// commit is there whole, since index-pack writes a pack only once it is complete.
@@ -176,12 +180,15 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error)
 		if present {
 			return nil
 		}
+		if killedFull {
+			// Its partial pack is gone with the leftovers, so the volume may have room again.
+			return fmt.Errorf("%w: the fetch would have filled it", errVolumeFull)
+		}
 		if errors.Is(err, errNoSuchCommit) {
 			return err
 		}
 		// Anything else is the forge or the way to it (DNS, a connection, a 5xx, a refused or
-		// expired token, the deadline), not the commit: the head keeps its attempts. A fetch the
-		// watcher killed is answered as a full volume by the check above.
+		// expired token, the deadline), not the commit: the head keeps its attempts.
 		return fmt.Errorf("%w: %w", errForgeUnavailable, err)
 	}
 	// On its own clock, like the check after a failure: a fetch that finished at the deadline

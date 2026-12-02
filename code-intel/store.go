@@ -349,33 +349,13 @@ func (s *Store) EnqueueWarm(repo, sha string, limit, repos int, now time.Time) e
 
 // EnqueueTip is EnqueueWarm for a warm request admitted with sequence number tip: the entry
 // carries it, so the worker records the head as the repository's tip once it is indexed. An
-// entry already there for the head (warm, promoted or running) takes the newer sequence.
+// entry already there is left as it is: only the worker and a promotion, which keeps the tip,
+// rewrite an entry.
 func (s *Store) EnqueueTip(repo, sha string, tip int64, limit, repos int, now time.Time) error {
-	path := s.queuePath(repo, sha)
-	if b, err := os.ReadFile(path); err == nil {
-		var r Request
-		if json.Unmarshal(b, &r) != nil || tip <= r.Tip {
-			return nil
-		}
-		r.Tip = tip
-		b, _ = json.Marshal(r)
-		if _, err := os.Stat(path); err != nil {
-			return nil // taken meanwhile
-		}
-		return writeAtomic(path, b)
+	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
+		return nil
 	}
 	return s.enqueue(repo, sha, limit, repos, now, true, tip)
-}
-
-// EntryTip reads the tip sequence of the queue entry at path, as it is now: a warm request may
-// have named the head while it was being indexed. Without the entry it is fallback.
-func (s *Store) EntryTip(path string, fallback int64) int64 {
-	b, err := os.ReadFile(path)
-	var r Request
-	if err != nil || json.Unmarshal(b, &r) != nil {
-		return fallback
-	}
-	return max(r.Tip, fallback)
 }
 
 type queueEntry struct {

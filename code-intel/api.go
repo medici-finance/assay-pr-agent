@@ -245,13 +245,16 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 	}
 	// A warm request names its repository's default-branch head. For a repository code-intel
 	// fetches, eviction keeps that head's index as a checkout's ref tip would be kept. The API
-	// never writes the tip: the head's queue entry carries this request's sequence number, and
-	// the worker records the tip once the head is indexed (at once, for one already indexed).
+	// never writes the tip: a new queue entry for the head carries this request's sequence
+	// number, and the worker records the tip once the head is indexed. A head already indexed is
+	// queued only for that. One already queued or running keeps its entry as it is: a warm one
+	// carries its own number, and a head a review queued is recorded by the next warm request
+	// that finds it indexed.
 	var tip int64
 	if warm {
 		a.tipSeq = max(time.Now().UnixNano(), a.tipSeq+1)
 		tip = a.tipSeq
-		if st.State != StatusNotIndexed && st.State != StateFailed {
+		if st.State == StateReady {
 			if err := a.store.EnqueueTip(repo, sha, tip, a.cfg.MaxQueue, len(a.repos), time.Now()); err != nil {
 				a.logf("noting the tip of %s: %v", repo, err)
 			}
