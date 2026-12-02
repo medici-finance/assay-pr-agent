@@ -162,8 +162,8 @@ Eviction fails closed. These heads are always kept:
   ready. A load already under way when a head is removed answers `not_indexed`;
 - a head whose status cannot be read, or whose repository is no longer configured;
 - a head without a use mark. The worker makes the mark when it writes a ready status, so the api
-  only has to change its time. A head that has none is kept, and is given one dated at its last
-  write so a later pass can judge it.
+  only has to change its time. A head that has none is kept, and is given one dated at that pass,
+  so a head from before marks existed gets the full 14 days before it can be removed.
 
 A pull request head fetched by id is on no ref, so it is kept only while it is used. Asking for
 it again (`POST /v1/index`) keeps it. Each head is checked again just before it is removed, then
@@ -182,7 +182,8 @@ was renamed. Run `git remote set-head origin --auto` in that checkout to clear i
 A head is first moved into the trash as pending, and marked for deletion only after its last
 check. If the worker stops in between, the next pass puts the pending head back where its status
 says it belongs, and finishes only the deletions that were confirmed. A pending entry with no head
-in it, or whose head has been indexed again in its place, is removed.
+in it, or whose place now holds a ready head of the same commit, is removed; one whose place holds
+anything else is kept and reported.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).

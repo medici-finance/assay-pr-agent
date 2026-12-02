@@ -85,7 +85,15 @@ func (s *Store) restore(moved string) error {
 	}
 	dst := filepath.Join(s.root, "indexes", repoID(st.Repo), st.SHA, st.Toolset)
 	if _, err := os.Lstat(dst); err == nil {
-		return errPlaceTaken
+		// Only a ready head of the same commit makes this copy redundant; anything else in its place
+		// (a failed or partial run) leaves the copy kept and reported.
+		if b, err := os.ReadFile(filepath.Join(dst, "status.json")); err == nil {
+			var there Status
+			if json.Unmarshal(b, &there) == nil && there.State == StateReady && there.Repo == st.Repo && there.SHA == st.SHA {
+				return errPlaceTaken
+			}
+		}
+		return errors.New("its place holds no ready head")
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 		return err
@@ -306,14 +314,15 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 					h.size, sizeErr = treeSize(ctx, h.dir)
 				}
 				st, use, statusErr := lastUse(h.dir)
-				if errors.Is(statusErr, errNoMark) {
+				if errors.Is(statusErr, errNoMark) && known && fullSHA.MatchString(sd.Name()) {
 					// Written before heads were marked, or the mark could not be made: kept this pass, and
-					// given a mark dated at its last write, so a later pass can judge it.
+					// given a mark dated now, so it has a full MaxAge before a later pass can remove it
+					// (its earlier use was never recorded). Only heads this pass judges are touched.
 					// Dated first under another name, then linked into place: a link never replaces a mark
 					// the api made meanwhile.
 					if f, err := os.CreateTemp(h.dir, ".used-*"); err == nil {
 						f.Close()
-						if os.Chtimes(f.Name(), use, use) == nil {
+						if os.Chtimes(f.Name(), now, now) == nil {
 							os.Link(f.Name(), filepath.Join(h.dir, usedMarker))
 						}
 						os.Remove(f.Name())

@@ -673,8 +673,17 @@ func TestAHeadWithoutAUseMarkIsKeptAndGetsOne(t *testing.T) {
 	if !exists(dir) || err != nil {
 		t.Fatalf("a head with no use mark: kept=%v, mark=%v", exists(dir), err)
 	}
-	if !marker.ModTime().Before(now.Add(-time.Hour)) {
-		t.Fatalf("the new mark claims a recent use: %v", marker.ModTime())
+	// Dated at the pass: a head from before marks existed gets a full MaxAge before it can go.
+	if marker.ModTime().Before(now.Add(-time.Minute)) {
+		t.Fatalf("the new mark is backdated to %v", marker.ModTime())
+	}
+	// A head of a repository no longer configured is left untouched.
+	gone := filepath.Join(store.root, "indexes", repoID("github.com/o/gone"), sha3, store.toolset.ID())
+	os.MkdirAll(gone, 0o750)
+	os.WriteFile(filepath.Join(gone, "status.json"), []byte(`{"state":"ready"}`), 0o640)
+	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if exists(filepath.Join(gone, usedMarker)) {
+		t.Fatal("a mark was written into a head the pass does not judge")
 	}
 	// A ready status brings its mark, so the api never needs a new file to mark a head.
 	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: now})
@@ -737,5 +746,19 @@ func TestTrashProblemsAreReportedWhenNoHeadIsLeft(t *testing.T) {
 	}
 	if !exists(stuck) {
 		t.Fatal("a pending head that could not go back was deleted")
+	}
+}
+
+func TestAPendingCopyIsKeptWhenItsPlaceHoldsNoReadyHead(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	dir := head(t, store, sha1, StateFailed, 10, now) // indexed again, and that run failed
+	copyDir := filepath.Join(store.root, "evicting", "pending-d", "head")
+	os.MkdirAll(copyDir, 0o750)
+	b, _ := json.Marshal(Status{Repo: repoName, SHA: sha1, Toolset: store.toolset.ID(), State: StateReady})
+	os.WriteFile(filepath.Join(copyDir, "status.json"), b, 0o640)
+	_, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if !exists(copyDir) || err == nil || !exists(dir) {
+		t.Fatalf("copy kept=%v err=%v", exists(copyDir), err)
 	}
 }
