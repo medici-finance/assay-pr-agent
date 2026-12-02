@@ -279,8 +279,9 @@ leaves behind stays in the trash until a later pass deletes it. No removal can g
 back, so the size rule never takes a head for them: it weighs the live heads alone against the
 budget, and a small remnant does not stop it. A deletion that fails stops the size rule for the
 rest of that pass, and while the trash earlier passes left holds more than 1% of the budget, or
-cannot be listed or measured, the rule waits: deletions that keep failing then take at most a few heads out of
-service, and the trash stays small, until the cause is fixed. When the trash takes the volume over
+cannot be listed or measured, the rule waits. Deletions that keep failing therefore take at most one
+head a pass out of service through the size rule, until the trash they leave holds about 1% of the
+budget: with heads small next to the budget, that can be many heads before the rule waits. When the trash takes the volume over
 the budget, the worker logs that. Whenever the tree is over budget, because
 of trash, protected heads, or unreadable refs or a directory the size rule waits for, the worker
 logs it and why. Ref tips
