@@ -1608,3 +1608,89 @@ func TestFilesBesideALinkedHeadStillCount(t *testing.T) {
 		t.Fatalf("the size rule ran past them (evicted=%v err=%v)", evicted, err)
 	}
 }
+
+// A head link in an earlier version's entry is not followed when the entry is counted: the bytes it
+// names are not trash, so they do not make the size rule wait.
+func TestALinkedHeadIsNotFollowedWhenCounted(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	entry := filepath.Join(store.root, "evicting", "pending-x")
+	os.MkdirAll(entry, 0o750)
+	os.WriteFile(filepath.Join(entry, "left"), make([]byte, 10), 0o640)
+	elsewhere := t.TempDir()
+	if err := os.WriteFile(filepath.Join(elsewhere, "big"), make([]byte, 100000), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(elsewhere, filepath.Join(entry, "head")); err != nil {
+		t.Fatal(err)
+	}
+	older := head(t, store, sha1, StateReady, 2000, now.Add(-3*time.Hour))
+	newer := head(t, store, sha2, StateReady, 2000, now.Add(-2*time.Hour))
+	sn, _ := treeSize(context.Background(), newer)
+	policy := testPolicy
+	policy.MaxBytes = sn + 1 // the entry's own 10 bytes are under the trash's share
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if exists(older) || len(evicted) != 1 || errors.Is(err, errTrashWaits) {
+		t.Fatalf("the link was followed when the entry was counted (evicted=%v err=%v)", evicted, err)
+	}
+	if !exists(filepath.Join(elsewhere, "big")) {
+		t.Fatal("what the link names was changed through it")
+	}
+}
+
+// A file under a pending name never makes the size rule wait, but its bytes still show when the
+// tree is over budget.
+func TestAFileUnderAPendingNameStillShowsInTheBudget(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	kept := head(t, store, sha1, StateReady, 100, now.Add(-2*time.Hour))
+	name := filepath.Join(store.root, "indexes", fmt.Sprintf("%s%s-%s-%s-1", pendingPrefix, repoID(repoName), sha3,
+		store.toolset.ID()))
+	if err := os.WriteFile(name, make([]byte, 5000), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	sk, _ := treeSize(context.Background(), kept)
+	policy := testPolicy
+	policy.MaxBytes = sk + 100
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !errors.Is(err, errTrashHolds) || !exists(kept) {
+		t.Fatalf("the file's bytes were left out of the budget report (kept=%v err=%v)", exists(kept), err)
+	}
+}
+
+// A remnant the pass cannot walk after a failed deletion is taken as the whole head, so the pass
+// does not report as freed what it could not count.
+func TestARemnantThatCannotBeWalkedIsNotReportedAsFreed(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	a := head(t, store, sha1, StateReady, 100, now.Add(-5*24*time.Hour))
+	sub := filepath.Join(a, "sub")
+	os.MkdirAll(sub, 0o750)
+	os.WriteFile(filepath.Join(sub, "f"), make([]byte, 4000), 0o640)
+	b := head(t, store, sha2, StateReady, 100, now.Add(-4*24*time.Hour))
+	// The subdirectory turns unreadable during the pass, after the scan measured the head.
+	store.beforeRename = func(dir, _ string) { os.Chmod(filepath.Join(dir, "sub"), 0o000) }
+	t.Cleanup(func() {
+		filepath.WalkDir(store.root, func(p string, d os.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				os.Chmod(p, 0o750)
+			}
+			return nil
+		})
+		matches, _ := filepath.Glob(filepath.Join(store.root, "indexes", "evicting-*", "sub"))
+		for _, m := range matches {
+			os.Chmod(m, 0o750)
+		}
+	})
+	sb, _ := treeSize(context.Background(), b)
+	policy := testPolicy
+	policy.MaxAge = 0
+	policy.MaxBytes = sb + 1000 // b fits; with a's 4000 unwalkable bytes the volume does not
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !errors.Is(err, errTrashHolds) {
+		t.Fatalf("a remnant it could not walk was reported as freed: %v", err)
+	}
+}

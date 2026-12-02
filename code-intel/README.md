@@ -246,8 +246,8 @@ each mark group-writable, and an api that does not own a mark sets it to the cur
 needs only write permission: the two containers may run as different users that share the
 volume's group (`fsGroup`). A mark made before marks were group-writable is widened only by the
 pass that reads it, so run the worker for one pass before moving the containers to different users.
-Split them in the same rollout instead, and on that first pass a head the api used but could not
-mark may be removed: it answers `not_indexed` until it is indexed again.
+If you split them in the same rollout instead, a head the api used but could not mark may be
+removed on that first pass: it answers `not_indexed` until it is indexed again.
 
 Eviction fails closed. These heads are always kept:
 
@@ -312,8 +312,11 @@ finishes only the deletions that were confirmed. This recovery runs even while b
 A pending head whose place now holds a ready head of the same commit is removed; one whose place
 holds anything else is kept and reported. A pass only ever moves a directory, so a link or a file
 under a pending name is never put back: it stays in the trash and is reported, and it never makes
-the size rule wait. The trash directory
-an earlier version used is drained the same way. An earlier version never reads the
+the size rule wait (a file's bytes still show when the worker logs the tree over budget). The trash
+directory an earlier version used is drained the same way, except
+that an entry there whose `head` is a link or a file is kept with whatever sits beside it: those
+files count as trash, and past the trash's share of the budget they hold the size rule until an
+operator removes the entry. An earlier version never reads the
 `indexes/evicting-*` names, so after a rollback, what a stopped pass left there is neither put
 back nor deleted: it takes room, unserved, until this version runs again.
 
