@@ -407,9 +407,10 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 				if statusErr == nil {
 					// A mark made before marks were group-writable is widened, so an api running as
 					// another user can refresh it. Only the mark's owner can; others are left as they are.
-					// Opened without following a link, and changed through that descriptor, so nothing a link
-					// points at is widened.
-					if f, err := os.OpenFile(filepath.Join(h.dir, usedMarker), os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil {
+					// Opened without following a link or waiting on a FIFO, and changed through that
+					// descriptor, so nothing but the mark itself is widened.
+					if f, err := os.OpenFile(filepath.Join(h.dir, usedMarker),
+						os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0); err == nil {
 						if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o020 == 0 {
 							f.Chmod(markerMode)
 						}

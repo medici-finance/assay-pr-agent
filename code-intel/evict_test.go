@@ -828,6 +828,20 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 			t.Fatalf("a worker's use mark is not group-writable: %v", info.Mode())
 		}
 	}
+	// A FIFO in a mark's place does not stop the pass.
+	fifo := head(t, store, sha4, StateReady, 10, now.Add(-2*24*time.Hour))
+	os.Remove(filepath.Join(fifo, usedMarker))
+	if err := syscall.Mkfifo(filepath.Join(fifo, usedMarker), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan struct{})
+	go func() { store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now); close(done) }()
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("a pass blocked on a FIFO in a mark's place")
+	}
+	os.Remove(filepath.Join(fifo, usedMarker))
 	// A mark made before marks were group-writable is widened by the next pass.
 	earlier := head(t, store, sha3, StateReady, 10, now.Add(-2*24*time.Hour))
 	os.Chmod(filepath.Join(earlier, usedMarker), 0o640)
