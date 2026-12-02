@@ -1,0 +1,117 @@
+"""Replay both tiers on frozen public PRs. Each PR has a disposable checkout."""
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import threading
+import time
+import procgroup
+from quota import read_quota
+
+root = Path(__file__).resolve().parent
+cases = []
+env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY") if k in os.environ}
+env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_LFS_SKIP_SMUDGE="1",
+           PYTHONPATH=str(root / "reviewer/src"), PYTHONNOUSERSITE="1")
+stop = threading.Event()
+quota_lock = threading.Lock()
+quota_until = 0
+
+def wait_for_subscription():
+    global quota_until
+    with quota_lock:
+        while time.monotonic() >= quota_until and not stop.is_set():
+            snapshot = read_quota()
+            windows = [snapshot[k] for k in ("primary", "secondary") if snapshot.get(k)]
+            if not windows:
+                raise RuntimeError("No included subscription usage window was reported")
+            limited = [w for w in windows if w["usedPercent"] >= 98]
+            if not limited:
+                quota_until = time.monotonic() + 45
+                return
+            reset = max(w["resetsAt"] for w in limited)
+            print(f"Waiting for included subscription usage; reset epoch {reset}", flush=True)
+            stop.wait(min(300, max(15, reset-time.time()+5)))
+
+def fetch(git, nwo, base, head):
+    """Fetch both revisions from the benchmark mirror, falling back to the original repository
+    when the mirror fails or stalls past the git timeout."""
+    for url in (f"https://github.com/review-bench/{nwo.replace('/','_')}.git", f"https://github.com/{nwo}.git"):
+        git("remote","remove","origin",check=False)
+        git("remote","add","origin",url)
+        try:
+            if git("fetch","--filter=blob:none","--no-tags","origin",base,head,check=False).returncode == 0:
+                return
+        except subprocess.TimeoutExpired:
+            continue
+    raise RuntimeError(f"could not fetch {nwo} at {base[:8]}..{head[:8]}")
+
+def review(index):
+    case = cases[index]
+    nwo, base, head = (case[k] for k in ("nwo","base","head"))
+    assert re.fullmatch(r"[\w.-]+/[\w.-]+", nwo) and all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base,head))
+    key = f"{nwo.replace('/', '_')}_{case['pr_number']}-{head[:8]}"
+    tiers = [t for t in ("regular","max") if not (root/t/"findings"/(key+".json")).exists()]
+    if not tiers or stop.is_set():
+        return
+    with TemporaryDirectory(prefix=f"rb-{index}-") as tmp:
+        repo = Path(tmp)/"repo"
+        repo.mkdir()
+        def git(*args, check=True):
+            return subprocess.run(["git","-c","core.hooksPath=/dev/null","-C",str(repo),*args], env=env, check=check, capture_output=True, timeout=420)
+        git("init","-q")
+        fetch(git, nwo, base, head)
+        git("merge-base",base,head)
+        git("checkout","-q","--detach",head)
+        for tier in tiers:
+            wait_for_subscription()
+            if stop.is_set():
+                return
+            print(f"[{index + 1}/219] {key} {tier} Codex GPT-6.2 Sol",flush=True)
+            # Its own process group: a timeout or shutdown also stops the CLI processes it started.
+            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=env, cwd=root, timeout=2000)
+            if code:
+                stop.set()
+                raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
+
+def main():
+    cases.extend(json.loads((root / "manifest.json").read_text()))
+    assert len(cases) == 219
+    login = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, env=env, timeout=60)
+    if login.returncode or "logged in using chatgpt" not in (login.stdout+login.stderr).lower():
+        sys.exit("Codex ChatGPT subscription login required.")
+    args = sys.argv[1:]
+    indices = range(1, len(cases)) if args == ["--remaining"] else ([int(i) for i in args] if args else range(len(cases)))
+    indices = list(dict.fromkeys(indices))
+    if not all(0 <= index < len(cases) for index in indices):
+        sys.exit("case index outside frozen roster")
+    lock = (root / "review.lock").open("a")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        sys.exit("a reviewer is already using this run directory")
+    procgroup.exit_on_signals()
+    pool = ThreadPoolExecutor(max_workers=3)
+    try:
+        futures = [pool.submit(review, i) for i in indices]
+        for future in as_completed(futures):
+            future.result()
+    except (SystemExit, KeyboardInterrupt):
+        # Interrupted: stop the reviews in flight (a signal during the shutdown below kills them from
+        # the handler). After an ordinary case failure they finish instead, so their receipts record
+        # the usage they already spent.
+        stop.set()
+        procgroup.stop_all()
+        raise
+    finally:
+        stop.set()
+        pool.shutdown(wait=True, cancel_futures=True)
+
+
+if __name__ == "__main__":
+    main()

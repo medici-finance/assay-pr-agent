@@ -762,3 +762,16 @@ func TestAPendingCopyIsKeptWhenItsPlaceHoldsNoReadyHead(t *testing.T) {
 		t.Fatalf("copy kept=%v err=%v", exists(copyDir), err)
 	}
 }
+
+func TestAWarmQueuedHeadIsKept(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	if err := store.EnqueueWarm(repoName, sha1, 10, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if !exists(old) {
+		t.Fatal("a head with a warm queue entry was evicted")
+	}
+}

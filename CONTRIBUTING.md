@@ -8,8 +8,9 @@ Thanks for your interest. A few expectations up front, so nobody is surprised:
   is shown.
 - **The maintainer merges.** Pull requests are reviewed at maintainer discretion; there is
   no SLA. Small, well-scoped changes with a clear problem statement (and a linking issue)
-  fare best. Reviews are assisted by this project's own reviewer, but a human maintainer is
-  the merge authority.
+  fare best. Reviews are assisted by this project's own reviewer. A maintainer decides what
+  merges; the maintainers' own automation merges only under the documented rules in
+  [AGENTS.md](AGENTS.md), never on a contributor's request.
 - **Automation acts only on trusted or admitted items.** The maintainers run automated
   tooling over this repository. That tooling ignores issues, pull requests and comments from
   accounts it does not trust until a trusted person has admitted the item (see

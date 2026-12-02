@@ -23,6 +23,7 @@ cursor-review-usage = "cursor_pr.usage:main"
 cursor-review-laya-examples = "cursor_pr.laya_examples:main"
 cursor-review-rerun = "cursor_pr.native_rerun:main"
 cursor-review-index = "cursor_pr.repo_index:main"
+cursor-review-code-intel-warm = "cursor_pr.code_intel_warm:main"
 review-bench = "cursor_pr.bench:main"
 
 [tool.setuptools.packages.find]
