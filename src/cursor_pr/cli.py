@@ -28,7 +28,7 @@ from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, 
 from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_SECURITY_MAX_INPUT_TOKENS,
                      DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
                      MAX_FINDINGS_LIMIT, load_config, project_from)
-from .credentials import forge_credentials
+from .credentials import forge_credentials, private_file
 from .artifacts import forge_go_report
 from .checks import blob, go_report, model_proofs, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
@@ -38,8 +38,8 @@ from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, 
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
-                     ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
-                     receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
+                     ci_refs, classify_absent, comment_posted, commit, forge_change, local_change, open_change, post_comment,
+                     publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import auto_delta, buildinfo, failures, guidance_target, more_findings, native_rerun, security, visual, walkthrough, f1
 
 
@@ -1098,11 +1098,12 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
             raise ReviewError("Security review exceeded the forge comment limit")
+        rows = [row for row in security.more_rows(report) if row is not None]
+        shown = follow_up_start(project, int(number), head, state, text, options, rows, security.MAX_FINDINGS)
         post_comment(project, int(number), head, text, state, **options)
         label = providers.LABELS[report.get("provider", "cursor")]
-        post_follow_ups(project, int(number), head, state, f"{label} security review of {head}", text,
-                        [row for row in security.more_rows(report) if row is not None], security.MAX_FINDINGS,
-                        report=report, before_post=before_post)
+        post_follow_ups(project, int(number), head, state, f"{label} security review of {head}", shown,
+                        rows, security.MAX_FINDINGS, report=report, before_post=before_post)
         return
     label = providers.LABELS[report.get("provider", "cursor")]
     body = [f"{label} review of {head}", report["state"], *auto_delta.summary(report.get("delta"))]
@@ -1327,8 +1328,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         raise ReviewError("Review exceeded the forge comment limit")
     if recovery is not None:
         options["recovery"] = recovery
+    shown = follow_up_start(project, int(number), head, state, text, options, more_rows, cap)
     post_comment(project, int(number), head, text, state, **options)
-    post_follow_ups(project, int(number), head, state, f"{label} review of {head}", text, more_rows, cap,
+    post_follow_ups(project, int(number), head, state, f"{label} review of {head}", shown, more_rows, cap,
                     report=report, before_post=before_post)
 
 
@@ -1351,7 +1353,36 @@ def deep_ranks(deep_findings):
     return order
 
 
-def post_follow_ups(project, number, head, state, heading, summary, rows, cap, *, report=None, before_post=None):
+def follow_up_start(project, number, head, state, summary, options, rows, cap):
+    """How many rows past the cap the published summary holds: the follow-ups carry the rest.
+
+    Counted in `summary` and recorded beside the summary's receipt before it is posted. A retry whose summary
+    is already posted, and so is not posted again, takes the count recorded for the published one, which its
+    own rendering can differ from (a footer of another length fits another number of rows). With no record it
+    starts the follow-ups at the first row: a row can then show twice, never nowhere."""
+    shown = more_findings.shown_in(summary, rows, cap)
+    if project is None or not rows:
+        return shown
+    keys = publication_keys(project, number, head, summary, options.get("dedupe_body"),
+                                   options.get("legacy_dedupe_body"))
+    record = state / "publications" / (keys[0] + ".more")
+    if comment_posted(project, number, head, summary, state, **options):
+        try:
+            saved = json.loads(record.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return 0
+        recorded = saved.get("shown") if isinstance(saved, dict) else None
+        return recorded if type(recorded) is int and 0 <= recorded <= len(rows) else 0
+    try:
+        record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        private_file(record, json.dumps({"shown": shown}))
+    except OSError as err:
+        print(f"cursor-review: could not record the summary's findings past the cap: {type(err).__name__}",
+              file=sys.stderr)
+    return shown
+
+
+def post_follow_ups(project, number, head, state, heading, shown, rows, cap, *, report=None, before_post=None):
     """Post the findings past the cap that the summary could not hold, after it and each once per head.
 
     Each is published like the summary, so its receipt suppresses a repeat: a replay that finds the summary
@@ -1359,7 +1390,6 @@ def post_follow_ups(project, number, head, state, heading, summary, rows, cap, *
     so a follow-up that fails stops the rest and is recorded in the report, never turning the summary's
     publication into a failure. An automatic review rechecks its eligibility before each one, as it does
     before every other write derived from the summary."""
-    shown = more_findings.shown_in(summary, rows, cap)
     bodies = more_findings.follow_ups(heading, rows[shown:], first=shown + 1, total=len(rows), cap=cap)
     posted = 0
     try:
@@ -1388,7 +1418,12 @@ def more_row(issue, withheld):
     if size_of(row) > more_findings.ROW_BYTES:
         row = (shortened_finding(issue, more_findings.ROW_BYTES, withheld)
                or comment_text([finding_line(issue, compact=True, shorten_path=True, withheld=withheld)]))
-    return None if scanners.withheld(row) else row.removesuffix("\n")
+    # The forge helper's outbound-text rules: the shapes and names it refuses, and the identifiers the
+    # project's visibility withholds, given here as the summary is published with them.
+    lowered = row.lower()
+    if scanners.withheld(row) or any(name and name.lower() in lowered for name in withheld):
+        return None
+    return row.removesuffix("\n")
 
 
 def findings_option(value):

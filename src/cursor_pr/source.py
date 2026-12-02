@@ -225,16 +225,31 @@ def posted_marker(path, fitted_key, marker_key):
     return record.get("fitted_key", marker_key) == fitted_key, True
 
 
+def publication_keys(project, number, head, body, dedupe_body=None, legacy_dedupe_body=None):
+    """The deduplication keys of a comment: its fitted key first, then a legacy alias when there is one."""
+    key_bodies = [body if dedupe_body is None else dedupe_body]
+    if legacy_dedupe_body is not None:
+        key_bodies.append(legacy_dedupe_body)
+    return [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
+            for key_body in key_bodies]
+
+
+def comment_posted(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, **_):
+    """Whether this state volume records the comment as already posted, as post_comment would find it."""
+    directory = state / "publications"
+    keys = publication_keys(project, number, head, body, dedupe_body, legacy_dedupe_body)
+    if posted_marker(directory / (keys[0] + ".posted"), keys[0], keys[0])[0]:
+        return True
+    return len(keys) == 2 and keys[0] != keys[1] and posted_marker(directory / (keys[1] + ".posted"),
+                                                                   keys[0], keys[1])[0]
+
+
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     directory = state / "publications"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    key_bodies = [body if dedupe_body is None else dedupe_body]
-    if legacy_dedupe_body is not None:
-        key_bodies.append(legacy_dedupe_body)
-    keys = [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
-            for key_body in key_bodies]
+    keys = publication_keys(project, number, head, body, dedupe_body, legacy_dedupe_body)
     primary = directory / (keys[0] + ".posted")
     legacy = directory / (keys[1] + ".posted") if len(keys) == 2 and keys[0] != keys[1] else None
     with ExitStack() as locks:

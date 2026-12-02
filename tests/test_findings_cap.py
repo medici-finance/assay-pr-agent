@@ -365,6 +365,55 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual(len(set(sent)), len(sent))
         self.assertEqual(sent, self.posts(report))
 
+    def test_a_retry_after_an_upgrade_continues_from_the_rows_the_posted_summary_holds(self):
+        report = self.report(6, 80, message="m" * 200)
+        report.update(agent_version="0.1.0", models=["m"], max_input_tokens=40000, estimated_input_tokens=100,
+                      model_invocations=1, coverage={})
+        report["receipt"] = cli.receipt.build(report)
+        attribution = cli.receipt.attribution
+
+        def longer(value=None, lead="Review by"):
+            # An earlier build whose attribution line was longer: its summary held fewer rows past the cap.
+            return attribution(value, lead) + (" " + "v" * 1500 if isinstance(value, dict) else "")
+
+        with patch.object(cli.receipt, "attribution", longer):
+            earlier = self.posts(report)[0]
+        held = [sum(f"` Finding {n} `" in body for n in range(7, 87)) for body in (earlier, self.posts(report)[0])]
+        self.assertLess(*held)
+        sent, interrupted = [], []
+
+        def forge(verb, project, *, publication):
+            if not publication["AlreadyPosted"]:
+                if len(sent) == 1 and not interrupted:
+                    interrupted.append(True)  # The first follow-up fails once: only the summary is up.
+                    raise source.ReviewError("interrupted")
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                        checkout=tmp))
+            with patch.object(cli.receipt, "attribution", longer):
+                cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+            self.assertEqual(sent, [earlier])
+            cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+        self.assertGreater(len(sent), 1)
+        joined = "".join(sent)
+        for n in range(7, 87):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_a_finding_past_the_cap_naming_a_withheld_identifier_is_counted_not_posted(self):
+        report = self.report(6, 3)
+        report["findings"][7]["message"] = "The Acme-Internal token leaks."
+        self.assertIsNone(cli.more_row(report["findings"][7], ["acme-internal"]))
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "acme-internal"}), \
+                patch.object(cli, "post_comment") as post:
+            project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
+                                        checkout=tmp, visibility="public"))
+            cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
+        joined = "".join(call.args[3] for call in post.call_args_list)
+        self.assertNotIn("Acme-Internal", joined)
+        self.assertIn("1 more finding past the cap left out: they held text the forge does not publish.", joined)
+
     def test_a_security_review_shows_findings_past_its_cap(self):
         rows = [{"file": "app.py", "line": n, "end_line": n, "relevant_code": f"line {n}", "severity": "high",
                  "rule": "Rule", "title": f"Finding {n}", "introduced": "Introduced here.", "uncertain": "none"}
