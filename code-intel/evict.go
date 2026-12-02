@@ -261,8 +261,11 @@ func (s *Store) boundNotes(limit int, keep string) {
 			if p == "" || base == keep || spareNewest && newest[repo] == base {
 				continue
 			}
-			if os.Remove(p) == nil {
-				left--
+			if s.beforeBoundRemove != nil {
+				s.beforeBoundRemove(p)
+			}
+			if err := os.Remove(p); err == nil || errors.Is(err, fs.ErrNotExist) {
+				left-- // gone either way: applied or expired by the worker meanwhile
 			}
 			paths[i] = ""
 		}
