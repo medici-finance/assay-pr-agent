@@ -898,7 +898,11 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 	stale := now.Add(-3 * time.Hour)
 	os.Chtimes(marker, stale, stale)
 	exe := filepath.Join(fixture, "mark.test") // the test binary's own directory is root's alone
-	if b, err := os.ReadFile(os.Args[0]); err != nil || os.WriteFile(exe, b, 0o755) != nil {
+	b, err := os.ReadFile(os.Args[0])
+	if err == nil {
+		err = os.WriteFile(exe, b, 0o755)
+	}
+	if err != nil {
 		t.Fatalf("copying the test binary: %v", err)
 	}
 	run := func(gid uint32) error {
@@ -1187,5 +1191,22 @@ func TestAStrayHelperVariableDoesNotReplaceTheRun(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "--- PASS: TestOldHeadsAreEvictedAndRecentOnesKept") {
 		t.Fatalf("the run did not run its tests: %v\n%s", err, out)
+	}
+}
+
+// A link in the place of an earlier version's trash is never followed.
+func TestALinkInPlaceOfTheOldTrashIsNotFollowed(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	dir := head(t, store, sha1, StateReady, 10, now)
+	if err := os.Symlink(filepath.Join(store.root, "indexes"), filepath.Join(store.root, "evicting")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := store.Evict(context.Background(), EvictPolicy{}, evictRepos(), noTips, now)
+	if err == nil || !strings.Contains(err.Error(), "is not a directory") {
+		t.Fatalf("a link in place of the old trash was not reported: %v", err)
+	}
+	if !exists(filepath.Join(dir, "python.scip")) {
+		t.Fatal("the pass deleted what a link in place of the old trash named")
 	}
 }

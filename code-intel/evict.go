@@ -91,14 +91,17 @@ func setUse(path string, t time.Time) error {
 // touchNow sets a file's times to the current time (utimensat with UTIME_NOW), which a user who
 // may write the file can do without owning it.
 func touchNow(path string) error {
-	ts := make([]syscall.Timespec, 2)
-	for i := range ts {
-		if runtime.GOOS == "linux" {
-			ts[i].Nsec = 1<<30 - 1 // UTIME_NOW
-		} else {
-			ts[i].Nsec = -1 // UTIME_NOW on macOS and FreeBSD
-		}
+	var now int64
+	switch runtime.GOOS {
+	case "linux":
+		now = 1<<30 - 1
+	case "darwin", "freebsd":
+		now = -1
+	default:
+		// Elsewhere the value differs (on OpenBSD -1 leaves the time as it is): refuse, not pretend.
+		return &fs.PathError{Op: "touch", Path: path, Err: errors.ErrUnsupported}
 	}
+	ts := []syscall.Timespec{{Nsec: now}, {Nsec: now}}
 	if err := syscall.UtimesNano(path, ts); err != nil {
 		return &fs.PathError{Op: "touch", Path: path, Err: err}
 	}
@@ -341,7 +344,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// The trash directory an earlier version used: pending-*/head goes back where its status says,
 	// anything else is deleted, and the directory goes once empty.
 	legacy := filepath.Join(s.root, "evicting")
-	entries, err := os.ReadDir(legacy)
+	var entries []os.DirEntry
+	if info, lerr := os.Lstat(legacy); lerr == nil && !info.IsDir() {
+		// A link (or anything but a directory) in its place is never followed: what it names is not
+		// trash.
+		err = fmt.Errorf("%s is not a directory, so it is left alone", legacy)
+	} else {
+		entries, err = os.ReadDir(legacy)
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
 		stuck = true
