@@ -233,7 +233,9 @@ class Git:
                                                     and (root / "HEAD").is_file()):
                 raise TriageError("the checkout holds no repository of its own")
             bare = self.run("rev-parse", "--is-bare-repository")[1].strip() == b"true"
-            top = os.fsdecode(self.run("rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")[1].strip())
+            # Only Git's terminating newline is removed: a directory name may end in a space.
+            top = self.run("rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")[1]
+            top = os.fsdecode(top[:-1] if top.endswith(b"\n") else top)
             try:
                 same = bool(top) and os.path.samefile(top, self.root)
             except OSError:
@@ -357,6 +359,8 @@ class Git:
         # A subject that ends in "(#N)" may only cite #N: the context ties it to the change once it can check that.
         # Until then it is weaker evidence, which may still clear a flag (a revert of #N marks it) but never raise one.
         self.merges, self.squashed = merged, squashed
+        # Changes whose commit is known unambiguously: a merge commit, or a squash commit that repeats the title.
+        self.exact = set(merged)
 
     def tie_squashes(self, changes):
         """Take each "(#N)" subject as change N's squash commit only where the change shows it may be: the change
@@ -371,7 +375,9 @@ class Git:
             title = f'{(row.get("title") or "").strip()} (#{number})'
             tied = next((self.commits[at][0] for at in reversed(found) if joined(self.commits[at][1]).strip() == title),
                         None)
-            if tied is None and self.branch is not None and str(row.get("base") or "") == self.branch:
+            if tied is not None:
+                self.exact.add(number)
+            elif self.branch is not None and str(row.get("base") or "") == self.branch:
                 tied = self.commits[found[-1]][0]
             if tied is not None:
                 self.merges[number] = tied
@@ -812,12 +818,15 @@ class Context:
             # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
             if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
-        # A reverted change marks its tied commit and every commit whose subject ends in its number: the squash may be
-        # any of them (a tie by the oldest candidate can pick one that only cites it), and marking can only clear flags.
+        # A reverted change whose commit is known (its merge commit, or the squash that repeats its title) marks only
+        # that commit: another commit that merely cites the number did its own work. Otherwise the squash may be any
+        # commit whose subject ends in the number (a tie by the oldest candidate can pick one that only cites it), so
+        # each is marked: that can only clear flags.
         for n in self.reverted_changes:
             if n in self.git.merges:
                 self.git.reverted.add(self.git.merges[n])
-            self.git.reverted.update(self.git.commits[at][0] for at in self.git.squashed.get(n, ()))
+            if n not in self.git.exact:
+                self.git.reverted.update(self.git.commits[at][0] for at in self.git.squashed.get(n, ()))
         self.git.revert_merges()
         if self.git.revert_capped:
             self.notes.append("some reverted merges were not followed: no delivered flag is raised")

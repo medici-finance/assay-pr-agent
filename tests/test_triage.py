@@ -1725,5 +1725,49 @@ class FollowUpRoundThreeTests(TriageCase):
         self.assertFalse(triage.report_issue(self.project("github"), 5, forge)["delivered"])
 
 
+
+class RevisionOneTests(TriageCase):
+    """Findings of the deployed review of #287 at a02ea8a0."""
+
+    def test_a_revert_of_a_change_tied_by_its_title_marks_only_its_squash(self):
+        commit(self.repo, "Document widget setup (#9)\n\nCloses #5")
+        squash = commit(self.repo, "Fix widget (#9)")
+        commit(self.repo, f'Revert "Fix widget (#9)" (#12)\n\nReverts org/repo#9')
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertEqual([row["reverted"] for row in report["commits"]], [False])
+        self.assertTrue(report["delivered"])
+        self.assertNotIn(squash, [row["sha"] for row in report["commits"]])
+
+    def test_a_revert_of_a_change_with_a_merge_commit_marks_only_that_commit(self):
+        commit(self.repo, "Document widget setup (#9)\n\nCloses #5")
+        commit(self.repo, merge_message("github", 9))
+        commit(self.repo, 'Revert "Merge pull request #9"\n\nReverts org/repo#9')
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")], [change(9, "Fix")]))
+        self.assertTrue(report["delivered"])
+
+    @unittest.skipUnless(os.pathsep == ":", "a file name cannot hold the path separator here")
+    def test_a_checkout_whose_name_ends_in_a_space_is_accepted(self):
+        moved = self.repo.parent / "x:y" / "repo "
+        moved.parent.mkdir()
+        self.repo.rename(moved)
+        self.repo = moved
+        commit(self.repo, "Fix\n\nCloses #5")
+        self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+    def test_path_lookups_stop_after_one_times_out(self):
+        calls = []
+
+        def exists(self, paths):
+            calls.append(tuple(paths))
+            raise triage.CallTimeout("git ls-tree timed out")
+
+        forge = FakeForge([issue(1, "One", "`src/a.py`"), issue(2, "Two", "`src/b.py`")])
+        with patch.object(triage.Git, "exists", exists):
+            sweep = triage.sweep(self.project("github"), forge)
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(all(row["incomplete"] for row in sweep["issues"]))
+
+
 if __name__ == "__main__":
     unittest.main()
