@@ -353,7 +353,7 @@ class Git:
             if project.provider == "github":
                 if found := re.match(r"Merge pull request #([1-9][0-9]{0,8}) from ", subject):
                     merged[int(found.group(1))] = sha
-                elif found := re.search(r"\(#([1-9][0-9]{0,8})\)$", subject.strip()):
+                elif found := re.search(r"\(#([1-9][0-9]{0,8})\)$", subject.strip(" \t\r")):
                     # Every candidate, newest first: the oldest is the squash a merge into the default branch made,
                     # but a commit that only cites the change can be older than the squash that came in later.
                     # Indexes into the scan, not copies of the subject: the title is compared when the tie is made.
@@ -381,8 +381,8 @@ class Git:
                 continue
             row = changes.get(number)
             title = None if row is None else f'{(row.get("title") or "").strip()} (#{number})'
-            tied = next((self.commits[at][0] for at in reversed(found) if joined(self.commits[at][1]).strip() == title),
-                        None)
+            tied = next((self.commits[at][0] for at in reversed(found)
+                         if joined(self.commits[at][1]).strip(" \t\r") == title), None)
             self.own[number] = tied or self.commits[found[-1]][0]
             if row is None or state_of(row) != "merged":
                 continue
@@ -466,14 +466,16 @@ class Git:
 
 
 def joined(first):
-    """A commit's first paragraph as Git's %s shows it: its lines joined by spaces."""
-    return " ".join(line.rstrip() for line in first.split("\n")) if "\n" in first else first.rstrip()
+    """A commit's first paragraph as Git's %s shows it: its lines joined by spaces, each without Git's trailing
+    whitespace (space, tab, carriage return; not Python's wider set)."""
+    return " ".join(line.rstrip(" \t\r") for line in first.split("\n")) if "\n" in first else first.rstrip(" \t\r")
 
 
 # A line holding only whitespace ends the first paragraph; each space is tried once after its line break: linear.
 # Git's own isspace: space, tab, line feed and carriage return (not form feed or vertical tab).
 WHITESPACE = re.compile(rb"[ \t\n\r]*")
-TRAILING_SPACE = re.compile(rb"[ \t\r]+\n")
+# A match starts only where a run of whitespace starts, so a long run inside a line is scanned once: linear.
+TRAILING_SPACE = re.compile(rb"(?<![ \t\r])[ \t\r]+\n")
 PARAGRAPH_END = re.compile(rb"\n[ \t\r]*(?:\n|\Z)")
 
 
@@ -956,8 +958,9 @@ def linked_changes(ctx, number):
         rows.append({"number": change["number"], "title": clean(change.get("title")), "relation": how,
                      "base": clean(change.get("base"), 200), "merged_at": change.get("mergedAt"),
                      "merge_commit": merge,
-                     "reverted": change["number"] in ctx.reverted_changes
-                     or ctx.git.own.get(change["number"]) in ctx.git.reverted})
+                     # Read from the commit that stands for the change (its merge commit), not from a commit that
+                     # only cites its number: that one says nothing about the change's own work.
+                     "reverted": change["number"] in ctx.reverted_changes or merge in ctx.git.reverted})
     return sorted(rows, key=lambda row: row["number"])
 
 

@@ -1817,5 +1817,29 @@ class RevisionTwoTests(TriageCase):
         self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Rework")]))["delivered"])
 
 
+    def test_removing_trailing_whitespace_is_linear_inside_a_line(self):
+        git(self.repo, "commit", "-q", "--allow-empty", "-m", "a" + " " * 200000 + "b\nFixes #5")
+        started = time.monotonic()
+        triage.Git(self.repo).load(self.project("github"))
+        self.assertLess(time.monotonic() - started, 5.0)
+
+
+    def test_a_subject_ending_in_a_non_git_space_is_no_squash_candidate(self):
+        commit(self.repo, "Fix widget (#9)\x0b\n\nCloses #5")
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base="release")]))
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+
+
+    def test_a_reverted_citing_commit_does_not_revert_a_change_merged_elsewhere(self):
+        notes = commit(self.repo, "Port the release notes (#9)")
+        commit(self.repo, f'Revert "Port the release notes (#9)"\n\nThis reverts commit {notes}.')
+        commit(self.repo, "Fix widget on main\n\nCloses #5")
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base="release")]))
+        self.assertFalse(report["linked_changes"][0]["reverted"])
+        self.assertTrue(report["delivered"])
+
+
 if __name__ == "__main__":
     unittest.main()
