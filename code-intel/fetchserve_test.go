@@ -1225,9 +1225,7 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 	f, _ := testFetcher(t, Repo{Name: repoName, Remote: "file:///nowhere.git"})
 	var retired []string
 	for _, c := range []string{"ab", "cd", "ef"} {
-		dir := filepath.Join(f.root, strings.Repeat(c, 16)+".git")
-		os.MkdirAll(filepath.Join(dir, "objects"), 0o750)
-		retired = append(retired, dir)
+		retired = append(retired, madeClone(t, filepath.Join(f.root, strings.Repeat(c, 16)+".git")))
 	}
 	f.minFree = 1 << 20
 	var calls atomic.Int32

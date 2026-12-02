@@ -156,7 +156,7 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   volume's free space cannot be read. A request does not wait for another request's reclaim:
   if it cannot tell, or another fetch is writing its pack, it keeps its clone, and is answered as a full volume, uncharged (a fetch
   that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
-  eating into the reserve (then every clone of no configured repository goes too, but no clone
+  eating into the reserve (then every marked clone of no configured repository goes too, but no clone
   in use: a repository that does not fit beside the others needs a larger volume), that
   repository's own clone is removed whole (removing needs no free space; a clone a snapshot is
   still being streamed from waits for the next request) and the head is answered as a full
@@ -202,7 +202,8 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   thousands. The last commit fetched is kept as a ref, so the next fetch receives only the
   objects that commit lacks. Each commit fetched also stays in the clone's `shallow` list, which
   every later fetch sends to the forge. A clone left by a changed remote, or by a repository
-  dropped from `repos.json`, stays until the volume reaches its reserve (above).
+  dropped from `repos.json`, stays until the volume reaches its reserve (above) if it carries
+  the service's marker; one made before this version has none and stays until removed by hand.
   Deleting a clone's directory, or the volume, resets it: the next request clones again.
 - **Large repositories.** The first fetch of a repository brings its whole tree. One of several
   GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the fetch pod
