@@ -576,11 +576,22 @@ func TestAQueryTakesAtMostHalfTheLoadedEntries(t *testing.T) {
 	if jsonString(out["incomplete"]) != `["go:a"]` {
 		t.Fatalf("%v", out)
 	}
+	// b is loaded now; a is not: a search from a may not load b beside it, but may use it.
+	query(t, api, "enclosing", `"path":"a/f.go","line":1`)
+	st, _ := store.Status(repoName, sha1)
+	api.mu.Lock()
+	api.drop(groupKey(store.HeadDir(repoName, sha1), st, "go:b"))
+	api.mu.Unlock()
 	out = query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
 	if strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
 		t.Fatalf("%v", out)
 	}
-	if got := groups(); strings.Join(got, " ") != "go:b go:a" {
+	query(t, api, "enclosing", `"path":"b/main.go","line":1`)
+	out = query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
+		t.Fatalf("loaded b not searched: %v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b go:a go:b" {
 		t.Fatalf("loads %v", got)
 	}
 }

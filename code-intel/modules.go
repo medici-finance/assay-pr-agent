@@ -395,12 +395,6 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			ids = slices.Insert(slices.Delete(ids, i, i+1), 1, target)
 		}
 	}
-	// A search takes at most half the cache's entries too, as by heap (fits). The default (128)
-	// leaves 64, the Go modules a head may have, so this binds only when it is set lower.
-	if n := a.queryEntries(); len(ids) > n {
-		unsearched = append(unsearched, ids[n:]...)
-		ids = ids[:n]
-	}
 	var locs []Location
 	truncated, known := false, false
 	// The modules searched must fit the cache together, by their estimated heap: otherwise each
@@ -411,13 +405,19 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	// once, and later ones use what it measured. The first module that would not fit ends the
 	// search: the answer has what fitted, and names the rest as not searched.
 	// A search takes at most half the cache, so it does not evict what the head's other queries
-	// (its other modules, its other languages) keep loaded.
+	// (its other modules, its other languages) keep loaded. It loads at most half the cache's
+	// entries too (queryEntries): the default (128) leaves 64, the Go modules a head may have,
+	// so that binds only when it is set lower. A module already loaded costs neither.
 	var used int64
+	loads := 1 // the home module
 	for i, id := range ids {
 		h := home
-		if id != homeID && !a.fits(dir, st, id, used) {
-			unsearched = append(unsearched, ids[i:]...)
-			break
+		if id != homeID && !a.isLoaded(dir, st, id) {
+			if loads >= a.queryEntries() || !a.fits(dir, st, id, used) {
+				unsearched = append(unsearched, ids[i:]...)
+				break
+			}
+			loads++
 		}
 		if id != homeID {
 			if h, err = a.other(ctx, dir, st, id); h == nil {

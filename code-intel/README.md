@@ -263,8 +263,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - `definition` of a symbol another module defines loads that module too: scip-go names the
   repository's own modules with the commit as their version, so a symbol reads the same in
   every module. When the two would not fit half the cache together (the same rule as a
-  `references` search, below), or half of `CODE_INTEL_MAX_LOADED` is under 2, the asking module answers
-  and the defining one is listed in `incomplete`: loading it would evict the asking module, and
+  `references` search, below), or half of `CODE_INTEL_MAX_LOADED` is under 2 and the defining
+  module is not loaded already, the asking module answers and the defining one is listed in
+  `incomplete`: loading it would evict the asking module, and
   every retry would load both again;
 - `references` searches the defining module and every module whose `go.mod` requires it, and
   merges their answers in path order. The worker records each module's path and the modules
@@ -281,11 +282,12 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
   head's other queries (a module loaded before counts at its measured estimate, one never
   loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
-  A module already loaded always fits: using it loads and evicts nothing.
+  A module already loaded always fits, by heap and by entries: using it loads and evicts
+  nothing.
   The first that would not fit ends the search, and the rest are listed in
   `incomplete`: otherwise each retry would evict what the last one loaded, and time out;
-- a query by symbol starts from the module that defines it, or else one that requires it (with
-  the others that do in `incomplete`), or else (the standard library) the first module, with
+- a query by symbol starts from the module that defines it, or else one that requires it (a
+  `definition` lists the others that do in `incomplete`; `references` searches them too), or else (the standard library) the first module, with
   the others in `incomplete`.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
