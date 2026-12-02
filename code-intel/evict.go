@@ -5,9 +5,9 @@ package main
 // candidate is checked again just before it is removed.
 //
 // A head is kept when
-//   - it is queued or running, or a queue entry names it (under any toolset);
+//   - it is queued, running or failed, or a queue entry names it (under any toolset);
 //   - it is the tip of a ref in its repository's checkout (the default branch, and pull request
-//     heads the checkout has fetched), or those refs cannot be read;
+//     heads the checkout has fetched), or those refs cannot be read or there are none;
 //   - it was used within Recent: the API marks a head when it serves a query from it or answers
 //     an index request for it, so a head a query holds was marked moments before;
 //   - its status cannot be read, or its repository is no longer configured.
@@ -64,17 +64,23 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 	return os.Chtimes(path, t, t)
 }
 
-// RefTips lists the commits the checkout's refs and HEAD point at, tags peeled.
+// RefTips lists the commits the checkout's refs and HEAD point at, tags peeled. A checkout with no
+// ref at all is an error: its default branch is unknown, not absent.
 func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
+	// Git must not find a repository above the checkout and read that one's refs.
+	env := append(gitEnv(home), "GIT_CEILING_DIRECTORIES="+filepath.Dir(filepath.Clean(checkout)))
 	tips := map[string]bool{}
 	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "for-each-ref",
 		"--format=%(objectname) %(*objectname)")
-	cmd.Env = gitEnv(home)
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
+	}
+	if len(bytes.TrimSpace(out)) == 0 {
+		return nil, errors.New("the checkout has no refs")
 	}
 	for _, field := range strings.Fields(string(out)) {
 		tips[field] = true
@@ -82,7 +88,7 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 	// A detached HEAD is on no ref; an unborn one names nothing.
 	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "rev-parse", "-q", "--verify",
 		"HEAD^{commit}")
-	cmd.Env = gitEnv(home)
+	cmd.Env = env
 	if out, err := cmd.Output(); err == nil {
 		tips[string(bytes.TrimSpace(out))] = true
 	} else if ctx.Err() != nil {
@@ -101,7 +107,11 @@ type evictable struct {
 // errOverBudget reports a pass that kept more than the budget: every head left was protected.
 var errOverBudget = errors.New("the index tree is over its budget; every head left is kept")
 
-func busy(st Status) bool { return st.State == StateQueued || st.State == StateRunning }
+// busy covers a failed head too: its status holds the attempt count that stops a commit which kills
+// the worker from being run again, and it is only a small file.
+func busy(st Status) bool {
+	return st.State == StateQueued || st.State == StateRunning || st.State == StateFailed
+}
 
 // queuedHead reports whether a queue entry, under any toolset, names the head. An unreadable queue
 // counts as naming it.
@@ -134,6 +144,23 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	byID := map[string]Repo{}
 	for _, r := range repos {
 		byID[repoID(r.Name)] = r
+	}
+	// The queue is read once for the scan; each candidate reads it again before it is removed.
+	queued := map[string]bool{}
+	if entries, err := os.ReadDir(filepath.Join(s.root, "queue")); err == nil {
+		for _, e := range entries {
+			queued[e.Name()] = true
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, err
+	}
+	inQueue := func(repoKey, sha string) bool {
+		for name := range queued {
+			if strings.HasPrefix(name, repoKey+"-"+sha+"-") {
+				return true
+			}
+		}
+		return false
 	}
 	root := filepath.Join(s.root, "indexes")
 	repoDirs, err := os.ReadDir(root)
@@ -168,12 +195,16 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 				var sizeErr error
 				if p.MaxBytes > 0 {
 					h.size, sizeErr = treeSize(ctx, h.dir)
-					total += h.size
 				}
 				st, use, statusErr := lastUse(h.dir)
 				h.lastUse = use
-				h.kept = !known || sizeErr != nil || statusErr != nil || !fullSHA.MatchString(sd.Name()) || busy(st) ||
-					now.Sub(use) < p.Recent || s.queuedHead(rd.Name(), sd.Name())
+				// Only heads this pass could ever remove count toward the budget: a head it can never
+				// judge (another repository's, an unreadable one) must not push out the rest.
+				judged := known && sizeErr == nil && statusErr == nil && fullSHA.MatchString(sd.Name())
+				if judged {
+					total += h.size
+				}
+				h.kept = !judged || busy(st) || now.Sub(use) < p.Recent || inQueue(rd.Name(), sd.Name())
 				heads = append(heads, h)
 			}
 		}
@@ -198,27 +229,33 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		return err == nil && !busy(st) && now.Sub(use) >= p.Recent && !s.queuedHead(h.repoKey, h.sha)
 	}
 	var evicted []string
+	var failures []error
 	remove := func(h *evictable) {
 		if !idle(h) {
 			h.kept = true
 			return
 		}
+		h.kept = true // tried once, whatever happens
 		if err := os.MkdirAll(trash, 0o750); err != nil {
+			failures = append(failures, err)
 			return
 		}
 		out, err := os.MkdirTemp(trash, "head-")
 		if err != nil {
+			failures = append(failures, err)
 			return
 		}
 		if err := os.Rename(h.dir, filepath.Join(out, "head")); err != nil {
 			os.Remove(out)
+			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return
 		}
-		os.RemoveAll(out)
+		if err := os.RemoveAll(out); err != nil {
+			failures = append(failures, err) // out of the tree already; the next pass finishes it
+		}
 		os.Remove(filepath.Dir(h.dir))               // the commit's directory, once empty
 		os.Remove(filepath.Dir(filepath.Dir(h.dir))) // the repository's, once empty
 		total -= h.size
-		h.kept = true
 		evicted = append(evicted, h.name)
 	}
 	if p.MaxAge > 0 {
@@ -244,9 +281,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	os.Remove(trash)
 	if p.MaxBytes > 0 && total > p.MaxBytes && ctx.Err() == nil {
-		return evicted, fmt.Errorf("%w (%d bytes over %d)", errOverBudget, total-p.MaxBytes, p.MaxBytes)
+		failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", errOverBudget, total-p.MaxBytes, p.MaxBytes))
 	}
-	return evicted, ctx.Err()
+	return evicted, errors.Join(append(failures, ctx.Err())...)
 }
 
 // treeSize adds up the regular files under dir.

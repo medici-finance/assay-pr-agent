@@ -79,14 +79,17 @@ func (a *API) markUsed(repo, sha string) {
 		a.usedMu.Unlock()
 		return
 	}
+	a.usedMu.Unlock()
+	if err := a.store.MarkUsed(repo, sha, now); err != nil {
+		a.logf("marking %s@%s used: %v", repo, sha, err) // not remembered: the next use tries again
+		return
+	}
+	a.usedMu.Lock()
 	if len(a.used) >= 4096 {
 		a.used = map[string]time.Time{}
 	}
 	a.used[key] = now
 	a.usedMu.Unlock()
-	if err := a.store.MarkUsed(repo, sha, now); err != nil {
-		a.logf("marking %s@%s used: %v", repo, sha, err)
-	}
 }
 
 type failure struct {

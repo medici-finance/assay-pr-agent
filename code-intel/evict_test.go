@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -167,8 +168,23 @@ func TestRefTipsReadTheCheckout(t *testing.T) {
 	if !tips[sha] {
 		t.Fatalf("%s not among %v", sha, tips)
 	}
-	if _, err := RefTips(context.Background(), t.TempDir(), t.TempDir()); err == nil {
-		t.Fatal("a directory that is no repository reads as having no refs")
+	if _, err := RefTips(context.Background(), filepath.Join(t.TempDir(), "missing"), t.TempDir()); err == nil {
+		t.Fatal("a missing checkout reads as having no refs")
+	}
+	// A repository with no ref at all is not known to have no default branch: it is unreadable.
+	empty := t.TempDir()
+	cmd := exec.Command("git", "init", "-q", empty)
+	cmd.Env = gitEnv(t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if _, err := RefTips(context.Background(), empty, t.TempDir()); err == nil {
+		t.Fatal("a checkout with no refs reads as having no tips")
+	}
+	// Git does not look above the checkout for a repository.
+	inner := filepath.Join(repo, "pkg")
+	if _, err := RefTips(context.Background(), inner, t.TempDir()); err == nil {
+		t.Fatal("a directory inside another repository reads that repository's refs")
 	}
 }
 
@@ -318,5 +334,63 @@ func TestABusyWorkerStillEvictsBetweenRequests(t *testing.T) {
 	<-done
 	if exists(old) || !waiting.Load() {
 		t.Fatalf("evicted=%v while the request waited=%v", !exists(old), waiting.Load())
+	}
+}
+
+func TestFailedHeadsKeepTheirAttempts(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	failed := head(t, store, sha1, StateFailed, 10, now.Add(-60*24*time.Hour))
+	policy := testPolicy
+	policy.MaxBytes = 1
+	store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(failed) {
+		t.Fatal("a failed head, and with it its attempt count, was evicted")
+	}
+}
+
+func TestOnlyRemovableHeadsCountTowardTheBudget(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	long := now.Add(-3 * 24 * time.Hour)
+	// A repository no longer configured holds more than the budget; it can never be removed here.
+	gone := filepath.Join(store.root, "indexes", repoID("github.com/o/gone"), sha3, store.toolset.ID())
+	os.MkdirAll(gone, 0o750)
+	os.WriteFile(filepath.Join(gone, "python.scip"), make([]byte, 5000), 0o640)
+	os.WriteFile(filepath.Join(gone, "status.json"), []byte(`{"state":"ready"}`), 0o640)
+	mine := head(t, store, sha1, StateReady, 100, long)
+	policy := testPolicy
+	policy.MaxBytes = 1000
+	if _, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(mine) {
+		t.Fatal("a configured head was evicted to make room for one that can never be removed")
+	}
+}
+
+func TestFailedRemovalsAreReported(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	parent := filepath.Dir(old)
+	os.Chmod(parent, 0o500) // the head cannot be renamed out of its commit directory
+	defer os.Chmod(parent, 0o750)
+	evicted, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if err == nil || len(evicted) != 0 || !exists(old) {
+		t.Fatalf("evicted=%v err=%v", evicted, err)
+	}
+}
+
+func TestAFailedUseMarkIsTriedAgain(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store)
+	dir := store.HeadDir(repoName, sha1)
+	os.Chmod(dir, 0o500)
+	api.markUsed(repoName, sha1)
+	os.Chmod(dir, 0o750)
+	api.markUsed(repoName, sha1)
+	if !exists(filepath.Join(dir, "used")) {
+		t.Fatal("a mark that failed was remembered as made and not tried again")
 	}
 }

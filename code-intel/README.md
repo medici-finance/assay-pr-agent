@@ -126,18 +126,22 @@ For each request the worker:
 
 Between requests, at most once an hour (so under steady load too), the worker removes old
 heads from the index volume.
-A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the index tree
-holds more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently used
-heads are removed. Setting either to 0 turns that rule off. A head's last use is its latest
+A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the heads the worker
+can judge hold more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently
+used heads are removed. Setting either to 0 turns that rule off. The budget is checked once an
+hour, not before each request, so a burst of indexing can take the volume past it until the next
+pass. Heads of a repository no longer configured are not counted: remove them by hand. A head's last use is its latest
 index or status write, or the last time the api container served a query from it or answered
 an index request for it. The api marks a head each time, at most once a minute.
 
 Eviction fails closed. These heads are always kept:
 
 - a head that is queued or running, or that a queue entry names;
+- a failed head: its status holds the attempt count that stops a commit which kills the worker
+  from being run again;
 - the tip of any ref in its repository's checkout: the default branch, and the pull request
-  heads the checkout has fetched. If the refs cannot be read, every head of that repository
-  is kept;
+  heads the checkout has fetched. If the refs cannot be read, or the checkout has none, every
+  head of that repository is kept;
 - a head used in the last hour. A query marks its head before loading it, so the worker never
   removes a head a query holds;
 - a head whose status cannot be read, or whose repository is no longer configured.
@@ -147,7 +151,8 @@ it again (`POST /v1/index`) keeps it. Each head is checked again just before it 
 renamed out of the index tree in one step and deleted. A query that races the removal answers
 `not_indexed`, never a wrong result. A removed head answers `not_indexed` from then on, even if
 the api still holds it in memory, until a new index request indexes it again. When protected
-heads alone exceed the budget, nothing more is removed and the worker logs it.
+heads alone exceed the budget, nothing more is removed and the worker logs it, as it logs a head
+it failed to remove.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
