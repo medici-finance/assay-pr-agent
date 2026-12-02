@@ -360,6 +360,9 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertIn(f"`kubectl get validatingadmissionpolicybinding {bindings}`", flat_pinning)
         # A refusal names the username the control plane used.
         self.assertIn("(this request came from <name>)", flat_pinning)
+        # ... and when such a name may go into the file: a controller's, from its own refusal.
+        self.assertIn("A name may go into the file only from two events", flat_pinning)
+        self.assertIn("A token refusal of a kubelet cannot be fixed by a name", flat_pinning)
         # Removing the service removes the nightly warming run too: without the account it gets no pod.
         removal = flat_pinning[flat_pinning.index("To remove the service"):]
         self.assertIn(f"`kubectl -n {NAMESPACE} delete -f k8s/code-intel/warm.yaml --ignore-not-found`", removal)

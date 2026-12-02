@@ -345,16 +345,17 @@ To take the patch off again:
 kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client-remove.yaml
 ```
 
-It puts the reviewer back on the namespace's default account, as `pr-agent.yaml` ships it. If the
-reviewer ran as an account of its own before the client patch, copy the file and write that
-account's name in place of both `null`s, and patch with the copy: one request then takes the
-patch off and sets your account back.
-
 Applying `pr-agent.yaml` again does not do that: the account stays. If the cluster is reconciled
 from Git, list `reviewer-client.yaml` as a patch there instead of running `kubectl patch`. To take
 it off, drop that entry and, once that is reconciled, run the `kubectl patch` with
 `reviewer-client-remove.yaml` above once: dropping the entry alone leaves the account on, and so
 does listing `reviewer-client-remove.yaml` in its place.
+
+The removal patch puts the reviewer back on the namespace's default account, as `pr-agent.yaml`
+ships it. If the reviewer ran as an account of its own before the client patch, copy the file and
+write that account's name in place of both `null`s, and patch with the copy: one request then
+takes the patch off and sets your account back. Reconciled from Git, set your account in the
+Deployment there once the patch entry is dropped.
 
 **Pinning the account (opt-in).** `k8s/code-intel/opt-in/admission.yaml` lets only the pods of
 the `pr-agent` Deployment run as the `pr-agent` ServiceAccount, only that Deployment's ReplicaSets
@@ -417,13 +418,15 @@ is stopped first, which can take its 30-second grace period, and nothing is admi
 before it is gone. If a policy then refuses the new one, the reviewer has no running pod until
 you act: do not wait for the timeout, the last line shows the refusal as soon as the old pod has
 gone, as an event that names a `pr-agent-serviceaccount-` policy and ends with
-`(this request came from <name>)`. Write that name into the file before you try again only when
-the event is about the reviewer's own new ReplicaSet or pod and the name is one of the control
-plane's controllers (`system:serviceaccount:kube-system:...` or a controller manager's): a name
-from any other event, a person or a node, would let that identity past the policies. A kubelet's
-name is per node (`system:node:<node>`), so a token refusal naming one says that the kubelets do
-not act under the `system:node:` form at all, which the file cannot be told; leave the policies
-off. Events are listed by their last time, oldest first, so look at the last ones: an event from
+`(this request came from <name>)`. A name may go into the file only from two events: a
+`FailedCreate` on the reviewer's newest ReplicaSet, for the pod the ReplicaSet controller was
+refused (the name goes into the pods list), and a `FailedCreate` on the `pr-agent` Deployment,
+for the ReplicaSet the Deployment controller was refused (the name goes into the replicasets
+list). And only when the name is that controller's: its own account in `kube-system` or the
+controller manager's. A name from any other event, of a person, an add-on or a node, would let
+that identity past the policies. A token refusal of a kubelet cannot be fixed by a name: the
+rule asks for a `system:node:` user in the group `system:nodes`, and a kubelet refused under
+such a name lacks the group or asked for something other than a pod; leave the policies off. Events are listed by their last time, oldest first, so look at the last ones: an event from
 an earlier try can still be listed, and an event without that time sorts to the top. Anyone who
 may read events in `pr-agent` sees these names. To back out:
 
@@ -453,7 +456,9 @@ gone instead, with `kubectl get validatingadmissionpolicybinding
 pr-agent-serviceaccount-pods pr-agent-serviceaccount-replicasets pr-agent-serviceaccount-tokens`,
 which then answers `NotFound` for all three; wait half a minute more, which is usually enough for
 every API server to drop them but not guaranteed, and restart. If the restart is refused all the
-same, restart again a little later. When you apply without token rights, the bindings listed say
+same, restart again a little later. If you may not read the bindings either (they are
+cluster-wide), ask whoever deleted them to confirm, or wait a minute and restart, and again if
+it is refused. When you apply without token rights, the bindings listed say
 only that the objects exist, not that the API servers enforce them: you have no check of your
 own that they refuse, so ask someone who may create tokens to run the second line for you, or
 accept that a watched rollout made too early can pass without being judged.
