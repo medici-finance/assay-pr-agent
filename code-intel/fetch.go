@@ -51,10 +51,11 @@ func validRemote(s string) error {
 	return nil
 }
 
-// ClonePath is where the clone of a repository lives under root. The name is hashed, so no
-// repository name can reach outside root or another repository's clone.
-func ClonePath(root, name string) string {
-	sum := sha256.Sum256([]byte(name))
+// ClonePath is where the clone of a repository lives under root. The name and the remote are
+// hashed together, so no repository name can reach outside root or another repository's clone,
+// and a name pointed at another remote gets a new clone rather than the old remote's commits.
+func ClonePath(root string, repo Repo) string {
+	sum := sha256.Sum256([]byte(repo.Name + "\x00" + repo.Remote))
 	return filepath.Join(root, hex.EncodeToString(sum[:16])+".git")
 }
 
@@ -112,7 +113,7 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	defer func() { <-lock }()
 	ctx, cancel := context.WithTimeout(ctx, f.timeout)
 	defer cancel()
-	dir := ClonePath(f.root, repo.Name)
+	dir := ClonePath(f.root, repo)
 	if err := f.initClone(ctx, dir); err != nil {
 		return err
 	}
@@ -153,6 +154,12 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	}()
 	if err := f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...); err != nil {
 		clearLeftovers(dir)
+		// Killed or failed after index-pack had moved the pack into place (a ref lock, the
+		// free-space watcher racing the end): the commit is there whole, since index-pack
+		// writes a pack only once it is complete.
+		if hasCommit(ctx, dir, sha, f.home) {
+			return nil
+		}
 		if errors.Is(context.Cause(fctx), full) {
 			return full
 		}
@@ -209,7 +216,9 @@ func (f *Fetcher) credential(name string) (string, error) {
 // options in any case. The commit is kept as refs/code-intel/last, so the next fetch offers it
 // to the forge and receives only what that commit lacks, not a whole tree again.
 func fetchArgs(remote, sha string) []string {
-	return []string{"fetch", "--quiet", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
+	// --progress: the forge sends progress while it counts objects, so a slow start is not
+	// taken for a stalled transfer by http.lowSpeedTime. It goes to the log, truncated.
+	return []string{"fetch", "--progress", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head",
 		"--depth=1", "--", remote, "+" + sha + ":refs/code-intel/last"}
 }
 
@@ -297,10 +306,12 @@ func (f *Fetcher) git(ctx context.Context, dir, remote string, extra []string, a
 	return nil
 }
 
-// clearLeftovers removes the lock and partial pack a killed fetch leaves in a clone. Call it only
+// clearLeftovers removes the locks and partial pack a killed fetch leaves in a clone. Call it only
 // while holding the repository's lock.
 func clearLeftovers(dir string) {
-	os.Remove(filepath.Join(dir, "shallow.lock"))
+	for _, lock := range []string{"shallow.lock", "packed-refs.lock", "refs/code-intel/last.lock"} {
+		os.Remove(filepath.Join(dir, filepath.FromSlash(lock)))
+	}
 	if tmp, err := filepath.Glob(filepath.Join(dir, "objects", "pack", "tmp_*")); err == nil {
 		for _, p := range tmp {
 			os.Remove(p)
@@ -353,7 +364,7 @@ func (f *Fetcher) Serve(ctx context.Context, l net.Listener, repos Repos) error 
 			}
 			// Out of file descriptors, say: keep serving rather than kill the fetches running.
 			f.logf("accept: %v", err)
-			time.Sleep(100 * time.Millisecond)
+			time.Sleep(time.Second)
 			continue
 		}
 		select {

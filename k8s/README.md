@@ -238,9 +238,10 @@ kubectl -n pr-agent rollout status deploy/code-intel
   reviews; the address is cluster-specific and the file ships a documentation address
   (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a
   `CiliumNetworkPolicy` with `toEntities: [kube-apiserver]` says the same without an address.
-  Egress also to DNS and to public addresses on 443, for the `fetch` container to reach the
-  forge (private ranges excluded, as in `pr-agent-egress`); narrow it to your forge if your CNI
-  can. `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`.
+  Egress also to DNS (port 53 to any address, private ones included, as in `pr-agent-egress`)
+  and to public addresses on 443 (private ranges excluded), for the `fetch` container to reach
+  the forge; narrow both if your CNI can. The rules apply to the whole pod, the worker's
+  indexers included. `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`.
 - **Volumes.** code-intel keeps its own clones and does not mount the reviewer's
   `pr-agent-repos` volume, so it runs on any node and under a storage driver that allows one
   mount per volume. The `fetch` container clones and fetches into the `code-intel-clones`

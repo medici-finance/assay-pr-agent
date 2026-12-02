@@ -70,7 +70,7 @@ func TestFetchClonesTheCommitByIDAndSnapshotsFromIt(t *testing.T) {
 			t.Fatalf("%s: %v", sha, err)
 		}
 	}
-	clone := ClonePath(f.root, repoName)
+	clone := ClonePath(f.root, repo)
 	if partialClone(context.Background(), clone, t.TempDir()) {
 		t.Fatal("the clone is partial: the snapshot would refuse it")
 	}
@@ -92,13 +92,14 @@ func TestFetchClonesTheCommitByIDAndSnapshotsFromIt(t *testing.T) {
 	// In a clone that holds main only, a stale shallow.lock does not block fetching the pull
 	// request head.
 	f2, _ := testFetcher(t, repo)
-	clone2 := ClonePath(f2.root, repoName)
+	clone2 := ClonePath(f2.root, repo)
 	if err := f2.Ensure(context.Background(), repo, mainSHA); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(filepath.Join(clone2, "shallow.lock"), nil, 0o640)
+	os.WriteFile(filepath.Join(clone2, "refs", "code-intel", "last.lock"), nil, 0o640)
 	if err := f2.Ensure(context.Background(), repo, prSHA); err != nil {
-		t.Fatalf("a stale shallow.lock blocked the fetch: %v", err)
+		t.Fatalf("a stale lock blocked the fetch: %v", err)
 	}
 	// A commit already in the clone is not fetched again: with the remote gone it still answers.
 	os.RemoveAll(bare)
@@ -235,7 +236,7 @@ func TestFetchCredentialGoesInAHeaderOnly(t *testing.T) {
 			t.Fatalf("the token is in an argument: %q", a)
 		}
 	}
-	b, _ := os.ReadFile(filepath.Join(ClonePath(f.root, repoName), "config"))
+	b, _ := os.ReadFile(filepath.Join(ClonePath(f.root, private), "config"))
 	if strings.Contains(string(b), token) || strings.Contains(string(b), base64.StdEncoding.EncodeToString([]byte("oauth2:"+token))) {
 		t.Fatal("the token is in the clone's configuration")
 	}
@@ -293,11 +294,26 @@ func TestClonePathStaysUnderRoot(t *testing.T) {
 	root := "/clones"
 	seen := map[string]bool{}
 	for _, name := range []string{"github.com/o/r", "../../etc", "/abs", "a/../../b", "github.com/o/R"} {
-		p := ClonePath(root, name)
+		p := ClonePath(root, Repo{Name: name, Remote: "https://h/o/r"})
 		if filepath.Dir(p) != root || seen[p] {
 			t.Fatalf("%q -> %q", name, p)
 		}
 		seen[p] = true
+	}
+}
+
+func TestCloneFollowsTheRemote(t *testing.T) {
+	bare, _, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	if err := f.Ensure(context.Background(), repo, prSHA); err != nil {
+		t.Fatal(err)
+	}
+	// The name now points at another remote, which lacks the commit: the old clone's copy of it
+	// is not served under the name.
+	moved := Repo{Name: repoName, Remote: "file://" + filepath.Join(t.TempDir(), "other.git")}
+	if err := f.Ensure(context.Background(), moved, prSHA); err == nil {
+		t.Fatal("a commit of the old remote was served after the name moved")
 	}
 }
 
@@ -424,7 +440,7 @@ func TestWorkerIndexesFromItsOwnClone(t *testing.T) {
 	w.fetch = func(context.Context, string, string) error { return errors.New("forge unreachable") }
 	other := strings.Repeat("3", 40)
 	st = w.Index(context.Background(), Request{Repo: repoName, SHA: other})
-	if st.State != StateFailed || !strings.HasPrefix(st.Error, "fetch: ") || len(st.Indexers) != 0 {
+	if st.State != StateFailed || !strings.HasPrefix(st.Error, "fetch: ") || len(st.Indexers) != 0 || st.Attempts != 0 {
 		t.Fatalf("%+v", st)
 	}
 	w.fetch = nil

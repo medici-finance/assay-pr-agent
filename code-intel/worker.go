@@ -78,6 +78,9 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	}
 	checkout, err := w.checkout(ctx, repo, req.SHA)
 	if err != nil {
+		// A forge outage or a restarting fetch container is not the commit's fault: it does not
+		// use up one of the head's attempts.
+		st.Attempts--
 		return fail(fmt.Errorf("fetch: %w", err))
 	}
 	snap, err := TakeSnapshot(ctx, checkout, req.SHA, src, job, w.snapshot)
@@ -176,7 +179,7 @@ func (w *Worker) checkout(ctx context.Context, repo Repo, sha string) (string, e
 	if err := w.fetch(ctx, repo.Name, sha); err != nil {
 		return "", err
 	}
-	return ClonePath(w.clones, repo.Name), nil
+	return ClonePath(w.clones, repo), nil
 }
 
 func suffix(s string) string {

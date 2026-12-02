@@ -120,7 +120,8 @@ branch or a pull request head.
   its own per-commit deadline; the fetch stops when the worker hangs up. The worker indexes one
   head at a time, so a slow fetch holds up the queue for that long.
 - **Fails closed.** A fetch that fails or times out, or a remote that does not send the commit,
-  fails the head (`fetch: ...` in its status; queries answer `not_indexed`). Every pack goes
+  fails the head (`fetch: ...` in its status; queries answer `not_indexed`), without using up
+  one of its attempts: a forge outage is not the commit's fault. Every pack goes
   through `index-pack`, which moves it into place whole, so a killed fetch never leaves a commit
   without its tree. Nothing falls back
   to another copy of the repository. A failed head is retried as any other.
@@ -137,7 +138,11 @@ branch or a pull request head.
 - **Space.** Clones are never garbage-collected or repacked (the worker reads a clone while the
   next fetch writes it), so the volume grows with the commits fetched, and each fetch adds a
   pack, which slows object lookups once there are thousands. The last commit fetched is kept as a
-  ref, so the next fetch receives only the objects that commit lacks. Deleting a clone's directory, or the volume, resets it: the
+  ref, so the next fetch receives only the objects that commit lacks. Each commit fetched also stays
+  in the clone's `shallow` list, which every later fetch sends to the forge.
+- **Large repositories.** The first fetch of a repository brings its whole tree. One of several
+  GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the `fetch`
+  container than the shipped 600 s and 1Gi; a killed first fetch starts again from nothing. Deleting a clone's directory, or the volume, resets it: the
   next request clones again.
 - **Startup.** The worker waits up to a minute for the socket, so a head taken while `fetch` is
   starting or restarting does not fail for that alone.
