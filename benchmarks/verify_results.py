@@ -19,8 +19,8 @@ def total(records, field):
 
 
 def verify_partial(records, field, expected):
-    """Check a judge token column. A blank cell is an assignment with an unmetered judge call:
-    the summary still counts that assignment's metered calls, so the known cells give a lower bound."""
+    """Check a token column. A blank cell is an assignment with an unmetered call: the summary
+    still counts every metered call, so the known cells give a lower bound."""
     cells = [row[field] for row in records]
     known = sum(int(cell) for cell in cells if cell)
     if expected is None:
@@ -92,8 +92,9 @@ def security():
                          ("target_match_f1", 2 * hits / (findings + len(positives)))):
         verify(value, summary[field], field)
         verify(value, float(ledger[field]), field)
-    for key in ("calls", "input_tokens", "cached_input_tokens", "output_tokens"):
-        verify(total(records, key), summary["reviewer"][key], key)
+    verify(total(records, "calls"), summary["reviewer"]["calls"], "calls")
+    for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
+        verify_partial(records, key, summary["reviewer"][key])
     verify(total(records, "judge_calls"), summary["judge"]["calls"], "judge_calls")
     for col, key in (("judge_input", "input_tokens"), ("judge_output", "output_tokens")):
         verify_partial(records, col, summary["judge"][key])

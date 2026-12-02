@@ -113,6 +113,9 @@ def main(login_dir):
 
 def interrupted(signum, _frame):
     # Exit through the finally blocks, so a judge CLI in its own group is stopped on hangup too.
+    # Later signals are ignored so they cannot cut that cleanup short.
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT):
+        signal.signal(sig, signal.SIG_IGN)
     raise SystemExit(128 + signum)
 
 

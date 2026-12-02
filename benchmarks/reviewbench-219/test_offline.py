@@ -252,6 +252,27 @@ time.sleep(60)
                 with self.assertRaises(ValueError):
                     verify_results.security()
 
+    def test_unreported_reviewer_token_field_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = "security-pr/runs/2026-12-01-basic-sol62"
+            shutil.copytree(verify_results.ROOT / directory, root / directory)
+            cases = root / directory / "assignments.csv"
+            with cases.open() as stream:
+                rows = list(csv.DictReader(stream))
+            for row in rows:
+                row["cached_input_tokens"] = ""
+            with cases.open("w") as stream:
+                writer = csv.DictWriter(stream, fieldnames=rows[0])
+                writer.writeheader()
+                writer.writerows(rows)
+            summary = root / directory / "summary.json"
+            body = json.loads(summary.read_bytes())
+            body["reviewer"]["cached_input_tokens"] = None
+            summary.write_text(json.dumps(body))
+            with patch.object(verify_results, "ROOT", root):
+                verify_results.security()
+
     def test_missing_published_token_field(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
