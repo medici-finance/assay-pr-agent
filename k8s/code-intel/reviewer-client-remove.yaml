@@ -5,7 +5,7 @@
 #
 #   kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client-remove.yaml
 #
-# It puts the reviewer on the namespace's default account, as ../../pr-agent.yaml ships it. If the
+# It puts the reviewer on the namespace's default account, as ../pr-agent.yaml ships it. If the
 # reviewer ran as an account of its own before the client patch, copy this file and write that
 # account's name in place of both nulls, so that one request takes the patch off and sets the
 # account back.

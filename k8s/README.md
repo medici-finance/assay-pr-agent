@@ -388,7 +388,7 @@ act under another name, the reviewer's new pod never gets its token and does not
 running pod's token is not renewed either: its code-intel calls start failing within the hour. Neither
 check is proof. Apply `reviewer-client.yaml` (above) first, so that the restart below is a
 rollout the policies judge, and if you applied `warm.yaml`, delete it
-(`kubectl delete -f k8s/code-intel/warm.yaml`): its pods would be refused. The reviewer's next rollout is,
+(`kubectl -n pr-agent delete -f k8s/code-intel/warm.yaml`): its pods would be refused. The reviewer's next rollout is,
 so make it under watch:
 
 ```sh
@@ -417,9 +417,15 @@ is stopped first, which can take its 30-second grace period, and nothing is admi
 before it is gone. If a policy then refuses the new one, the reviewer has no running pod until
 you act: do not wait for the timeout, the last line shows the refusal as soon as the old pod has
 gone, as an event that names a `pr-agent-serviceaccount-` policy and ends with
-`(this request came from <name>)`: the username the control plane used, to write into the file
-before you try again. Events are listed oldest first, so look at the last ones: an event from an
-earlier try can still be listed. To back out:
+`(this request came from <name>)`. Write that name into the file before you try again only when
+the event is about the reviewer's own new ReplicaSet or pod and the name is one of the control
+plane's controllers (`system:serviceaccount:kube-system:...` or a controller manager's): a name
+from any other event, a person or a node, would let that identity past the policies. A kubelet's
+name is per node (`system:node:<node>`), so a token refusal naming one says that the kubelets do
+not act under the `system:node:` form at all, which the file cannot be told; leave the policies
+off. Events are listed by their last time, oldest first, so look at the last ones: an event from
+an earlier try can still be listed, and an event without that time sorts to the top. Anyone who
+may read events in `pr-agent` sees these names. To back out:
 
 ```sh
 kubectl delete -f k8s/code-intel/opt-in/admission.yaml
@@ -442,11 +448,15 @@ pod until something changes the Deployment. When the reviewer is running (you ar
 another reason), stop after the second line: there is nothing to restart.
 
 If you may not create tokens in `pr-agent`, the second line fails with a 403 from RBAC, with or
-without the policies, so it can tell you nothing: do not wait on it. Check that the policy is gone
-instead, with `kubectl get validatingadmissionpolicybinding pr-agent-serviceaccount-tokens`,
-which then answers `NotFound`; wait half a minute more for every API server to drop it, and
-restart. When you apply, the same holds: the binding listed and half a minute's wait stand in for
-the refusal, and the watched rollout remains the test.
+without the policies, so it can tell you nothing: do not wait on it. Check that the bindings are
+gone instead, with `kubectl get validatingadmissionpolicybinding
+pr-agent-serviceaccount-pods pr-agent-serviceaccount-replicasets pr-agent-serviceaccount-tokens`,
+which then answers `NotFound` for all three; wait half a minute more, which is usually enough for
+every API server to drop them but not guaranteed, and restart. If the restart is refused all the
+same, restart again a little later. When you apply without token rights, the bindings listed say
+only that the objects exist, not that the API servers enforce them: you have no check of your
+own that they refuse, so ask someone who may create tokens to run the second line for you, or
+accept that a watched rollout made too early can pass without being judged.
 
 Whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or
 exec into or debug its pods, is not stopped by the policies, and a ReplicaSet, a pod or a token
@@ -461,7 +471,7 @@ and be sent the reviewer's requests, token included: the token crosses the pod n
 HTTP (code-intel/README.md, known gaps).
 
 To remove the service, take the client patch off the reviewer first (without the account its
-next pod would not start), and `kubectl delete -f k8s/code-intel/warm.yaml --ignore-not-found`
+next pod would not start), and `kubectl -n pr-agent delete -f k8s/code-intel/warm.yaml --ignore-not-found`
 if you applied the warming CronJob (without the account its pods would not start either), then `kubectl delete -k k8s/code-intel`, which also deletes the index
 and clones volumes, then the Secrets you created by hand
 (`kubectl -n pr-agent delete secret code-intel-fetch-auth code-intel-fetch-credentials

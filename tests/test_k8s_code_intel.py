@@ -352,12 +352,17 @@ class CodeIntelManifestTests(unittest.TestCase):
         # An operator who may not create tokens still has a way to know the policies are gone, and
         # its restart does not wait on a check that cannot succeed.
         self.assertIn("If you may not create tokens in `pr-agent`", flat_pinning)
-        self.assertIn(f"`kubectl get validatingadmissionpolicybinding {CALLER}-serviceaccount-tokens`", flat_pinning)
+        # Every binding the file declares, by the name it declares: a name the file does not use
+        # would answer NotFound with the policies still in force.
+        bindings = " ".join(sorted(d["metadata"]["name"] for d in yaml.safe_load_all(ADMISSION.read_text())
+                                   if d and d["kind"] == BINDING))
+        self.assertEqual(bindings.count(" "), 2)
+        self.assertIn(f"`kubectl get validatingadmissionpolicybinding {bindings}`", flat_pinning)
         # A refusal names the username the control plane used.
         self.assertIn("(this request came from <name>)", flat_pinning)
         # Removing the service removes the nightly warming run too: without the account it gets no pod.
         removal = flat_pinning[flat_pinning.index("To remove the service"):]
-        self.assertIn("`kubectl delete -f k8s/code-intel/warm.yaml --ignore-not-found`", removal)
+        self.assertIn(f"`kubectl -n {NAMESPACE} delete -f k8s/code-intel/warm.yaml --ignore-not-found`", removal)
         # Applying, too, waits for the token to be refused before the restart is the test.
         self.assertIn("repeat the second line until it is refused, and only then restart", " ".join(pinning.split()))
         self.assertIn("Only a refusal that names `pr-agent-serviceaccount-tokens` counts", " ".join(pinning.split()))
