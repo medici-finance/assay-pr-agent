@@ -39,7 +39,7 @@ class SampleTests(unittest.TestCase):
 
 
 class SuiteAuditTests(unittest.TestCase):
-    def audit(self, *flags, tests=TESTS, expect=0):
+    def audit(self, *flags, tests=TESTS, expect=0, hashseed=None):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "src").mkdir()
@@ -53,7 +53,8 @@ class SuiteAuditTests(unittest.TestCase):
                                  # The sample's source first, in front of whatever path this run has, which may be
                                  # how coverage was supplied.
                                  env={"PATH": "/usr/bin:/bin", "PYTHONPATH": os.pathsep.join(
-                                     [str(root / "src")] + [p for p in [os.environ.get("PYTHONPATH")] if p])})
+                                     [str(root / "src")] + [p for p in [os.environ.get("PYTHONPATH")] if p]),
+                                      **({"PYTHONHASHSEED": str(hashseed)} if hashseed is not None else {})})
             self.assertEqual(run.returncode, expect, run.stdout + run.stderr)
             return json.loads(out.read_text()), run.stdout
 
@@ -104,6 +105,36 @@ class SuiteAuditTests(unittest.TestCase):
                            "within": ["test_sample.SampleTests.test_both_branches"]}])
         self.assertEqual(coverage["equal_coverage"],
                          [["test_sample.SampleTests.test_positive", "test_sample.SampleTests.test_positive_again"]])
+
+    @unittest.skipUnless(importlib.util.find_spec("coverage"), "coverage is not a dependency; supply it with --with")
+    def test_a_test_with_a_failing_subtest_is_left_out(self):
+        # Fails when a failed subtest is matched by its own id, which carries the subtest's parameters: the
+        # method's context, which covered the code, would stay in the comparison.
+        subtests = TESTS + (
+            "\n    def test_cases(self):\n        for value, expected in ((2, 4), (3, 7)):\n"
+            "            with self.subTest(value=value):\n                self.assertEqual(double(value), expected)\n")
+        report, _ = self.audit("--coverage", tests=subtests, expect=1)
+        self.assertEqual([test.split(" ")[0] for test in report["failed"]], ["test_sample.SampleTests.test_cases"])
+        compared = [row["test"] for row in report["coverage"]["strict_subsets"]]
+        compared += [test for row in report["coverage"]["strict_subsets"] for test in row["within"]]
+        compared += [test for group in report["coverage"]["equal_coverage"] for test in group]
+        self.assertNotIn("test_sample.SampleTests.test_cases", compared)
+
+    @unittest.skipUnless(importlib.util.find_spec("coverage"), "coverage is not a dependency; supply it with --with")
+    def test_which_equal_supersets_are_shown_does_not_depend_on_set_order(self):
+        # Fails when ties are left in set order, which changes with the hash seed: four tests cover the same,
+        # more than test_positive, and only three are shown.
+        wider = TESTS + "".join(
+            f"\n    def test_wide_{name}(self):\n        self.assertEqual((double(2), double(-1)), (4, 0))\n"
+            for name in ("d", "a", "c", "b"))
+        shown = set()
+        for seed in range(6):
+            report, _ = self.audit("--coverage", tests=wider, hashseed=seed)
+            row = next(row for row in report["coverage"]["strict_subsets"]
+                       if row["test"] == "test_sample.SampleTests.test_positive")
+            shown.add(tuple(row["within"]))
+        self.assertEqual(shown, {("test_sample.SampleTests.test_both_branches", "test_sample.SampleTests.test_wide_a",
+                                  "test_sample.SampleTests.test_wide_b")})
 
     @unittest.skipUnless(importlib.util.find_spec("coverage"), "coverage is not a dependency; supply it with --with")
     def test_an_inherited_test_that_fails_in_a_subclass_is_left_out(self):

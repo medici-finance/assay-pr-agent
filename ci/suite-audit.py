@@ -56,7 +56,9 @@ def _run(start):
 def _context(test):
     """The coverage context of a test: its method under the class that defines it, which is how coverage's
     test_function contexts are named, also for a method a subclass inherits. A test that is no method
-    (an import that failed in discovery) keeps its id."""
+    (an import that failed in discovery) keeps its id. A failed subtest counts as its test method, whose
+    context it ran in."""
+    test = getattr(test, "test_case", test)  # unittest's _SubTest wraps the test it ran in.
     name = getattr(test, "_testMethodName", None)
     for cls in type(test).__mro__ if name else ():
         if name in vars(cls):
@@ -91,7 +93,8 @@ def _subsets(data, failed=frozenset()):
         larger = [other for other in holders[rarest]
                   if other != context and len(cover[other]) > len(items) and items <= cover[other]]
         if larger:
-            found[context] = sorted(larger, key=lambda other: len(cover[other]))[:3]
+            # By size, then by name: which of several equal ones are shown must not depend on set order.
+            found[context] = sorted(larger, key=lambda other: (len(cover[other]), other))[:3]
     same = defaultdict(list)
     for context, items in cover.items():
         same[frozenset(items)].append(context)
