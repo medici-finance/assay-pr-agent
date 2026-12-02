@@ -85,7 +85,7 @@ func (s *Store) restore(moved string) error {
 	}
 	dst := filepath.Join(s.root, "indexes", repoID(st.Repo), st.SHA, st.Toolset)
 	if _, err := os.Lstat(dst); err == nil {
-		return errors.New("another head is in its place")
+		return errPlaceTaken
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
 		return err
@@ -94,6 +94,9 @@ func (s *Store) restore(moved string) error {
 }
 
 var toolsetID = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// errPlaceTaken is a pending head whose place holds the same head, indexed again since it moved.
+var errPlaceTaken = errors.New("the head was indexed again in its place")
 
 // RefTips lists the commits the checkout's refs and HEAD point at, every tag peeled however deeply
 // tags nest. A tag of a tree or a blob names no commit, so no head, and is skipped. A checkout with no
@@ -110,7 +113,8 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 	var warnings bytes.Buffer
 	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "for-each-ref",
 		"--format=%(objectname)")
-	cmd.Env, cmd.Stderr = env, &warnings
+	// WaitDelay bounds the wait for anything git leaves holding its output after the deadline.
+	cmd.Env, cmd.Stderr, cmd.WaitDelay = env, &warnings, 5*time.Second
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -128,7 +132,7 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 		in.WriteString(oid + "^{}\n")
 	}
 	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "--batch-check")
-	cmd.Env, cmd.Stdin, cmd.Stderr = env, &in, &warnings
+	cmd.Env, cmd.Stdin, cmd.Stderr, cmd.WaitDelay = env, &in, &warnings, 5*time.Second
 	if out, err = cmd.Output(); err != nil {
 		return nil, err
 	}
@@ -152,16 +156,23 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 			return nil, fmt.Errorf("a ref peels to a %s", f[1])
 		}
 	}
-	// A detached HEAD is on no ref; an unborn one names nothing.
+	// A detached HEAD is on no ref. Only an unborn branch names nothing; a HEAD that cannot be read
+	// otherwise makes the refs unreadable.
 	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "rev-parse", "-q", "--verify",
 		"HEAD^{commit}")
-	cmd.Env = env
+	cmd.Env, cmd.WaitDelay = env, 5*time.Second
 	if out, err := cmd.Output(); err == nil {
 		tips[string(bytes.TrimSpace(out))] = true
+		return tips, nil
 	} else if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
-	return tips, nil
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "symbolic-ref", "-q", "HEAD")
+	cmd.Env, cmd.WaitDelay = env, 5*time.Second
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("HEAD cannot be read: %w", err)
+	}
+	return tips, nil // on a branch with no commit yet
 }
 
 type evictable struct {
@@ -220,9 +231,13 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	for _, e := range entries {
 		entry := filepath.Join(trash, e.Name())
 		if strings.HasPrefix(e.Name(), "pending-") {
-			err = s.restore(filepath.Join(entry, "head"))
-			if err == nil {
+			moved := filepath.Join(entry, "head")
+			if _, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
+				err = os.RemoveAll(entry) // stopped before the head moved in, or after it went back
+			} else if err = s.restore(moved); err == nil {
 				os.Remove(entry)
+			} else if errors.Is(err, errPlaceTaken) {
+				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
 			}
 		} else {
 			err = os.RemoveAll(entry)
@@ -247,7 +262,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			queued[e.Name()] = true
 		}
 	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, err
+		return nil, errors.Join(append(failures, err)...)
 	}
 	inQueue := func(repoKey, sha string) bool {
 		for name := range queued {
@@ -260,9 +275,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	root := filepath.Join(s.root, "indexes")
 	repoDirs, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil, nil
+		return nil, errors.Join(failures...)
 	} else if err != nil {
-		return nil, err
+		return nil, errors.Join(append(failures, err)...)
 	}
 	var heads []*evictable
 	// Only plain directories are walked: a symbolic link on the volume is never followed.
@@ -279,7 +294,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			toolDirs, _ := os.ReadDir(filepath.Join(root, rd.Name(), sd.Name()))
 			for _, td := range toolDirs {
 				if ctx.Err() != nil {
-					return nil, ctx.Err()
+					return nil, errors.Join(append(failures, ctx.Err())...)
 				}
 				if !td.IsDir() {
 					continue
@@ -294,9 +309,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 				if errors.Is(statusErr, errNoMark) {
 					// Written before heads were marked, or the mark could not be made: kept this pass, and
 					// given a mark dated at its last write, so a later pass can judge it.
-					if f, err := os.OpenFile(filepath.Join(h.dir, usedMarker), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640); err == nil {
+					// Dated first under another name, then linked into place: a link never replaces a mark
+					// the api made meanwhile.
+					if f, err := os.CreateTemp(h.dir, ".used-*"); err == nil {
 						f.Close()
-						os.Chtimes(filepath.Join(h.dir, usedMarker), use, use)
+						if os.Chtimes(f.Name(), use, use) == nil {
+							os.Link(f.Name(), filepath.Join(h.dir, usedMarker))
+						}
+						os.Remove(f.Name())
 					}
 				}
 				h.lastUse = use

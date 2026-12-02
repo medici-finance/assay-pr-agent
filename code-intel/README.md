@@ -174,12 +174,15 @@ heads alone exceed the budget, nothing more is removed and the worker logs it, a
 it failed to remove. What a deletion leaves behind still counts toward the budget until a later pass deletes it, and
 while that leftover cannot be deleted the size rule waits, as it does for unreadable refs. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
-and is skipped. A ref whose object is missing, and any warning Git prints while listing or peeling
-the refs (it skips a ref it cannot read), count as unreadable refs.
+and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
+Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable
+refs. That includes a harmless one: a dangling `origin/HEAD` left after the upstream default branch
+was renamed. Run `git remote set-head origin --auto` in that checkout to clear it.
 
 A head is first moved into the trash as pending, and marked for deletion only after its last
 check. If the worker stops in between, the next pass puts the pending head back where its status
-says it belongs, and finishes only the deletions that were confirmed.
+says it belongs, and finishes only the deletions that were confirmed. A pending entry with no head
+in it, or whose head has been indexed again in its place, is removed.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).

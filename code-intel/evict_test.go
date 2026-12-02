@@ -691,3 +691,51 @@ func TestRefsGitWarnsAboutAreUnreadable(t *testing.T) {
 		t.Fatal("refs git skipped with a warning were read as complete")
 	}
 }
+
+func TestPendingTrashThatCanNeverGoBackIsCleared(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	// A stop right after the pending directory was made: nothing is in it.
+	empty := filepath.Join(store.root, "evicting", "pending-a")
+	os.MkdirAll(empty, 0o750)
+	// A pending copy whose place already holds the same head, indexed again since.
+	dir := head(t, store, sha1, StateReady, 10, now.Add(-2*24*time.Hour))
+	copyDir := filepath.Join(store.root, "evicting", "pending-b", "head")
+	os.MkdirAll(copyDir, 0o750)
+	b, _ := os.ReadFile(filepath.Join(dir, "status.json"))
+	os.WriteFile(filepath.Join(copyDir, "status.json"), b, 0o640)
+	policy := testPolicy
+	policy.MaxAge = 0
+	policy.MaxBytes = 1 << 30
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if exists(empty) || exists(filepath.Dir(copyDir)) || !exists(dir) {
+		t.Fatalf("empty=%v copy=%v head kept=%v err=%v", exists(empty), exists(filepath.Dir(copyDir)), exists(dir), err)
+	}
+}
+
+func TestADetachedHeadThatCannotBeReadMakesTheRefsUnreadable(t *testing.T) {
+	repo, _ := gitRepo(t)
+	os.WriteFile(filepath.Join(repo, ".git", "HEAD"), []byte("4444444444444444444444444444444444444444\n"), 0o640)
+	if _, err := RefTips(context.Background(), repo, t.TempDir()); err == nil {
+		t.Fatal("a detached HEAD at a missing commit was read as no tip")
+	}
+	// An unborn branch names nothing, and is no error.
+	repo2, _ := gitRepo(t)
+	os.WriteFile(filepath.Join(repo2, ".git", "HEAD"), []byte("ref: refs/heads/unborn\n"), 0o640)
+	if _, err := RefTips(context.Background(), repo2, t.TempDir()); err != nil {
+		t.Fatalf("an unborn branch made the refs unreadable: %v", err)
+	}
+}
+
+func TestTrashProblemsAreReportedWhenNoHeadIsLeft(t *testing.T) {
+	store := testStore(t)
+	stuck := filepath.Join(store.root, "evicting", "pending-c", "head")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "status.json"), []byte("{"), 0o640) // cannot say where it belongs
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, time.Now()); err == nil {
+		t.Fatal("a pending head that could not go back was not reported")
+	}
+	if !exists(stuck) {
+		t.Fatal("a pending head that could not go back was deleted")
+	}
+}
