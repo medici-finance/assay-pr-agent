@@ -799,31 +799,31 @@ review-triage --sweep org/repo             # every open issue, one line each
 review-triage --sweep org/repo --json      # the same report as JSON
 ```
 
-The address must name a configured project. The default branch is the `HEAD` of the project's checkout, so keep that checkout on the integration branch and refreshed (a managed checkout already is). For each issue, the report gives:
+The address must name a configured project. The default branch is the `HEAD` of the project's checkout, so keep that checkout on the integration branch and refreshed (a managed checkout already is). The report names the checkout's branch, or `origin/HEAD`'s branch for a detached checkout such as a managed one. For each issue, the report gives:
 
-- **Merged changes that link to it.** These are merged changes whose title or description closes the issue, refers to it (`Addresses part of`, `Part of`, `Refs`, `Relates to`), or mentions it. Each comes with its target branch and its merge commit when local Git shows one. A closing keyword follows each forge's own rule. GitHub closes the one reference right after `Closes`, `Fixes` or `Resolves`. GitLab also accepts `Closing`, `Fixing`, `Resolving` and `Implements`, and closes a list such as `Closes #1, #2 and #3`. A keyword never reaches a reference on another line.
-- **Commits that name it.** These are commits on the default branch whose message names the issue, newest first, up to 10.
-- **Its references.** Every `#N` and same-project link in the issue, and on GitLab every `!N`, with its state: open, closed or merged. A merged change comes with its merge commit when local Git shows one.
-- **Its cited commits.** A cited commit is a full commit ID, or a shorter prefix written as code or after the word "commit". The report says whether it is on the default branch, and if so how many commits the branch has moved past it. A citation local Git does not know, such as another repository's commit, is reported but not flagged.
-- **Its paths and identifiers.** Each path and identifier the issue names in backticks, and whether it exists at the default branch. A missing path is marked either as removed since or as never in history.
+- **Merged changes that link to it.** These are merged changes whose title or description closes the issue, refers to it (`Addresses part of`, `Part of`, `Refs`, `Relates to`), or mentions it. Each comes with its target branch and its merge commit when local Git shows one. A closing keyword follows each forge's own rule. GitHub closes the one reference right after `Closes`, `Fixes` or `Resolves`. GitLab also accepts `Closing`, `Fixing`, `Resolving` and `Implements`, an `issue` word before the reference, and a list such as `Closes #1, #2 and #3` or `Closes #1 #2`. A keyword never reaches a reference on another line.
+- **Commits that name it.** These are commits on the default branch whose message names the issue, newest first. Up to 10 are listed, with a count of the rest; all of them count towards the flags.
+- **Its references.** Every `#N` and same-project link in the issue, and on GitLab every `!N`, with its state: open, closed or merged. A merged change comes with its merge commit when local Git shows one. On GitHub, when the change listing stopped early, a number neither listing holds is reported as unknown rather than as an issue.
+- **Its cited commits.** A cited commit is a full commit ID, a link to one of the project's own commits, or a prefix with a hex letter written as code or after the word "commit". The report says whether it is on the default branch, and if so how many commits the branch has moved past it. A citation local Git does not know, such as another repository's commit, is reported but not flagged.
+- **Its paths and identifiers.** Each path (written with a `/`) and identifier the issue names in backticks, and whether it exists at the default branch. A bare file name such as `config.py` is not checked, since it may live in any directory. A missing path is marked as removed since, as never touched by the scanned commits, or as unknown when the scan is capped or the history is shallow.
 - **Closest titles.** The 8 issues and changes, open or closed, whose titles share the most words with the issue's title. These are candidates, never verdicts.
 
-An issue is flagged `delivered?` in two cases. One is a merged change that closes it and that merged into the default branch: its target branch is the checkout's branch, or local Git shows its merge commit. The other is a commit on the default branch that closes it. It is flagged `stale?` when a cited commit exists but is not on the default branch, or when a named path existed in history but is gone from the default branch. Every flag lists its evidence. A sweep prints one line per open issue with its flags and evidence, and marks `[incomplete]` an issue whose own checks were cut short.
+An issue is flagged `delivered?` in two cases. One is a merged change that closes it and that merged into the default branch: its target branch is the checkout's branch, or local Git shows its merge commit. When the checkout's branch cannot be named, a closing merged change still counts, and its evidence says the target was not checked. The other is a commit on the default branch that closes it. It is flagged `stale?` when a cited commit exists but is not on the default branch, or when a named path existed in history but is gone from the default branch. Every flag lists its evidence. A sweep prints one line per open issue with its flags and evidence, and marks `[incomplete]` an issue whose own checks were cut short.
 
 The forge reads go through the `pr-agent-forge` helper and Assay's forge library (Assay v1.0.97), with the reviewer credential. On GitHub, the App needs **Issues** read, which setup requests. On GitLab, the Reporter token that setup creates is enough. GitLab confidential issues are excluded everywhere:
 
 - They are never reported and never shown as candidates or linked titles.
 - They are never counted as open.
-- A reference to one reads as "not readable", the same as any issue that could not be read.
+- A reference to one reads as "not shown", the same as an issue that could not be read or was left unread for the budget.
 - `--issue` on one gives the same answer as on a number that is not an issue.
 - A sweep reports how many it skipped. GitLab's issue listing carries no confidential flag, so a sweep reads each open issue before it shows or counts it. Issues left unread are reported as not checked, not counted.
 
 Each run is bounded:
 
-- **Listings.** It reads one issue listing and one change listing. The library bounds each at 8 MiB of JSON, and at 100 pages of 100 on GitHub or 25 pages on GitLab. On a busy GitHub repository the 8 MiB limit is usually what stops the change listing.
+- **Listings.** It reads one issue listing and one change listing. The library bounds each at 8 MiB of JSON, and at 100 pages of 100 on GitHub or 25 pages on GitLab. On a busy GitHub repository the 8 MiB limit is usually what stops the change listing, since each pull request in it carries its repositories' details: expect a few hundred of the most recently updated pull requests.
 - **Issue reads.** It makes at most 200 single-issue reads, which only GitLab needs.
-- **Git.** It scans the latest 10,000 commits of the default branch. It makes at most 400 Git lookups for single cited commits, paths and identifiers.
-- **Time.** It stops after 10 minutes. A sweep then reports the issues it finished.
+- **Git.** It scans the latest 10,000 commits of the default branch and the paths they touched. It makes at most 400 lookups for single cited commits and identifiers, each up to three Git commands of at most a minute.
+- **Time.** It stops after 10 minutes. A sweep then reports the issues it finished. A single forge read or Git command that passes its own limit leaves only that check, or that issue, unfinished, and the report says so.
 
 When a listing stops early, a budget runs out, or local history is shallow, the report says what is incomplete. It does not treat a missing record as evidence of absence.
 

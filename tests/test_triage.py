@@ -188,10 +188,22 @@ class StaleTests(TriageCase):
         self.assertFalse(report["stale"])
 
     def test_hex_that_is_not_a_commit_citation_is_ignored(self):
-        body = ("trace 4bf92f3577b34da6a3ce929d0e0e4736, image sha256:9f86d081884c7d65, word defaced, 1e10000, "
-                "upstream https://github.com/other/lib/commit/0123456789abcdef0123456789abcdef01234567")
+        full = "0123456789abcdef0123456789abcdef01234567"
+        body = (f"trace 4bf92f3577b3 4d6a3ce9, image sha256:{full}, word defaced, id `1234567`, "
+                f"upstream https://github.com/other/lib/commit/{full}, ref {full[:39]}x")
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", body)]))
         self.assertEqual(report["cited_commits"], [])
+
+    def test_a_link_to_the_projects_own_commit_is_a_citation(self):
+        git(self.repo, "checkout", "-q", "-b", "side")
+        side = commit(self.repo, "Side work")
+        git(self.repo, "checkout", "-q", "main")
+        for provider, link in (("github", f"{URLS['github']}/commit/{side}"),
+                               ("gitlab", f"{URLS['gitlab']}/-/commit/{side[:10]}")):
+            with self.subTest(forge=provider):
+                report = triage.report_issue(self.project(provider), 5, FakeForge([issue(5, "Bug", f"See {link}")]))
+                self.assertEqual([row["resolved"] for row in report["cited_commits"]], [side])
+                self.assertTrue(report["stale"])
 
     def test_paths_removed_since_flag_stale_and_paths_never_present_do_not(self):
         commit(self.repo, "Remove old", **{"src/old.py": None})
@@ -230,7 +242,7 @@ class ConfidentialTests(TriageCase):
         self.assertNotIn("secret", text)
         self.assertNotIn("closed plan", text)
         # A reference to it reads as unreadable, the same as any issue that could not be read.
-        self.assertEqual(sweep["issues"][0]["mentions"], [{"kind": "issue", "number": 3, "state": "not readable"}])
+        self.assertEqual(sweep["issues"][0]["mentions"], [{"kind": "issue", "number": 3, "state": "not shown"}])
         self.assertEqual(sweep["issues"][0]["candidates"], [])
 
 
@@ -416,7 +428,9 @@ class ReferenceTests(TriageCase):
         self.assertTrue(report["delivered"])
         self.assertIn(f"commit {closing[:12]} on the default branch closes it", report["evidence"]["delivered"])
         self.assertEqual(len(report["commits"]), triage.MAX_COMMITS)
-        self.assertTrue(any("commits name it" in note for note in report["incomplete"]))
+        # Every naming commit was checked; only the list is shortened, so nothing is incomplete.
+        self.assertEqual(report["commits_total"], triage.MAX_COMMITS + 3)
+        self.assertEqual(report["incomplete"], [])
 
     def test_a_squash_commit_is_the_oldest_with_its_suffix(self):
         squash = commit(self.repo, "Deliver the widget (#9)")
@@ -424,6 +438,129 @@ class ReferenceTests(TriageCase):
         report = triage.report_issue(self.project("github"), 5, FakeForge(
             [issue(5, "Widget")], [change(9, "Deliver", "Closes #5")]))
         self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
+
+
+class RoundTwoTests(TriageCase):
+    def test_a_detached_checkout_uses_origin_head_for_the_default_branch(self):
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Work", "Closes #5")])
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git(self.repo, "checkout", "-q", "--detach")
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertEqual(report["branch"], "main")
+        self.assertTrue(report["delivered"])
+
+    def test_a_detached_checkout_with_no_known_branch_says_the_target_was_not_checked(self):
+        git(self.repo, "checkout", "-q", "--detach")
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Work", "Closes #5")]))
+        self.assertIsNone(report["branch"])
+        self.assertTrue(report["delivered"])
+        self.assertIn("the checkout's branch is unknown", report["evidence"]["delivered"][0])
+
+    def test_a_local_merge_commit_delivers_whatever_the_target_branch(self):
+        merge = commit(self.repo, merge_message("github", 9))
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Work", "Closes #5", base="develop")]))
+        self.assertTrue(report["delivered"])
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], merge)
+
+    def test_gitlab_closes_an_issue_word_and_a_space_separated_list(self):
+        for body in ("Closes issue #5", "Closes #4 #5", "Closes issues #4, #5"):
+            with self.subTest(body=body):
+                report = triage.report_issue(self.project("gitlab"), 5, FakeForge(
+                    [issue(5, "Widget")], [change(2, "Work", body)]))
+                self.assertTrue(report["delivered"])
+
+    def test_a_trailer_after_a_long_commit_body_is_still_read(self):
+        merge = commit(self.repo, "Merge branch 'f' into 'main'\n\n" + "x" * 6000 + "\n\nCloses #5\n\n"
+                       "See merge request org/repo!2")
+        report = triage.report_issue(self.project("gitlab"), 5, FakeForge(
+            [issue(5, "Widget")], [change(2, "Work", base="other")]))
+        self.assertEqual(report["linked_changes"], [])
+        self.assertIn(f"commit {merge[:12]} on the default branch closes it", report["evidence"]["delivered"])
+        report = triage.report_issue(self.project("gitlab"), 6, FakeForge([issue(6, "Other", "See !2")],
+                                                                         [change(2, "Work")]))
+        self.assertEqual(report["mentions"][0]["merge_commit"], merge)
+
+    def test_a_bare_filename_is_not_checked_at_the_root(self):
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "See `app.py` and `old.py`")]))
+        self.assertEqual(report["paths"], [])
+        self.assertEqual(report["identifiers"], [])
+
+    def test_the_same_path_written_several_ways_is_one_row(self):
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Bug", "`src/app.py`, `src/app.py:2` and `./src/app.py#L1`")]))
+        self.assertEqual([row["path"] for row in report["paths"]], ["src/app.py"])
+
+    def test_a_reference_missing_from_a_truncated_github_listing_is_not_called_an_issue(self):
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget", "See #77")], changes_incomplete=True))
+        self.assertEqual(report["mentions"], [{"kind": "unknown", "number": 77, "state": "not listed"}])
+
+    def test_gitlab_issues_not_shown_look_the_same_whatever_the_reason(self):
+        forge = FakeForge([issue(1, "Public", "See #2, #3 and #50"), issue(2, "Hidden", confidential=True),
+                           issue(3, "Closed", state="closed")])
+        with patch.object(triage, "MAX_ISSUE_READS", 2):
+            sweep = triage.sweep(self.project("gitlab"), forge)
+        rows = sweep["issues"][0]["mentions"]
+        self.assertEqual({row["state"] for row in rows}, {"not shown"})
+        self.assertEqual(sweep["issues"][0]["incomplete"], [])
+
+    def test_a_slow_call_marks_one_issue_and_the_sweep_goes_on(self):
+        forge = FakeForge([issue(n, f"Issue {n}", "`name_x`") for n in range(1, 4)])
+        real = triage.Git.run
+
+        def run(self, *args, **options):
+            if args[0] == "grep":
+                raise triage.CallTimeout("git grep timed out")
+            return real(self, *args, **options)
+
+        with patch.object(triage.Git, "run", run):
+            sweep = triage.sweep(self.project("github"), forge)
+        self.assertEqual([row["number"] for row in sweep["issues"]], [1, 2, 3])
+        self.assertFalse(sweep["complete"])
+
+    def test_an_error_in_one_issue_keeps_the_others(self):
+        forge = FakeForge([issue(n, f"Issue {n}") for n in range(1, 4)])
+        real = triage.facts
+
+        def facts(ctx, target):
+            if target["number"] == 2:
+                raise triage.source.ReviewError("pr-agent-forge issues exited 1")
+            return real(ctx, target)
+
+        with patch.object(triage, "facts", side_effect=facts):
+            sweep = triage.sweep(self.project("github"), forge)
+        self.assertEqual([row["number"] for row in sweep["issues"]], [1, 3])
+        self.assertIn("#2 could not be reported: pr-agent-forge issues exited 1", sweep["incomplete"])
+        self.assertEqual((sweep["open_issues"], sweep["reported"]), (3, 2))
+        self.assertIn("3 open issues, 2 reported", triage.render_sweep(sweep))
+
+    def test_a_failed_read_batch_is_counted_once_and_not_retried(self):
+        class Failing(FakeForge):
+            def issues(self, numbers):
+                self.calls.append(("issues", tuple(numbers)))
+                raise triage.CallTimeout("the forge read issues timed out")
+        forge = Failing([issue(n, f"Issue {n}") for n in range(1, 4)])
+        sweep = triage.sweep(self.project("gitlab"), forge)
+        self.assertEqual(sweep["issues"], [])
+        self.assertEqual(sweep["unread"], 3)
+        self.assertEqual(sum(verb == "issues" for verb, _ in forge.calls), 1)
+
+    def test_without_saved_projects_the_command_neither_prompts_nor_writes(self):
+        state = Path(self.repo).parent / "state"
+        state.mkdir()
+        (state / "hooks.json").write_text(json.dumps({"projects": []}))
+        stderr = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k != "REVIEW_PROJECTS"}
+        with patch.dict(os.environ, {**env, "REVIEW_STATE_DIR": str(state)}, clear=True), \
+                patch("sys.stdin.isatty", return_value=True), \
+                patch("builtins.input", side_effect=AssertionError("prompted")), \
+                contextlib.redirect_stderr(stderr):
+            self.assertEqual(triage.main(["--sweep", "org/repo"]), 1)
+        self.assertIn("No configured projects", stderr.getvalue())
+        self.assertEqual(sorted(path.name for path in state.iterdir()), ["hooks.json"])
 
 
 class SweepLimitTests(TriageCase):

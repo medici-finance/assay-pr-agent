@@ -23,16 +23,17 @@ READ_VERBS = ("issues", "issues-updated", "changes-updated")
 # The per-run budget, stated in the README. The two listings are bounded by Assay's library (100 pages on GitHub,
 # 25 on GitLab, 8 MiB of JSON) and say when they stop early. Single-issue reads, which GitLab needs to see the
 # confidential flag, stop at MAX_ISSUE_READS. Git lookups for one cited commit, path or identifier stop at
-# MAX_GIT_CHECKS. The whole run stops at RUN_SECONDS, and a sweep then reports the issues it finished.
+# MAX_GIT_CHECKS, each up to three Git commands. The whole run stops at RUN_SECONDS, and a sweep then reports the
+# issues it finished. A single call that passes its own time limit only leaves that check or issue unfinished.
 MAX_ISSUE_READS = 200
 MAX_GIT_CHECKS = 400
-READ_BATCH = 10
+READ_BATCH = 5
 RUN_SECONDS = 600
 LISTING_SECONDS = 180
 READ_SECONDS = 60
 GIT_SECONDS = 60
 COMMIT_SCAN = 10000
-COMMIT_BODY = 4096
+COMMIT_BODY = 64 << 10
 MAX_MENTIONS = 40
 MAX_CITED = 20
 MAX_NAMES = 40
@@ -47,10 +48,13 @@ CLOSING = {
 REFERRING = r"addresses(?:[ \t]+part[ \t]+of)?|part[ \t]+of|refs?|relates[ \t]+to|related[ \t]+to"
 # Each repetition is bounded and possessive, so a long run of path characters cannot make a match backtrack.
 REF = r"(?:https://[^\s,;)>\]]{1,300}+|[\w./-]{0,120}+[#!][0-9]{1,9})"
-REF_LIST = rf"({REF}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+){REF})*+)"
-# A cited commit: a full ID anywhere, or a shorter prefix where the text says it is a commit.
+# GitLab's closing pattern: an optional "issue" word, and items separated by commas, "and" or spaces alone.
+GITLAB_REF = rf"(?:issues?[ \t]+)?{REF}"
+REF_LIST = rf"({GITLAB_REF}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+|[ \t]+){GITLAB_REF})*+)"
+# A cited commit: a full ID standing alone, a shorter prefix where the text says it is a commit, or a link to one of
+# the project's own commits. A prefix needs a hex letter: a run of digits alone is read as a number.
 FULL_SHA = re.compile(r"(?<![\w#!.:/-])([0-9a-f]{40})(?![\w-])")
-SHORT_SHA = re.compile(r"(?i:\bcommits?\b|\bsha\b)[ \t:]*`?([0-9a-f]{7,39})(?![\w-])|`([0-9a-f]{7,39})`")
+SHORT_SHA = re.compile(r"(?i:\bcommits?\b|\bsha\b)[ \t:]*`?([0-9a-f]{7,40})(?![\w-])|`([0-9a-f]{7,40})`")
 SPAN = re.compile(r"`([^`\n]{1,200})`")
 PATH = re.compile(r"[\w.@+-]+(?:/[\w.@+-]+)*/?")
 FILE_SUFFIX = re.compile(r"\.(?:py|go|md|js|mjs|ts|tsx|jsx|json|ya?ml|toml|sh|bash|txt|html|css|cfg|ini|lock|sql|rs|rb"
@@ -66,6 +70,10 @@ class TriageError(Exception):
 
 class DeadlineError(TriageError):
     """The run's time budget is spent."""
+
+
+class CallTimeout(TriageError):
+    """One forge or Git call passed its own time limit; the run's budget may still have time left."""
 
 
 def clean(text, limit=200):
@@ -100,7 +108,7 @@ class Forge:
         try:
             return source.run_forge(verb, self.project, numbers=list(numbers), timeout=remaining(self.deadline, limit))
         except subprocess.TimeoutExpired:
-            raise DeadlineError(f"the forge read {verb} timed out") from None
+            raise CallTimeout(f"the forge read {verb} timed out") from None
 
     def issues(self, numbers):
         return self.call("issues", numbers, READ_SECONDS)
@@ -132,26 +140,35 @@ class Git:
                  "-c", "log.follow=false", "-C", str(self.root), *args],
                 input=data, capture_output=True, env=git_env(), timeout=remaining(self.deadline, GIT_SECONDS))
         except subprocess.TimeoutExpired:
-            raise DeadlineError(f"git {args[0]} timed out") from None
+            raise CallTimeout(f"git {args[0]} timed out") from None
         if result.returncode not in ok:
             reason = source.failure_reason(result)
             raise TriageError(f"git {args[0]} exited {result.returncode}" + (f": {reason}" if reason else ""))
         return result.returncode, result.stdout
 
     def check(self, key, lookup):
-        """One budgeted lookup, cached for the run. None once the run's budget of Git checks is spent."""
+        """One budgeted lookup, cached for the run. None when the run's budget of Git checks is spent, or when the
+        lookup passed its own time limit."""
         if key in self.cache:
             return self.cache[key]
         if self.checks >= MAX_GIT_CHECKS:
             return None
         self.checks += 1
-        self.cache[key] = value = lookup()
+        try:
+            value = lookup()
+        except CallTimeout:
+            value = None
+        self.cache[key] = value
         return value
 
     def load(self, project):
         self.head = self.run("rev-parse", "--verify", "HEAD^{commit}")[1].decode().strip()
+        # A managed checkout is detached at the default branch: origin/HEAD then names it, when Git has recorded it.
         code, name = self.run("symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1, 128))
-        self.branch = name.decode().strip() if code == 0 else None
+        if code:
+            code, name = self.run("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
+            name = name.removeprefix(b"origin/")
+        self.branch = clean(name.decode("utf-8", "replace").strip(), 200) if code == 0 else None
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
         output = self.run("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%s%x1f%b", self.head)[1]
         self.commits = []
@@ -161,6 +178,11 @@ class Git:
                 self.commits.append((parts[0], parts[1], parts[2][:COMMIT_BODY]))
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
+        # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
+        listed = self.run("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames", "--name-only", "--format=",
+                          self.head)[1]
+        self.touched = {name for name in listed.decode("utf-8", "replace").split("\0") if name.strip("\n")}
+        self.touched = {name.strip("\n") for name in self.touched}
         merged, squashed = {}, {}
         # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
         for sha, subject, body in self.commits:
@@ -193,15 +215,18 @@ class Git:
         return [not line.endswith(" missing") for line in lines]
 
     def in_history(self, path):
-        return self.check(("path", path), lambda: bool(
-            self.run("log", "-1", "--format=%H", self.head, "--", path.rstrip("/"))[1].strip()))
+        """Whether a commit of the scan touched the path; None when the scan cannot rule it out."""
+        path = path.rstrip("/")
+        if path in self.touched or any(name.startswith(path + "/") for name in self.touched):
+            return True
+        return None if self.scan_capped or self.shallow else False
 
     def has_identifier(self, name):
         return self.check(("name", name), lambda: self.run(
             "grep", "-q", "-I", "-F", "-w", "--no-textconv", "-e", name, self.head, "--", ok=(0, 1))[0] == 0)
 
 
-def references(project, text):
+def references(project, text, limit=500):
     """Same-project references in text, in order and without repeats, as (kind, number).
 
     On GitLab the kind is issue (#N) or change (!N). GitHub numbers issues and pull requests in one sequence, so
@@ -211,7 +236,7 @@ def references(project, text):
         rf"(?i:{re.escape(project.url)})/(?:-/)?(issues|pull|merge_requests)/{NUMBER}"
         rf"|(?<![\w./-])(?i:{slug})([#!]){NUMBER}"
         rf"|(?<![\w./#!&-])([#!]){NUMBER}")
-    found = []
+    found, seen = [], set()
     for match in pattern.finditer(text or ""):
         if match.group(1):
             kind, number = ("issue" if match.group(1).lower() == "issues" else "change"), match.group(2)
@@ -222,8 +247,11 @@ def references(project, text):
             if not match.group(1) and kind == "change":
                 continue  # "!N" means nothing on GitHub
             kind = "any"
-        if (kind, int(number)) not in found:
+        if (kind, int(number)) not in seen:
+            seen.add((kind, int(number)))
             found.append((kind, int(number)))
+            if len(found) >= limit:
+                break
     return found
 
 
@@ -240,6 +268,7 @@ def links(project, text):
 
     put(references(project, text), "mentions")
     listed = REF_LIST if project.provider == "gitlab" else f"({REF})"
+    # "issue #5" leaves "issue " in the matched list; references() finds the number either way.
     for words, how in ((REFERRING, "refers"), (CLOSING[project.provider], "closes")):
         for match in re.finditer(rf"(?i)\b(?:{words})\b:?[ \t]*{listed}", text or ""):
             put(references(project, match.group(1)), how)
@@ -267,6 +296,7 @@ class Context:
                 reason = listing.get("limitReason") or "incomplete"
                 self.notes.append(f"{name} listing stopped early ({clean(reason, 40)})")
         self.changes = {row["number"]: row for row in changes.get("records", [])}
+        self.changes_complete = not changes.get("incomplete")
         # GitHub numbers issues and pull requests in one sequence: a number the change listing holds is never an issue.
         self.issues = {row["number"]: row for row in issues.get("records", [])
                        if not (project.provider == "github" and row["number"] in self.changes)}
@@ -294,7 +324,10 @@ class Context:
         for start in range(0, len(allowed), READ_BATCH):
             batch = allowed[start:start + READ_BATCH]
             self.reads += len(batch)
-            answer = self.forge.issues(batch)
+            try:
+                answer = self.forge.issues(batch)
+            except (CallTimeout, source.ReviewError):
+                answer = {}  # Recorded as unreadable, so the batch is neither charged twice nor retried.
             for row in answer.get("items", []):
                 if row.get("number") in batch:
                     self.known[row["number"]] = row
@@ -315,16 +348,19 @@ class Context:
 
 def mentions(ctx, target, notes):
     found = []
-    for kind, number in references(ctx.project, f"{target.get('title', '')}\n{target.get('body', '')}"):
+    for kind, number in references(ctx.project, f"{target.get('title', '')}\n{target.get('body', '')}",
+                                   limit=MAX_MENTIONS + 2):
         if kind == "any":
-            kind = "change" if number in ctx.changes else "issue"
-        if (kind, number) not in found and not (kind == "issue" and number == target["number"]):
+            # A number neither listing holds may be a change a truncated listing left out.
+            kind = ("change" if number in ctx.changes else
+                    "issue" if number in ctx.issues or ctx.changes_complete else "unknown")
+        if (kind, number) not in found and not (kind in ("issue", "unknown") and number == target["number"]):
             found.append((kind, number))
     if len(found) > MAX_MENTIONS:
         notes.append(f"only the first {MAX_MENTIONS} references were checked")
         found = found[:MAX_MENTIONS]
-    if ctx.project.provider == "gitlab" and ctx.read([n for kind, n in found if kind == "issue"]):
-        notes.append("some referenced issues were not read: read budget spent")
+    if ctx.project.provider == "gitlab":
+        ctx.read([n for kind, n in found if kind == "issue"])
     rows = []
     for kind, number in found:
         if kind == "change":
@@ -334,11 +370,12 @@ def mentions(ctx, target, notes):
             if state == "merged":
                 entry["merge_commit"] = ctx.git.merges.get(number)
             rows.append(entry)
+        elif kind == "unknown":
+            rows.append({"kind": "unknown", "number": number, "state": "not listed"})
         elif ctx.project.provider == "gitlab":
-            # A confidential issue reads as unreadable, the same as one that could not be read.
-            state = ("not read" if number not in ctx.known else
-                     state_of(ctx.known[number]) if ctx.visible(number) else "not readable")
-            rows.append({"kind": "issue", "number": number, "state": state})
+            # Confidential, unreadable or left unread for the budget: all read the same, so none is told apart.
+            rows.append({"kind": "issue", "number": number,
+                         "state": state_of(ctx.known[number]) if ctx.visible(number) else "not shown"})
         else:
             row = ctx.issues.get(number)
             rows.append({"kind": "issue", "number": number, "state": state_of(row) if row else "not listed"})
@@ -355,9 +392,9 @@ def linked_changes(ctx, number):
 
 
 def cited_commits(ctx, body, notes):
-    cited = list(dict.fromkeys(
-        [match for match in FULL_SHA.findall(body or "")]
-        + [a or b for a, b in SHORT_SHA.findall(body or "")]))
+    own = re.compile(rf"(?i:{re.escape(ctx.project.url)})/(?:-/)?commits?/([0-9a-f]{{7,40}})(?![\w-])")
+    found = FULL_SHA.findall(body or "") + [a or b for a, b in SHORT_SHA.findall(body or "")] + own.findall(body or "")
+    cited = [sha for sha in dict.fromkeys(found) if len(sha) == 40 or re.search(r"[a-f]", sha)]
     if len(cited) > MAX_CITED:
         notes.append(f"only the first {MAX_CITED} cited commits were checked")
         cited = cited[:MAX_CITED]
@@ -365,7 +402,7 @@ def cited_commits(ctx, body, notes):
     for sha in cited:
         found = ctx.git.resolve(sha)
         if found is None:
-            notes.append("some cited commits were not checked: the run's budget of Git checks is spent")
+            notes.append("some cited commits were not checked: Git check budget spent or a check timed out")
             continue
         resolved, on_default, behind = (None, False, None) if found == ("unknown",) else found
         rows.append({"commit": sha, "resolved": resolved, "on_default_branch": on_default, "behind": behind})
@@ -374,12 +411,15 @@ def cited_commits(ctx, body, notes):
 
 def named(body, notes):
     paths, identifiers = [], []
-    for span in dict.fromkeys(match.strip() for match in SPAN.findall(body or "")):
-        span = re.sub(r"(?::[0-9]+(?:-[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)$", "", span.removeprefix("./"))
-        if "://" in span or span.startswith(("-", "/")) or ".." in span.split("/"):
+    spans = (re.sub(r"(?::[0-9]+(?:-[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)$", "", match.strip().removeprefix("./"))
+             for match in SPAN.findall(body or ""))
+    for span in dict.fromkeys(spans):
+        if not span or "://" in span or span.startswith(("-", "/")) or ".." in span.split("/"):
             continue
-        if PATH.fullmatch(span) and ("/" in span or FILE_SUFFIX.search(span) or span in ("Dockerfile", "Makefile")):
+        if PATH.fullmatch(span) and ("/" in span or span in ("Dockerfile", "Makefile")):
             paths.append(span)
+        elif FILE_SUFFIX.search(span):
+            continue  # A bare file name may live in any directory: it is not checked at the root.
         elif IDENTIFIER.fullmatch(span) and len(span) >= 3 and not re.fullmatch(r"[0-9a-f]{7,40}", span):
             identifiers.append(span)
     if len(paths) + len(identifiers) > MAX_NAMES:
@@ -394,10 +434,13 @@ def check_names(ctx, body, notes):
     path_rows = []
     if paths:
         for path, exists in zip(paths, ctx.git.exists(paths)):
-            path_rows.append({"path": path, "exists": exists, "in_history": True if exists else ctx.git.in_history(path)})
+            path_rows.append({"path": path.rstrip("/") or path, "exists": exists,
+                              "in_history": True if exists else ctx.git.in_history(path)})
     identifier_rows = [{"name": name, "exists": ctx.git.has_identifier(name)} for name in identifiers]
-    if any(row["in_history"] is None for row in path_rows) or any(row["exists"] is None for row in identifier_rows):
-        notes.append("some names were not checked: the run's budget of Git checks is spent")
+    if any(row["in_history"] is None for row in path_rows):
+        notes.append("the history of some missing paths is beyond the scanned commits")
+    if any(row["exists"] is None for row in identifier_rows):
+        notes.append("some identifiers were not checked: Git check budget spent or a check timed out")
     return path_rows, identifier_rows
 
 
@@ -425,8 +468,8 @@ def candidates(ctx, target, notes):
             break
         chunk = ranked[start:start + CANDIDATES]
         if ctx.project.provider == "gitlab":
-            if ctx.read([number for _, kind, number, _ in chunk if kind == "issue"]):
-                notes.append("some candidate issues were not read: read budget spent")
+            # An issue that is not shown is left out silently, whatever the reason, so none is told apart.
+            ctx.read([number for _, kind, number, _ in chunk if kind == "issue"])
         for score, kind, number, row in chunk:
             if len(picked) == CANDIDATES:
                 break
@@ -445,15 +488,17 @@ def facts(ctx, target):
     linked = linked_changes(ctx, number)
     named_by = ctx.commit_links.get(number, [])
     commits = [{"sha": sha, "subject": clean(subject), "relation": how} for sha, subject, how in named_by]
-    if len(commits) > MAX_COMMITS:
-        notes.append(f"{len(commits)} commits name it; the newest {MAX_COMMITS} are listed")
     cited = cited_commits(ctx, body, notes)
     paths, identifiers = check_names(ctx, body, notes)
     delivered = []
     for row in linked:
-        on_default = row["merge_commit"] is not None or (ctx.git.branch is not None and row["base"] == ctx.git.branch)
-        if row["relation"] == "closes" and on_default:
-            delivered.append(f"change {ctx.change_ref(row['number'])} (merged into {row['base'] or 'its base'}) closes it")
+        if row["relation"] != "closes":
+            continue
+        name = f"change {ctx.change_ref(row['number'])} (merged into {row['base'] or 'its base'}) closes it"
+        if row["merge_commit"] is not None or (ctx.git.branch is not None and row["base"] == ctx.git.branch):
+            delivered.append(name)
+        elif ctx.git.branch is None:
+            delivered.append(name + "; the checkout's branch is unknown, so its target was not checked")
     delivered += [f"commit {row['sha'][:12]} on the default branch closes it" for row in commits
                   if row["relation"] == "closes"]
     stale = [f"cited commit {row['commit'][:12]} is not on the default branch" for row in cited
@@ -463,7 +508,8 @@ def facts(ctx, target):
     return {
         "number": number, "title": clean(target.get("title")), "state": state_of(target),
         "delivered": bool(delivered), "stale": bool(stale), "evidence": {"delivered": delivered, "stale": stale},
-        "linked_changes": linked, "commits": commits[:MAX_COMMITS], "mentions": mentions(ctx, target, notes),
+        "linked_changes": linked, "commits": commits[:MAX_COMMITS], "commits_total": len(commits),
+        "mentions": mentions(ctx, target, notes),
         "cited_commits": cited, "paths": paths, "identifiers": identifiers,
         "candidates": candidates(ctx, target, notes), "incomplete": list(dict.fromkeys(notes)),
     }
@@ -479,7 +525,7 @@ def report_issue(project, number, forge, deadline=None):
         raise TriageError(f"#{number} cannot be reported as an issue of {project.slug}")
     report = facts(ctx, target)
     report["incomplete"] = ctx.notes + report["incomplete"]
-    report["default_branch"] = ctx.git.head
+    report["head"], report["branch"] = ctx.git.head, ctx.git.branch
     return report
 
 
@@ -495,6 +541,9 @@ def sweep(project, forge, deadline=None):
         except DeadlineError:
             unread = sum(n not in ctx.known for n in open_numbers)
             notes.append("the run's time budget was spent reading issues")
+        except (TriageError, source.ReviewError) as exc:
+            unread = sum(n not in ctx.known for n in open_numbers)
+            notes.append(f"reading open issues stopped: {clean(exc, 200)}")
         targets = []
         for n in open_numbers:
             if n not in ctx.known:
@@ -507,8 +556,8 @@ def sweep(project, forge, deadline=None):
             elif state_of(row) == "open":
                 targets.append(row)
         if unread:
-            notes.append(f"{unread} listed open issues were not checked (read budget of {MAX_ISSUE_READS}); "
-                         "they are not counted and may include confidential issues")
+            notes.append(f"{unread} listed open issues were not checked; they are not counted and may include "
+                         "confidential issues")
         if failed:
             notes.append(f"{failed} listed open issues could not be read; they are not counted")
     else:
@@ -521,10 +570,13 @@ def sweep(project, forge, deadline=None):
         except DeadlineError as exc:
             notes.append(f"{len(targets) - index} open issues were not reported: {exc}")
             break
+        except (TriageError, source.ReviewError) as exc:
+            # One issue's failure, such as a call past its own time limit, leaves the others to report.
+            notes.append(f"#{target['number']} could not be reported: {clean(exc, 200)}")
     complete = not notes and not any(row["incomplete"] for row in rows)
-    return {"project": project.slug, "default_branch": ctx.git.head, "open_issues": len(targets),
-            "skipped_confidential": skipped, "unread": unread + failed, "complete": complete, "incomplete": notes,
-            "issues": rows}
+    return {"project": project.slug, "head": ctx.git.head, "branch": ctx.git.branch, "open_issues": len(targets),
+            "reported": len(rows), "skipped_confidential": skipped, "unread": unread + failed, "complete": complete,
+            "incomplete": notes, "issues": rows}
 
 
 def flags(row):
@@ -537,7 +589,8 @@ def render_issue(report, provider):
     def checked(value, yes, no):
         return "not checked" if value is None else yes if value else no
 
-    lines = [f"Issue #{report['number']} {report['title']} ({report['state']}) at {report['default_branch'][:12]}",
+    lines = [f"Issue #{report['number']} {report['title']} ({report['state']}) at {report['head'][:12]}"
+             f" ({report['branch'] or 'branch unknown'})",
              f"flags: {flags(report)}"]
     lines += [f"  delivered? {line}" for line in report["evidence"]["delivered"]]
     lines += [f"  stale? {line}" for line in report["evidence"]["stale"]]
@@ -545,7 +598,9 @@ def render_issue(report, provider):
         ("linked merged changes", [f"{ref}{row['number']} {row['relation']}, into {row['base'] or '?'}, merge commit "
                                    f"{(row['merge_commit'] or 'not found in local Git')[:12]}"
                                    for row in report["linked_changes"]]),
-        ("commits naming it", [f"{row['sha'][:12]} {row['relation']}: {row['subject']}" for row in report["commits"]]),
+        ("commits naming it", [f"{row['sha'][:12]} {row['relation']}: {row['subject']}" for row in report["commits"]]
+         + ([f"and {report['commits_total'] - len(report['commits'])} older"]
+            if report["commits_total"] > len(report["commits"]) else [])),
         ("references", [f"{ref if row['kind'] == 'change' else '#'}{row['number']} {row['state']}"
                         + (f", merge commit {(row['merge_commit'] or 'not found in local Git')[:12]}"
                            if "merge_commit" in row else "") for row in report["mentions"]]),
@@ -568,8 +623,9 @@ def render_issue(report, provider):
 
 
 def render_sweep(report):
-    lines = [f"{report['project']} at {report['default_branch'][:12]}: {report['open_issues']} open issues reported, "
-             f"{report['skipped_confidential']} confidential skipped, {report['unread']} not read"]
+    lines = [f"{report['project']} at {report['head'][:12]}: {report['open_issues']} open issues, "
+             f"{report['reported']} reported, {report['skipped_confidential']} confidential skipped, "
+             f"{report['unread']} not read"]
     lines += [f"incomplete: {note}" for note in report["incomplete"]]
     for row in report["issues"]:
         evidence = "; ".join(row["evidence"]["delivered"] + row["evidence"]["stale"])
