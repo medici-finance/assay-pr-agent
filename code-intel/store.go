@@ -181,7 +181,7 @@ type Store struct {
 	mu       sync.Mutex
 	lastRepo string
 	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
-	beforeRename func(dir string)
+	beforeRename func(dir, to string)
 }
 
 func repoID(name string) string {

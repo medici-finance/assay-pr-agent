@@ -105,35 +105,41 @@ func touchNow(path string) error {
 	return nil
 }
 
-// fromFile, in a pending trash entry, holds the head's place relative to the store's root. It is
-// written before the head is moved in, so a pass that stopped can put the head back without
-// reading the head's status.
-const fromFile = "from"
+// A head is moved into the trash under a name that says where it came from:
+// pending-<repository id>-<sha>-<toolset>-<n>. A rename needs no data block, unlike a record written
+// beside the head, so a full volume can still be evicted, and a pass that stopped can put the head
+// back without reading its status.
+var pendingName = regexp.MustCompile(`^pending-([0-9a-f]{24})-([0-9a-f]{40}|[0-9a-f]{64})-([0-9a-f]{16})-[0-9]+$`)
 
-var headPlace = regexp.MustCompile(`^indexes/[0-9a-f]{24}/(?:[0-9a-f]{40}|[0-9a-f]{64})/[0-9a-f]{16}$`)
-
-// restore puts a head moved out by a pass that stopped before confirming it back where it was taken
-// from: the place the pass recorded, or, for an entry without one, where its status says it belongs.
-// It never replaces a head that is there.
-func (s *Store) restore(moved string) error {
-	var dst string
-	if b, err := os.ReadFile(filepath.Join(filepath.Dir(moved), fromFile)); err == nil &&
-		headPlace.MatchString(string(b)) {
-		dst = filepath.Join(s.root, filepath.FromSlash(string(b)))
-	} else {
-		b, err := os.ReadFile(filepath.Join(moved, "status.json"))
-		if err != nil {
-			return err
-		}
-		var st Status
-		if err := json.Unmarshal(b, &st); err != nil {
-			return err
-		}
-		if st.Repo == "" || !fullSHA.MatchString(st.SHA) || !toolsetID.MatchString(st.Toolset) {
-			return errors.New("the status does not say where the head belongs")
-		}
-		dst = filepath.Join(s.root, "indexes", repoID(st.Repo), st.SHA, st.Toolset)
+// placeOf is the place a pending trash entry came from, or "" for an entry whose name does not say.
+func (s *Store) placeOf(name string) string {
+	m := pendingName.FindStringSubmatch(name)
+	if m == nil {
+		return ""
 	}
+	return filepath.Join(s.root, "indexes", m[1], m[2], m[3])
+}
+
+// statusPlace is where a head's status says it belongs: for an entry an earlier version left as
+// pending-*/head, whose name does not say.
+func (s *Store) statusPlace(moved string) (string, error) {
+	b, err := os.ReadFile(filepath.Join(moved, "status.json"))
+	if err != nil {
+		return "", err
+	}
+	var st Status
+	if err := json.Unmarshal(b, &st); err != nil {
+		return "", err
+	}
+	if st.Repo == "" || !fullSHA.MatchString(st.SHA) || !toolsetID.MatchString(st.Toolset) {
+		return "", errors.New("the status does not say where the head belongs")
+	}
+	return filepath.Join(s.root, "indexes", repoID(st.Repo), st.SHA, st.Toolset), nil
+}
+
+// restore puts a head moved out by a pass that stopped before confirming it back at dst. It never
+// replaces a head that is there.
+func (s *Store) restore(moved, dst string) error {
 	if _, err := os.Lstat(dst); err == nil {
 		// Only a ready head of the same commit makes this copy redundant; anything else in its place
 		// (a failed or partial run) leaves the copy kept and reported.
@@ -285,6 +291,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// Trash that stays still takes room, but no removal can give it back: the size rule waits until
 	// it is gone, as it waits for unreadable refs.
 	stuck := false
+	// The trash is made while there is room and kept: on a full volume, moving a head into it then
+	// needs only a new name in an existing directory.
+	os.MkdirAll(trash, 0o750)
 	entries, err := os.ReadDir(trash)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
@@ -292,16 +301,23 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	for _, e := range entries {
 		entry := filepath.Join(trash, e.Name())
-		if strings.HasPrefix(e.Name(), "pending-") {
+		if dst := s.placeOf(e.Name()); dst != "" {
+			// The entry is the head itself, and its name says where it came from.
+			if err = s.restore(entry, dst); errors.Is(err, errPlaceTaken) {
+				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
+			}
+		} else if strings.HasPrefix(e.Name(), "pending-") {
+			// Left by an earlier version as pending-*/head: its status says where it belongs.
 			moved := filepath.Join(entry, "head")
+			var dst string
 			if _, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
 				err = os.RemoveAll(entry) // stopped before the head moved in, or after it went back
-			} else if err = s.restore(moved); err == nil {
-				// The head is back in its place: only the record is left.
-				os.Remove(filepath.Join(entry, fromFile))
-				err = os.Remove(entry)
-			} else if errors.Is(err, errPlaceTaken) {
-				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
+			} else if dst, err = s.statusPlace(moved); err == nil {
+				if err = s.restore(moved, dst); err == nil {
+					err = os.Remove(entry)
+				} else if errors.Is(err, errPlaceTaken) {
+					err = os.RemoveAll(entry)
+				}
 			}
 		} else {
 			err = os.RemoveAll(entry)
@@ -473,31 +489,24 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			failures = append(failures, err)
 			return
 		}
-		out, err := os.MkdirTemp(trash, "pending-")
-		if err != nil {
-			failures = append(failures, err)
-			return
+		// The name records where the head came from; nothing is written for it. A rename onto an
+		// existing empty directory would replace it, so the name must be new.
+		tool := filepath.Base(h.dir)
+		var moved string
+		for n := now.UnixNano(); ; n++ {
+			moved = filepath.Join(trash, fmt.Sprintf("pending-%s-%s-%s-%d", h.repoKey, h.sha, tool, n))
+			if _, err := os.Lstat(moved); errors.Is(err, fs.ErrNotExist) {
+				break
+			}
 		}
-		// Where the head came from is recorded before it moves, so a stop at any point after can put
-		// it back without reading its status.
-		rel, err := filepath.Rel(s.root, h.dir)
-		if err == nil {
-			err = writeSynced(filepath.Join(out, fromFile), []byte(filepath.ToSlash(rel)))
-		}
-		if err != nil {
-			os.RemoveAll(out) // the head is not in it
-			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+		if s.placeOf(filepath.Base(moved)) != h.dir {
+			failures = append(failures, fmt.Errorf("%s: its place cannot be named in the trash", h.name))
 			return
 		}
 		if s.beforeRename != nil {
-			s.beforeRename(h.dir)
+			s.beforeRename(h.dir, moved)
 		}
-		moved := filepath.Join(out, "head")
 		if err := os.Rename(h.dir, moved); err != nil {
-			// Only the record goes: if the head did move in after all, the entry stays pending and
-			// the next pass puts it back.
-			os.Remove(filepath.Join(out, fromFile))
-			os.Remove(out)
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return
 		}
@@ -509,20 +518,16 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		if _, use, err := lastUse(moved); err != nil || now.Sub(use) < p.Recent {
 			if err := os.Rename(moved, h.dir); err != nil {
 				failures = append(failures, fmt.Errorf("%s was marked used while it was removed: %w", h.name, err))
-			} else {
-				os.Remove(filepath.Join(out, fromFile)) // the head is back: only the record is left
-				os.Remove(out)
 			}
 			return
 		}
 		// Confirmed: from here on a stop leaves an approved deletion, which the next pass finishes. If
 		// it cannot be approved, it stays pending and the next pass puts it back.
-		approved := filepath.Join(trash, "delete-"+strings.TrimPrefix(filepath.Base(out), "pending-"))
-		if err := os.Rename(out, approved); err != nil {
+		out := filepath.Join(trash, "delete-"+strings.TrimPrefix(filepath.Base(moved), "pending-"))
+		if err := os.Rename(moved, out); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return
 		}
-		out = approved
 		if err := os.RemoveAll(out); err != nil {
 			// Out of the tree, so no longer served. What could not be deleted stays in the budget, and
 			// the next pass tries again.
@@ -568,7 +573,6 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			}
 		}
 	}
-	os.Remove(trash)
 	if sizeRule && total > p.MaxBytes && ctx.Err() == nil {
 		why := errOverBudget
 		if stuck {
@@ -634,30 +638,4 @@ func lastUse(dir string) (Status, time.Time, error) {
 		use = marker.ModTime()
 	}
 	return st, use, nil
-}
-
-// writeSynced writes a new file and flushes it and its directory entry to disk, so a rename that
-// follows it never outlives it in a crash of the node.
-func writeSynced(path string, data []byte) error {
-	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
-	if err != nil {
-		return err
-	}
-	if _, err := f.Write(data); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Sync(); err != nil {
-		f.Close()
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	d, err := os.Open(filepath.Dir(path))
-	if err != nil {
-		return err
-	}
-	defer d.Close()
-	return d.Sync()
 }

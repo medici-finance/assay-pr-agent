@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -576,7 +577,7 @@ func TestAHeadMarkedJustBeforeItsRenameIsPutBack(t *testing.T) {
 	now := time.Now()
 	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
 	// The api marks the head after the worker's last check, before the rename.
-	store.beforeRename = func(string) { store.MarkUsed(repoName, sha1, time.Now()) }
+	store.beforeRename = func(string, string) { store.MarkUsed(repoName, sha1, time.Now()) }
 	evicted, _ := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
 	if !exists(old) || len(evicted) != 0 {
 		t.Fatalf("kept=%v evicted=%v", exists(old), evicted)
@@ -638,7 +639,7 @@ func TestAHeadThatCannotBeJudgedAfterItsRenameIsPutBack(t *testing.T) {
 	now := time.Now()
 	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
 	// Its status becomes unreadable between the last check and the rename.
-	store.beforeRename = func(dir string) { os.WriteFile(filepath.Join(dir, "status.json"), []byte("{"), 0o640) }
+	store.beforeRename = func(dir, _ string) { os.WriteFile(filepath.Join(dir, "status.json"), []byte("{"), 0o640) }
 	evicted, _ := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
 	if !exists(old) || len(evicted) != 0 {
 		t.Fatalf("kept=%v evicted=%v", exists(old), evicted)
@@ -849,52 +850,44 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 	if info := mustStat(t, filepath.Join(earlier, usedMarker)); info.Mode().Perm()&0o020 == 0 {
 		t.Fatalf("an existing mark was not made group-writable: %v", info.Mode())
 	}
-	marker := filepath.Join(store.HeadDir(repoName, sha1), usedMarker)
-	stale := now.Add(-3 * time.Hour)
-	os.Chtimes(marker, stale, stale)
+	// The api refreshing a mark it does not own needs another user, so root.
 	if os.Geteuid() != 0 {
-		// Without root no file can be given away, so the mark is replaced by a link to a file this
-		// user may write but does not own; setting its time explicitly is refused.
-		const shared = "/dev/null"
-		if info, err := os.Stat(shared); err != nil || info.Sys().(*syscall.Stat_t).Uid == uint32(os.Geteuid()) {
-			t.Skip("no writable file owned by another user")
-		}
-		os.Remove(marker)
-		if err := os.Symlink(shared, marker); err != nil {
-			t.Fatal(err)
-		}
-		before := time.Now().Add(-time.Second)
-		if err := store.MarkUsed(repoName, sha1, time.Now()); err != nil {
-			t.Fatalf("a mark this user may write but does not own was not refreshed: %v", err)
-		}
-		if info := mustStat(t, marker); info.ModTime().Before(before) {
-			t.Fatalf("the mark's time did not move: %v", info.ModTime())
-		}
-		return
+		t.Skip("a mark owned by another user needs root to set up")
 	}
-	// As root: the mark belongs to the worker's user, and the api runs as another user of its group.
+	// A disposable fixture that the api's user can reach: under a temporary directory every user may
+	// search, and changed only inside the fixture.
+	base := os.TempDir()
+	for dir := base; ; dir = filepath.Dir(dir) {
+		if info, err := os.Stat(dir); err != nil || info.Mode().Perm()&0o001 == 0 {
+			t.Skipf("%s cannot be searched by another user", dir)
+		}
+		if dir == filepath.Dir(dir) {
+			break
+		}
+	}
+	fixture, err := os.MkdirTemp(base, "code-intel-mark-")
+	if err != nil {
+		t.Skipf("no fixture: %v", err)
+	}
+	t.Cleanup(func() { os.RemoveAll(fixture) })
+	// The worker's user owns the head; the api runs as another user of the volume's group.
 	const worker, api, group = 61001, 61002, 61003
-	for dir := marker; dir != "/"; dir = filepath.Dir(dir) {
-		if dir == marker {
-			continue
-		}
-		if info, err := os.Stat(dir); err == nil && info.Mode().Perm()&0o005 != 0o005 {
-			dir, mode := dir, info.Mode()
-			os.Chmod(dir, mode|0o055) // the api's user must reach the head
-			t.Cleanup(func() { os.Chmod(dir, mode) })
-		}
-	}
-	if err := os.Chown(marker, worker, group); err != nil {
+	shared := &Store{root: filepath.Join(fixture, "data"), toolset: store.toolset}
+	if err := shared.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: now}); err != nil {
 		t.Fatal(err)
 	}
-	// The test binary sits in a directory only root may read: a copy the api's user can run.
-	exe := filepath.Join(filepath.Dir(store.root), "mark.test")
+	os.Chmod(fixture, 0o755)
+	filepath.WalkDir(shared.root, func(p string, _ fs.DirEntry, _ error) error { return os.Lchown(p, worker, group) })
+	marker := filepath.Join(shared.HeadDir(repoName, sha1), usedMarker)
+	stale := now.Add(-3 * time.Hour)
+	os.Chtimes(marker, stale, stale)
+	exe := filepath.Join(fixture, "mark.test") // the test binary's own directory is root's alone
 	if b, err := os.ReadFile(os.Args[0]); err != nil || os.WriteFile(exe, b, 0o755) != nil {
 		t.Fatalf("copying the test binary: %v", err)
 	}
 	run := func(gid uint32) error {
 		cmd := exec.Command(exe, "-test.run=^$")
-		cmd.Env = append(os.Environ(), "CODE_INTEL_TEST_MARK_ROOT="+store.root)
+		cmd.Env = append(os.Environ(), "CODE_INTEL_TEST_MARK_ROOT="+shared.root)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: api, Gid: gid}}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -921,13 +914,9 @@ func TestAHeadWhoseStatusTurnedUnreadableIsRestoredAfterAStop(t *testing.T) {
 	// Just before the rename the status becomes unreadable, and the worker stops right after the
 	// rename, before it could check the head again and put it back.
 	type stop struct{}
-	store.beforeRename = func(dir string) {
+	store.beforeRename = func(dir, to string) {
 		os.WriteFile(filepath.Join(dir, "status.json"), []byte("{"), 0o640)
-		pending, _ := filepath.Glob(filepath.Join(store.root, "evicting", "pending-*"))
-		if len(pending) != 1 {
-			t.Fatalf("pending entries %v", pending)
-		}
-		if err := os.Rename(dir, filepath.Join(pending[0], "head")); err != nil {
+		if err := os.Rename(dir, to); err != nil {
 			t.Fatal(err)
 		}
 		panic(stop{})
@@ -1049,5 +1038,78 @@ func TestATipBuiltByAnOlderToolsetIsNotKeptForIt(t *testing.T) {
 	}
 	if exists(older) {
 		t.Fatal("an older toolset's copy of a ref tip, which is never served, was kept")
+	}
+}
+
+// TestAFullVolumeIsStillEvictedAndRecovered runs on a small filesystem that the test fills, named by
+// CODE_INTEL_TEST_FULL_DIR (an empty directory on its own volume); it is skipped without one.
+func TestAFullVolumeIsStillEvictedAndRecovered(t *testing.T) {
+	dir := os.Getenv("CODE_INTEL_TEST_FULL_DIR")
+	if dir == "" {
+		t.Skip("CODE_INTEL_TEST_FULL_DIR names no filesystem to fill")
+	}
+	// Only a small filesystem of its own is filled, never the one it sits on.
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil || uint64(st.Blocks)*uint64(st.Bsize) > 64<<20 {
+		t.Fatalf("CODE_INTEL_TEST_FULL_DIR must be a filesystem of at most 64 MiB (%v)", err)
+	}
+	var parent syscall.Statfs_t
+	if err := syscall.Statfs(filepath.Dir(filepath.Clean(dir)), &parent); err != nil || parent.Fsid == st.Fsid {
+		t.Fatal("CODE_INTEL_TEST_FULL_DIR must be a mount of its own")
+	}
+	store := &Store{root: filepath.Join(dir, "data"), toolset: testStore(t).toolset}
+	t.Cleanup(func() { os.RemoveAll(store.root) })
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 4096, now.Add(-30*24*time.Hour))
+	crashed := head(t, store, sha2, StateReady, 4096, now.Add(-30*24*time.Hour))
+	off := EvictPolicy{}
+	store.Evict(context.Background(), off, evictRepos(), noTips, now) // the trash is made while there is room
+	// Filled to the last block: large writes, then smaller ones, each file flushed.
+	for _, size := range []int{1 << 16, 4096, 512, 1} {
+		for i := 0; i < 1000; i++ {
+			f, err := os.Create(filepath.Join(store.root, fmt.Sprintf("filler-%d-%d", size, i)))
+			if err != nil {
+				break
+			}
+			n := 0
+			for chunk := make([]byte, size); ; n++ {
+				if _, err := f.Write(chunk); err != nil {
+					break
+				}
+			}
+			f.Sync()
+			f.Close()
+			if n == 0 {
+				break
+			}
+		}
+	}
+	if err := os.WriteFile(filepath.Join(store.root, "probe"), []byte("x"), 0o640); err == nil {
+		t.Fatal("the volume is not full")
+	}
+	// A stop right after a head moved into the trash, on the full volume.
+	type stop struct{}
+	store.beforeRename = func(dir, to string) {
+		if dir != crashed {
+			return
+		}
+		if err := os.Rename(dir, to); err != nil {
+			t.Fatal(err)
+		}
+		panic(stop{})
+	}
+	policy := testPolicy
+	policy.MaxBytes = 0
+	func() {
+		defer func() { recover() }()
+		store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	}()
+	store.beforeRename = nil
+	store.Evict(context.Background(), off, evictRepos(), noTips, now)
+	if !exists(filepath.Join(crashed, "python.scip")) {
+		t.Fatal("a head moved out on a full volume was not put back")
+	}
+	if evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); len(evicted) == 0 || exists(old) {
+		t.Fatalf("a full volume could not be evicted: %v %v", evicted, err)
 	}
 }

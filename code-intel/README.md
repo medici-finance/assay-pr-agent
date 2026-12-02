@@ -185,13 +185,13 @@ Git prints while listing or peeling the refs (it skips a ref it cannot read), co
 refs. That includes a harmless one: a dangling `origin/HEAD` left after the upstream default branch
 was renamed. Run `git remote set-head origin --auto` in that checkout to clear it.
 
-A head is first moved into the trash as pending, with a record of where it came from written
-before it moves, and marked for deletion only after its last check. If the worker stops in
-between, the next pass puts the pending head back where it came from, whether or not its status
-can still be read, and finishes only the deletions that were confirmed. This recovery runs even
-while both rules are off. A pending entry with no head
-in it, or whose place now holds a ready head of the same commit, is removed; one whose place holds
-anything else is kept and reported.
+A head is first renamed into the trash as pending, under a name that says where it came from,
+and marked for deletion only after its last check. Nothing is written for it, so a full volume
+can still be evicted: the trash directory is made while there is room and kept. If the worker
+stops in between, the next pass puts the pending head back where it came from, whether or not its
+status can still be read, and finishes only the deletions that were confirmed. This recovery runs
+even while both rules are off. A pending head whose place now holds a ready head of the same
+commit is removed; one whose place holds anything else is kept and reported.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
