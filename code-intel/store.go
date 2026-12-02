@@ -151,9 +151,10 @@ type IndexerRun struct {
 	Occurrences int `json:"occurrences,omitempty"`
 	// Module and Requires are a Go module's path and the module paths its go.mod requires, so
 	// the API can tell which modules of a head loaded module by module may refer to a symbol.
-	// Requires is ["*"] when go.mod requires more than maxRequires modules, any required
-	// path is empty, does not decode or is longer than maxModulePath, or its go directive is
-	// missing or before 1.17 (such a go.mod need not list every module it imports from).
+	// Requires is ["*"] when go.mod requires more than maxRequires modules, or any required
+	// path is empty, does not decode or is longer than maxModulePath. It ends in "*" when the
+	// go directive is missing or before 1.17: such a go.mod need not list every module it
+	// imports from.
 	Module   string   `json:"module,omitempty"`
 	Requires []string `json:"requires,omitempty"`
 	Error    string   `json:"error,omitempty"`

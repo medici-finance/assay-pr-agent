@@ -29,9 +29,9 @@ const MaxHeadBytes = 512 << 20
 // Bounds on what one go.mod adds to the head's status, which the API reads on every query:
 // the file read, the length of a module path, and the module paths recorded. Past the last
 // two the module is taken to require anything, so no module that may refer to a symbol is left
-// out of a search. So is a module whose go.mod declares a Go version before 1.17, or none
-// (which Go reads as 1.16): before 1.17 a go.mod need not list a module whose packages it
-// imports when another requirement already brings that module in.
+// out of a search. A module whose go.mod declares a Go version before 1.17, or none (which Go
+// reads as 1.16), is taken to require what it lists and anything else: before 1.17 a go.mod
+// need not list a module whose packages it imports when another requirement brings it in.
 const (
 	maxGoModBytes = 256 << 10
 	maxModulePath = 512
@@ -54,7 +54,7 @@ func goModFile(file string) (module string, requires []string) {
 	if err != nil || len(b) > maxGoModBytes {
 		return "", nil
 	}
-	anything := true // until a go directive of 1.17 or later is read
+	old := true // until a go directive of 1.17 or later is read
 	block := ""
 	for _, line := range strings.Split(string(b), "\n") {
 		if i := strings.Index(line, "//"); i >= 0 {
@@ -77,7 +77,7 @@ func goModFile(file string) (module string, requires []string) {
 		case f[0] == "module" && len(f) >= 2:
 			module = unquote(f[1])
 		case f[0] == "go" && len(f) >= 2:
-			anything = !listsEveryImport(f[1])
+			old = !listsEveryImport(f[1])
 		case (f[0] == "require" || f[0] == "replace") && len(f) >= 2:
 			// A replaced module counts as required: before Go 1.17 a go.mod need not require a
 			// module it reaches only through another, but it must replace an in-repository one.
@@ -90,6 +90,7 @@ func goModFile(file string) (module string, requires []string) {
 		seen[r] = true
 		return dup
 	})
+	anything := false
 	for _, r := range requires {
 		anything = anything || r == "" || len(r) > maxModulePath
 	}
@@ -98,6 +99,9 @@ func goModFile(file string) (module string, requires []string) {
 	}
 	if anything || len(requires) > maxRequires {
 		requires = []string{"*"}
+	} else if old {
+		// What it lists, it requires: those it names stay named, and "*" adds the rest.
+		requires = append(requires, "*")
 	}
 	return module, requires
 }
@@ -206,6 +210,14 @@ func goModuleOf(sym string) string {
 	return f[2]
 }
 
+// inRepository reports whether a scip-go symbol is of a module of this head: scip-go names the
+// repository's own modules with the commit as their version, and a dependency or the standard
+// library with its own.
+func inRepository(st Status, sym string) bool {
+	f := strings.SplitN(sym, " ", 5)
+	return len(f) == 5 && f[0] == "scip-go" && f[3] != "" && f[3] == st.SHA
+}
+
 // goUnitFor is the Go module that indexed file: the indexed module whose directory is the
 // longest prefix of file, as unindexed decides. "" when none.
 func goUnitFor(st Status, file string) string {
@@ -282,7 +294,7 @@ func homeGroup(st Status, p Position) string {
 		return id
 	}
 	// A module that requires it, else one whose metadata cannot rule it out.
-	if ids, _ := searchSet(st, module, ""); len(ids) > 0 {
+	if ids, _ := searchSet(st, module, ""); len(ids) > 0 && module != stdlibModule {
 		return ids[0]
 	}
 	// No go.mod names the module (the standard library): any module may refer to it. The
@@ -437,8 +449,10 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			}
 		}
 	}
-	// No module has the symbol's module path. One whose path is unknown may define it: those
-	// are searched, as many as fit beside the home module, and the rest listed.
+	// No module has the symbol's module path. One whose path is unknown may define a symbol of
+	// this head: those are searched, as many as fit beside the home module, and the rest
+	// listed. A dependency's or the standard library's symbol no module of the head defines;
+	// those modules are listed, not loaded, as their path is not known for certain.
 	candidates := []string{homeID}
 	for _, run := range st.Indexers {
 		if unknownModule(run) && run.Language != homeID {
@@ -446,10 +460,10 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		}
 	}
 	var rest []string
-	if module == stdlibModule {
-		rest = candidates[1:] // none defines it; listed, not loaded
+	if !inRepository(st, sym) {
+		rest = candidates[1:]
 	} else if len(candidates) > 1 {
-		locs, truncated, _, left, err := a.search(ctx, dir, st, home, homeID, candidates, key, true, limit)
+		locs, truncated, known, left, err := a.search(ctx, dir, st, home, homeID, candidates, key, true, limit)
 		if err != nil {
 			return Result{}, home, nil, err
 		}
@@ -458,6 +472,12 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, left, nil
 		}
 		rest = left
+		if !known {
+			// Searched, and none of them knows the symbol: not left out, so not listed.
+			unsearched = slices.DeleteFunc(unsearched, func(id string) bool {
+				return slices.Contains(candidates, id) && !slices.Contains(left, id)
+			})
+		}
 	}
 	if home.known(key) && len(rest) == 0 {
 		// The home module knows the symbol, and every module that could define it was searched.

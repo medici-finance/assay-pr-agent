@@ -322,20 +322,21 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - `references` searches the defining module and every module whose `go.mod` requires it, and
   merges their answers in path order. The worker records each module's path and the modules
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
-  512 bytes; past that, for a require that does not decode, or for a `go.mod` whose `go`
-  directive is missing or before 1.17, which need not list every module it imports from, a
-  module is taken to require anything; a module path over 512 bytes, one that does not
+  512 bytes; past that, or for a require that does not decode, a module is taken to require
+  anything; a `go.mod` whose `go` directive is missing or before 1.17, which need not list
+  every module it imports from, is taken to require what it lists and anything else; a module path over 512 bytes, one that does not
   decode, or one two modules declare, is treated as unknown, so the module may define
   anything). A module taken to require anything, or whose path is unknown, is searched too,
   after those that name the module. References to a dependency no `go.mod` names (one that
   only such modules may require) search the asking module and those, and list the other
   modules in `incomplete`. References to the standard library search the asking module only,
   and list the others: any module may use it, so it would load them all;
-- `definition` of a symbol whose module is no module's path, and which the asking module does
-  not define, searches the modules whose path is unknown, as many as fit (the same rule as a
-  `references` search), and lists the rest in `incomplete`. A standard-library definition is
-  answered by the asking module alone: no module of the head defines it, though one whose
-  path is unknown is listed;
+- `definition` of a symbol of the head's own modules (scip-go gives them the commit as their
+  version) whose module is no module's path, and which the asking module does not define,
+  searches the modules whose path is unknown, as many as fit (the same rule as a
+  `references` search), and lists the rest in `incomplete`. A dependency's or the standard
+  library's definition is answered by the asking module alone; a module whose path is
+  unknown is listed, not loaded;
 - a `references` search searches the asking module, then the defining one, then the others,
   while together they fit half the cache by their estimated heap and by its entries
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
@@ -346,10 +347,11 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   A module that would not fit is skipped and listed in `incomplete` (otherwise each retry
   would evict what the last one loaded, and time out); the search goes on to the next, so a
   module loaded already, or a smaller one, after it is still searched;
-- a query by symbol starts from the module that defines it, or else one whose `go.mod` names it
-  (a `definition` lists the others that may in `incomplete`; `references` searches them
-  too), or else one whose metadata cannot rule it out, or else (the standard library) the
-  first module, with the others in `incomplete`.
+- a query by symbol starts from the module that defines it, or else one whose `go.mod` names it,
+  or else one whose metadata cannot rule it out, or else (the standard library) the first
+  module. `references` searches the others that may refer to it too. A `definition` lists
+  them in `incomplete` unless the starting module knows the symbol (or one whose path is
+  unknown defines it) and no module that could define it was left unsearched.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

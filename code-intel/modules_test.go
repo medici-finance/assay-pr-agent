@@ -300,16 +300,16 @@ func TestGoModFileIsBounded(t *testing.T) {
 func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 	f := filepath.Join(t.TempDir(), "go.mod")
 	for version, want := range map[string]string{
-		"":                    "*", // no go directive: Go reads it as 1.16
-		"go 1.16\n":           "*",
-		"go 1.9\n":            "*",
+		"":                    "example.com/a,*", // no go directive: Go reads it as 1.16
+		"go 1.16\n":           "example.com/a,*",
+		"go 1.9\n":            "example.com/a,*",
 		"go 1.17\n":           "example.com/a",
 		"go 1.21.0\n":         "example.com/a",
 		"go 1.22rc1\n":        "example.com/a",
 		"go 1.100\n":          "example.com/a",
-		"go one\n":            "*",
-		"go 2.0\n":            "*",
-		"go \"1.22\"\n":       "*",
+		"go one\n":            "example.com/a,*",
+		"go 2.0\n":            "example.com/a,*",
+		"go \"1.22\"\n":       "example.com/a,*",
 		"go 1.22 // padded\n": "example.com/a",
 	} {
 		os.WriteFile(f, []byte("module m\n"+version+"require example.com/a v1\n"), 0o640)
@@ -796,6 +796,43 @@ func TestADependencyAskedByNameStartsFromAModuleThatRequiresIt(t *testing.T) {
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestADependencyDefinitionLoadsNoModuleWhosePathIsUnknown(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a's path is unknown, so a may define any symbol of the head; a dependency's symbol (its
+	// own version, not the commit) no module of the head defines. a is listed, not loaded.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Module = ""
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestAModuleSearchedForADefinitionIsNotListed(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// example.com/z is a module of the head (its symbols carry the commit) whose go.mod could not
+	// be read: a, whose path is unknown, may be it. b requires it, so b answers; neither knows X.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Module = ""
+	st.Indexers[2].Requires = []string{"example.com/z"}
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"scip-go gomod example.com/z `+sha1+" `example.com/z`"+`/X()."`)
+	if out["status"] != StatusNotFound || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b go:a" {
 		t.Fatalf("loads %v", got)
 	}
 }
