@@ -1364,7 +1364,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         mine = [key for key, _ in items[:held.get("shown", 0)]]
         if past_cap:
             options["keep"] = json.dumps(mine)
-        attempted["text"] = text
+        attempted.update(text=text, options=options, mine=mine)
         return post_comment(project, int(number), head, text, state, **options), text, options, mine
 
     attempted = {}
@@ -1373,25 +1373,29 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     except ForgeCommentError as err:
         # Redaction mirrors only part of the helper's rules. When it refuses the summary for its content anyway,
         # the findings within the cap it refuses are left out and counted, and the rest is posted.
-        left_out = refused_within_cap(err, project, int(number), head, rendered_rows(attempted.get("text", ""), capped, withheld))
+        rows = rendered_rows(attempted.get("text", ""), capped, withheld)
+        left_out = refused_within_cap(err, project, int(number), head, rows)
         if not left_out:
             raise
+        # The retry is the refused summary without the refused rows, every other line exactly as it was screened:
+        # laid out again, the room they leave could show text the helper was never asked about.
+        text = without_rows(attempted["text"], rows, left_out)
+        if size_of(text) > FORGE_COMMENT_BYTES:
+            raise err
+        options, mine = dict(attempted["options"]), attempted["mine"]
+        for key in ("dedupe_body", "legacy_dedupe_body"):
+            if options.get(key) is not None:  # The retry keys of this summary, not of the one refused.
+                options[key] += "".join(f"\nLeft out: {finding_id(issue)}" for issue in left_out)
         if before_post is not None:
             before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
         for issue in left_out:
             issue["refused"] = True  # Left out of the line comments and check-run annotations as well.
-        capped = [issue for issue in capped if not issue.get("refused")]
-        findings = [finding_line(issue, withheld=withheld) for issue in capped]
-        verification = [verification_line(issue, position) for position, issue in enumerate(capped, 1)
-                        if "verification_summary" in issue]
-        top.append(f"{len(left_out)} finding{'s' if len(left_out) > 1 else ''} left out: "
-                   f"{'they' if len(left_out) > 1 else 'it'} could not be cleared for publication.")
         if recovery is not None and recovery[0] is not None and recovery[0].is_symlink() and not recovery[0].exists():
             # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
             # A link to a marker that exists records a summary that was posted: it is kept.
             recovery[0].unlink(missing_ok=True)
         try:
-            recorded, text, options, mine = post_summary()
+            recorded = post_comment(project, int(number), head, text, state, **options)
         except BaseException:
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
                 issue.pop("refused", None)
@@ -1523,6 +1527,23 @@ def rendered_rows(text, issues, withheld):
         rows.append((issue, lines[found]))
         at = found + 1
     return rows
+
+
+def without_rows(text, rows, left_out):
+    """`text` without the rows of the findings in `left_out`, with one line counting them where the first row was.
+    `rows` are the (finding, row) pairs `rendered_rows` found in `text`, in order."""
+    lines, at, first, drop = text.split("\n"), 0, None, set()
+    for issue, row in rows:
+        at = lines.index(row, at)
+        first = at if first is None else first
+        if any(issue is out for out in left_out):
+            drop.add(at)
+        at += 1
+    kept = [line for index, line in enumerate(lines) if index not in drop]
+    count = len(left_out)
+    kept.insert(first, f"{count} finding{'s' if count > 1 else ''} left out: "
+                       f"{'they' if count > 1 else 'it'} could not be cleared for publication.")
+    return "\n".join(kept)
 
 
 def refused_within_cap(err, project, number, head, rows):

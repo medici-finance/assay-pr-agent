@@ -186,6 +186,37 @@ class FallbackTests(unittest.TestCase):
         self.assertNotIn("` Finding 1 `", sent[0])
         self.assertIn("` Finding 12 `", sent[0])
 
+    def test_the_retry_posts_the_screened_rows_without_laying_them_out_again(self):
+        # Leaving out a long row frees room in which a fresh layout would show finding 12's path whole: text the
+        # helper was never asked about. The retry keeps every other row exactly as the refused summary held it.
+        long_dir = "/".join(["d" * 60] * 32)
+        value = report(dict(finding(1, "It names HELPER-ONLY."), path=f"{long_dir}/f1.py"),
+                       *[dict(finding(n), path=f"{long_dir}/f{n}.py") for n in range(2, 9)],
+                       *[finding(n) for n in range(9, 12)],
+                       dict(finding(12), path=f"PATH-ONLY/{long_dir}/f12.py"))
+        value["max_findings"] = 12
+        sent, refused_bodies = [], []
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if "HELPER-ONLY" in body or "PATH-ONLY" in body:
+                refused_bodies.append(body)
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(body)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        first = refused_bodies[0]
+        self.assertNotIn("PATH-ONLY", first)
+        self.assertEqual(len(sent), 1)
+        retry = sent[0]
+        self.assertIn("1 finding left out: it could not be cleared for publication.", retry)
+        self.assertNotIn("` Finding 1 `", retry)
+        # Every other line of the refused summary is posted as it was.
+        kept = [line for line in first.split("\n") if "` Finding 1 `" not in line]
+        self.assertEqual([line for line in retry.split("\n") if "left out" not in line], kept)
+
     def test_a_policy_row_on_the_same_line_is_not_taken_for_the_finding_row(self):
         issue = finding(1, "Model text.")
         text = ("- ` src/cursor_pr/trusted.py `:1 — [Medium] ` Policy rule `. ` Policy text. `\n"
