@@ -284,6 +284,7 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertIn("repeat the second line until it succeeds, and only then restart", " ".join(pinning.split()))
         # Applying, too, waits for the token to be refused before the restart is the test.
         self.assertIn("repeat the second line until it is refused, and only then restart", " ".join(pinning.split()))
+        self.assertIn("Only a refusal that names `pr-agent-serviceaccount-tokens` counts", " ".join(pinning.split()))
 
     def test_the_removal_patch_takes_back_all_the_client_patch_gives(self):
         [given] = documents({"reviewer-client.yaml"})

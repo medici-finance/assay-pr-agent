@@ -69,8 +69,9 @@ The service never falls back to a name search.
 2. **One caller.** The reviewed user must be the ServiceAccount named by
    `CODE_INTEL_CALLER_SERVICEACCOUNT`, in the service's own namespace (`pr-agent` in the shipped
    manifests). Every other subject answers 403 before any access review, so wildcard RBAC rights
-   (cluster-admin, some controllers) do not make a caller. The setting takes an account's name
-   only, and the service does not start without it: it logs
+   (cluster-admin, some controllers) do not make a caller under its own name. Whoever may get the
+   account's token or run a pod as it still can (Known gaps, "Who may run as the reviewer").
+   The setting takes an account's name only, and the service does not start without it: it logs
    `CODE_INTEL_CALLER_SERVICEACCOUNT is not set: ...` and exits.
 3. **SubjectAccessReview** for that user: verb `get` or `create` on resource `indexes`
    of API group `code-intel.assay.medici-finance.dev`, in the service's namespace, with the
@@ -267,8 +268,9 @@ curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 `kubectl port-forward` reaches the pod from the node's side, so the ingress rule does not stop
 it; the token check still applies. With the opt-in admission policies applied
 (`k8s/code-intel/opt-in/admission.yaml`), `kubectl create token pr-agent` is refused: read the
-token mounted in the reviewer's pod instead, which is good for at most an hour and no longer than
-that pod (`kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token`).
+token mounted in the reviewer's pod into the variable instead, which is good for at most an hour
+and no longer than that pod
+(`TOKEN=$(kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token)`).
 
 ## Build and test
 

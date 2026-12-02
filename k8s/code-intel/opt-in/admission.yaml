@@ -38,7 +38,8 @@
 # (a pod's image can be changed in place), or exec into or debug its pods, already holds the
 # reviewer's own credentials. ReplicaSets and pods that named the account before the policies
 # were applied are not looked at again, and a token issued before then is good until it expires.
-# Secrets are not looked at: whoever may create one in pr-agent can have a long-lived token of the
+# The policies trust the username a request carries: whoever may impersonate a kubelet or one of
+# the controllers passes them. Secrets are not looked at: whoever may create one in pr-agent can have a long-lived token of the
 # account written into a kubernetes.io/service-account-token Secret. It has no audience of its
 # own, so code-intel refuses it unless the API server's --api-audiences lists the service's, but
 # the API server takes it as pr-agent.
@@ -52,7 +53,8 @@
 # With the old namespace or account left in, the policies match nothing and say nothing; with
 # the old Deployment name they refuse the reviewer's ReplicaSets.
 # The tokens policy comes last: kubectl applies and deletes in file order, so it is sent last and
-# removed last, and the README's check on `kubectl create token` stands for all three.
+# removed last, and the README's check on `kubectl create token` stands for all three (on the
+# API server that answers it: each loads the policies on its own).
 # The six objects are cluster-wide and have fixed names: a second copy in the same
 # cluster needs other names, or it replaces the first one's.
 #
@@ -66,7 +68,8 @@
 # (system:kube-controller-manager); a kubelet is a system:node: user of the group system:nodes.
 # If yours are named otherwise, write their names into the two lists below before applying.
 # The tokens policy names a kubelet as the Node authorizer does (a system:node: user of the group
-# system:nodes); where kubelets act under another name, the reviewer's pod gets no token.
+# system:nodes); where kubelets act under another name, the reviewer's new pod gets no token and
+# its running pod's token is not renewed, so its calls fail within the hour.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

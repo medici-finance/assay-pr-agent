@@ -330,7 +330,8 @@ name of neither form goes into the two lists in the file before you apply it; if
 the name out, leave the component off. The token rule names the kubelet too: it accepts a
 `system:node:` user of the group `system:nodes`, as kubelets are named where the API server runs
 the `Node` authorizer (`--authorization-mode` includes `Node`; kubeadm's does). Where kubelets
-act under another name, the reviewer's new pod never gets its token and does not start. Neither
+act under another name, the reviewer's new pod never gets its token and does not start, and the
+running pod's token is not renewed either: its code-intel calls start failing within the hour. Neither
 check is proof. The reviewer's next rollout is,
 so make it under watch:
 
@@ -346,7 +347,11 @@ The second line is expected to fail, with `ValidatingAdmissionPolicy
 'pr-agent-serviceaccount-tokens' ... denied request: A token of the pr-agent ServiceAccount is
 issued only to a kubelet, for a pod.` Run these one at a time. The policies take a second or
 two to take effect: repeat the second line until it is refused, and only then restart, or the
-new pod can be admitted before the policies hold and the rollout proves nothing. Run the last
+new pod can be admitted before the policies hold and the rollout proves nothing. Only a refusal
+that names `pr-agent-serviceaccount-tokens` counts: any other error, such as a 403 from RBAC
+because you may not create tokens there, says nothing about the policies. Each API server loads
+the policies on its own, and a reply speaks only for the server that gave it: with several API
+servers, wait until the line has been refused several times in a row over half a minute. Run the last
 line in a second terminal while the status waits, and again until the rollout ends. The restart only
 tests anything once the reviewer runs as the account (`reviewer-client.yaml`, above). Its old pod
 is stopped first, which can take its 30-second grace period, and nothing is admitted or refused
@@ -362,14 +367,18 @@ kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
 ```
 
 Run these one at a time. The delete takes a second or two to take effect, as the apply does:
-repeat the second line until it succeeds, and only then restart. A restart sent while the
-policies still hold is refused like the one before it, and the Deployment controller waits
-longer before each new try, so the reviewer can then stay down for a minute or more. Without the
+repeat the second line until it succeeds, and only then restart (with several API servers,
+until it has succeeded several times in a row over half a minute). The restart itself is always
+accepted, but the ReplicaSet or pod it leads to is refused while the policies still hold, as
+before, and the controller that was refused (the ReplicaSet controller for a pod, the Deployment
+controller for a ReplicaSet) waits longer before each new try, so the reviewer can then stay down
+for a minute or more. Without the
 restart the controller does try again by itself, 22 seconds after a minute of refusals on a test
 cluster and later the longer it was refused. Whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or
 exec into or debug its pods, is not stopped by the policies, and a ReplicaSet, a pod or a token
 from before they were applied is not looked at again (such a ReplicaSet still gets new pods).
-Nor do they look at Secrets: whoever may create a Secret in `pr-agent` can still have a
+They trust the username a request carries, so whoever may impersonate a kubelet or one of the
+controllers passes them. Nor do they look at Secrets: whoever may create a Secret in `pr-agent` can still have a
 long-lived token of the account written into one (type `kubernetes.io/service-account-token`).
 Such a token carries no audience of its own, so code-intel refuses it unless the API server's
 `--api-audiences` lists the service's audience, but the API server accepts it as `pr-agent`.
