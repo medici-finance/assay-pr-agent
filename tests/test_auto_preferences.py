@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 from tempfile import TemporaryDirectory
 import time
 from types import SimpleNamespace
@@ -21,6 +22,9 @@ from cursor_pr.discovery import change_closed as read_change_closed  # Before se
 from cursor_pr.poll import Jobs, cycle, verify_deferred_preferences
 from cursor_pr.source import ReviewError
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_env  # noqa: E402  (a helper beside the tests)
+
 
 HEAD = "a" * 40
 NEXT = "b" * 40
@@ -31,6 +35,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
+        trusted_env.isolate(self, temp.name)
         self.project = project_from(dict(provider="github", url="https://github.com/acme/api", checkout=temp.name,
             requester_ids=[9], auto_review=dict(mode="manual", contributors=[7], target_branches=["main"])))
         self.jobs = Jobs(self.state)

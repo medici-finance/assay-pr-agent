@@ -184,15 +184,18 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertIn("Findings only with the proposed rules: 1.", rows)
         self.assertIn("Two model runs vary, so these differences are indicative, not proof.", rows)
 
-    def test_only_reported_decisive_findings_count_as_suppressed(self):
+    def test_reported_decisive_findings_past_the_cap_count_as_suppressed(self):
         self.propose()
         self.answers(review=answer(finding(42, "Kept"), finding(40, "Below the cap", severity="low")),
                      proposed=answer(), deep=answer(), verification=verified(finding(42, "Kept"),
                                                                        finding(40, "Below the cap", severity="low")))
         _, report = self.check("--proposed-guidance-pass", "--tier", "max", "--max-findings", "1")
-        self.assertEqual(report["omitted_findings"], 1)
-        self.assertEqual([item["title"] for item in report["findings"]], ["Kept"])
-        self.assertEqual([item["title"] for item in report["proposed_guidance"]["only_with_current"]], ["Kept"])
+        self.assertNotIn("omitted_findings", report)
+        self.assertEqual([(item["title"], item.get("beyond_cap", False)) for item in report["findings"]],
+                         [("Kept", False), ("Below the cap", True)])
+        # A finding past the cap is reported, so a proposed rule that loses it may weaken review.
+        self.assertEqual([item["title"] for item in report["proposed_guidance"]["only_with_current"]],
+                         ["Kept", "Below the cap"])
 
     def test_an_error_in_the_advisory_pass_does_not_end_the_review(self):
         self.propose()
@@ -417,13 +420,13 @@ class ProposedGuidanceTests(unittest.TestCase):
         self.assertEqual([item["title"] for item in result["only_with_current"]], ["First wording"])
         self.assertEqual(result["only_with_proposed"], [])
 
-    def test_a_deep_finding_the_cap_removed_is_not_new_with_the_proposed_rules(self):
+    def test_a_deep_finding_past_the_cap_is_not_new_with_the_proposed_rules(self):
         self.propose()
         self.answers(review=answer(finding(42, "Kept")), deep=answer(finding(44, "Deep, below the cap", severity="low")),
                      verification=verified(finding(42, "Kept"), finding(44, "Deep, below the cap", severity="low")),
                      proposed=answer(finding(42, "Kept"), finding(44, "Deep, below the cap", severity="low")))
         _, report = self.check("--proposed-guidance-pass", "--tier", "max", "--max-findings", "1")
-        self.assertEqual([item["title"] for item in report["findings"]], ["Kept"])
+        self.assertEqual([item["title"] for item in report["findings"]], ["Kept", "Deep, below the cap"])
         result = report["proposed_guidance"]
         self.assertEqual((result["only_with_proposed"], result["only_with_current"]), ([], []))
 
