@@ -11,9 +11,11 @@ import json
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -46,6 +48,8 @@ def publish(kind, name, calls_out=None, root=None, env_extra=None, cwd=None, che
                     'if [ "$1" = info ] && [ -z "${STUB_CLASSIC_STORE:-}" ]; then\n'
                     '  echo \'[["driver-type","io.containerd.snapshotter.v1"]]\'\nfi\n'
                     'if [ "$1" = build ]; then\n  echo "STUB-BUILD-OUTPUT step 1/99"\n'
+                    '  echo "WARNING: STUB-BUILD-WARNING"\n'
+                    '  if [ -n "${STUB_BUILD_SLEEPS:-}" ]; then echo "build-started" >> "$DOCKER_STUB_LOG"; sleep 30; fi\n'
                     '  if [ -n "${STUB_BUILD_FAILS:-}" ]; then exit 1; fi\nfi\n')
         os.chmod(stub, 0o755)
         smoke = os.path.join(tmp, "smoke")
@@ -58,7 +62,18 @@ def publish(kind, name, calls_out=None, root=None, env_extra=None, cwd=None, che
         env.update(env_extra or {})
         if env.get("SMOKE_TEST") == "smoke":
             env["SMOKE_TEST"] = smoke
-        run = subprocess.run(["sh", str(SCRIPT)], cwd=cwd or tmp, capture_output=True, text=True, env=env)
+        if env.get("STUB_BUILD_SLEEPS"):
+            # Interrupted during the build, as a cancelled or timed-out job is: the whole group is signalled.
+            process = subprocess.Popen(["sh", str(SCRIPT)], cwd=cwd or tmp, stdout=subprocess.PIPE,
+                                       stderr=subprocess.PIPE, text=True, env=env, start_new_session=True)
+            end = time.monotonic() + 30
+            while time.monotonic() < end and not (os.path.exists(log) and "build-started" in Path(log).read_text()):
+                time.sleep(0.05)
+            os.killpg(process.pid, signal.SIGTERM)
+            stdout, stderr = process.communicate(timeout=30)
+            run = subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
+        else:
+            run = subprocess.run(["sh", str(SCRIPT)], cwd=cwd or tmp, capture_output=True, text=True, env=env)
         calls = Path(log).read_text().splitlines() if os.path.exists(log) else []
     if not check:
         return run, calls
@@ -586,6 +601,18 @@ class CheckOnlyTests(unittest.TestCase):
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertNotIn("STUB-BUILD-OUTPUT", run.stdout + run.stderr)
         self.assertIn("Built " + REPO + ":sha-" + COMMIT, run.stdout)
+
+    def test_a_build_that_succeeds_still_shows_its_warnings(self):
+        run, calls = publish("branch", "main", check=False)
+        self.assertIn("WARNING: STUB-BUILD-WARNING", run.stderr)
+
+    def test_a_build_that_is_interrupted_shows_its_output_so_far(self):
+        # A cancelled or timed-out job ends the script mid-build; the stuck step must still be in the log.
+        run, calls = publish("branch", "main", env_extra={"STUB_BUILD_SLEEPS": "1"}, check=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("STUB-BUILD-OUTPUT step 1/99", run.stderr)
+        self.assertIn("interrupted", run.stderr)
+        self.assertEqual([c for c in calls if c.split()[0] in ("run", "tag", "push", "login")], [])
 
     def test_a_build_that_fails_shows_its_full_output_and_pushes_nothing(self):
         run, calls = publish("branch", "main", env_extra={"STUB_BUILD_FAILS": "1"}, check=False)
