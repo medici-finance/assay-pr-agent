@@ -68,23 +68,16 @@ class TrustedListTests(unittest.TestCase):
                 trusted.parse(value)
         with self.assertRaisesRegex(trusted.TrustError, "more than once"):
             trusted.parse("a:1@github.com,b:1@github.com")
-        # A single-label host named like a forge, such as a GitLab container called `gitlab` on an
-        # internal network, is a valid installation; only the old colon form is refused as legacy.
-        for value, key in (("a:1@gitlab", "gitlab"), ("a:1@gitlab:8443", "gitlab:8443"), ("a:1@github", "github"),
-                           ("a:1@gitlab/x", "gitlab/x")):
-            with self.subTest(value=value):
-                self.assertEqual(trusted.parse(value), {trusted.Submitter(key, "a", 1)})
-        # Valid, and said once, in case gitlab.com was meant.
-        with patch("cursor_pr.trusted._forge_named", set()), patch("cursor_pr.trusted._reported", {"last": None}), \
-                patch.dict(os.environ, {trusted.NAME: "a:1@gitlab,b:2@gitlab"}), \
-                self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
-            self.assertEqual(trusted.ids("gitlab"), {1, 2})
-            self.assertEqual(trusted.ids("gitlab"), {1, 2})
-        self.assertEqual(len(logs.output), 1)
-        self.assertIn("installation gitlab, a host named like a forge", logs.output[0])
-        self.assertNotIn("a:1", logs.output[0])
-        project = SimpleNamespace(url="https://gitlab:8443/acme/api", slug="acme/api")
-        self.assertEqual(trusted.project_installation(project), "gitlab:8443")
+        # A bare forge name is a typo for its host, not an installation: the whole list is refused, so
+        # automatic reviews pause rather than run on the other entries alone.
+        for value in ("a:1@github", "a:1@gitlab", "a:1@gitlab:8443", "a:1@gitlab/x", "a:1@github.com,b:2@gitlab"):
+            with self.subTest(value=value), self.assertRaisesRegex(trusted.TrustError, "names a forge"):
+                trusted.parse(value)
+        with patch("cursor_pr.trusted._reported", {"last": None}), \
+                patch.dict(os.environ, {trusted.NAME: "a:1@github.com,b:2@gitlab"}), \
+                self.assertLogs("cursor_pr.trusted", "ERROR") as logs:
+            self.assertEqual(trusted.submitters(), frozenset())  # nobody trusted, not just the github.com entry
+        self.assertIn("names a forge", logs.output[0])
         # A single-label host, such as an internal GitLab, is a host like any other.
         self.assertEqual(trusted.parse("a:1@git"), {trusted.Submitter("git", "a", 1)})
         # The same number on two installations is two accounts.
@@ -384,15 +377,16 @@ class RecipeTests(unittest.TestCase):
         # Every command runs the fetched copy, never the cwd's ci/trusted.py, and passes the list by path.
         self.assertNotIn("python3 ci/trusted.py", section)
         # main is fetched by name, whatever the clone's refspec, and the copy is that exact commit.
-        self.assertIn("git fetch origin +refs/heads/main:refs/remotes/origin/main &&", section)
-        self.assertIn("""main="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')" """, section)
+        self.assertIn('git fetch origin "+refs/heads/main:$ref" &&', section)
+        self.assertIn('main="$(git rev-parse --verify "$ref^{commit}")"', section)
         self.assertIn('git worktree add --quiet --detach "$tmp/main" "$main" &&', section)
         self.assertNotIn("git fetch origin &&", section)
         # A new worktree per run; no shell options that outlive the setup; paths printed for cleanup.
         self.assertNotIn("set -e", section)
         self.assertIn('tmp="$(mktemp -d)" && echo "copy: $tmp" &&', section)
         self.assertIn('TRUSTED="$tmp/main/ci/trusted.py" && echo "checker: $TRUSTED"', section)
-        self.assertIn('git worktree remove --force "$tmp/main"; rm -rf "$tmp"; git worktree prune', section)
+        self.assertIn('git worktree remove --force "$tmp/main"; git update-ref -d "refs/assay-check/${tmp##*/}"; '
+                      'rm -rf "$tmp"; git worktree prune', section)
         self.assertNotIn("export TRUSTED", section)
         self.assertIn("never keep `REVIEW_TRUSTED_SUBMITTERS` in the loop's shell", section)
         self.assertIn("Loops take it as a file, as below", section)
@@ -433,23 +427,28 @@ class RecipeTests(unittest.TestCase):
 
     def test_the_setup_fetches_main_even_where_the_clone_refspec_leaves_it_out(self):
         # A clone whose fetch refspec omits main keeps a stale origin/main after a plain `git fetch origin`.
-        # The setup's own fetch and rev-parse lines, run there, must give the current tip, not the stale one.
+        # AGENTS.md's own setup block, run there, must build the copy from the current tip, through a ref of
+        # its own that nothing else moves, and its cleanup line must remove that ref and the copy.
         section = self.section("AGENTS.md", "## Trusted submitters")
-        fetch = re.search(r"git fetch origin (\S+) &&", section)[1]
-        parse = re.search(r"git rev-parse --verify '([^']+)'", section)[1]
+        setup = re.search(r"```sh\n(.*?)```", section, re.S)[1]
+        cleanup = re.search(r"remove the copy and its ref with `([^`]+)`", section)[1]
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
         env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")} | {
             "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1", "GIT_AUTHOR_NAME": "t",
-            "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com"}
+            "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+            "TMPDIR": str(root)}
         def git(*args, cwd=root / "work"):
             return subprocess.run(["git", *args], cwd=cwd, env=env, check=True, capture_output=True,
                                   text=True).stdout.strip()
         git("init", "-q", "--bare", "origin.git", cwd=root)
         git("init", "-q", "work", cwd=root)
         git("remote", "add", "origin", str(root / "origin.git"))
-        git("commit", "-q", "--allow-empty", "-m", "old")
+        (root / "work" / "ci").mkdir()
+        (root / "work" / "ci" / "trusted.py").write_text("# old\n")
+        git("add", ".")
+        git("commit", "-q", "-m", "old")
         git("push", "-q", "origin", "HEAD:refs/heads/main", "HEAD:refs/heads/other")
         old = git("rev-parse", "HEAD")
         git("commit", "-q", "--allow-empty", "-m", "new")
@@ -458,9 +457,23 @@ class RecipeTests(unittest.TestCase):
         git("update-ref", "refs/remotes/origin/main", old)
         git("config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
         git("fetch", "-q", "origin")
-        self.assertEqual(git("rev-parse", parse), old)  # the plain fetch left it stale
-        git("fetch", "-q", "origin", fetch)
-        self.assertEqual(git("rev-parse", "--verify", parse), new)
+        self.assertEqual(git("rev-parse", "refs/remotes/origin/main"), old)  # a plain fetch leaves it stale
+        ran = subprocess.run(["bash", "-c", setup + '\necho "ref: $ref"'], cwd=root / "work", env=env,
+                             capture_output=True, text=True)
+        self.assertEqual(ran.returncode, 0, ran.stderr)
+        printed = dict(line.split(": ", 1) for line in ran.stdout.splitlines() if ": " in line)
+        self.assertEqual(printed["main"], new)
+        copy = Path(printed["copy"])
+        self.assertEqual(git("rev-parse", "HEAD", cwd=copy / "main"), new)
+        self.assertTrue(printed["ref"].startswith("refs/assay-check/"))
+        self.assertEqual(git("rev-parse", printed["ref"]), new)
+        self.assertEqual(git("rev-parse", "refs/remotes/origin/main"), old)  # the shared ref is not touched
+        # The cleanup, run in a new shell with only the printed copy path written out, leaves nothing.
+        subprocess.run(["bash", "-c", f'tmp="{copy}"; ' + cleanup], cwd=root / "work", env=env, check=True,
+                       capture_output=True)
+        self.assertFalse(copy.exists())
+        self.assertEqual(git("for-each-ref", "refs/assay-check/"), "")
+        self.assertNotIn(str(copy), git("worktree", "list"))
 
     def test_the_kubernetes_recipe_stores_only_the_list_line_of_the_ignored_env(self):
         pattern = "'^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*='"

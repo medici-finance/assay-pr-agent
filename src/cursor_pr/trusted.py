@@ -48,8 +48,6 @@ MAX_FILE_BYTES = 1 << 20
 log = logging.getLogger(__name__)
 # The problem last logged, so it is logged once while it lasts and again if it comes back.
 _reported = {"last": None}
-# Forge-named single-label installations already warned about.
-_forge_named = set()
 
 
 class TrustError(ValueError):
@@ -98,6 +96,9 @@ def parse(value):
         if match[3].split("/", 1)[0].endswith(":443") or match[3] != installation("https://" + match[3]):
             raise TrustError(f"{NAME} entry {position} names its installation in a form other than "
                              "host[:port][/path], with no default port and no trailing slash")
+        if re.split(r"[:/]", match[3], maxsplit=1)[0] in ("github", "gitlab"):
+            raise TrustError(f"{NAME} entry {position} names a forge, not its installation: "
+                             "write its host, such as login:123@github.com")
         entries.append(Submitter(match[3], match[1], int(match[2])))
     ids = [(entry.installation, entry.id) for entry in entries]
     if len(set(ids)) != len(ids):
@@ -210,14 +211,6 @@ def submitters(environ=None):
     if _reported["last"] is not None:
         _reported["last"] = None
         log.warning("%s can be used again" if entries is not None else "%s is no longer configured", NAME)
-    for entry in entries or ():
-        # A host named just `github` or `gitlab` is valid, but more often a typo for github.com or
-        # gitlab.com: say so once, without quoting the entry's account.
-        if re.split(r"[:/]", entry.installation, maxsplit=1)[0] in ("github", "gitlab") \
-                and entry.installation not in _forge_named:
-            _forge_named.add(entry.installation)
-            log.warning("%s has an entry for the installation %s, a host named like a forge; if you meant "
-                        "github.com or gitlab.com, write that", NAME, entry.installation)
     return entries
 
 

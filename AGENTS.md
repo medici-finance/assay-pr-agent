@@ -133,14 +133,15 @@ Automation here acts only on items from trusted accounts or items a trusted pers
 - **Set up once per run.** Every command below runs the checker as `python3 "$TRUSTED"`, from a new worktree of the default branch that belongs to this run alone. Run the setup from a clone whose `origin` is the base repository, not a fork:
 
   ```sh
-  git fetch origin +refs/heads/main:refs/remotes/origin/main &&       # main named explicitly, whatever the clone's refspec
-    main="$(git rev-parse --verify 'refs/remotes/origin/main^{commit}')" && echo "main: $main" &&
-    tmp="$(mktemp -d)" && echo "copy: $tmp" &&                        # new for this run, never shared or reused
+  tmp="$(mktemp -d)" && echo "copy: $tmp" &&                        # new for this run, never shared or reused
+    ref="refs/assay-check/${tmp##*/}" &&                              # this run's own ref, named after the copy
+    git fetch origin "+refs/heads/main:$ref" &&                       # main named explicitly, whatever the clone's refspec
+    main="$(git rev-parse --verify "$ref^{commit}")" && echo "main: $main" &&
     git worktree add --quiet --detach "$tmp/main" "$main" &&          # exactly the commit that fetch returned
     TRUSTED="$tmp/main/ci/trusted.py" && echo "checker: $TRUSTED"
   ```
 
-  The fetch names `main` explicitly, so it updates the copy even in a clone whose configured refspec leaves `main` out, and the worktree is built from the commit it returned. If it does not print the `checker:` line, stop the run. When the run ends, however it ends, remove the copy with `git worktree remove --force "$tmp/main"; rm -rf "$tmp"; git worktree prune`. In a harness that starts a new shell per command, write both printed paths out in each later command, the cleanup included. The copy has no `.env` (it is git-ignored). A loop takes the list as a file, passed on each checker command, `REVIEW_TRUSTED_FILE=<the path the operator gives you> python3 "$TRUSTED" ...`. Never export it, and never keep `REVIEW_TRUSTED_SUBMITTERS` in the loop's shell, where the item's code could read it (the checker also refuses when both are set). Without a list, it exits 2. Every `python3 "$TRUSTED"` below means that command with the list passed this way.
+  The fetch names `main` explicitly, so it works even in a clone whose configured refspec leaves `main` out. It writes into a ref of this run's own, which no other run or fetch moves, and the worktree is built from the commit it returned. If it does not print the `checker:` line, stop the run. When the run ends, however it ends, remove the copy and its ref with `git worktree remove --force "$tmp/main"; git update-ref -d "refs/assay-check/${tmp##*/}"; rm -rf "$tmp"; git worktree prune`. In a harness that starts a new shell per command, write both printed paths out in each later command, the cleanup included. The copy has no `.env` (it is git-ignored). A loop takes the list as a file, passed on each checker command, `REVIEW_TRUSTED_FILE=<the path the operator gives you> python3 "$TRUSTED" ...`. Never export it, and never keep `REVIEW_TRUSTED_SUBMITTERS` in the loop's shell, where the item's code could read it (the checker also refuses when both are set). Without a list, it exits 2. Every `python3 "$TRUSTED"` below means that command with the list passed this way.
 - Before an agent loop acts on an issue or pull request (dispatching work on it, pushing to it, posting a review command on it, merging it), bind the check to what you read:
   1. Read the item into a file of its own, `item="$(mktemp)"`, then `GH_HOST=github.com gh pr view <N> --repo <owner/repo> --json title,body,headRefOid > "$item"` (`GH_HOST=github.com gh issue view <N> --repo <owner/repo> --json title,body > "$item"` for an issue).
   2. Run `python3 "$TRUSTED" item <owner/repo#N> --expect-head <headRefOid> --expect-digest "$(python3 "$TRUSTED" digest "$item")"` (no `--expect-head` for an issue).
