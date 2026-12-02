@@ -451,7 +451,7 @@ func peakRSS(cmd *exec.Cmd) int64 {
 		return 0
 	}
 	if runtime.GOOS == "darwin" {
-		return ru.Maxrss // bytes
+		return int64(ru.Maxrss) // bytes
 	}
-	return ru.Maxrss * 1024 // kilobytes on Linux
+	return int64(ru.Maxrss) * 1024 // kilobytes on Linux (int32 on 32-bit platforms)
 }

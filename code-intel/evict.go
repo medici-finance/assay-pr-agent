@@ -91,17 +91,18 @@ func setUse(path string, t time.Time) error {
 // touchNow sets a file's times to the current time (utimensat with UTIME_NOW), which a user who
 // may write the file can do without owning it.
 func touchNow(path string) error {
-	var now int64
+	// Constants, so Nsec takes them at whatever width the platform gives it (int32 on 32-bit ones).
+	var now syscall.Timespec
 	switch runtime.GOOS {
 	case "linux":
-		now = 1<<30 - 1
+		now.Nsec = 1<<30 - 1
 	case "darwin", "freebsd":
-		now = -1
+		now.Nsec = -1
 	default:
 		// Elsewhere the value differs (on OpenBSD -1 leaves the time as it is): refuse, not pretend.
 		return &fs.PathError{Op: "touch", Path: path, Err: errors.ErrUnsupported}
 	}
-	ts := []syscall.Timespec{{Nsec: now}, {Nsec: now}}
+	ts := []syscall.Timespec{now, now}
 	if err := syscall.UtimesNano(path, ts); err != nil {
 		return &fs.PathError{Op: "touch", Path: path, Err: err}
 	}
@@ -425,7 +426,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		shaDirs, err := os.ReadDir(filepath.Join(root, rd.Name()))
 		if err != nil {
 			failures = append(failures, err)
-			hidden = true
+			// Only a configured repository's bytes count toward the budget; a removed one's are
+			// left alone and do not hold the rule.
+			hidden = hidden || known
 		}
 		for _, sd := range shaDirs {
 			if !sd.IsDir() {
@@ -434,7 +437,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			toolDirs, err := os.ReadDir(filepath.Join(root, rd.Name(), sd.Name()))
 			if err != nil {
 				failures = append(failures, err)
-				hidden = true
+				hidden = hidden || known
 			}
 			for _, td := range toolDirs {
 				if ctx.Err() != nil {

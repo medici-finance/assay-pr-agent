@@ -1210,3 +1210,29 @@ func TestALinkInPlaceOfTheOldTrashIsNotFollowed(t *testing.T) {
 		t.Fatal("the pass deleted what a link in place of the old trash named")
 	}
 }
+
+// A removed repository's leftover the pass cannot list is reported, but its bytes never counted
+// toward the budget, so it does not hold the size rule for the configured ones.
+func TestAnUnlistableRemovedRepositoryDoesNotHoldTheSizeRule(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	configured := head(t, store, sha1, StateReady, 10, now.Add(-2*time.Hour))
+	gone := filepath.Join(store.root, "indexes", repoID("github.com/o/gone"))
+	if err := os.MkdirAll(filepath.Join(gone, sha2), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	os.Chmod(gone, 0o000)
+	t.Cleanup(func() { os.Chmod(gone, 0o750) })
+	policy := testPolicy
+	policy.MaxBytes = 1
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if err == nil || !strings.Contains(err.Error(), gone) {
+		t.Fatalf("an unlistable removed repository was not reported: %v", err)
+	}
+	if exists(configured) || len(evicted) != 1 {
+		t.Fatalf("the size rule waited for a removed repository: evicted %v", evicted)
+	}
+}
