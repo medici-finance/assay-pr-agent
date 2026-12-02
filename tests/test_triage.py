@@ -1979,8 +1979,9 @@ class RevisionTwoTests(TriageCase):
 
 
 
-UNTIED = ("change #9 merged into another branch has a default-branch commit ending in its number that local Git "
-          "does not show to be its squash: no merge commit is shown for it")
+UNTIED = ("change #9 merged into another branch has a default-branch commit ending in its number, which is not taken "
+          "for its squash: local Git cannot tell a picked squash from a commit that only cites the change, so no merge "
+          "commit is shown for it")
 
 
 class FollowUpsFrom287Tests(TriageCase):
@@ -2009,23 +2010,24 @@ class FollowUpsFrom287Tests(TriageCase):
         forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base=base)])
         return triage.report_issue(self.project("github"), 5, forge)
 
-    def test_a_backported_squash_with_an_edited_subject_ties_its_change(self):
+    def test_a_backported_squash_with_an_edited_subject_stays_untied_and_says_why(self):
+        # #294 revision 1: the base-branch inference was dropped; a picked squash cannot be told from a citing commit.
         squash = self.release_squash()
         commit(self.repo, "Other work", **{"src/other.py": "x\n"})  # The pick then gets a parent of its own.
         git(self.repo, "cherry-pick", squash)
-        pick = git(self.repo, "rev-parse", "HEAD")
         report = self.widget_report()
-        self.assertEqual(report["linked_changes"][0]["merge_commit"], pick)
-        self.assertTrue(report["delivered"])
-        self.assertNotIn(UNTIED, report["incomplete"])
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertFalse(report["delivered"])
+        self.assertIn(UNTIED, report["incomplete"])
 
-    def test_a_release_squash_merged_into_main_ties_its_change(self):
-        squash = self.release_squash()
+    def test_a_release_squash_merged_into_main_stays_untied_and_says_why(self):
+        self.release_squash()
         commit(self.repo, "Other work", **{"src/other.py": "x\n"})
         git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge branch 'release'", "release")
         report = self.widget_report()
-        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
-        self.assertTrue(report["delivered"])
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertFalse(report["delivered"])
+        self.assertIn(UNTIED, report["incomplete"])
 
     def test_a_citing_commit_is_no_copy_of_the_release_squash(self):
         self.release_squash()
@@ -2065,7 +2067,6 @@ class FollowUpsFrom287Tests(TriageCase):
                 seen.clear()
                 self.assertIsNone(self.widget_report(base)["linked_changes"][0]["merge_commit"])
                 self.assertFalse([args for args in seen if any(base in str(arg) for arg in args)])
-        self.assertTrue(triage.branch_name("release+hotfix/über"))
 
     def test_the_raw_read_limit_keeps_the_same_commits_however_the_output_is_read(self):
         for n in range(20):
@@ -2109,16 +2110,6 @@ class FollowUpsFrom287Tests(TriageCase):
         self.assertIsNone(report["linked_changes"][0]["merge_commit"])
         self.assertFalse(report["delivered"])
 
-    def test_a_path_named_like_the_base_ref_does_not_stop_the_lookup(self):
-        squash = self.release_squash()
-        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
-        git(self.repo, "cherry-pick", squash)
-        pick = git(self.repo, "rev-parse", "HEAD")
-        (self.repo / "refs/remotes/origin").mkdir(parents=True)
-        (self.repo / "refs/remotes/origin/release").write_text("x\n")
-        (self.repo / pick).write_text("x\n")
-        self.assertEqual(self.widget_report()["linked_changes"][0]["merge_commit"], pick)
-
     def test_an_unchecked_base_branch_tie_is_reported(self):
         squash = self.release_squash()
         commit(self.repo, "Other work", **{"src/other.py": "x\n"})
@@ -2135,22 +2126,6 @@ class FollowUpsFrom287Tests(TriageCase):
         report = self.widget_report()
         self.assertIsNone(report["linked_changes"][0]["merge_commit"])
         self.assertIn(UNTIED, report["incomplete"])
-
-    def test_a_change_no_report_links_costs_no_base_branch_lookup(self):
-        squash = self.release_squash()
-        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
-        git(self.repo, "cherry-pick", squash)
-        forge = FakeForge([issue(5, "Widget"), issue(6, "Other")],
-                          [change(9, "Fix widget", "Closes #5", base="release")])
-        with patch.object(triage.Git, "base_index", side_effect=AssertionError("looked up")):
-            report = triage.report_issue(self.project("github"), 6, forge)
-        self.assertEqual(report["linked_changes"], [])
-
-    def test_a_merge_time_without_an_offset_is_utc(self):
-        self.assertEqual(triage.epoch("2026-11-03T00:00:00"), triage.epoch("2026-11-03T00:00:00Z"))
-        self.assertIsNone(triage.epoch("not a time"))
-        self.assertFalse(triage.branch_name("HEAD"))
-
 
     def test_only_the_commit_nearest_the_merge_time_stands_for_the_squash(self):
         # An earlier release commit dated into the window reaches main; the real squash, at the merge time, does not.
@@ -2175,19 +2150,16 @@ class FollowUpsFrom287Tests(TriageCase):
         self.assertIsNone(self.widget_report()["linked_changes"][0]["merge_commit"])
 
 
-    def test_a_revert_of_the_change_marks_the_pick_a_report_ties(self):
+    def test_a_revert_of_an_untied_change_still_reads_as_reverted(self):
         squash = self.release_squash("Widget fix (#9)\n\nFixes #5")
         commit(self.repo, "Port the release notes (#9)\n\nFixes #5", **{"NOTES.md": "notes\n"})
-        cited = git(self.repo, "rev-parse", "HEAD")
         git(self.repo, "cherry-pick", squash)
-        pick = git(self.repo, "rev-parse", "HEAD")
         commit(self.repo, 'Revert "Widget fix (#9)"\n\nReverts org/repo#9')
         forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base="release")])
         report = triage.report_issue(self.project("github"), 5, forge)
-        self.assertEqual(report["linked_changes"][0]["merge_commit"], pick)
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
         self.assertTrue(report["linked_changes"][0]["reverted"])
-        marks = {row["sha"]: row["reverted"] for row in report["commits"]}
-        self.assertEqual((marks.get(pick), marks.get(cited)), (True, False))
+        self.assertIn(UNTIED, report["incomplete"])
 
     def test_a_mentioned_change_left_untied_is_explained_too(self):
         commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
@@ -2197,21 +2169,6 @@ class FollowUpsFrom287Tests(TriageCase):
         self.assertIn(UNTIED, report["incomplete"])
 
 
-    def test_a_pick_on_other_paths_shows_no_patch(self):
-        self.release_squash()
-        commit(self.repo, "Port notes (#9)", **{"NOTES.md": "notes\n"})
-        shown, stream = [], triage.Git.stream
-
-        def recorded(git, *args, **kwargs):
-            shown.append(args)
-            return stream(git, *args, **kwargs)
-
-        with patch.object(triage.Git, "stream", recorded):
-            self.assertIsNone(self.widget_report()["linked_changes"][0]["merge_commit"])
-        self.assertTrue(any("--raw" in args for args in shown))
-        self.assertFalse(any("-p" in args for args in shown))
-
-    # Revision 1 of #294: whitespace inside a changed line counts, and a stale base ref ties nothing.
     def test_whitespace_inside_a_changed_line_makes_another_patch(self):
         self.release_squash(**{"src/label.py": 'label = "a b"\n'})
         commit(self.repo, "Port label (#9)", **{"src/label.py": 'label = "ab"\n'})
@@ -2227,7 +2184,7 @@ class FollowUpsFrom287Tests(TriageCase):
         self.assertIsNone(report["linked_changes"][0]["merge_commit"])
         self.assertIn(UNTIED, report["incomplete"])
 
-    def test_a_base_ref_that_reaches_the_merge_time_still_ties(self):
+    def test_a_base_ref_that_reaches_the_merge_time_ties_nothing_either(self):
         notes = self.release_squash("Release notes (#9)", "2026-11-02T23:55:00Z", **{"NOTES.md": "notes\n"})
         git(self.repo, "checkout", "-q", "release")
         self.dated_commit("Later release work", "2026-11-03T01:00:00Z", **{"src/later.py": "x\n"})
@@ -2235,7 +2192,24 @@ class FollowUpsFrom287Tests(TriageCase):
         git(self.repo, "checkout", "-q", "main")
         commit(self.repo, "Other work", **{"src/other.py": "x\n"})
         git(self.repo, "cherry-pick", notes)
-        self.assertEqual(self.widget_report()["linked_changes"][0]["merge_commit"], git(self.repo, "rev-parse", "HEAD"))
+        report = self.widget_report()
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertIn(UNTIED, report["incomplete"])
+
+
+    def test_a_future_dated_release_commit_does_not_vouch_for_a_stale_ref(self):
+        # origin/release was fetched before #9 was squashed, but an older commit on it carries a future date.
+        git(self.repo, "checkout", "-q", "-b", "release")
+        self.dated_commit("Skewed clock", "2027-01-01T00:00:00Z", **{"src/skew.py": "x\n"})
+        notes = self.dated_commit("Release notes (#9)", "2026-11-02T23:55:00Z", **{"NOTES.md": "notes\n"})
+        git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "cherry-pick", notes)
+        report = self.widget_report()
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertFalse(report["delivered"])
+        self.assertIn(UNTIED, report["incomplete"])
 
 
 if __name__ == "__main__":
