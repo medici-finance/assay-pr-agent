@@ -496,9 +496,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   unknown when the symbol is of the head's own modules (scip-go gives them the commit as their
   version) and no module has the symbol's module path, or when it records no requires (a head
   indexed before an unreadable `go.mod` was recorded as requiring anything records it so). All
-  of these are searched in the
-  status's order: metadata decides which modules are searched, never in what order, so a
-  module too large to load does not take the place of an earlier one that fits. References to a dependency no `go.mod` names
+  of these are taken in the status's order: metadata decides which modules are searched, never
+  in what order. References to a dependency no `go.mod` names
   (one that only such modules may require) search the asking module and those, and list the other
   modules in `incomplete`. References to the standard library search the asking module only,
   and list the others: any module may use it, so it would load them all (a module of the head
@@ -513,28 +512,29 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   library's definition is answered by the asking module (or, asked by name, as below); a
   module whose path is unknown is not loaded to look for its definition, but listed (unless,
   asked by name, its `go.mod` names the symbol's module);
-- a `references` search searches the asking module, then the defining one, then the others
-  in the status's order,
-  while together they fit half the cache by their estimated heap and by its entries
-  (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
-  head's other queries (a module loaded before counts at its measured estimate, one never
-  loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
-  A module already loaded is always searched, as using it loads and evicts nothing; its heap
-  and its entry still count toward what a later load must fit beside.
-  The first module that would not fit, and every later one not loaded already, is listed in
-  `incomplete` (otherwise each retry would evict what the last one loaded, and time out); a
-  module loaded already after it is still searched;
+- a search fits half the cache by its modules' estimated heap and by its entries
+  (`CODE_INTEL_MAX_LOADED`), leaving the rest to the head's other queries (a module loaded
+  before counts at its measured estimate, one never loaded at 1.5 times its index size, so the
+  first search that loads it may overshoot once). It searches the asking module and every
+  module already loaded first: using them loads nothing, makes them the most recently used, so
+  that no load this search makes evicts them, and their heap counts toward what a load must
+  fit beside. It then loads the others, the defining module first and the rest in the status's
+  order, each that still fits; one that does not is skipped and listed in `incomplete`, and the
+  search goes on with the next. So a module too large to load never keeps a later one that fits
+  from being searched, whatever their order;
 - a query by symbol starts from the module that defines it, or else the first one that may
   require it (it names it, is taken to require anything, or its path is unknown), or else (the
   standard library, or a dependency no `go.mod` names) the first module, as before modules
   metadata was recorded: that metadata only adds modules to search after the starting one,
   and never moves the start. `references` searches the others that may refer to it too. When
   neither the starting module nor a module searched for its definition knows the symbol, a
-  `definition` then searches the modules whose `go.mod` names the symbol's module, in the
-  status's order and within the same budget, and stops at the first that knows it, which
-  answers. The others are listed in `incomplete` unless the module that answers knows the
-  symbol (or one whose path is unknown defines it) and no module that could define it was
-  left unsearched.
+  `definition` then searches the modules whose `go.mod` names the symbol's module, within the
+  same budget. For a dependency's symbol, which no module of the head defines, it stops at the
+  first that knows it, which answers. For a symbol of the head's own modules it stops only at
+  one that defines it; if none does, the first that uses it answers (`ok` with no results), and
+  those that did not fit are listed. The others are listed in `incomplete` unless the module
+  that answers knows the symbol (or one whose path is unknown defines it) and no module that
+  could define it was left unsearched.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

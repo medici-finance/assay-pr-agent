@@ -426,7 +426,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			ids = slices.Insert(slices.Delete(ids, i, i+1), 1, target)
 		}
 	}
-	locs, truncated, known, rest, _, err := a.search(ctx, dir, st, home, homeID, ids, key, false, false, nil, limit)
+	locs, truncated, known, rest, _, err := a.search(ctx, dir, st, home, homeID, ids, key, false, stopNever, nil, limit)
 	if err != nil {
 		return Result{}, home, nil, err
 	}
@@ -444,8 +444,8 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 // many as fit (for a dependency's symbol they are listed, not loaded). When only a module whose
 // path is unknown uses the symbol and none searched defines it, the answer is ok with no
 // results. Asked by name, when no module searched so far knows the symbol, the modules whose
-// go.mod names its module are searched too, in order, until one knows it, and that one
-// answers with its own definition. Every module that may define the symbol and was not
+// go.mod names its module are searched too, until one knows it (for a dependency's symbol) or
+// defines it (for one of the head's own modules), and that one answers with its own definition. Every module that may define the symbol and was not
 // searched is listed in the answer's incomplete, as are those in unsearched (modules that may
 // mention the symbol) unless the module that answers knows the symbol and no module that may
 // define it is left.
@@ -509,7 +509,7 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		rest = candidates[1:]
 		candidates = candidates[:1]
 	} else if len(candidates) > 1 {
-		locs, truncated, known, left, _, err := a.search(ctx, dir, st, home, homeID, candidates[1:], key, true, false, b, limit)
+		locs, truncated, known, left, _, err := a.search(ctx, dir, st, home, homeID, candidates[1:], key, true, stopNever, b, limit)
 		if err != nil {
 			return Result{}, home, nil, err
 		}
@@ -528,10 +528,12 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 	var knower *Head
 	if p.Path == "" && !home.known(key) && !othersKnow {
 		// Asked by name, and neither the home module nor a module searched above knows the
-		// symbol: the modules whose go.mod names its module are searched after it, in the
-		// status's order and within what is left of the same budget, until one knows it. That
-		// one answers, as the home module would have had it known the symbol. The start does
-		// not move: the home module is asked first.
+		// symbol: the modules whose go.mod names its module are searched after it, within what
+		// is left of the same budget. For a dependency's symbol, which no module of the head
+		// defines, the search ends at the first that knows it, which answers as the home module
+		// would have had it known the symbol. For a symbol of the head's own modules it ends
+		// only at one that defines it: one that only uses it answers when none does, and those
+		// that did not fit are listed. The start does not move: the home module is asked first.
 		var naming []string
 		for _, run := range st.Indexers {
 			if isGo(run) && run.State == "ok" && run.Language != homeID && !slices.Contains(searched, run.Language) &&
@@ -540,9 +542,20 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			}
 		}
 		if len(naming) > 0 {
-			_, _, _, left, k, err := a.search(ctx, dir, st, home, homeID, naming, key, true, true, b, limit)
+			stop := stopKnown
+			if inRepository(st, sym) {
+				stop = stopDefined
+			}
+			locs, truncated, _, left, k, err := a.search(ctx, dir, st, home, homeID, naming, key, true, stop, b, limit)
 			if err != nil {
 				return Result{}, home, nil, err
+			}
+			if stop == stopDefined {
+				// Not searched, so it may define the symbol too: listed whatever answers.
+				rest = append(rest, left...)
+			}
+			if len(locs) > 0 {
+				return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, rest, nil
 			}
 			knower = k
 			for _, id := range naming {
@@ -579,55 +592,68 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 }
 
 // budget is what one query's searches have used of its share of the cache: the estimated heap
-// of the modules searched, the modules loaded (the home module counted), and whether one was
-// cut, after which none is loaded.
+// of the modules searched, and the modules loaded (the home module counted).
 type budget struct {
 	used  int64
 	loads int
-	cut   bool
 }
 
-// search looks a symbol key up in modules ids, the home module (already loaded) among them: its
-// definitions (defs) or its other occurrences. It returns their locations merged in path order,
-// at most limit, whether any module knew the key, and the modules it did not search.
+// stopAt says when a search ends before it has searched every module.
+type stopAt int
+
+const (
+	stopNever   stopAt = iota
+	stopKnown          // at the first module, other than home, that knows the key
+	stopDefined        // at the first module that defines it
+)
+
+// search looks a symbol key up in modules ids, the home module (already loaded) among them or
+// not: its definitions (defs) or its other occurrences. It returns their locations merged in
+// path order, at most limit, whether any module knew the key, the modules it did not search,
+// and the module (other than home) that ended the search under stop, else the first that knew
+// the key.
 //
 // The modules searched must fit the cache together, by their estimated heap: otherwise each
 // load evicts one this search already used, and every retry times out reloading them. A
 // module loaded before counts at its estimated heap, remembered past eviction; one never
 // loaded, at its index size times residentPerIndexByte (another module's heap-per-byte says
 // little: a small module's is mostly fixed overhead), so a search that loads it may overshoot
-// once, and later ones use what it measured. A module that would not fit is skipped and named
-// as not searched, as is every later one not loaded already; a module already loaded after it
-// is still searched.
+// once, and later ones use what it measured.
 // A search takes at most half the cache, so it does not evict what the head's other queries
 // (its other modules, its other languages) keep loaded. It loads at most half the cache's
 // entries too (queryEntries): the default (128) leaves 64, the Go modules a head may have,
-// so that binds only when it is set lower. A module already loaded is always searched; its
-// heap still counts toward what a later load must fit beside.
+// so that binds only when it is set lower.
+//
+// The modules already loaded are searched first: they cost no load, their heap counts toward
+// what a later load must fit beside, and using them makes them the most recently used, so a
+// load this search makes evicts none of them. The others are then loaded in ids' order, each
+// that still fits; one that does not is skipped and named as not searched, and the search goes
+// on with the next, so which modules are searched does not depend on their order.
 func (a *API) search(ctx context.Context, dir string, st Status, home *Head, homeID string, ids []string, key string,
-	defs, stop bool, b *budget, limit int) (locs []Location, truncated, known bool, unsearched []string, knower *Head, err error) {
+	defs bool, stop stopAt, b *budget, limit int) (locs []Location, truncated, known bool, unsearched []string, found *Head, err error) {
 	if b == nil {
 		b = &budget{loads: 1} // the home module
 	}
-	for i, id := range ids {
-		if stop && knower != nil {
-			// A module before this one knows the key: this one and those after it are not
-			// searched.
-			unsearched = append(unsearched, ids[i:]...)
-			break
+	var warm, cold []string
+	var knower *Head
+	for _, id := range ids {
+		if id == homeID || a.isLoaded(dir, st, id) {
+			warm = append(warm, id)
+		} else {
+			cold = append(cold, id)
 		}
+	}
+	order := append(warm, cold...)
+	for i, id := range order {
 		h := home
-		if id != homeID && !a.isLoaded(dir, st, id) {
-			if b.cut || b.loads >= a.queryEntries() || !a.fits(dir, st, id, b.used) {
-				// After one is cut, no other is loaded: a later load could evict a module
-				// further on that is loaded now, and each retry would load the other back.
-				b.cut = true
-				unsearched = append(unsearched, id)
-				continue
-			}
-			b.loads++
-		}
 		if id != homeID {
+			if i >= len(warm) {
+				if b.loads >= a.queryEntries() || !a.fits(dir, st, id, b.used) {
+					unsearched = append(unsearched, id)
+					continue
+				}
+				b.loads++
+			}
 			if h, err = a.other(ctx, dir, st, id); h == nil {
 				if err != nil {
 					return nil, false, false, nil, nil, err
@@ -638,14 +664,26 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 		}
 		b.used += h.Resident()
 		known = known || h.known(key)
-		if id != homeID && knower == nil && h.known(key) {
-			knower = h
-		}
-		found, more, err := h.Locations(ctx, key, defs, limit)
+		more, cut, err := h.Locations(ctx, key, defs, limit)
 		if err != nil {
 			return nil, false, false, nil, nil, err
 		}
-		locs, truncated = append(locs, found...), truncated || more
+		locs, truncated = append(locs, more...), truncated || cut
+		if id == homeID {
+			continue
+		}
+		if stop == stopKnown && h.known(key) || stop == stopDefined && len(h.defs[key]) > 0 {
+			// This one ends the search: those after it are not searched.
+			unsearched = append(unsearched, order[i+1:]...)
+			found = h
+			break
+		}
+		if knower == nil && h.known(key) {
+			knower = h
+		}
+	}
+	if found == nil {
+		found = knower
 	}
 	// Each module's locations are in path order; together they are sorted again, so a
 	// truncated answer is still the first `limit` in path order.
@@ -662,7 +700,7 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 	if len(locs) > limit {
 		locs, truncated = locs[:limit], true
 	}
-	return locs, truncated, known, unsearched, knower, nil
+	return locs, truncated, known, unsearched, found, nil
 }
 
 // queryEntries is how many cache entries one query may load: half of MaxLoaded, so that the
