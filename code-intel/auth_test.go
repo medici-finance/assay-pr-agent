@@ -479,11 +479,14 @@ func TestAWaiterWithTimeLeftRetriesAReviewThatTimedOut(t *testing.T) {
 	a.ReviewTimeout = 100 * time.Millisecond
 	go func() {
 		// The first review is held past its own limit; the next one is answered.
-		waitFor(t, func() bool {
+		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
 			stubMu.Lock()
-			defer stubMu.Unlock()
-			return k.cancelled == 1
-		})
+			n := k.cancelled
+			stubMu.Unlock()
+			if n == 1 {
+				break
+			}
+		}
 		close(k.gate)
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -499,6 +502,7 @@ func TestAWaiterPastItsDeadlineGetsNoSharedDecision(t *testing.T) {
 			gate: make(chan struct{}), entered: make(chan struct{}, 16)}
 		a := newAuth(k)
 		ctx, cancel := context.WithCancel(context.Background())
+		t.Cleanup(func() { testHookAfterJoin = nil })
 		// Between joining and waiting, the request's deadline passes and the review finishes:
 		// both are ready when it waits.
 		testHookAfterJoin = func() {
@@ -529,9 +533,27 @@ func TestAFullRefusalShareEvictsOnlyEnoughToMakeRoom(t *testing.T) {
 		now = now.Add(100 * time.Millisecond)
 	}
 	calls := k.count()
-	for i := 2; i < 9; i++ { // the newest ones are still cached
+	for i := 1; i < 9; i++ { // only the oldest made room; the others are still cached
 		if d, _ := a.Authorize(context.Background(), "bad"+strconv.Itoa(i), "get", "r"); d != Forbidden || k.count() != calls {
 			t.Fatalf("bad%d: %v; reviewed again (%d calls, was %d)", i, d, k.count(), calls)
 		}
+	}
+}
+
+func TestNoRetryWithTooLittleTimeLeft(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
+		gate: make(chan struct{}), entered: make(chan struct{}, 16)}
+	a := newAuth(k)
+	a.ReviewTimeout = 100 * time.Millisecond
+	// The shared review times out with 30 ms of the request's own left: less than half of a
+	// review's limit, so no second review is started that it would only abandon.
+	ctx, cancel := context.WithTimeout(context.Background(), 130*time.Millisecond)
+	defer cancel()
+	if d, _ := a.Authorize(ctx, "tok", "get", "r"); d != Unavailable {
+		t.Fatal(d)
+	}
+	close(k.gate)
+	if n := k.count(); n != 1 {
+		t.Fatalf("%d review calls, want only the one that timed out", n)
 	}
 }

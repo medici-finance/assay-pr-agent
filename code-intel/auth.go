@@ -160,9 +160,9 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
 	d, reason, timedOut := a.attempt(ctx, key, token, verb, repo)
-	if timedOut && ctx.Err() == nil {
+	if timedOut && a.timeLeft(ctx) >= a.reviewLimit()/2 {
 		// The shared review ran out of its own time, which began with whichever request
-		// started it; this request still has some of its own, so it tries once more.
+		// started it; this request still has a fair share of its own, so it tries once more.
 		d, reason, _ = a.attempt(ctx, key, token, verb, repo)
 	}
 	return d, reason
@@ -187,11 +187,7 @@ func (a *KubeAuthorizer) attempt(ctx context.Context, key [32]byte, token, verb,
 	if !ok {
 		// The review runs apart from the request that started it, within its own limit: a
 		// request that ends early cancels nothing the others wait on.
-		limit := a.ReviewTimeout
-		if limit <= 0 {
-			limit = authTimeout
-		}
-		reviewCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), limit)
+		reviewCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.reviewLimit())
 		call = &inflight{done: make(chan struct{}), cancel: cancel}
 		if a.inflight == nil {
 			a.inflight = map[[32]byte]*inflight{}
@@ -311,6 +307,25 @@ func (a *KubeAuthorizer) store(key [32]byte, c cached) {
 type aged struct {
 	key     [32]byte
 	expires time.Time
+}
+
+func (a *KubeAuthorizer) reviewLimit() time.Duration {
+	if a.ReviewTimeout > 0 {
+		return a.ReviewTimeout
+	}
+	return authTimeout
+}
+
+// timeLeft is how long ctx has before it ends: none once it has, and the review limit when it
+// has no deadline.
+func (a *KubeAuthorizer) timeLeft(ctx context.Context) time.Duration {
+	if ctx.Err() != nil {
+		return 0
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		return time.Until(deadline)
+	}
+	return a.reviewLimit()
 }
 
 func (a *KubeAuthorizer) maxCached() int {
