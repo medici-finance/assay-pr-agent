@@ -1282,6 +1282,55 @@ class RevisionFourRoundTwoTests(TriageCase):
         self.assertEqual(triage.links(self.project("github"), "> quoted\n\nCloses #5"), {5: "closes"})
 
 
+class RevisionFourRoundThreeTests(TriageCase):
+    def test_reads_stop_after_one_times_out(self):
+        class Stalling(FakeForge):
+            def issues(self, numbers):
+                self.calls.append(("issues", tuple(numbers)))
+                raise triage.CallTimeout("the forge read issues timed out")
+        forge = Stalling([issue(n, f"Widget {n}") for n in range(1, 30)])
+        sweep = triage.sweep(self.project("gitlab"), forge)
+        self.assertEqual(sum(call[0] == "issues" for call in forge.calls), 1)
+        self.assertFalse(sweep["complete"])
+        self.assertIn("some issue reads failed or timed out: what they would show is missing", sweep["incomplete"])
+
+
+class RevisionFourRoundThreeGitLabTests(TriageCase):
+    def test_prose_about_a_revert_reverts_nothing_on_gitlab(self):
+        forge = FakeForge([issue(5, "Widget"), issue(9, "Other")],
+                          [change(2, "Fix", "Closes #5"),
+                           change(3, "Rework", "This does not revert merge request !2; it closes #9 differently")])
+        report = triage.report_issue(self.project("gitlab"), 5, forge)
+        self.assertFalse(report["linked_changes"][0]["reverted"])
+        self.assertTrue(report["delivered"])
+
+
+class RevisionFourRoundTwoCorrectnessTests(TriageCase):
+    def test_a_deeper_indented_fence_line_does_not_close_the_fence(self):
+        self.assertEqual(triage.links(self.project("github"), "```markdown\nExample:\n    ```\nFixes #5\n```"), {})
+        self.assertEqual(triage.links(self.project("github"), "- x\n  ```\n  y\n  ```\nFixes #5"), {5: "closes"})
+
+    def test_a_squash_commit_holding_an_internal_revert_still_closes(self):
+        commit(self.repo, 'Fix login (#12)\n\n* Fix login\n\nFixes #5\n\n* Revert "debug"\n\nThis reverts commit '
+               + "a" * 40 + ".")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Login")]))
+        self.assertTrue(report["delivered"])
+
+    def test_a_whitespace_line_ends_a_block_quote(self):
+        self.assertEqual(triage.links(self.project("github"), "> original report\n    \nFixes #5"), {5: "closes"})
+
+    def test_a_subject_never_joins_the_bodys_first_paragraph(self):
+        commit(self.repo, "Handle ` in shell args\n\nFixes #5 when `x` is set")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Shell")]))
+        self.assertTrue(report["delivered"])
+
+    def test_the_body_cut_never_shortens_a_reference(self):
+        head = "x" * (triage.COMMIT_BODY - triage.COMMIT_TAIL - 4) + " #123" + "y" * 20000
+        commit(self.repo, "Big\n\n" + head)
+        report = triage.report_issue(self.project("github"), 12, FakeForge([issue(12, "Other")]))
+        self.assertEqual(report["commits"], [])
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),

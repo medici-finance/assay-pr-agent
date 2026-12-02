@@ -247,7 +247,11 @@ class Git:
             if len(parts) == 3:
                 body = parts[2]
                 if len(body) > COMMIT_BODY:
-                    body = body[:COMMIT_BODY - COMMIT_TAIL] + b"\n" + body[-COMMIT_TAIL:]
+                    # Each side loses the word the cut went through, so a cut "#123" never reads as "#12".
+                    head, tail = body[:COMMIT_BODY - COMMIT_TAIL], body[-COMMIT_TAIL:]
+                    head = re.sub(rb"\S+\Z", b"", head) if not body[len(head):len(head) + 1].isspace() else head
+                    tail = re.sub(rb"\A\S+", b"", tail) if not body[-COMMIT_TAIL - 1:-COMMIT_TAIL].isspace() else tail
+                    body = head + b"\n" + tail
                 self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], parts[1], body)))
         del entries
         self.scan_capped = len(self.commits) > COMMIT_SCAN
@@ -467,7 +471,7 @@ def without_code(text):
     text = (text or "").replace("\r\n", "\n")
     if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}|\t|[ \t]{0,3}>)", text):
         return text
-    lines, closer, paragraph, quoted = [], None, [], False
+    lines, closer, closer_indent, paragraph, quoted = [], None, 0, [], False
 
     def flush():
         # A code span may cross line breaks, but not out of its paragraph. Each line's own spans are masked as well,
@@ -503,20 +507,22 @@ def without_code(text):
                 continue
             # CommonMark: a backtick fence's info string has no backtick, so "```x```" is a code span, not a fence.
             # At any indent, as inside a list item: treating more as code only removes flags.
-            opener = re.match(r"[ \t]*(?:(`{3,})(?![^`]*`)|(~{3,}))", line)
+            opener = re.match(r"([ \t]*)(?:(`{3,})(?![^`]*`)|(~{3,}))", line)
             if opener:
                 quoted = False
-                fence = opener.group(1) or opener.group(2)
+                fence = opener.group(2) or opener.group(3)
+                # A closer indented four or more past the opener is the block's own text: the fence stays open.
                 closer = re.compile(rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$")
+                closer_indent = len(opener.group(1).expandtabs(4)) + 3
                 lines.append("")
                 continue
-            if re.match(r"(?: {4}|\t)", line):
+            if line.strip() and re.match(r"(?: {4}|\t)", line):
                 lines.append("")  # An indented code block.
                 continue
             quoted = False
-            lines.append(line)  # A blank line: it ends a paragraph and a block quote.
+            lines.append("")  # A blank line, spaces alone included: it ends a paragraph and a block quote.
             continue
-        if closer.match(line):
+        if closer.match(line) and len(line[:len(line) - len(line.lstrip(" \t"))].expandtabs(4)) <= closer_indent:
             closer = None
         lines.append("")
     flush()
@@ -548,10 +554,11 @@ def links(project, text):
 def is_revert(title, body):
     """Whether a change or commit undoes another, as Git's and the forges' revert texts say."""
     # A revert pull request merged with a merge commit carries its 'Revert "..."' title as the body's first line.
-    # A revert text quoted as code or in a block quote is an example: the change is no revert.
+    # A revert text quoted as code or in a block quote is an example: the change is no revert. The text opens the body
+    # of a revert; one further down, as in a squash of a branch that reverted a commit of its own, is not the change's.
     body = without_code(body)
     return bool(re.match(r'Revert "', title or "") or re.match(r'\s*Revert "', body)
-                or re.search(r"This reverts (?:commit|merge request)", body))
+                or re.match(r"\s*This reverts (?:commit|merge request)", body))
 
 
 def tokens(title):
@@ -567,6 +574,7 @@ class Context:
         self.reads = 0
         self.short = False  # Whether a read was ever refused for the budget.
         self.read_failed = False  # Whether a batch of issue reads failed or timed out.
+        self.stalled = False  # Whether a batch of issue reads timed out: later reads would likely wait as long.
         self.known = {}
         self.notes = []
         self.git = Git(project.checkout, deadline)
@@ -599,7 +607,8 @@ class Context:
         # Indexed once per run, so each issue costs a lookup, not a scan of every change and commit.
         self.change_links, self.commit_links = {}, {}
         reverts = (rf"(?im)^Reverts[ \t]+(?:{re.escape(project.slug)})?#([1-9][0-9]{{0,8}})(?![0-9])" if project.provider == "github"
-                   else r"(?i)\breverts?[ \t]+merge[ \t]+request[ \t]+!([1-9][0-9]{0,8})(?![0-9])")
+                   # GitLab's own revert text, on a line of its own: prose that mentions a revert reverts nothing.
+                   else r"(?im)^[ \t]*This[ \t]+reverts[ \t]+merge[ \t]+request[ \t]+!([1-9][0-9]{0,8})(?![0-9])")
         # The same revert of a change, made as a commit (GitLab's Revert button, or a squashed revert pull request):
         # only a 'Revert "..."' subject whose message opens with it.
         opening = (rf"(?i)Reverts[ \t]+(?:{re.escape(project.slug)})?#([1-9][0-9]{{0,8}})(?![0-9])" if project.provider == "github"
@@ -616,7 +625,8 @@ class Context:
                     self.reverted_changes.update(int(n) for n in undone)
                 if undone or is_revert(change.get("title"), change.get("body")):
                     continue  # A revert quotes the title it undoes: its keywords deliver nothing.
-                for number, how in links(project, f"{change.get('title', '')}\n{change.get('body', '')}").items():
+                # A blank line between: the title is a paragraph of its own, as on the forge.
+                for number, how in links(project, f"{change.get('title', '')}\n\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
         for _, subject, body in self.git.commits:
             # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
@@ -631,7 +641,7 @@ class Context:
                 remaining(deadline, 1)
             if is_revert(subject, body):
                 continue
-            for number, how in links(project, f"{subject}\n{body}").items():
+            for number, how in links(project, f"{subject}\n\n{body}").items():
                 self.commit_links.setdefault(number, []).append((sha, subject, how))
         self.titles = [("issue", n, row, tokens(row.get("title"))) for n, row in self.issues.items()]
         self.titles += [("change", n, row, tokens(row.get("title"))) for n, row in self.changes.items()]
@@ -649,12 +659,18 @@ class Context:
         for start in range(0, len(allowed), READ_BATCH):
             batch = allowed[start:start + READ_BATCH]
             self.reads += len(batch)
-            try:
-                answer = self.forge.issues(batch)
-            except (CallTimeout, source.ReviewError):
-                # Recorded as unreadable, so the batch is neither charged twice nor retried, and the run says a read
-                # failed: a timeout is never an empty answer. The note names no issue, so none is told apart.
-                answer, self.read_failed = {}, True
+            if self.stalled:
+                # One read past its time limit is enough: the run's budget is kept for the rest, and the note is the
+                # same as for the read that timed out.
+                answer = {}
+            else:
+                try:
+                    answer = self.forge.issues(batch)
+                except (CallTimeout, source.ReviewError) as exc:
+                    # Recorded as unreadable, so the batch is neither charged twice nor retried, and the run says a
+                    # read failed: a timeout is never an empty answer. The note names no issue, so none is told apart.
+                    answer, self.read_failed = {}, True
+                    self.stalled = isinstance(exc, CallTimeout)
             for row in answer.get("items", []):
                 if row.get("number") in batch:
                     self.known[row["number"]] = row
