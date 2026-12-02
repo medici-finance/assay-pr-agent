@@ -234,17 +234,8 @@ def publication_keys(project, number, head, body, dedupe_body=None, legacy_dedup
             for key_body in key_bodies]
 
 
-def comment_posted(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, **_):
-    """Whether this state volume records the comment as already posted, as post_comment would find it."""
-    directory = state / "publications"
-    keys = publication_keys(project, number, head, body, dedupe_body, legacy_dedupe_body)
-    if posted_marker(directory / (keys[0] + ".posted"), keys[0], keys[0])[0]:
-        return True
-    return len(keys) == 2 and keys[0] != keys[1] and posted_marker(directory / (keys[1] + ".posted"),
-                                                                   keys[0], keys[1])[0]
-
-
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
+    """Publish `body` once per change and head; True when it was already posted, so this call posted nothing."""
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     directory = state / "publications"
@@ -286,7 +277,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
                     private_file(primary, marker)
                 except OSError as err:
                     log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
-                    return
+                    return posted
         elif recovery is not None and recovery[0] is not None:
             # The forge only checked a previously posted summary. Keep that shared marker intact.
             path, outcome = recovery
@@ -308,6 +299,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         except OSError as err:
             log.warning("Summary is confirmed, but a deduplication marker could not be saved (%s)",
                         type(err).__name__)
+        return posted
 
 
 def valid_sha(value):

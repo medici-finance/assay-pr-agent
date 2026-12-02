@@ -478,7 +478,7 @@ def finding_row(issue):
                 f"Uncertain: {fence(issue['uncertain'])}")
 
 
-def comment(report, *, receipt_lines=(), attribution=True):
+def comment(report, *, receipt_lines=(), attribution=True, past_cap=True):
     """The posted comment. It says it is advisory, which trust boundary it used, and keeps the model's
     findings, its scanner assessments and the scanner coverage apart."""
     label = LABELS[report.get("provider", "cursor")]
@@ -587,7 +587,9 @@ def comment(report, *, receipt_lines=(), attribution=True):
         room -= size(listed)
     # The findings past the cap take what is left, after the rows that have no other place to go: the
     # follow-up comments carry the rest.
-    out += more_findings.fitted_section([row for row in more if row is not None], MAX_FINDINGS, room)
+    # past_cap=False: without the findings past the cap, which then go to the follow-up comments only.
+    out += more_findings.fitted_section([row for row in more if row is not None] if past_cap else [],
+                                        MAX_FINDINGS, room)
     return out + footer
 
 

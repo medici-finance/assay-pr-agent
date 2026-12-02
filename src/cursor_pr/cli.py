@@ -38,8 +38,8 @@ from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, 
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
-                     ci_refs, classify_absent, comment_posted, commit, forge_change, local_change, open_change, post_comment,
-                     publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
+                     ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
+                     check_publication, publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import auto_delta, buildinfo, failures, guidance_target, more_findings, native_rerun, security, visual, walkthrough, f1
 
 
@@ -1092,15 +1092,23 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         return
     if "security" in report:
         # An advisory security review is a comment of its own shape, laid out and bounded by its module.
+        rows = [row for row in security.more_rows(report) if row is not None]
+        allowed = [True]
+
         def format_security(lines, attribution):
-            return "\n".join(security.comment(report, receipt_lines=lines, attribution=attribution)) + "\n"
+            # The retry keys (attribution=False) leave the findings past the cap out, as the summary may.
+            return "\n".join(security.comment(report, receipt_lines=lines, attribution=attribution,
+                                               past_cap=attribution and allowed[0])) + "\n"
 
         text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
+        if past_cap_refused(project, int(number), head, text, rows, security.MAX_FINDINGS):
+            allowed[0] = False
+            text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
             raise ReviewError("Security review exceeded the forge comment limit")
-        rows = [row for row in security.more_rows(report) if row is not None]
-        shown = follow_up_start(project, int(number), head, state, text, options, rows, security.MAX_FINDINGS)
-        post_comment(project, int(number), head, text, state, **options)
+        already = post_comment(project, int(number), head, text, state, **options)
+        shown = follow_up_start(project, int(number), head, state, text, options, rows, security.MAX_FINDINGS,
+                                already=already)
         label = providers.LABELS[report.get("provider", "cursor")]
         post_follow_ups(project, int(number), head, state, f"{label} security review of {head}", shown,
                         rows, security.MAX_FINDINGS, report=report, before_post=before_post)
@@ -1285,6 +1293,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     outside = [f"- Outside review coverage: {fence(path)}" for path in report["omitted"]]
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
+    allowed = [True]  # Whether the summary may hold findings past the cap: see past_cap_refused.
+
     def format_comment(lines, attribution):
         footer = receipt.footer(lines, report.get("receipt") if attribution else None)
         text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
@@ -1319,17 +1329,22 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         # cap come before it and take what it leaves: every section above has no other place to go, and what
         # does not fit here follows in the follow-up comments.
         reading = walkthrough_section(report, FORGE_COMMENT_BYTES - size_of(text))
-        section = more_findings.fitted_section(more_rows, cap, FORGE_COMMENT_BYTES - size_of(text) - size_of(reading))
+        # The retry keys (attribution=False) leave the findings past the cap out, as the summary may.
+        section = more_findings.fitted_section(more_rows if attribution and allowed[0] else [], cap,
+                                               FORGE_COMMENT_BYTES - size_of(text) - size_of(reading))
         return text.removesuffix(ending) + more_findings.text(section) + reading + ending
 
     # Ledger counts stay out of the comment: the ledger records this review only after the post.
     text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
+    if past_cap_refused(project, int(number), head, text, more_rows, cap):
+        allowed[0] = False
+        text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
     if size_of(text) > FORGE_COMMENT_BYTES:
         raise ReviewError("Review exceeded the forge comment limit")
     if recovery is not None:
         options["recovery"] = recovery
-    shown = follow_up_start(project, int(number), head, state, text, options, more_rows, cap)
-    post_comment(project, int(number), head, text, state, **options)
+    already = post_comment(project, int(number), head, text, state, **options)
+    shown = follow_up_start(project, int(number), head, state, text, options, more_rows, cap, already=already)
     post_follow_ups(project, int(number), head, state, f"{label} review of {head}", shown, more_rows, cap,
                     report=report, before_post=before_post)
 
@@ -1353,20 +1368,39 @@ def deep_ranks(deep_findings):
     return order
 
 
-def follow_up_start(project, number, head, state, summary, options, rows, cap):
+def past_cap_refused(project, number, head, summary, rows, cap):
+    """Whether the forge helper refuses a summary that holds findings past the cap, asked before it is posted.
+
+    Those rows are checked locally only for the shapes and names scanners.withheld knows; the helper applies
+    more rules (credentials, machine paths, short private references, rulings). When it refuses, or cannot be
+    asked, the summary is posted without them and they go to the follow-up comments, where a refusal stops
+    only the follow-ups. The retry keys never include them, so either summary is recognised as posted."""
+    if project is None or not more_findings.shown_in(summary, rows, cap):
+        return False
+    try:
+        check_publication(project, number, head, summary)
+    except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
+        print(f"cursor-review: the summary is posted without the findings past the cap: {type(err).__name__}",
+              file=sys.stderr)
+        return True
+    return False
+
+
+def follow_up_start(project, number, head, state, summary, options, rows, cap, *, already=False):
     """How many rows past the cap the published summary holds: the follow-ups carry the rest.
 
-    Counted in `summary` and recorded beside the summary's receipt before it is posted. A retry whose summary
-    is already posted, and so is not posted again, takes the count recorded for the published one, which its
-    own rendering can differ from (a footer of another length fits another number of rows). With no record it
-    starts the follow-ups at the first row: a row can then show twice, never nowhere."""
+    The run that posts the summary counts them in it and records the count beside the summary's receipt. A run
+    that finds the summary `already` posted, and so posts nothing, takes that record: its own rendering can hold
+    another number of rows (a footer of another length fits another number). With no record, as when the run
+    that posted was stopped before writing it, it starts at the first row: a row can then show twice, never
+    nowhere."""
     shown = more_findings.shown_in(summary, rows, cap)
     if project is None or not rows:
         return shown
     keys = publication_keys(project, number, head, summary, options.get("dedupe_body"),
-                                   options.get("legacy_dedupe_body"))
+                            options.get("legacy_dedupe_body"))
     record = state / "publications" / (keys[0] + ".more")
-    if comment_posted(project, number, head, summary, state, **options):
+    if already is True:
         try:
             saved = json.loads(record.read_text(encoding="utf-8"))
         except (OSError, ValueError):
