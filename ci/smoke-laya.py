@@ -8,6 +8,9 @@ import urllib.error
 import urllib.request
 
 BASE = os.environ.get("LAYA_SMOKE_URL", "http://127.0.0.1:8080")
+# The service's deadline for the classification: ci/smoke-laya.sh sets it on both containers.
+# Without it the service keeps its own default of 30 s.
+INFERENCE_SECONDS = int(os.environ.get("LAYA_SMOKE_INFERENCE_SECONDS", "30"))
 OPTIONS = ["nit", "low", "medium", "high"]
 REQUEST = {
     "state": "cleanup() ignores the error from os.Remove, so a failed delete is reported as success.",
@@ -58,11 +61,16 @@ def main(ready_seconds=300):
     ready(time.monotonic() + ready_seconds)
     request = urllib.request.Request(BASE + "/v1/classify", data=json.dumps(REQUEST).encode(),
                                      headers={"Content-Type": "application/json"})
+    started = time.monotonic()
     try:
-        with urllib.request.urlopen(request, timeout=120) as response:
+        # The service may wait its deadline for an inference slot and again for the inference:
+        # wait longer than both, so a slow answer ends as the service's own 504.
+        with urllib.request.urlopen(request, timeout=2 * INFERENCE_SECONDS + 30) as response:
             body = json.load(response)
     except urllib.error.HTTPError as error:
-        fail("/v1/classify returned %d: %s" % (error.code, error.read()[:500]))
+        fail("/v1/classify returned %d after %.1f s: %s"
+             % (error.code, time.monotonic() - started, error.read()[:500]))
+    took = time.monotonic() - started
     answers = body.get("answers")
     if not isinstance(answers, list) or [a.get("id") for a in answers] != ["severity", "real"]:
         fail("unexpected answers: %r" % (answers,))
@@ -70,7 +78,7 @@ def main(ready_seconds=300):
     check_probabilities(answers[1], ["yes", "no"])
     if not body.get("model", {}).get("revision"):
         fail("no model revision in %r" % (body.get("model"),))
-    print("smoke test passed: severity=%s real=%s" % (answers[0]["answer"], answers[1]["answer"]))
+    print("smoke test passed in %.1f s: severity=%s real=%s" % (took, answers[0]["answer"], answers[1]["answer"]))
 
 
 if __name__ == "__main__":

@@ -12,10 +12,19 @@ platform=${SMOKE_PLATFORM:-linux/amd64}
 # ci/publish-image.sh sets never: it tests the image it just built, never a registry copy.
 # By hand the default pulls an image that is not local yet.
 checker_image=${SMOKE_CHECKER_IMAGE:-python:3.12-slim-trixie}
+# How long the smoke run lets the classification take, in seconds. The service's own default
+# (LAYA_REQUEST_TIMEOUT_SECONDS, 30) is a production latency budget; this checks that the image
+# loads and answers correctly, and a CPU-limited runner can take about that long for one short
+# request. The setting is passed to this run's container only, and to the checker so that it
+# waits for the service's answer rather than giving up first.
+inference_seconds=${SMOKE_INFERENCE_SECONDS:-300}
+case $inference_seconds in
+    *[!0-9]* | 0*) echo "SMOKE_INFERENCE_SECONDS must be a positive whole number of seconds" >&2; exit 2 ;;
+esac
 here=$(cd "$(dirname "$0")" && pwd)
 container=$(docker run -d --pull "${SMOKE_PULL:-missing}" --platform "$platform" --network none --read-only --cap-drop ALL \
-    --security-opt no-new-privileges:true "$image")
+    --security-opt no-new-privileges:true -e "LAYA_REQUEST_TIMEOUT_SECONDS=$inference_seconds" "$image")
 trap 'docker logs "$container" >&2 || true; docker rm -f "$container" >/dev/null' EXIT
 docker run -i --rm --platform "$platform" --network "container:$container" --read-only \
-    --cap-drop ALL --security-opt no-new-privileges:true "$checker_image" \
-    python -I - < "$here/smoke-laya.py"
+    --cap-drop ALL --security-opt no-new-privileges:true -e "LAYA_SMOKE_INFERENCE_SECONDS=$inference_seconds" \
+    "$checker_image" python -I - < "$here/smoke-laya.py"

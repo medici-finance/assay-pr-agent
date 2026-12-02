@@ -2,12 +2,14 @@
 import contextlib
 import http.server
 import importlib.util
+import io
 import json
 import os
 import re
 import threading
 import types
 import unittest
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -24,16 +26,18 @@ GOOD = {
 }
 
 
-def load_smoke(url):
+def load_smoke(url, **env):
     spec = importlib.util.spec_from_file_location("smoke_laya", ROOT / "ci" / "smoke-laya.py")
     module = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(os.environ, {"LAYA_SMOKE_URL": url}):
+    with mock.patch.dict(os.environ, {"LAYA_SMOKE_URL": url, **env}):
+        if "LAYA_SMOKE_INFERENCE_SECONDS" not in env:
+            os.environ.pop("LAYA_SMOKE_INFERENCE_SECONDS", None)
         spec.loader.exec_module(module)
     return module
 
 
 @contextlib.contextmanager
-def service(answer, ready=200):
+def service(answer, ready=200, status=200):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -51,7 +55,7 @@ def service(answer, ready=200):
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
-            self.reply(200, answer)
+            self.reply(status, answer)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     # A short poll interval: shutdown() waits for the serving loop to notice, 0.5s per service by default.
@@ -115,6 +119,47 @@ class SmokeTests(unittest.TestCase):
                 smoke.main(ready_seconds=5)
         # Tried at 0, 2 and 4s; the third pause passes the 5s deadline.
         self.assertEqual(pauses, [2, 2, 2])
+
+
+class DeadlineTests(unittest.TestCase):
+    """The smoke run's inference deadline: ci/smoke-laya.sh passes it to the service and here."""
+
+    def classify_timeout(self, **env):
+        timeouts = []
+        real = urllib.request.urlopen
+
+        def urlopen(request, timeout):
+            if not isinstance(request, str):
+                timeouts.append(timeout)
+            return real(request, timeout=timeout)
+
+        with service(GOOD) as url:
+            smoke = load_smoke(url, **env)
+            with mock.patch.object(smoke.urllib.request, "urlopen", urlopen):
+                smoke.main(ready_seconds=3)
+        [timeout] = timeouts
+        return timeout
+
+    def test_the_checker_waits_longer_than_the_service_deadline(self):
+        # The service answers 504 itself when its deadline passes; the checker must not give up
+        # first, or a slow but working image would fail with a bare socket timeout.
+        # It may wait that long for a slot and again for the inference.
+        self.assertGreater(self.classify_timeout(LAYA_SMOKE_INFERENCE_SECONDS="300"), 2 * 300)
+        self.assertGreater(self.classify_timeout(LAYA_SMOKE_INFERENCE_SECONDS="45"), 2 * 45)
+
+    def test_without_the_setting_it_waits_for_the_service_default(self):
+        # A call that does not go through ci/smoke-laya.sh: the service's own 30 s default applies.
+        self.assertGreater(self.classify_timeout(), 2 * 30)
+
+    def test_a_gateway_timeout_still_fails_and_says_how_long_it_took(self):
+        with service({"error": "inference did not finish in time"}, status=504) as url, \
+                self.assertRaisesRegex(SystemExit, r"/v1/classify returned 504 after \d+\.\d s"):
+            load_smoke(url).main(ready_seconds=3)
+
+    def test_a_pass_reports_how_long_classify_took(self):
+        with service(GOOD) as url, contextlib.redirect_stdout(io.StringIO()) as out:
+            load_smoke(url).main(ready_seconds=3)
+        self.assertRegex(out.getvalue(), r"^smoke test passed in \d+\.\d s: severity=low real=yes$")
 
 
 class PublishOrderTests(unittest.TestCase):

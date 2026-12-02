@@ -384,6 +384,8 @@ class SmokeScriptTests(unittest.TestCase):
             calls = Path(log).read_text().splitlines()
         self.assertEqual(run.returncode, 0, run.stderr)
         [service] = [c for c in calls if c.startswith("run -d ")]
+        [checker] = [c for c in calls if c.startswith("run -i ")]
+        self.checker = checker
         return service
 
     def test_by_hand_it_keeps_the_amd64_default_and_may_pull(self):
@@ -395,6 +397,33 @@ class SmokeScriptTests(unittest.TestCase):
     def test_the_publish_script_settings_win(self):
         service = self.run_smoke({"SMOKE_PLATFORM": "linux/amd64", "SMOKE_PULL": "never"})
         self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/amd64", "never"))
+
+    def test_the_smoke_run_gives_inference_a_longer_deadline_and_the_checker_the_same_one(self):
+        # A CPU-limited runner took about 30 s for the first classification, the service's
+        # production deadline. The smoke run alone gets a longer one, through the service's own
+        # setting, and the checker waits for that deadline rather than its own.
+        service = self.run_smoke({})
+        self.assertEqual(option(service, "-e"), "LAYA_REQUEST_TIMEOUT_SECONDS=300")
+        self.assertEqual(option(self.checker, "-e"), "LAYA_SMOKE_INFERENCE_SECONDS=300")
+        service = self.run_smoke({"SMOKE_INFERENCE_SECONDS": "90"})
+        self.assertEqual(option(service, "-e"), "LAYA_REQUEST_TIMEOUT_SECONDS=90")
+        self.assertEqual(option(self.checker, "-e"), "LAYA_SMOKE_INFERENCE_SECONDS=90")
+
+    def test_a_deadline_that_is_not_a_positive_whole_number_is_refused(self):
+        for value in ("0", "-5", "30s", "007x", "1 2"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                log = os.path.join(tmp, "docker-calls")
+                stub = os.path.join(tmp, "docker")
+                with open(stub, "w") as f:
+                    f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n')
+                os.chmod(stub, 0o755)
+                env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log,
+                       "SMOKE_INFERENCE_SECONDS": value}
+                run = subprocess.run(["sh", str(ROOT / "ci" / "smoke-laya.sh"), "laya:local"],
+                                     capture_output=True, text=True, env=env)
+                self.assertNotEqual(run.returncode, 0)
+                self.assertIn("SMOKE_INFERENCE_SECONDS", run.stderr)
+                self.assertFalse(os.path.exists(log), "no container may start")
 
 
 class WorkflowTests(unittest.TestCase):
