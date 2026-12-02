@@ -186,6 +186,16 @@ class Git:
                               env=git_env(self.root)) as proc, selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
             output, capped, read = bytearray(), False, 0
+
+            def parsed(entry):
+                # Parsing is the caller's work, not Git's: its time moves Git's own limit on, and the run's deadline,
+                # which record checks, still bounds it.
+                nonlocal ends
+                began = time.monotonic()
+                try:
+                    return record(entry)
+                finally:
+                    ends += time.monotonic() - began
             try:
                 while True:
                     left = ends - time.monotonic()
@@ -194,7 +204,7 @@ class Git:
                     chunk = os.read(proc.stdout.fileno(), 1 << 20)
                     if not chunk:
                         if record is not None and output and (
-                                len(output) > MAX_RECORD_BYTES or not record(bytes(output))):
+                                len(output) > MAX_RECORD_BYTES or not parsed(bytes(output))):
                             capped = True
                         break
                     output += chunk
@@ -215,7 +225,7 @@ class Git:
                         entries.reverse()
                         while entries:  # Each record is released once parsed.
                             entry = entries.pop()
-                            if len(entry) > MAX_RECORD_BYTES or not record(entry):
+                            if len(entry) > MAX_RECORD_BYTES or not parsed(entry):
                                 capped = True
                                 break
                         del entries
@@ -744,12 +754,13 @@ def without_code(text):
         if closer is None and line.strip():
             if opens_with_code(line):
                 if (quoted or paragraph) and not INTERRUPTING_ITEM.match(line):
-                    # Unless it can interrupt, it is lazy text of the quote or paragraph: masked all the same, and
-                    # its spans still pair with the paragraph's. CommonMark: only a bullet or a "1." item interrupts.
+                    # Unless it can interrupt, it is lazy text of the quote or paragraph (CommonMark: only a bullet or a
+                    # "1." item interrupts): quoted inside a quote, the paragraph's own text otherwise, its spans
+                    # pairing with the paragraph's.
                     if quoted:
                         lines.append("")
                     else:
-                        paragraph.append((line, True))
+                        paragraph.append((line, False))
                     continue
                 # A list item opening with indented code (CommonMark): it ends a block quote or a paragraph, and its
                 # text is code.

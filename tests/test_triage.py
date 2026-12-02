@@ -1896,7 +1896,8 @@ class RevisionTwoTests(TriageCase):
         project = self.project("github")
         self.assertEqual(triage.links(project, "> quoted\n2.     x\nFixes #5"), {})
         self.assertEqual(triage.links(project, "Intro `x\n2.     y\nFixes #5 `"), {})
-        self.assertEqual(triage.links(project, "Intro\n2.     Fixes #5"), {})
+        # Paragraph text, as GitHub renders it.
+        self.assertEqual(triage.links(project, "Intro\n2.     Fixes #5"), {5: "closes"})
 
     def test_a_record_past_its_raw_limit_stops_the_scan_however_it_is_read(self):
         commit_from_stdin(self.repo, "\n" * 2500 + "Fix widget" + " " * 2500 + "\n\nCloses #5", "--cleanup=verbatim")
@@ -1937,6 +1938,21 @@ class RevisionTwoTests(TriageCase):
         project = self.project("github")
         self.assertEqual(triage.links(project, "> quoted\n\t-     y\nFixes #5"), {})
         self.assertEqual(triage.links(project, "Intro `x\n\t-     y\nFixes #5 `"), {})
+
+
+    def test_parsing_the_commit_scan_does_not_spend_gits_own_time_limit(self):
+        for n in range(3):
+            commit(self.repo, f"Change {n}")
+        real = triage.split_message
+
+        def slow(message):
+            time.sleep(0.6)
+            return real(message)
+
+        with patch.object(triage, "GIT_SECONDS", 1), patch.object(triage, "split_message", slow):
+            scan = triage.Git(self.repo)
+            scan.load(self.project("github"))
+        self.assertEqual(len(scan.commits), int(git(self.repo, "rev-list", "--count", "HEAD")))
 
 
 if __name__ == "__main__":
