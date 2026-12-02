@@ -433,7 +433,10 @@ class RecipeTests(unittest.TestCase):
         section = self.section("AGENTS.md", "## Before you publish")
         self.assertIn("This rule binds every agent and every agent loop that publishes to it: an issue, a pull "
                       "request's title and body, a comment, a review, a release note, and every push, which publishes "
-                      "its branch name and the author, committer and message of each commit it adds.", section)
+                      "its branch or tag name, any tag message, and the author, committer and message of each commit "
+                      "it adds.", section)
+        self.assertIn("the author, committer and message of every commit the push adds, commits you did not write "
+                      "included", section)
         self.assertIn("**Check the final text, just before it goes out.**", section)
         self.assertIn("post that file as it is", section)
         self.assertIn("Check a title or branch name in the exact command that sets it.", section)
@@ -445,8 +448,9 @@ class RecipeTests(unittest.TestCase):
                         "credentials, or anything that looks like one", "raw logs, transcripts, tool output"):
             self.assertIn(removed, section)
         self.assertIn("Then answer the five questions in [CONTRIBUTING.md](CONTRIBUTING.md#before-you-publish)", section)
-        self.assertIn("**When in doubt, leave it out.**", section)
-        self.assertIn("stop and ask the owner (the person who runs your session or loop). Do not post a guess.", section)
+        self.assertIn("**When in doubt, leave it out, or stop and ask.**", section)
+        self.assertIn("stop and ask the owner (the person who runs your session or loop) before posting. Do not post a guess.",
+                      section)
         self.assertIn("Ask and report only through a private channel", section)
         # Bound into the loop rules and the list of things never to do, not only stated once.
         self.assertIn("a loop also runs the check in [Before you publish](#before-you-publish) on the final text",

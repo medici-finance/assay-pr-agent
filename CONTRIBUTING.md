@@ -105,28 +105,29 @@ follows [Assay's trust bar](https://github.com/medici-finance/assay/blob/main/CO
 
 ## Release notes
 
-Release notes live in the GitHub release for each tag, and nowhere else: there is no changelog
-file and no changelog fragment to add to a pull request. Maintainers write them when they cut
-the release, as [AGENTS.md](AGENTS.md#when-you-tag-a-release) describes. Release notes are
+Release notes live in the GitHub release for each tag: there is no changelog file and no
+changelog fragment to add to a pull request. Maintainers write them when they cut the release,
+and carry the opening paragraph to the product website's release history, as
+[AGENTS.md](AGENTS.md#when-you-tag-a-release) describes. Release notes are
 public posts, so the checklist below applies to them too.
 
 ## Before you publish
 
 This repository is public. Once something is published here, in an issue, a pull request's
-title or body, a comment, a review, a release note, or a push (its branch name and each
-commit's author, committer and message), it is hard to take back: notifications, mirrors and
+title or body, a comment, a review, a release note, or a push (its branch or tag name, any tag
+message, and each commit's author, committer and message), it is hard to take back: notifications, mirrors and
 clones keep it after an edit or a deletion. Before you post or push, re-read the full text you
 are about to publish, not just the part you changed, and remove:
 
 - **Personal data:** names of private individuals, email addresses, account details beyond a
   public GitHub handle, local file paths, user names and machine names, and anything taken from
-  a private conversation (a chat, an email, a call, a private issue). Commit under your GitHub
-  no-reply address.
+  a private conversation (a chat, an email, a call, a private issue). Commit under a GitHub
+  handle or a name you have chosen to publish, with your GitHub no-reply address.
 - **Internal configuration:** self-hosted runner names and labels; cluster, namespace and pod
   names; internal hostnames and URLs; the values of repository or organisation variables;
   secret names other than those this repository already documents; token scopes; details of
-  internal teams or vendors; names of private repositories; links to internal tickets; who is
-  on the trusted-submitter list; and which accounts automation runs under.
+  internal teams or vendors; names of private repositories; links to internal tickets; and, in
+  the text, who is on the trusted-submitter list or which accounts automation runs under.
 - **Credentials,** or anything that looks like one: API keys, tokens, passwords, private keys,
   session cookies, and connection strings.
 - **Raw logs, transcripts and screenshots,** which usually carry one of the above without
@@ -135,7 +136,7 @@ are about to publish, not just the part you changed, and remove:
 The checklist, run on the final text just before you post:
 
 1. Did I read the whole text, including quoted output, links, code blocks, the title, the
-   branch name and every commit message?
+   branch or tag name, and every commit's message, author and committer (name and email)?
 2. Does it name a private person, an email address, a local path or machine, or anything said
    in private?
 3. Does it name a runner, cluster, namespace, pod, internal host or URL, variable value, an
@@ -144,7 +145,8 @@ The checklist, run on the final text just before you post:
 4. Does anything look like a credential, even a revoked or test one?
 5. Is there a pasted log, transcript or screenshot that should be a few quoted lines instead?
 
-A "yes" or "not sure" to any question means fix it before you post. When in doubt, leave it
+A "yes" to any question means fix it before you post; a "not sure" means ask a maintainer
+privately first. When in doubt, leave it
 out, and say where an authorised reader can find it in words that name nothing on this list,
 such as "the operator's runbook" or "sent to a maintainer privately"; never an internal URL, a
 private repository name or a ticket link.
@@ -156,7 +158,8 @@ follow the binding version of this rule in [AGENTS.md](AGENTS.md#before-you-publ
 If something on this list does get published, editing or deleting it does not undo it, and a
 follow-up commit on the same branch does not remove it from history. Do not edit, delete or
 post about it yourself: tell a maintainer privately (see below) what was published and where,
-and leave the clean-up to them. If the credential is yours, revoke it at once as well.
+and leave the clean-up to them. If a leaked credential is your own, revoke it at once as well;
+an agent leaves that to the person who runs it, as AGENTS.md says.
 
 ## Security problems
 
@@ -173,7 +176,6 @@ private contact, with no details of the problem, and a maintainer will reach out
   the maintainer to review the unrelated change under time pressure.
 - Keep the number of pull requests you have open here at once small. Fewer, well-scoped
   changes land faster.
-- Bring a branch up to date with a merge, not a rebase or a force-push, once others have read
-  it.
+- Bring a branch up to date with a merge, not a rebase or a force-push.
 
 This page is adapted from the [Assay project's contributing guide](https://github.com/medici-finance/assay/blob/main/CONTRIBUTING.md).
