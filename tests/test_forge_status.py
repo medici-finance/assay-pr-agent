@@ -6,7 +6,7 @@ import re
 import tempfile
 from types import SimpleNamespace
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import httpx
 
@@ -29,6 +29,12 @@ STATES = (("reviewed", "success"), ("empty", "success"), ("partial", "failure"),
 def outside_code_spans(text):
     """Drop the spans Markdown renders as code; only what remains is live Markdown."""
     return re.sub(r"(`+).*?\1", "", text, flags=re.S)
+
+
+def pauses():
+    """Stand in for forge_status's own time module only. Patching time.sleep itself would also record the
+    pauses the subprocess module takes while it waits for the review's git commands, and those depend on load."""
+    return patch.object(forge_status, "time", SimpleNamespace(sleep=Mock()))
 
 
 def finding(**changes):
@@ -195,7 +201,7 @@ class ForgeStatusRequestTests(unittest.TestCase):
             if "POST" in methods:
                 raise source.ReviewError("Automatic review eligibility changed")
 
-        with patch.object(forge_status.time, "sleep"), self.assertLogs("cursor_pr.forge_status", level="WARNING"):
+        with pauses(), self.assertLogs("cursor_pr.forge_status", level="WARNING"):
             self.assertEqual(forge_status.outcome(args, value, before_post=gate), "failed")
         self.assertEqual([request.method for request in self.requests], ["GET", "POST"])
 
@@ -391,20 +397,20 @@ class ForgeStatusRequestTests(unittest.TestCase):
 
     def test_gitlab_status_is_asked_again_while_another_one_is_being_written(self):
         for conflicts, outcome, posts in ((1, "posted", 2), (2, "posted", 3), (3, "failed", 3)):
-            with self.subTest(conflicts=conflicts), patch.object(forge_status.time, "sleep") as sleep, \
+            with self.subTest(conflicts=conflicts), pauses() as fake, \
                     (self.assertLogs("cursor_pr.forge_status", level="WARNING") if outcome == "failed" else contextlib.nullcontext()):
                 self.requests.clear()
                 self.first[:] = [409] * conflicts
                 report, *_ = self.exercise("gitlab", "--forge-status")
                 self.assertEqual(report["forge_status"], outcome)
                 self.assertEqual([request.method for request in self.requests].count("POST"), posts)
-                self.assertEqual([call.args[0] for call in sleep.call_args_list], [1, 2][:posts - 1])
+                self.assertEqual([call.args[0] for call in fake.sleep.call_args_list], [1, 2][:posts - 1])
         # GitHub's 409 means something else and is not repeated.
         self.requests.clear()
         self.first[:] = [409]
-        with patch.object(forge_status.time, "sleep") as sleep, self.assertLogs("cursor_pr.forge_status", level="WARNING"):
+        with pauses() as fake, self.assertLogs("cursor_pr.forge_status", level="WARNING"):
             report, *_ = self.exercise("github", "--forge-status")
-        self.assertEqual((report["forge_status"], sleep.call_count), ("failed", 0))
+        self.assertEqual((report["forge_status"], fake.sleep.call_count), ("failed", 0))
 
     def test_a_failed_summary_publication_leaves_the_status_unattempted(self):
         report, code, *_ = self.exercise("github", "--forge-status", desk_error=source.ReviewError("pr-agent-forge comment exited 1"))
