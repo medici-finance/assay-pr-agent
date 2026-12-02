@@ -110,13 +110,13 @@ func TestFetchServiceOutlivesItsReadTimeout(t *testing.T) {
 	}
 	_, client := testFetchService(t, Repos{repoName: repo}, repo, func(s *FetchServer, srv *http.Server) {
 		// A fetch that takes longer than reading a request may.
-		s.ensure = func(ctx context.Context, r Repo, sha string) error {
+		s.ensure = func(ctx context.Context, r Repo, sha string) (func(), error) {
 			select {
 			case <-time.After(time.Second):
 			case <-ctx.Done():
-				return ctx.Err()
+				return nil, ctx.Err()
 			}
-			return s.f.Ensure(ctx, r, sha)
+			return s.f.EnsureLeased(ctx, r, sha)
 		}
 	})
 	if _, err := client.Snapshot(context.Background(), repo, prSHA, t.TempDir(), DefaultSnapshotLimits); err != nil {
@@ -438,10 +438,10 @@ func TestStoppingTheServiceStopsItsFetches(t *testing.T) {
 	s := NewFetchServer(f, Repos{repoName: repo}, auth, DefaultSnapshotLimits, time.Minute)
 	s.logf = func(string, ...any) {}
 	started := make(chan struct{})
-	s.ensure = func(ctx context.Context, _ Repo, _ string) error {
+	s.ensure = func(ctx context.Context, _ Repo, _ string) (func(), error) {
 		close(started)
 		<-ctx.Done() // a fetch that would run for minutes
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	l, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
@@ -759,10 +759,157 @@ func TestAListingThatCouldNotRunIsNotCharged(t *testing.T) {
 	bare, _, prSHA := remoteRepo(t)
 	repo := Repo{Name: repoName, Remote: "file://" + bare}
 	_, client := testFetchService(t, Repos{repoName: repo}, repo, func(s *FetchServer, _ *http.Server) {
-		s.ensure = func(context.Context, Repo, string) error { return nil } // no clone to list
+		s.ensure = func(context.Context, Repo, string) (func(), error) { return func() {}, nil } // no clone to list
 	})
 	_, err := client.Snapshot(context.Background(), repo, prSHA, t.TempDir(), DefaultSnapshotLimits)
 	if !errors.Is(err, ErrFetchUnavailable) {
 		t.Fatalf("a listing that could not run was charged: %v", err)
+	}
+}
+
+// fullWhile reports the clones volume inside the reserve while any of dirs is there.
+func fullWhile(dirs ...string) func(string) (uint64, error) {
+	return func(string) (uint64, error) {
+		for _, d := range dirs {
+			if _, err := os.Stat(d); err == nil {
+				return 0, nil
+			}
+		}
+		return 1 << 30, nil
+	}
+}
+
+// Clones of a repository no longer configured (or of a remote it no longer has) keep the volume
+// inside its reserve: a request for a new repository removes them, oldest first, rather than
+// only its own empty clone, and goes on to fetch.
+func TestAFullVolumeGivesUpRetiredClonesFirst(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	retired := filepath.Join(f.root, strings.Repeat("ab", 16)+".git")
+	os.MkdirAll(filepath.Join(retired, "objects", "pack"), 0o750)
+	// What an earlier removal could not finish goes too, not only at the next start.
+	dropped := filepath.Join(f.root, ".drop-x")
+	os.MkdirAll(filepath.Join(dropped, "objects"), 0o750)
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired, dropped)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatalf("a retired clone kept the volume full: %v", err)
+	}
+	for _, dir := range []string{retired, dropped} {
+		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Fatalf("%s was kept: %v", dir, err)
+		}
+	}
+	if !hasCommit(context.Background(), ClonePath(f.root, repo, false), mainSHA, t.TempDir()) {
+		t.Fatal("the requested commit was not fetched")
+	}
+}
+
+// Another configured repository's clone, least recently used first, makes room too, but never one
+// a snapshot is being read from, nor one whose fetch is running.
+func TestAFullVolumeGivesUpAnotherRepositorysIdleClone(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "other", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b}
+	f.locks[b.Name] = make(chan struct{}, 1)
+	release, err := f.EnsureLeased(context.Background(), b, mainSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := ClonePath(f.root, b, false)
+	f.minFree = 1 << 20
+	f.free = fullWhile(other)
+	// b's snapshot is being read: kept, and a is answered as a full volume, uncharged.
+	if err := f.Ensure(context.Background(), a, mainSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("a clone was removed under its reader: %v", err)
+	}
+	release()
+	// b's fetch is running: kept as well.
+	f.locks[b.Name] <- struct{}{}
+	if err := f.Ensure(context.Background(), a, mainSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatalf("a clone was removed under its fetch: %v", err)
+	}
+	<-f.locks[b.Name]
+	// Idle: it goes, and a is fetched.
+	if err := f.Ensure(context.Background(), a, prSHA); err != nil {
+		t.Fatalf("an idle clone kept the volume full: %v", err)
+	}
+	if _, err := os.Stat(other); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the idle clone was kept: %v", err)
+	}
+}
+
+// A fetch that finds the volume inside its reserve does not remove its own repository's clone
+// while a snapshot is being read from it; once the reader is done, it does.
+func TestAClonesReaderKeepsItFromTheReserve(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	release, err := f.EnsureLeased(context.Background(), repo, mainSHA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := ClonePath(f.root, repo, false)
+	f.minFree = 1 << 20
+	f.free = func(string) (uint64, error) { return 0, nil }
+	if err := f.Ensure(context.Background(), repo, prSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("the clone was removed under its reader: %v", err)
+	}
+	release()
+	release() // a second call changes nothing
+	if err := f.Ensure(context.Background(), repo, prSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone was kept once read: %v", err)
+	}
+}
+
+// Through the service: a request for the same repository that finds the volume inside its
+// reserve, between the first request's fetch and its stream, leaves the first one's clone to it.
+func TestASnapshotIsStreamedFromAClonesItsLeaseKeeps(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	_, client := testFetchService(t, Repos{repoName: repo}, repo, func(s *FetchServer, _ *http.Server) {
+		s.ensure = func(ctx context.Context, r Repo, sha string) (func(), error) {
+			release, err := s.f.EnsureLeased(ctx, r, sha)
+			if err != nil {
+				return nil, err
+			}
+			// Another request comes in now, with the volume inside its reserve.
+			s.f.minFree = 1 << 20
+			s.f.free = func(string) (uint64, error) { return 0, nil }
+			if err := s.f.Ensure(ctx, r, prSHA); !errors.Is(err, errVolumeFull) {
+				t.Errorf("the second request: %v", err)
+			}
+			s.f.minFree = 0
+			return release, nil
+		}
+	})
+	if _, err := client.Snapshot(context.Background(), repo, mainSHA, t.TempDir(), DefaultSnapshotLimits); err != nil {
+		t.Fatalf("the clone went under the stream: %v", err)
+	}
+}
+
+// A per-commit deadline that does not cover the wait for the fetch service is reported at start.
+func TestAShortRequestDeadlineIsReported(t *testing.T) {
+	wait := 3*600*time.Second + 2*time.Minute
+	if msg := fetchWaitWarning(3600*time.Second, wait); msg != "" {
+		t.Fatalf("the shipped settings: %q", msg)
+	}
+	if msg := fetchWaitWarning(wait, wait); !strings.Contains(msg, "CODE_INTEL_REQUEST_TIMEOUT_SECONDS") {
+		t.Fatalf("%q", msg)
 	}
 }

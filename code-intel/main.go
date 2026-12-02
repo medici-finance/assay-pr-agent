@@ -256,11 +256,25 @@ func worker() error {
 	client := &SnapshotClient{URL: fetchURL, AuthFile: env("CODE_INTEL_FETCH_AUTH", defaultFetchAuth),
 		Wait: 3*fetchTimeout + 2*time.Minute}
 	w.remote = client.Snapshot
+	if msg := fetchWaitWarning(w.total, client.Wait); msg != "" {
+		log.Print(msg)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	log.Printf("worker started (toolset %s)", store.toolset.ID())
 	w.Loop(ctx, 2*time.Second)
 	return nil
+}
+
+// fetchWaitWarning says when the per-commit deadline does not cover the wait for the fetch
+// service: a fetch that runs that long ends at the deadline instead, which spends the head's
+// attempt where the fetch's own timeout would not.
+func fetchWaitWarning(total, wait time.Duration) string {
+	if total > wait {
+		return ""
+	}
+	return fmt.Sprintf("warning: CODE_INTEL_REQUEST_TIMEOUT_SECONDS (%s) is not above the wait for the fetch service (%s, "+
+		"three CODE_INTEL_FETCH_TIMEOUT_SECONDS plus two minutes): a slow fetch will spend the head's attempts", total, wait)
 }
 
 // defaultFetchAuth is the shared secret the worker and the fetch service hold, and the api

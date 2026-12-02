@@ -125,10 +125,15 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
   leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
-  reserve, is killed for eating into it, or leaves it there, that repository's clone is removed
-  whole (removing needs no free space) and the head is answered as a full volume, uncharged; the
-  next request clones again. So the volume does not stay full: the cost, once it is near the
-  reserve, is a repository cloned again from scratch. A peer that stops sending its request, or stops
+  reserve, or leaves it there, other clones make room first: those of no repository `repos.json`
+  still names (a repository dropped from it, or one whose remote changed), oldest first, then
+  other repositories' clones, least recently used first. A clone is never removed while its
+  repository's fetch runs or a snapshot is being streamed from it. If that is not enough, or the
+  fetch was killed for eating into the reserve (clones of no configured repository go then as
+  well), that repository's own clone is removed whole (removing needs no free space) and the
+  head is answered as a full volume, uncharged; the next request clones again. So the volume
+  does not stay full: the cost, once it is near the reserve, is a repository cloned again from
+  scratch. A peer that stops sending its request, or stops
   reading the snapshot, loses its connection after 30 s, and the service serves at most four
   requests at once. The locks and partial packs a killed fetch
   leaves are removed before the next fetch of that repository, and in every clone when the
@@ -145,7 +150,8 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   off mid-stream, a repository it is not configured for or has another remote for, a wrong or
   missing shared secret, a missing forge credential, a full clones volume, or a check of the
   fetched commit or a listing of its tree that could not run. A head that keeps failing this way is retried every ten
-  minutes for as long as the cause lasts. A stream that ends early is caught by the entry count the service sends after the last entry. A
+  minutes for as long as the cause lasts: a fetch that never fits within its timeout is
+  retried this way too, holding the worker for the whole timeout each time. A stream that ends early is caught by the entry count the service sends after the last entry. A
   commit whose fetch kills the fetch pod (out of memory) looks like a restart, so it is retried
   every ten minutes without spending attempts; give the pod more memory, or drop the repository.
   Every pack goes through `index-pack`, which moves it into place whole, so a killed fetch never
@@ -167,7 +173,8 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   commits fetched, and each fetch adds a pack, which slows object lookups once there are
   thousands. The last commit fetched is kept as a ref, so the next fetch receives only the
   objects that commit lacks. Each commit fetched also stays in the clone's `shallow` list, which
-  every later fetch sends to the forge. A clone left by a changed remote is not removed.
+  every later fetch sends to the forge. A clone left by a changed remote, or by a repository
+  dropped from `repos.json`, stays until the volume reaches its reserve (above).
   Deleting a clone's directory, or the volume, resets it: the next request clones again.
 - **Large repositories.** The first fetch of a repository brings its whole tree. One of several
   GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the fetch pod
@@ -243,8 +250,10 @@ Eviction fails closed. These heads are always kept:
   Only the worker writes it. Each warm request is numbered when it is admitted, the number rides
   on the head's queue entry (a review that moves the entry ahead keeps it), and a tip is replaced
   only by one with a higher number, so runs that end out of order cannot move it back. A warm
-  request for a head already indexed queues it only to be recorded; when the
-  queue has no room for that entry, the tip waits for the next warm request.
+  request for a head that is already indexed, queued or running (for a review or an older warm
+  request) is noted under `tip-intents/` with its own number instead, for the worker to record
+  once the head is indexed; the api never rewrites a queue entry. A note whose head is not
+  indexed within a day is dropped.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the

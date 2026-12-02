@@ -368,6 +368,8 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 	}
 	for ctx.Err() == nil {
+		// The tips warm requests noted for heads now indexed, before eviction judges them.
+		w.store.ApplyTipIntents(time.Now())
 		// Between requests, so no head is being indexed; a due pass runs under load too.
 		w.maybeEvict(ctx, time.Now())
 		req, path, ok := w.store.Next()
@@ -384,8 +386,9 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			st.State == StateFailed && req.Requested.Before(st.Updated)) {
 			// Already indexed, or failed since it was asked for: a leftover entry (one a promotion
 			// rewrote just as the run ended, say) must not rebuild it. A failed head is asked for
-			// again only by a new request, which the API admits after failedRetry. A warm request
-			// for a head already indexed queues an entry only so that it is recorded as the tip.
+			// again only by a new request, which the API admits after failedRetry. An entry a warm
+			// request queued for a head already indexed (before such requests were noted under
+			// tip-intents) only records the tip.
 			if st.State == StateReady {
 				w.recordTip(req)
 			}

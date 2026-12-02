@@ -20,6 +20,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -77,6 +78,15 @@ type Fetcher struct {
 	// killed if it brings the volume below it, so no fetch fills the volume for every other.
 	minFree uint64
 	free    func(dir string) (uint64, error) // freeBytes; tests replace it
+	repos   Repos                            // the configured repositories, to tell their clones from others
+
+	// readers counts the snapshots being streamed from each clone (by its path). A clone with a
+	// reader is never removed: a new one is taken only under the repository's lock, which the
+	// removal holds too.
+	mu      sync.Mutex
+	readers map[string]int
+	// reclaimMu runs one volume-wide reclaim at a time.
+	reclaimMu sync.Mutex
 }
 
 // DefaultMinFree is the space on the clones volume that fetches leave free.
@@ -84,7 +94,8 @@ const DefaultMinFree = 1 << 30
 
 func NewFetcher(root, credentials, home string, timeout time.Duration, repos Repos) *Fetcher {
 	f := &Fetcher{root: root, credentials: credentials, home: home, timeout: timeout, logf: log.Printf,
-		locks: map[string]chan struct{}{}, minFree: DefaultMinFree, free: freeBytes}
+		locks: map[string]chan struct{}{}, minFree: DefaultMinFree, free: freeBytes, repos: repos,
+		readers: map[string]int{}}
 	for name, r := range repos {
 		if r.Remote != "" {
 			f.locks[name] = make(chan struct{}, 1)
@@ -95,29 +106,88 @@ func NewFetcher(root, credentials, home string, timeout time.Duration, repos Rep
 
 // Ensure makes sure the clone of repo holds commit sha, fetching it if it does not. One fetch per
 // repository runs at a time; a caller waiting for another's fetch gives up with its context.
-func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error) {
+func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
+	release, err := f.EnsureLeased(ctx, repo, sha)
+	if err == nil {
+		release()
+	}
+	return err
+}
+
+// EnsureLeased is Ensure that, when it succeeds, also holds a read lease on the clone, taken
+// before the repository's lock is let go: until release is called, nothing removes the clone,
+// so a snapshot streamed from it is not cut short by another request's fetch.
+func (f *Fetcher) EnsureLeased(ctx context.Context, repo Repo, sha string) (release func(), err error) {
 	if !fullSHA.MatchString(sha) {
-		return errors.New("not a full commit id")
+		return nil, errors.New("not a full commit id")
 	}
 	if err := validRemote(repo.Remote); err != nil && !f.anyScheme {
-		return err
+		return nil, err
 	}
 	lock, ok := f.locks[repo.Name]
 	if !ok {
-		return errors.New("repository not configured")
+		return nil, errors.New("repository not configured")
 	}
 	select {
 	case lock <- struct{}{}:
 	case <-ctx.Done():
-		return ctx.Err()
+		return nil, ctx.Err()
 	}
 	defer func() { <-lock }()
-	ctx, cancel := context.WithTimeout(ctx, f.timeout)
-	defer cancel()
 	sha256Objects := len(sha) == 64
 	dir := ClonePath(f.root, repo, sha256Objects)
+	// Runs before the lock is let go.
+	defer func() {
+		if err == nil {
+			release = f.lease(dir)
+			// Its last use, which the volume-wide reclaim goes by.
+			now := time.Now()
+			os.Chtimes(dir, now, now)
+		}
+	}()
+	ctx, cancel := context.WithTimeout(ctx, f.timeout)
+	defer cancel()
+	return nil, f.ensureLocked(ctx, repo, sha, dir, sha256Objects)
+}
+
+// lease takes a read lease on the clone at dir; the caller holds its repository's lock.
+func (f *Fetcher) lease(dir string) func() {
+	f.mu.Lock()
+	f.readers[dir]++
+	f.mu.Unlock()
+	var once sync.Once
+	return func() {
+		once.Do(func() {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			if f.readers[dir]--; f.readers[dir] <= 0 {
+				delete(f.readers, dir)
+			}
+		})
+	}
+}
+
+// dropUnread removes the clone at dir unless a snapshot is being streamed from it, and reports
+// whether it did. The caller holds the clone's repository's lock, so no new lease is taken
+// between the check and the removal.
+func (f *Fetcher) dropUnread(dir string) bool {
+	f.mu.Lock()
+	read := f.readers[dir] > 0
+	f.mu.Unlock()
+	if read {
+		f.logf("keeping a clone a snapshot is being read from, inside the clones volume's reserve")
+		return false
+	}
+	f.dropClone(dir)
+	return true
+}
+
+// ensureLocked is Ensure's work, under the repository's lock.
+func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, sha256Objects bool) (err error) {
 	if err := f.initClone(ctx, dir, sha256Objects); err != nil {
 		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
+			// Room for the next request, if other clones can give it.
+			f.reclaim(dir, false)
 			return fmt.Errorf("%w: %v", errVolumeFull, err)
 		}
 		return err
@@ -137,23 +207,37 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error)
 	// would refuse every later fetch, its partial pack takes space. This repository's lock is
 	// held, so no other git process is writing into the clone.
 	clearLeftovers(dir)
-	// A fetch that finds the clones volume inside its reserve, is killed for eating into it, or
-	// leaves it there, gets the room back the one way that needs no free blocks: this
-	// repository's clone goes whole, the head is answered as a full volume, uncharged, and the
-	// next request clones again. So the volume never stays inside the reserve for good.
+	// A fetch that finds the clones volume inside its reserve, or leaves it there, first takes
+	// the room from other clones (reclaim): those of repositories no longer configured, then
+	// other repositories' least recently used ones. If that is not enough, or the fetch was
+	// killed for eating into the reserve, the room comes back the one way that needs no free
+	// blocks: this repository's clone goes whole, the head is answered as a full volume,
+	// uncharged, and the next request clones again. So the volume never stays inside the
+	// reserve for good, and no clone a snapshot is being read from is removed.
 	free, ferr := f.free(f.root)
 	if ferr != nil {
 		return errVolumeFull // cannot tell: fetch nothing, remove nothing
 	}
-	inReserve := free < f.minFree
+	inReserve := free < f.minFree && !f.reclaim(dir, false)
+	killed := false
 	defer func() {
-		if !inReserve {
-			free, ferr := f.free(f.root)
-			inReserve = ferr == nil && free < f.minFree
+		switch {
+		case killed:
+			// What it freed by clearing its partial pack says nothing of what the next fetch
+			// needs: retired clones go, and so does this one.
+			f.reclaim(dir, true)
+			inReserve = true
+		case !inReserve:
+			if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
+				inReserve = !f.reclaim(dir, false)
+			}
 		}
 		if inReserve {
-			f.dropClone(dir)
-			err = fmt.Errorf("%w: the clones volume is inside its reserve; this repository's clone was removed", errVolumeFull)
+			msg := "this repository's clone was removed"
+			if !f.dropUnread(dir) {
+				msg = "a snapshot is being read from this repository's clone"
+			}
+			err = fmt.Errorf("%w: the clones volume is inside its reserve; %s", errVolumeFull, msg)
 		}
 	}()
 	if inReserve {
@@ -177,7 +261,7 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error)
 	}()
 	err = f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...)
 	// Read as git returns, before the watcher can fire during the checks below.
-	inReserve = errors.Is(context.Cause(fctx), errVolumeFull)
+	killed = errors.Is(context.Cause(fctx), errVolumeFull)
 	stop(nil)
 	if err != nil {
 		clearLeftovers(dir)
@@ -223,6 +307,90 @@ func (f *Fetcher) dropClone(dir string) {
 	if err := os.RemoveAll(gone); err != nil {
 		f.logf("removing a clone to keep the reserve: %v", err)
 	}
+}
+
+// reclaim makes room on the clones volume while it is inside its reserve, from clones other than
+// keep (the requester's): first those no configured repository uses (a repository dropped from
+// repos.json, or one whose remote changed), then other repositories' clones, least recently used
+// first, each only while no fetch of that repository runs and no snapshot is read from it. With
+// all set, every clone of no configured repository goes whatever the space. It reports whether
+// the volume is out of the reserve.
+func (f *Fetcher) reclaim(keep string, all bool) bool {
+	f.reclaimMu.Lock()
+	defer f.reclaimMu.Unlock()
+	out := func() bool {
+		free, err := f.free(f.root)
+		return err == nil && free >= f.minFree
+	}
+	if !all && out() {
+		return true
+	}
+	// What an earlier removal could not finish.
+	if left, err := filepath.Glob(filepath.Join(f.root, ".drop-*")); err == nil {
+		for _, dir := range left {
+			os.RemoveAll(dir)
+		}
+	}
+	owner := map[string]string{} // clone path -> repository name
+	for name, r := range f.repos {
+		if r.Remote != "" {
+			owner[ClonePath(f.root, r, false)] = name
+			owner[ClonePath(f.root, r, true)] = name
+		}
+	}
+	type clone struct {
+		dir, repo string
+		used      time.Time
+	}
+	var retired, others []clone
+	dirs, _ := filepath.Glob(filepath.Join(f.root, "*.git"))
+	for _, dir := range dirs {
+		info, err := os.Lstat(dir)
+		if dir == keep || err != nil || !info.IsDir() {
+			continue
+		}
+		c := clone{dir, owner[dir], info.ModTime()}
+		if c.repo == "" {
+			retired = append(retired, c)
+		} else {
+			others = append(others, c)
+		}
+	}
+	for _, list := range [][]clone{retired, others} {
+		sort.Slice(list, func(i, j int) bool { return list[i].used.Before(list[j].used) })
+	}
+	for _, c := range retired {
+		if !all && out() {
+			return true
+		}
+		f.dropClone(c.dir)
+		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
+	}
+	for _, c := range others {
+		if out() {
+			return true
+		}
+		if f.dropIdle(c.repo, c.dir) {
+			f.logf("removed the least recently used clone of %s, for the clones volume's reserve", c.repo)
+		}
+	}
+	return out()
+}
+
+// dropIdle removes another repository's clone if no fetch of that repository runs (its lock is
+// free) and no snapshot is read from the clone; it never waits for either.
+func (f *Fetcher) dropIdle(repo, dir string) bool {
+	lock, ok := f.locks[repo]
+	if !ok {
+		return false
+	}
+	select {
+	case lock <- struct{}{}:
+	default:
+		return false
+	}
+	defer func() { <-lock }()
+	return f.dropUnread(dir)
 }
 
 // initClone creates an empty bare repository at dir if none is there, atomically: a clone half
