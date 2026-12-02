@@ -249,12 +249,67 @@ class FallbackTests(unittest.TestCase):
         self.assertLess(lines.index("1 finding left out: it could not be cleared for publication."),
                         lines.index(rows[0]))
 
-    def test_a_policy_row_on_the_same_line_is_not_taken_for_the_finding_row(self):
-        issue = finding(1, "Model text.")
-        text = ("- ` src/cursor_pr/trusted.py `:1 — [Medium] ` Policy rule `. ` Policy text. `\n"
-                + cli.finding_line(issue) + "\n")
-        self.assertEqual(cli.rendered_rows(text, [issue], ()), [(issue, cli.finding_line(issue))])
-        self.assertEqual(cli.rendered_rows("no rows\n", [issue], ()), [])
+    def test_a_replay_that_clears_the_left_out_finding_posts_no_second_summary(self):
+        # The summary posted without finding 2 keeps the keys of the summary that held it: a same-head replay
+        # whose helper accepts finding 2 after all finds that summary posted.
+        posts, refusing = [], [True]
+
+        def forge(verb, project, *, publication, **_):
+            if refusing[0] and "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                posts.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            for allowed in (False, True):
+                refusing[0] = not allowed
+                value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(posts), 1)
+        self.assertIn("1 finding left out", posts[0])
+
+    def test_a_replay_takes_the_findings_left_out_from_the_record_without_asking_again(self):
+        asks, posts = [], []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication":
+                asks.append(publication["Body"])
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                posts.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
+                        project=project(tmp), state=Path(tmp))
+            first_asks, asks[:] = len(asks), []
+            value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+            cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertGreater(first_asks, 0)
+        self.assertEqual(asks, [])
+        self.assertEqual(len(posts), 1)
+        self.assertTrue(value["findings"][1].get("refused"))
+        self.assertNotIn("refused", value["findings"][0])
+
+    def test_a_policy_row_like_a_finding_row_is_never_taken_for_it(self):
+        # The policy row, ahead of the model's, renders the same path, line, severity and title. Only its message
+        # makes the helper refuse: the model finding is clean and is never left out in its place.
+        value = report(finding(1, "Model text."))
+        value["policy_findings"] = [dict(path="src/cursor_pr/trusted.py", line=1, severity="medium",
+                                         title="Finding 1", message="Policy text names HELPER-ONLY.")]
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment":
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(sent, [])
+        self.assertNotIn("refused", value["findings"][0])
 
     def test_findings_the_helper_could_not_be_asked_about_are_never_left_out(self):
         # Only a refusal leaves a finding out: a slow helper fails the publication instead of emptying the summary.

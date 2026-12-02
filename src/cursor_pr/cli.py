@@ -617,9 +617,12 @@ def fit_section(rows, allowance, label):
     return fitted if size_of(fitted) <= allowance else ""
 
 
+TIER_SHORTENED = "Some review details were shortened to fit the forge comment."
+
+
 def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
     """Keep finding summaries and coverage before spending space on optional evidence."""
-    body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
+    body = comment_text(header + [TIER_SHORTENED])  # The rows follow it: publish counts on that.
     end = comment_text(footer)
     space = FORGE_COMMENT_BYTES - len((body + end).encode("utf-8"))
 
@@ -1219,8 +1222,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                            "they could not be cleared for publication.")
     # Only the findings within the cap: the section is the one place a finding past the cap appears in the
     # summary, and only with the rows the forge helper accepted (see screen_past_cap).
-    verification = [verification_line(issue, position) for position, issue in enumerate(capped, 1)
-                    if "verification_summary" in issue]
+    checked = [(issue, verification_line(issue, position)) for position, issue in enumerate(capped, 1)
+               if "verification_summary" in issue]
+    verification = [line for _, line in checked]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
@@ -1316,23 +1320,37 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         footer = receipt.footer(lines, report.get("receipt") if attribution else None)
         header = top + (past_header if attribution else
                         [line for line in [past_cap_digest(report).rstrip("\n")] if line])
-        text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
+        # Each entry is one line of the comment (comment_text), so the rows within the cap start right after
+        # the lines before them, in every form below, and nothing later is inserted ahead of them.
+        lead = comment_text(intro + coverage + extra + header)
+        text = lead + comment_text(findings + body + outside + footer)
+        first = lead.count("\n")
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
             before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
             after = comment_text(body + outside + footer)
             rows = bounded_findings(capped, FORGE_COMMENT_BYTES - size_of(before + after), withheld)
             if rows is not None:
-                text = before + "".join(rows) + after
+                text, first = before + "".join(rows) + after, before.count("\n")
         if size_of(text) > FORGE_COMMENT_BYTES:
             text = fit_tier_comment(intro + header, capped, coverage, extra_coverage, outside, body, footer,
                                     coverage_label=coverage_label, withheld=withheld)
+            first = comment_text(intro + header + [TIER_SHORTENED]).count("\n")
+        if attribution:  # The published rendering: where its rows are, for a summary the helper refuses.
+            layout.clear()
+            layout["rows"] = [(issue, first + index) for index, issue in enumerate(capped)]
         # Verification details use spare bytes after the original comment has been fitted.
         spare = FORGE_COMMENT_BYTES - size_of(text)
         label = "verification rows"
         ending = comment_text(footer)
         if verification and spare >= size_of(omission_notice(len(verification), label)):
-            text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
+            start = text.removesuffix(ending).count("\n")
+            shown = fit_comment_rows(verification, spare, label)
+            text = text.removesuffix(ending) + shown + ending
+            if attribution:  # Whole rows in order, then perhaps a count: each is told apart within its block.
+                block = shown.split("\n")
+                layout["details"] = [(issue, start + block.index(comment_text([line]).rstrip("\n")))
+                                     for issue, line in checked if comment_text([line]).rstrip("\n") in block]
         # Pre-existing advisories come next, from what is left: they never shorten a finding or verification row.
         # Each section keeps its order, so an item never shows without the heading that qualifies it.
         # The count is of lines (heading, items and omission reasons), not of advisories.
@@ -1353,7 +1371,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                                                held=held if attribution else None)
         return text.removesuffix(ending) + more_findings.text(section) + reading + ending
 
-    def post_summary():
+    def render_summary():
         # Ledger counts stay out of the comment: the ledger records this review only after the post.
         text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
         if size_of(text) > FORGE_COMMENT_BYTES:
@@ -1365,32 +1383,23 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         if past_cap:
             options["keep"] = json.dumps(mine)
         attempted.update(text=text, options=options, mine=mine)
-        return post_comment(project, int(number), head, text, state, **options), text, options, mine
 
-    attempted = {}
-    try:
-        recorded, text, options, mine = post_summary()
-    except ForgeCommentError as err:
-        # Redaction mirrors only part of the helper's rules. When it refuses the summary for its content anyway,
-        # the findings within the cap it refuses are left out and counted, and the rest is posted.
-        rows = rendered_rows(attempted.get("text", ""), capped, withheld)
-        left_out = refused_within_cap(err, project, int(number), head, rows)
-        if not left_out:
-            raise
-        # The retry is the refused summary without the refused rows, every other line exactly as it was screened:
-        # laid out again, the room they leave could show text the helper was never asked about.
-        text = without_rows(attempted["text"], rows, left_out, capped)
+    attempted, layout = {}, {}
+
+    def post_without(err, left_out, *, screened):
+        """Post the refused summary without the rows of `left_out`, every other line exactly as it was rendered
+        and screened: laid out again, the room they leave could show text the helper was never asked about.
+        It keeps the refused summary's retry keys, so a later run that clears those findings finds it posted;
+        which findings it left out is recorded beside its receipt."""
+        text = without_rows(attempted["text"], layout, left_out)
         if size_of(text) > FORGE_COMMENT_BYTES:
-            raise err
+            raise err or ReviewError("Review exceeded the forge comment limit")
         options, mine = dict(attempted["options"]), attempted["mine"]
-        for key in ("dedupe_body", "legacy_dedupe_body"):
-            if options.get(key) is not None:  # The retry keys of this summary, not of the one refused.
-                options[key] += "".join(f"\nLeft out: {finding_id(issue)}" for issue in left_out)
-        if before_post is not None:
-            before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
+        options.setdefault("dedupe_body", attempted["text"])
         for issue in left_out:
             issue["refused"] = True  # Left out of the line comments and check-run annotations as well.
-        if recovery is not None and recovery[0] is not None and recovery[0].is_symlink() and not recovery[0].exists():
+        if screened and recovery is not None and recovery[0] is not None and recovery[0].is_symlink() \
+                and not recovery[0].exists():
             # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
             # A link to a marker that exists records a summary that was posted: it is kept.
             recovery[0].unlink(missing_ok=True)
@@ -1400,6 +1409,48 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
                 issue.pop("refused", None)
             raise
+        if screened and (path := left_out_record(project, int(number), head, state, attempted["text"], options)):
+            try:
+                private_file(path, json.dumps(sorted(finding_id(issue) for issue in left_out)))
+            except OSError as error:  # A replay then asks the helper about each row again.
+                print(f"cursor-review: could not record the findings left out ({type(error).__name__})",
+                      file=sys.stderr)
+        return recorded, text, options, mine
+
+    def recorded_left_out():
+        """The findings an earlier run left out of this same summary, when it recorded them and each is here."""
+        path = left_out_record(project, int(number), head, state, attempted["text"],
+                               {"dedupe_body": attempted["text"], **attempted["options"]})
+        try:
+            ids = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
+        except (OSError, ValueError):
+            return None
+        if not isinstance(ids, list) or not ids or not all(isinstance(value, str) for value in ids):
+            return None
+        found = [issue for issue in capped if finding_id(issue) in ids]
+        return found if len(found) == len(set(ids)) else None
+
+    render_summary()
+    try:
+        if known := recorded_left_out():
+            # Posted already, without these: the same summary is checked again, with no new asks.
+            recorded, text, options, mine = post_without(None, known, screened=False)
+        else:
+            text, options, mine = attempted["text"], attempted["options"], attempted["mine"]
+            recorded = post_comment(project, int(number), head, text, state, **options)
+    except ForgeCommentError as err:
+        if known:
+            raise
+        # Redaction mirrors only part of the helper's rules. When it refuses the summary for its content anyway,
+        # the findings within the cap it refuses are left out and counted, and the rest is posted.
+        lines = attempted.get("text", "").split("\n")
+        rows = [(issue, lines[index]) for issue, index in layout.get("rows", ())]
+        left_out = refused_within_cap(err, project, int(number), head, rows)
+        if not left_out:
+            raise
+        if before_post is not None:
+            before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
+        recorded, text, options, mine = post_without(err, left_out, screened=True)
     record = follow_up_record(project, int(number), head, state, text, options) if past_cap else None
     # A released-build body is matched against every finding past the cap, whatever this run's screening.
     every = [(finding_id(issue), row) for issue in past_cap
@@ -1513,45 +1564,23 @@ def screen_rows(project, number, head, pending, refuse, refusal=None):
     return state["asks"]
 
 
-def rendered_rows(text, issues, withheld):
-    """(finding, row) for each of `issues` as the summary `text` holds its row, whole, shortened, compact or
-    abbreviated: the rows are in the order of `issues`. Empty when a row is not found, so nothing is screened that
-    was not sent."""
-    lines, at, rows = text.split("\n"), 0, []
-    for issue in issues:
-        starts = tuple(row_head(issue, compact=compact, shorten_path=shorten, withheld=withheld)
-                       for compact in (False, True) for shorten in (False, True))
-        found = next((index for index in range(at, len(lines)) if lines[index].startswith(starts)), None)
-        if found is None:
-            return []
-        rows.append((issue, lines[found]))
-        at = found + 1
-    return rows
-
-
 LEFT_OUT_ROW = "- Finding left out: it could not be cleared for publication."
 
 
-def without_rows(text, rows, left_out, capped):
-    """`text` with each row of a finding in `left_out` replaced by a fixed line, which keeps the positions the
+def without_rows(text, layout, left_out):
+    """`text` with the row of each finding in `left_out` replaced by a fixed line, which keeps the positions the
     verification lines name, those findings' verification lines dropped, and one line counting them before the
-    first row. `rows` are the (finding, row) pairs `rendered_rows` found in `text`, in order; `capped` is the
-    order the verification lines number."""
-    lines, at, first = text.split("\n"), 0, None
-    for issue, row in rows:
-        at = lines.index(row, at)
-        first = at if first is None else first
-        if any(issue is out for out in left_out):
-            lines[at] = LEFT_OUT_ROW
-        at += 1
-    # Matched by position, not whole text: a verification line the summary shortened still goes.
-    details = tuple(head for position, issue in enumerate(capped, 1) if any(issue is out for out in left_out)
-                    for head in (f"- Verification details for finding {position} (",
-                                 f"- Verification details unavailable for finding {position}."))
-    lines = lines[:at] + [line for line in lines[at:] if not line.startswith(details)]
+    first row. `layout` holds where the rendering of `text` put each row and verification line: nothing is
+    found by searching the text."""
+    lines = text.split("\n")
+    out = [index for issue, index in layout["rows"] if any(issue is gone for gone in left_out)]
+    details = {index for issue, index in layout.get("details", ()) if any(issue is gone for gone in left_out)}
+    for index in out:
+        lines[index] = LEFT_OUT_ROW
+    lines = [line for index, line in enumerate(lines) if index not in details]
     count = len(left_out)
-    lines.insert(first, f"{count} finding{'s' if count > 1 else ''} left out: "
-                        f"{'they' if count > 1 else 'it'} could not be cleared for publication.")
+    lines.insert(layout["rows"][0][1], f"{count} finding{'s' if count > 1 else ''} left out: "
+                                       f"{'they' if count > 1 else 'it'} could not be cleared for publication.")
     return "\n".join(lines)
 
 
@@ -1646,6 +1675,16 @@ def legacy_section_ids(body, items):
             held[row] -= 1
             shown.add(key)
     return shown
+
+
+def left_out_record(project, number, head, state, summary, options):
+    """Where the findings within the cap a summary left out are recorded, beside its receipt: its retry keys are
+    the ones of the summary that held them."""
+    if project is None or state is None:
+        return None
+    key = source_publication_keys(project, number, head, summary, options.get("dedupe_body"),
+                                  options.get("legacy_dedupe_body"))[0]
+    return state / "publications" / (key + ".left-out")
 
 
 def follow_up_record(project, number, head, state, summary, options):
