@@ -1,3 +1,4 @@
+from bisect import bisect_right
 import io
 from pathlib import Path
 import subprocess
@@ -1952,6 +1953,12 @@ class EditEvidenceTest(unittest.TestCase):
         base = self.commit({"app.py": "pass\n", "lib.py": "import os\ndel helper\n"})
         head = self.commit({"app.py": "from lib import helper\n"})
         self.assertEqual(self.evidence(base, head), [])
+        # Read once for a module, however many of its names are asked for.
+        parsed = edit_evidence.parse("lib.py", "del helper\n" + "other = 1\n" * 50)
+        with patch.object(edit_evidence, "scope_bindings", wraps=edit_evidence.scope_bindings) as read:
+            self.assertEqual([edit_evidence.defining_line(parsed, name) for name in ("helper", "other", "helper")], [None, None, None])
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(parsed.deleted, {"helper"})
 
     def test_a_nearer_module_of_the_same_name_hides_a_caller_however_it_imports(self):
         # A relative import does not go by the search path, but what it binds can still be something
@@ -2030,59 +2037,35 @@ class EditEvidenceTest(unittest.TestCase):
                 with self.subTest(outer=outer, inner=inner):
                     self.assertEqual(routes(f"{outer}\n{inner}\n"), [])
 
-    def test_an_import_a_scope_holds_more_of_than_the_base_did_is_new(self):
-        first = 'describe("a", () => {\n  const db = require("./db");\n  it("x", () => { db.x(); });\n});\n'
-        second = 'describe("b", () => {\n%s  it("y", () => {});\n});\n'
-        require = '  const db = require("./db");\n'
-        target = ["Import target db.js:1: export const db = 1;"]
-        base = self.commit({"db.js": "export const db = 1;\n", "t.js": first + second % ""})
-        head = self.commit({"t.js": first + second % require})
-        self.assertEqual(self.evidence(base, head), target)  # The second callback's own, though the first has one.
-        # A callback added above both, and a changed line that keeps its import, make no import new:
-        # callbacks have no names, and no number that an edit above them leaves alone.
-        later = self.commit({"t.js": 'describe("z", () => {});\n' + first + second % '  const db = require("./db"); // same\n'})
-        self.assertEqual(self.evidence(head, later), [])
-        # A callback added above one that has the import brings one more.
-        below = self.commit({"t.js": second % require})
-        above = self.commit({"t.js": first + second % require})
-        self.assertEqual(self.evidence(below, above), target)
-        # Moved from one callback to the other, there are as many as before.
-        moved = self.commit({"t.js": first.replace(require, "") + second % require})
-        self.assertEqual(self.evidence(below, moved), [])
-        self.assertEqual(self.evidence(moved, self.commit({"t.js": first + second % ""})), [])
-        nested = edit_evidence.parse("n.js", 'f(() => { g(() => { require("./a"); }); g(function () { require("./b"); }); });\n'
-                                             'f(() => { require("./c"); });\nfunction named() { h(() => { require("./d"); }); }\n')
-        self.assertEqual([(module, scope) for _, _, module, _, scope, _ in edit_evidence.imports(nested)],
-                         [("./a", ("", "")), ("./b", ("", "")), ("./c", ("",)), ("./d", ("named", ""))])
-        # A line that keeps its import and gains a name gives the name it gained first, whichever of
-        # the two statements the patch shows as the added one: here it is the first, and the names a
-        # statement may give are not used up by those the base had one of.
-        names = "".join(f"export const {name} = 1;\n" for name in "abcd")
-        kept = 'describe("a", () => {\n  const { a, b, c%s } = require("./lib");\n});\n'
-        added = 'describe("b", () => {\n  const { a, b, c } = require("./lib");\n});\n'
-        base = self.commit({"lib.js": names, "t.js": kept % ""})
-        head = self.commit({"t.js": kept % ", d" + added})
-        self.assertEqual(self.git("diff", base, head, "--", "t.js").count("\n+  const"), 1)
-        self.assertEqual(self.evidence(base, head), ["Import target lib.js:4: export const d = 1;"]
-                         + [f"Import target lib.js:{line}: export const {name} = 1;" for line, name in enumerate("ab", 1)])
-        # And where the changed line comes first and the added statement second, each gives its own.
-        head = self.commit({"t.js": kept % ", d" + added.replace(";\n", "; // b\n", 1)})
-        self.assertEqual(self.git("diff", base, head, "--", "t.js").count("\n+  const"), 2)
-        self.assertEqual(self.evidence(base, head), ["Import target lib.js:4: export const d = 1;"]
-                         + [f"Import target lib.js:{line}: export const {name} = 1;" for line, name in enumerate("abc", 1)])
-        # So does a function with a name, though a callback is around it.
-        wrapped = 'module.exports = function () {\n  function init() {\n    const db = require("./db");\n%s    return db;\n  }\n};\n'
-        base = self.commit({"w.js": wrapped % ""})
-        head = self.commit({"w.js": wrapped % '    const again = require("./db");\n'})
-        self.assertEqual(self.evidence(base, head), [])
-        # A scope with a name is one scope in the base and in the head. What it imported, it imports:
-        # a second import of the name in it is not new, and no changed line that keeps its import is.
+    def test_an_import_its_scope_already_had_is_not_new_however_often_it_is_written(self):
+        # A line that keeps its imports and gains a name gives the name it gained, though the same
+        # patch writes the old names once more in that scope: those are not new, and do not use up
+        # the names one statement may give.
         body = "def run(fast):\n    from lib import a, b, c{}\n    a()\n" + "    x = 1\n" * 8 + "{}    return 1\n"
         base = self.commit({"lib.py": "".join(f"def {name}(): pass\n" for name in "abcd"), "app.py": body.format("", "")})
         head = self.commit({"app.py": body.format(", d", "    if fast:\n        from lib import a, b, c\n")})
         self.assertEqual(self.evidence(base, head), ["Import target lib.py:4: def d(): pass"])
+        # Nor is a changed line that keeps its import new because the import is written again elsewhere.
         again = self.commit({"app.py": body.format(", d  # kept", "    if fast:\n        from lib import a, b, c\n    from lib import d\n")})
         self.assertEqual(self.evidence(head, again), [])
+        # Callbacks have no names and share a scope, as before: what one of them imported is not new in another.
+        first = 'describe("a", () => {\n  const db = require("./db");\n  it("x", () => { db.x(); });\n});\n'
+        second = 'describe("b", () => {\n%s  it("y", () => {});\n});\n'
+        base = self.commit({"db.js": "export const db = 1;\n", "t.js": first + second % ""})
+        head = self.commit({"t.js": first + second % '  const db = require("./db");\n'})
+        self.assertEqual(self.evidence(base, head), [])
+        later = self.commit({"t.js": 'describe("z", () => {});\n' + first + second % '  const db = require("./db"); // same\n'})
+        self.assertEqual(self.evidence(head, later), [])
+        # Imports written on one line come in the order they are written.
+        base = self.commit({"a.js": "export const p = 1;\nexport const q = 2;\n", "b.js": "export const b = 1;\n", "u.js": "x();\n"})
+        head = self.commit({"u.js": 'x();\ncb(() => { const { p, q } = require("./a"); }); const { b } = require("./b");\n'})
+        self.assertEqual([signal[2:] for signal in edit_evidence.signals(*self.changed(base, head))],
+                         [("./a", "p"), ("./a", "q"), ("./b", "b")])
+
+    def changed(self, base, head):
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        return files, anchors, self.blobs(base, head)
 
     def test_a_symbolic_link_is_not_taken_for_a_module_by_its_name(self):
         # What a link is depends on its target, which is not read: a link to the package looked for, and
@@ -2101,6 +2084,62 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app/config.py": "def load(path):\n    return read(path)\n",
                             "jobs/run.py": "from app.config import load\ncfg = load(name)\n"})
         self.assertEqual(self.evidence(base, head, shown="app/config.py"), ["Possible caller jobs/run.py:2: cfg = load(name)"])
+
+    def test_the_block_index_gives_what_a_scan_of_the_blocks_gives(self):
+        nearby = edit_evidence.NEARBY
+
+        def scanned(guard, chain, block, base, head, start, end, at, shown):
+            """nearby_guard as a scan of every block of the scope for every hunk, which the index replaced."""
+            scope = edit_evidence.head_scope(chain, head)
+            if scope is None or edit_evidence.head_scope(chain, base) is not (chain[-1] if chain else base.tree):
+                return None
+            if block is (chain[-1].body if chain else base.tree.body):
+                target = scope.body
+            else:
+                blocks = list({id(holder): holder for item, inner, holder in edit_evidence.statements(scope)
+                               if not inner and item.col_offset == guard.col_offset}.values())
+                code = [number for number, line in enumerate(head.lines, 1) if line.strip() and not line.lstrip().startswith("#")]
+                spot = bisect_right(code, at)
+                before, after = code[spot - 1] if spot else 0, code[spot] if spot < len(code) else at + 1
+                around = [holder for holder in blocks if holder[0].lineno <= after and before <= holder[-1].end_lineno]
+                if not around:
+                    return None
+                target = min(around, key=lambda holder: holder[-1].end_lineno - holder[0].lineno)
+            candidates = [item.lineno for item in target if isinstance(item, edit_evidence.GUARDS)
+                          and start - nearby <= item.lineno <= end + nearby and item.lineno not in shown]
+            return min(candidates, key=lambda line: (max(start - line, line - end, 0), line), default=None)
+        sources = [
+            # Loops side by side, one ending on the line before the next starts; a def between them
+            # whose body stands at the loops' column; a block inside a block at one column.
+            "def f(xs):\n    for a in xs:\n        if a:\n            continue\n        b = 1\n    for c in xs:\n        if c:\n"
+            "            break\n        d = 2\n    def inner(y):\n        if y:\n            return 1\n        for e in y:\n"
+            "            assert e\n            g = 3\n        return 2\n    while xs:\n        assert xs\n        h = 4\n"
+            "        if h:\n            raise ValueError(h)\n        for i in xs:\n            if i:\n                continue\n"
+            "        j = 5\n        if j:\n            return j\n",
+            # Two guards as far from a line between them, and guards farther from each other than NEARBY.
+            "def f(x):\n    for i in x:\n        if i:\n            continue\n" + "        a = 1\n" * 3 + "        assert i\n"
+            + "        b = 2\n" * (nearby + 2) + "        if i > 1:\n            break\n" + "        c = 3\n" * (2 * nearby + 3)
+            + "        assert x\n",
+            # Statement lists over the very same lines, a body that starts on a line that begins like
+            # a comment, and blank and comment lines at the edges of blocks.
+            'def f(x):\n    for i in x:\n        if x: y = """a\nb\n""";    w = 2\n        assert i\n\n        # note\n'
+            '    for j in x:\n        for k in """a\n#bc""": pass\n        assert j\n        # end\n\n    while x:\n'
+            '        for m in x: assert m; n = """a\nb\n""";    o = 2\n        assert x\n',
+        ]
+        calls = answers = 0
+        for source in sources:
+            base, head = edit_evidence.parse("m.py", source), edit_evidence.parse("m.py", source)
+            total = len(head.lines)
+            for line, (guard, chain, block) in edit_evidence.guards(base).items():
+                for at in range(total + 2):
+                    for start, end in ((max(1, at), max(1, at)), (max(1, at - 3), at + 3), (max(1, at - nearby), at + 1)):
+                        for shown in (set(), set(range(start, end + 1))):
+                            found = edit_evidence.nearby_guard(guard, chain, block, base, head, start, end, at, shown)
+                            self.assertEqual(found, scanned(guard, chain, block, base, head, start, end, at, shown),
+                                             (source, line, at, start, end))
+                            calls, answers = calls + 1, answers + (found is not None)
+        self.assertGreater(calls, 3000)
+        self.assertGreater(answers, 500)
 
     def test_two_blocks_at_one_column_over_the_same_lines_give_the_outer_one(self):
         # A one-line compound statement whose body goes on, after a string of several lines and a

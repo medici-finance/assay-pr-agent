@@ -115,8 +115,7 @@ def js_nodes(parsed):
     """(node, parent, scope, holders) for each JS/TS/Go node read here, in source order.
 
     scope names the enclosing functions and classes, outermost first ("" for an anonymous one, which
-    has no name, and no number that survives an edit above it: callbacks side by side are told apart
-    by how many of them hold an import, in signals_of). holders are the ids of the enclosing nodes that can
+    has no name that survives an edit above it). holders are the ids of the enclosing nodes that can
     declare a name, innermost first. Both are carried down one walk per file: tree-sitter's Node.parent
     searches from the root, so walking up from every node costs the nesting depth squared.
     A file nested deeper than MAX_NESTING raises ValueError, and gives no evidence."""
@@ -318,13 +317,16 @@ def defining_line(parsed, hint):
     if parsed.python:
         if "bound" not in parsed.__dict__:
             parsed.bound = scope_bindings(parsed.tree)
+            # A deletion binds nothing, and what it deleted may or may not be bound again: no line is
+            # such a name's. Read once for the module, not for each name asked.
+            parsed.deleted = {name for name, nodes in parsed.bound.items()
+                              if any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del) for node in nodes)}
+        if hint in parsed.deleted:
+            return None
         # A bare annotation (helper: Callable) binds nothing at runtime, and an overload only declares.
         found = [node for node in parsed.bound.get(hint, ())
                  if not (isinstance(node, ast.AnnAssign) and node.value is None)
                  and not (isinstance(node, SCOPES) and any(dotted_tail(item) == "overload" for item in node.decorator_list))]
-        # A deletion binds nothing, and what it deleted may or may not be bound again: no line is the name's.
-        if any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del) for node in found):
-            return None
         # Bound once: that line. Bound again (a second def, charge = wrap(charge), a fallback in a try),
         # re-imported, or beside a star import that follows it or that it may not replace (a def under
         # if TYPE_CHECKING): which binding wins is not this line's.
@@ -1047,44 +1049,22 @@ def signals_of(file, parsed, shown, blobs, deadline):
         return
     # Names the base already imported in the same scope are not new, wherever they were: a moved
     # import is not looked up, but the same import added to another function is.
-    # A function without a name is not one scope: callbacks side by side share it. For an import
-    # written straight in one, the base's are counted and matched to the head's: first to those on
-    # lines the patch leaves alone, then to those on changed lines in the order they are written.
-    # Only what is left over is new.
-    known = Counter((scope, module, name) for _, _, module, name, scope, _ in imports(base)) if base else Counter()
+    known = {(scope, module, name) for _, _, module, name, scope, _ in imports(base)} if base else set()
     # Each new import statement, keyed by its first added line: one bisect per statement, so a hunk of
     # thousands of imports is read in n log n, and the deadline is checked as it goes.
     added = sorted(line.target_line_no for hunk in parsed for line in hunk if line.is_added)
-    pending, unnamed, matched = {}, [], Counter()
+    pending = {}
     for count, (first, last, module, name, scope, line) in enumerate(imports(head)):
         if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
             yield None
             return
-        key = (scope, module, name)
-        if scope and scope[-1] == "":
-            index = bisect_left(added, first)
-            if index < len(added) and added[index] <= last:
-                unnamed.append((added[index], first, last, module, name, key, line))
-            else:
-                matched[key] += 1
-            continue
         # A name written on a line the prompt does not show (beyond the hunk's context) is not used.
-        if key in known or line not in shown:
+        if (scope, module, name) in known or line not in shown:
             continue
         index = bisect_left(added, first)
         if index < len(added) and added[index] <= last:
-            pending.setdefault(added[index], {}).setdefault((first, last), ([], []))[0].append((module, name))
-    for count, (at, first, last, module, name, key, line) in enumerate(unnamed):
-        if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
-            yield None
-            return
-        have = known[key]
-        if matched[key] < have:
-            matched[key] += 1
-        elif line in shown:
-            # A name the base's callbacks did not import at all comes before one they have one more
-            # of, so the names one statement may give go to those first.
-            pending.setdefault(at, {}).setdefault((first, last), ([], []))[have > 0].append((module, name))
+            names = pending.setdefault(added[index], {}).setdefault((first, last), [])
+            names.append((module, name))
     head_routes, base_routes = {}, {}
     for side, found in ((head, head_routes), (base, base_routes)):
         if deadline is not None and time.monotonic() >= deadline:
@@ -1116,8 +1096,8 @@ def signals_of(file, parsed, shown, blobs, deadline):
                 for route in base_routes.get(line.source_line_no, ()):
                     yield ("route", path, route, "")
             elif line.is_added:
-                for unknown, more in pending.get(line.target_line_no, {}).values():
-                    for module, name in (unknown + more)[:NAMES_PER_IMPORT]:
+                for names in pending.get(line.target_line_no, {}).values():
+                    for module, name in names[:NAMES_PER_IMPORT]:
                         yield ("import", path, module, name)
                 for route in head_routes.get(line.target_line_no, ()):
                     yield ("route", path, route, "")
