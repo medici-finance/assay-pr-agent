@@ -130,7 +130,8 @@ A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the
 can judge hold more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently
 used heads are removed. Setting either to 0 turns that rule off. The budget is checked once an
 hour, not before each request, so a burst of indexing can take the volume past it until the next
-pass. Heads of a repository no longer configured are not counted: remove them by hand. A head's last use is its latest
+pass. Heads of a repository no longer configured are not counted: remove them by hand. If any
+repository's refs cannot be read, the size rule waits for the next pass and the worker logs why. A head's last use is its latest
 index or status write, or the last time the api container served a query from it or answered
 an index request for it. The api marks a head each time, at most once a minute.
 
@@ -142,8 +143,9 @@ Eviction fails closed. These heads are always kept:
 - the tip of any ref in its repository's checkout: the default branch, and the pull request
   heads the checkout has fetched. If the refs cannot be read, or the checkout has none, every
   head of that repository is kept;
-- a head used in the last hour. A query marks its head before loading it, so the worker never
-  removes a head a query holds;
+- a head used in the last hour. A query marks its head before loading it, so only a query that
+  starts in the instant between the worker's last check and the removal can find it gone, and
+  that query answers `not_indexed`;
 - a head whose status cannot be read, or whose repository is no longer configured.
 
 A pull request head fetched by id is on no ref, so it is kept only while it is used. Asking for

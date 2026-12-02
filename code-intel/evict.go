@@ -101,7 +101,7 @@ type evictable struct {
 	dir, repoKey, sha, checkout, name string
 	size                              int64
 	lastUse                           time.Time
-	kept                              bool
+	kept, judged                      bool
 }
 
 // errOverBudget reports a pass that kept more than the budget: every head left was protected.
@@ -136,10 +136,12 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	if !p.enabled() {
 		return nil, nil
 	}
+	var failures []error
 	trash := filepath.Join(s.root, "evicting")
-	// What an interrupted pass had already taken out of the tree.
+	// What an interrupted pass had already taken out of the tree. What cannot be removed is reported
+	// and left; it does not stop the pass.
 	if err := os.RemoveAll(trash); err != nil {
-		return nil, err
+		failures = append(failures, err)
 	}
 	byID := map[string]Repo{}
 	for _, r := range repos {
@@ -204,24 +206,33 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 				if judged {
 					total += h.size
 				}
+				h.judged = judged
 				h.kept = !judged || busy(st) || now.Sub(use) < p.Recent || inQueue(rd.Name(), sd.Name())
 				heads = append(heads, h)
 			}
 		}
 	}
 	refTips := map[string]map[string]bool{} // nil when a repository's refs cannot be read
-	// idle checks a candidate again just before it is removed: the scan may be minutes old.
-	idle := func(h *evictable) bool {
+	// tipsOf reads a repository's refs once per pass, and reports a failure once.
+	tipsOf := func(h *evictable) map[string]bool {
 		t, read := refTips[h.repoKey]
 		if !read {
+			err := errors.New("no ref reader")
 			if tips != nil {
-				var err error
-				if t, err = tips(ctx, h.checkout); err != nil {
-					t = nil
-				}
+				t, err = tips(ctx, h.checkout)
+			}
+			if err != nil {
+				t = nil
+				failures = append(failures, fmt.Errorf("refs of %s, whose heads are all kept: %w",
+					strings.TrimSuffix(h.name, "@"+h.sha), err))
 			}
 			refTips[h.repoKey] = t
 		}
+		return t
+	}
+	// idle checks a candidate again just before it is removed: the scan may be minutes old.
+	idle := func(h *evictable) bool {
+		t := tipsOf(h)
 		if t == nil || t[h.sha] || ctx.Err() != nil {
 			return false
 		}
@@ -229,7 +240,6 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		return err == nil && !busy(st) && now.Sub(use) >= p.Recent && !s.queuedHead(h.repoKey, h.sha)
 	}
 	var evicted []string
-	var failures []error
 	remove := func(h *evictable) {
 		if !idle(h) {
 			h.kept = true
@@ -268,7 +278,15 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			}
 		}
 	}
-	if p.MaxBytes > 0 && total > p.MaxBytes {
+	// The size rule needs every counted repository's refs: a repository it cannot judge would hold
+	// bytes it can never give back, and the rule would take them from the others instead.
+	sizeRule := p.MaxBytes > 0 && total > p.MaxBytes
+	for _, h := range heads {
+		if sizeRule && h.judged && tipsOf(h) == nil {
+			sizeRule = false
+		}
+	}
+	if sizeRule {
 		sort.SliceStable(heads, func(i, j int) bool { return heads[i].lastUse.Before(heads[j].lastUse) })
 		for _, h := range heads {
 			if total <= p.MaxBytes || ctx.Err() != nil {
@@ -280,7 +298,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		}
 	}
 	os.Remove(trash)
-	if p.MaxBytes > 0 && total > p.MaxBytes && ctx.Err() == nil {
+	if sizeRule && total > p.MaxBytes && ctx.Err() == nil {
 		failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", errOverBudget, total-p.MaxBytes, p.MaxBytes))
 	}
 	return evicted, errors.Join(append(failures, ctx.Err())...)

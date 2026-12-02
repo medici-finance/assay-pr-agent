@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -121,8 +122,9 @@ func TestEvictionFailsClosed(t *testing.T) {
 	// The refs cannot be read: no head of that repository is evicted.
 	a := head(t, store, sha1, StateReady, 10, long)
 	broken := func(context.Context, string) (map[string]bool, error) { return nil, errors.New("git failed") }
-	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), broken, now); err != nil {
-		t.Fatal(err)
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), broken, now); err == nil ||
+		!strings.Contains(err.Error(), "git failed") {
+		t.Fatalf("the unreadable refs were not reported: %v", err)
 	}
 	if !exists(a) {
 		t.Fatal("a head was evicted although the refs could not be read")
@@ -370,6 +372,9 @@ func TestOnlyRemovableHeadsCountTowardTheBudget(t *testing.T) {
 }
 
 func TestFailedRemovalsAreReported(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
 	store := testStore(t)
 	now := time.Now()
 	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
@@ -383,6 +388,9 @@ func TestFailedRemovalsAreReported(t *testing.T) {
 }
 
 func TestAFailedUseMarkIsTriedAgain(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
 	api, store := testAPI(t, Allowed)
 	ready(t, store)
 	dir := store.HeadDir(repoName, sha1)
@@ -392,5 +400,52 @@ func TestAFailedUseMarkIsTriedAgain(t *testing.T) {
 	api.markUsed(repoName, sha1)
 	if !exists(filepath.Join(dir, "used")) {
 		t.Fatal("a mark that failed was remembered as made and not tried again")
+	}
+}
+
+func TestUnreadableRefsStopTheSizeRule(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	other := "github.com/o/other"
+	repos := Repos{repoName: {Name: repoName, Checkout: "/repos/r"}, other: {Name: other, Checkout: "/repos/other"}}
+	// The other repository's refs cannot be read; its old head is large and can never be removed.
+	big := filepath.Join(store.root, "indexes", repoID(other), sha3, store.toolset.ID())
+	os.MkdirAll(big, 0o750)
+	os.WriteFile(filepath.Join(big, "python.scip"), make([]byte, 5000), 0o640)
+	b, _ := json.Marshal(Status{Repo: other, SHA: sha3, State: StateReady, Updated: now.Add(-3 * 24 * time.Hour)})
+	os.WriteFile(filepath.Join(big, "status.json"), b, 0o640)
+	mine := head(t, store, sha1, StateReady, 100, now.Add(-4*24*time.Hour))
+	tips := func(_ context.Context, checkout string) (map[string]bool, error) {
+		if checkout == "/repos/other" {
+			return nil, errors.New("git timed out")
+		}
+		return map[string]bool{}, nil
+	}
+	policy := testPolicy
+	policy.MaxBytes = 1000
+	_, err := store.Evict(context.Background(), policy, repos, tips, now)
+	if !exists(mine) || !exists(big) {
+		t.Fatalf("mine kept=%v big kept=%v", exists(mine), exists(big))
+	}
+	if err == nil || !strings.Contains(err.Error(), "git timed out") {
+		t.Fatalf("the unreadable refs were not reported: %v", err)
+	}
+}
+
+func TestATrashThatCannotBeEmptiedDoesNotStopEviction(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	stuck := filepath.Join(store.root, "evicting", "head-x", "locked")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "f"), []byte("x"), 0o640)
+	os.Chmod(stuck, 0o500)
+	defer os.Chmod(stuck, 0o750)
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	_, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if exists(old) || err == nil {
+		t.Fatalf("old kept=%v err=%v", exists(old), err)
 	}
 }
