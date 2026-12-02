@@ -665,54 +665,33 @@ func TestNotesUnderARootWithPatternCharactersAreApplied(t *testing.T) {
 	}
 }
 
-// Pending notes are bounded, as the queue is: past the bound the oldest go first, but never a
-// repository's newest, so each repository keeps the note that decides its tip.
-func TestPendingNotesAreBounded(t *testing.T) {
+// Pending notes are bounded as the queue is: at the bound a note for a new head is refused, as a
+// full queue refuses an entry, while one for a head that already has a note replaces it in place.
+func TestANoteBeyondTheBoundIsRefused(t *testing.T) {
 	store := testStore(t)
-	note := func(repo, sha string, seq int64) {
-		t.Helper()
-		if err := store.NoteTip(repo, sha, seq, 3); err != nil {
-			t.Fatal(err)
-		}
-	}
-	has := func(repo, sha string) bool {
+	has := func(sha string) bool {
 		for _, in := range noted(t, store) {
-			if in.Repo == repo && in.SHA == sha {
+			if in.SHA == sha {
 				return true
 			}
 		}
 		return false
 	}
-	note(repoName, sha1, 1)
-	note(repoName, sha2, 2)
-	note("other", sha1, 3)
-	note(repoName, sha3, 4)
-	if n := noted(t, store); len(n) != 3 || has(repoName, sha1) || !has("other", sha1) || !has(repoName, sha3) {
-		t.Fatalf("noted: %+v", n)
-	}
-	note("other", sha2, 5)
-	if n := noted(t, store); len(n) != 3 || has(repoName, sha2) || !has(repoName, sha3) || !has("other", sha2) {
-		t.Fatalf("noted: %+v", n)
-	}
-}
-
-// A note the worker removes while the bound runs counts as gone: the bound removes no more than
-// it must.
-func TestTheNoteBoundCountsANoteRemovedMeanwhile(t *testing.T) {
-	store := testStore(t)
-	for i, sha := range []string{sha1, sha2, sha3} {
-		if err := store.NoteTip(repoName, sha, int64(i+1), 0); err != nil {
+	for i, sha := range []string{sha1, sha2} {
+		if err := store.NoteTip(repoName, sha, int64(i+1), 2); err != nil {
 			t.Fatal(err)
 		}
 	}
-	store.beforeBoundRemove = func(path string) {
-		store.beforeBoundRemove = nil
-		os.Remove(path) // applied by the worker meanwhile
+	if err := store.NoteTip(repoName, sha3, 3, 2); !errors.Is(err, errQueueFull) {
+		t.Fatalf("a note past the bound: %v", err)
 	}
-	if err := store.NoteTip("other", sha1, 4, 3); err != nil {
-		t.Fatal(err)
+	if n := noted(t, store); len(n) != 2 || has(sha3) || !has(sha1) || !has(sha2) {
+		t.Fatalf("noted: %+v", n)
 	}
-	if n := noted(t, store); len(n) != 3 {
+	if err := store.NoteTip(repoName, sha1, 4, 2); err != nil {
+		t.Fatalf("a head's newer note at the bound: %v", err)
+	}
+	if n := noted(t, store); len(n) != 2 || n[0].Tip+n[1].Tip != 4+2 {
 		t.Fatalf("noted: %+v", n)
 	}
 }

@@ -195,10 +195,10 @@ type tipIntent struct {
 // has a state. It adds a record of its own, never rewriting one, then removes its head's records
 // of lower sequence, which the new one replaces. Records for other heads stay: the newer head
 // may never be indexed, and an older one already indexed must still become the tip until a
-// newer one is recorded. The worker removes those (ApplyTipIntents). At most limit notes are kept,
-// as the queue is bounded (0: no bound): past it the oldest go first, each repository's newest
-// only once no other is left (more repositories than the bound have notes), never the one just
-// written, so a flood of warm requests cannot grow them without end.
+// newer one is recorded. The worker removes those (ApplyTipIntents). Pending notes are bounded as
+// the queue is (limit; 0 for none): at the bound a note for a head with none is refused
+// (errQueueFull), as a full queue refuses an entry; a head that already has a note gets its newer
+// one in its place. Nothing is pruned: no note is removed to make room.
 func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	if !fullSHA.MatchString(sha) || seq <= 0 {
 		return errors.New("not a full commit id and sequence")
@@ -207,6 +207,18 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	prefix := repoID(repo) + "-"
 	// Zero-padded, so the names of one repository sort by sequence.
 	name := fmt.Sprintf("%s%020d-%s.json", prefix, seq, sha)
+	if limit > 0 {
+		replaces := false
+		for _, p := range s.notes(prefix) {
+			if strings.HasSuffix(filepath.Base(p), "-"+sha+".json") {
+				replaces = true
+				break
+			}
+		}
+		if !replaces && len(s.notes("")) >= limit {
+			return errQueueFull
+		}
+	}
 	b, _ := json.Marshal(tipIntent{Repo: repo, SHA: sha, Tip: seq})
 	if err := writeAtomic(filepath.Join(dir, name), b); err != nil {
 		return err
@@ -216,60 +228,7 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 			os.Remove(p)
 		}
 	}
-	if limit > 0 {
-		s.boundNotes(limit, name)
-	}
 	return nil
-}
-
-// noteKey splits a note's name: its repository id and its zero-padded sequence.
-func noteKey(name string) (repo, seq string, ok bool) {
-	repo, rest, ok := strings.Cut(name, "-")
-	if !ok || len(rest) < 20 {
-		return "", "", false
-	}
-	return repo, rest[:20], true
-}
-
-// boundNotes removes the oldest notes until at most limit are left, keeping each repository's
-// newest, then, only if that is not enough, the oldest of the rest, but never keep (just written).
-func (s *Store) boundNotes(limit int, keep string) {
-	paths := s.notes("")
-	if len(paths) <= limit {
-		return
-	}
-	newest := map[string]string{}
-	for _, p := range paths {
-		base := filepath.Base(p)
-		if repo, _, ok := noteKey(base); ok && base > newest[repo] {
-			newest[repo] = base
-		}
-	}
-	sort.Slice(paths, func(i, j int) bool {
-		_, a, _ := noteKey(filepath.Base(paths[i]))
-		_, b, _ := noteKey(filepath.Base(paths[j]))
-		return a < b
-	})
-	left := len(paths)
-	for _, spareNewest := range []bool{true, false} {
-		for i, p := range paths {
-			if left <= limit {
-				return
-			}
-			base := filepath.Base(p)
-			repo, _, _ := noteKey(base)
-			if p == "" || base == keep || spareNewest && newest[repo] == base {
-				continue
-			}
-			if s.beforeBoundRemove != nil {
-				s.beforeBoundRemove(p)
-			}
-			if err := os.Remove(p); err == nil || errors.Is(err, fs.ErrNotExist) {
-				left-- // gone either way: applied or expired by the worker meanwhile
-			}
-			paths[i] = ""
-		}
-	}
 }
 
 // TipFloor is the number a new warm request for repo must stay above: the highest of its pending

@@ -217,8 +217,6 @@ type Store struct {
 	beforeRename func(dir, to string)
 	// betweenTipReads, when set, runs between TipFloor's two reads (tests).
 	betweenTipReads func()
-	// beforeBoundRemove, when set, runs before the note bound removes a note (tests).
-	beforeBoundRemove func(path string)
 }
 
 func repoID(name string) string {
