@@ -1,4 +1,5 @@
 """Checks a running Laya service on 127.0.0.1:8080: ready, then one well-formed answer."""
+import http.client
 import json
 import os
 import math
@@ -70,8 +71,8 @@ def main(ready_seconds=300):
     except urllib.error.HTTPError as error:
         fail("/v1/classify returned %d after %.1f s: %s"
              % (error.code, time.monotonic() - started, error.read()[:500]))
-    except (urllib.error.URLError, OSError) as error:
-        # The checker's own timeout, or the service gone before it answered.
+    except (urllib.error.URLError, OSError, http.client.HTTPException) as error:
+        # The checker's own timeout, or the service gone before it finished answering.
         fail("/v1/classify failed after %.1f s: %s" % (time.monotonic() - started, error))
     took = time.monotonic() - started
     answers = body.get("answers")

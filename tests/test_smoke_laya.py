@@ -1,5 +1,6 @@
 """ci/smoke-laya.py gates the Laya image push; it must refuse a malformed answer."""
 import contextlib
+import http.client
 import http.server
 import importlib.util
 import io
@@ -136,7 +137,8 @@ class DeadlineTests(unittest.TestCase):
 
         with service(GOOD) as url:
             smoke = load_smoke(url, **env)
-            with mock.patch.object(smoke.urllib.request, "urlopen", urlopen):
+            with mock.patch.object(smoke.urllib.request, "urlopen", urlopen), \
+                    contextlib.redirect_stdout(io.StringIO()):
                 smoke.main(ready_seconds=3)
         [timeout] = timeouts
         return timeout
@@ -166,7 +168,7 @@ class DeadlineTests(unittest.TestCase):
     def test_a_checker_timeout_or_lost_connection_fails_and_says_how_long_it_took(self):
         # The checker gave up, or the service died mid-request: a clear failure, not a traceback.
         for error in (TimeoutError("timed out"), ConnectionResetError("reset"),
-                      urllib.error.URLError("refused")):
+                      urllib.error.URLError("refused"), http.client.IncompleteRead(b"{")):
             def urlopen(request, timeout):
                 if isinstance(request, str):
                     return real(request, timeout=timeout)
