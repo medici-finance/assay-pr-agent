@@ -28,6 +28,7 @@ spec:
 # The repositories callers may name, and the https remote each is fetched from. A private
 # repository adds "token": "<key>", a key of the code-intel-fetch-credentials Secret holding a
 # read-only token (k8s/README.md). Remotes carry no credentials.
+# List each name in the code-intel-client Role's resourceNames too (rbac.yaml).
 apiVersion: v1
 kind: ConfigMap
 metadata:
