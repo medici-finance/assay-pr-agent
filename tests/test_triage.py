@@ -218,7 +218,7 @@ class StaleTests(TriageCase):
         self.assertEqual(report["identifiers"], [{"name": "present_name", "exists": True},
                                                  {"name": "absent_name", "exists": False}])
         self.assertTrue(report["stale"])
-        self.assertEqual(report["evidence"]["stale"], ["src/old.py existed in history but not at the default branch"])
+        self.assertEqual(report["evidence"]["stale"], ["src/old.py was deleted on the default branch"])
 
     def test_an_issue_with_nothing_missing_is_not_stale(self):
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Tidy", "`src/app.py`")]))
@@ -795,7 +795,7 @@ class RevisionTwoTests(TriageCase):
         with patch.object(triage, "MAX_REVERTED_MERGES", 0):
             report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
         self.assertFalse(report["delivered"])
-        self.assertIn("some reverted merges were not followed: commit evidence carries no delivered flag",
+        self.assertIn("some reverted merges were not followed: no delivered flag is raised",
                       report["incomplete"])
 
     def test_a_path_a_merge_commit_added_counts_as_touched(self):
@@ -818,7 +818,68 @@ class RevisionTwoTests(TriageCase):
         self.assertNotIn("src/resolved.py", git(self.repo, "log", "--name-only", "--format=", "HEAD"))
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/resolved.py`")]))
         self.assertEqual(report["paths"], [{"path": "src/resolved.py", "exists": False, "in_history": True}])
-        self.assertTrue(report["stale"])
+        # Removed by a merge's resolution: evidence, not a stale flag.
+        self.assertFalse(report["stale"])
+
+
+class RevisionTwoFollowUpTests(TriageCase):
+    def test_code_stripping_keeps_text_after_a_crlf_or_inline_fence(self):
+        project = self.project("github")
+        for body in ("Example:\r\n```\r\ncode\r\n```\r\n\r\nCloses #5\r\n", "```quick note```\n\nCloses #5\n"):
+            with self.subTest(body=body):
+                self.assertEqual(triage.links(project, body), {5: "closes"})
+
+    def test_a_double_backtick_span_is_code(self):
+        self.assertEqual(triage.links(self.project("github"), "Write ``Closes #5`` here"), {})
+
+    def test_a_reverted_merge_followed_only_in_part_drops_the_commit_route_flag(self):
+        git(self.repo, "checkout", "-q", "-b", "fix")
+        commit(self.repo, "Fix crash\n\nFixes #5", **{"src/fix.py": "x\n"})
+        commit(self.repo, "Tidy", **{"src/fix.py": "y\n"})
+        git(self.repo, "checkout", "-q", "main")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff", "fix", "-m", "Merge pull request #9 from org/fix"],
+                       check=True, capture_output=True, env={**os.environ, **GIT_ENV})
+        merge = git(self.repo, "rev-parse", "HEAD")
+        subprocess.run(["git", "-C", str(self.repo), "revert", "--no-edit", "-m", "1", merge], check=True,
+                       capture_output=True, env={**os.environ, **GIT_ENV})
+        with patch.object(triage, "MAX_REVERT_FOLLOW", 1):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertFalse(report["delivered"])
+        self.assertIn("some reverted merges were not followed: no delivered flag is raised",
+                      report["incomplete"])
+
+
+class ConservativeFlagTests(TriageCase):
+    def test_a_path_a_reverted_change_added_is_evidence_not_stale(self):
+        added = commit(self.repo, "Add new module", **{"src/new.py": "x\n"})
+        commit(self.repo, f'Revert "Add new module"\n\nThis reverts commit {added}.', **{"src/new.py": None})
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Add", "Create `src/new.py`")]))
+        self.assertEqual(report["paths"], [{"path": "src/new.py", "exists": False, "in_history": True}])
+        self.assertFalse(report["stale"])
+
+    def test_a_path_only_a_merged_branch_had_is_evidence_not_stale(self):
+        git(self.repo, "checkout", "-q", "-b", "feature")
+        commit(self.repo, "Draft", **{"src/draft.py": "x\n"})
+        commit(self.repo, "Rename", **{"src/draft.py": None, "src/final.py": "x\n"})
+        git(self.repo, "checkout", "-q", "main")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff", "feature", "-m", "Merge feature"],
+                       check=True, capture_output=True, env={**os.environ, **GIT_ENV})
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Add", "`src/draft.py`")]))
+        self.assertFalse(report["stale"])
+
+    def test_indented_code_is_code(self):
+        project = self.project("github")
+        self.assertEqual(triage.links(project, "Example:\n\n    Closes #5\n"), {})
+        self.assertEqual(triage.links(project, "- item\n\n      ```\n      Closes #5\n      ```\n"), {})
+
+    def test_more_reverted_merges_than_the_cap_drops_every_delivered_flag(self):
+        merge = commit(self.repo, merge_message("github", 9))
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix", "Closes #5")])
+        with patch.object(triage.Git, "revert_merges", lambda self: setattr(self, "revert_capped", True)):
+            report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], merge)
+        self.assertFalse(report["delivered"])
+        self.assertIn("some reverted merges were not followed: no delivered flag is raised", report["incomplete"])
 
 
 class SweepLimitTests(TriageCase):

@@ -39,6 +39,7 @@ COMMIT_BODY = 64 << 10
 COMMIT_TAIL = 4 << 10
 MAX_TOUCHED = 500000
 MAX_REVERTED_MERGES = 20
+MAX_REVERT_FOLLOW = 1000  # commits followed into one reverted merge
 MAX_MENTIONS = 40
 MAX_CITED = 20
 MAX_NAMES = 40
@@ -194,8 +195,9 @@ class Git:
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
         # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
-        # Merges are diffed against their first parent, so a path only a conflict resolution added or removed counts.
-        listed = self.run("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames", "--diff-merges=first-parent",
+        # A merge lists only what its result changed against every parent: the paths a conflict resolution added or
+        # removed. Its branches' own changes come from their commits, which the walk visits anyway.
+        listed = self.run("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames", "--diff-merges=dense-combined",
                           "--name-only", "--format=", self.head)[1]
         self.touched, self.touched_dirs = set(), set()
         self.history_capped = False
@@ -245,12 +247,16 @@ class Git:
         self.revert_capped = len(merges) > MAX_REVERTED_MERGES
         for sha in merges[:MAX_REVERTED_MERGES]:
             try:
-                code, out = self.run("rev-list", "--max-count=1000", f"{sha}^2", f"^{sha}^1", "--", ok=(0, 128))
+                code, out = self.run("rev-list", f"--max-count={MAX_REVERT_FOLLOW + 1}", f"{sha}^2", f"^{sha}^1", "--",
+                                     ok=(0, 128))
             except TriageError:
                 self.revert_capped = True
                 continue
-            if code == 0:
-                self.reverted.update(out.decode().split())
+            brought = out.decode().split()
+            # A merge followed only in part, or not at all (a shallow boundary), leaves commit evidence unflagged.
+            if code or len(brought) > MAX_REVERT_FOLLOW:
+                self.revert_capped = True
+            self.reverted.update(brought[:MAX_REVERT_FOLLOW])
 
     def resolve(self, prefix):
         def lookup():
@@ -279,6 +285,18 @@ class Git:
         if path in self.touched or path in self.touched_dirs:
             return True
         return None if self.scan_capped or self.history_capped or self.shallow else False
+
+    def removed_plainly(self, path):
+        """Whether an ordinary commit on the default branch's own line deleted the path: not a merge, not a revert.
+        Anything else (a reverted change, a path only a merged branch had) is evidence without a flag."""
+        def lookup():
+            out = self.run("log", "--first-parent", "-1", "--diff-filter=D", "--format=%P%x1f%s%x1f%b", self.head,
+                           "--", path.rstrip("/"))[1].decode("utf-8", "replace")
+            if not out.strip():
+                return False
+            parents, subject, body = (out.split("\x1f", 2) + ["", ""])[:3]
+            return len(parents.split()) == 1 and not is_revert(subject, body)
+        return self.check(("removed", path), lookup)
 
     def has_identifier(self, name):
         return self.check(("name", name), lambda: self.run(
@@ -316,16 +334,28 @@ def references(project, text, limit=500):
 
 def without_code(text):
     """Text with Markdown fenced blocks and code spans blanked: an example there is not a directive."""
-    lines, fence = [], None
-    for line in (text or "").split("\n"):
-        opener = re.match(r"[ \t]{0,3}(`{3,}|~{3,})", line)
-        if fence is None and opener:
-            fence = opener.group(1)
-        elif fence is not None and re.match(rf"[ \t]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
-            fence = None
-        elif fence is None:
-            lines.append(re.sub(r"`[^`\n]*`", " ", line))
+    text = (text or "").replace("\r\n", "\n")
+    if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}|\t)", text):
+        return text
+    lines, closer = [], None
+    for line in text.split("\n"):
+        if closer is None:
+            # CommonMark: a backtick fence's info string has no backtick, so "```x```" is a code span, not a fence.
+            # At any indent, as inside a list item: treating more as code only removes flags.
+            opener = re.match(r"[ \t]*(?:(`{3,})(?![^`]*`)|(~{3,}))", line)
+            if opener:
+                fence = opener.group(1) or opener.group(2)
+                closer = re.compile(rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$")
+                lines.append("")
+                continue
+            if re.match(r"(?: {4}|\t)", line):
+                lines.append("")  # An indented code block.
+                continue
+            # A code span: a run of backticks to the next run of the same length.
+            lines.append(re.sub(r"(`+)(?!`).*?(?<!`)\1(?!`)", " ", line))
             continue
+        if closer.match(line):
+            closer = None
         lines.append("")
     return "\n".join(lines)
 
@@ -417,9 +447,9 @@ class Context:
         self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
         self.git.revert_merges()
         if self.git.revert_capped:
-            self.notes.append("some reverted merges were not followed: commit evidence carries no delivered flag")
+            self.notes.append("some reverted merges were not followed: no delivered flag is raised")
         for index, (sha, subject, body) in enumerate(self.git.commits):
-            if index % 500 == 0:
+            if index % 50 == 0:
                 remaining(deadline, 1)
             if is_revert(subject, body):
                 continue
@@ -626,18 +656,18 @@ def facts(ctx, target, with_identifiers=True):
     cited = cited_commits(ctx, body, notes)
     paths, identifiers = check_names(ctx, body, notes, with_identifiers)
     delivered = []
-    for row in linked:
+    for row in linked if not ctx.git.revert_capped else []:
         if row["relation"] == "closes" and not row["reverted"] and (
                 row["merge_commit"] is not None or (ctx.git.branch is not None and row["base"] == ctx.git.branch)):
             delivered.append(f"change {ctx.change_ref(row['number'])} (merged into {row['base'] or 'its base'}) closes it")
     if not ctx.git.revert_capped:
-        # Unfollowed reverted merges may have undone a closing commit: the commits are listed, but flag nothing.
+        # Unfollowed reverted merges may have undone any fix: the evidence is listed, but nothing is flagged.
         delivered += [f"commit {row['sha'][:12]} on the default branch closes it" for row in commits
                       if row["relation"] == "closes" and not row["reverted"]]
     # Only a removed path flags stale. A cited commit off the default branch may be the branch commit of a change
     # that was squash-merged, so it is reported without a flag.
-    stale = [f"{row['path']} existed in history but not at the default branch" for row in paths
-             if not row["exists"] and row["in_history"]]
+    stale = [f"{row['path']} was deleted on the default branch" for row in paths
+             if not row["exists"] and row["in_history"] and ctx.git.removed_plainly(row["path"])]
     return {
         "number": number, "title": clean(target.get("title")), "state": state_of(target),
         "delivered": bool(delivered), "stale": bool(stale), "evidence": {"delivered": delivered, "stale": stale},
