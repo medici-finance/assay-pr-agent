@@ -785,6 +785,9 @@ func TestAWarmQueuedHeadIsKept(t *testing.T) {
 	}
 }
 
+// markHelperArg, as the test binary's first argument, makes it mark a head and exit.
+const markHelperArg = "code-intel-test-mark-helper"
+
 // markAsAnotherUser marks sha1 used in the store at root, as the api would; the test binary runs
 // it as a user that does not own the mark.
 func markAsAnotherUser(root string) int {
@@ -899,8 +902,7 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 		t.Fatalf("copying the test binary: %v", err)
 	}
 	run := func(gid uint32) error {
-		cmd := exec.Command(exe, "-test.run=^$")
-		cmd.Env = append(os.Environ(), "CODE_INTEL_TEST_MARK_ROOT="+shared.root)
+		cmd := exec.Command(exe, markHelperArg, shared.root)
 		cmd.SysProcAttr = &syscall.SysProcAttr{Credential: &syscall.Credential{Uid: api, Gid: gid}}
 		out, err := cmd.CombinedOutput()
 		if err != nil {
@@ -1176,4 +1178,14 @@ func trashLeft(store *Store) []string {
 	now, _ := filepath.Glob(filepath.Join(store.root, "indexes", "evicting-*"))
 	old, _ := filepath.Glob(filepath.Join(store.root, "evicting", "*"))
 	return append(now, old...)
+}
+
+// A run that inherits a stray variable named like the old helper switch still runs its tests.
+func TestAStrayHelperVariableDoesNotReplaceTheRun(t *testing.T) {
+	cmd := exec.Command(os.Args[0], "-test.run=^TestOldHeadsAreEvictedAndRecentOnesKept$", "-test.v")
+	cmd.Env = append(os.Environ(), "CODE_INTEL_TEST_MARK_ROOT="+t.TempDir())
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "--- PASS: TestOldHeadsAreEvictedAndRecentOnesKept") {
+		t.Fatalf("the run did not run its tests: %v\n%s", err, out)
+	}
 }
