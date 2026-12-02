@@ -128,9 +128,11 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   reserve, or leaves it there, other clones make room first: those of no repository `repos.json`
   still names (a repository dropped from it, or one whose remote changed), oldest first, then
   other repositories' clones, least recently used first. A clone is never removed while its
-  repository's fetch runs or a snapshot is being streamed from it. If that is not enough, or the
-  fetch was killed for eating into the reserve (clones of no configured repository go then as
-  well), that repository's own clone is removed whole (removing needs no free space) and the
+  repository's fetch runs or a snapshot is being streamed from it, and none once the volume's
+  free space cannot be read. If that is not enough, or the fetch was killed for eating into the
+  reserve (then every clone of no configured repository goes, and the least recently used idle
+  clone of one other repository, so each retry has more room), that repository's own clone is
+  removed whole (removing needs no free space) and the
   head is answered as a full volume, uncharged; the next request clones again. So the volume
   does not stay full: the cost, once it is near the reserve, is a repository cloned again from
   scratch. A peer that stops sending its request, or stops
@@ -252,8 +254,8 @@ Eviction fails closed. These heads are always kept:
   only by one with a higher number, so runs that end out of order cannot move it back. A warm
   request for a head that is already indexed, queued or running (for a review or an older warm
   request) is noted under `tip-intents/` with its own number instead, for the worker to record
-  once the head is indexed; the api never rewrites a queue entry. A note whose head is not
-  indexed within a day is dropped.
+  once the head is indexed; the api never rewrites a queue entry. A note waits while its head is
+  queued or running; one older than a day whose head is neither is dropped.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the

@@ -905,11 +905,96 @@ func TestASnapshotIsStreamedFromAClonesItsLeaseKeeps(t *testing.T) {
 
 // A per-commit deadline that does not cover the wait for the fetch service is reported at start.
 func TestAShortRequestDeadlineIsReported(t *testing.T) {
-	wait := 3*600*time.Second + 2*time.Minute
-	if msg := fetchWaitWarning(3600*time.Second, wait); msg != "" {
+	wait, index := 3*600*time.Second+2*time.Minute, 900*time.Second
+	if msg := fetchWaitWarning(3600*time.Second, wait, index); msg != "" {
 		t.Fatalf("the shipped settings: %q", msg)
 	}
-	if msg := fetchWaitWarning(wait, wait); !strings.Contains(msg, "CODE_INTEL_REQUEST_TIMEOUT_SECONDS") {
+	// Above the wait, but with no time left to index.
+	if msg := fetchWaitWarning(wait+time.Second, wait, index); !strings.Contains(msg, "CODE_INTEL_REQUEST_TIMEOUT_SECONDS") {
 		t.Fatalf("%q", msg)
+	}
+}
+
+// A volume whose free space stops being readable part way through a reclaim loses nothing more.
+func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
+	f, _ := testFetcher(t, Repo{Name: repoName, Remote: "file:///nowhere.git"})
+	var retired []string
+	for _, c := range []string{"ab", "cd", "ef"} {
+		dir := filepath.Join(f.root, strings.Repeat(c, 16)+".git")
+		os.MkdirAll(filepath.Join(dir, "objects"), 0o750)
+		retired = append(retired, dir)
+	}
+	f.minFree = 1 << 20
+	var calls atomic.Int32
+	f.free = func(string) (uint64, error) {
+		if calls.Add(1) == 1 {
+			return 0, nil
+		}
+		return 0, errors.New("statfs")
+	}
+	if f.reclaim(ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false), false) {
+		t.Fatal("reported out of the reserve")
+	}
+	for _, dir := range retired {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("removed although the volume could not be read: %v", err)
+		}
+	}
+	// While another reclaim runs, one does not wait for it.
+	f.free = func(string) (uint64, error) { return 0, nil }
+	f.reclaimMu.Lock()
+	done := make(chan bool)
+	go func() { done <- f.reclaim("", false) }()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a reclaim waited for another")
+	}
+	f.reclaimMu.Unlock()
+}
+
+// A fetch killed for the reserve removes every clone of no configured repository, and the least
+// recently used idle clone of one other repository, whatever the volume says once its partial
+// pack is gone: so a fetch that fits the volume gets room within a few retries.
+func TestAKilledFetchFreesRoomForItsRetry(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// b was used before c.
+	long := time.Now().Add(-time.Hour)
+	os.Chtimes(ClonePath(f.root, b, false), long, long)
+	retired := filepath.Join(f.root, strings.Repeat("ab", 16)+".git")
+	os.MkdirAll(filepath.Join(retired, "objects"), 0o750)
+	hold := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-hold }))
+	defer srv.Close()
+	defer close(hold)
+	slow := Repo{Name: repoName, Remote: srv.URL + "/o/r.git"}
+	f.repos[repoName] = slow
+	f.minFree = 1 << 20
+	var calls atomic.Int32
+	f.free = func(string) (uint64, error) {
+		if calls.Add(1) == 2 {
+			return 0, nil // the watcher's first look
+		}
+		return 1 << 30, nil
+	}
+	if err := f.Ensure(context.Background(), slow, strings.Repeat("1", 40)); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	for dir, want := range map[string]bool{retired: false, ClonePath(f.root, b, false): false,
+		ClonePath(f.root, c, false): true, ClonePath(f.root, slow, false): false} {
+		if _, err := os.Stat(dir); (err == nil) != want {
+			t.Errorf("%s: kept %v, want %v", dir, err == nil, want)
+		}
 	}
 }

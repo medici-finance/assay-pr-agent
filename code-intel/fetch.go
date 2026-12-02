@@ -224,7 +224,8 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 		switch {
 		case killed:
 			// What it freed by clearing its partial pack says nothing of what the next fetch
-			// needs: retired clones go, and so does this one.
+			// needs: retired clones go, another repository's least recently used one, and
+			// this one.
 			f.reclaim(dir, true)
 			inReserve = true
 		case !inReserve:
@@ -246,7 +247,9 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	// Watch the volume while the fetch runs: one that eats into the reserve is killed.
 	fctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
+	watching := make(chan struct{})
 	go func() {
+		defer close(watching)
 		for {
 			select {
 			case <-fctx.Done():
@@ -263,6 +266,9 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	// Read as git returns, before the watcher can fire during the checks below.
 	killed = errors.Is(context.Cause(fctx), errVolumeFull)
 	stop(nil)
+	// The watcher is gone before anything else looks at the volume: no check of it outlives
+	// the fetch.
+	<-watching
 	if err != nil {
 		clearLeftovers(dir)
 		// Killed or failed after index-pack had moved the pack into place (a ref lock): the
@@ -312,18 +318,32 @@ func (f *Fetcher) dropClone(dir string) {
 // reclaim makes room on the clones volume while it is inside its reserve, from clones other than
 // keep (the requester's): first those no configured repository uses (a repository dropped from
 // repos.json, or one whose remote changed), then other repositories' clones, least recently used
-// first, each only while no fetch of that repository runs and no snapshot is read from it. With
-// all set, every clone of no configured repository goes whatever the space. It reports whether
-// the volume is out of the reserve.
-func (f *Fetcher) reclaim(keep string, all bool) bool {
-	f.reclaimMu.Lock()
-	defer f.reclaimMu.Unlock()
-	out := func() bool {
+// first, each only while no fetch of that repository runs and no snapshot is read from it. It
+// stops as soon as the volume is out of the reserve, and removes nothing more once its free
+// space cannot be read. With killed (a fetch was killed for eating into the reserve, so the free
+// space now says nothing of what the next one needs), every clone of no configured repository
+// goes, and the least recently used idle clone of another repository: each such kill frees
+// more, so a fetch that fits the volume gets room within a few retries. It never waits: when
+// another reclaim is running, it leaves the room to that one. It reports whether the volume is
+// out of the reserve.
+func (f *Fetcher) reclaim(keep string, killed bool) bool {
+	// state is 1 out of the reserve, 0 inside it, -1 cannot tell.
+	state := func() int {
 		free, err := f.free(f.root)
-		return err == nil && free >= f.minFree
+		switch {
+		case err != nil:
+			return -1
+		case free >= f.minFree:
+			return 1
+		}
+		return 0
 	}
-	if !all && out() {
-		return true
+	if !f.reclaimMu.TryLock() {
+		return state() == 1
+	}
+	defer f.reclaimMu.Unlock()
+	if s := state(); s != 0 && !killed {
+		return s == 1
 	}
 	// What an earlier removal could not finish.
 	if left, err := filepath.Glob(filepath.Join(f.root, ".drop-*")); err == nil {
@@ -360,21 +380,24 @@ func (f *Fetcher) reclaim(keep string, all bool) bool {
 		sort.Slice(list, func(i, j int) bool { return list[i].used.Before(list[j].used) })
 	}
 	for _, c := range retired {
-		if !all && out() {
-			return true
+		if s := state(); s != 0 && !killed {
+			return s == 1
 		}
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
 	for _, c := range others {
-		if out() {
-			return true
+		if s := state(); s != 0 && !killed {
+			return s == 1
 		}
 		if f.dropIdle(c.repo, c.dir) {
 			f.logf("removed the least recently used clone of %s, for the clones volume's reserve", c.repo)
+			if killed {
+				break // one per kill
+			}
 		}
 	}
-	return out()
+	return state() == 1
 }
 
 // dropIdle removes another repository's clone if no fetch of that repository runs (its lock is

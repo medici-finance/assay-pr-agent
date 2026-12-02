@@ -161,8 +161,10 @@ func (s *Store) NoteTip(repo, sha string, seq int64) error {
 
 // ApplyTipIntents is the worker's side, between requests: each noted head now indexed is
 // recorded as its repository's tip (RecordTip, so the sequence decides, not the order) and its
-// record removed; a record older than tipIntentMaxAge, or one that cannot be read, is removed;
-// the rest wait for their head.
+// record removed. A record whose head is still queued or running waits for it, however long
+// that takes (the repository's next note replaces it in any case). Any other record older than
+// tipIntentMaxAge (its head failed, its entry was lost, or the tip could not be written all that
+// time) is removed, and so is one that cannot be read.
 func (s *Store) ApplyTipIntents(now time.Time) {
 	paths, err := filepath.Glob(filepath.Join(s.tipIntentsDir(), "*.json"))
 	if err != nil {
@@ -173,8 +175,12 @@ func (s *Store) ApplyTipIntents(now time.Time) {
 		if err != nil {
 			continue // removed meanwhile
 		}
+		old := now.Sub(info.ModTime()) > tipIntentMaxAge
 		b, err := os.ReadFile(p)
 		if err != nil {
+			if old {
+				os.Remove(p)
+			}
 			continue
 		}
 		var in tipIntent
@@ -182,15 +188,16 @@ func (s *Store) ApplyTipIntents(now time.Time) {
 			os.Remove(p)
 			continue
 		}
-		if st, err := s.recorded(in.Repo, in.SHA); err == nil && st.State == StateReady {
-			if err := s.RecordTip(in.Repo, in.SHA, in.Tip); err != nil {
+		st, err := s.Status(in.Repo, in.SHA)
+		switch {
+		case err == nil && st.State == StateReady:
+			if err := s.RecordTip(in.Repo, in.SHA, in.Tip); err != nil && !old {
 				log.Printf("recording the tip of %s: %v", in.Repo, err)
 				continue
 			}
 			os.Remove(p)
-			continue
-		}
-		if now.Sub(info.ModTime()) > tipIntentMaxAge {
+		case err == nil && (st.State == StateQueued || st.State == StateRunning):
+		case old:
 			os.Remove(p)
 		}
 	}

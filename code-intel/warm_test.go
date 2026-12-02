@@ -651,3 +651,23 @@ func TestTheWorkerAppliesNotedTips(t *testing.T) {
 		}
 	}
 }
+
+// A note waits as long as its head is queued or running; an old one whose head is neither goes.
+func TestANoteWaitsForItsQueuedHead(t *testing.T) {
+	_, store := testAPI(t, Allowed)
+	store.Enqueue(repoName, sha1, 4, 1, time.Now())
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateQueued, Updated: time.Now()})
+	if err := store.NoteTip(repoName, sha1, 5); err != nil {
+		t.Fatal(err)
+	}
+	store.ApplyTipIntents(time.Now().Add(2 * tipIntentMaxAge))
+	if n := noted(t, store); len(n) != 1 {
+		t.Fatalf("a note of a queued head went: %+v", n)
+	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Updated: time.Now()})
+	os.Remove(store.queuePath(repoName, sha1))
+	store.ApplyTipIntents(time.Now().Add(2 * tipIntentMaxAge))
+	if n := noted(t, store); len(n) != 0 {
+		t.Fatalf("an old note of a failed head stayed: %+v", n)
+	}
+}
