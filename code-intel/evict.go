@@ -7,7 +7,9 @@ package main
 // A head is kept when
 //   - it is queued, running or failed, or a queue entry names it (under any toolset);
 //   - it is the tip of a ref in its repository's checkout (the default branch, and pull request
-//     heads the checkout has fetched), or those refs cannot be read or there are none;
+//     heads the checkout has fetched), or those refs cannot be read or there are none. A
+//     repository fetched from its remote has no checkout here: its tip is the default-branch
+//     head of its latest warm request to be indexed;
 //   - it was used within Recent: the API marks a head when it serves a query from it or answers
 //     an index request for it, so a head a query holds was marked moments before;
 //   - its status cannot be read, or its repository is no longer configured.
@@ -31,6 +33,7 @@ import (
 	"regexp"
 	"runtime"
 	"sort"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -107,6 +110,64 @@ func touchNow(path string) error {
 		return &fs.PathError{Op: "touch", Path: path, Err: err}
 	}
 	return nil
+}
+
+// tipsDir holds, per repository fetched from its remote, the default-branch head of its latest
+// warm request to be indexed: what a checkout's refs would say for a repository with one.
+func (s *Store) tipsDir() string { return filepath.Join(s.root, "tips") }
+
+// RecordTip records sha, indexed, as the default-branch head of repo, as a warm request admitted
+// with sequence number seq named it. Only the worker writes tips, one at a time, and a tip only
+// replaces one of a lower sequence: a warm head that finishes after a newer one was recorded
+// does not take the tip back, whatever order the runs end in.
+func (s *Store) RecordTip(repo, sha string, seq int64) error {
+	if !fullSHA.MatchString(sha) || seq <= 0 {
+		return errors.New("not a full commit id and sequence")
+	}
+	s.tipMu.Lock()
+	defer s.tipMu.Unlock()
+	path := filepath.Join(s.tipsDir(), repoID(repo))
+	if _, old, err := readTip(path); err == nil && old >= seq {
+		return nil
+	}
+	return writeAtomic(path, []byte(sha+" "+strconv.FormatInt(seq, 10)+"\n"))
+}
+
+// readTip reads a tip file: the head and the sequence of the warm request that named it.
+func readTip(path string) (string, int64, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", 0, err
+	}
+	sha, n, _ := strings.Cut(strings.TrimSpace(string(b)), " ")
+	seq, err := strconv.ParseInt(n, 10, 64)
+	if !fullSHA.MatchString(sha) || err != nil {
+		return "", 0, fmt.Errorf("recorded tip %q is not a commit id and sequence", b)
+	}
+	return sha, seq, nil
+}
+
+// TipSeq is the sequence number of repo's recorded tip, 0 for none or one that cannot be read.
+func (s *Store) TipSeq(repo string) int64 {
+	_, seq, err := readTip(filepath.Join(s.tipsDir(), repoID(repo)))
+	if err != nil {
+		return 0
+	}
+	return seq
+}
+
+// recordedTip is the head RecordTip last recorded for a repository's index directory, as a ref
+// tip set: none recorded is an empty set (nothing warmed yet), and one that cannot be read keeps
+// every head of the repository, as unreadable refs do.
+func (s *Store) recordedTip(repoKey string) (map[string]bool, error) {
+	sha, _, err := readTip(filepath.Join(s.tipsDir(), repoKey))
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return map[string]bool{sha: true}, nil
 }
 
 // A head is renamed to the top of the index tree, under a name that says where it came from:
@@ -523,7 +584,11 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		t, read := refTips[h.repoKey]
 		if !read {
 			err := errors.New("no ref reader")
-			if tips != nil {
+			if h.checkout == "" {
+				// Fetched from a remote: code-intel has no checkout of the repository's branches.
+				// Its tip is the indexed default-branch head a warm request named (RecordTip).
+				t, err = s.recordedTip(h.repoKey)
+			} else if tips != nil {
 				t, err = tips(ctx, h.checkout)
 			}
 			if err != nil {

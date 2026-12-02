@@ -110,5 +110,33 @@ class ConfigurationSourceTest(unittest.TestCase):
         self.assertEqual([p.slug for p in service.call_args.args[1].values()], ["org/repo"])
 
 
+
+
+class DefaultBranchTest(unittest.TestCase):
+    def test_a_default_branch_is_optional_and_kept(self):
+        self.assertEqual(next(iter(parse_projects([ROW]).values())).default_branch, "")
+        for name in ("main", "release/1.x", "dev_2"):
+            with self.subTest(name=name):
+                self.assertEqual(next(iter(parse_projects([ROW | {"default_branch": name}]).values())).default_branch,
+                                 name)
+
+    def test_an_unsafe_default_branch_is_refused(self):
+        for name in (5, "", "-main", "/main", "main/", "a..b", "a//b", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[",
+                     "a\\b", "a.lock", "a@{1}", "@", ".hidden", "a/.b", "x" * 256, "maïn",
+                     "HEAD", "refs/heads/main", "a.lock/b"):
+            with self.subTest(name=name), self.assertRaises(ValueError) as raised:
+                parse_projects([ROW | {"default_branch": name}])
+            self.assertIn("default_branch", str(raised.exception))
+
+    def test_a_saved_project_list_keeps_its_default_branch(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("REVIEW_PROJECTS", None)
+            state = Path(tmp)
+            (state / "hooks.json").write_text(json.dumps({"projects": [ROW | {"default_branch": "trunk"}]}))
+            projects = load_config(state)
+            self.assertEqual(next(iter(projects.values())).default_branch, "trunk")
+            self.assertEqual(json.loads((state / "projects.json").read_text())["projects"][0]["default_branch"], "trunk")
+
+
 if __name__ == "__main__":
     unittest.main()
