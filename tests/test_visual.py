@@ -758,6 +758,12 @@ class VisualCommentTests(unittest.TestCase):
         self.assertIn("additional entries omitted to fit the comment limit.", text)
         self.assertIn("- Outside review coverage:", text)
 
+    def test_one_trimmed_row_is_counted_in_the_singular(self):
+        self.assertEqual(visual.limited_rows(["a" * 10, "b" * 200], 100),
+                         ["a" * 10, "1 additional entry omitted to fit the comment limit."])
+        self.assertEqual(visual.limited_rows(["a" * 10, "b" * 200, "c" * 200], 100)[-1],
+                         "2 additional entries omitted to fit the comment limit.")
+
     def test_a_rename_with_no_line_changed_is_named_in_the_comment(self):
         files = [source.File("src/new_name.py", "", "renamed", previous="src/old_name.py"),
                  source.File("src/edited.py", hunk(2, 1), "renamed", previous="src/before.py"),
