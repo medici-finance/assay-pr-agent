@@ -237,6 +237,19 @@ func (a *KubeAuthorizer) review(ctx context.Context, token, verb, repo string) (
 	return Allowed, u.Username, true
 }
 
+// authSettings reads what the service needs to tell its one caller: the audience its tokens
+// carry, the service's namespace and that caller's username. There is no default for any of them.
+func authSettings(getenv func(string) string) (audience, namespace, caller string, err error) {
+	audience, namespace = getenv("CODE_INTEL_AUDIENCE"), getenv("CODE_INTEL_NAMESPACE")
+	if audience == "" || namespace == "" {
+		return "", "", "", errors.New("CODE_INTEL_AUDIENCE and CODE_INTEL_NAMESPACE are required")
+	}
+	if caller, err = callerUsername(namespace, getenv("CODE_INTEL_CALLER_SERVICEACCOUNT")); err != nil {
+		return "", "", "", err
+	}
+	return audience, namespace, caller, nil
+}
+
 // callerUsername is the username the API server gives a ServiceAccount of the service's own
 // namespace. The caller is set by that account's name alone, so no setting can name a user, a
 // group, a wildcard or an account of another namespace.

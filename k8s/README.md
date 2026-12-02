@@ -209,6 +209,41 @@ kubectl apply -k k8s/code-intel
 kubectl -n pr-agent rollout status deploy/code-intel
 ```
 
+The apply needs cluster-wide rights (a ClusterRoleBinding and the admission policies) and
+Kubernetes 1.30 or later. If the `pr-agent` namespace does not exist yet, the cluster is older or
+you lack those rights, it stops with errors, and what did apply runs without the pinning described
+under Admission below. Check before you rely on it:
+
+```sh
+kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding   # three pr-agent-serviceaccount-* of each
+kubectl -n pr-agent create token pr-agent                                # refused by the tokens policy
+```
+
+Nothing can call the service until the reviewer runs as the `pr-agent` ServiceAccount. That is
+`reviewer-client.yaml`, which the Kustomization does not apply. It restarts the reviewer:
+
+```sh
+kubectl -n kube-system get serviceaccount replicaset-controller deployment-controller
+kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client.yaml
+kubectl -n pr-agent rollout status deploy/pr-agent
+```
+
+The first line is a check: the admission policies name those two controllers, and both accounts
+exist where the control plane runs its controllers under them. If the reviewer gets no new pod
+(`kubectl -n pr-agent get events` names the policy that refused it), take the account off again.
+Applying `pr-agent.yaml` again does not clear it; this does:
+
+```sh
+kubectl -n pr-agent patch deploy pr-agent --type=json -p '[
+  {"op":"remove","path":"/spec/template/spec/serviceAccountName"},
+  {"op":"remove","path":"/spec/template/spec/serviceAccount"}]'
+```
+
+If the cluster is reconciled from Git, list `reviewer-client.yaml` as a patch there instead of
+running `kubectl patch`. To remove the service, take the account off the reviewer first, then
+`kubectl delete -k k8s/code-intel`. Deleting the namespace alone leaves the cluster-wide objects
+behind: the ClusterRoleBinding and the six admission objects.
+
 - **Identity.** The pod runs as its own `code-intel` ServiceAccount, bound to
   `system:auth-delegator` only. Its token is a projected volume mounted into the `api`
   container only; `automountServiceAccountToken` is off for the pod.
@@ -225,10 +260,12 @@ kubectl -n pr-agent rollout status deploy/code-intel
 - **Admission.** `admission.yaml` holds three ValidatingAdmissionPolicies, bound to the
   `pr-agent` namespace, that pin the `pr-agent` ServiceAccount to the `pr-agent` Deployment:
   only its pods may run as the account, only its ReplicaSets may name it, and only a kubelet is
-  given its token, for a pod. A pod made by hand, a Job or `kubectl create token pr-agent` is
-  refused. They are cluster-wide objects, so applying them needs the same rights as the
-  ClusterRoleBinding, and they need Kubernetes 1.30 or later. Whoever may change the `pr-agent`
-  Deployment, or exec into its pods, is not stopped by them.
+  given its token, for a pod. A pod made by hand and `kubectl create token pr-agent` are
+  refused; a Job or another Deployment that names the account is accepted and gets no pod, which
+  shows in its events. The namespace and the account are written out in the file: change them
+  there if you deploy under other names, or the policies match nothing. Whoever may change the
+  `pr-agent` Deployment, its ReplicaSets or its pods, or exec into its pods, is not stopped by
+  them, and a pod or a token from before they were applied is not looked at again.
 - **Network.** Ingress only from the `pr-agent` pods on 8080. Egress only to the API server,
   for the reviews; the address is cluster-specific and the file ships a documentation address
   (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a

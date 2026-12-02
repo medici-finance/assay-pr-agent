@@ -89,6 +89,54 @@ func TestAuthorizeRefusesEveryOtherSubjectWhateverRBACGrants(t *testing.T) {
 	}
 }
 
+// A refusal for not being the caller is reused like any other refusal: a stream of requests with
+// another account's token costs one token review per Deny period, not one each.
+func TestAuthorizeCachesTheRefusalOfAnotherSubject(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: "system:serviceaccount:x:y", allowed: true}
+	a := newAuth(k)
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+			t.Fatalf("got %v, want Forbidden", d)
+		}
+	}
+	if len(k.calls) != 1 {
+		t.Fatalf("reviewed again within the Deny period: %v", k.calls)
+	}
+	now = now.Add(6 * time.Second)
+	a.Authorize(context.Background(), "tok", "get", "r")
+	if len(k.calls) != 2 {
+		t.Fatalf("a refusal outlived the Deny period: %v", k.calls)
+	}
+}
+
+// The service does not start without its audience, its namespace and the one account that may
+// call: there is no default caller, and nothing a setting could widen it to.
+func TestAuthSettings(t *testing.T) {
+	env := map[string]string{"CODE_INTEL_AUDIENCE": "aud", "CODE_INTEL_NAMESPACE": "pr-agent", "CODE_INTEL_CALLER_SERVICEACCOUNT": "pr-agent"}
+	get := func(name string) string { return env[name] }
+	if audience, namespace, caller, err := authSettings(get); err != nil || audience != "aud" || namespace != "pr-agent" || caller != reviewer {
+		t.Fatalf("%q %q %q %v", audience, namespace, caller, err)
+	}
+	for name, value := range map[string]string{
+		"CODE_INTEL_AUDIENCE": "", "CODE_INTEL_NAMESPACE": "", "CODE_INTEL_CALLER_SERVICEACCOUNT": "",
+	} {
+		was := env[name]
+		env[name] = value
+		if _, _, caller, err := authSettings(get); err == nil || caller != "" {
+			t.Errorf("without %s: caller %q, error %v", name, caller, err)
+		}
+		env[name] = was
+	}
+	for _, value := range []string{"*", "pr-agent,indexer", "system:serviceaccount:pr-agent:pr-agent", "pr-agent "} {
+		env["CODE_INTEL_CALLER_SERVICEACCOUNT"] = value
+		if _, _, caller, err := authSettings(get); err == nil || caller != "" || !strings.Contains(err.Error(), "CODE_INTEL_CALLER_SERVICEACCOUNT") {
+			t.Errorf("%q: caller %q, error %v", value, caller, err)
+		}
+	}
+}
+
 // Without a caller set nobody is one, the reviewer included.
 func TestAuthorizeWithNoCallerSetRefusesEveryone(t *testing.T) {
 	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}

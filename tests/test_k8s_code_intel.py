@@ -136,51 +136,59 @@ class CodeIntelManifestTests(unittest.TestCase):
                 self.assertEqual(set(document["metadata"]), {"name"})  # cluster-wide: no namespace
         rules = {name: policy["matchConstraints"] for name, policy in policies.items()}
         self.assertEqual(rules[prefix + "pods"], {"resourceRules": [
-            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"]}]})
+            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"], "scope": "*"}]})
         self.assertEqual(rules[prefix + "replicasets"], {"resourceRules": [
-            {"apiGroups": ["apps"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"], "resources": ["replicasets"]}]})
+            {"apiGroups": ["apps"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"], "resources": ["replicasets"],
+             "scope": "*"}]})
         self.assertEqual(rules[prefix + "tokens"], {"resourceRules": [
-            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["serviceaccounts/token"]}]})
+            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["serviceaccounts/token"],
+             "scope": "*"}]})
         for name, policy in policies.items():
             with self.subTest(policy=name):
-                # A policy that cannot be evaluated refuses. It looks only at requests that name
-                # the account, and every rule of it refuses with 403.
+                # A policy that cannot be evaluated refuses, and every rule of it refuses with 403.
                 self.assertEqual(policy["failurePolicy"], "Fail")
                 self.assertEqual(set(policy), {"failurePolicy", "matchConstraints", "matchConditions", "validations"})
-                [condition] = policy["matchConditions"]
-                self.assertIn(f'== "{CALLER}"', condition["expression"])
                 for validation in policy["validations"]:
                     self.assertEqual(set(validation), {"expression", "message", "reason"})
                     self.assertEqual(validation["reason"], "Forbidden")
 
+        def condition(name):
+            [only] = policies[name]["matchConditions"]
+            self.assertEqual(set(only), {"name", "expression"})
+            return " ".join(only["expression"].split())
+
         def expressions(name):
             return [" ".join(v["expression"].split()) for v in policies[name]["validations"]]
-        controllers = "system:serviceaccount:kube-system:{}-controller"
-        # A pod: made by the ReplicaSet controller, for a ReplicaSet.
-        [pod] = expressions(prefix + "pods")
-        self.assertIn(f'request.userInfo.username in ["{controllers.format("replicaset")}", "system:kube-controller-manager"]', pod)
-        self.assertIn('o.controller && o.apiVersion == "apps/v1" && o.kind == "ReplicaSet")', pod)
-        # Both spellings of the field name the account.
-        for name, where in ((prefix + "pods", "object.spec"), (prefix + "replicasets", "object.spec.template.spec")):
-            condition = " ".join(policies[name]["matchConditions"][0]["expression"].split())
-            for field in ("serviceAccountName", "serviceAccount"):
-                self.assertIn(f'{where}.{field} == "{CALLER}"', condition)
-        # A ReplicaSet: made by the Deployment controller for the reviewer's Deployment, by name;
-        # and none is changed into one that names the account.
-        created, changed = expressions(prefix + "replicasets")
-        self.assertTrue(created.startswith('request.operation != "CREATE" || ('))
-        self.assertIn(f'request.userInfo.username in ["{controllers.format("deployment")}", "system:kube-controller-manager"]', created)
-        self.assertIn(f'o.controller && o.apiVersion == "apps/v1" && o.kind == "Deployment" && o.name == "{REVIEWER_DEPLOYMENT}"))', created)
-        self.assertTrue(changed.startswith('request.operation != "UPDATE" || ('))
-        for field in ("serviceAccountName", "serviceAccount"):
-            self.assertIn(f'oldObject.spec.template.spec.{field} == "{CALLER}"', changed)
-        # A token: to a kubelet, for a pod.
-        self.assertEqual(policies[prefix + "tokens"]["matchConditions"][0]["expression"], f'request.name == "{CALLER}"')
-        [token] = expressions(prefix + "tokens")
-        self.assertEqual(token, 'request.userInfo.username.startsWith("system:node:") '
-                                '&& request.userInfo.groups.exists(g, g == "system:nodes") '
-                                '&& has(object.spec.boundObjectRef) && has(object.spec.boundObjectRef.kind) '
-                                '&& object.spec.boundObjectRef.kind == "Pod"')
+
+        def names(spec):
+            """Whether a pod spec names the account, by either spelling of the field."""
+            return (f'(has({spec}.serviceAccountName) && {spec}.serviceAccountName == "{CALLER}") '
+                    f'|| (has({spec}.serviceAccount) && {spec}.serviceAccount == "{CALLER}")')
+
+        def made_by(controller, owner):
+            return (f'request.userInfo.username in ["system:serviceaccount:kube-system:{controller}-controller", '
+                    '"system:kube-controller-manager"] && has(object.metadata.ownerReferences) '
+                    '&& object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller '
+                    f'&& o.apiVersion == "apps/v1" && {owner})')
+        # Each expression is compared whole: one more `||`, or one `&&` less, lets requests through.
+        # A pod is looked at when it names the account, and passes when the ReplicaSet controller
+        # made it for a ReplicaSet.
+        self.assertEqual(condition(prefix + "pods"), names("object.spec"))
+        self.assertEqual(expressions(prefix + "pods"), [made_by("replicaset", 'o.kind == "ReplicaSet"')])
+        # A ReplicaSet is looked at when its template names the account. Made new, it passes when
+        # the Deployment controller made it for the reviewer's Deployment, by name. Changed, it
+        # passes when it named the account before: none is changed into one that does.
+        template = "has({0}.spec.template) && has({0}.spec.template.spec) && ({1})"
+        self.assertEqual(condition(prefix + "replicasets"), template.format("object", names("object.spec.template.spec")))
+        self.assertEqual(expressions(prefix + "replicasets"), [
+            'request.operation != "CREATE" || (' + made_by("deployment", f'o.kind == "Deployment" && o.name == "{REVIEWER_DEPLOYMENT}"') + ")",
+            'request.operation != "UPDATE" || (' + template.format("oldObject", names("oldObject.spec.template.spec")) + ")"])
+        # A token is looked at when it is the account's, and passes for a kubelet, for a pod.
+        self.assertEqual(condition(prefix + "tokens"), f'request.name == "{CALLER}"')
+        self.assertEqual(expressions(prefix + "tokens"), [
+            'request.userInfo.username.startsWith("system:node:") && request.userInfo.groups.exists(g, g == "system:nodes") '
+            '&& has(object.spec.boundObjectRef) && has(object.spec.boundObjectRef.kind) '
+            '&& object.spec.boundObjectRef.kind == "Pod"'])
         # The Deployment the account is pinned to is the one the client patch gives the account to.
         patch = next(documents({"reviewer-client.yaml"}))
         self.assertEqual((patch["metadata"]["name"], patch["metadata"]["namespace"]), (REVIEWER_DEPLOYMENT, NAMESPACE))

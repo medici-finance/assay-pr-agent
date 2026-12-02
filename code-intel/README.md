@@ -148,10 +148,12 @@ split a name into extra javac arguments in the `@argfile`).
   in a user namespace.
 - **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
   for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
-- **The reviewer's pod.** Whoever may change the `pr-agent` Deployment or its ReplicaSets, or
-  exec into or debug its pods, can use the reviewer's token: the admission policies stop other
-  pods and `kubectl create token`, not these. They need Kubernetes 1.30 or later, and they do
-  not look again at pods and ReplicaSets that named the account before they were applied.
+- **The reviewer's pod.** Whoever may change the `pr-agent` Deployment, its ReplicaSets or its
+  pods, or exec into or debug its pods, can use the reviewer's token: the admission policies stop
+  other pods and `kubectl create token`, not these. They need Kubernetes 1.30 or later; on an
+  older cluster, or applied without cluster-wide rights, the service runs without them and
+  nothing says so (`k8s/README.md` has the check). They do not look again at pods, ReplicaSets
+  and tokens from before they were applied.
 - **No eviction.** Old heads are never deleted from the index volume.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
@@ -196,15 +198,20 @@ indexed before `/review`:
 
 - **Nightly, for default branches**: a step in the repository-index CronJob
   (`k8s/repository-index.yaml`), or a sibling CronJob, that posts `POST /v1/index` for each
-  managed project's synced head. Either needs its own entry in the service's caller setting, the
-  Role and the admission policies: today only the reviewer's pods are a caller.
+  managed project's synced head.
 - **On push**: the sync service, after it fetches a pull request head, posts the same request
   asynchronously, so the head is usually indexed by the time `/review` runs. The reviewer then
   queries with a short deadline and treats `not_indexed` and `timeout` as "no evidence".
 
-Manual trigger, from a workstation that may exec into the reviewer's pod. The token is the one
-`reviewer-client.yaml` mounts there; `kubectl create token pr-agent` is refused by the admission
-policies.
+Neither can call today. The service accepts one caller, the reviewer's ServiceAccount, and
+`reviewer-client.yaml` mounts its token into the `reviewer` container only. A CronJob would need
+the service to accept a second account (a code change: the setting names one), with its own Role
+binding and admission rules; the sync service would need the token mounted into its container.
+
+Manual trigger, from a workstation that may exec into the reviewer's pod, once
+`reviewer-client.yaml` is applied (`k8s/README.md`). The token is the one mounted there:
+`kubectl create token pr-agent` is refused by the admission policies. It is good for at most an
+hour, and no longer than the pod it was read from.
 
 ```sh
 TOKEN=$(kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token)

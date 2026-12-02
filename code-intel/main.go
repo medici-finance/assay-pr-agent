@@ -146,11 +146,7 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	audience, namespace := os.Getenv("CODE_INTEL_AUDIENCE"), os.Getenv("CODE_INTEL_NAMESPACE")
-	if audience == "" || namespace == "" {
-		return errors.New("CODE_INTEL_AUDIENCE and CODE_INTEL_NAMESPACE are required")
-	}
-	caller, err := callerUsername(namespace, os.Getenv("CODE_INTEL_CALLER_SERVICEACCOUNT"))
+	audience, namespace, caller, err := authSettings(os.Getenv)
 	if err != nil {
 		return err
 	}
