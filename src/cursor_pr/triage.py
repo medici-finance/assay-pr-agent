@@ -217,12 +217,8 @@ class Git:
         code, name = self.run("symbolic-ref", "--quiet", "HEAD", ok=(0, 1, 128))
         name = name.strip().removeprefix(b"refs/heads/")
         name_from_head = code == 0
-        # Whether origin/HEAD exists. When it does but does not contain the checked-out commit, the commit is not
-        # shown to be on the default branch, and no configured name may stand in for it.
-        self.origin_head = False
         if code:
             code, name = self.run("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
-            self.origin_head = code == 0
             name = name.strip().removeprefix(b"refs/remotes/origin/")
             # Detached: the name holds only if origin/HEAD contains this commit, not for a feature or bisect commit.
             if code == 0:
@@ -336,6 +332,20 @@ class Git:
                 self.revert_capped = True
             self.reverted.update(brought[:MAX_REVERT_FOLLOW])
 
+    def configured_holds(self, name):
+        """Whether a configured default branch may name the checkout. Every ref that could show the commit off that
+        branch must contain it: origin/HEAD (symbolic or plain) and the branch's own remote and local refs. With none
+        of them, as in a managed checkout, nothing contradicts the configuration."""
+        for ref in ("refs/remotes/origin/HEAD", f"refs/remotes/origin/{name}", f"refs/heads/{name}"):
+            try:
+                if self.run("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}", ok=(0, 1, 128))[0]:
+                    continue  # No such ref.
+                if self.run("merge-base", "--is-ancestor", self.head, ref, ok=(0, 1, 128))[0]:
+                    return False
+            except CallTimeout:
+                return False  # Not known in time: the branch is unknown, the run goes on.
+        return True
+
     def resolve(self, prefix):
         def lookup():
             code, out = self.run("rev-parse", "--verify", "--quiet", "--end-of-options", prefix + "^{commit}",
@@ -377,9 +387,9 @@ def references(project, text, limit=500):
     slug = re.escape(project.slug)
     pattern = re.compile(
         # A URL starts the token it stands in: the project's URL inside another URL's path or query names nothing.
-        rf"(?<![^\s(<\[{{\"'*_|,;:])(?i:{re.escape(project.url)})/(?:-/)?(issues|pull|merge_requests)/{NUMBER}"
-        rf"|(?<![\w./-])(?i:{slug})([#!]){NUMBER}"
-        rf"|(?<![\w./#!&>-])([#!]){NUMBER}")
+        rf"(?<![^\s(<\[\"])(?i:{re.escape(project.url)})/(?:-/)?(issues|pull|merge_requests)/{NUMBER}"
+        rf"|(?<![\w./=?-])(?i:{slug})([#!]){NUMBER}"
+        rf"|(?<![\w./#!&>=?-])([#!]){NUMBER}")
     found, seen = [], set()
     for match in pattern.finditer(text or ""):
         if match.group(1):
@@ -399,59 +409,103 @@ def references(project, text, limit=500):
     return found
 
 
-def without_spans(line):
-    """Text with each code span replaced by a NUL: a run of backticks pairs with the next run of the same length. A span
-    may cross line breaks within a paragraph; each one it held is kept after the NUL, so the text keeps its lines.
+def span_intervals(text, escapes):
+    """Where the code spans of text are, as (start, end) pairs: a run of backticks pairs with the next run of the same
+    length. With escapes, a run's first backtick after an odd number of backslashes is literal, as outside a span.
     Linear: each run's partner is found in one right-to-left pass, so no text can make the match backtrack."""
-    runs = [(match.start(), match.end()) for match in re.finditer(r"`+", line)]
+    runs = []
+    for match in re.finditer(r"`+", text):
+        begin = match.start()
+        if escapes:
+            slash = begin
+            while slash > 0 and text[slash - 1] == "\\":  # Each backslash run precedes one backtick run: linear.
+                slash -= 1
+            begin += (begin - slash) % 2
+        if begin < match.end():
+            runs.append((begin, match.end()))
     partner, last = [None] * len(runs), {}
     for index in range(len(runs) - 1, -1, -1):
         size = runs[index][1] - runs[index][0]
         partner[index] = last.get(size)
         last[size] = index
-    kept, position, index = [], 0, 0
+    found, index = [], 0
     while index < len(runs):
         closing = partner[index]
         if closing is None:
             index += 1
             continue
+        found.append((runs[index][0], runs[closing][1]))
+        index = closing + 1
+    return found
+
+
+def without_spans(text, extra=()):
+    """Text with each code span replaced by a NUL, read both with and without backslash escapes, and with any extra
+    (start, end) intervals masked too: a stray backtick can then only mask more, never unmask a span. A span may cross
+    line breaks within a paragraph; each one it held is kept after the NUL, so the text keeps its lines."""
+    intervals = sorted([*span_intervals(text, False), *span_intervals(text, True), *extra])
+    kept, position = [], 0
+    for begin, end in intervals:
+        if end <= position:
+            continue
+        begin = max(begin, position)
         # Not a space: a keyword must not reach a reference across a span ("Fixes `KeyError` #5").
-        kept += [line[position:runs[index][0]], "\x00", "\n" * line.count("\n", runs[index][1], runs[closing][0])]
-        position, index = runs[closing][1], closing + 1
-    kept.append(line[position:])
+        kept += [text[position:begin], "\x00", "\n" * text.count("\n", begin, end)]
+        position = end
+    kept.append(text[position:])
     return "".join(kept)
+
+
+PARAGRAPH_BREAK = re.compile(r"[ \t]{0,3}>|[ \t]*(?:`{3,}(?![^`]*`)|~{3,})|(?: {4}|\t)")
 
 
 def without_code(text):
     """Text with Markdown code blocks, code spans and block quotes blanked: an example or a quotation there is not a
     directive. The one Markdown mask for every directive read from a description or message: closing and referring
-    keywords and revert lines alike. Line breaks are kept, so a keyword never reaches a reference on another line."""
+    keywords and revert lines alike. Line breaks are kept, so a keyword never reaches a reference on another line.
+    Where Markdown is ambiguous here, more is masked: that only ever removes flags."""
     text = (text or "").replace("\r\n", "\n")
     if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}|\t|[ \t]{0,3}>)", text):
         return text
-    lines, closer, paragraph = [], None, []
+    lines, closer, paragraph, quoted = [], None, [], False
 
     def flush():
-        # A code span may cross line breaks, but not out of its paragraph.
+        # A code span may cross line breaks, but not out of its paragraph. Each line's own spans are masked as well,
+        # so a stray backtick earlier in the paragraph cannot pair with a span's opener and unmask it.
         if paragraph:
-            joined = "\n".join(paragraph)
-            lines.extend((without_spans(joined) if "`" in joined else joined).split("\n"))
+            joined = "\n".join(line for line, _ in paragraph)
+            if "`" in joined:
+                extra, offset = [], 0
+                for line, _ in paragraph:
+                    extra += [(offset + a, offset + b) for a, b in span_intervals(line, False)]
+                    offset += len(line) + 1
+                joined = without_spans(joined, extra)
+            for (_, code), masked in zip(paragraph, joined.split("\n"), strict=True):
+                lines.append("" if code else masked)
             paragraph.clear()
 
     for line in text.split("\n"):
-        if closer is None and line.strip() and not re.match(r"[ \t]{0,3}>|[ \t]*(?:`{3,}(?![^`]*`)|~{3,})|(?: {4}|\t)",
-                                                            line):
-            paragraph.append(line)
-            continue
+        if closer is None and line.strip():
+            breaks = PARAGRAPH_BREAK.match(line)
+            if quoted and not breaks:
+                lines.append("")  # A lazy continuation of a block quote's paragraph is quoted too.
+                continue
+            if not breaks or (paragraph and re.match(r"(?: {4}|\t)", line) and not PARAGRAPH_BREAK.match(line.lstrip())):
+                # An indented line cannot interrupt a paragraph: its spans pair with the paragraph's. Its own text is
+                # still blanked, as an indented code block would be.
+                paragraph.append((line, bool(breaks)))
+                continue
         flush()
         if closer is None:
             if re.match(r"[ \t]{0,3}>", line):
+                quoted = True
                 lines.append("")  # A block quote quotes someone: its keywords, code or not, are no directive.
                 continue
             # CommonMark: a backtick fence's info string has no backtick, so "```x```" is a code span, not a fence.
             # At any indent, as inside a list item: treating more as code only removes flags.
             opener = re.match(r"[ \t]*(?:(`{3,})(?![^`]*`)|(~{3,}))", line)
             if opener:
+                quoted = False
                 fence = opener.group(1) or opener.group(2)
                 closer = re.compile(rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$")
                 lines.append("")
@@ -459,7 +513,8 @@ def without_code(text):
             if re.match(r"(?: {4}|\t)", line):
                 lines.append("")  # An indented code block.
                 continue
-            lines.append(line)  # A blank line: it ends a paragraph.
+            quoted = False
+            lines.append(line)  # A blank line: it ends a paragraph and a block quote.
             continue
         if closer.match(line):
             closer = None
@@ -527,8 +582,10 @@ class Context:
         self.issues = {row["number"]: row for row in issues.get("records", [])
                        if not (project.provider == "github" and row["number"] in self.changes)}
         self.git.load(project)
-        if self.git.branch is None and project.default_branch and not self.git.origin_head:
-            # The checkout cannot tell (a managed checkout is detached with no origin/HEAD): the configured one.
+        if self.git.branch is None and project.default_branch and self.git.configured_holds(project.default_branch):
+            # The checkout cannot tell (a managed checkout is detached with no origin/HEAD): the configured one, unless
+            # a ref shows the checked-out commit is off it. An Assay default-branch read is to be preferred once it
+            # exists, with this setting kept as an override.
             self.git.branch, self.git.branch_source = project.default_branch, "configuration"
         if self.git.branch is None:
             # Not guessed: with the default branch unknown, nothing can show a change reached it.
@@ -578,6 +635,11 @@ class Context:
                 self.commit_links.setdefault(number, []).append((sha, subject, how))
         self.titles = [("issue", n, row, tokens(row.get("title"))) for n, row in self.issues.items()]
         self.titles += [("change", n, row, tokens(row.get("title"))) for n, row in self.changes.items()]
+        # Each title under each of its words, so an issue is scored only against titles that share a word with it.
+        self.by_token = {}
+        for index, (_, _, _, words) in enumerate(self.titles):
+            for word in words:
+                self.by_token.setdefault(word, []).append(index)
 
     def read(self, numbers):
         """Read issues not yet read, within the budget. Returns how many were left unread."""
@@ -727,10 +789,10 @@ def named(body, notes, with_identifiers=True):
 def check_names(ctx, body, notes, with_identifiers=True):
     paths, identifiers = named(body, notes, with_identifiers)
     path_rows = []
-    try:
-        existing = ctx.git.exists(paths) if paths else []
-    except TriageError:
-        notes.append("the named paths were not checked: Git did not answer")
+    # One budgeted check, like a cited commit or an identifier: a sweep names paths in issue after issue.
+    existing = ctx.git.check(("paths", tuple(paths)), lambda: ctx.git.exists(paths)) if paths else []
+    if existing is None:
+        notes.append("the named paths were not checked: Git check budget spent or Git did not answer")
         paths, existing = [], []
     if paths:
         for path, exists in zip(paths, existing):
@@ -749,7 +811,10 @@ def candidates(ctx, target, notes):
     if not own:
         return []
     scored = []
-    for kind, number, row, theirs in ctx.titles:
+    sharing = set()
+    for word in own:
+        sharing.update(ctx.by_token.get(word, ()))
+    for kind, number, row, theirs in (ctx.titles[index] for index in sharing):
         if kind == "issue" and number == target["number"]:
             continue
         overlap = len(own & theirs)
@@ -790,6 +855,9 @@ def facts(ctx, target, with_identifiers=True):
     named_by = ctx.commit_links.get(number, [])
     commits = [{"sha": sha, "subject": clean(subject), "relation": how, "reverted": sha in ctx.git.reverted}
                for sha, subject, how in named_by]
+    # The forge reads first: Git searches of a large tree can spend the run's budget, and a read past it ends the run.
+    shown = mentions(ctx, target, notes)
+    similar = candidates(ctx, target, notes)
     cited = cited_commits(ctx, body, notes)
     paths, identifiers = check_names(ctx, body, notes, with_identifiers)
     delivered = []
@@ -813,9 +881,9 @@ def facts(ctx, target, with_identifiers=True):
         "number": number, "title": clean(target.get("title")), "state": state_of(target),
         "delivered": bool(delivered), "evidence": {"delivered": delivered},
         "linked_changes": linked, "commits": commits[:MAX_COMMITS], "commits_total": len(commits),
-        "mentions": mentions(ctx, target, notes),
+        "mentions": shown,
         "cited_commits": cited, "paths": paths, "identifiers": identifiers,
-        "candidates": candidates(ctx, target, notes), "incomplete": list(dict.fromkeys(notes)),
+        "candidates": similar, "incomplete": list(dict.fromkeys(notes)),
     }
 
 

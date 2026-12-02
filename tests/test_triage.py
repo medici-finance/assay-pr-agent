@@ -1216,6 +1216,72 @@ class RevisionFourReviewTests(TriageCase):
         self.assertTrue(triage.report_issue(self.project("github"), 5, same)["delivered"])
 
 
+class RevisionFourCaptureTests(TriageCase):
+    def test_gitlab_issue_reads_come_before_the_identifier_searches(self):
+        order = []
+
+        class Logging(FakeForge):
+            def issues(self, numbers):
+                order.append("read")
+                return super().issues(numbers)
+        real = triage.Git.has_identifier
+
+        def searched(git_self, name):
+            order.append("grep")
+            return real(git_self, name)
+        forge = Logging([issue(5, "Widget plan", "See #3 and `present_name`"), issue(3, "Widget plan old")])
+        with patch.object(triage.Git, "has_identifier", searched):
+            triage.report_issue(self.project("gitlab"), 5, forge)
+        self.assertIn("grep", order)
+        self.assertNotIn("read", order[order.index("grep"):])
+
+    def test_path_checks_count_towards_the_git_check_budget(self):
+        with patch.object(triage, "MAX_GIT_CHECKS", 0):
+            report = triage.report_issue(self.project("github"), 5,
+                                         FakeForge([issue(5, "Widget", "See `src/app.py`")]))
+        self.assertEqual(report["paths"], [])
+        self.assertTrue(any("named paths were not checked" in note for note in report["incomplete"]))
+
+
+class RevisionFourRoundTwoTests(TriageCase):
+    configured = RevisionFourTests.configured
+
+    def test_the_configuration_needs_a_ref_of_that_name_to_contain_the_checkout(self):
+        git(self.repo, "checkout", "-q", "-b", "feature")
+        commit(self.repo, "Feature work\n\nFixes #5")
+        git(self.repo, "checkout", "-q", "--detach")
+        report = triage.report_issue(self.configured("github", "main"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertIsNone(report["branch"])
+        self.assertFalse(report["delivered"])
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "branch", "-q", "-D", "main")
+        report = triage.report_issue(self.configured("github", "main"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertEqual((report["branch"], report["branch_source"]), ("main", "configuration"))
+
+    def test_a_plain_origin_head_that_misses_the_checkout_keeps_the_configuration_out(self):
+        git(self.repo, "update-ref", "refs/remotes/origin/HEAD", "HEAD")
+        git(self.repo, "branch", "-q", "-m", "main", "trunk")
+        commit(self.repo, "Feature work\n\nFixes #5")
+        git(self.repo, "checkout", "-q", "--detach")
+        report = triage.report_issue(self.configured("github", "main"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertIsNone(report["branch"])
+
+    def test_more_urls_inside_other_urls_name_nothing(self):
+        url = URLS["github"] + "/issues/5"
+        for text in (f"Fixes https://evil.example/x_{url}", f"Fixes https://evil.example/x,{url}",
+                     "Fixes https://docs.example/faq?q=#5", "Fixes https://docs.example/faq?repo=org/repo#5"):
+            with self.subTest(text=text):
+                self.assertEqual(triage.links(self.project("github"), text), {})
+        self.assertEqual(triage.links(self.project("github"), "Fixes #5, see a=b"), {5: "closes"})
+
+    def test_a_stray_backtick_never_unmasks_a_code_span(self):
+        for text in ("- Escape the ` character\n- `Fixes #5` is the syntax", "A \\` then `Closes #5` example",
+                     "- a\n    b `c\n  Closes #5 `", "> The old PR said\nCloses #5"):
+            with self.subTest(text=text):
+                self.assertEqual(triage.links(self.project("github"), text), {})
+        self.assertEqual(triage.links(self.project("github"), "> quoted\n\nCloses #5"), {5: "closes"})
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),
