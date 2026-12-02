@@ -1589,7 +1589,7 @@ class FollowUpRoundOneTests(TriageCase):
         project = Project("github", URLS["github"], "org/repo", bare, frozenset({1}))
         self.assertTrue(triage.report_issue(project, 5, FakeForge([issue(5, "Widget")]))["delivered"])
 
-    def test_only_a_body_naming_a_second_revert_is_masked(self):
+    def test_the_revert_scan_never_masks_a_body(self):
         fix = commit(self.repo, "Fix gadget\n\nCloses #6")
         commit(self.repo, f"Revert \"Fix gadget\"\n\nThis reverts commit {fix}.")
         with patch.object(triage, "without_code", wraps=triage.without_code) as masked:
@@ -1676,6 +1676,43 @@ class FollowUpRoundTwoTests(TriageCase):
         with patch.object(triage.Git, "run", side_effect=AssertionError("git ran")):
             with self.assertRaises(triage.TriageError):
                 g.load(self.project("github"))
+
+
+
+class FollowUpRoundThreeTests(TriageCase):
+    def test_splitting_a_message_of_many_lines_is_fast(self):
+        # A Python step per line took several seconds for each of these; the blank runs are now skipped in C.
+        for message in (b"\n" * 6000000 + b"Subject\n\nBody", b"S\n" + b" \n" * 6000000 + b"Body"):
+            started = time.monotonic()
+            first, body = triage.split_message(message)
+            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertTrue(body.endswith(b"Body"))
+
+    def test_split_message_follows_git(self):
+        self.assertEqual(triage.split_message(b"\n \nOne\nTwo \n\t\n\nBody\n\nMore"), (b"One\nTwo ", b"Body\n\nMore"))
+        self.assertEqual(triage.split_message(b"Only"), (b"Only", b""))
+        self.assertEqual(triage.split_message(b"Subject\n  "), (b"Subject", b""))
+
+    def test_squash_candidates_keep_no_second_copy_of_a_subject(self):
+        commit(self.repo, "Fix widget (#9)")
+        g = triage.Git(self.repo)
+        g.load(self.project("github"))
+        self.assertTrue(all(isinstance(entry, int) for found in g.squashed.values() for entry in found))
+
+
+    def test_adjacent_comments_decide_the_boundary_by_the_text_around_both(self):
+        github = self.project("github")
+        self.assertEqual(triage.links(github, "Fixes<!--a--><!--b--> #5"), {5: "closes"})
+        self.assertEqual(triage.links(github, "Fixes<!--a--><!--b-->#5"), {5: "mentions"})
+
+    @unittest.skipUnless(os.pathsep == ":", "a file name cannot hold the path separator here")
+    def test_a_bare_looking_layout_without_refs_is_refused_before_git_runs(self):
+        inner = self.repo / "a:b" / "checkout"
+        (inner / "objects").mkdir(parents=True)
+        (inner / "HEAD").write_text("ref: refs/heads/main\n")
+        with patch.object(triage.Git, "run", side_effect=AssertionError("git ran")):
+            with self.assertRaises(triage.TriageError):
+                triage.Git(inner).load(self.project("github"))
 
 
 if __name__ == "__main__":

@@ -229,7 +229,8 @@ class Git:
             # Refused before Git runs when the checkout holds no repository of its own (a .git, or a bare layout), so
             # Git never opens one above it. A bare checkout has no work tree: its own directory is the repository.
             root = Path(self.root)
-            if not (root / ".git").exists() and not ((root / "HEAD").is_file() and (root / "objects").is_dir()):
+            if not (root / ".git").exists() and not (all((root / name).is_dir() for name in ("objects", "refs"))
+                                                    and (root / "HEAD").is_file()):
                 raise TriageError("the checkout holds no repository of its own")
             bare = self.run("rev-parse", "--is-bare-repository")[1].strip() == b"true"
             top = os.fsdecode(self.run("rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")[1].strip())
@@ -272,7 +273,9 @@ class Git:
         if self.log_capped:
             entries.pop()  # The record the limit cut through.
         self.commits = []
-        for entry in entries:
+        for index, entry in enumerate(entries):
+            if index % 50 == 0:
+                remaining(self.deadline, 1)
             parts = entry.strip(b"\n").split(b"\x1f", 1)
             if len(parts) == 2:
                 first, body = split_message(parts[1])
@@ -345,7 +348,8 @@ class Git:
                 elif found := re.search(r"\(#([1-9][0-9]{0,8})\)$", subject.strip()):
                     # Every candidate, newest first: the oldest is the squash a merge into the default branch made,
                     # but a commit that only cites the change can be older than the squash that came in later.
-                    squashed.setdefault(int(found.group(1)), []).append((sha, subject.strip()[:found.start()].rstrip()))
+                    # Indexes into the scan, not copies of the subject: the title is compared when the tie is made.
+                    squashed.setdefault(int(found.group(1)), []).append(index)
                 continue
             for group, number in re.findall(r"^See merge request (\S+)!([1-9][0-9]{0,8})$", body, re.MULTILINE):
                 if group.casefold() == project.slug.casefold():
@@ -364,10 +368,11 @@ class Git:
                 continue
             # The oldest candidate that repeats the title, as GitHub writes a squash subject; else, for a change merged
             # into the default branch, the oldest candidate.
-            title = (row.get("title") or "").strip()
-            tied = next((sha for sha, subject in reversed(found) if subject == title), None)
+            title = f'{(row.get("title") or "").strip()} (#{number})'
+            tied = next((self.commits[at][0] for at in reversed(found) if joined(self.commits[at][1]).strip() == title),
+                        None)
             if tied is None and self.branch is not None and str(row.get("base") or "") == self.branch:
-                tied = found[-1][0]
+                tied = self.commits[found[-1]][0]
             if tied is not None:
                 self.merges[number] = tied
 
@@ -450,22 +455,29 @@ def joined(first):
     return " ".join(line.rstrip() for line in first.split("\n")) if "\n" in first else first.rstrip()
 
 
+# A line holding only whitespace ends the first paragraph; each space is tried once after its line break: linear.
+PARAGRAPH_END = re.compile(rb"\n[ \t\r\f\v]*(?:\n|\Z)")
+
+
 def split_message(message):
     """A raw commit message as (first paragraph, body), split as Git splits %s from %b: blank lines (whitespace alone)
-    before and after the first paragraph are dropped. The paragraph keeps its line breaks. Linear: byte searches."""
-    def line_end(position):
-        found = message.find(b"\n", position)
-        return len(message) if found == -1 else found
+    before and after the first paragraph are dropped. The paragraph keeps its line breaks. Linear, and in the regex
+    engine rather than a Python loop per line."""
+    def after_blank_lines(position):
+        # The start of the first line from position on that holds more than whitespace, or the end of the message.
+        rest = message[position:]
+        text = position + len(rest) - len(rest.lstrip())
+        return text if text == len(message) else max(position, message.rfind(b"\n", position, text) + 1)
 
-    def skip_blank(position):
-        while position < len(message) and not message[position:line_end(position)].strip():
-            position = line_end(position) + 1
-        return position
-
-    start = end = skip_blank(0)
-    while end < len(message) and message[end:line_end(end)].strip():
-        end = line_end(end) + 1
-    return message[start:end].rstrip(b"\n"), message[skip_blank(end):]
+    start = after_blank_lines(0)
+    if start == len(message):
+        return b"", b""
+    found = PARAGRAPH_END.search(message, start)
+    if found is None:
+        return message[start:].rstrip(b"\n"), b""
+    end = found.start()
+    rest = after_blank_lines(end + 1)
+    return message[start:end], message[rest:]
 
 
 def without_cut_word(part, whole, *, end):
@@ -603,8 +615,10 @@ def without_comments(text):
         # A comment between two words keeps them apart ("#5<!-- -->0" is not "#50"), but as a NUL, not a space: a
         # keyword must not reach a reference across it either ("Fixes<!-- -->#5").
         # The left neighbour is what the output ends with, so a comment right after another sees what came before both.
+        # Its right neighbour is the text after any comment that follows at once, which decides instead.
         left = text[start - 1] if start > position else tail
-        joins = bool(left) and not left.isspace() and end < len(text) and not text[end].isspace()
+        joins = (bool(left) and not left.isspace() and end < len(text) and not text[end].isspace()
+                 and not text.startswith("<!--", end))
         lines = "\n" * text.count("\n", start, end)
         kept += [text[position:start], "\x00" * joins, lines]
         tail = lines[-1:] or ("\x00" if joins else left)
@@ -803,7 +817,7 @@ class Context:
             if n in self.git.merges:
                 self.git.reverted.add(self.git.merges[n])
             else:
-                self.git.reverted.update(sha for sha, _ in self.git.squashed.get(n, ()))
+                self.git.reverted.update(self.git.commits[at][0] for at in self.git.squashed.get(n, ()))
         self.git.revert_merges()
         if self.git.revert_capped:
             self.notes.append("some reverted merges were not followed: no delivered flag is raised")
