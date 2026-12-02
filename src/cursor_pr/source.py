@@ -235,12 +235,13 @@ def publication_keys(project, number, head, body, dedupe_body=None, legacy_dedup
 
 
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None,
-                 keep_body=False):
-    """Publish `body` once per change and head, and return the body the change shows: this one when this call
-    posts it, else the one kept when it was posted (keep_body), "" when none was kept.
+                 keep=None):
+    """Publish `body` once per change and head.
 
-    keep_body keeps the body beside the receipt, written under the same lock before the forge call, so a run that
-    finds the comment posted reads what was published, never what its own rendering would have been."""
+    `keep` is a short record about this body (the findings it holds), written beside the receipt under the same
+    lock before the forge call. The call returns the record that goes with the comment the change shows: `keep`
+    when this call posts it, the one kept when it was posted earlier, "" when it was posted with none kept, and
+    None when no `keep` was given."""
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     directory = state / "publications"
@@ -257,19 +258,29 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         legacy_owned = False
         if not posted and legacy is not None:
             posted, legacy_owned = posted_marker(legacy, keys[0], keys[1])
-        kept, published = directory / (keys[0] + ".body"), body
-        if keep_body and posted:
+        kept, published = directory / (keys[0] + ".shown"), keep
+        legacy_body = directory / (keys[0] + ".body")  # What the released build kept in place of a record.
+        if keep is not None and posted:
             try:
                 published = kept.read_text(encoding="utf-8")
             except OSError:
-                published = ""
-        elif keep_body:
+                try:  # Handed over once, so the caller can record what that summary shows.
+                    published = json.dumps({"legacy_body": legacy_body.read_text(encoding="utf-8")})
+                except OSError:
+                    published = ""  # Posted, but with no record: not this call's.
+        elif keep is not None:
             try:
-                private_file(kept, body)
-            except OSError as err:  # A replay then starts its follow-ups at the first row: twice, never nowhere.
-                log.warning("Could not keep the published body (%s)", type(err).__name__)
-        elif posted:
-            published = ""
+                private_file(kept, keep)
+            except OSError as err:  # A replay then posts every finding past the cap again: twice, never nowhere.
+                log.warning("Could not keep the publication record (%s)", type(err).__name__)
+                try:  # An earlier attempt's record would not describe this body.
+                    kept.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:  # An earlier attempt's body would not describe this one either.
+                legacy_body.unlink(missing_ok=True)
+            except OSError:
+                pass
         marker = None
         if recovery is not None and not posted:
             path, outcome = recovery
