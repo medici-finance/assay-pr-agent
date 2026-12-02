@@ -1805,5 +1805,13 @@ class RevisionOneTests(TriageCase):
         self.assertFalse(report["delivered"])
 
 
+    def test_a_squashed_revert_quoting_a_closing_subject_closes_nothing(self):
+        fix = commit(self.repo, "Fixes #5 crash")
+        commit(self.repo, f'Undo crash work (#12)\n\n* Revert "Fixes #5 crash"\n\nThis reverts commit {fix}.')
+        git(self.repo, "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m",
+            f'Undo again (#13)\r\n\r\n* Revert "Fixes #5 crash"\r\n\r\nThis reverts commit {fix}.')
+        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Crash")]))["delivered"])
+
+
 if __name__ == "__main__":
     unittest.main()
