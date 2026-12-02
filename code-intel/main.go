@@ -60,6 +60,19 @@ func envInt(name string, def int) (int, error) {
 	return n, nil
 }
 
+// envLimit reads a whole number from 0 (off) to max.
+func envLimit(name string, def, max int) (int, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || n > max {
+		return 0, fmt.Errorf("%s must be a whole number from 0 to %d, got %q", name, max, v)
+	}
+	return n, nil
+}
+
 func openStore(data string) (*Store, error) {
 	ts, err := LoadToolset(env("CODE_INTEL_TOOLSET", "/opt/code-intel/toolset.json"))
 	if err != nil {
@@ -99,6 +112,12 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 	collect(err)
 	javaFiles, err := envInt("CODE_INTEL_MAX_JAVA_FILES", 20000)
 	collect(err)
+	// Heads unused this many days are evicted, and the least recently used while the index tree
+	// is over its budget. Either set to 0 turns that rule off.
+	days, err := envLimit("CODE_INTEL_EVICT_AFTER_DAYS", 14, 3650)
+	collect(err)
+	gib, err := envLimit("CODE_INTEL_MAX_INDEX_GIB", 16, 1<<20)
+	collect(err)
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
@@ -110,6 +129,11 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 		scratch:  absolute(env("CODE_INTEL_SCRATCH", "/scratch")),
 		total:    total,
 		logf:     log.Printf,
+		evict: EvictPolicy{MaxAge: time.Duration(days) * 24 * time.Hour, MaxBytes: int64(gib) << 30,
+			Recent: time.Hour},
+		tips: func(ctx context.Context, checkout string) (map[string]bool, error) {
+			return RefTips(ctx, checkout, absolute(env("CODE_INTEL_SCRATCH", "/scratch")))
+		},
 	}, nil
 }
 

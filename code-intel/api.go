@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -80,6 +81,38 @@ type API struct {
 	// can tell whether its modules fit the cache together (answerByModule).
 	resident map[string]int64
 	order    []string // least recently used first
+
+	usedMu sync.Mutex
+	used   map[string]time.Time // when each head was last marked used, by repo and sha
+	// afterStatus, when set, runs right after an index request reads the head's status (tests).
+	afterStatus func()
+}
+
+// markEvery is how often one head's use marker is refreshed; the worker keeps any head used within
+// an hour, so a minute's staleness never exposes a head a query holds.
+const markEvery = time.Minute
+
+// markUsed refreshes a ready head's use marker, which keeps the worker from evicting it.
+func (a *API) markUsed(repo, sha string) {
+	key, now := repo+"\x00"+sha, time.Now()
+	a.usedMu.Lock()
+	if now.Sub(a.used[key]) < markEvery {
+		a.usedMu.Unlock()
+		return
+	}
+	a.usedMu.Unlock()
+	if err := a.store.MarkUsed(repo, sha, now); err != nil {
+		if !errors.Is(err, fs.ErrNotExist) { // a head never indexed, or removed, has nothing to mark
+			a.logf("marking %s@%s used: %v", repo, sha, err)
+		}
+		return // not remembered: the next use tries again
+	}
+	a.usedMu.Lock()
+	if len(a.used) >= 4096 {
+		a.used = map[string]time.Time{}
+	}
+	a.used[key] = now
+	a.usedMu.Unlock()
 }
 
 type failure struct {
@@ -97,7 +130,7 @@ type loading struct {
 
 func NewAPI(cfg APIConfig, store *Store, repos Repos, auth Authorizer) *API {
 	a := &API{cfg: cfg, store: store, repos: repos, auth: auth, logf: log.Printf, loaded: map[string]*loading{},
-		failures: map[string]failure{}, resident: map[string]int64{}, slots: make(chan struct{}, 1)}
+		failures: map[string]failure{}, resident: map[string]int64{}, slots: make(chan struct{}, 1), used: map[string]time.Time{}}
 	a.loader = a.load
 	a.free = func() (float64, error) { return freeShare(store.root) }
 	return a
@@ -195,6 +228,10 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) || !a.known(w, body.Repo, body.SHA) || !a.authorize(w, r, "create", body.Repo) {
 		return
 	}
+	// Marked before the status is read: the worker checks the mark just before it removes a head, and
+	// again just after, so either it keeps the head or the status read below finds it gone and queues
+	// it again. Asked for again, warm or not, means still wanted.
+	a.markUsed(body.Repo, body.SHA)
 	// The status is read and acted on under one lock, so no other request of this API (a newer
 	// warm head superseding this one, say) changes the queue between the two.
 	a.queue.Lock()
@@ -213,6 +250,9 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 	st, err := a.store.Status(repo, sha)
 	if err != nil {
 		return st, http.StatusInternalServerError, "status unreadable"
+	}
+	if a.afterStatus != nil {
+		a.afterStatus()
 	}
 	switch {
 	case st.State == StateRunning || st.State == StateQueued,
@@ -304,6 +344,9 @@ func (a *API) query(kind string) http.HandlerFunc {
 }
 
 func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int) Result {
+	// Marked before the status is read, as in head: the worker either sees the mark and keeps the
+	// head, or removed it first and the status below says so.
+	a.markUsed(q.Repo, q.SHA)
 	st, err := a.store.Status(q.Repo, q.SHA)
 	if err != nil || st.State != StateReady {
 		return Result{Status: StatusNotIndexed}
@@ -396,6 +439,9 @@ const failedLoad = time.Minute
 
 // head returns the decoded indexes of a ready head, loaded whole.
 func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string, error) {
+	// Marked before the status is read, as for an index request: the worker either sees the mark and
+	// keeps the head, or removed it first and the status below says so.
+	a.markUsed(repo, sha)
 	st, err := a.store.Status(repo, sha)
 	if err != nil || st.State != StateReady {
 		return nil, st, StatusNotIndexed, nil
