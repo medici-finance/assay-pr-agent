@@ -315,8 +315,10 @@ def forge_category(text):
 
 
 HELPER = re.compile(r"(pr-agent-forge|git|git-sync) ([a-z][a-z-]{0,31}) exited (-?\d{1,4})\b")
-# How the forge helper refuses a comment for its personal-data scan (Assay's checkComment): the rule and line only.
-PERSONAL_DATA_REFUSAL = re.compile(r"\bcomment body refused by pii\.(?:email|phone) at line \d+\b")
+# How the forge helper refuses a comment for its personal-data scan (Assay's checkComment): the rule and line only,
+# as one whole line of its error output (after the exit, or after a notice it printed first), never echoed text.
+PERSONAL_DATA_REFUSAL = re.compile(r"(?:exited -?\d+: | \| )comment body refused by pii\.(?:email|phone) at line \d+"
+                                   r"(?= \| |$)")
 
 
 def response_text(response):

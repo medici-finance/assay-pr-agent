@@ -285,6 +285,14 @@ class CategoryTests(unittest.TestCase):
         self.assertEqual(failures.classify(ForgeCommentError(other))[0], failures.INTERNAL)
         # Nor is a model's text that only mentions the rule outside a helper error.
         self.assertEqual(failures.classify(ReviewError("refused by pii.email"))[0], failures.INTERNAL)
+        # Nor a helper error that only echoes the phrase inside another line, as a body quoting it would.
+        echoed = ("pr-agent-forge comment exited 1: POST https://api.github.com/x: 422 body `comment body refused "
+                  "by pii.email at line 3` invalid")
+        self.assertEqual(failures.classify(ReviewError(echoed))[0], failures.INTERNAL)
+        self.assertIsNone(failures.PERSONAL_DATA_REFUSAL.search(echoed))
+        # The refusal is still found after a notice line the helper printed first.
+        noticed = "pr-agent-forge comment exited 1: NOTICE: publication scan flagged | " + REFUSAL.split(": ", 1)[1]
+        self.assertEqual(failures.classify(ReviewError(noticed))[0], failures.PERSONAL_DATA)
 
     def test_the_notice_says_what_happened(self):
         with tempfile.TemporaryDirectory() as tmp:
