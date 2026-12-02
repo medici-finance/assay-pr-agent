@@ -362,3 +362,24 @@ func TestLoadReposRemotes(t *testing.T) {
 		}
 	}
 }
+
+// Only a clone that answers "no such object" makes a commit missing: a check that could not run
+// is an error, which the fetch reports as unavailable and the worker does not charge.
+func TestCommitPresentTellsMissingFromUnknown(t *testing.T) {
+	bare, _, prSHA := remoteRepo(t)
+	home := t.TempDir()
+	if ok, err := commitPresent(context.Background(), bare, prSHA, home); !ok || err != nil {
+		t.Fatalf("present commit: %v %v", ok, err)
+	}
+	if ok, err := commitPresent(context.Background(), bare, strings.Repeat("1", 40), home); ok || err != nil {
+		t.Fatalf("missing commit: %v %v", ok, err)
+	}
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := commitPresent(cancelled, bare, prSHA, home); err == nil {
+		t.Fatal("a check that never ran reported an answer")
+	}
+	if _, err := commitPresent(context.Background(), t.TempDir(), prSHA, home); err == nil {
+		t.Fatal("a check git could not run reported an answer")
+	}
+}

@@ -223,15 +223,16 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	// The status is read and acted on under one lock, so no other request of this API (a newer
 	// warm head superseding this one, say) changes the queue between the two.
 	a.queue.Lock()
-	if body.Warm {
+	st, code, msg := a.admit(body.Repo, body.SHA, body.Warm)
+	if body.Warm && msg == "" && st.State != StateFailed {
 		// Warm requests name the default branch's synced head: for a repository code-intel
-		// fetches, eviction keeps it as a checkout's ref tip would be kept. Under the queue lock,
-		// so the tip and the repository's warm entry name the same, latest, head.
+		// fetches, eviction keeps it as a checkout's ref tip would be kept. Only once it is
+		// queued or indexed: a refused or failed head leaves the old tip, and its index, kept.
+		// Under the queue lock, so the tip and the repository's warm entry name the same head.
 		if err := a.store.RecordTip(body.Repo, body.SHA); err != nil {
 			a.logf("recording the tip of %s: %v", body.Repo, err)
 		}
 	}
-	st, code, msg := a.admit(body.Repo, body.SHA, body.Warm)
 	a.queue.Unlock()
 	if msg != "" {
 		errorJSON(w, code, msg)

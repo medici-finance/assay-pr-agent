@@ -142,9 +142,9 @@ id: GitHub does for any commit reachable from a branch or a pull request head.
   is not the commit's does not: any other failed fetch (DNS, a connection, a forge error, a
   refused or expired token, the fetch deadline), the service unreachable, busy, restarted or cut
   off mid-stream, a repository it is not configured for or has another remote for, a wrong or
-  missing shared secret, a missing forge credential, or a full clones volume. A head that keeps
-  failing this way is retried every ten minutes for as long as the cause lasts. Such a head is retried after the usual wait. A
-  stream that ends early is caught by the entry count the service sends after the last entry. A
+  missing shared secret, a missing forge credential, a full clones volume, or a check of the
+  fetched commit that could not run. A head that keeps failing this way is retried every ten
+  minutes for as long as the cause lasts. A stream that ends early is caught by the entry count the service sends after the last entry. A
   commit whose fetch kills the fetch pod (out of memory) looks like a restart, so it is retried
   every ten minutes without spending attempts; give the pod more memory, or drop the repository.
   Every pack goes through `index-pack`, which moves it into place whole, so a killed fetch never
@@ -230,7 +230,8 @@ Eviction fails closed. These heads are always kept:
   head of that repository is kept. A repository fetched from its `"remote"` (every one
   `repos.json` lists) has no checkout here: its tip is the head its latest warm request named
   (warm requests name the synced default-branch head), recorded under `tips/` on the index
-  volume. Until one arrives no head is kept for this; a tip record that cannot be read keeps every
+  volume once that head is queued or indexed: a refused warm request, or one for a failed head,
+  leaves the old tip kept. Until one arrives no head is kept for this; a tip record that cannot be read keeps every
   head of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
   head's status. The worker checks that mark just before it renames a head away, and again just

@@ -184,7 +184,13 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	// is not reported as missing its commit.
 	vctx, vcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer vcancel()
-	if !hasCommit(vctx, dir, sha, f.home) {
+	present, err := commitPresent(vctx, dir, sha, f.home)
+	if err != nil {
+		// The check itself failed (its deadline, the pod's memory): nothing says the commit is
+		// missing, so the head is not charged.
+		return fmt.Errorf("%w: checking the fetched commit: %w", errForgeUnavailable, err)
+	}
+	if !present {
 		return fmt.Errorf("%w: the remote did not send it", errNoSuchCommit)
 	}
 	return f.keepReserve(dir, before)
@@ -456,6 +462,27 @@ func hasCommit(ctx context.Context, dir, sha, home string) bool {
 	cmd.Env = gitEnv(home)
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "commit"
+}
+
+// commitPresent is hasCommit that tells "not there" from "could not tell": git cat-file -e exits 1,
+// and only 1, for an object the clone does not have. Any other failure is returned.
+func commitPresent(ctx context.Context, dir, sha, home string) (bool, error) {
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", dir, "cat-file", "-e", sha)
+	cmd.Env = gitEnv(home)
+	if err := cmd.Run(); err != nil {
+		var exit *exec.ExitError
+		if ctx.Err() == nil && errors.As(err, &exit) && exit.ExitCode() == 1 {
+			return false, nil
+		}
+		return false, err
+	}
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", dir, "cat-file", "-t", sha)
+	cmd.Env = gitEnv(home)
+	out, err := cmd.Output()
+	if err != nil {
+		return false, err
+	}
+	return strings.TrimSpace(string(out)) == "commit", nil
 }
 
 // tailWriter keeps the last max bytes written.

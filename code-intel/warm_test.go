@@ -391,8 +391,10 @@ func TestARunningWarmHeadHoldsNoPlace(t *testing.T) {
 	}
 }
 
-// A warm request names the default branch's synced head: it is recorded as the repository's tip,
-// even when the volume is too low to queue it, and a review-time request records nothing.
+// A warm request names the default branch's synced head: it is recorded as the repository's tip
+// once it is queued or indexed. One refused, or one whose head has failed, leaves the old tip in
+// place, so the repository keeps its last default-branch index. A review-time request records
+// nothing.
 func TestWarmRequestsRecordTheTip(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	h := api.Handler()
@@ -400,9 +402,20 @@ func TestWarmRequestsRecordTheTip(t *testing.T) {
 	if tip, err := store.recordedTip(repoID(repoName)); err != nil || len(tip) != 0 {
 		t.Fatalf("a review request recorded %v %v", tip, err)
 	}
-	api.free = func() (float64, error) { return 0, nil }
 	call(t, h, "POST", "/v1/index", "good", warmBody(sha2))
 	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha2] || len(tip) != 1 {
 		t.Fatalf("%v %v", tip, err)
+	}
+	api.free = func() (float64, error) { return 0, nil }
+	call(t, h, "POST", "/v1/index", "good", warmBody(sha3))
+	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha2] || len(tip) != 1 {
+		t.Fatalf("a refused warm request moved the tip: %v %v", tip, err)
+	}
+	api.free = func() (float64, error) { return 1, nil }
+	failed := strings.Repeat("f", 40)
+	store.WriteStatus(Status{Repo: repoName, SHA: failed, State: StateFailed, Updated: time.Now()})
+	call(t, h, "POST", "/v1/index", "good", warmBody(failed))
+	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha2] || len(tip) != 1 {
+		t.Fatalf("a failed head became the tip: %v %v", tip, err)
 	}
 }
