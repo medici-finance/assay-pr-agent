@@ -340,7 +340,7 @@ func TestAStandardLibraryQueryLoadsNoOtherModule(t *testing.T) {
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
 	// a's go.mod requires anything and its path is unknown: it may refer to, or define, any
-	// symbol but the standard library's, which no module of the head defines and any may use.
+	// symbol. The standard library's any module may use: a is listed, not loaded, for both.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Module, st.Indexers[1].Requires = "", []string{"*"}
 	store.WriteStatus(st)

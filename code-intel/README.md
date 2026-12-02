@@ -324,7 +324,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
   512 bytes; past that, or for a require that does not decode, a module is taken to require
   anything; a `go.mod` whose `go` directive is missing or before 1.17, which need not list
-  every module it imports from, is taken to require what it lists and anything else; a module path over 512 bytes, one that does not
+  every module it imports from, is taken to require what it lists and anything else (at 64
+  listed, anything); a module path over 512 bytes, one that does not
   decode, or one two modules declare, is treated as unknown, so the module may define
   anything). A module taken to require anything is searched too, after those that name the
   module, and so is one whose path is unknown when the symbol is of the head's own modules
