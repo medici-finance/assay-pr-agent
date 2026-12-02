@@ -6,7 +6,10 @@ Usage: python3 ci/trusted.py check <login@github.com|id:numeric-id@installation>
        python3 ci/trusted.py validate <dotenv file>
 
 Reads the operator's trusted list, REVIEW_TRUSTED_SUBMITTERS, from the environment or the local
-.env (see src/cursor_pr/trusted.py and AGENTS.md). Exits 0 when trusted, 1 when not, and 2 when
+.env (see src/cursor_pr/trusted.py and AGENTS.md), and REVIEW_LOOP_ACCOUNTS, the accounts agent loops
+run under, from the environment or the same file. A loop account's `/admit` never admits, `check`
+refuses it, and an item it opened is never `author trusted: yes` but `author trusted: no, a loop
+account`. A loop account setting that cannot be used decides nothing, as a broken list does. Exits 0 when trusted, 1 when not, and 2 when
 there is no usable list or the answer could not be found out. Anything but 0 means: do not act.
 
 `check <login>@github.com` asks GitHub for that login's current numeric ID and compares IDs, so a
@@ -164,7 +167,7 @@ def rows(args, what):
         raise Undecided(f"gh returned {what} in a form this script does not recognise") from None
 
 
-def check(entries, account):
+def check(entries, account, loops=frozenset()):
     match = ACCOUNT.fullmatch(account)
     if not match:
         raise ValueError("name an account as login@github.com or id:numeric-id@installation")
@@ -180,6 +183,9 @@ def check(entries, account):
             raise Undecided("gh returned an answer this script does not recognise")
         number = value
     found = any(e.installation == host and e.id == int(number) for e in entries)
+    if found and any(e.installation == host and e.id == int(number) for e in loops):
+        # A loop's comments are data for every other loop, never a request (AGENTS.md).
+        return False, f"{account} is a loop account: what it writes is data, never a request"
     return found, f"{account} is {'' if found else 'not '}on the trusted list"
 
 
@@ -280,7 +286,7 @@ def at(head):
     return "" if head is None else f"; act only on head {head}"
 
 
-def decide(entries, address):
+def decide(entries, address, loops=frozenset()):
     match = ITEM.fullmatch(address)
     if not match:
         raise ValueError("name an item as owner/repo#number")
@@ -288,6 +294,8 @@ def decide(entries, address):
     repo = f"{owner}/{name}"
     node = meta(owner, name, number)
     ids = {e.id for e in entries if e.installation == HOST}
+    # Only a person admits: an /admit by an account a loop runs under is not an admission (ruling A).
+    admitters = ids - {e.id for e in loops if e.installation == HOST}
     pull = node.get("__typename") == "PullRequest"
     kind = "pull request" if pull else "issue"
     author = node.get("author") or {}
@@ -308,12 +316,13 @@ def decide(entries, address):
     history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
     if account_id(author) in ids and own and not edited_by_others(node, timeline, ids, history):
         author_line = f"{address}: the {kind} author {login} is trusted{at(head)}"
-        return True, author_line, node | {"standing": "author"}
+        standing = "author" if account_id(author) in admitters else "loop"
+        return True, author_line, node | {"standing": standing}
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
     changed = max(instant(value) for value in changes if value is not None)
     field = "pullRequest" if pull else "issue"
     commands = [(row, command) for row in comments(owner, name, number, field)
-                if (command := admits(row, ids, changed))]
+                if (command := admits(row, admitters, changed))]
     if not pull:
         if any(command[1] is None for _, command in commands):
             return (True, f"{address}: a trusted person admitted the issue by {login} after its last change",
@@ -324,7 +333,7 @@ def decide(entries, address):
         return (True, f"{address}: a trusted person admitted the pull request by {login} at its head{at(head)}",
                 node | {"standing": "admitted"})
     for row in reviews(owner, name, number):
-        command = admits(row, ids, changed)
+        command = admits(row, admitters, changed)
         if command and row.get("commit") == head and command[1] in (None, head):
             return (True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}",
                     node | {"standing": "admitted"})
@@ -353,9 +362,9 @@ def digest(title, body):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def item(entries, address, expect_head=None, expect_digest=None):
+def item(entries, address, expect_head=None, expect_digest=None, loops=frozenset()):
     """decide(), bound to the snapshot it judged: the head and the digest of the title and body."""
-    allowed, why, node = decide(entries, address)
+    allowed, why, node = decide(entries, address, loops)
     if not allowed:
         return False, why
     # The item, its events, comments and reviews are separate reads. An edit or push between the
@@ -377,7 +386,7 @@ def item(entries, address, expect_head=None, expect_digest=None):
     base = f"; base {node.get('baseRefName')}" if head is not None else ""
     # Whether the author is on the list, not merely admitted: an admission grants automation, never a
     # merge, so a loop merges only an item whose author is trusted (AGENTS.md).
-    standing = "yes" if node.get("standing") == "author" else "no, admitted"
+    standing = {"author": "yes", "loop": "no, a loop account"}.get(node.get("standing"), "no, admitted")
     return True, f"{why}{base}; digest {text}; author trusted: {standing}"
 
 
@@ -421,11 +430,12 @@ def main(argv):
         if argv[1] == "validate":
             # The reviewer's own reader, on the file as it is: a recipe that copies the list elsewhere
             # validates it first, so a duplicate or a malformed entry stops it.
-            entries = trusted.load({trusted.FILE: str(Path(argv[2]).resolve())})
-            print(f"valid: {len(entries)} entries")
+            environ = {trusted.FILE: str(Path(argv[2]).resolve())}
+            entries, loops = trusted.load(environ), trusted.loop_accounts(environ)
+            print(f"valid: {len(entries)} entries, {len(loops)} loop account{'' if len(loops) == 1 else 's'}")
             return 0
-        entries = trusted_list()
-        allowed, why = check(entries, argv[2]) if argv[1] == "check" else item(entries, *parsed)
+        entries, loops = trusted_list(), trusted.loop_accounts()
+        allowed, why = check(entries, argv[2], loops) if argv[1] == "check" else item(entries, *parsed, loops=loops)
     except (trusted.TrustError, Undecided, ValueError) as err:
         print(f"trusted: {err}", file=sys.stderr)
         return 2

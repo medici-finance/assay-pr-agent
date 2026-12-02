@@ -377,10 +377,20 @@ class RecipeTests(unittest.TestCase):
         # Every command runs the fetched copy, never the cwd's ci/trusted.py, and passes the list by path.
         self.assertNotIn("python3 ci/trusted.py", section)
         # main is fetched by name, whatever the clone's refspec, and the copy is that exact commit.
-        self.assertIn('git fetch origin "+refs/heads/main:$ref" &&', section)
+        self.assertIn('git fetch https://github.com/medici-finance/assay-pr-agent.git "+refs/heads/main:$ref" &&', section)  # by URL, whatever origin is
         self.assertIn('main="$(git rev-parse --verify "$ref^{commit}")"', section)
         self.assertIn('git worktree add --quiet --detach "$tmp/main" "$main" &&', section)
         self.assertNotIn("git fetch origin &&", section)
+        self.assertNotIn("Run the setup from a clone whose `origin` is the base repository", section)
+        # Loop accounts are named, and the checker enforces what it can (owner ruling A on /admit).
+        self.assertIn("name them in `REVIEW_LOOP_ACCOUNTS`", section)
+        self.assertIn("never counts an `/admit` by a loop account, as a comment or a review, as an admission", section)
+        self.assertIn("prints `author trusted: no, a loop account`", section)
+        self.assertIn("Pushes are not covered", section)
+        # The gate's limit and where the list lives (owner ruling A on tampering).
+        self.assertIn("It does not stop a hostile process running as the same user as the loop", section)
+        self.assertIn("should run that code as a separate user or in a container", section)
+        self.assertIn("Keep the list file outside every working tree a loop checks items out into", section)
         # A new worktree per run; no shell options that outlive the setup; paths printed for cleanup.
         self.assertNotIn("set -e", section)
         self.assertIn('tmp="$(mktemp -d)" && echo "copy: $tmp" &&', section)
@@ -429,7 +439,8 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
 
     def test_the_setup_fetches_main_even_where_the_clone_refspec_leaves_it_out(self):
-        # A clone whose fetch refspec omits main keeps a stale origin/main after a plain `git fetch origin`.
+        # A clone of a fork, whose origin's main is stale and whose refspec omits main, must still get the
+        # base repository's current main: the setup fetches the base repository by URL.
         # AGENTS.md's own setup block, run there, must build the copy from the current tip, through a ref of
         # its own that nothing else moves, and its cleanup line must remove that ref and the copy.
         section = self.section("AGENTS.md", "## Trusted submitters")
@@ -461,6 +472,12 @@ class RecipeTests(unittest.TestCase):
         git("config", "remote.origin.fetch", "+refs/heads/other:refs/remotes/origin/other")
         git("fetch", "-q", "origin")
         self.assertEqual(git("rev-parse", "refs/remotes/origin/main"), old)  # a plain fetch leaves it stale
+        # origin becomes a fork that still holds the old main; the base URL is pointed at the real one.
+        git("init", "-q", "--bare", "fork.git", cwd=root)
+        git("push", "-q", str(root / "fork.git"), f"{old}:refs/heads/main")
+        git("remote", "set-url", "origin", str(root / "fork.git"))
+        self.assertIn("https://github.com/medici-finance/assay-pr-agent.git", setup)
+        setup = setup.replace("https://github.com/medici-finance/assay-pr-agent.git", str(root / "origin.git"))
         ran = subprocess.run(["bash", "-c", setup + '\necho "ref: $ref"'], cwd=root / "work", env=env,
                              capture_output=True, text=True)
         self.assertEqual(ran.returncode, 0, ran.stderr)
@@ -567,6 +584,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.env.start()
         self.addCleanup(self.env.stop)
         os.environ.pop(trusted.FILE, None)  # a developer's own list file would make the checker refuse both
+        os.environ.pop("REVIEW_LOOP_ACCOUNTS", None)
         self.calls = []
         self.failing = None
         self.repository = "acme/api"
@@ -637,6 +655,66 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertEqual(self.run_script("check", "maintainer@github.com")[0], 2)
         self.failing = "user"
         self.assertEqual(self.run_script("check", "maintainer@github.com")[0], 2)
+
+    def test_a_loop_account_never_admits_and_its_comments_and_items_are_data(self):
+        # Owner ruling A on /admit: an /admit by an account a loop runs under is not an admission, even
+        # when that account is on the trusted list. REVIEW_LOOP_ACCOUNTS names those accounts.
+        with patch.dict(os.environ, {trusted.NAME: "Maintainer:100@github.com,loop:300@github.com",
+                                     "REVIEW_LOOP_ACCOUNTS": "loop:300@github.com"}):
+            self.pull()
+            for account, code in ((300, 1), (100, 0)):
+                with self.subTest(comment_by=account):
+                    self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}", account=account)]
+                    self.assertEqual(self.item()[0], code)
+            self.answers["comments"] = []
+            self.answers["reviews"] = [self.comment(self.LATE, "/admit", account=300) | dict(commit=HEAD)]
+            self.assertEqual(self.item()[0], 1)  # nor an /admit review
+            self.answers["reviews"] = []
+            self.issue()
+            self.answers["comments"] = [self.comment(self.LATE, account=300)]
+            self.assertEqual(self.item()[0], 1)  # nor a plain /admit on an issue
+            self.answers["comments"] = []
+            # Its comments are data: the comment rule's check refuses it.
+            code, output = self.run_script("check", "id:300@github.com")
+            self.assertEqual(code, 1, output)
+            self.assertIn("loop account", output)
+            self.assertEqual(self.run_script("check", "id:100@github.com")[0], 0)
+            # A pull request it opened passes, for the loop's own work, but never as a trusted author's:
+            # the merge rule's `author trusted: yes` refuses it.
+            self.pull(author=300)
+            code, output = self.item()
+            self.assertEqual(code, 0, output)
+            self.assertTrue(output.strip().endswith("author trusted: no, a loop account"), output)
+        # Read the same fail-closed way as the list: a setting that cannot be used decides nothing.
+        for value in ("loop", "", "loop:300@github", "loop:300@github.com,loop:300@github.com"):
+            with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_LOOP_ACCOUNTS": value}):
+                self.assertEqual(self.run_script("check", "id:100@github.com")[0], 2)
+                self.assertEqual(self.item()[0], 2)
+
+    def test_loop_accounts_are_read_from_the_list_file_too(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name) / "trusted.env"
+        path.write_text("REVIEW_TRUSTED_SUBMITTERS=Maintainer:100@github.com,loop:300@github.com\n"
+                        "REVIEW_LOOP_ACCOUNTS=loop:300@github.com\n")
+        with patch.dict(os.environ, {trusted.FILE: str(path)}):
+            del os.environ[trusted.NAME]
+            self.assertEqual(self.run_script("check", "id:300@github.com")[0], 1)
+            self.assertEqual(self.run_script("check", "id:100@github.com")[0], 0)
+            code, output = self.run_script("validate", str(path))
+        self.assertEqual(code, 0, output)
+        self.assertIn("1 loop account", output)
+        self.assertNotIn("loop:300", output)  # never prints an entry
+        # A line that mentions the setting but does not assign it plainly is refused, as for the list.
+        path.write_text("REVIEW_TRUSTED_SUBMITTERS=Maintainer:100@github.com\nREVIEW_LOOP_ACCOUNTS\n")
+        with patch.dict(os.environ, {trusted.FILE: str(path)}):
+            del os.environ[trusted.NAME]
+            self.assertEqual(self.run_script("check", "id:100@github.com")[0], 2)
+        # With none named, nothing changes.
+        path.write_text("REVIEW_TRUSTED_SUBMITTERS=Maintainer:100@github.com\n")
+        with patch.dict(os.environ, {trusted.FILE: str(path)}):
+            del os.environ[trusted.NAME]
+            self.assertEqual(self.run_script("check", "id:100@github.com")[0], 0)
 
     def test_the_script_refuses_anything_else(self):
         for argv in (["check"], ["check", "a@github.com", "extra"], ["check", "--provider=github"], ["--help"],
