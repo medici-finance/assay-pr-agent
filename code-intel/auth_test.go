@@ -336,46 +336,87 @@ func TestARefusalNeverResetsACacheFullOfLiveAllows(t *testing.T) {
 	}
 }
 
-func TestRefusalsWrittenAfterAnOverlappingAllowDoNotReplaceIt(t *testing.T) {
-	// Three misses around a grant (#250): the request allowed after the grant writes first, the
-	// two refused before it write after. Each answers from its own review; the allow is what
-	// stays cached, whatever the order and however many refusals follow it.
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}
-	a := newAuth(k)
-	k.overlapping(func() {
-		k.overlapping(func() {
-			k.allowed = true
-			if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
-				t.Errorf("the request after the grant was %v", d)
-			}
-			k.allowed = false
-		})
-		if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
-			t.Errorf("the second request before the grant was %v", d)
+func TestOverlappingReviewsThatDisagreeCacheNeitherAnswer(t *testing.T) {
+	// Three requests miss one key while a permission changes (#250). Whichever of them is allowed,
+	// in whatever order they finish, and whichever answer is the true one afterwards: each
+	// answers from its own review, and the requests after them are answered by Kubernetes, not
+	// from the cache. Once the overlapping reviews are over, an answer is cached again.
+	want := func(allowed bool) Decision {
+		if allowed {
+			return Allowed
 		}
-	})
-	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
-		t.Fatalf("the first request before the grant was %v", d)
+		return Forbidden
 	}
-	calls := len(k.calls)
-	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed || len(k.calls) != calls {
-		t.Fatalf("%v; an older refusal replaced the allow (%d calls, was %d)", d, len(k.calls), calls)
+	for _, order := range [][3]bool{ // what the first, second and third review to finish are told
+		{true, false, false}, {false, true, false}, {false, false, true},
+		{false, true, true}, {true, false, true}, {true, true, false},
+	} {
+		for _, truth := range []bool{true, false} {
+			k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}
+			a := newAuth(k)
+			start := time.Unix(1000, 0)
+			now := start
+			a.now = func() time.Time { return now }
+			request := func(allowed bool) {
+				t.Helper()
+				if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != want(allowed) {
+					t.Fatalf("%v, then %v: a request told %v answered %v", order, truth, want(allowed), d)
+				}
+			}
+			k.allowed = order[2]
+			k.overlapping(func() {
+				k.allowed = order[1]
+				k.overlapping(func() {
+					k.allowed = order[0]
+					request(order[0])
+					k.allowed = order[1]
+				})
+				request(order[1])
+				k.allowed = order[2]
+			})
+			request(order[2])
+			k.allowed = truth
+			for _, after := range []time.Duration{0, authTimeout - time.Millisecond, authTimeout} {
+				now = start.Add(after)
+				calls := len(k.calls)
+				if request(truth); len(k.calls) == calls {
+					t.Fatalf("%v, then %v: answered from the cache after %v", order, truth, after)
+				}
+			}
+			calls := len(k.calls)
+			if request(truth); len(k.calls) != calls {
+				t.Fatalf("%v, then %v: not cached again once the overlapping reviews were over", order, truth)
+			}
+		}
 	}
 }
 
-func TestAnAllowWrittenAfterAnOverlappingRefusalReplacesIt(t *testing.T) {
-	// The other order: the refusal is cached first, the allow last.
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
-	a := newAuth(k)
-	k.overlapping(func() {
-		k.allowed = false
-		a.Authorize(context.Background(), "tok", "get", "r")
-		k.allowed = true
-	})
-	a.Authorize(context.Background(), "tok", "get", "r")
-	calls := len(k.calls)
-	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed || len(k.calls) != calls {
-		t.Fatalf("%v; the refusal stood (%d calls, was %d)", d, len(k.calls), calls)
+func TestAReviewThatFailsBesideAnAllowLeavesItCached(t *testing.T) {
+	// An outage or a token review error is no decision: overlapping an allow, it neither is
+	// cached nor makes the key contested.
+	for name, fail := range map[string]func(k *stubKube){
+		"outage":             func(k *stubKube) { k.sarErr = errors.New("HTTP 500") },
+		"token review error": func(k *stubKube) { k.reviewError, k.authenticated = "backend down", false },
+	} {
+		k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+		a := newAuth(k)
+		k.during = func(path string) { // at the failing review's first call, another request is allowed
+			k.during = nil
+			ok := *k
+			fail(k)
+			saved := *k
+			*k = ok
+			a.Authorize(context.Background(), "tok", "get", "r")
+			saved.calls = k.calls
+			*k = saved
+		}
+		if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d == Allowed {
+			t.Fatalf("%s: the failing review answered %v", name, d)
+		}
+		calls := len(k.calls)
+		if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed || len(k.calls) != calls {
+			t.Fatalf("%s: %v; the allow did not stay cached (%d calls, was %d)", name, d, len(k.calls), calls)
+		}
 	}
 }
 
@@ -439,7 +480,7 @@ func TestMaxCachedOfZeroStillCaches(t *testing.T) {
 func TestARequestNeverWaitsOnAnotherRequestsReview(t *testing.T) {
 	// Two requests miss the same key. Each runs a review of its own, held here until it is
 	// released or its request's context ends. Cancelling the first request ends that request
-	// at once and leaves the second one's review alone; the first one's failure is not cached.
+	// at once and leaves the second one's review alone.
 	var reviews atomic.Int32
 	entered, release := make(chan struct{}, 2), make(chan struct{})
 	a := newAuth(nil)
@@ -531,5 +572,8 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 		if n := c.order.Len(); n > 4 || n != len(c.byKey) {
 			t.Errorf("%s: %d in order, %d by key, limit 4", name, n, len(c.byKey))
 		}
+	}
+	if n := a.contested.order.Len(); n != 0 {
+		t.Errorf("%d keys contested, though no key's reviews disagreed", n)
 	}
 }

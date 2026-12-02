@@ -80,11 +80,11 @@ that refuses with an error (an expired or wrong-audience token, or a failing aut
 backend) answers 401 and is not cached either.
 
 Each request that misses the cache asks Kubernetes itself, within its own 3 s, and never waits
-for another request's review. Requests that miss the same key at the same time each ask, and
-the cache ends up the same whichever answer arrives first: an allow stays until it expires,
-and a refusal is cached only while the key has no live allow. The service keeps up to 1024
-allows and, apart from them, up to 1024 refusals. When either is full, only its oldest entry
-is dropped, so bad tokens neither flush the allows nor go uncached.
+for another request's review. Requests that miss the same key at the same time each ask. If
+their answers disagree, because a permission changed meanwhile, neither answer is cached and
+the key stays uncached for 3 s, so each request in that time is answered by Kubernetes. The
+service keeps up to 1024 allows and, apart from them, up to 1024 refusals. When either is
+full, only its oldest entry is dropped, so bad tokens neither flush the allows nor go uncached.
 
 ## The sandbox
 

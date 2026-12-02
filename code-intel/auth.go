@@ -110,11 +110,11 @@ type subjectAccessReview struct {
 // A request that misses the cache runs its own review under its own context and waits for
 // nobody else's, so one request's deadline, cancellation or stalled review never reaches
 // another. Requests that miss one key at the same time therefore each ask Kubernetes, and
-// their reviews can finish in any order. Whether the key ends up cached as allowed or refused
-// must not depend on that order, and by one rule it does not: an allow stays until it expires,
-// and a refusal is cached only for a key with no live allow. If any of the overlapping reviews
-// allowed, the allow is what is cached. A revocation thus takes effect within Allow of the
-// last review that allowed, as it does for any cached allow.
+// their reviews can finish in any order. When they agree, that order does not matter. When one
+// allows and another refuses, a permission changed while they ran and nothing tells which
+// answer is the newer one, so neither is cached: the key stays uncached for authTimeout, by
+// when every review that overlapped them has ended, and each request in that time asks
+// Kubernetes. An extra review is the price; a stale allow or a stale refusal is not served.
 //
 // Allows and refusals are kept apart, each up to MaxCached, so no number of refused tokens can
 // push out an allow or leave a refusal uncached.
@@ -127,9 +127,10 @@ type KubeAuthorizer struct {
 	MaxCached int           // allows kept at most, and refusals kept at most; zero: 1024
 	now       func() time.Time
 
-	mu       sync.Mutex
-	allows   cache
-	refusals cache // never one for a key that has a live allow
+	mu        sync.Mutex
+	allows    cache
+	refusals  cache // never one for a key that has an allow
+	contested cache // keys whose overlapping reviews disagreed; nothing is cached for one
 }
 
 func (a *KubeAuthorizer) clock() time.Time {
@@ -172,22 +173,27 @@ func (a *KubeAuthorizer) lookup(key [32]byte) (cached, bool) {
 	return a.refusals.get(key, now)
 }
 
-// store caches the decision of a finished review. An allow replaces the key's refusal, and a
-// refusal that finds a live allow is dropped, so overlapping reviews of one key can get here in
-// any order.
+// store caches the decision of a finished review, unless a review of the same key that
+// overlapped it decided the opposite. A review runs only after a miss, so a live entry of the
+// other kind can only come from such a review.
 func (a *KubeAuthorizer) store(key [32]byte, d Decision, reason string) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.clock()
-	if d == Allowed {
-		a.refusals.remove(key)
-		if a.Allow > 0 {
-			a.allows.put(cached{key, d, reason, now.Add(a.Allow)}, a.maxCached())
-		}
+	if _, ok := a.contested.get(key, now); ok {
 		return
 	}
-	if _, live := a.allows.get(key, now); !live && a.Deny > 0 {
-		a.refusals.put(cached{key, d, reason, now.Add(a.Deny)}, a.maxCached())
+	same, other, ttl := &a.refusals, &a.allows, a.Deny
+	if d == Allowed {
+		same, other, ttl = &a.allows, &a.refusals, a.Allow
+	}
+	if _, ok := other.get(key, now); ok {
+		other.remove(key)
+		a.contested.put(cached{key: key, expires: now.Add(authTimeout)}, a.maxCached())
+		return
+	}
+	if ttl > 0 {
+		same.put(cached{key, d, reason, now.Add(ttl)}, a.maxCached())
 	}
 }
 
@@ -198,15 +204,15 @@ type cached struct {
 	expires  time.Time
 }
 
-// cache holds decisions that are all kept for the same time, in the order they were written.
-// The oldest is therefore the first to expire, and it is the one a full cache drops. Every
+// cache holds entries that are all kept for the same time, in the order they were written. The
+// oldest is therefore the first to expire, and it is the one a full cache drops. Every
 // operation takes constant time. A cache is not safe for concurrent use.
 type cache struct {
 	byKey map[[32]byte]*list.Element
 	order list.List // of cached, oldest at the front
 }
 
-// get returns key's decision if it has not expired, and forgets it if it has.
+// get returns key's entry if it has not expired, and forgets it if it has.
 func (c *cache) get(key [32]byte, now time.Time) (cached, bool) {
 	el, ok := c.byKey[key]
 	if !ok {
@@ -220,8 +226,8 @@ func (c *cache) get(key [32]byte, now time.Time) (cached, bool) {
 	return e, true
 }
 
-// put writes e as the newest decision and drops the oldest ones beyond limit, which is at
-// least one.
+// put writes e as the newest entry and drops the oldest ones beyond limit, which is at least
+// one.
 func (c *cache) put(e cached, limit int) {
 	c.remove(e.key)
 	for c.order.Len() >= limit {
