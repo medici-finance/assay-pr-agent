@@ -647,6 +647,27 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=project, state=Path(tmp))
         self.assertEqual(len(sent), first)
 
+    def test_a_last_follow_up_that_now_counts_findings_not_posted_is_not_taken_for_one_that_counted_none(self):
+        # Run 1 posted follow-ups 1 and 2 (the last, counting none) and stopped before recording the second. The
+        # retry clears more findings, so its last follow-up also counts some as not posted: it must be posted.
+        items = [(f"f{n}", f"- ` a.py `:{n} — ` F{n} `. ` M. `") for n in range(1, 4)]
+        posts = []
+
+        def post(project, number, head, body, state, **options):
+            posts.append(options.get("dedupe_body"))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "post_comment", side_effect=post), \
+                patch.object(more_findings, "COMMENT_BYTES", more_findings.FOLLOW_UP_RESERVE + 40), \
+                patch.object(more_findings, "MAX_FOLLOW_UPS", 2):
+            record = Path(tmp) / "summary.followed"
+            remember = cli.remember_followed
+            with patch.object(cli, "remember_followed",
+                              side_effect=lambda r, ids, key: None if len(posts) == 2 else remember(r, ids, key)):
+                cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items[:2], 6, record=record)
+            cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
+        self.assertEqual(len(posts), 3)
+        self.assertNotEqual(posts[1], posts[2], "the retry's last follow-up settles more, so it has its own key")
+
     def test_a_follow_up_two_runs_post_counts_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             record = Path(tmp) / "summary.followed"

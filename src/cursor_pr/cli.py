@@ -1606,13 +1606,14 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
                 before_post()
             start = sum(count for _, count in chunks[:posted])
             own = left[start:start + chunks[posted][1]]  # The findings this follow-up carries, in order.
-            content = follow_up_key(heading, own, record.name if record is not None else None)
+            # The last one also settles the findings it counts as not posted, and is keyed on all it settles: one
+            # that counted none is not taken for one that counts some.
+            carried = left[start:] if posted == len(bodies) - 1 else own
+            content = follow_up_key(heading, carried, record.name if record is not None else None)
             # The body as well, as the receipt's earlier key: a follow-up the released build posted under it is
             # recognised too.
             post_comment(project, number, head, body, state, dedupe_body=content, legacy_dedupe_body=body)
             posted += 1
-            # The last one also settles the findings it counts as not posted.
-            carried = left[start:] if posted == len(bodies) else own
             remember_followed(record, [key for key, _ in carried], content)
     except Exception as err:  # noqa: BLE001  The summary is public: nothing here may undo its publication.
         print(f"cursor-review: follow-up comment {posted + 1} of {len(bodies)} was not posted: "
