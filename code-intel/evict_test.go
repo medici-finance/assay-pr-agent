@@ -1239,3 +1239,30 @@ func TestAnUnlistableRemovedRepositoryDoesNotHoldTheSizeRule(t *testing.T) {
 		t.Fatalf("the size rule waited for a removed repository: evicted %v", evicted)
 	}
 }
+
+func TestAQueryRefreshesTheUseMarkWholeOrByModule(t *testing.T) {
+	for _, byModule := range []bool{false, true} {
+		api, store := testAPI(t, Allowed)
+		body := `"path":"pkg/a.py","line":1,"column":5`
+		groups := func() []string { return nil }
+		if byModule {
+			api.cfg.MaxLoadBytes = 0
+			groups = modularHead(t, api, store)
+			body = `"path":"b/main.go","line":3,"column":4`
+		} else {
+			ready(t, store)
+		}
+		marker := filepath.Join(store.HeadDir(repoName, sha1), usedMarker)
+		old := time.Now().Add(-2 * time.Hour)
+		if err := os.Chtimes(marker, old, old); err != nil {
+			t.Fatal(err)
+		}
+		query(t, api, "definition", body)
+		if got := strings.Join(groups(), " "); byModule && got != "go:b go:a" {
+			t.Fatalf("not loaded module by module: %q", got)
+		}
+		if info, err := os.Stat(marker); err != nil || !info.ModTime().After(old) {
+			t.Fatalf("byModule=%v: the query did not refresh the mark", byModule)
+		}
+	}
+}

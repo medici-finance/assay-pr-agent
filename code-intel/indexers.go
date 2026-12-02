@@ -59,7 +59,8 @@ type Tools struct {
 type Limits struct {
 	Timeout      time.Duration // per indexer run
 	MemoryMB     int           // heap hint passed to Node and the JVM
-	MaxOutput    int64         // bytes of one .scip file
+	MaxOutput    int64         // bytes of one .scip file, and of the units the API loads together
+	MaxHead      int64         // bytes of all a head's indexes together, on the index volume; 0: no limit
 	MaxJavaFiles int
 }
 
