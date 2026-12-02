@@ -40,9 +40,7 @@ indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for 
 
 - `ok`, with results;
 - `not_indexed`: the head is not ready, its index could not be loaded (a failed load is
-  retried after a minute; a head over 4 million occurrences, counted across its units, is
-  refused by the worker), or no unit that
-  indexed successfully covers this file;
+  retried after a minute), or no unit that indexed successfully covers this file;
 - `timeout`: the deadline passed (authorization has its own 3 s budget before it). No partial result is returned. A load that outlives the
   request continues, so the next query usually finds the head loaded;
 - `not_found`: no occurrence at that position, or no file of that path in the index;
@@ -134,9 +132,12 @@ For each request the worker:
    limit (4 GiB), with Node and the JVM given half of it (`CODE_INTEL_MEMORY_MB`, 2048).
    rust-analyzer and scip-go have no heap flag: one that outgrows the limit gets the container
    killed, and on restart the worker marks that head failed instead of running it again. It
-   also removes job directories a killed worker left in scratch. A head's indexes over
-   160 MiB, or 4 million occurrences, together are refused unit by unit; the api container
-   never loads more for one head. Indexer output goes to the
+   also removes job directories a killed worker left in scratch. Each Go module may hold
+   160 MiB and 4 million occurrences of index, and the head's other units share one such
+   budget; past it, units are refused one by one. A head's indexes are at most 512 MiB together
+   (old heads are never deleted: see Known gaps).
+   The api container never loads more than one budget at once (see Large heads). Indexer
+   output goes to the
    worker's log only: a status shows callers the exit status, never the indexer's messages.
 4. Checks each index decodes and has documents, then publishes it under
    `indexes/<repo>/<sha>/<toolset>/`, where the toolset id hashes every indexer's name and
@@ -241,7 +242,12 @@ split a name into extra javac arguments in the `@argfile`).
 - **A stray `.js` file** anywhere outside the skipped directories adds a whole-repository
   TypeScript unit (`--infer-tsconfig`), which can spend its 900 s limit on minified bundles.
 - **Memory under churn.** An evicted head stays in memory while a query that already holds it
-  finishes (up to the 2 s deadline), on top of `MaxLoaded` heads and one load.
+  finishes (up to the 2 s deadline), on top of the heads kept and one load.
+- **References to the standard library** in a head loaded module by module search only the
+  module asked about: the others are listed in `incomplete` (see Large heads).
+- **A cold search across many modules** loads them one at a time and queues only the load in
+  progress: when they take longer than the 2 s deadline together, the first queries answer
+  `timeout`, each leaving one more module loaded, before one answers.
 - **Rust.** Only the outermost Cargo.toml of a tree is indexed, so crates below a root crate that
   are not workspace members (`fuzz/`, `benches/`) are not.
 
@@ -327,6 +333,66 @@ it; the token check still applies. With the opt-in admission policies applied
 token mounted in the reviewer's pod into the variable instead, again before each use: the
 kubelet replaces it before it expires, it is good for at most an hour and no longer than that pod
 (`TOKEN=$(kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token)`).
+
+## Large heads and memory
+
+A head whose indexes together are over 160 MiB or 4 million occurrences is loaded module by
+module: each Go module on its own, and the head's other units (Python, TypeScript, Java, Rust)
+together. A head under that is loaded whole, as before. With a head loaded module by module:
+
+- a query by position loads the module that holds the file (the deepest `go.mod` above it);
+- `definition` of a symbol another module defines loads that module too: scip-go names the
+  repository's own modules with the commit as their version, so a symbol reads the same in
+  every module. When the two would not fit half the cache together (the same rule as a
+  `references` search, below), or half of `CODE_INTEL_MAX_LOADED` is under 2 and the defining
+  module is not loaded already, the asking module answers and the defining one is listed in
+  `incomplete`: loading it would evict the asking module, and
+  every retry would load both again;
+- `references` searches the defining module and every module whose `go.mod` requires it, and
+  merges their answers in path order. The worker records each module's path and the modules
+  its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
+  512 bytes; past that, or for a require that does not decode, a module is taken to require
+  anything; a module path over 512 bytes, or one that does not decode, is treated as
+  unknown, so the module may define anything and is always searched). References to a symbol of a
+  module no `go.mod` names (the standard library) search the asking module only, and list the
+  other modules in `incomplete`. Its definition asked by position comes from the asking module
+  alone: no module of the head defines it, unless one whose `go.mod` could not be read does,
+  and those are listed;
+- a `references` search searches the asking module, then the defining one, then the others,
+  while together they fit half the cache by their estimated heap and by its entries
+  (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
+  head's other queries (a module loaded before counts at its measured estimate, one never
+  loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
+  A module already loaded is always searched, as using it loads and evicts nothing; its heap
+  and its entry still count toward what a later load must fit beside.
+  The first that would not fit ends the search, and the rest are listed in
+  `incomplete`: otherwise each retry would evict what the last one loaded, and time out;
+- a query by symbol starts from the module that defines it, or else one that requires it (a
+  `definition` lists the others that do in `incomplete`; `references` searches them too), or else (the standard library) the first module, with
+  the others in `incomplete`.
+
+On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
+references falls inside that search set, and 80 sampled `definition` and `references`
+answers were the same as from the whole head loaded at once. A cold query that loaded two
+modules took 0.6 s; warm queries under 1 ms.
+
+The api container keeps loaded heads (or modules) by their estimated heap, least recently used
+first out, up to `CODE_INTEL_MAX_RESIDENT_MB` (1024) and `CODE_INTEL_MAX_LOADED` (128, above the 64 Go modules a head may have) entries,
+and logs each load with its size. Measured with `code-intel query` (its first line reports the
+estimate, `resident_bytes`, and the measured `live_heap_bytes`):
+
+| Index | File | Kept after loading | Peak while loading | Load time |
+|---|---|---|---|---|
+| assay `tools/desk` (3,096 Go files) | 147 MB | 185 MiB (estimate 181 MiB) | 428 MiB | 0.6 s |
+| assay `statusgen` | 55 MB | 69 MiB (estimate 74 MiB) | 167 MiB | 0.2 s |
+| assay `deskd` | 11 MB | 12 MiB | | 0.03 s |
+
+A loaded head keeps about 1.3 times its index and a load peaks at about 3 times it. So 1024 MiB
+of kept heads, one load at the 160 MiB limit (about 500 MiB) and the evicted heads that
+running queries still hold (up to the 2 s deadline) fit under the api container's
+`GOMEMLIMIT` (2400MiB of its 3Gi limit).
+`TestResidentTracksTheLiveHeap` keeps the estimate within 15% below and 30% above the measured
+heap.
 
 ## Build and test
 
