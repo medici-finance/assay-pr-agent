@@ -981,7 +981,7 @@ func TestAPendingHeadIsRestoredWithEvictionOff(t *testing.T) {
 	}
 }
 
-func TestAFailedDeletionDoesNotPauseTheSizeRule(t *testing.T) {
+func TestAFailedDeletionPausesTheSizeRuleForThatPassOnly(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permissions do not bind root")
 	}
@@ -1007,16 +1007,16 @@ func TestAFailedDeletionDoesNotPauseTheSizeRule(t *testing.T) {
 	policy.MaxAge = 0
 	// b and c are over the budget on their own once a is gone, whatever a's 10 bytes left behind.
 	policy.MaxBytes = sc + 1
+	// The failed deletion's cause may hold for every head: the rule takes no other head in this pass.
 	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
-	if exists(b) || !exists(c) || len(evicted) != 1 || err == nil {
-		t.Fatalf("a failed deletion paused the size rule (b=%v c=%v evicted=%v err=%v)", exists(b), exists(c), evicted, err)
+	if !exists(b) || !exists(c) || len(evicted) != 0 || !errors.Is(err, errDeleteFailed) {
+		t.Fatalf("the size rule went on after a failed deletion (b=%v c=%v evicted=%v err=%v)", exists(b), exists(c), evicted, err)
 	}
 	// The remnant is still in the trash at the start of the next pass: it does not pause the rule
-	// either, while the live heads alone are over the budget.
-	d := head(t, store, sha4, StateReady, 400, now.Add(-2*24*time.Hour))
+	// while the live heads alone are over the budget.
 	evicted, err = store.Evict(context.Background(), policy, evictRepos(), noTips, now)
-	if exists(c) || !exists(d) || len(evicted) != 1 {
-		t.Fatalf("trash left by an earlier pass paused the size rule (c=%v d=%v evicted=%v err=%v)", exists(c), exists(d), evicted, err)
+	if exists(b) || !exists(c) || len(evicted) != 1 {
+		t.Fatalf("trash left by an earlier pass paused the size rule (b=%v c=%v evicted=%v err=%v)", exists(b), exists(c), evicted, err)
 	}
 	if left := trashLeft(store); len(left) == 0 {
 		t.Fatal("the remnant was not left in the trash")
@@ -1347,6 +1347,31 @@ func TestAQueryRefreshesTheUseMarkWholeOrByModule(t *testing.T) {
 	}
 }
 
+// Trash found at the start of a pass does not pause the size rule while the live heads alone are
+// over the budget.
+func TestTrashFromAnEarlierPassDoesNotPauseTheSizeRule(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	stuck := filepath.Join(store.root, "indexes", deletePrefix+"x", "locked")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "f"), make([]byte, 10), 0o640)
+	os.Chmod(stuck, 0o500)
+	t.Cleanup(func() { os.Chmod(stuck, 0o750) })
+	older := head(t, store, sha1, StateReady, 100, now.Add(-3*time.Hour))
+	newer := head(t, store, sha2, StateReady, 100, now.Add(-2*time.Hour))
+	sn, _ := treeSize(context.Background(), newer)
+	policy := testPolicy
+	policy.MaxBytes = sn + 1
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if exists(older) || !exists(newer) || len(evicted) != 1 {
+		t.Fatalf("a remnant in the trash paused the size rule (older=%v newer=%v evicted=%v err=%v)",
+			exists(older), exists(newer), evicted, err)
+	}
+}
+
 // Trash found at the start of a pass takes no head while the live heads fit, and the pass still says
 // it is over budget and why.
 func TestTrashOverTheBudgetIsReported(t *testing.T) {
@@ -1411,6 +1436,9 @@ func TestALinkInTheTrashIsNeverPutBack(t *testing.T) {
 		{"earlier version's head", func(store *Store) string {
 			return filepath.Join(store.root, "evicting", "pending-x", "head")
 		}},
+		{"earlier version's head, no status", func(store *Store) string {
+			return filepath.Join(store.root, "evicting", "pending-x", "head")
+		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			store := testStore(t)
@@ -1424,6 +1452,9 @@ func TestALinkInTheTrashIsNeverPutBack(t *testing.T) {
 				}
 			} else if err := os.Rename(dir, outside); err != nil {
 				t.Fatal(err)
+			}
+			if strings.HasSuffix(tc.name, "no status") {
+				os.Remove(filepath.Join(outside, "status.json")) // reported as a link, not read through it
 			}
 			link := tc.link(store)
 			os.MkdirAll(filepath.Dir(link), 0o750)

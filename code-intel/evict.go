@@ -340,6 +340,9 @@ var errOverBudget = errors.New("the index tree is over its budget; every head le
 // not read.
 var errRuleWaits = errors.New("the index tree is over its budget, and the size rule waits for what the pass could not read")
 
+// errDeleteFailed reports a pass over budget whose size rule stopped after a deletion failed.
+var errDeleteFailed = errors.New("the index tree is over its budget, and the size rule stopped for this pass after a deletion failed")
+
 // errTrashHolds reports a pass whose live heads fit the budget but whose trash, which it could not
 // delete, takes the volume over it. No head is taken for those bytes.
 var errTrashHolds = errors.New("the index tree is over its budget because of trash the pass could not delete")
@@ -379,6 +382,10 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// rule weighs live bytes against the budget alone. Trash only shows in what the pass reports, so
 	// a remnant cannot pause the rule while the live heads are over the budget on their own.
 	var live, trash int64
+	// A deletion that fails in this pass stops the size rule for the rest of it: its cause may hold
+	// for every head, and the rule must not take one served head after another out of the tree
+	// while freeing nothing. What it left is trash to the next pass, which does not wait for it.
+	failedDelete := false
 	// A directory the scan cannot list hides bytes it cannot count: the size rule waits for it, as it
 	// does for unreadable refs.
 	hidden := false
@@ -449,10 +456,13 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		if strings.HasPrefix(e.Name(), "pending-") {
 			moved := filepath.Join(entry, "head")
 			var dst string
+			// Neither the entry nor its head is read through a link: only a real directory is a head.
 			if info, lerr := os.Lstat(entry); lerr == nil && !info.IsDir() {
-				err = errNotAHead // its head would be read and moved through a link
-			} else if _, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
+				err = errNotAHead
+			} else if info, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
 				err = os.RemoveAll(entry) // stopped before the head moved in, or after it went back
+			} else if lerr == nil && !info.IsDir() {
+				err = errNotAHead
 			} else if dst, err = s.statusPlace(moved); err == nil {
 				if err = s.restore(moved, dst); err == nil {
 					err = os.Remove(entry)
@@ -680,6 +690,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			live -= h.size
 			trash += min(left, h.size)
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+			failedDelete = true
 			return
 		}
 		os.Remove(filepath.Dir(h.dir))               // the commit's directory, once empty
@@ -709,7 +720,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	if sizeRule {
 		sort.SliceStable(heads, func(i, j int) bool { return heads[i].lastUse.Before(heads[j].lastUse) })
 		for _, h := range heads {
-			if live <= p.MaxBytes || ctx.Err() != nil {
+			if live <= p.MaxBytes || failedDelete || ctx.Err() != nil {
 				break
 			}
 			if !h.kept {
@@ -722,7 +733,10 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	if total := live + trash; p.MaxBytes > 0 && total > p.MaxBytes && ctx.Err() == nil {
 		why := errTrashHolds
 		switch {
-		case live > p.MaxBytes && !sizeRule:
+		case live > p.MaxBytes && failedDelete:
+			why = errDeleteFailed
+		case live > p.MaxBytes && !sizeRule, hidden:
+			// A directory it cannot list may hide live bytes, so trash may not be the only cause.
 			why = errRuleWaits
 		case live > p.MaxBytes:
 			why = errOverBudget
