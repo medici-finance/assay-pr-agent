@@ -21,8 +21,10 @@ type APIConfig struct {
 	LoadTimeout  time.Duration // one load, which outlives the request that started it
 	MaxResults   int
 	MaxQueue     int
-	MaxLoaded    int   // heads kept decoded in memory
-	MaxLoadBytes int64 // total .scip bytes of one head that may be loaded
+	MaxLoaded    int   // heads (or modules of a head loaded module by module) kept decoded in memory
+	MaxLoadBytes int64 // total .scip bytes loaded at once: a whole head, or one module
+	// MaxResident bounds the estimated heap (Head.Resident) of the heads kept decoded; 0: no bound.
+	MaxResident int64
 }
 
 // maxAttempts is how many times a head is indexed before a failure stands.
@@ -35,14 +37,20 @@ const authTimeout = 3 * time.Second
 const failedRetry = 10 * time.Minute
 
 var DefaultAPIConfig = APIConfig{QueryTimeout: 2 * time.Second, LoadTimeout: 60 * time.Second, MaxResults: 100,
-	MaxQueue: 64, MaxLoaded: 2, MaxLoadBytes: MaxIndexBytes}
+	MaxQueue: 64, MaxLoaded: 32, MaxLoadBytes: MaxIndexBytes, MaxResident: DefaultMaxResident}
 
-// MaxIndexBytes bounds the .scip bytes of one head: the worker refuses a larger index and the
-// API never loads more. Loading takes about 3 times the file size at its peak (a 147 MB Go
-// index: 446 MB resident, 0.5 s, with symbol strings shared), so MaxLoaded (2) heads plus one load at this bound (about
-// 550 MB each) fit under
-// the api container's GOMEMLIMIT (2400MiB of a 3Gi limit); typical heads are a few MB.
+// MaxIndexBytes bounds the .scip bytes the API loads at once: a whole head, or, for a head over
+// it, one Go module or the head's other units together (modules.go). The worker refuses a
+// larger index. See DefaultMaxResident for what a load costs.
 const MaxIndexBytes = 160 << 20
+
+// DefaultMaxResident bounds the estimated heap of the heads kept loaded. Measured on assay's
+// largest Go module (tools/desk, 147 MB of index): loaded, it keeps 185 MiB (1.3 times its
+// file); loading it peaks at 428 MiB resident (2.9 times), the file, the decoded index and the
+// tables being built at once. So the heads kept (1536 MiB), one load at MaxIndexBytes (about
+// 500 MiB) and an evicted head a running query still holds (about 210 MiB) stay under the api
+// container's GOMEMLIMIT (2400MiB of a 3Gi limit). See code-intel/README.md, Memory.
+const DefaultMaxResident = 1536 << 20
 
 type API struct {
 	cfg      APIConfig
@@ -259,29 +267,30 @@ func (a *API) query(kind string) http.HandlerFunc {
 }
 
 func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int) Result {
-	head, st, status, err := a.head(ctx, q.Repo, q.SHA)
-	if status != "" {
-		return Result{Status: status}
+	st, err := a.store.Status(q.Repo, q.SHA)
+	if err != nil || st.State != StateReady {
+		return Result{Status: StatusNotIndexed}
+	}
+	dir := a.store.HeadDir(q.Repo, q.SHA)
+	var res Result
+	var head *Head
+	var unsearched []string
+	if a.byModule(st) {
+		res, head, unsearched, err = a.answerByModule(ctx, dir, st, kind, q.Position, limit)
+	} else if head, err = a.group(ctx, dir, st, ""); err == nil {
+		res, err = ask(ctx, head, kind, q.Position, limit)
 	}
 	if err != nil {
-		if errors.Is(err, context.DeadlineExceeded) {
+		// A deadline while loading or querying: a partial answer is never returned.
+		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return Result{Status: StatusTimeout}
 		}
 		a.logf("loading %s@%s: %v", q.Repo, q.SHA, err)
 		return Result{Status: StatusNotIndexed}
 	}
-	var res Result
-	switch kind {
-	case "definition":
-		res, err = head.Definition(ctx, q.Position, limit)
-	case "references":
-		res, err = head.References(ctx, q.Position, limit)
-	default:
-		res, err = head.Enclosing(ctx, q.Position)
-	}
-	if err != nil {
-		// Only the deadline stops a query part way; a partial answer is never returned.
-		return Result{Status: StatusTimeout}
+	if head == nil {
+		// No module of a head loaded by module holds the file or names the symbol's module.
+		return Result{Status: res.Status, Incomplete: failedUnits(st)}
 	}
 	if res.Status == StatusNotFound && q.Path != "" && (unindexed(st, q.Path) ||
 		!head.HasPath(q.Path) && languageOf[path.Ext(q.Path)] != "") {
@@ -291,10 +300,10 @@ func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int
 		// answer goes on through the shared checks below, so it names the failed units.
 		res = Result{Status: StatusNotIndexed}
 	}
-	// Some units failed: references (or a symbol's definition) there are missing, so the
-	// answer says which, rather than passing for complete. All from the status the load used:
-	// no further reads, and past the deadline the answer is timeout.
-	res.Incomplete = failedUnits(st)
+	// Some units failed, or were not searched: references (or a symbol's definition) there are
+	// missing, so the answer says which, rather than passing for complete. All from the status
+	// the load used: no further reads, and past the deadline the answer is timeout.
+	res.Incomplete = append(failedUnits(st), unsearched...)
 	if ctx.Err() != nil {
 		return Result{Status: StatusTimeout}
 	}
@@ -344,20 +353,27 @@ func unindexed(st Status, file string) bool {
 // failedLoad is how long a head whose load failed answers not_indexed before it is tried again.
 const failedLoad = time.Minute
 
-// head returns the decoded indexes of a ready head, loading them once. A load that outlives
-// the request goes on in the background, so the next query finds it. Loads run one at a time,
-// a head still loading is never evicted, and no load starts while MaxLoaded+1 entries are held.
+// head returns the decoded indexes of a ready head, loaded whole.
 func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string, error) {
 	st, err := a.store.Status(repo, sha)
 	if err != nil || st.State != StateReady {
 		return nil, st, StatusNotIndexed, nil
 	}
-	dir := a.store.HeadDir(repo, sha)
-	key := dir + "\x00" + st.Updated.String()
+	h, err := a.group(ctx, a.store.HeadDir(repo, sha), st, "")
+	return h, st, "", err
+}
+
+// group returns the decoded indexes of one load group of a ready head, loading them once: ""
+// for the whole head, or a group of a head loaded module by module (groupStatus). A load that
+// outlives the request goes on in the background, so the next query finds it. Loads run one
+// at a time, a group still loading is never evicted, and no load starts while maxPending are
+// waiting or running.
+func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Head, error) {
+	key := dir + "\x00" + st.Updated.String() + "\x00" + id
 	a.mu.Lock()
 	if f, failed := a.failures[key]; failed && time.Since(f.at) < f.ttl {
 		a.mu.Unlock()
-		return nil, st, "", f.err
+		return nil, f.err
 	}
 	l, ok := a.loaded[key]
 	if !ok {
@@ -365,7 +381,7 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string
 		// finishes. Waiting entries hold no memory and evict nothing.
 		if a.pending() >= maxPending {
 			a.mu.Unlock()
-			return nil, st, "", context.DeadlineExceeded
+			return nil, context.DeadlineExceeded
 		}
 		l = &loading{done: make(chan struct{})}
 		a.loaded[key] = l
@@ -375,7 +391,12 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string
 			defer func() { <-a.slots }()
 			lctx, cancel := context.WithTimeout(context.Background(), a.cfg.LoadTimeout)
 			defer cancel()
-			head, err := a.loader(lctx, dir, st)
+			start := time.Now()
+			head, err := a.loader(lctx, dir, groupStatus(st, id))
+			if err == nil {
+				a.logf("loaded %s@%s %s: %d MiB of index, about %d MiB resident, in %.1fs", st.Repo, short(st.SHA),
+					groupName(id), head.bytes>>20, head.Resident()>>20, time.Since(start).Seconds())
+			}
 			a.mu.Lock()
 			l.head, l.err, l.finished = head, err, time.Now()
 			close(l.done)
@@ -405,9 +426,9 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string
 	a.mu.Unlock()
 	select {
 	case <-l.done:
-		return l.head, st, "", l.err
+		return l.head, l.err
 	case <-ctx.Done():
-		return nil, st, "", ctx.Err()
+		return nil, ctx.Err()
 	}
 }
 
@@ -427,18 +448,43 @@ func (a *API) pending() int {
 	return n
 }
 
-// evict drops the least recently used loaded heads beyond MaxLoaded, so memory holds at most
-// MaxLoaded heads plus the one load running. Called with mu held.
+// evict drops the least recently used loaded heads beyond MaxLoaded, or beyond MaxResident
+// bytes together, so memory holds at most that plus the one load running. The most recently
+// used stays even alone over the budget: the query that loaded it is about to use it, and
+// dropping it would only load it again for the next. Called with mu held.
 func (a *API) evict() {
-	finished := len(a.order) - a.pending()
-	for i := 0; finished > a.cfg.MaxLoaded && i < len(a.order); {
-		select {
-		case <-a.loaded[a.order[i]].done:
-			a.drop(a.order[i])
-			finished--
-		default:
-			i++
+	finished, resident := 0, int64(0)
+	for _, k := range a.order {
+		if l := a.loaded[k]; done(l) {
+			finished++
+			if l.head != nil {
+				resident += l.head.Resident()
+			}
 		}
+	}
+	over := func() bool {
+		return finished > a.cfg.MaxLoaded || a.cfg.MaxResident > 0 && resident > a.cfg.MaxResident
+	}
+	for i := 0; over() && i < len(a.order)-1; {
+		l := a.loaded[a.order[i]]
+		if !done(l) {
+			i++
+			continue
+		}
+		if l.head != nil {
+			resident -= l.head.Resident()
+		}
+		a.drop(a.order[i])
+		finished--
+	}
+}
+
+func done(l *loading) bool {
+	select {
+	case <-l.done:
+		return true
+	default:
+		return false
 	}
 }
 

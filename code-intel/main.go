@@ -104,7 +104,8 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 	}
 	return &Worker{
 		store: store, repos: repos, tools: toolsFromEnv(),
-		limits:   Limits{Timeout: timeout, MemoryMB: mem, MaxOutput: MaxIndexBytes, MaxJavaFiles: javaFiles},
+		limits: Limits{Timeout: timeout, MemoryMB: mem, MaxOutput: MaxIndexBytes, MaxHead: MaxHeadBytes,
+			MaxJavaFiles: javaFiles},
 		snapshot: DefaultSnapshotLimits,
 		scratch:  absolute(env("CODE_INTEL_SCRATCH", "/scratch")),
 		total:    total,
@@ -166,6 +167,11 @@ func serve() error {
 	if cfg.MaxLoaded, err = envInt("CODE_INTEL_MAX_LOADED", cfg.MaxLoaded); err != nil {
 		return err
 	}
+	resident, err := envInt("CODE_INTEL_MAX_RESIDENT_MB", int(cfg.MaxResident>>20))
+	if err != nil {
+		return err
+	}
+	cfg.MaxResident = int64(resident) << 20
 	auth := &KubeAuthorizer{API: kube, Audience: audience, Namespace: namespace,
 		Allow: 30 * time.Second, Deny: 5 * time.Second, MaxCached: 1024}
 	api := NewAPI(cfg, store, repos, auth)
@@ -303,14 +309,23 @@ func queryLocal(args []string) error {
 		}
 	}
 	out := json.NewEncoder(os.Stdout)
-	start := time.Now()
-	head, _, status, err := api.head(context.Background(), *name, *sha)
-	load := map[string]any{"load_ms": float64(time.Since(start).Microseconds()) / 1000, "status": status}
-	if head != nil {
-		load["documents"], load["declared_external"] = len(head.docs), len(head.external)
-	}
-	if err != nil {
-		load["error"] = err.Error()
+	load := map[string]any{}
+	if st, err := store.Status(*name, *sha); err == nil && api.byModule(st) {
+		// Too large to load whole: each query loads the modules it needs, as the service does.
+		load["status"], load["by_module"] = "", true
+	} else {
+		// The heap the loaded head keeps, measured, beside the estimate the service budgets by.
+		before := liveHeapBytes()
+		start := time.Now()
+		head, _, status, err := api.head(context.Background(), *name, *sha)
+		load["load_ms"], load["status"] = float64(time.Since(start).Microseconds())/1000, status
+		if head != nil {
+			load["documents"], load["declared_external"] = len(head.docs), len(head.external)
+			load["resident_bytes"], load["live_heap_bytes"] = head.Resident(), liveHeapBytes()-before
+		}
+		if err != nil {
+			load["error"] = err.Error()
+		}
 	}
 	out.Encode(load)
 	in := bufio.NewScanner(os.Stdin)

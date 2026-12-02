@@ -1,0 +1,207 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+const (
+	symA   = "scip-go gomod example.com/a " + sha1 + " `example.com/a`/F()."
+	symB   = "scip-go gomod example.com/b " + sha1 + " `example.com/b`/main()."
+	symStd = "scip-go gomod github.com/golang/go/src go1.22 `fmt`/Println()."
+)
+
+// modularHead writes a ready head of two Go modules, a and b (b requires a and calls a.F), and
+// a Python unit, whose sizes together are over the API's load limit and each under it. It
+// returns the load groups the loader was asked for, in order.
+func modularHead(t *testing.T, api *API, store *Store) func() []string {
+	t.Helper()
+	dir := store.HeadDir(repoName, sha1)
+	os.MkdirAll(dir, 0o750)
+	files := map[string][]byte{
+		// a/f.go defines F (lines 0-2) and calls fmt.Println in it; a/g.go calls F.
+		"go-a.scip": encodeIndex("file:///src/a",
+			fixtureDoc{"f.go", []fixtureOcc{
+				{rng: []int32{0, 5, 6}, symbol: symA, roles: RoleDefinition, enclosing: []int32{0, 0, 2, 1}, typed: true},
+				{rng: []int32{1, 5, 12}, symbol: symStd, typed: true}}},
+			fixtureDoc{"g.go", []fixtureOcc{{rng: []int32{3, 1, 2}, symbol: symA, typed: true}}}),
+		// b/main.go defines main (lines 0-4), calls a.F on line 2 and fmt.Println on line 3.
+		"go-b.scip": encodeIndex("file:///src/b",
+			fixtureDoc{"main.go", []fixtureOcc{
+				{rng: []int32{0, 5, 9}, symbol: symB, roles: RoleDefinition, enclosing: []int32{0, 0, 4, 1}, typed: true},
+				{rng: []int32{2, 3, 4}, symbol: symA, typed: true},
+				{rng: []int32{3, 5, 12}, symbol: symStd, typed: true}}}),
+		"python.scip": demoIndex(true),
+	}
+	size := map[string]int64{}
+	for name, b := range files {
+		if err := os.WriteFile(filepath.Join(dir, name), b, 0o640); err != nil {
+			t.Fatal(err)
+		}
+		size[name] = int64(len(b))
+		// Each unit fits the load limit; together they do not.
+		api.cfg.MaxLoadBytes = max(api.cfg.MaxLoadBytes, int64(len(b)))
+	}
+	err := store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now(),
+		Indexers: []IndexerRun{
+			{Language: "python", State: "ok", File: "python.scip", Bytes: size["python.scip"], Occurrences: 7},
+			{Language: "go:a", State: "ok", File: "go-a.scip", Prefix: "a", Bytes: size["go-a.scip"], Occurrences: 3,
+				Module: "example.com/a"},
+			{Language: "go:b", State: "ok", File: "go-b.scip", Prefix: "b", Bytes: size["go-b.scip"], Occurrences: 3,
+				Module: "example.com/b", Requires: []string{"example.com/a", "gopkg.in/yaml.v3"}},
+		}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mu sync.Mutex
+	var groups []string
+	api.loader = func(ctx context.Context, dir string, st Status) (*Head, error) {
+		var names []string
+		for _, run := range st.Indexers {
+			names = append(names, run.Language)
+		}
+		mu.Lock()
+		groups = append(groups, strings.Join(names, "+"))
+		mu.Unlock()
+		return api.load(ctx, dir, st)
+	}
+	return func() []string {
+		mu.Lock()
+		defer mu.Unlock()
+		return slices.Clone(groups)
+	}
+}
+
+func query(t *testing.T, api *API, kind, body string) map[string]any {
+	t.Helper()
+	w, out := call(t, api.Handler(), "POST", "/v1/"+kind, "good", `{"repo":"`+repoName+`","sha":"`+sha1+`",`+body+`}`)
+	if w.Code != 200 {
+		t.Fatalf("%d %v", w.Code, out)
+	}
+	return out
+}
+
+// paths lists an answer's results as path:line.
+func paths(out map[string]any) []string {
+	var got []string
+	results, _ := out["results"].([]any)
+	for _, r := range results {
+		loc := r.(map[string]any)
+		got = append(got, fmt.Sprintf("%s:%d", loc["path"], int(loc["line"].(float64))))
+	}
+	return got
+}
+
+func jsonString(v any) string {
+	b, _ := json.Marshal(v)
+	return string(b)
+}
+
+func TestAHeadOverTheLoadLimitLoadsItsModulesOnDemand(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+
+	// A position in b: only b is loaded, then a for the definition b calls.
+	out := query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
+	if out["status"] != StatusOK || out["symbol"] != symA || strings.Join(paths(out), ",") != "a/f.go:1" {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b go:a" {
+		t.Fatalf("loads %v", got)
+	}
+
+	// F's callers in both modules, in path order: a requires nothing, b requires a.
+	out = query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if enc := out["results"].([]any)[1].(map[string]any)["enclosing"].(map[string]any); enc["symbol"] != symB {
+		t.Fatalf("caller %v", enc)
+	}
+
+	// The standard library: no go.mod names it, so only the asking module is searched, and the
+	// others are named as not searched.
+	out = query(t, api, "references", `"path":"b/main.go","line":4,"column":6`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "b/main.go:4" ||
+		jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("%v", out)
+	}
+
+	// By symbol: the defining module answers.
+	out = query(t, api, "definition", `"symbol":"`+symA+`"`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:1" {
+		t.Fatalf("%v", out)
+	}
+
+	// Another language: the head's other units, together.
+	out = query(t, api, "definition", `"path":"pkg/app.py","line":5,"column":9`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "pkg/util.py:1" {
+		t.Fatalf("%v", out)
+	}
+	// A Go file no module holds.
+	if out = query(t, api, "enclosing", `"path":"c/x.go","line":1`); out["status"] != StatusNotIndexed {
+		t.Fatalf("%v", out)
+	}
+	// Each group was loaded once, and the whole head never.
+	if got := groups(); strings.Join(got, " ") != "go:b go:a python" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestAHeadThatFitsIsStillLoadedWhole(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	api.cfg.MaxLoadBytes = 1 << 20
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "python+go:a+go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestLoadedHeadsAreBoundedByTheirResidentBytes(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	loads := 0
+	api.loader = func(ctx context.Context, dir string, st Status) (*Head, error) {
+		loads++
+		return demoHead(t), nil
+	}
+	// Room for one demo head's estimate and a half: the count bound is far away.
+	api.cfg.MaxLoaded = 32
+	api.cfg.MaxResident = demoHead(t).Resident() * 3 / 2
+	ready(t, store)
+	other := strings.Repeat("c", 40)
+	os.MkdirAll(store.HeadDir(repoName, other), 0o750)
+	store.WriteStatus(Status{Repo: repoName, SHA: other, State: StateReady})
+	for _, s := range []string{sha1, sha1, other, other, sha1} {
+		if _, _, status, err := api.head(context.Background(), repoName, s); status != "" || err != nil {
+			t.Fatal(status, err)
+		}
+	}
+	if loads != 3 {
+		t.Fatalf("loads %d, want 3", loads)
+	}
+	// A head over the budget on its own is kept while it is the one in use. (Under mu: the last
+	// load's eviction may still be running.)
+	api.mu.Lock()
+	api.cfg.MaxResident = 1
+	api.mu.Unlock()
+	for i := 0; i < 3; i++ {
+		api.head(context.Background(), repoName, other)
+	}
+	if loads != 4 {
+		t.Fatalf("loads %d, want 4", loads)
+	}
+}
