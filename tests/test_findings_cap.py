@@ -472,6 +472,47 @@ class MoreFindingsTests(unittest.TestCase):
                         before_post=before_post)
         self.assertEqual(sent, [])
 
+    def test_a_finding_past_the_cap_that_reads_like_a_capped_one_is_still_posted(self):
+        report = self.report(6, 40, message="m" * 900)
+        # The same title and message as a capped finding, at another end line: a separate finding, the same row.
+        report["findings"][-1].update(line=1, end_line=3, title="Finding 1")
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
+        self.assertEqual("".join(sent).count("` Finding 1 `"), 2)
+        self.assertIn(" to 40 of the 40 past", sent[-1])
+
+    def test_a_security_review_screens_and_continues_its_findings_past_the_cap(self):
+        rows = [{"path": "app.py", "line": n, "end_line": n, "severity": "high", "rule": "Rule",
+                 "title": f"Finding {n}", "message": "Introduced here.", "uncertain": "none"} for n in range(1, 41)]
+        rows[20]["message"] = "It hard-codes ghp_token123."
+        findings = [*rows[:8], *(dict(row, beyond_cap=True) for row in rows[8:])]
+        report = {"provider": "cursor", "state": "reviewed", "head": self.head, "findings": findings,
+                  "dropped": [], "omitted": [], "security": {"answered": True}}
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if "ghp_" in publication["Body"]:
+                raise source.ReviewError("refused: credential")
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
+            first = list(sent)
+            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
+        self.assertEqual(sent, first)
+        joined = "".join(sent)
+        self.assertNotIn("ghp_", joined)
+        self.assertIn("1 more finding past the cap left out", joined)
+        for n in range(1, 41):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 0 if n == 21 else 1, n)
+
     def test_a_refused_finding_past_the_cap_never_stops_the_follow_ups(self):
         report = self.report(6, 40, message="m" * 900)
         report["findings"][30]["message"] = "ghp_token123 " + "m" * 900

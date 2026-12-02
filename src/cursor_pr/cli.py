@@ -1454,7 +1454,16 @@ def post_follow_ups(project, number, head, state, heading, published, rows, cap,
     receipt suppresses a repeat. The summary is already public, so a follow-up that fails stops the rest and is
     recorded in the report, never turning the summary's publication into a failure. An automatic review
     rechecks its eligibility before each one, as it does before every other write derived from the summary."""
-    left = [row for row in rows if f"\n{row}\n" not in published]
+    # Only the published "More findings" section counts, row by row: a capped row elsewhere in the summary
+    # can read the same as a finding past the cap.
+    start = published.find(f"<details><summary>{more_findings.TITLE}")
+    section = Counter(published[start:published.find("</details>", start)].split("\n")) if start >= 0 else Counter()
+    left = []
+    for row in rows:
+        if section[row] > 0:
+            section[row] -= 1
+        else:
+            left.append(row)
     shown = len(rows) - len(left)
     bodies = more_findings.follow_ups(heading, left, first=shown + 1, total=len(rows), cap=cap)
     posted = 0
