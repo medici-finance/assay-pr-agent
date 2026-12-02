@@ -383,8 +383,8 @@ func (f *Fetcher) dropClone(dir string) {
 // detach renames the clone at dir into the work directory, and returns its new path, or "" when
 // it could not.
 func (f *Fetcher) detach(dir string) string {
-	work := workDir(f.root)
-	if err := os.MkdirAll(work, 0o750); err != nil {
+	work := ownWorkDir(f.root)
+	if work == "" {
 		return ""
 	}
 	gone := filepath.Join(work, dropPrefix+strconv.FormatInt(time.Now().UnixNano(), 36))
@@ -417,6 +417,35 @@ const (
 
 func workDir(root string) string { return filepath.Join(root, workDirName) }
 
+// workMarker marks the work directory as the service's, as cloneMarker marks a clone.
+const workMarker = "code-intel-work"
+
+var workDirMu sync.Mutex
+
+// ownWorkDir returns the work directory, made with its marker if nothing of that name is there,
+// or "" when what is there is not the service's (no marker, not a plain directory) or cannot be
+// made: then nothing is made, renamed or swept through it.
+func ownWorkDir(root string) string {
+	workDirMu.Lock()
+	defer workDirMu.Unlock()
+	work := workDir(root)
+	if err := os.Mkdir(work, 0o750); err == nil {
+		if os.WriteFile(filepath.Join(work, workMarker), nil, 0o640) != nil {
+			return ""
+		}
+		return work
+	} else if !errors.Is(err, fs.ErrExist) {
+		return ""
+	}
+	if info, err := os.Lstat(work); err != nil || !info.IsDir() {
+		return ""
+	}
+	if info, err := os.Lstat(filepath.Join(work, workMarker)); err != nil || !info.Mode().IsRegular() {
+		return ""
+	}
+	return work
+}
+
 // marked reports whether the clone at dir carries the service's marker.
 func marked(dir string) bool {
 	info, err := os.Lstat(filepath.Join(dir, cloneMarker))
@@ -441,13 +470,16 @@ func cloneDirs(root string) []string {
 
 // sweep removes the entries of the work directory whose names start with prefix ("" for all).
 func sweep(root, prefix string) {
-	work := workDir(root)
+	work := ownWorkDir(root)
+	if work == "" {
+		return
+	}
 	entries, err := os.ReadDir(work)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), prefix) {
+		if strings.HasPrefix(e.Name(), prefix) && e.Name() != workMarker {
 			os.RemoveAll(filepath.Join(work, e.Name()))
 		}
 	}
@@ -631,10 +663,11 @@ func (f *Fetcher) initClone(ctx context.Context, dir string, sha256Objects bool)
 	if _, err := os.Stat(filepath.Join(dir, "objects")); err == nil {
 		return nil
 	}
-	if err := os.MkdirAll(workDir(f.root), 0o750); err != nil {
-		return err
+	work := ownWorkDir(f.root)
+	if work == "" {
+		return fmt.Errorf("%s on the clones volume was not made by this service: no clone is made through it", workDirName)
 	}
-	tmp, err := os.MkdirTemp(workDir(f.root), initPrefix)
+	tmp, err := os.MkdirTemp(work, initPrefix)
 	if err != nil {
 		return err
 	}
@@ -804,14 +837,29 @@ func clearLeftovers(dir string) {
 }
 
 // clearAllLeftovers empties the work directory (clones half made by an init that was killed, or
-// half removed) and runs clearLeftovers on every clone the service marked. For the start of the
-// fetch service, before any fetch runs. An unmarked clone of a configured repository is cleared
-// before its next fetch instead (ensureLocked).
-func clearAllLeftovers(root string) {
+// half removed) and runs clearLeftovers on every clone that is the service's: one it marked, or
+// a configured repository's, which it fetches into. For the start of the fetch service, before
+// any fetch runs. What it leaves alone that looks like its own is logged, for an operator to
+// remove by hand if it is no longer wanted: it may be what keeps the volume in its reserve.
+func (f *Fetcher) clearAllLeftovers() {
+	root := f.root
+	if _, err := os.Lstat(workDir(root)); err == nil && ownWorkDir(root) == "" {
+		f.logf("%s on the clones volume was not made by this service: left alone, and no clone can be made until it is removed", workDirName)
+	}
 	sweep(root, "")
+	owner := f.cloneOwners()
 	for _, dir := range cloneDirs(root) {
-		if marked(dir) {
+		if marked(dir) || owner[dir] != "" {
 			clearLeftovers(dir)
+		} else {
+			f.logf("left alone on the clones volume, not marked as this service's: %s", filepath.Base(dir))
+		}
+	}
+	if entries, err := os.ReadDir(root); err == nil {
+		for _, e := range entries {
+			if strings.HasPrefix(e.Name(), ".drop-") || strings.HasPrefix(e.Name(), ".init-") {
+				f.logf("left alone on the clones volume (an earlier version's leftover, or not this service's): %s", e.Name())
+			}
 		}
 	}
 }

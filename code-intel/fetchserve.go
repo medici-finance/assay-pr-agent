@@ -248,7 +248,7 @@ func serveFetch(ctx context.Context, addr string, s *FetchServer) error {
 	}
 	// Nothing is fetching yet: what a fetch service killed part way (out of memory, say) left in
 	// any clone goes now, not only when its own repository is next asked for.
-	clearAllLeftovers(s.f.root)
+	s.f.clearAllLeftovers()
 	srv := s.httpServer(addr)
 	// Stopping ends every request's context, so a running fetch is killed rather than waited for.
 	srv.BaseContext = func(net.Listener) context.Context { return ctx }

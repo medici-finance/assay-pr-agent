@@ -140,11 +140,13 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
   reserve, or leaves it there, other clones make room first. A name is no proof of ownership: each
   clone the service makes carries a `code-intel-clone` marker file, and its work in progress
-  (clones being made or removed) lives in the volume's `.code-intel/` directory, which is the
-  service's alone. Nothing else on the volume is removed or swept; a clone made before the marker
+  (clones being made or removed) lives in the volume's `.code-intel/` directory, which the service
+  makes with a marker of its own; one it did not make is left alone, and no clone is made until
+  it is removed. Nothing else on the volume is removed or swept; a clone made before the marker
   existed is removed only while its repository is configured, under the rules below, and one left
   by a repository since dropped stays until removed by hand, as do the `.drop-*` and `.init-*`
-  directories an earlier version left at the volume's top when a pod stopped mid-way. Marked clones of no repository
+  directories an earlier version left at the volume's top when a pod stopped mid-way. The service
+  logs each of these at start: one may be what keeps the volume in its reserve. Marked clones of no repository
   `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
   first, until the volume is out of the reserve. If it is still inside, one request takes at
   most one clone in use: the least recently used idle clone of another repository, or the
@@ -164,8 +166,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   scratch. A peer that stops sending its request, or stops
   reading the snapshot, loses its connection after 30 s, and the service serves at most four
   requests at once. The locks and partial packs a killed fetch
-  leaves are removed before the next fetch of that repository, and in every clone when the
-  service starts (after an out-of-memory kill, say). The worker waits at most three times the
+  leaves are removed before the next fetch of that repository, and when the service starts
+  (after an out-of-memory kill, say) in every clone that is its own: marked, or a configured
+  repository's. The worker waits at most three times the
   timeout plus two minutes (set the same timeout in both pods), within its per-commit deadline
   (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`). The fetch stops when the worker hangs up. The worker
   indexes one head at a time, so a slow fetch holds up the queue for that long.

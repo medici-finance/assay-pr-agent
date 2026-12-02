@@ -800,7 +800,7 @@ func TestAFullVolumeGivesUpRetiredClonesFirst(t *testing.T) {
 	retired := filepath.Join(f.root, strings.Repeat("ab", 16)+".git")
 	madeClone(t, retired)
 	// What an earlier removal could not finish goes too, not only at the next start.
-	dropped := filepath.Join(workDir(f.root), dropPrefix+strconv.FormatInt(time.Now().UnixNano(), 36))
+	dropped := filepath.Join(ownWorkDir(f.root), dropPrefix+strconv.FormatInt(time.Now().UnixNano(), 36))
 	os.MkdirAll(filepath.Join(dropped, "objects"), 0o750)
 	f.minFree = 1 << 20
 	f.free = fullWhile(retired, dropped)
@@ -850,7 +850,7 @@ func TestOnlyThisServicesLeftoversAreSwept(t *testing.T) {
 		os.MkdirAll(dir, 0o750)
 	}
 	ours := func() (string, string) {
-		drop := filepath.Join(workDir(f.root), dropPrefix+strconv.FormatInt(time.Now().UnixNano(), 36))
+		drop := filepath.Join(ownWorkDir(f.root), dropPrefix+strconv.FormatInt(time.Now().UnixNano(), 36))
 		os.MkdirAll(filepath.Join(drop, "objects"), 0o750)
 		init, err := os.MkdirTemp(workDir(f.root), initPrefix)
 		if err != nil {
@@ -859,7 +859,7 @@ func TestOnlyThisServicesLeftoversAreSwept(t *testing.T) {
 		return drop, init
 	}
 	drop, init := ours()
-	clearAllLeftovers(f.root)
+	f.clearAllLeftovers()
 	for _, dir := range []string{drop, init} {
 		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("%s was kept at the start: %v", dir, err)
@@ -1052,7 +1052,7 @@ func TestALookAlikeCloneTheServiceDidNotMakeStays(t *testing.T) {
 	for _, dir := range named {
 		os.MkdirAll(dir, 0o750)
 	}
-	clearAllLeftovers(f.root)
+	f.clearAllLeftovers()
 	f.minFree = 1 << 20
 	f.free = fullWhile(lookAlike)
 	f.Ensure(context.Background(), repo, mainSHA)
@@ -1089,6 +1089,45 @@ func TestAReclaimReadsTheVolumeAgainAsItTakes(t *testing.T) {
 	f.Ensure(context.Background(), a, prSHA)
 	if _, err := os.Stat(ClonePath(f.root, c, false)); err != nil {
 		t.Fatalf("a clone in use was taken though the volume was out of the reserve: %v", err)
+	}
+}
+
+// At start, a configured repository's clone made before the marker is cleared too: the service
+// fetches into it, so what a killed fetch left in it is the service's.
+func TestStartClearsAConfiguredCloneWithoutTheMarker(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatal(err)
+	}
+	dir := ClonePath(f.root, repo, false)
+	os.Remove(filepath.Join(dir, cloneMarker)) // made by an earlier version
+	partial := filepath.Join(dir, "objects", "pack", "tmp_pack_x")
+	os.WriteFile(partial, []byte("partial"), 0o640)
+	f.clearAllLeftovers()
+	if _, err := os.Stat(partial); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("a configured clone's partial pack was left: %v", err)
+	}
+}
+
+// A .code-intel directory the service did not make is not its work directory: nothing in it is
+// swept, and the service makes no clone in it.
+func TestAWorkDirectoryTheServiceDidNotMakeIsLeftAlone(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	theirs := filepath.Join(workDir(f.root), "drop-notes")
+	os.MkdirAll(theirs, 0o750)
+	f.clearAllLeftovers()
+	if _, err := os.Stat(theirs); err != nil {
+		t.Fatalf("an entry in a directory the service did not make was swept: %v", err)
+	}
+	if err := f.Ensure(context.Background(), repo, mainSHA); err == nil {
+		t.Fatal("a clone was made through a work directory the service did not make")
+	}
+	if _, err := os.Stat(theirs); err != nil {
+		t.Fatalf("%v", err)
 	}
 }
 
