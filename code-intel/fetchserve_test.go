@@ -1122,3 +1122,32 @@ func TestAFetchThatWorkedKeepsItsAnswerWhileAnotherReclaimRuns(t *testing.T) {
 		t.Fatal("the clone was dropped")
 	}
 }
+
+// While another repository's fetch runs, its partial pack may be all that holds the volume in its
+// reserve: a request then takes no clone in use from other repositories, and keeps its own.
+func TestAnotherFetchRunningKeepsOtherClones(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{a, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.locks[b.Name] = make(chan struct{}, 1)
+	f.locks[b.Name] <- struct{}{} // b's fetch is running
+	f.minFree = 1 << 20
+	f.free = func(string) (uint64, error) { return 0, nil }
+	if err := f.Ensure(context.Background(), a, prSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	for _, dir := range []string{ClonePath(f.root, a, false), ClonePath(f.root, c, false)} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("%s removed while another fetch ran: %v", dir, err)
+		}
+	}
+}

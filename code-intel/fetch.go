@@ -416,6 +416,15 @@ func (f *Fetcher) reclaim(keep string, killed, others bool) reclaimResult {
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
+	if !killed && len(rest) > 0 && f.otherFetchRuns(owner[keep]) {
+		// Another repository's fetch may be what holds the volume in its reserve, for as long
+		// as its pack is being written: its own watcher deals with that. Clones that are in use
+		// are left alone until it is done.
+		if s := state(); s == reclaimOut {
+			return s
+		}
+		return reclaimUnsure
+	}
 	for _, c := range rest {
 		if killed && !others {
 			break
@@ -446,6 +455,16 @@ const (
 	reclaimInside
 	reclaimUnsure
 )
+
+// otherFetchRuns reports a fetch running for a repository other than repo.
+func (f *Fetcher) otherFetchRuns(repo string) bool {
+	for name, lock := range f.locks {
+		if name != repo && len(lock) > 0 {
+			return true
+		}
+	}
+	return false
+}
 
 // dropIdle removes another repository's clone if no fetch of that repository runs (its lock is
 // free) and no snapshot is read from the clone; it never waits for either.
