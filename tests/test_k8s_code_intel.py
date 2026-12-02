@@ -17,8 +17,17 @@ DOCKERFILE = ROOT / "code-intel" / "Dockerfile"
 NPM = ROOT / "code-intel" / "indexers" / "package.json"
 GROUP = "code-intel.assay.medici-finance.dev"
 AUDIENCE = "code-intel.assay.medici-finance.dev"
-# Not applied with the rest: the patch that lets the reviewer call the service.
-OPTIONAL = {"reviewer-client.yaml", "warm.yaml"}
+# The reviewer's ServiceAccount, and the namespace and Deployment the opt-in policies pin it to.
+CALLER = "pr-agent"
+NAMESPACE = "pr-agent"
+REVIEWER_DEPLOYMENT = "pr-agent"
+POLICY = "ValidatingAdmissionPolicy"
+BINDING = "ValidatingAdmissionPolicyBinding"
+# Not applied with the rest: the patch that lets the reviewer call the service, the one that takes
+# that back, and the nightly warming run.
+OPTIONAL = {"reviewer-client.yaml", "reviewer-client-remove.yaml", "warm.yaml"}
+# Not applied with the rest either, and in a directory of its own: the admission policies.
+ADMISSION = MANIFESTS / "opt-in" / "admission.yaml"
 
 
 def documents(names=None):
@@ -36,12 +45,17 @@ class CodeIntelManifestTests(unittest.TestCase):
         applied = {p.name for p in MANIFESTS.glob("*.yaml")} - OPTIONAL
         cls.docs = list(documents(applied))
         cls.by = {(d["kind"], d["metadata"]["name"]): d for d in cls.docs}
+        # No object is written twice: a second copy would be read here in place of the first.
+        if len(cls.by) != len(cls.docs):
+            raise AssertionError(f"an object is written twice: {sorted((d['kind'], d['metadata']['name']) for d in cls.docs)}")
         cls.pod = cls.by[("Deployment", "code-intel")]["spec"]["template"]["spec"]
         cls.containers = {c["name"]: c for c in cls.pod["containers"]}
         cls.fetch_pod = cls.by[("Deployment", "code-intel-fetch")]["spec"]["template"]["spec"]
 
-    def test_kustomization_lists_every_manifest_but_the_client_patch(self):
+    def test_kustomization_lists_every_manifest_but_the_reviewer_patches(self):
         kustomization = yaml.safe_load((MANIFESTS / "kustomization.yaml").read_text())
+        # Nothing but the list and the namespace: no patch, prefix or generator changes what the files say.
+        self.assertEqual(set(kustomization), {"apiVersion", "kind", "namespace", "resources"})
         self.assertEqual(kustomization["namespace"], "pr-agent")
         self.assertEqual(sorted(kustomization["resources"]),
                          sorted(p.name for p in MANIFESTS.glob("*.yaml") if p.name not in {"kustomization.yaml", *OPTIONAL}))
@@ -132,15 +146,151 @@ class CodeIntelManifestTests(unittest.TestCase):
 
     def test_only_the_reviewer_identity_may_call(self):
         role = self.by[("Role", "code-intel-client")]
-        self.assertEqual(role["rules"], [{"apiGroups": [GROUP], "resources": ["indexes"], "verbs": ["get", "create"]}])
+        # Only the repositories the service is configured with, by name: no rule without names.
+        repos = [repo["name"] for repo in json.loads(self.by[("ConfigMap", "code-intel-repos")]["data"]["repos.json"])["repos"]]
+        self.assertTrue(repos)
+        self.assertEqual(role["rules"], [{"apiGroups": [GROUP], "resources": ["indexes"], "resourceNames": repos,
+                                          "verbs": ["get", "create"]}])
         binding = self.by[("RoleBinding", "code-intel-client")]
-        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "pr-agent", "namespace": "pr-agent"}])
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": CALLER, "namespace": NAMESPACE}])
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "code-intel-client"})
+        # No other binding in these manifests gives the client role, or anything, to another subject.
+        granted = [d["metadata"]["name"] for d in self.docs if d["kind"] in ("RoleBinding", "ClusterRoleBinding")]
+        self.assertEqual(sorted(granted), ["code-intel-auth-delegator", "code-intel-client"])
         api = {e["name"]: e.get("value") for e in self.containers["api"]["env"]}
+        self.assertEqual(len(api), len(self.containers["api"]["env"]))  # each setting once
         self.assertEqual(api["CODE_INTEL_AUDIENCE"], AUDIENCE)
+        # The service itself accepts that one account and no other subject, whatever RBAC grants.
+        # The account is of the service's own namespace, which the pod is told, not a written one.
+        self.assertEqual(api["CODE_INTEL_CALLER_SERVICEACCOUNT"], CALLER)
+        [namespace] = [e for e in self.containers["api"]["env"] if e["name"] == "CODE_INTEL_NAMESPACE"]
+        self.assertEqual(namespace, {"name": "CODE_INTEL_NAMESPACE", "valueFrom": {"fieldRef": {"fieldPath": "metadata.namespace"}}})
+        self.assertIn(("ServiceAccount", CALLER), self.by)
+        self.assertNotIn("CODE_INTEL_CALLER_SERVICEACCOUNT", {e["name"] for e in self.containers["worker"].get("env", [])})
         for document in self.docs:
             if document["kind"] in ("Role", "ClusterRole"):
                 for rule in document["rules"]:
                     self.assertNotIn("*", rule["verbs"] + rule.get("resources", []) + rule.get("apiGroups", []))
+
+    def test_the_admission_policies_are_not_applied_unless_asked_for(self):
+        # They name the controllers a control plane acts under, and refuse the reviewer's own
+        # rollout where it names them otherwise: an operator opts in after looking.
+        self.assertFalse([name for name in self.by if name[0] in (POLICY, BINDING)])
+        for path in MANIFESTS.glob("*.yaml"):
+            self.assertNotIn("admissionregistration", path.read_text(), path.name)
+        kustomization = yaml.safe_load((MANIFESTS / "kustomization.yaml").read_text())
+        self.assertFalse([name for name in kustomization["resources"] if "opt-in" in name or "admission" in name])
+        # No Kustomization anywhere under k8s/ pulls the file in, the reviewer's own included.
+        for path in (ROOT / "k8s").rglob("*"):
+            if path.name.lower().startswith("kustomization") and path.suffix in (".yaml", ".yml", ""):
+                listed = yaml.safe_load(path.read_text()) or {}
+                for name in (listed.get("resources") or []) + [p if isinstance(p, str) else p.get("path", "")
+                                                               for p in (listed.get("patches") or []) + (listed.get("components") or [])]:
+                    self.assertNotIn("admission", name, path)
+                    self.assertNotIn("code-intel/opt-in", name, path)
+        # The opt-in directory holds that one manifest, and no kustomization that could pull it in.
+        # Other files (an editor's backup, a Finder record) apply nothing and are ignored.
+        manifests = [path.name for path in ADMISSION.parent.iterdir()
+                     if path.suffix in (".yaml", ".yml", ".json") or path.name.lower().startswith("kustomization")]
+        self.assertEqual(manifests, [ADMISSION.name])
+
+    def test_the_opt_in_policies_pin_the_callers_account_to_the_reviewer_deployment(self):
+        documents_ = [d for d in yaml.safe_load_all(ADMISSION.read_text()) if d]
+        admission = {(d["kind"], d["metadata"]["name"]): d for d in documents_}
+        self.assertEqual(len(admission), len(documents_))  # none written twice
+        self.assertEqual({kind for kind, _ in admission}, {POLICY, BINDING})
+        # The tokens policy and its binding come last: kubectl applies and deletes in file order,
+        # so the README's `create token` check stands for all three.
+        self.assertEqual([d["metadata"]["name"] for d in documents_[-2:]], [f"{CALLER}-serviceaccount-tokens"] * 2)
+        policies = {name: d["spec"] for (kind, name), d in admission.items() if kind == POLICY}
+        bindings = {name: d["spec"] for (kind, name), d in admission.items() if kind == BINDING}
+        prefix = f"{CALLER}-serviceaccount-"
+        self.assertEqual(sorted(policies), [prefix + "pods", prefix + "replicasets", prefix + "tokens"])
+        # One binding per policy, of the same name. Each refuses (no warn-only or audit-only), in
+        # the reviewer's namespace alone, and takes no parameters.
+        self.assertEqual(sorted(bindings), sorted(policies))
+        for name, binding in bindings.items():
+            with self.subTest(binding=name):
+                self.assertEqual(binding, {"policyName": name, "validationActions": ["Deny"], "matchResources": {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}}}})
+        for document in admission.values():
+            self.assertEqual(document["apiVersion"], "admissionregistration.k8s.io/v1")
+            self.assertEqual(set(document["metadata"]), {"name"})  # cluster-wide: no namespace
+        rules = {name: policy["matchConstraints"] for name, policy in policies.items()}
+        self.assertEqual(rules[prefix + "pods"], {"resourceRules": [
+            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"], "scope": "*"}]})
+        self.assertEqual(rules[prefix + "replicasets"], {"resourceRules": [
+            {"apiGroups": ["apps"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"], "resources": ["replicasets"],
+             "scope": "*"}]})
+        self.assertEqual(rules[prefix + "tokens"], {"resourceRules": [
+            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["serviceaccounts/token"],
+             "scope": "*"}]})
+        for name, policy in policies.items():
+            with self.subTest(policy=name):
+                # A policy that cannot be evaluated refuses, and every rule of it refuses with 403.
+                self.assertEqual(policy["failurePolicy"], "Fail")
+                self.assertEqual(set(policy), {"failurePolicy", "matchConstraints", "matchConditions", "validations"})
+                for validation in policy["validations"]:
+                    self.assertLessEqual({"expression", "message", "reason"}, set(validation))
+                    self.assertLessEqual(set(validation), {"expression", "message", "messageExpression", "reason"})
+                    self.assertEqual(validation["reason"], "Forbidden")
+        # A refusal that depends on who asked names who asked, so that an operator whose control plane
+        # names its controllers or kubelets otherwise reads the name to write into the file. Its
+        # fixed message, the fallback, is the same text without the name.
+        said = {name: [(v["message"], " ".join(v.get("messageExpression", "").split())) for v in policy["validations"]]
+                for name, policy in policies.items()}
+
+        def naming(message):
+            return (message, "'" + message[:-1] + " (this request came from ' + request.userInfo.username + ').'")
+        self.assertEqual(said[prefix + "pods"], [naming(
+            "Only the pods of the pr-agent Deployment may run as the pr-agent ServiceAccount.")])
+        self.assertEqual(said[prefix + "replicasets"], [
+            naming("Only the ReplicaSets of the pr-agent Deployment may run pods as the pr-agent ServiceAccount."),
+            ("A ReplicaSet may not be changed to run pods as the pr-agent ServiceAccount.", "")])
+        self.assertEqual(said[prefix + "tokens"], [naming(
+            "A token of the pr-agent ServiceAccount is issued only to a kubelet, for a pod.")])
+
+        def condition(name):
+            [only] = policies[name]["matchConditions"]
+            self.assertEqual(set(only), {"name", "expression"})
+            return " ".join(only["expression"].split())
+
+        def expressions(name):
+            return [" ".join(v["expression"].split()) for v in policies[name]["validations"]]
+
+        def names(spec):
+            """Whether a pod spec names the account, by either spelling of the field."""
+            return (f'(has({spec}.serviceAccountName) && {spec}.serviceAccountName == "{CALLER}") '
+                    f'|| (has({spec}.serviceAccount) && {spec}.serviceAccount == "{CALLER}")')
+
+        def made_by(controller, owner):
+            return (f'request.userInfo.username in ["system:serviceaccount:kube-system:{controller}-controller", '
+                    '"system:kube-controller-manager"] && has(object.metadata.ownerReferences) '
+                    '&& object.metadata.ownerReferences.exists(o, has(o.controller) && o.controller '
+                    f'&& o.apiVersion == "apps/v1" && {owner})')
+        # Each expression is compared whole: one more `||`, or one `&&` less, lets requests through.
+        # A pod is looked at when it names the account, and passes when the ReplicaSet controller
+        # made it for a ReplicaSet.
+        self.assertEqual(condition(prefix + "pods"), names("object.spec"))
+        self.assertEqual(expressions(prefix + "pods"), [made_by("replicaset", 'o.kind == "ReplicaSet"')])
+        # A ReplicaSet is looked at when its template names the account. Made new, it passes when
+        # the Deployment controller made it for the reviewer's Deployment, by name. Changed, it
+        # passes when it named the account before: none is changed into one that does.
+        template = "has({0}.spec.template) && has({0}.spec.template.spec) && ({1})"
+        self.assertEqual(condition(prefix + "replicasets"), template.format("object", names("object.spec.template.spec")))
+        self.assertEqual(expressions(prefix + "replicasets"), [
+            'request.operation != "CREATE" || (' + made_by("deployment", f'o.kind == "Deployment" && o.name == "{REVIEWER_DEPLOYMENT}"') + ")",
+            'request.operation != "UPDATE" || (' + template.format("oldObject", names("oldObject.spec.template.spec")) + ")"])
+        # A token is looked at when it is the account's, and passes for a kubelet, for a pod.
+        self.assertEqual(condition(prefix + "tokens"), f'request.name == "{CALLER}"')
+        self.assertEqual(expressions(prefix + "tokens"), [
+            'request.userInfo.username.startsWith("system:node:") && request.userInfo.groups.exists(g, g == "system:nodes") '
+            '&& has(object.spec.boundObjectRef) && has(object.spec.boundObjectRef.kind) '
+            '&& object.spec.boundObjectRef.kind == "Pod"'])
+        # The Deployment the account is pinned to is the one the client patch gives the account to.
+        patch = next(documents({"reviewer-client.yaml"}))
+        self.assertEqual((patch["metadata"]["name"], patch["metadata"]["namespace"]), (REVIEWER_DEPLOYMENT, NAMESPACE))
+        self.assertEqual(patch["spec"]["template"]["spec"]["serviceAccountName"], CALLER)
 
     def test_client_patch_mounts_an_audience_token_into_the_reviewer_and_sync_only(self):
         patch = next(documents({"reviewer-client.yaml"}))
@@ -153,6 +303,121 @@ class CodeIntelManifestTests(unittest.TestCase):
         token = spec["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]
         self.assertEqual(token["audience"], AUDIENCE)
         self.assertLessEqual(token["expirationSeconds"], 3600)
+
+    def test_the_readme_tells_an_upgrade_to_add_the_caller_setting_first(self):
+        # An install that only changes its image digest gets a service that does not start. The
+        # page an operator follows names the setting, the order, and the line the service logs.
+        readme = (ROOT / "k8s" / "README.md").read_text()
+        section = readme[readme.index("## Code-intel service (spike)"):]
+        section = section[:section.index("\n## ", 1)]
+        [upgrade] = [paragraph for paragraph in section.split("\n\n") if paragraph.startswith("**Upgrading an install")]
+        upgrade = " ".join(upgrade.split())
+        setting = "CODE_INTEL_CALLER_SERVICEACCOUNT"
+        self.assertIn(f"`{setting}` (`{CALLER}` in `deployment.yaml`)", upgrade)
+        self.assertIn("Change the manifests before, or together with, the image", upgrade)
+        self.assertIn("add the variable to the `api` container's `env` first, and only then change the image digests (the two in `deployment.yaml` and the one in `fetch.yaml`)", upgrade)
+        self.assertIn("An older image ignores the variable", upgrade)
+        self.assertIn(f"`kubectl -n {NAMESPACE} logs deploy/code-intel -c api` ends with `{setting} is not set: ...`", upgrade)
+        # What it names is what the shipped Deployment sets, on the container it names.
+        self.assertIn({"name": setting, "value": CALLER}, self.containers["api"]["env"])
+        self.assertEqual(len([c for c in self.containers.values() if "image" in c]), 2)
+
+    def test_the_readme_tells_an_operator_how_to_opt_in_to_the_policies_and_back_out(self):
+        readme = (ROOT / "k8s" / "README.md").read_text()
+        section = readme[readme.index("## Code-intel service (spike)"):]
+        section = section[:section.index("\n## ", 1)]
+        flat = " ".join(section.split())
+        path = ADMISSION.relative_to(ROOT).as_posix()
+        # The install block applies the directory and nothing else, and the upgrade text says so.
+        self.assertEqual(re.findall(r"^kubectl apply .*$", section, re.M), ["kubectl apply -k k8s/code-intel", f"kubectl apply -f {path}"])
+        self.assertIn('The admission policies are not part of the apply: they are opt-in ("Pinning the account" below)', flat)
+        pinning = section[section.index("**Pinning the account (opt-in).**"):]
+        blocks = re.findall(r"```sh\n(.*?)```", pinning, re.S)
+        # Look first, then apply under watch: the check comes before the apply.
+        self.assertEqual(blocks[0], "kubectl -n kube-system get serviceaccount replicaset-controller deployment-controller\n")
+        self.assertIn("`user.username`", pinning)
+        # The names the page says are accepted are the ones the file accepts.
+        for name in ("system:serviceaccount:kube-system:replicaset-controller", "system:kube-controller-manager"):
+            self.assertIn(f"`{name}`", pinning)
+            self.assertTrue(f'"{name}"' in ADMISSION.read_text(), name)
+        restart = [f"kubectl -n {NAMESPACE} rollout restart deploy/{REVIEWER_DEPLOYMENT}\n",
+                   f"kubectl -n {NAMESPACE} rollout status deploy/{REVIEWER_DEPLOYMENT} --timeout=2m\n"]
+        token = f"kubectl -n {NAMESPACE} create token {CALLER} >/dev/null\n"
+        self.assertEqual(blocks[1].splitlines(keepends=True),
+                         [f"kubectl apply -f {path}\n", token, *restart, f"kubectl -n {NAMESPACE} get events --field-selector type=Warning --sort-by=.lastTimestamp\n"])
+        # Backing out waits for the token to be issued again before it restarts the reviewer.
+        self.assertEqual(blocks[2].splitlines(keepends=True), [f"kubectl delete -f {path}\n", token, *restart])
+        self.assertIn("repeat the second line until it succeeds, and only then restart", " ".join(pinning.split()))
+        flat_pinning = " ".join(pinning.split())
+        # An operator who may not create tokens still has a way to know the policies are gone, and
+        # its restart does not wait on a check that cannot succeed.
+        self.assertIn("If you may not create tokens in `pr-agent`", flat_pinning)
+        # Every binding the file declares, by the name it declares: a name the file does not use
+        # would answer NotFound with the policies still in force.
+        bindings = " ".join(sorted(d["metadata"]["name"] for d in yaml.safe_load_all(ADMISSION.read_text())
+                                   if d and d["kind"] == BINDING))
+        self.assertEqual(bindings.count(" "), 2)
+        self.assertIn(f"`kubectl get validatingadmissionpolicybinding {bindings}`", flat_pinning)
+        # A refusal names the username the control plane used.
+        self.assertIn("(this request came from <name>)", flat_pinning)
+        # The token refusal the page quotes is the one the file gives.
+        [tokens] = [d for d in yaml.safe_load_all(ADMISSION.read_text())
+                    if d and d["kind"] == POLICY and d["metadata"]["name"].endswith("-tokens")]
+        message = tokens["spec"]["validations"][0]["message"]
+        self.assertIn(message[:-1] + " (this request came from ...).", flat_pinning)
+        # ... and when such a name may go into the file: a controller's, from its own refusal.
+        self.assertIn("A name may go into the file only from two events", flat_pinning)
+        # The two controllers record a refused create under their own reasons.
+        self.assertIn("a `FailedCreate` on the reviewer's newest ReplicaSet", flat_pinning)
+        self.assertIn("a `ReplicaSetCreateError` on the `pr-agent` Deployment", flat_pinning)
+        self.assertIn("A token refusal of a kubelet cannot be fixed by a name", flat_pinning)
+        # Removing the service removes the nightly warming run too: without the account it gets no pod.
+        # Backing out puts the warming run back.
+        self.assertIn(f"`kubectl -n {NAMESPACE} apply -f k8s/code-intel/warm.yaml`", flat_pinning)
+        removal = flat_pinning[flat_pinning.index("To remove the service"):]
+        self.assertIn(f"`kubectl -n {NAMESPACE} delete -f k8s/code-intel/warm.yaml --ignore-not-found`", removal)
+        # Applying, too, waits for the token to be refused before the restart is the test.
+        self.assertIn("repeat the second line until it is refused, and only then restart", " ".join(pinning.split()))
+        self.assertIn("Only a refusal that names `pr-agent-serviceaccount-tokens` counts", " ".join(pinning.split()))
+
+    def test_the_removal_patch_takes_back_all_the_client_patch_gives(self):
+        # The patch puts the reviewer on the namespace's default account, as pr-agent.yaml ships it.
+        # A reviewer that ran as an account of its own before is told how to go back to that one.
+        readme = " ".join((ROOT / "k8s" / "README.md").read_text().split())
+        self.assertIn("If the reviewer ran as an account of its own before the client patch", readme)
+        self.assertIn("If the reviewer ran as an account of its own before the client patch",
+                      " ".join((MANIFESTS / "reviewer-client-remove.yaml").read_text().replace("#", " ").split()))
+        [given] = documents({"reviewer-client.yaml"})
+        [taken] = documents({"reviewer-client-remove.yaml"})
+        for patch in (given, taken):
+            # Each is a patch of the reviewer's Deployment, and of nothing but its pods' account,
+            # volumes and mounts: whatever else one gave, the other would have to take back.
+            self.assertEqual({key: patch[key] for key in ("apiVersion", "kind", "metadata")}, {
+                "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": REVIEWER_DEPLOYMENT, "namespace": NAMESPACE}})
+            self.assertEqual(set(patch), {"apiVersion", "kind", "metadata", "spec"})
+            self.assertEqual((set(patch["spec"]), set(patch["spec"]["template"])), ({"template"}, {"spec"}))
+            for container in patch["spec"]["template"]["spec"]["containers"]:
+                self.assertLessEqual({"name", "volumeMounts"}, set(container))
+                self.assertLessEqual(set(container), {"name", "env", "volumeMounts"})
+        gives, takes = given["spec"]["template"]["spec"], taken["spec"]["template"]["spec"]
+        self.assertEqual(set(gives), {"serviceAccountName", "containers", "volumes"})
+        self.assertEqual(set(takes), {"serviceAccountName", "serviceAccount", "containers", "volumes"})
+        # Both spellings of the account: the API server keeps either one alive from the other.
+        self.assertIsNone(takes["serviceAccountName"])
+        self.assertIsNone(takes["serviceAccount"])
+        self.assertEqual(takes["volumes"], [{"name": volume["name"], "$patch": "delete"} for volume in gives["volumes"]])
+        self.assertEqual({container["name"]: container for container in takes["containers"]}, {container["name"]: {
+            "name": container["name"],
+            **({"env": [{"name": setting["name"], "$patch": "delete"} for setting in container["env"]]} if "env" in container else {}),
+            "volumeMounts": [{"mountPath": mount["mountPath"], "$patch": "delete"} for mount in container["volumeMounts"]]}
+            for container in gives["containers"]})
+        # A patch puts the containers it names in its own order. The removal names them in the
+        # reviewer manifest's order, so the Deployment ends with its containers as that file lists them.
+        [reviewer] = [d for d in yaml.safe_load_all((ROOT / "k8s" / "pr-agent.yaml").read_text())
+                      if d and (d["kind"], d["metadata"]["name"]) == ("Deployment", REVIEWER_DEPLOYMENT)]
+        named = [container["name"] for container in takes["containers"]]
+        self.assertEqual(named, [c["name"] for c in reviewer["spec"]["template"]["spec"]["containers"] if c["name"] in named])
+        self.assertEqual(len(named), len(gives["containers"]))
 
     def test_network_policy(self):
         policy = self.by[("NetworkPolicy", "code-intel")]["spec"]

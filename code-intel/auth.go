@@ -6,10 +6,13 @@ package main
 //  1. The caller sends a projected ServiceAccount token whose audience is this service's
 //     (CODE_INTEL_AUDIENCE). A TokenReview with that audience authenticates it; a token for any
 //     other audience, the API server's own included, is refused.
-//  2. A SubjectAccessReview asks whether that user may perform the request's verb on the
+//  2. The authenticated user must be the one ServiceAccount this service is told to accept
+//     (CODE_INTEL_CALLER_SERVICEACCOUNT, in this service's namespace). Anyone else is refused,
+//     whatever RBAC grants them.
+//  3. A SubjectAccessReview asks whether that user may perform the request's verb on the
 //     dedicated resource (group code-intel.assay.medici-finance.dev, resource "indexes", in this
-//     service's namespace, named after the repository). Only a Role bound to the reviewer's
-//     ServiceAccount grants it.
+//     service's namespace, named after the repository). A Role bound to the reviewer's
+//     ServiceAccount grants it, for the repositories it names.
 //
 // Any failure to reach the API server refuses the request (503); nothing is allowed by default.
 
@@ -123,6 +126,7 @@ type KubeAuthorizer struct {
 	API       KubeAPI
 	Audience  string
 	Namespace string
+	Caller    string        // the one username that may call (callerUsername); empty refuses everyone
 	Allow     time.Duration // how long an allow is reused
 	Deny      time.Duration // how long a refusal is reused
 	MaxCached int           // allows kept at most, and refusals kept at most; zero: 1024
@@ -307,6 +311,12 @@ func (a *KubeAuthorizer) review(ctx context.Context, token, verb, repo string) (
 	if u.Username == "" {
 		return Unauthenticated, "token review returned no user", true
 	}
+	// The access review below also passes every subject with wildcard rights (cluster-admin, some
+	// controllers), and a pod can ask for a token of this audience for its own ServiceAccount. So
+	// one username is a caller and no other is asked about.
+	if a.Caller == "" || u.Username != a.Caller {
+		return Forbidden, u.Username + " is not the caller this service accepts", true
+	}
 	var sar subjectAccessReview
 	sar.APIVersion, sar.Kind = "authorization.k8s.io/v1", "SubjectAccessReview"
 	sar.Spec.User, sar.Spec.UID, sar.Spec.Groups, sar.Spec.Extra = u.Username, u.UID, u.Groups, u.Extra
@@ -319,6 +329,55 @@ func (a *KubeAuthorizer) review(ctx context.Context, token, verb, repo string) (
 		return Forbidden, fmt.Sprintf("%s may not %s %s", u.Username, verb, Resource), true
 	}
 	return Allowed, u.Username, true
+}
+
+// authSettings reads what the service needs to tell its one caller: the audience its tokens
+// carry, the service's namespace and that caller's username. There is no default for any of them.
+func authSettings(getenv func(string) string) (audience, namespace, caller string, err error) {
+	audience, namespace = getenv("CODE_INTEL_AUDIENCE"), getenv("CODE_INTEL_NAMESPACE")
+	if audience == "" || namespace == "" {
+		return "", "", "", errors.New("CODE_INTEL_AUDIENCE and CODE_INTEL_NAMESPACE are required")
+	}
+	account := getenv("CODE_INTEL_CALLER_SERVICEACCOUNT")
+	if account == "" {
+		// What a Deployment from before this setting gives a newer image: say what to add, and where.
+		return "", "", "", errors.New("CODE_INTEL_CALLER_SERVICEACCOUNT is not set: set it on the api container to the name of the one " +
+			"ServiceAccount of this namespace that may call the service (pr-agent in k8s/code-intel/deployment.yaml)")
+	}
+	if caller, err = callerUsername(namespace, account); err != nil {
+		return "", "", "", err
+	}
+	return audience, namespace, caller, nil
+}
+
+// callerUsername is the username the API server gives a ServiceAccount of the service's own
+// namespace. The caller is set by that account's name alone, so no setting can name a user, a
+// group, a wildcard or an account of another namespace.
+func callerUsername(namespace, serviceAccount string) (string, error) {
+	if !dnsName(namespace, 63, false) {
+		return "", fmt.Errorf("CODE_INTEL_NAMESPACE must be a namespace name, got %q", namespace)
+	}
+	if !dnsName(serviceAccount, 253, true) {
+		return "", fmt.Errorf("CODE_INTEL_CALLER_SERVICEACCOUNT must be the name of the one ServiceAccount that may call, got %q", serviceAccount)
+	}
+	return "system:serviceaccount:" + namespace + ":" + serviceAccount, nil
+}
+
+// dnsName reports whether s is a lower-case DNS label, or with dots a DNS subdomain, as
+// Kubernetes names namespaces and ServiceAccounts.
+func dnsName(s string, max int, dots bool) bool {
+	if s == "" || len(s) > max {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		alnum := c >= 'a' && c <= 'z' || c >= '0' && c <= '9'
+		edge := i == 0 || i == len(s)-1 || s[i-1] == '.' || s[i+1] == '.'
+		if !alnum && (edge || c != '-' && !(dots && c == '.')) {
+			return false
+		}
+	}
+	return true
 }
 
 func contains(list []string, s string) bool {

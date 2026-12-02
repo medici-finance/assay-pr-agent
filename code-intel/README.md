@@ -64,11 +64,24 @@ The service never falls back to a name search.
 1. **TokenReview** with `spec.audiences: [CODE_INTEL_AUDIENCE]`. The token must be valid for that
    audience. The pod's ordinary API token, issued for the API server's audience, is refused,
    and a code-intel token cannot be used against the API server.
-2. **SubjectAccessReview** for the reviewed user: verb `get` or `create` on resource `indexes`
+2. **One caller.** The reviewed user must be the ServiceAccount named by
+   `CODE_INTEL_CALLER_SERVICEACCOUNT`, in the service's own namespace (`pr-agent` in the shipped
+   manifests). Every other subject answers 403 before any access review, so wildcard RBAC rights
+   (cluster-admin, some controllers) do not make a caller under its own name. Whoever may get the
+   account's token or run a pod as it still can (Known gaps, "Who may run as the reviewer").
+   The setting takes an account's name only, and the service does not start without it: it logs
+   `CODE_INTEL_CALLER_SERVICEACCOUNT is not set: ...` and exits.
+3. **SubjectAccessReview** for that user: verb `get` or `create` on resource `indexes`
    of API group `code-intel.assay.medici-finance.dev`, in the service's namespace, with the
-   repository as the resource name. No API server serves that group; RBAC grants it anyway: of the shipped roles
-   only `code-intel-client` does (wildcard subjects such as cluster-admin also pass), bound to the reviewer's `pr-agent` ServiceAccount.
-   Add `resourceNames` to the Role to limit it to some repositories.
+   repository as the resource name. No API server serves that group; RBAC grants it anyway: the
+   `code-intel-client` Role does, bound to the reviewer's `pr-agent` ServiceAccount, for the
+   repositories its `resourceNames` list. A repository added to `repos.json` answers 403 until it
+   is listed there too.
+
+Nothing in the default manifests keeps that account to the reviewer's pods.
+`k8s/code-intel/opt-in/admission.yaml` does, when you opt in: admission policies that let only
+the pods of the `pr-agent` Deployment run as it, and only a kubelet take its token for a pod,
+with the exceptions under Known gaps ("Who may run as the reviewer").
 
 The service's own ServiceAccount is bound to `system:auth-delegator` (create TokenReviews and
 SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) and 5 s
@@ -316,9 +329,19 @@ split a name into extra javac arguments in the `@argfile`).
   (a process on either node) or run a pod labelled `code-intel-fetch` in the namespace could learn
   the secret, or answer in the fetch service's place with another tree. TLS for both links is
   tracked in #244.
-- **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
-  GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
-  limit even the reviewer to some repositories.
+  Admission policies do not change this: a pod that took the `code-intel` Service's labels
+  would be sent the reviewer's requests, token included.
+- **Who may run as the reviewer.** By default nothing keeps the `pr-agent` ServiceAccount to the
+  reviewer: whoever may create a pod or a token in the namespace can call the service as it.
+  `k8s/code-intel/opt-in/admission.yaml` narrows that with admission policies. It is opt-in
+  because the policies name the usernames the cluster's controllers act under, and refuse the
+  reviewer's own rollout where those differ (`k8s/README.md`, "Pinning the account"). With it
+  applied, whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or exec into
+  or debug its pods, can still use the reviewer's token, and pods, ReplicaSets and tokens from
+  before it was applied are not looked at again. So can whoever may impersonate a kubelet or the
+  controllers the policies name, have a token written into a service-account-token Secret (which
+  code-intel refuses unless the API server's `--api-audiences` lists its audience), or create a
+  pod with the Service's labels (plain HTTP, above).
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
   killing the worker then stays failed. Each configured repository may hold its share of the
@@ -414,7 +437,9 @@ unreachable request is logged and dropped, never retried on the spot.
 - **Nightly**: the `code-intel-warm` CronJob (`k8s/code-intel/warm.yaml`, applied on its own,
   not by the Kustomization; after the repository-index CronJob) runs `cursor-review-code-intel-warm`, which asks once for each managed
   project's synced head. It catches what the sync missed: a full warm queue, a restart, a new
-  indexer image (whose toolset has no index for the head yet).
+  indexer image (whose toolset has no index for the head yet). Its pod runs as the `pr-agent`
+  ServiceAccount, the one caller the service accepts; with the opt-in admission policies applied
+  (`k8s/code-intel/opt-in/admission.yaml`) that pod is refused, so use one or the other.
 
 Both read `REVIEW_CODE_INTEL_URL` (the service's base URL; a malformed one turns warming off) and `REVIEW_CODE_INTEL_TOKEN` (the path
 of a projected token for the service's audience). A repository is named as `repos.json` lists it,
@@ -437,7 +462,11 @@ curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 ```
 
 `kubectl port-forward` reaches the pod from the node's side, so the ingress rule does not stop
-it; the token check still applies.
+it; the token check still applies. With the opt-in admission policies applied
+(`k8s/code-intel/opt-in/admission.yaml`), `kubectl create token pr-agent` is refused: read the
+token mounted in the reviewer's pod into the variable instead, again before each use: the
+kubelet replaces it before it expires, it is good for at most an hour and no longer than that pod
+(`TOKEN=$(kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token)`).
 
 ## Large heads and memory
 
@@ -518,6 +547,15 @@ registry-incompatible one (`main`, `latest`, `sha-…`, `git-ref-…`, or a name
 registry tag grammar), which becomes `git-ref-<hash>`. The publish log prints each name it
 pushed with its digest (`<name>: digest: sha256:…`); pin that digest. See the repository
 README's Container CI section.
+
+**Changing the pinned image.** An image built from #274 or later needs
+`CODE_INTEL_CALLER_SERVICEACCOUNT` on the `api` container (see Authentication) and exits at
+start without it. Take the manifests of `k8s/code-intel/` from the same commit as the image, or
+add the variable to your own Deployment before you change the digest. Applying the directory
+also limits the `code-intel-client` Role to the repositories its `resourceNames` list: list yours
+there first, or they answer 403. An install from before the separate fetch pod also needs the
+steps under "Upgrading from the reviewer's repos volume" above. `k8s/README.md` has the steps and
+what the failure looks like.
 
 ## Local comparison
 
