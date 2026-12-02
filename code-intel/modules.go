@@ -18,20 +18,32 @@ import (
 )
 
 // MaxHeadBytes bounds all of a head's indexes together on the index volume. Units loaded
-// together are bounded by MaxIndexBytes.
-const MaxHeadBytes = 1 << 30
+// together are bounded by MaxIndexBytes. Old heads are never deleted from the volume (README,
+// Known gaps), so this is kept to a few load budgets.
+const MaxHeadBytes = 512 << 20
 
-// maxRequires bounds the module paths recorded for one go.mod; beyond it the module is taken
-// to require anything.
-const maxRequires = 256
+// Bounds on what one go.mod adds to the head's status, which the API reads on every query:
+// the file read, the length of a module path, and the module paths recorded. Past the last
+// two the module is taken to require anything, so no module that may refer to a symbol is left
+// out of a search.
+const (
+	maxGoModBytes = 256 << 10
+	maxModulePath = 512
+	maxRequires   = 64
+)
 
 // goModFile reads a go.mod's module path and required module paths. It reads only the
 // module and require directives, line by line: no other part of go.mod matters here.
 func goModFile(file string) (module string, requires []string) {
-	b, err := os.ReadFile(file)
-	if err != nil || len(b) > 4<<20 {
+	info, err := os.Stat(file)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxGoModBytes {
 		return "", nil
 	}
+	b, err := os.ReadFile(file)
+	if err != nil || len(b) > maxGoModBytes {
+		return "", nil
+	}
+	anything := false
 	block := ""
 	for _, line := range strings.Split(string(b), "\n") {
 		if i := strings.Index(line, "//"); i >= 0 {
@@ -54,7 +66,13 @@ func goModFile(file string) (module string, requires []string) {
 			requires = append(requires, unquote(f[1]))
 		}
 	}
-	if len(requires) > maxRequires {
+	for _, r := range requires {
+		anything = anything || len(r) > maxModulePath
+	}
+	if len(module) > maxModulePath {
+		module = ""
+	}
+	if anything || len(requires) > maxRequires {
 		requires = []string{"*"}
 	}
 	return module, requires
@@ -189,7 +207,29 @@ func homeGroup(st Status, p Position) string {
 	if ids, all := searchSet(st, module, ""); all && len(ids) > 0 {
 		return ids[0]
 	}
+	// No go.mod names the module (the standard library): any module may refer to it. The
+	// answer comes from the first, and names the others as not searched.
+	for _, run := range st.Indexers {
+		if isGo(run) && run.State == "ok" {
+			return run.Language
+		}
+	}
 	return ""
+}
+
+// residentPerIndexByte is how much heap a loaded module keeps per byte of its index, about
+// 1.3 (measured; README, Large heads and memory), rounded up.
+const residentPerIndexByte = 1.5
+
+// otherModules lists the indexed Go modules other than those in ids.
+func otherModules(st Status, ids ...string) []string {
+	var out []string
+	for _, run := range st.Indexers {
+		if isGo(run) && run.State == "ok" && !slices.Contains(ids, run.Language) {
+			out = append(out, run.Language)
+		}
+	}
+	return out
 }
 
 func ask(ctx context.Context, h *Head, kind string, p Position, limit int) (Result, error) {
@@ -224,11 +264,16 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		res, err := ask(ctx, home, kind, p, limit)
 		return res, home, nil, err
 	}
+	ids, all := searchSet(st, module, homeID)
+	var unsearched []string
+	if !all {
+		unsearched = otherModules(st, homeID)
+	}
 	if kind == "definition" {
 		target := moduleUnit(st, module)
 		if target == "" || target == homeID {
 			res, err := ask(ctx, home, kind, p, limit)
-			return res, home, nil, err
+			return res, home, unsearched, err
 		}
 		th, err := a.other(ctx, dir, st, target)
 		if th == nil {
@@ -243,14 +288,26 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		}
 		return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, nil, nil
 	}
-	ids, all := searchSet(st, module, homeID)
-	var unsearched []string
-	if !all {
-		for _, run := range st.Indexers {
-			if isGo(run) && run.State == "ok" && run.Language != homeID {
-				unsearched = append(unsearched, run.Language)
+	// A search whose modules would not fit the cache together would evict its own modules as it
+	// loads them, and time out on every retry: past the budget, only the asking and the defining
+	// module are searched, and the others are named as not searched.
+	var size float64
+	for _, run := range st.Indexers {
+		if slices.Contains(ids, run.Language) {
+			size += float64(run.Bytes) * residentPerIndexByte
+		}
+	}
+	if a.cfg.MaxResident > 0 && size > float64(a.cfg.MaxResident) || len(ids) > a.cfg.MaxLoaded {
+		keep := []string{homeID}
+		if target := moduleUnit(st, module); target != "" && target != homeID {
+			keep = append(keep, target)
+		}
+		for _, id := range ids {
+			if !slices.Contains(keep, id) {
+				unsearched = append(unsearched, id)
 			}
 		}
+		ids = keep
 	}
 	var locs []Location
 	truncated, known := false, false
@@ -294,11 +351,14 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 }
 
 // other loads another module of the head for a cross-module answer. A module that cannot be
-// loaded (over the load limit) is left out of the answer and named in incomplete, rather than
-// failing it: only the deadline is returned as an error.
+// loaded (over the load limit, or every waiting place for a load taken) is left out of the
+// answer and named in incomplete, rather than failing it: only the deadline is returned.
 func (a *API) other(ctx context.Context, dir string, st Status, id string) (*Head, error) {
 	h, err := a.group(ctx, dir, st, id)
 	if err != nil {
+		if errors.Is(err, errBusy) {
+			return nil, nil
+		}
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return nil, err
 		}

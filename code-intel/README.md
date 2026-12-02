@@ -111,7 +111,8 @@ For each request the worker:
    killed, and on restart the worker marks that head failed instead of running it again. It
    also removes job directories a killed worker left in scratch. Each Go module may hold
    160 MiB and 4 million occurrences of index, and the head's other units share one such
-   budget; past it, units are refused one by one. A head's indexes are at most 1 GiB together.
+   budget; past it, units are refused one by one. A head's indexes are at most 512 MiB together
+   (old heads are never deleted: see Known gaps).
    The api container never loads more than one budget at once (see Large heads). Indexer
    output goes to the
    worker's log only: a status shows callers the exit status, never the indexer's messages.
@@ -217,9 +218,15 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   every module;
 - `references` searches the defining module and every module whose `go.mod` requires it, and
   merges their answers in path order. The worker records each module's path and requires in
-  the head's status. A symbol of a module no `go.mod` names (the standard library) is searched
-  in the asking module only, and the other modules are listed in `incomplete`;
-- a query by symbol starts from the module that defines it, or else one that requires it.
+  the head's status (at most 64 per module, each at most 512 bytes; past that a module is
+  taken to require anything). A symbol of a module no `go.mod` names (the standard library) is
+  searched in the asking module only, and the other modules are listed in `incomplete`;
+- a `references` search whose modules would not fit the cache together (by their index sizes)
+  searches only the asking and the defining module, and lists the others in `incomplete`:
+  otherwise each retry would evict what the last one loaded. So does a search that finds every
+  waiting place for a load taken, for the modules it could not load;
+- a query by symbol starts from the module that defines it, or else one that requires it, or
+  else (the standard library) the first module, with the others in `incomplete`.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`
@@ -227,7 +234,7 @@ answers were the same as from the whole head loaded at once. A cold query that l
 modules took 0.6 s; warm queries under 1 ms.
 
 The api container keeps loaded heads (or modules) by their estimated heap, least recently used
-first out, up to `CODE_INTEL_MAX_RESIDENT_MB` (1536) and `CODE_INTEL_MAX_LOADED` (32) entries,
+first out, up to `CODE_INTEL_MAX_RESIDENT_MB` (1024) and `CODE_INTEL_MAX_LOADED` (32) entries,
 and logs each load with its size. Measured with `code-intel query` (its first line reports the
 estimate, `resident_bytes`, and the measured `live_heap_bytes`):
 
@@ -237,9 +244,10 @@ estimate, `resident_bytes`, and the measured `live_heap_bytes`):
 | assay `statusgen` | 55 MB | 69 MiB (estimate 74 MiB) | 167 MiB | 0.2 s |
 | assay `deskd` | 11 MB | 12 MiB | | 0.03 s |
 
-A loaded head keeps about 1.3 times its index and a load peaks at about 3 times it. So 1536 MiB
-of kept heads, one load at the 160 MiB limit (about 500 MiB) and an evicted head a running
-query still holds fit under the api container's `GOMEMLIMIT` (2400MiB of its 3Gi limit).
+A loaded head keeps about 1.3 times its index and a load peaks at about 3 times it. So 1024 MiB
+of kept heads, one load at the 160 MiB limit (about 500 MiB) and the evicted heads that
+running queries still hold (up to the 2 s deadline) fit under the api container's
+`GOMEMLIMIT` (2400MiB of its 3Gi limit).
 `TestResidentTracksTheLiveHeap` keeps the estimate within 15% below and 30% above the measured
 heap.
 

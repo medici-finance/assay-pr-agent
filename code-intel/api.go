@@ -47,10 +47,11 @@ const MaxIndexBytes = 160 << 20
 // DefaultMaxResident bounds the estimated heap of the heads kept loaded. Measured on assay's
 // largest Go module (tools/desk, 147 MB of index): loaded, it keeps 185 MiB (1.3 times its
 // file); loading it peaks at 428 MiB resident (2.9 times), the file, the decoded index and the
-// tables being built at once. So the heads kept (1536 MiB), one load at MaxIndexBytes (about
-// 500 MiB) and an evicted head a running query still holds (about 210 MiB) stay under the api
-// container's GOMEMLIMIT (2400MiB of a 3Gi limit). See code-intel/README.md, Memory.
-const DefaultMaxResident = 1536 << 20
+// tables being built at once. So the heads kept (1024 MiB), one load at MaxIndexBytes (about
+// 500 MiB) and evicted heads that running queries still hold (a few of about 210 MiB each, up
+// to the 2 s deadline) stay under the api container's GOMEMLIMIT (2400MiB of a 3Gi limit).
+// See code-intel/README.md, Large heads and memory.
+const DefaultMaxResident = 1024 << 20
 
 type API struct {
 	cfg      APIConfig
@@ -381,7 +382,7 @@ func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Hea
 		// finishes. Waiting entries hold no memory and evict nothing.
 		if a.pending() >= maxPending {
 			a.mu.Unlock()
-			return nil, context.DeadlineExceeded
+			return nil, errBusy
 		}
 		l = &loading{done: make(chan struct{})}
 		a.loaded[key] = l
@@ -434,6 +435,10 @@ func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Hea
 
 // maxPending bounds the heads waiting for or running a load.
 const maxPending = 2
+
+// errBusy turns a new load away while maxPending are waiting or running. It is a deadline
+// error, so a query that needs the load answers timeout.
+var errBusy = fmt.Errorf("%w: every waiting place for a load is taken", context.DeadlineExceeded)
 
 // pending counts entries whose load has not finished. Called with mu held.
 func (a *API) pending() int {

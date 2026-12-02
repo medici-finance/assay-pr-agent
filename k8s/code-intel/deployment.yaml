@@ -74,7 +74,7 @@ spec:
             # about 3 times that; a loaded head keeps about 1.3 times its index (measured, see
             # code-intel/README.md). Keep the memory limit in step if you raise either.
             - name: CODE_INTEL_MAX_RESIDENT_MB
-              value: "1536"
+              value: "1024"
             - name: CODE_INTEL_MAX_LOADED
               value: "32"
             # Go does not read the cgroup limit: without this the GC lets the heap grow to twice

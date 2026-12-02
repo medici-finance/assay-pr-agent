@@ -205,3 +205,89 @@ func TestLoadedHeadsAreBoundedByTheirResidentBytes(t *testing.T) {
 		t.Fatalf("loads %d, want 4", loads)
 	}
 }
+
+func TestASearchOverTheResidentBudgetIsCutToTheAskingAndDefiningModules(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	// Room for one module's estimated heap, not for the two the search would load.
+	api.cfg.MaxResident = 300
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+}
+
+func TestABusyLoadSlotLeavesAModuleOutRatherThanTheAnswer(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	query(t, api, "definition", `"path":"a/f.go","line":1,"column":6`) // module a is loaded
+	// Two loads of other heads hold every pending place.
+	release := make(chan struct{})
+	defer close(release)
+	load := api.loader
+	api.mu.Lock()
+	api.loader = func(ctx context.Context, dir string, st Status) (*Head, error) {
+		if st.SHA != sha1 {
+			<-release
+		}
+		return load(ctx, dir, st)
+	}
+	api.mu.Unlock()
+	for _, c := range "cd" {
+		sha := strings.Repeat(string(c), 40)
+		os.MkdirAll(store.HeadDir(repoName, sha), 0o750)
+		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady})
+		short, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
+		api.head(short, repoName, sha)
+		cancel()
+	}
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+}
+
+func TestASymbolOfAModuleNoGoModNamesIsAnsweredFromOneModule(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	out := query(t, api, "references", `"symbol":"`+symStd+`"`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:2" || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	out = query(t, api, "definition", `"symbol":"`+symStd+`"`)
+	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+}
+
+func TestGoModFileIsBounded(t *testing.T) {
+	dir := t.TempDir()
+	write := func(body string) string {
+		f := filepath.Join(dir, "go.mod")
+		os.WriteFile(f, []byte(body), 0o640)
+		return f
+	}
+	long := "example.com/" + strings.Repeat("x", 600)
+	if m, r := goModFile(write("module " + long + "\nrequire example.com/a v1\n")); m != "" || strings.Join(r, ",") != "example.com/a" {
+		t.Fatalf("long module: %q %v", m, r)
+	}
+	// A require too long to record could hide a module that refers to anything: it may.
+	if _, r := goModFile(write("module m\nrequire (\n\texample.com/a v1\n\t" + long + " v1\n)\n")); strings.Join(r, ",") != "*" {
+		t.Fatalf("long require: %v", r)
+	}
+	var many strings.Builder
+	many.WriteString("module m\nrequire (\n")
+	for i := 0; i <= maxRequires; i++ {
+		fmt.Fprintf(&many, "\texample.com/r%d v1\n", i)
+	}
+	many.WriteString(")\n")
+	if _, r := goModFile(write(many.String())); strings.Join(r, ",") != "*" {
+		t.Fatalf("many requires: %d", len(r))
+	}
+	if m, r := goModFile(write("module m\n" + strings.Repeat("// padding\n", 30000))); m != "" || r != nil {
+		t.Fatalf("oversized go.mod read: %q %v", m, r)
+	}
+}
