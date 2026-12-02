@@ -88,7 +88,7 @@ if [ "$run_suite" = 1 ]; then
     # running image so this also works with a remote Docker daemon.
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
-    tar --exclude='__pycache__' -cf "$test_archive" tests bench k8s ci/capture-prompt.py ci/trusted.py \
+    tar --exclude='__pycache__' -cf "$test_archive" tests bench k8s ci/capture-prompt.py ci/trusted.py ci/suite-audit.py \
         ci/smoke-laya.py ci/smoke-laya.sh ci/smoke-code-intel.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
         Dockerfile laya-service/Dockerfile code-intel/Dockerfile code-intel/indexers/package.json code-intel/compare.py \
         compose.yaml compose.shepherd.yaml compose.trusted.yaml \
