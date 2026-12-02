@@ -234,6 +234,20 @@ def publication_keys(project, number, head, body, dedupe_body=None, legacy_dedup
             for key_body in key_bodies]
 
 
+def prune_kept_bodies(directory):
+    """Remove the whole summary bodies an earlier build kept beside its receipts, once per state volume: no
+    build reads them any more, and they hold full review text."""
+    done = directory / "kept-bodies.pruned"
+    if done.exists():
+        return
+    try:
+        for kept in directory.glob("*.body"):
+            kept.unlink(missing_ok=True)
+        private_file(done, "")
+    except OSError as err:
+        log.warning("Could not remove the kept summary bodies (%s)", type(err).__name__)
+
+
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None,
                  keep=None):
     """Publish `body` once per change and head.
@@ -274,10 +288,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
                 except OSError:
                     pass
         if keep is not None:
-            try:  # A whole body an earlier build kept for this comment is no longer read.
-                (directory / (keys[0] + ".body")).unlink(missing_ok=True)
-            except OSError:
-                pass
+            prune_kept_bodies(directory)
         marker = None
         if recovery is not None and not posted:
             path, outcome = recovery

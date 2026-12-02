@@ -1350,7 +1350,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         raise ReviewError("Review exceeded the forge comment limit")
     if recovery is not None:
         options["recovery"] = recovery
-    # Kept whenever there are findings past the cap, accepted or not, so the kept body is always the latest.
+    # Kept whenever there are findings past the cap, accepted or not, so the record is always this summary's.
     mine = [key for key, _ in items[:held.get("shown", 0)]]
     if past_cap:
         options["keep"] = json.dumps(mine)

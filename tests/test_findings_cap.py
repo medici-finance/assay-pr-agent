@@ -472,10 +472,13 @@ class MoreFindingsTests(unittest.TestCase):
             self.assertEqual(len(recorded), 1)
             self.assertLess(recorded[0].stat().st_size, 4096)
             # A body an earlier build kept beside a summary already posted is removed on the next run.
-            stale = recorded[0].with_suffix(".body")
-            stale.write_text("an earlier build's kept body")
+            # The whole bodies an earlier build kept, for this summary or any other, are removed once.
+            (publications / "kept-bodies.pruned").unlink()
+            stale = [recorded[0].with_suffix(".body"), publications / ("0" * 64 + ".body")]
+            for path in stale:
+                path.write_text("an earlier build's kept body")
             cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
-            self.assertFalse(stale.exists())
+            self.assertFalse(any(path.exists() for path in stale))
 
     def test_a_retry_never_takes_a_summary_past_its_limit_of_follow_ups(self):
         report = self.receipted(self.report(6, 80, message="m" * 900))
