@@ -929,8 +929,8 @@ func TestADefinitionByNameStopsAtTheFirstModuleThatKnowsIt(t *testing.T) {
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
 	// a, first, is taken to require anything and does not use yaml; b and c both require it,
-	// and b uses it. b answers; c is not loaded, and d, whose path is unknown and whose go.mod
-	// rules yaml out, is listed, not loaded, as for any dependency's definition.
+	// and b uses it. b answers; c is not loaded, and is listed as not searched, as is d, whose
+	// path is unknown and whose go.mod rules yaml out, as for any dependency's definition.
 	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
 	dir := store.HeadDir(repoName, sha1)
 	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: yaml, typed: true}}})
@@ -944,7 +944,7 @@ func TestADefinitionByNameStopsAtTheFirstModuleThatKnowsIt(t *testing.T) {
 	st.Indexers = append(st.Indexers, d)
 	store.WriteStatus(st)
 	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
-	if out["status"] != StatusOK || out["symbol"] != yaml || jsonString(out["incomplete"]) != `["go:d"]` {
+	if out["status"] != StatusOK || out["symbol"] != yaml || jsonString(out["incomplete"]) != `["go:c","go:d"]` {
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
@@ -1170,6 +1170,30 @@ func TestAModuleDeclaringTheStandardLibraryPathIsSearchedForItsOwnSymbols(t *tes
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestAModuleOfUnknownPathThatNamesADependencyAnswersItsDefinitionByName(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, first, is taken to require anything and does not use yaml; b requires it and does not
+	// use it; c, whose path is unknown, requires and uses it. c answers, searched, not listed.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	dir := store.HeadDir(repoName, sha1)
+	addModuleC(t, store, "", "gopkg.in/yaml.v3")
+	ic := encodeIndex("file:///src/c", fixtureDoc{"c.go", []fixtureOcc{{rng: []int32{1, 3, 4}, symbol: yaml, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-c.scip"), ic, 0o640)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires = []string{"*"}
+	st.Indexers[3].Bytes, st.Indexers[3].RequiresAny = int64(len(ic)), boolPtr(false)
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
+	if out["status"] != StatusOK || out["symbol"] != yaml || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b go:c" {
 		t.Fatalf("loads %v", got)
 	}
 }
