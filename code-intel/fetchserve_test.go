@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -608,5 +609,24 @@ func TestAKeptAliveConnectionStartsWithoutTheLastWriteDeadline(t *testing.T) {
 	}
 	if conns.Load() != 1 {
 		t.Fatalf("%d connections: the second request did not reuse the first", conns.Load())
+	}
+}
+
+func TestARefusedPeerThatStopsSendingIsDropped(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	_, client := testFetchService(t, Repos{repoName: repo}, repo, func(s *FetchServer, _ *http.Server) {
+		s.stall = 300 * time.Millisecond
+	})
+	c, err := net.Dial("tcp", strings.TrimPrefix(client.URL, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	// No secret, a body announced and never sent.
+	fmt.Fprintf(c, "POST /v1/snapshot HTTP/1.1\r\nHost: x\r\nContent-Length: 1000\r\n\r\n")
+	c.SetReadDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.ReadAll(c); err != nil {
+		t.Fatalf("the service kept a refused peer's connection: %v", err)
 	}
 }

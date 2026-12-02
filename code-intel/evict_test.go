@@ -805,3 +805,19 @@ func TestAFetchedRepositorysWarmedHeadIsItsTip(t *testing.T) {
 		t.Fatalf("an unreadable tip removed a head: %v", err)
 	}
 }
+
+func TestAnUnmovedTipIsNotWrittenAgain(t *testing.T) {
+	store := testStore(t)
+	if err := store.RecordTip(repoName, sha1); err != nil {
+		t.Fatal(err)
+	}
+	// Most warm requests name the head already recorded: they write nothing, so a tips
+	// directory that cannot be written does not fail them.
+	if err := os.Chmod(store.tipsDir(), 0o500); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Chmod(store.tipsDir(), 0o700) })
+	if err := store.RecordTip(repoName, sha1); err != nil {
+		t.Fatalf("an unchanged tip was written again: %v", err)
+	}
+}

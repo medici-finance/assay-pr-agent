@@ -80,7 +80,11 @@ func (s *Store) RecordTip(repo, sha string) error {
 	if !fullSHA.MatchString(sha) {
 		return errors.New("not a full commit id")
 	}
-	return writeAtomic(filepath.Join(s.tipsDir(), repoID(repo)), []byte(sha+"\n"))
+	path := filepath.Join(s.tipsDir(), repoID(repo))
+	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == sha {
+		return nil // the branch has not moved: most warm requests
+	}
+	return writeAtomic(path, []byte(sha+"\n"))
 }
 
 // recordedTip is the head RecordTip last recorded for a repository's index directory, as a ref

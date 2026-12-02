@@ -122,14 +122,15 @@ func refuse(w http.ResponseWriter, status int, unavailable bool, msg string) {
 }
 
 func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
+	rc := http.NewResponseController(w)
+	// The request is read whole, within the stall bound, before it may take a slot: a peer that
+	// stops sending holds no slot, only its own connection, and that not for long. Set before
+	// anything is answered, so a refused request's unread body is not waited for without end.
+	rc.SetReadDeadline(time.Now().Add(s.stall))
 	if !s.authorized(r) {
 		refuse(w, http.StatusUnauthorized, true, "unauthorized")
 		return
 	}
-	rc := http.NewResponseController(w)
-	// The request is read whole, within the stall bound, before it may take a slot: a peer that
-	// stops sending holds no slot, only its own connection, and that not for long.
-	rc.SetReadDeadline(time.Now().Add(s.stall))
 	body, err := io.ReadAll(io.LimitReader(r.Body, 4097))
 	if err != nil || len(body) > 4096 {
 		refuse(w, http.StatusBadRequest, true, "bad request")
