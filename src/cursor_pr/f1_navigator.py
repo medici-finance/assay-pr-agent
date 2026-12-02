@@ -658,10 +658,17 @@ def served(nav, path, receipt):
 def coverage(nav, receipts, seconds=SHAPE_SECONDS):
     """Replay a pass's diff receipts: the paths whose every changed row arrived whole, and the paths
     of which any non-empty row arrived. Patch shapes not already known are computed only within
-    seconds; a path left without one counts as not opened."""
+    seconds; a path left without one counts as not opened. Once the deadline has passed the log is read
+    no further, except to find the pass's first non-empty page, so a pass that read diffs never looks
+    as if it read none. The pages left unread stay uncredited.
+
+    Served lines are kept for this pass alone: a finding may cite only what its own pass received."""
     complete, touched, progress = set(), set(), {}
+    nav.served_heads = {}
     deadline = time.monotonic() + seconds
     for receipt in receipts:
+        if touched and time.monotonic() >= deadline:
+            break
         try:
             path = nav.real(receipt["path"])
         except (ValueError, OSError, subprocess.SubprocessError):

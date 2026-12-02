@@ -1106,6 +1106,19 @@ class F1Tests(unittest.TestCase):
                             changed_file="many.txt", changed_line=3)
                 self.assertEqual(len(f1.validated([item], nav)[0]), 1)
                 self.assertEqual((kept(3), kept(19)), (1, 0))
+                # The next pass's replay starts afresh: it cites only what that pass was served.
+                f1_navigator.coverage(nav, [])
+                self.assertEqual(kept(3), 0)
+
+    def test_a_spent_replay_budget_stops_reading_the_log(self):
+        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def receipts():
+                for n in range(2):
+                    yield {"path": "x.py", "column": 1, "rows": [[n + 1, None, True]]}
+                raise AssertionError("read on after the deadline")
+            # The pass still shows it read a diff; the pages left unread stay uncredited.
+            self.assertEqual(f1_navigator.coverage(nav, receipts(), seconds=-1), (set(), {"x.py"}))
 
     def test_a_timed_out_git_call_is_an_input_error(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
