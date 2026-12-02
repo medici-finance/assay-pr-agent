@@ -81,10 +81,11 @@ backend) answers 401 and is not cached either.
 
 Each request that misses the cache asks Kubernetes itself, within its own 3 s, and never waits
 for another request's review. Requests that miss the same key at the same time each ask. If
-their answers disagree, because a permission changed meanwhile, neither answer is cached and
-the key stays uncached for 3 s, so each request in that time is answered by Kubernetes. The
-service keeps up to 1024 allows and, apart from them, up to 1024 refusals. When either is
-full, only its oldest entry is dropped, so bad tokens neither flush the allows nor go uncached.
+their answers differ, because a permission changed while they ran, none of those answers is
+cached, and requests for the key are answered by Kubernetes until a review runs with no
+differing answer beside it. The service keeps up to 1024 allows and, apart from them, up to
+1024 refusals, and a full one drops only its oldest entry. Refused tokens therefore cannot
+flush the allows, and a refusal is cached however many allows there are.
 
 ## The sandbox
 

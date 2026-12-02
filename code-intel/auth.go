@@ -110,14 +110,15 @@ type subjectAccessReview struct {
 // A request that misses the cache runs its own review under its own context and waits for
 // nobody else's, so one request's deadline, cancellation or stalled review never reaches
 // another. Requests that miss one key at the same time therefore each ask Kubernetes, and
-// their reviews can finish in any order. When they agree, that order does not matter. When one
-// allows and another refuses, a permission changed while they ran and nothing tells which
-// answer is the newer one, so neither is cached: the key stays uncached for authTimeout, by
-// when every review that overlapped them has ended, and each request in that time asks
-// Kubernetes. An extra review is the price; a stale allow or a stale refusal is not served.
+// their reviews can finish in any order. When one allows and another refuses, a permission
+// changed while they ran and nothing tells which answer is the newer one. So a decision is
+// cached only if no decision for its key changed while its review ran: each decision returned
+// meanwhile, its own included, was the same as the one before. The reviews of a key that are
+// under way keep that record between them (flight), for as long as any of them runs. After a
+// change, the requests that follow ask Kubernetes until one of their reviews runs without one.
 //
-// Allows and refusals are kept apart, each up to MaxCached, so no number of refused tokens can
-// push out an allow or leave a refusal uncached.
+// Allows and refusals are kept apart, each up to MaxCached, so refused tokens cannot push out
+// an allow, and a refusal is cached however many allows there are.
 type KubeAuthorizer struct {
 	API       KubeAPI
 	Audience  string
@@ -127,10 +128,17 @@ type KubeAuthorizer struct {
 	MaxCached int           // allows kept at most, and refusals kept at most; zero: 1024
 	now       func() time.Time
 
-	mu        sync.Mutex
-	allows    cache
-	refusals  cache // never one for a key that has an allow
-	contested cache // keys whose overlapping reviews disagreed; nothing is cached for one
+	mu       sync.Mutex
+	allows   cache
+	refusals cache                // never one for a key that has an allow
+	flights  map[[32]byte]*flight // the keys that have a review under way
+}
+
+// flight is what the reviews of one key that are under way know of each other.
+type flight struct {
+	reviews int      // how many are under way
+	last    Decision // the latest decision one of them returned; Unavailable: none yet
+	changes int      // how many of their decisions differed from the one before
 }
 
 func (a *KubeAuthorizer) clock() time.Time {
@@ -152,48 +160,70 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 		return Unauthenticated, "no bearer token"
 	}
 	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
-	if c, ok := a.lookup(key); ok {
+	c, changes, ok := a.begin(key)
+	if ok {
 		return c.decision, c.reason
 	}
-	d, reason, cacheable := a.review(ctx, token, verb, repo)
-	if d != Unavailable && cacheable {
-		a.store(key, d, reason)
-	}
+	d, reason, cacheable := Unavailable, "", false
+	// Deferred, so that a review that panics still leaves its key's flight.
+	defer func() { a.finish(key, changes, d, reason, cacheable) }()
+	d, reason, cacheable = a.review(ctx, token, verb, repo)
 	return d, reason
 }
 
-// lookup returns key's live cached decision.
-func (a *KubeAuthorizer) lookup(key [32]byte) (cached, bool) {
+// begin returns key's live cached decision. If there is none, it counts the caller's review
+// into the key's flight and returns the flight's changes so far, for finish.
+func (a *KubeAuthorizer) begin(key [32]byte) (cached, int, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	now := a.clock()
 	if c, ok := a.allows.get(key, now); ok {
-		return c, true
+		return c, 0, true
 	}
-	return a.refusals.get(key, now)
+	if c, ok := a.refusals.get(key, now); ok {
+		return c, 0, true
+	}
+	f := a.flights[key]
+	if f == nil {
+		if a.flights == nil {
+			a.flights = map[[32]byte]*flight{}
+		}
+		f = &flight{last: Unavailable}
+		a.flights[key] = f
+	}
+	f.reviews++
+	return cached{}, f.changes, false
 }
 
-// store caches the decision of a finished review, unless a review of the same key that
-// overlapped it decided the opposite. A review runs only after a miss, so a live entry of the
-// other kind can only come from such a review.
-func (a *KubeAuthorizer) store(key [32]byte, d Decision, reason string) {
+// finish takes a review out of its key's flight and caches its decision, unless a decision
+// for the key has changed since the review began, when begin returned changes. A change also
+// drops what is cached for the key. An outage or an uncacheable refusal is no decision: it
+// changes nothing and is not cached.
+func (a *KubeAuthorizer) finish(key [32]byte, changes int, d Decision, reason string, cacheable bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
+	f := a.flights[key]
+	if f.reviews--; f.reviews == 0 {
+		delete(a.flights, key)
+	}
+	if d == Unavailable || !cacheable {
+		return
+	}
+	if f.last != Unavailable && f.last != d {
+		f.changes++
+		a.allows.remove(key)
+		a.refusals.remove(key)
+	}
+	f.last = d
+	if f.changes != changes {
+		return
+	}
 	now := a.clock()
-	if _, ok := a.contested.get(key, now); ok {
-		return
+	if d == Allowed && a.Allow > 0 {
+		a.allows.put(cached{key, d, reason, now.Add(a.Allow)}, a.maxCached())
 	}
-	same, other, ttl := &a.refusals, &a.allows, a.Deny
-	if d == Allowed {
-		same, other, ttl = &a.allows, &a.refusals, a.Allow
-	}
-	if _, ok := other.get(key, now); ok {
-		other.remove(key)
-		a.contested.put(cached{key: key, expires: now.Add(authTimeout)}, a.maxCached())
-		return
-	}
-	if ttl > 0 {
-		same.put(cached{key, d, reason, now.Add(ttl)}, a.maxCached())
+	if d != Allowed && a.Deny > 0 {
+		a.refusals.put(cached{key, d, reason, now.Add(a.Deny)}, a.maxCached())
 	}
 }
 
