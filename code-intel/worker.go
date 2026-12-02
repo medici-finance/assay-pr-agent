@@ -34,7 +34,7 @@ type Worker struct {
 	// clones is code-intel's own clones volume, read-only here, and fetch asks the fetch
 	// container to bring a commit into a repository's clone (fetch.go).
 	clones string
-	fetch  func(ctx context.Context, repo, sha string) error
+	fetch  func(ctx context.Context, repo Repo, sha string) error
 }
 
 // Index builds the indexes of one head into its head directory and returns its status.
@@ -78,9 +78,12 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	}
 	checkout, err := w.checkout(ctx, repo, req.SHA)
 	if err != nil {
-		// A forge outage or a restarting fetch container is not the commit's fault: it does not
-		// use up one of the head's attempts.
-		st.Attempts--
+		// A fetch service that is starting, restarting or busy is not the commit's fault: that
+		// does not use up one of the head's attempts. A fetch that ran and failed does.
+		// On shutdown Loop gives the attempt back itself.
+		if errors.Is(err, ErrFetchUnavailable) && ctx.Err() == nil {
+			st.Attempts--
+		}
 		return fail(fmt.Errorf("fetch: %w", err))
 	}
 	snap, err := TakeSnapshot(ctx, checkout, req.SHA, src, job, w.snapshot)
@@ -176,7 +179,7 @@ func (w *Worker) checkout(ctx context.Context, repo Repo, sha string) (string, e
 	if w.fetch == nil || w.clones == "" {
 		return "", errors.New("no fetch service is configured")
 	}
-	if err := w.fetch(ctx, repo.Name, sha); err != nil {
+	if err := w.fetch(ctx, repo, sha); err != nil {
 		return "", err
 	}
 	return ClonePath(w.clones, repo), nil

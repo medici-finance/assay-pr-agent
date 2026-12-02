@@ -142,8 +142,8 @@ spec:
           imagePullPolicy: IfNotPresent
           args: ["fetch"]
           env:
-            # One fetch of one commit, one commit deep, from start to finish. A fetch that
-            # moves under 1 KiB/s for a minute is dropped sooner.
+            # One fetch of one commit, one commit deep, from start to finish. A transfer that
+            # stays under 1 byte/s for two minutes is dropped sooner.
             - name: CODE_INTEL_FETCH_TIMEOUT_SECONDS
               value: "600"
             # The keys repos.json names in "token". Absent for public repositories only.

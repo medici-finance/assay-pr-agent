@@ -24,6 +24,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 )
@@ -157,7 +158,11 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 		// Killed or failed after index-pack had moved the pack into place (a ref lock, the
 		// free-space watcher racing the end): the commit is there whole, since index-pack
 		// writes a pack only once it is complete.
-		if hasCommit(ctx, dir, sha, f.home) {
+		// Checked on its own clock: the fetch may have failed because ctx ran out.
+		cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+		present := hasCommit(cctx, dir, sha, f.home)
+		ccancel()
+		if present {
 			return nil
 		}
 		if errors.Is(context.Cause(fctx), full) {
@@ -250,7 +255,7 @@ func (f *Fetcher) fetchConfig(remote string) []string {
 		"-c", "http.followRedirects=false", "-c", "credential.helper=", "-c", "core.askPass=",
 		"-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-c", "maintenance.auto=false",
 		"-c", "fetch.writeCommitGraph=false", "-c", "submodule.recurse=false",
-		"-c", "http.lowSpeedLimit=1024", "-c", "http.lowSpeedTime=60",
+		"-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=120",
 		// Every pack goes through index-pack, which moves it into place whole. unpack-objects
 		// (git's choice below 100 objects) writes the commit first, so a fetch killed part way
 		// could leave a commit without its tree, and the clone would answer that it has it.
@@ -275,8 +280,9 @@ func (f *Fetcher) git(ctx context.Context, dir, remote string, extra []string, a
 		}
 	}
 	cmd.Env = append(env, extra...)
-	var out strings.Builder
-	lw := &limitedWriter{w: &out, left: 2048}
+	// The end of the output: with --progress the start is all progress meter, and git's
+	// error comes last.
+	lw := &tailWriter{max: 2048}
 	cmd.Stdout, cmd.Stderr = lw, lw
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 	cmd.WaitDelay = 5 * time.Second
@@ -296,7 +302,7 @@ func (f *Fetcher) git(ctx context.Context, dir, remote string, extra []string, a
 	// git's helpers (git-remote-https, index-pack) are in the group: none outlives the run.
 	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
 	if err != nil {
-		f.logf("git %s: %v: %s", args[0], err, lastLine(out.String()))
+		f.logf("git %s: %v: %s", args[0], err, lastLine(strings.ReplaceAll(lw.String(), "\r", "\n")))
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
 			return fmt.Errorf("git %s: %w", args[0], err)
 		}
@@ -339,7 +345,11 @@ func hasCommit(ctx context.Context, dir, sha, home string) bool {
 // The socket protocol: one JSON request line, one JSON answer line, per connection.
 type fetchRequest struct {
 	Repo string `json:"repo"`
-	SHA  string `json:"sha"`
+	// The remote the asker's repos.json names: a fetcher that read another (one container
+	// restarted after the ConfigMap changed) refuses, rather than fill a clone the asker will
+	// not read.
+	Remote string `json:"remote"`
+	SHA    string `json:"sha"`
 }
 
 type fetchAnswer struct {
@@ -375,7 +385,7 @@ func (f *Fetcher) Serve(ctx context.Context, l net.Listener, repos Repos) error 
 			}()
 		default:
 			conn.SetWriteDeadline(time.Now().Add(time.Second))
-			json.NewEncoder(conn).Encode(fetchAnswer{Error: "busy"})
+			json.NewEncoder(conn).Encode(fetchAnswer{Error: busyAnswer})
 			conn.Close()
 		}
 	}
@@ -408,6 +418,8 @@ func (f *Fetcher) handle(ctx context.Context, conn net.Conn, repos Repos) {
 		answer.Error = "bad request"
 	} else if repo, ok := repos[req.Repo]; !ok || repo.Remote == "" {
 		answer.Error = "repository not configured for fetching"
+	} else if repo.Remote != req.Remote {
+		answer.Error = "the fetch service has another remote for this repository; restart the pod after changing repos.json"
 	} else if err := f.Ensure(ctx, repo, req.SHA); err != nil {
 		answer.Error = err.Error()
 	}
@@ -416,13 +428,13 @@ func (f *Fetcher) handle(ctx context.Context, conn net.Conn, repos Repos) {
 }
 
 // FetchClient asks the fetch container for a commit, waiting at most wait (and never past ctx).
-func FetchClient(socket string, wait time.Duration) func(context.Context, string, string) error {
-	return func(ctx context.Context, repo, sha string) error {
+func FetchClient(socket string, wait time.Duration) func(context.Context, Repo, string) error {
+	return func(ctx context.Context, repo Repo, sha string) error {
 		ctx, cancel := context.WithTimeout(ctx, wait)
 		defer cancel()
 		conn, err := dialFetch(ctx, socket)
 		if err != nil {
-			return fmt.Errorf("the fetch service is not reachable: %w", err)
+			return fmt.Errorf("%w: %v", ErrFetchUnavailable, err)
 		}
 		defer conn.Close()
 		if dl, ok := ctx.Deadline(); ok {
@@ -430,7 +442,7 @@ func FetchClient(socket string, wait time.Duration) func(context.Context, string
 		}
 		stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
 		defer stop()
-		if err := json.NewEncoder(conn).Encode(fetchRequest{Repo: repo, SHA: sha}); err != nil {
+		if err := json.NewEncoder(conn).Encode(fetchRequest{Repo: repo.Name, Remote: repo.Remote, SHA: sha}); err != nil {
 			return err
 		}
 		line, err := bufio.NewReader(&limitedReader{r: conn, left: 4096}).ReadBytes('\n')
@@ -443,6 +455,9 @@ func FetchClient(socket string, wait time.Duration) func(context.Context, string
 		var answer fetchAnswer
 		if err := json.Unmarshal(line, &answer); err != nil {
 			return errors.New("the fetch service sent a bad answer")
+		}
+		if answer.Error == busyAnswer {
+			return fmt.Errorf("%w: busy", ErrFetchUnavailable)
 		}
 		if answer.Error != "" {
 			return errors.New(answer.Error)
@@ -470,6 +485,35 @@ func dialFetch(ctx context.Context, socket string) (net.Conn, error) {
 		case <-time.After(time.Second):
 		}
 	}
+}
+
+// ErrFetchUnavailable is a fetch that never started: the fetch service could not be reached or
+// had no free connection. It says nothing about the commit.
+var ErrFetchUnavailable = errors.New("the fetch service is not available")
+
+const busyAnswer = "busy"
+
+// tailWriter keeps the last max bytes written.
+type tailWriter struct {
+	max int
+	b   []byte
+	mu  sync.Mutex
+}
+
+func (t *tailWriter) Write(p []byte) (int, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	t.b = append(t.b, p...)
+	if len(t.b) > t.max {
+		t.b = append(t.b[:0], t.b[len(t.b)-t.max:]...)
+	}
+	return len(p), nil
+}
+
+func (t *tailWriter) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return string(t.b)
 }
 
 type limitedReader struct {

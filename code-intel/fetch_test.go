@@ -317,6 +317,15 @@ func TestCloneFollowsTheRemote(t *testing.T) {
 	}
 }
 
+func TestTailWriterKeepsTheEnd(t *testing.T) {
+	w := &tailWriter{max: 8}
+	w.Write([]byte("Receiving objects: 1%\rReceiving objects: 2%\r"))
+	w.Write([]byte("fatal: x"))
+	if w.String() != "fatal: x" {
+		t.Fatalf("%q", w.String())
+	}
+}
+
 func TestValidRemote(t *testing.T) {
 	if err := validRemote("https://github.com/medici-finance/assay-pr-agent.git"); err != nil {
 		t.Fatal(err)
@@ -377,10 +386,14 @@ func TestFetchSocket(t *testing.T) {
 		time.Sleep(20 * time.Millisecond)
 	}
 	client := FetchClient(socket, 30*time.Second)
-	if err := client(context.Background(), repoName, prSHA); err != nil {
+	if err := client(context.Background(), repo, prSHA); err != nil {
 		t.Fatal(err)
 	}
-	for _, c := range []struct{ repo, sha string }{{"local", prSHA}, {"nope", prSHA}, {repoName, "main"}} {
+	moved := Repo{Name: repoName, Remote: "file:///elsewhere.git"}
+	for _, c := range []struct {
+		repo Repo
+		sha  string
+	}{{repos["local"], prSHA}, {Repo{Name: "nope", Remote: repo.Remote}, prSHA}, {repo, "main"}, {moved, prSHA}} {
 		if err := client(context.Background(), c.repo, c.sha); err == nil {
 			t.Errorf("%v accepted", c)
 		}
@@ -408,11 +421,11 @@ func TestFetchSocket(t *testing.T) {
 		lateDone <- serveFetch(ctx, late, g, repos)
 	}()
 	defer func() { cancel(); <-lateDone }()
-	if err := FetchClient(late, 20*time.Second)(context.Background(), repoName, prSHA); err != nil {
+	if err := FetchClient(late, 20*time.Second)(context.Background(), repo, prSHA); err != nil {
 		t.Fatalf("a fetch service that came up late: %v", err)
 	}
 	start := time.Now()
-	if err := FetchClient(filepath.Join(dir, "slow.sock"), 200*time.Millisecond)(context.Background(), repoName, prSHA); err == nil {
+	if err := FetchClient(filepath.Join(dir, "slow.sock"), 200*time.Millisecond)(context.Background(), repo, prSHA); err == nil {
 		t.Fatal("a server that never answered was taken as success")
 	}
 	if time.Since(start) > 3*time.Second {
@@ -431,16 +444,22 @@ func TestWorkerIndexesFromItsOwnClone(t *testing.T) {
 	w, _ := testWorker(t, "", Tools{ScipPython: stubTool(t, "ok")}, 10*time.Second)
 	w.repos = Repos{repoName: repo}
 	w.clones = f.root
-	w.fetch = func(ctx context.Context, name, sha string) error { return f.Ensure(ctx, w.repos[name], sha) }
+	w.fetch = func(ctx context.Context, r Repo, sha string) error { return f.Ensure(ctx, r, sha) }
 	st := w.Index(context.Background(), Request{Repo: repoName, SHA: prSHA})
 	if st.State != StateReady || st.Snapshot.Files != 2 {
 		t.Fatalf("%+v", st)
 	}
 	// A failed fetch fails the head; nothing is indexed from anywhere else.
-	w.fetch = func(context.Context, string, string) error { return errors.New("forge unreachable") }
+	w.fetch = func(context.Context, Repo, string) error { return errors.New("forge unreachable") }
 	other := strings.Repeat("3", 40)
 	st = w.Index(context.Background(), Request{Repo: repoName, SHA: other})
-	if st.State != StateFailed || !strings.HasPrefix(st.Error, "fetch: ") || len(st.Indexers) != 0 || st.Attempts != 0 {
+	if st.State != StateFailed || !strings.HasPrefix(st.Error, "fetch: ") || len(st.Indexers) != 0 || st.Attempts != 1 {
+		t.Fatalf("%+v", st)
+	}
+	// A fetch service that could not be reached does not use up an attempt.
+	w.fetch = func(context.Context, Repo, string) error { return fmt.Errorf("%w: refused", ErrFetchUnavailable) }
+	st = w.Index(context.Background(), Request{Repo: repoName, SHA: strings.Repeat("5", 40)})
+	if st.State != StateFailed || st.Attempts != 0 {
 		t.Fatalf("%+v", st)
 	}
 	w.fetch = nil

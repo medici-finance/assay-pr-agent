@@ -104,46 +104,55 @@ RuntimeDefault seccomp profile. None has model credentials. See
 
 code-intel does not read the reviewer's checkouts. Each repository in `repos.json` names an
 `https` remote, and the `fetch` container keeps a bare clone of it under `/clones`, in a
-directory named by a hash of the repository name (no name can reach another directory). When the
-worker takes a request, it asks `fetch`, over a Unix socket on a volume only the two share, for
-that commit. If the clone lacks it, `fetch` fetches exactly that commit, one commit deep
-(`git fetch --depth=1 -- <remote> <sha>`, no tags, no submodules), and the worker snapshots from
-the clone. The forge must serve a commit by its id: GitHub does for any commit reachable from a
-branch or a pull request head.
+directory named by a hash of the repository's name and remote (no name can reach another
+directory, and a name pointed at another remote gets a new clone). When the worker takes a
+request, it asks `fetch`, over a Unix socket on a volume only the two share, for that commit.
+If the clone lacks it, `fetch` fetches exactly that commit, one commit deep
+(`git fetch --depth=1 -- <remote> +<sha>:refs/code-intel/last`, no tags, no submodules), and
+the worker snapshots from the clone. The forge must serve a commit by its id: GitHub does for
+any commit reachable from a branch or a pull request head.
 
-- **Bounded.** One fetch per repository at a time, `CODE_INTEL_FETCH_TIMEOUT_SECONDS` (600) per
-  fetch, and a fetch that moves under 1 KiB/s for a minute is dropped sooner. git and its helpers
-  run in their own process group, killed at the deadline, and `index-pack` runs one thread. A
-  fetch is refused, or killed, when it would leave less than 1 GiB free on the clones volume.
-  The lock and partial pack a killed fetch leaves are removed before the next. The worker waits
-  at most twice the timeout plus 30 s (set the same timeout in both containers), and never past
-  its own per-commit deadline; the fetch stops when the worker hangs up. The worker indexes one
-  head at a time, so a slow fetch holds up the queue for that long.
+- **Bounded.** One fetch per repository at a time and `CODE_INTEL_FETCH_TIMEOUT_SECONDS` (600)
+  per fetch; a transfer that stays under 1 byte/s for two minutes is dropped sooner (the forge's
+  progress messages keep a slow start alive). git and its helpers run in their own process
+  group, killed at the deadline, and `index-pack` runs one thread. A fetch is refused, or
+  killed, when it would leave less than 1 GiB free on the clones volume. The locks and partial
+  pack a killed fetch leaves are removed before the next. The worker waits at most twice the
+  timeout plus 30 s (set the same timeout in both containers), within its per-commit deadline
+  (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`), which the fetch therefore shares with the indexers.
+  The fetch stops when the worker hangs up. The worker indexes one head at a time, so a slow
+  fetch holds up the queue for that long.
 - **Fails closed.** A fetch that fails or times out, or a remote that does not send the commit,
-  fails the head (`fetch: ...` in its status; queries answer `not_indexed`), without using up
-  one of its attempts: a forge outage is not the commit's fault. Every pack goes
-  through `index-pack`, which moves it into place whole, so a killed fetch never leaves a commit
-  without its tree. Nothing falls back
-  to another copy of the repository. A failed head is retried as any other.
+  fails the head (`fetch: ...` in its status; queries answer `not_indexed`), and counts as one
+  of its three attempts. Only a fetch that never started (the fetch container unreachable or
+  busy) does not. Every pack goes through `index-pack`, which moves it into place whole, so a
+  killed fetch never leaves a commit without its tree. Nothing falls back to another copy of
+  the repository. A fetch request names the remote the worker read; a fetch container that read
+  another (the ConfigMap changed and only one container restarted) refuses it.
 - **Hardened git.** No system or global configuration, no prompt or credential helper, the
-  remote's `https` scheme only (`protocol.allow=never`), no redirects, no hooks, no automatic gc.
-  The remote is validated when `repos.json` loads: `https`, a host and a path, and no user, query
-  or fragment. The commit id must be a full hex id, and `--` ends git's options before both.
+  remote's `https` scheme only (`protocol.allow=never`), no redirects (a renamed repository
+  needs its new remote in `repos.json`), no hooks, no automatic gc. The remote is validated
+  when `repos.json` loads: `https`, a host and a path, and no user, query or fragment. The
+  commit id must be a full 40-character hex id, and `--` ends git's options before both.
 - **Credentials.** A public repository needs none, and none is sent. A private one names, in
   `"token"`, a key of the optional `code-intel-fetch-credentials` Secret, which holds a read-only
   token and is mounted into the `fetch` container only. The token is read on every fetch (a
   rotated one is used at once) and given to that one git process as an `Authorization` header
   scoped to the remote's URL, through its environment: never in an argument, the clone's
-  configuration, a status or the log. A private repository whose key is missing is not fetched.
+  configuration, a status or the log. The user name sent with it is `x-access-token` for
+  github.com and `oauth2` for other hosts (GitLab). A private repository whose key is missing
+  is not fetched.
 - **Space.** Clones are never garbage-collected or repacked (the worker reads a clone while the
   next fetch writes it), so the volume grows with the commits fetched, and each fetch adds a
-  pack, which slows object lookups once there are thousands. The last commit fetched is kept as a
-  ref, so the next fetch receives only the objects that commit lacks. Each commit fetched also stays
-  in the clone's `shallow` list, which every later fetch sends to the forge.
+  pack, which slows object lookups once there are thousands. The last commit fetched is kept as
+  a ref, so the next fetch receives only the objects that commit lacks. Each commit fetched also
+  stays in the clone's `shallow` list, which every later fetch sends to the forge. A clone left
+  by a changed remote is not removed. Deleting a clone's directory, or the volume, resets it:
+  the next request clones again.
 - **Large repositories.** The first fetch of a repository brings its whole tree. One of several
-  GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the `fetch`
-  container than the shipped 600 s and 1Gi; a killed first fetch starts again from nothing. Deleting a clone's directory, or the volume, resets it: the
-  next request clones again.
+  GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` (and a longer per-commit deadline) and
+  more memory for the `fetch` container than the shipped 600 s and 1Gi; a killed first fetch
+  starts again from nothing.
 - **Startup.** The worker waits up to a minute for the socket, so a head taken while `fetch` is
   starting or restarting does not fail for that alone.
 
