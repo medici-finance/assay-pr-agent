@@ -1411,8 +1411,8 @@ func TestTrashOverTheBudgetIsReported(t *testing.T) {
 	os.WriteFile(filepath.Join(stuck, "f"), make([]byte, 100), 0o640)
 	os.Chmod(stuck, 0o500)
 	t.Cleanup(func() { os.Chmod(stuck, 0o750) })
-	// Large enough that the trash's 100 bytes stay under its share of the budget: the rule weighs
-	// the head alone, and does not wait.
+	// Large enough that the trash's 100 bytes stay under its share of the budget; the head alone
+	// fits, so nothing is taken for the trash.
 	kept := head(t, store, sha1, StateReady, 20000, now.Add(-2*time.Hour))
 	sk, _ := treeSize(context.Background(), kept)
 	policy := testPolicy

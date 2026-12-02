@@ -358,7 +358,7 @@ var errTrashWaits = errors.New("the index tree is over its budget, and the size 
 
 // errTrashHolds reports a pass whose live heads fit the budget but whose trash, which it could not
 // delete, takes the volume over it. No head is taken for those bytes.
-var errTrashHolds = errors.New("the index tree is over its budget because of trash the pass could not delete")
+var errTrashHolds = errors.New("the index tree is over its budget because of trash the pass could not delete or leaves in place")
 
 // busy covers a failed head too: its status holds the attempt count that stops a commit which kills
 // the worker from being run again, and it is only a small file.
@@ -393,15 +393,16 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// live is what the heads this pass can judge hold, trash what it could not delete. Trash still
 	// takes room, but no removal can give it back, so the size rule never takes a head for it: the
 	// rule weighs live bytes against the budget alone. A small remnant does not pause the rule while
-	// the live heads are over the budget on their own; trash an earlier pass left that holds more
-	// than trashSlack of the budget does (see below).
+	// the live heads are over the budget on their own; trash earlier passes left past 1/trashSlack of
+	// the budget or trashSlackEntries entries does (see below).
 	var live, trash int64
 	var stray int64 // files under trash names: reported, never waited for
 	trashEntries := 0
 	// A deletion that fails in this pass stops the size rule for the rest of it: its cause may hold
 	// for every head, and the rule must not take one served head after another out of the tree
 	// while freeing nothing. What it left is trash to the next pass, which waits for it only past
-	// its share of the budget (trashSlack) or when it cannot be measured.
+	// its share of the budget (1/trashSlack), past trashSlackEntries entries, or when it cannot be
+	// measured.
 	failedDelete := false
 	// A directory the scan cannot list hides bytes it cannot count: the size rule waits for it, as it
 	// does for unreadable refs.
@@ -416,7 +417,11 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		// following any link inside it (an earlier version's entry whose head is a link still holds
 		// whatever files sit beside it).
 		// A file's bytes still show in the over-budget report.
-		if info, lerr := os.Lstat(entry); lerr == nil && !info.IsDir() {
+		info, lerr := os.Lstat(entry)
+		if errors.Is(lerr, fs.ErrNotExist) {
+			return // gone since it was listed: nothing left to count or wait for
+		}
+		if lerr == nil && !info.IsDir() {
 			if info.Mode().IsRegular() {
 				stray += info.Size()
 			}
