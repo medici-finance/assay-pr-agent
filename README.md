@@ -789,6 +789,33 @@ Run `cursor-review-usage --state-dir /state --since 2026-11-01 --until 2026-12-0
 
 When `outcomes.sqlite3` holds a ledger written by this build, each repository shows `finding_outcomes`: the open findings and repeat sightings that the ledger derives for the changes in the selected period. These counts cover each change's whole history, not only the selected dates, and they are `null` when there is no ledger. Usage is only recorded for poller reviews, and the report contains no source, model output, or forge credentials.
 
+### Triage issues
+
+`review-triage` reports whether an issue looks delivered or stale. It is an operator command, advisory and read-only. It makes no model call and no forge write, and it never labels, closes or assigns anything. Run it where the reviewer's settings and credentials are available, such as inside the container:
+
+```sh
+review-triage --issue org/repo#42          # one issue
+review-triage --sweep org/repo             # every open issue, one line each
+review-triage --sweep org/repo --json      # the same report as JSON
+```
+
+The address must name a configured project. The default branch is the `HEAD` of the project's checkout, so keep that checkout on the integration branch and refreshed (a managed checkout already is). For each issue, the report gives:
+
+- **Merged changes that link to it.** These are merged changes whose title or description closes the issue (`Closes`, `Fixes`, `Resolves`, `Implements`), refers to it (`Addresses part of`, `Part of`, `Refs`, `Relates to`), or mentions it. Each comes with its merge commit when local Git shows one.
+- **Commits that name it.** These are commits on the default branch whose message names the issue.
+- **Its references.** Every `#N` and same-project link in the issue, and on GitLab every `!N`, with its state: open, closed or merged. A merged change comes with its merge commit when local Git shows one.
+- **Its cited commits.** Any commit ID the issue cites, whether it is on the default branch, and if so how many commits the branch has moved past it.
+- **Its paths and identifiers.** Each path and identifier the issue names in backticks, and whether it exists at the default branch. A missing path is marked either as removed since or as never in history.
+- **Closest titles.** The 8 issues and changes, open or closed, whose titles share the most words with the issue's title. These are candidates, never verdicts.
+
+An issue is flagged `delivered?` when a merged change, or a commit on the default branch, closes it. It is flagged `stale?` when a cited commit is not on the default branch or not in local Git, or when a named path existed in history but is gone from the default branch. Every flag lists its evidence. A sweep prints one line per open issue with its flags and evidence.
+
+The forge reads go through the `pr-agent-forge` helper and Assay's forge library (Assay v1.0.97), with the reviewer credential. On GitHub, the App needs **Issues** read, which setup requests. On GitLab, the Reporter token that setup creates is enough. GitLab confidential issues are excluded everywhere: they are never reported, never shown as references or candidates, and never counted. A sweep reports how many it skipped.
+
+Each run is bounded. It reads one issue listing and one change listing, each capped by the library at 25 pages of 100 and 8 MiB. It makes at most 200 single-issue reads, which GitLab needs to see the confidential flag; GitHub needs only the listings. It scans the latest 10,000 commits of the default branch and stops after 10 minutes. When a listing stops early, the read budget runs out, or local history is shallow, the report says what is incomplete and does not treat a missing record as evidence of absence.
+
+This is the first cut. It does not read timeline cross-references. It finds linked changes only from the descriptions in the bounded change listing, and it reports a merge commit only when local Git shows one. A fuller report waits for Assay to expose merge commits and the changes that close or cross-reference an issue (medici-finance/assay#8052).
+
 ### Static analysis
 
 ShellCheck and actionlint run on the reviewed head’s Git blobs in a temporary directory. The runner uses stdin and the tool defaults. To avoid duplicate shell findings, actionlint’s embedded ShellCheck integration is disabled. Standalone ShellCheck covers changed `.sh` and `.bash` files. If a forge head is absent locally, an applicable scanner reports `could-not-check`. For modified files with an available immutable base, the same tool checks the base blob when a head finding maps to unchanged source. The JSON and model evidence keep the head diagnostics and mark matches with `baseline_match`. A complete review groups matches that were shown to the model. The comment lists each match the model could not see. A matched warning can still lead to a model finding if the patch changes its reachability or impact. A failed or unavailable comparison leaves each head diagnostic visible on its own. The extra scan uses local runtime only.

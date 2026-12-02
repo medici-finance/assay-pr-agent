@@ -24,6 +24,7 @@ cursor-review-laya-examples = "cursor_pr.laya_examples:main"
 cursor-review-rerun = "cursor_pr.native_rerun:main"
 cursor-review-index = "cursor_pr.repo_index:main"
 review-bench = "cursor_pr.bench:main"
+review-triage = "cursor_pr.triage:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

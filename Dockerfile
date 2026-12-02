@@ -5,7 +5,8 @@ ARG GIT_VERSION=2.56.1
 FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS forge
 ARG TARGETOS TARGETARCH
 ENV GOTOOLCHAIN=local GOOS=$TARGETOS GOARCH=$TARGETARCH
-ARG ASSAY_FORGE_COMMIT=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf
+# Assay v1.0.97, the first release whose forge library reads issues (used by review-triage).
+ARG ASSAY_FORGE_COMMIT=afc01d2f9a2450a9ae6bbafa67fe36e7640178ff
 RUN git init -q /assay \
     && git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$ASSAY_FORGE_COMMIT" \
     && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$ASSAY_FORGE_COMMIT" \
