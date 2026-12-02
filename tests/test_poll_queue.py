@@ -1130,11 +1130,13 @@ class RequestRowTests(unittest.TestCase):
             order = []
             with patch.object(cli, "mark_left_out", side_effect=lambda *a, **k: order.append("mark")) as mark, \
                  patch.object(cli.forge_status, "outcome", side_effect=lambda *a, **k: order.append("check") or "posted"), \
-                 patch.object(cli.inline, "outcome", return_value={"inline_publication": "posted"}):
+                 patch.object(cli.inline, "outcome",
+                              side_effect=lambda *a, **k: order.append("inline") or {"inline_publication": "posted"}):
                 cli.run_request(args)
         mark.assert_called_once()
         self.assertEqual(mark.call_args.args[:2], ("acme/api#3", head))
         self.assertEqual(order[0], "mark")
+        self.assertEqual(sorted(order[1:]), ["check", "inline"])
 
     def test_a_refused_confirmation_does_not_skip_an_ordinary_reviews_forge_writes(self):
         head = "b" * 40

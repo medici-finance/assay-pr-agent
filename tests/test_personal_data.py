@@ -333,29 +333,64 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual([row[1] for row in inline.comments(value)[0]], [1, 3])
 
     def test_a_replay_whose_refusal_the_recorded_findings_explain_fails_without_posting_again(self):
-        # Asked again, only the recorded finding is refused: leaving it out once more cannot clear the summary.
-        posts, extra, tries = [], ["OUTSIDE-ONLY"], []
+        # The helper's rules changed: it now refuses a line of the posted summary that is no finding's row. Asked
+        # again, only the recorded finding is refused: leaving it out once more cannot clear the summary.
+        posts, extra, tries = [], [None], []
 
         def forge(verb, project, *, publication, **_):
             body = publication["Body"]
             if verb == "comment":
                 tries.append(body)
-            if "HELPER-ONLY" in body or (verb == "comment" and extra[0] in body):
+            if "HELPER-ONLY" in body or (verb == "comment" and extra[0] and extra[0] in body):
                 raise ReviewError(REFUSAL.replace("comment", verb, 1))
-            if verb == "comment":
+            if verb == "comment" and not publication["AlreadyPosted"]:
                 posts.append(body)
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
             cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
                         project=project(tmp), state=Path(tmp))
+            extra[0], tries[:] = "1 finding left out", []
             value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
-            value["omitted"] = ["OUTSIDE-ONLY"]
-            posted, tries[:] = len(posts), []
             with self.assertRaises(ForgeCommentError):
                 cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
-        self.assertEqual(len(posts), posted)
+        self.assertEqual(len(posts), 1)
         self.assertEqual(len(tries), 1)  # The summary without the recorded finding, and no second try.
         self.assertFalse(any(issue.get("refused") for issue in value["findings"]))
+
+    def test_another_summary_with_the_same_findings_asks_about_each_row_itself(self):
+        # The record is of the summary posted first. A summary that differs elsewhere is new: a finding the helper
+        # now accepts is shown in it, not left out on that record's word.
+        posts, refusing = [], [True]
+
+        def forge(verb, project, *, publication, **_):
+            if refusing[0] and "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                posts.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
+                        project=project(tmp), state=Path(tmp))
+            refusing[0] = False
+            value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+            value["omitted"] = ["docs/other.md"]
+            cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(posts), 2)
+        self.assertIn("` Finding 2 `", posts[1])
+        self.assertNotIn("refused", value["findings"][1])
+
+    def test_a_record_written_for_a_summary_that_could_not_be_posted_is_taken_back(self):
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and "HELPER-ONLY" not in publication["Body"]:
+                raise ReviewError("pr-agent-forge comment exited 1: POST https://api.github.com/x: 502 Bad Gateway")
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
+                            project=project(tmp), state=Path(tmp))
+            self.assertEqual(list(Path(tmp).glob("publications/*.left-out")), [])
 
     def test_a_policy_row_like_a_finding_row_is_never_taken_for_it(self):
         # The policy row, ahead of the model's, renders the same path, line, severity and title. Only its message

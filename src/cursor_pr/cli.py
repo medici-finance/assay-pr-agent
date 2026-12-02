@@ -1403,23 +1403,44 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
             # A link to a marker that exists records a summary that was posted: it is kept.
             recovery[0].unlink(missing_ok=True)
+        # Recorded before the post, as its receipt's record is: a replay that skips the posted summary reads it.
+        path = left_out_record(project, int(number), head, state, capped) if screened else None
+        previous = None
+        if path is not None:
+            try:
+                previous = path.read_text(encoding="utf-8").rstrip("\n")
+            except OSError:
+                pass
+            try:
+                private_file(path, json.dumps(sorted(finding_id(issue) for issue in left_out)))
+            except OSError as error:
+                print(f"cursor-review: could not record the findings left out ({type(error).__name__})",
+                      file=sys.stderr)
         try:
             recorded = post_comment(project, int(number), head, text, state, **options)
         except BaseException:
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
                 issue.pop("refused", None)
+            if path is not None:  # The record goes back to what the summary posted earlier left out, if any.
+                try:
+                    path.unlink(missing_ok=True) if previous is None else private_file(path, previous)
+                except OSError:
+                    pass
             raise
-        if screened and (path := left_out_record(project, int(number), head, state, capped)):
-            try:
-                private_file(path, json.dumps(sorted(finding_id(issue) for issue in left_out)))
-            except OSError as error:  # A replay then asks the helper about each row again.
-                print(f"cursor-review: could not record the findings left out ({type(error).__name__})",
-                      file=sys.stderr)
         return recorded, text, options, mine
+
+    def posted_before():
+        """Whether this very summary was posted earlier: only then are the findings recorded as left out taken
+        without asking. Another summary with the same findings asks the helper about each row itself."""
+        if project is None or state is None:
+            return False
+        key = source_publication_keys(project, int(number), head, attempted["text"],
+                                      attempted["options"].get("dedupe_body"))[0]
+        return (state / "publications" / (key + ".posted")).is_file()
 
     render_summary()
     try:
-        if known := recorded_left_out(project, int(number), head, state, capped):
+        if known := (recorded_left_out(project, int(number), head, state, capped) if posted_before() else None):
             # Posted already, without these: the same summary is checked again, with no new asks.
             recorded, text, options, mine = post_without(None, known, screened=False)
         else:
