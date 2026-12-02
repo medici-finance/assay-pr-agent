@@ -523,7 +523,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   every module already loaded (using them loads nothing; their heap counts toward what a load
   must fit beside), then the others in the status's order. So the cache can decide which of two
   modules that do not both fit is searched. Before its first load, a search makes the modules it
-  may use that are loaded the most recently used, so no load it makes evicts one of them;
+  may use that are loaded the most recently used, so its loads evict other entries first (a
+  load is weighed against the heap counted so far, so beside large loaded modules still to
+  come it can evict one, which is loaded again at its turn only if it fits);
 - a query by symbol starts from the module that defines it, or else the first one that may
   require it (it names it, is taken to require anything, or its path is unknown), or else (the
   standard library, or a dependency no `go.mod` names) the first module, as before modules

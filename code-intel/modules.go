@@ -575,9 +575,11 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 	// Searched, and the symbol not defined there: not left out, so not listed.
 	unsearched = slices.DeleteFunc(unsearched, func(id string) bool { return slices.Contains(searched, id) })
 	rest = slices.DeleteFunc(rest, func(id string) bool { return slices.Contains(searched, id) })
-	if (home.known(key) || knower != nil) && len(rest) == 0 {
+	if (home.known(key) || knower != nil && !inRepository(st, sym)) && len(rest) == 0 {
 		// The module that answers knows the symbol, and every module that could define it was
-		// searched.
+		// searched. A module that names a symbol of the head's own modules and only uses it
+		// does not make it so: another module not searched (taken to require anything) may
+		// define it.
 		unsearched = nil
 	}
 	for _, id := range rest {
@@ -641,14 +643,17 @@ const (
 // no load, and their heap counts toward what a later load must fit beside), then the others
 // in ids' order. With a stop, ids' order alone, so which module ends the search does not
 // depend on what the cache holds. Either way, the modules of ids already loaded are made the
-// most recently used before the first load, so no load evicts one the search has still to use.
+// most recently used before the first load, so a load evicts other entries first. A load is
+// weighed only against the heap counted so far, so when the loaded modules still to come are
+// large it can evict one of them; that one is loaded again at its turn only if it fits, so a
+// query never loads more than the budget allows.
 func (a *API) search(ctx context.Context, dir string, st Status, home *Head, homeID string, ids []string, key string,
 	first string, defs bool, stop stopAt, b *budget, limit int) (locs []Location, truncated, known bool, unsearched []string, found *Head, err error) {
 	if b == nil {
 		b = &budget{loads: 1} // the home module
 	}
 	// Every module of ids already loaded becomes the most recently used before any load, so
-	// a load this search makes evicts none it has still to use.
+	// a load this search makes evicts other entries before them.
 	a.touchLoaded(dir, st, ids)
 	order := ids
 	if stop == stopNever {
