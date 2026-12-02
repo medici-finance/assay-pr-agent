@@ -151,7 +151,7 @@ class Git:
     def __init__(self, root, deadline=None):
         self.root, self.deadline = root, deadline
         self.checks = 0
-        self.stalled = False  # Whether a check passed its time limit: later ones would likely wait as long.
+        self.stalled = set()  # Kinds of check one of which passed its time limit: later ones would likely wait as long.
         self.cache = {}
 
     def run(self, *args, data=None, ok=(0,)):
@@ -209,14 +209,16 @@ class Git:
         lookup passed its own time limit."""
         if key in self.cache:
             return self.cache[key]
-        if self.checks >= MAX_GIT_CHECKS or self.stalled:
+        if self.checks >= MAX_GIT_CHECKS or key[0] in self.stalled:
             return None
         self.checks += 1
         try:
             value = lookup()
         except TriageError as exc:  # A call past its limit, or an object a partial clone lacks: not checked.
-            # After one timeout the rest are left unchecked too, as issue reads are: the run's budget is kept.
-            self.stalled = isinstance(exc, CallTimeout)
+            # After one timeout the rest of that kind are left unchecked, as issue reads are: the run's budget is kept.
+            # A slow tree search does not stop the cheap commit lookups.
+            if isinstance(exc, CallTimeout):
+                self.stalled.add(key[0])
             value = None
         self.cache[key] = value
         return value
@@ -224,11 +226,18 @@ class Git:
     def load(self, project):
         if os.pathsep in str(Path(self.root).resolve().parent):
             # No ceiling could be set: the repository Git found must be the checkout itself, not one above it.
-            # A bare checkout has no work tree: its own directory is the repository.
+            # Refused before Git runs when the checkout holds no repository of its own (a .git, or a bare layout), so
+            # Git never opens one above it. A bare checkout has no work tree: its own directory is the repository.
+            root = Path(self.root)
+            if not (root / ".git").exists() and not ((root / "HEAD").is_file() and (root / "objects").is_dir()):
+                raise TriageError("the checkout holds no repository of its own")
             bare = self.run("rev-parse", "--is-bare-repository")[1].strip() == b"true"
-            top = self.run("rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")[1]
-            top = top.decode("utf-8", "replace").strip()
-            if not top or not os.path.samefile(top, self.root):
+            top = os.fsdecode(self.run("rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")[1].strip())
+            try:
+                same = bool(top) and os.path.samefile(top, self.root)
+            except OSError:
+                same = False
+            if not same:
                 raise TriageError("the checkout holds no repository of its own")
         self.head = self.run("rev-parse", "--verify", "HEAD^{commit}")[1].decode().strip()
         # A managed checkout is detached at the default branch: origin/HEAD then names it, when Git has recorded it.
@@ -313,7 +322,9 @@ class Git:
         self.revert_capped = False
         merged, squashed = {}, {}
         # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
-        for sha, first, body in self.commits:
+        for index, (sha, first, body) in enumerate(self.commits):
+            if index % 50 == 0:
+                remaining(self.deadline, 1)
             subject = joined(first)
             # Only git's own revert form: a body that opens with "This reverts commit <sha>", whatever the subject (an
             # author may rewrite git's 'Revert "..."' one). A squashed revert of several commits opens with a
@@ -321,13 +332,13 @@ class Git:
             if opened := re.match(
                     r'(?:\* Revert "[^\n]*"\n+)?This reverts commit ([0-9a-f]{40})(?![0-9a-f])', body.lstrip("\n")):
                 self.reverted.add(opened.group(1))
-                # Every further commit a squashed revert of several lists: only as git's line right under its own
-                # '* Revert "..."' entry, outside code and quotations. Prose or an example naming a commit reverts none.
-                # Masked only when a second revert line is there to find.
-                if body.count("This reverts commit ", opened.end()) and (
-                        found := re.findall(
-                        r'(?m)^\* Revert "[^\n]*"\n+This reverts commit ([0-9a-f]{40})(?![0-9a-f])', without_code(body))):
-                    self.reverted.update(found)
+                # Every further commit a squash of several reverts lists: only as git's line opening the paragraph
+                # right under its own 'Revert "..."' subject line (a '* ' bullet in GitHub's squash form). A bare line,
+                # in prose, a code block or a quotation, reverts none. Read from the raw body, not the Markdown mask:
+                # an unbalanced fence or comment in one entry's text must not hide the entries after it.
+                if body.count("This reverts commit ", opened.end()):
+                    self.reverted.update(re.findall(
+                        r'(?m)^(?:\* )?Revert "[^\n]*"\n+This reverts commit ([0-9a-f]{40})(?![0-9a-f])', body))
             if project.provider == "github":
                 if found := re.match(r"Merge pull request #([1-9][0-9]{0,8}) from ", subject):
                     merged[int(found.group(1))] = sha
@@ -351,14 +362,14 @@ class Git:
             row = changes.get(number)
             if number in self.merges or row is None or state_of(row) != "merged":
                 continue
-            if self.branch is not None and str(row.get("base") or "") == self.branch:
-                self.merges[number] = found[-1][0]
-                continue
+            # The oldest candidate that repeats the title, as GitHub writes a squash subject; else, for a change merged
+            # into the default branch, the oldest candidate.
             title = (row.get("title") or "").strip()
-            for sha, subject in reversed(found):
-                if subject == title:
-                    self.merges[number] = sha
-                    break
+            tied = next((sha for sha, subject in reversed(found) if subject == title), None)
+            if tied is None and self.branch is not None and str(row.get("base") or "") == self.branch:
+                tied = found[-1][0]
+            if tied is not None:
+                self.merges[number] = tied
 
     def revert_merges(self):
         """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
@@ -583,7 +594,7 @@ def without_comments(text):
                 before -= 1
             prefix = text[before:start]
             if (before and text[before - 1] != "\n") or not re.fullmatch(
-                    r"[ \t]*(?:(?:[-*+>]|[0-9]{1,9}[.)])[ \t]*)*", prefix):
+                    r"[ \t]*(?:>[ \t]*|(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)*", prefix):
                 search = start + 4
                 continue  # Text; a later one that opens a line still runs to the end.
             end = len(text)
@@ -786,9 +797,13 @@ class Context:
             # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
             if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
-        # A subject that only cites a reverted change is marked too: that can only clear a flag.
-        undone_by = {**{n: found[-1][0] for n, found in self.git.squashed.items()}, **self.git.merges}
-        self.git.reverted.update(undone_by[n] for n in self.reverted_changes if n in undone_by)
+        # A reverted change that is not tied marks every commit whose subject ends in its number: that can only clear
+        # flags, and the squash may be any of them.
+        for n in self.reverted_changes:
+            if n in self.git.merges:
+                self.git.reverted.add(self.git.merges[n])
+            else:
+                self.git.reverted.update(sha for sha, _ in self.git.squashed.get(n, ()))
         self.git.revert_merges()
         if self.git.revert_capped:
             self.notes.append("some reverted merges were not followed: no delivered flag is raised")

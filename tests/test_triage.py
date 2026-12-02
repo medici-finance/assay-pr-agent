@@ -1609,5 +1609,74 @@ class FollowUpRoundOneTests(TriageCase):
         self.assertEqual(triage.links(github, "Fixes<!--a--><!--b-->#5"), {5: "mentions"})
 
 
+
+class FollowUpRoundTwoTests(TriageCase):
+    def test_the_squash_that_repeats_the_title_wins_over_an_older_citation(self):
+        commit(self.repo, "Prep docs for widget (#9)")
+        squash = commit(self.repo, "Fix widget (#9)\n\nCloses #5")
+        commit(self.repo, f"Revert \"Fix widget (#9)\"\n\nThis reverts commit {squash}.")
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
+        self.assertTrue(report["linked_changes"][0]["reverted"])
+
+    def test_a_timed_out_lookup_stops_only_lookups_of_its_kind(self):
+        g = triage.Git(self.repo)
+
+        def slow():
+            raise triage.CallTimeout("git grep timed out")
+
+        self.assertIsNone(g.check(("name", "a"), slow))
+        self.assertIsNone(g.check(("name", "b"), lambda: True))
+        self.assertTrue(g.check(("commit", "abc1234"), lambda: True))
+
+    def test_the_commit_scan_checks_the_deadline(self):
+        for n in range(120):
+            commit(self.repo, f"Change {n}")
+        limits = []
+        real = triage.remaining
+
+        def remaining(deadline, limit):
+            limits.append(limit)
+            return real(deadline, limit)
+
+        with patch.object(triage, "remaining", remaining):
+            triage.Git(self.repo, time.monotonic() + 600).load(self.project("github"))
+        self.assertGreaterEqual(limits.count(1), 2)
+
+
+    def test_a_revert_of_an_untied_change_marks_every_candidate(self):
+        commit(self.repo, "Prepare widget backport (#9)")
+        commit(self.repo, "Fix widget (#9)\n\nCloses #5")
+        commit(self.repo, 'Revert "Fix widget (#9)" (#12)\n\nReverts org/repo#9')
+        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+    def test_later_revert_entries_count_after_unbalanced_text_or_without_bullets(self):
+        a = commit(self.repo, "Fix gadget\n\nCloses #6")
+        b = commit(self.repo, "Fix widget\n\nCloses #5")
+        commit(self.repo, f'Revert two (#12)\n\n* Revert "Fix gadget"\n\nThis reverts commit {a}.\n\nReason: ``` broke CI'
+                          f'\n\n* Revert "Fix widget"\n\nThis reverts commit {b}.')
+        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+        c = commit(self.repo, "Fix gizmo\n\nCloses #7")
+        d = commit(self.repo, "Fix doohickey\n\nCloses #8")
+        commit(self.repo, f'Revert "Fix gizmo"\n\nThis reverts commit {c}.\n\nRevert "Fix doohickey"\n\n'
+                          f'This reverts commit {d}.')
+        self.assertFalse(triage.report_issue(self.project("github"), 8, FakeForge([issue(8, "Doohickey")]))["delivered"])
+
+    def test_a_list_marker_needs_a_space_before_an_unclosed_comment(self):
+        self.assertEqual(triage.links(self.project("github"), "-<!-- x\nFixes #5"), {5: "closes"})
+        self.assertEqual(triage.links(self.project("github"), "1.<!-- x\nFixes #5"), {5: "closes"})
+        self.assertEqual(triage.links(self.project("github"), ">  <!-- x\nFixes #5"), {})
+
+    @unittest.skipUnless(os.pathsep == ":", "a file name cannot hold the path separator here")
+    def test_a_checkout_without_a_repository_of_its_own_is_refused_before_git_runs(self):
+        inner = self.repo / "a:b" / "checkout"
+        inner.mkdir(parents=True)
+        g = triage.Git(inner)
+        with patch.object(triage.Git, "run", side_effect=AssertionError("git ran")):
+            with self.assertRaises(triage.TriageError):
+                g.load(self.project("github"))
+
+
 if __name__ == "__main__":
     unittest.main()
