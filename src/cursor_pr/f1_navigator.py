@@ -312,21 +312,17 @@ class Navigator:
             metadata, _, name = record.partition(b"\t")
             if record and name == os.fsencode(path) and metadata.split()[1] == b"blob":
                 size = int(metadata.split()[3])
-                # Before the process starts, so nothing is left unkilled. Without a deadline, as for a
-                # page, the read is not timed: the tree lookup before it already is.
-                seconds = None if deadline is None else self.left(deadline)
+                seconds = self.left(deadline)  # Before the process starts, so nothing is left unkilled.
                 with subprocess.Popen(self.command + ["cat-file", "blob", metadata.split()[2].decode("ascii")],
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
                                       cwd=self.cwd) as proc:
-                    timer = None if seconds is None else threading.Timer(seconds, proc.kill)
-                    if timer is not None:
-                        timer.daemon = True
-                        timer.start()
+                    timer = threading.Timer(seconds, proc.kill)
+                    timer.daemon = True
+                    timer.start()
                     try:
                         window = proc.stdout.read(BINARY_WINDOW)
                     finally:
-                        if timer is not None:
-                            timer.cancel()
+                        timer.cancel()
                         proc.kill()
                     # A read cut short by the deadline answers nothing and is not cached. The blob's size
                     # says whether the read is whole, whenever the deadline passed.

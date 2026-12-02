@@ -1159,17 +1159,11 @@ class F1Tests(unittest.TestCase):
     def test_a_mode_change_on_a_diff_over_the_cap_stays_a_file_level_cause(self):
         with contextlib.closing(self.large_rewrite("run.sh", executable=True)) as nav:
             with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 10):
-                with self.assertRaises(f1_navigator.InputError):
-                    nav.patch_shape("run.sh")
-                item = dict(file="run.sh", start_line=1, end_line=1, message="m", severity="high",
+                # The finding's own check is the first to shape the diff and learn it is over the cap.
+                item = dict(file="x.py", start_line=1, end_line=1, message="m", severity="high",
                             changed_file="run.sh", changed_line=0)
                 self.assertEqual(len(f1.validated([item], nav)[0]), 1)
-
-    def test_a_blob_read_without_a_deadline_has_no_timer(self):
-        with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
-                                                      str(self.root))) as nav:
-            with patch.object(f1_navigator.threading, "Timer", side_effect=AssertionError("timed read")):
-                self.assertFalse(nav.blob_binary(nav.trees["head"], "x.py"))
+                self.assertEqual(len(f1.validated([dict(item, file="run.sh")], nav)[0]), 1)
 
     def test_a_timed_out_git_call_is_an_input_error(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
