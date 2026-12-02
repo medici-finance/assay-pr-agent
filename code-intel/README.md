@@ -129,8 +129,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   still names (a repository dropped from it, or one whose remote changed), oldest first, then
   other repositories' clones, least recently used first. A clone is never removed while its
   repository's fetch runs or a snapshot is being streamed from it, and no other clone once the
-  volume's free space cannot be read. While another request's reclaim is running, a request does not wait
-  for it: it is answered as a full volume, uncharged, and keeps its clone. If the reclaim is not
+  volume's free space cannot be read. A request that finds the volume inside its reserve while another
+  request's reclaim is running does not wait for it: it is answered as a full volume, uncharged,
+  and keeps its clone (one whose fetch is already done keeps its answer as well). If the reclaim is not
   enough, or the fetch was killed for eating into the reserve (then every clone of no configured
   repository goes, and the least recently used idle clone of one other repository, so a retry
   usually has more room, though not when another reclaim was running at the kill, and only for

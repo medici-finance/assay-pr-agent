@@ -220,9 +220,10 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	// the room from other clones (reclaim): those of repositories no longer configured, then
 	// other repositories' least recently used ones. If that is not enough, or the fetch was
 	// killed for eating into the reserve, the room comes back the one way that needs no free
-	// blocks (unless the reclaim could not tell, because another was running or the free space
-	// could not be read: then the head is a full volume and the clone stays): this repository's clone goes whole, the head is answered as a full volume,
-	// uncharged, and the next request clones again. So the volume never stays inside the
+	// blocks: this repository's clone goes whole, the head is answered as a full volume,
+	// uncharged, and the next request clones again. When the reclaim cannot tell (another is
+	// running, or the free space cannot be read), the clone stays: before the fetch, the head
+	// is answered as a full volume, uncharged; after it, with the fetch's own answer. So the volume never stays inside the
 	// reserve for good, and no clone a snapshot is being read from is removed.
 	free, ferr := f.free(f.root)
 	if ferr != nil {
