@@ -167,6 +167,9 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 	dir := ClonePath(s.f.root, repo, len(req.SHA) == 64)
 	entries, err := snapshotEntries(ctx, dir, req.SHA, s.f.home, s.lim)
 	if err != nil {
+		if ctx.Err() != nil {
+			panic(http.ErrAbortHandler) // the worker hung up, or the service is stopping
+		}
 		refuse(w, http.StatusUnprocessableEntity, false, err.Error())
 		return
 	}
@@ -294,8 +297,9 @@ func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir strin
 		}
 		return Snapshot{}, errors.New(e.Error)
 	}
-	// Headers, extended headers and padding for every entry the limits allow, on top of the bytes.
-	limit := lim.MaxBytes + int64(lim.MaxFiles+1)*4*512 + 1<<20
+	// Headers, extended headers (a long path takes several blocks) and padding for every entry the
+	// limits allow, on top of the bytes: 8 KiB each, a path of several KiB included.
+	limit := lim.MaxBytes + int64(lim.MaxFiles+1)*16*512 + 1<<20
 	stream := &streamReader{r: io.LimitReader(resp.Body, limit)}
 	snap, err := Extract(stream, dir, lim)
 	snap.Seconds = time.Since(start).Seconds()
@@ -347,7 +351,9 @@ func (s *streamReader) Read(p []byte) (int, error) {
 // the shared secret, and the pod has no route to one), and no redirect (which could carry the
 // secret elsewhere).
 var fetchHTTPClient = &http.Client{
-	Transport: &http.Transport{Proxy: nil, MaxIdleConns: 2, IdleConnTimeout: time.Minute},
+	// A connection that is dropped rather than refused (no ready fetch pod) fails in seconds.
+	Transport: &http.Transport{Proxy: nil, MaxIdleConns: 2, IdleConnTimeout: time.Minute,
+		DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext},
 	CheckRedirect: func(*http.Request, []*http.Request) error {
 		return errors.New("the fetch service redirected")
 	},
