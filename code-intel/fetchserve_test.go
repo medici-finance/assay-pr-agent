@@ -449,6 +449,10 @@ func TestOnlyAMissingCommitIsTheCommits(t *testing.T) {
 	if err := f.Ensure(context.Background(), repo, strings.Repeat("1", 40)); !errors.Is(err, errNoSuchCommit) || errors.Is(err, errForgeUnavailable) {
 		t.Fatalf("a missing commit: %v", err)
 	}
+	// A 64-character id for a SHA-1 repository is no commit of it either.
+	if err := f.Ensure(context.Background(), repo, strings.Repeat("1", 64)); !errors.Is(err, errNoSuchCommit) {
+		t.Fatalf("an id of the other format: %v", err)
+	}
 	// The forge down, refusing the token, or not there at all: not the commit's.
 	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "unavailable", http.StatusServiceUnavailable)
@@ -580,5 +584,29 @@ func TestStalledPeersDoNotHoldTheService(t *testing.T) {
 			t.Fatalf("a peer that stopped reading still holds the service: %v", err)
 		}
 		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+func TestAKeptAliveConnectionStartsWithoutTheLastWriteDeadline(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	var conns atomic.Int32
+	_, client := testFetchService(t, Repos{repoName: repo}, repo, func(s *FetchServer, srv *http.Server) {
+		s.stall = 300 * time.Millisecond
+		srv.ConnState = func(_ net.Conn, st http.ConnState) {
+			if st == http.StateNew {
+				conns.Add(1)
+			}
+		}
+	})
+	if _, err := client.Snapshot(context.Background(), repo, prSHA, t.TempDir(), DefaultSnapshotLimits); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(time.Second) // past the last write's deadline, within the idle timeout
+	if _, err := client.Snapshot(context.Background(), repo, mainSHA, t.TempDir(), DefaultSnapshotLimits); err != nil {
+		t.Fatalf("on the kept-alive connection: %v", err)
+	}
+	if conns.Load() != 1 {
+		t.Fatalf("%d connections: the second request did not reuse the first", conns.Load())
 	}
 }

@@ -172,11 +172,13 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 			// The worker hung up, or the service is stopping: nothing to answer.
 			panic(http.ErrAbortHandler)
 		}
-		if errors.Is(err, errVolumeFull) || errors.Is(err, errNoCredential) || errors.Is(err, errForgeUnavailable) {
-			refuse(w, http.StatusServiceUnavailable, true, err.Error())
+		// Only the forge saying it has no such commit is the commit's. Anything else (the forge
+		// or the way to it, a credential, the volume, the clone itself) is not.
+		if errors.Is(err, errNoSuchCommit) {
+			refuse(w, http.StatusUnprocessableEntity, false, err.Error())
 			return
 		}
-		refuse(w, http.StatusUnprocessableEntity, false, err.Error())
+		refuse(w, http.StatusServiceUnavailable, true, err.Error())
 		return
 	}
 	dir := ClonePath(s.f.root, repo, len(req.SHA) == 64)
@@ -370,7 +372,9 @@ func (s *streamReader) Read(p []byte) (int, error) {
 // secret elsewhere).
 var fetchHTTPClient = &http.Client{
 	// A connection that is dropped rather than refused (no ready fetch pod) fails in seconds.
-	Transport: &http.Transport{Proxy: nil, MaxIdleConns: 2, IdleConnTimeout: time.Minute,
+	// Idle connections are dropped well before the service drops them (60 s), so a request never
+	// goes out on a connection the service is closing.
+	Transport: &http.Transport{Proxy: nil, MaxIdleConns: 2, IdleConnTimeout: 30 * time.Second,
 		DialContext: (&net.Dialer{Timeout: 10 * time.Second}).DialContext},
 	CheckRedirect: func(*http.Request, []*http.Request) error {
 		return errors.New("the fetch service redirected")

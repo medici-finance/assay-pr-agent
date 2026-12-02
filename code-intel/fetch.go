@@ -185,7 +185,7 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	vctx, vcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
 	defer vcancel()
 	if !hasCommit(vctx, dir, sha, f.home) {
-		return errors.New("the remote did not send that commit")
+		return fmt.Errorf("%w: the remote did not send it", errNoSuchCommit)
 	}
 	return f.keepReserve(dir, before)
 }
@@ -436,8 +436,9 @@ var (
 	errNoSuchCommit = errors.New("the remote has no such commit")
 	// errForgeUnavailable is any other failed fetch.
 	errForgeUnavailable = errors.New("the forge did not serve the fetch")
-	// What git prints when the remote does not have, or will not serve, the commit asked for.
-	commitAbsent = regexp.MustCompile(`not our ref|couldn't find remote ref|no such remote ref|unadvertised object`)
+	// What git prints when the remote does not have, or will not serve, the commit asked for,
+	// or has objects of the other format than the id's length says.
+	commitAbsent = regexp.MustCompile(`not our ref|couldn't find remote ref|no such remote ref|unadvertised object|mismatched algorithms`)
 )
 
 // freeBytes is the space an unprivileged writer has left on the volume holding dir.
