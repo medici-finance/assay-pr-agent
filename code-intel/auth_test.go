@@ -279,9 +279,8 @@ func TestAFullCacheDropsExpiredEntriesBeforeLiveAllows(t *testing.T) {
 	now = now.Add(20 * time.Second)
 	a.Authorize(context.Background(), "good", "get", "r") // the map is full
 	now = now.Add(11 * time.Second)                       // the seven old allows have expired
-	k.allowed = false
-	a.Authorize(context.Background(), "bad", "get", "r")
-	k.allowed = true
+	// A new allow: with the expired ones dropped there is room, so the map is not started over.
+	a.Authorize(context.Background(), "new", "get", "r")
 	calls := len(k.calls)
 	if d, _ := a.Authorize(context.Background(), "good", "get", "r"); d != Allowed || len(k.calls) != calls {
 		t.Fatalf("%v; the live allow was flushed (%d calls, was %d)", d, len(k.calls), calls)
