@@ -5,6 +5,13 @@ from pathlib import Path
 from unittest.mock import patch
 
 from cursor_pr import trusted
+import logging
+
+# The tests talk to fake forge and helper servers through httpx, which logs every request at INFO.
+# Discovery imports this helper before any test runs, so this holds for the whole run: a test that
+# turns on INFO logging (the poller does) cannot flood the output with request lines.
+for _name in ("httpx", "httpcore"):
+    logging.getLogger(_name).setLevel(logging.WARNING)
 
 
 def isolate(case, directory):

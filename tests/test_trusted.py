@@ -469,6 +469,65 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
 
+    def test_agents_check_what_they_publish_before_posting_it(self):
+        # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
+        section = self.section("AGENTS.md", "## Before you publish")
+        self.assertIn("This rule binds every agent and every agent loop that publishes to it: an issue, a pull "
+                      "request's title and body, a comment, a review, a release note, and every push, which publishes "
+                      "its branch or tag name, any tag message, and the author, committer and message of each commit "
+                      "it adds.", section)
+        self.assertIn("the author, committer and message of every commit the push adds, commits you did not write "
+                      "included", section)
+        self.assertIn("**Check the final text, just before it goes out.**", section)
+        self.assertIn("post that file as it is", section)
+        self.assertIn("Check a title or branch name in the exact command that sets it.", section)
+        self.assertIn("**Re-read all of it,**", section)
+        for removed in ("personal data:", "internal configuration:", "self-hosted runner names and labels",
+                        "cluster, namespace and pod names", "internal hostnames and URLs", "variable values",
+                        "secret names other than those this repository already documents", "token scopes",
+                        "internal team or vendor details", "private repository names", "internal ticket links",
+                        "credentials, or anything that looks like one", "raw logs, transcripts, tool output"):
+            self.assertIn(removed, section)
+        self.assertIn("Then answer the five questions in [CONTRIBUTING.md](CONTRIBUTING.md#before-you-publish)", section)
+        self.assertIn("**When in doubt, leave it out, or stop and ask.**", section)
+        self.assertIn("stop and ask the owner (the person who runs your session or loop) before posting. Do not post a guess.",
+                      section)
+        self.assertIn("Ask and report only through a private channel", section)
+        # Bound into the loop rules and the list of things never to do, not only stated once.
+        self.assertIn("a loop also runs the check in [Before you publish](#before-you-publish) on the final text",
+                      self.section("AGENTS.md", "## Trusted submitters"))
+        self.assertIn("Post or push anything to this repository without the check in [Before you publish]",
+                      self.section("AGENTS.md", "## Do not"))
+        # The section AGENTS.md links to, with the checklist it tells agents to answer.
+        people = self.section("CONTRIBUTING.md", "## Before you publish")
+        self.assertIn("The checklist, run on the final text just before you post:", people)
+        self.assertEqual(len(re.findall(r"^\d\. ", people, re.M)), 5)
+        self.assertIn("When in doubt, leave it", people)
+        self.assertIn("(AGENTS.md#before-you-publish)", people)
+        # Question 1 asks whether the text was read, so it must be a "yes"; only questions 2 to 5 block on "yes".
+        # A rule that stopped on any "yes" could never be met by someone who did read it.
+        rule = 'Post only when question 1 is a "yes" and questions 2 to 5 are each a "no"'
+        self.assertIn(rule, " ".join(people.split()))
+        self.assertIn(rule, " ".join(section.split()))
+        self.assertNotIn('A "yes" to any question', " ".join(people.split()))
+        # The prescribed commit check must show whole messages, bodies included, not only subjects.
+        # It fetches and prunes into a namespace of the run's own and lists against that: a bare
+        # `git fetch --prune <remote>` deletes the custom tracking refs other workers keep in a shared clone.
+        self.assertIn("git fetch --prune <remote> '+refs/heads/*:refs/assay-publish/<run>/*'", section)
+        self.assertIn("%B' <what you push> --not --glob='refs/assay-publish/<run>/*'", section)
+        self.assertIn("--format='delete %(refname)' refs/assay-publish/<run>/ | git update-ref --stdin", section)
+        self.assertNotRegex(section, r"git fetch --prune <remote>`")
+        self.assertNotIn("--not --remotes=<remote>", section)
+        self.assertIn("must be the remote you push to and fetch from", " ".join(section.split()))
+        self.assertNotIn("| %s' <remote branch>..HEAD", section)
+        # A range ending at HEAD misses a new branch's or a tag's own commits.
+        self.assertNotIn("<remote branch>..HEAD", section)
+        contributing = " ".join((ROOT / "CONTRIBUTING.md").read_text().split())
+        self.assertIn("automation merges only under the documented rules in", contributing)
+        self.assertNotIn("a human maintainer is the merge authority", contributing)
+        # The required no-reply commit address must not itself trip question 2.
+        self.assertIn("an email address other than a GitHub no-reply address", " ".join(people.split()))
+
     def test_the_setup_fetches_main_even_where_the_clone_refspec_leaves_it_out(self):
         # A clone of a fork, whose origin's main is stale and whose refspec omits main, must still get the
         # base repository's current main: the setup fetches the base repository by URL.
