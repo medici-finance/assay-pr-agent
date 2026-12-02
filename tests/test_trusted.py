@@ -469,6 +469,11 @@ class RecipeTests(unittest.TestCase):
         self.assertIn(rule, " ".join(people.split()))
         self.assertIn(rule, " ".join(section.split()))
         self.assertNotIn('A "yes" to any question', " ".join(people.split()))
+        # The prescribed commit check must show whole messages, bodies included, not only subjects.
+        self.assertIn("%B' <remote branch>..HEAD", section)
+        self.assertNotIn("| %s' <remote branch>..HEAD", section)
+        # The required no-reply commit address must not itself trip question 2.
+        self.assertIn("an email address other than a GitHub no-reply address", " ".join(people.split()))
 
     def test_the_setup_fetches_main_even_where_the_clone_refspec_leaves_it_out(self):
         # A clone whose fetch refspec omits main keeps a stale origin/main after a plain `git fetch origin`.

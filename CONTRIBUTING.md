@@ -137,8 +137,8 @@ The checklist, run on the final text just before you post:
 
 1. Did I read the whole text, including quoted output, links, code blocks, the title, the
    branch or tag name, and every commit's message, author and committer (name and email)?
-2. Does it name a private person, an email address, a local path or machine, or anything said
-   in private?
+2. Does it name a private person, an email address other than a GitHub no-reply address, a local
+   path or machine, or anything said in private?
 3. Does it name a runner, cluster, namespace, pod, internal host or URL, variable value, an
    undocumented secret name or any secret value, a token scope, an internal team or vendor, a
    private repository, an internal ticket, or who is trusted or runs automation?
