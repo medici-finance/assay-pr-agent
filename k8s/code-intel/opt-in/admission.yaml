@@ -1,0 +1,205 @@
+# Opt-in, and not applied by ../kustomization.yaml: it lives in a directory of its own so that
+# nothing applies it by the way. To opt in, read "Pinning the account" in k8s/README.md first,
+# then: kubectl apply -f k8s/code-intel/opt-in/admission.yaml
+#
+# Pins the pr-agent ServiceAccount (../rbac.yaml) to the pods of the pr-agent Deployment
+# (../../pr-agent.yaml), so that no pod made from then on, other than the reviewer's, runs as the
+# reviewer's account and no token of it is issued but to a kubelet (with the exceptions under
+# "What they do not cover" below). Without these, whoever may create a pod or a token in pr-agent can
+# call code-intel as the reviewer: a pod of any kind may name the account, and
+# `kubectl create token pr-agent --audience ...` hands out its token.
+#
+# Why it is opt-in: the policies name the usernames the cluster's own controllers act under. On a
+# control plane that names them otherwise they refuse the reviewer's own ReplicaSet or pod, and
+# the reviewer's Deployment is Recreate, so its old pod is already gone by then. Look at your
+# control plane before you apply this, and make the reviewer's next rollout under watch.
+# To back out: kubectl delete -f k8s/code-intel/opt-in/admission.yaml, wait until
+# `kubectl -n pr-agent create token pr-agent` works again (the delete takes a second or two to
+# take effect; with several API servers, until it has worked several times over half a minute),
+# and only then, if the reviewer has no running pod, `kubectl -n pr-agent rollout restart
+# deploy/pr-agent`. The README's "Pinning the account" has the steps.
+#
+# Three policies, one per way a pod or a request gets the account's token (not a Secret, below).
+# Each looks only at requests that name the
+# account, so no other pod, ReplicaSet or ServiceAccount in the namespace is affected, and each
+# fails closed (failurePolicy: Fail, validationActions: [Deny]).
+#
+#   pods         A pod may run as pr-agent only when the ReplicaSet controller creates it for a
+#                ReplicaSet. A pod made by hand is refused. A Job, a StatefulSet or a DaemonSet
+#                that names the account is accepted, and gets no pod: its controller is refused
+#                each time, which shows in its events. That includes the nightly warming CronJob
+#                (../warm.yaml), which runs as pr-agent: with these policies applied it gets no
+#                pod. Use one or the other; the sync container's warming is not affected.
+#   replicasets  A ReplicaSet may name pr-agent in its pod template only when the Deployment
+#                controller creates it for the Deployment called pr-agent, and no other
+#                ReplicaSet may be changed to name it. Another Deployment that names the account
+#                is accepted and gets no ReplicaSet.
+#   tokens       A token for pr-agent is issued only to a kubelet, for a pod (the projected
+#                volume of ../reviewer-client.yaml). `kubectl create token pr-agent` is refused.
+#
+# What they do not cover: whoever may change the pr-agent Deployment, its ReplicaSets or its pods
+# (a pod's image can be changed in place), or exec into or debug its pods, already holds the
+# reviewer's own credentials. ReplicaSets and pods that named the account before the policies
+# were applied are not looked at again, and a token issued before then is good until it expires.
+# The policies trust the username a request carries: whoever may impersonate a kubelet or one of
+# the controllers passes them. Secrets are not looked at: whoever may create one in pr-agent can have a long-lived token of the
+# account written into a kubernetes.io/service-account-token Secret. It has no audience of its
+# own, so code-intel refuses it unless the API server's --api-audiences lists the service's, but
+# the API server takes it as pr-agent.
+# The token itself still crosses the pod network over plain HTTP (code-intel/README.md, known
+# gaps): a pod that took the code-intel Service's labels would be sent it.
+#
+# The namespace, the account and the Deployment's name are written out here, in the bindings and
+# in the expressions; the account and the Deployment happen to share one. If you deploy to
+# another namespace, set CODE_INTEL_CALLER_SERVICEACCOUNT (../deployment.yaml) to another account,
+# or call the reviewer's Deployment something else, change the one you changed here as well.
+# With the old namespace or account left in, the policies match nothing and say nothing; with
+# the old Deployment name they refuse the reviewer's ReplicaSets.
+# The tokens policy comes last: kubectl applies and deletes in file order, so it is sent last and
+# removed last, and the README's check on `kubectl create token` stands for all three (on the
+# API server that answers it: each loads the policies on its own).
+# The six objects are cluster-wide and have fixed names: a second copy in the same
+# cluster needs other names, or it replaces the first one's.
+#
+# ValidatingAdmissionPolicy is admissionregistration.k8s.io/v1: Kubernetes 1.30 or later, and
+# applying it needs cluster-wide rights. A policy without its binding, or a binding without its
+# policy, does nothing.
+#
+# The controllers are named as a control plane started with --use-service-account-credentials
+# names them (kubeadm does: system:serviceaccount:kube-system:replicaset-controller and
+# ...:deployment-controller), or as the controller manager itself where it is not
+# (system:kube-controller-manager); a kubelet is a system:node: user of the group system:nodes.
+# If yours are named otherwise, write their names into the two lists below before applying.
+# The tokens policy names a kubelet as the Node authorizer does (a system:node: user of the group
+# system:nodes); where kubelets act under another name, the reviewer's new pod gets no token and
+# its running pod's token is not renewed, so its calls fail within the hour.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pr-agent-serviceaccount-pods
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["pods"]
+        scope: "*"
+  matchConditions:
+    - name: runs-as-pr-agent
+      expression: >-
+        (has(object.spec.serviceAccountName) && object.spec.serviceAccountName == "pr-agent")
+        || (has(object.spec.serviceAccount) && object.spec.serviceAccount == "pr-agent")
+  validations:
+    - expression: >-
+        request.userInfo.username in
+        ["system:serviceaccount:kube-system:replicaset-controller", "system:kube-controller-manager"]
+        && has(object.metadata.ownerReferences)
+        && object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller && o.apiVersion == "apps/v1" && o.kind == "ReplicaSet")
+      message: Only the pods of the pr-agent Deployment may run as the pr-agent ServiceAccount.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pr-agent-serviceaccount-pods
+spec:
+  policyName: pr-agent-serviceaccount-pods
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: pr-agent
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pr-agent-serviceaccount-replicasets
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ["apps"]
+        apiVersions: ["v1"]
+        operations: ["CREATE", "UPDATE"]
+        resources: ["replicasets"]
+        scope: "*"
+  matchConditions:
+    - name: template-runs-as-pr-agent
+      expression: >-
+        has(object.spec.template) && has(object.spec.template.spec)
+        && ((has(object.spec.template.spec.serviceAccountName)
+        && object.spec.template.spec.serviceAccountName == "pr-agent")
+        || (has(object.spec.template.spec.serviceAccount)
+        && object.spec.template.spec.serviceAccount == "pr-agent"))
+  validations:
+    - expression: >-
+        request.operation != "CREATE" ||
+        (request.userInfo.username in
+        ["system:serviceaccount:kube-system:deployment-controller", "system:kube-controller-manager"]
+        && has(object.metadata.ownerReferences)
+        && object.metadata.ownerReferences.exists(o,
+        has(o.controller) && o.controller && o.apiVersion == "apps/v1" && o.kind == "Deployment"
+        && o.name == "pr-agent"))
+      message: Only the ReplicaSets of the pr-agent Deployment may run pods as the pr-agent ServiceAccount.
+      reason: Forbidden
+    - expression: >-
+        request.operation != "UPDATE" ||
+        (has(oldObject.spec.template) && has(oldObject.spec.template.spec)
+        && ((has(oldObject.spec.template.spec.serviceAccountName)
+        && oldObject.spec.template.spec.serviceAccountName == "pr-agent")
+        || (has(oldObject.spec.template.spec.serviceAccount)
+        && oldObject.spec.template.spec.serviceAccount == "pr-agent")))
+      message: A ReplicaSet may not be changed to run pods as the pr-agent ServiceAccount.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pr-agent-serviceaccount-replicasets
+spec:
+  policyName: pr-agent-serviceaccount-replicasets
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: pr-agent
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: pr-agent-serviceaccount-tokens
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["CREATE"]
+        resources: ["serviceaccounts/token"]
+        scope: "*"
+  matchConditions:
+    - name: token-of-pr-agent
+      expression: request.name == "pr-agent"
+  validations:
+    - expression: >-
+        request.userInfo.username.startsWith("system:node:")
+        && request.userInfo.groups.exists(g, g == "system:nodes")
+        && has(object.spec.boundObjectRef) && has(object.spec.boundObjectRef.kind)
+        && object.spec.boundObjectRef.kind == "Pod"
+      message: A token of the pr-agent ServiceAccount is issued only to a kubelet, for a pod.
+      reason: Forbidden
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: pr-agent-serviceaccount-tokens
+spec:
+  policyName: pr-agent-serviceaccount-tokens
+  validationActions: ["Deny"]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: pr-agent
