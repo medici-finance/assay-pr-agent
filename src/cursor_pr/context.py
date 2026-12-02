@@ -13,6 +13,7 @@ import threading
 from .discovery import COMMANDS, help_text
 from .auto_preferences import is_receipt
 from .drift import git
+from . import more_findings
 from .engine import estimate_models, rank, token_counts
 from .providers import LABELS
 from .source import ReviewError, base_line, hunks, child_env, git as git_bytes, valid_sha
@@ -304,6 +305,10 @@ def existing_tests(repo, head, files):
     return "\n\n".join(parts)
 
 
+# The head of a follow-up comment's first line: "<label> review of <head>, continued (1 of 2)".
+FOLLOW_UP_HEAD = re.compile(r"(.*), continued \([1-9][0-9]* of [1-9][0-9]*\)")
+
+
 def is_review_summary(body):
     first, _, remainder = body.partition("\n")
     # Either variant of the answer: one posted before F1 was switched on or off is still the reviewer's.
@@ -315,6 +320,9 @@ def is_review_summary(body):
     # A visual or security review opens "<provider> visual review of <head>" or "<provider> security review of <head>".
     label = label.removesuffix(" visual").removesuffix(" security")
     state = remainder.partition("\n")[0].strip()
+    if (continued := FOLLOW_UP_HEAD.fullmatch(head)) and state.startswith(f"{more_findings.TITLE} "):
+        # A follow-up comment, which carries the findings past the cap that its summary could not hold.
+        return label in LABELS.values() and valid_sha(continued[1])
     return (label in LABELS.values() and valid_sha(head)
             and state in ("reviewed", "partial", "empty", "degraded", "over-budget", "model-unavailable", "findings-dropped"))
 
