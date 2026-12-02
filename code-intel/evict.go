@@ -196,8 +196,9 @@ type tipIntent struct {
 // of lower sequence, which the new one replaces. Records for other heads stay: the newer head
 // may never be indexed, and an older one already indexed must still become the tip until a
 // newer one is recorded. The worker removes those (ApplyTipIntents). At most limit notes are kept,
-// as the queue is bounded (0: no bound): past it the oldest go first, never a repository's newest
-// nor the one just written, so a flood of warm requests cannot grow them without end.
+// as the queue is bounded (0: no bound): past it the oldest go first, each repository's newest
+// only once no other is left (more repositories than the bound have notes), never the one just
+// written, so a flood of warm requests cannot grow them without end.
 func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	if !fullSHA.MatchString(sha) || seq <= 0 {
 		return errors.New("not a full commit id and sequence")

@@ -296,7 +296,8 @@ Eviction fails closed. These heads are always kept:
   or while its head's status cannot be read. One older than a day is dropped once its head is
   neither, including an indexed head whose tip still cannot be written (a full store volume, say);
   a note that cannot be parsed is dropped at once. Pending notes are bounded like the queue
-  (`MaxQueue`): past it the oldest go first, never a repository's newest.
+  (`MaxQueue`): past it the oldest go first, each repository's newest last (only when more
+  repositories than that have notes), and never the note just written.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the

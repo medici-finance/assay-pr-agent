@@ -869,7 +869,7 @@ func clearLeftovers(dir string) {
 func (f *Fetcher) clearAllLeftovers() {
 	root := f.root
 	if _, err := os.Lstat(workDir(root)); err == nil && ownWorkDir(root) == "" {
-		f.logf("%s on the clones volume was not made by this service: left alone, and no clone can be made until it is removed", workDirName)
+		f.logf("%s on the clones volume cannot be used (no readable marker of this service, or not a plain directory): left alone, and no clone can be made through it until it is fixed or removed", workDirName)
 	}
 	sweep(root, "")
 	owner := f.cloneOwners()
