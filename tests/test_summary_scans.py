@@ -2073,11 +2073,19 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         script = ("import sys; sys.path.insert(0, sys.argv[1])\n"
                   "from cursor_pr import scanners\n"
                   "scanners._hand_over(sys.argv[2], int(sys.argv[3]))\n")
+        scratch = self.root / "quiet.scratch"
+        scratch.mkdir()
         began = time.monotonic()
-        subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
-                        str(self.root / "quiet.scratch"), str(group.pid)], capture_output=True, timeout=60)
+        done = subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                               str(scratch), str(group.pid)], capture_output=True, timeout=60)
         # The helper waits up to 10 s for the group: anything near that means it held the output.
         self.assertLess(time.monotonic() - began, 8)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # The helper did run: it removes the directory once the group is gone.
+        self.assertTrue(scratch.exists())
+        group.kill()
+        group.wait()
+        self.assertTrue(eventually(lambda: not scratch.exists(), 10), "no helper removed the directory")
 
     def test_a_single_result_over_the_backlog_is_still_kept(self):
         row = dict(rule="PYSEC-1", line=None, message="x" * 4000)

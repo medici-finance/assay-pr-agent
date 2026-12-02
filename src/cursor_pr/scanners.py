@@ -431,6 +431,8 @@ def _hand_over(scratch, group, held=()):
                     null = os.open(os.devnull, os.O_RDWR)
                     for fd in (0, 1, 2):
                         os.dup2(null, fd)
+                    if null > 2:
+                        os.close(null)
                 # Not the result pipe: the reviewer must see it close when the recovery ends, not when
                 # this helper does. Only the named descriptors, which takes no time whatever the limit.
                 for fd in held:
