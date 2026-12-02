@@ -441,13 +441,14 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 // module when it defines the symbol; else from the module whose path is the symbol's module
 // when it fits beside the home module; else, when no module has that path and the symbol is
 // of the head's own modules, from the modules whose path is unknown, which may define it, as
-// many as fit (for a dependency's symbol they are listed, not loaded). Asked by name, when no
-// module searched so far knows the symbol, the modules whose go.mod names its module are
-// searched too, in order, until one knows it, and that one answers. When only such a module uses the symbol and none
-// searched defines it, the answer is ok with no results. Every module
-// that may define the symbol and was not searched is listed in the answer's incomplete, as are
-// those in unsearched (modules that may mention a symbol no go.mod names) unless the home
-// module knows the symbol and no module that may define it is left.
+// many as fit (for a dependency's symbol they are listed, not loaded). When only a module whose
+// path is unknown uses the symbol and none searched defines it, the answer is ok with no
+// results. Asked by name, when no module searched so far knows the symbol, the modules whose
+// go.mod names its module are searched too, in order, until one knows it, and that one
+// answers with its own definition. Every module that may define the symbol and was not
+// searched is listed in the answer's incomplete, as are those in unsearched (modules that may
+// mention the symbol) unless the module that answers knows the symbol and no module that may
+// define it is left.
 func (a *API) definitionByModule(ctx context.Context, dir string, st Status, home *Head, homeID string, p Position,
 	key, sym, module string, ids, unsearched []string, limit int) (Result, *Head, []string, error) {
 	if len(home.defs[key]) > 0 {
