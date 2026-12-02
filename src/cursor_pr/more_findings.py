@@ -25,16 +25,16 @@ def text(lines):
     return "".join(line + "\n" for line in lines)
 
 
-def plural(count, noun):
-    return f"{count} {noun}" + ("" if count == 1 else "s")
+def plural(count, noun, many=None):
+    """The count with its noun, singular for one: many is the plural when it is not noun + "s"."""
+    return f"{count} {noun if count == 1 else many or noun + 's'}"
 
 
 def pointer(count, cap):
     """The line a summary always keeps, even when it has no room for the section: where the findings past the
     cap are."""
     return (f"{plural(count, 'more finding')} past the {cap}-finding cap "
-            f"{'follows' if count == 1 else 'follow'} the others, under {TITLE} below, and in follow-up comments "
-            "when this one cannot hold them.")
+            f"{'follows' if count == 1 else 'follow'} the others, in this comment or in follow-up comments.")
 
 
 def section(rows, cap, shown):
@@ -46,18 +46,26 @@ def section(rows, cap, shown):
     return [*lines, "", "</details>"]
 
 
-def fitted_section(rows, cap, spare):
-    """The section with as many leading rows as fit in `spare` bytes, or no lines when not even its pointer fits."""
-    best = []
+def fitted_section(rows, cap, spare, held=None):
+    """The section with as many leading rows as fit in `spare` bytes, or no lines when not even its pointer fits.
+    `held`, when given, is set to how many rows the section holds."""
+    best, count = [], 0
     for shown in range(len(rows) + 1 if rows else 0):
         # Not a break at the first miss: showing every row drops the pointer line, so it can be the shorter.
         if size_of(text(lines := section(rows, cap, shown))) <= spare:
-            best = lines
+            best, count = lines, shown
+    if held is not None:
+        held["shown"] = count
     return best
 
 
-def follow_ups(heading, rows, *, first, total, cap):
+def follow_ups(heading, rows, *, first, total, cap, limit=MAX_FOLLOW_UPS):
     """The follow-up comments for `rows`: the findings past the cap from the `first` of them (1-based) of `total`."""
+    return [body for body, _ in follow_up_chunks(heading, rows, first=first, total=total, cap=cap, limit=limit)]
+
+
+def follow_up_chunks(heading, rows, *, first, total, cap, limit=MAX_FOLLOW_UPS):
+    """(body, how many of `rows` it carries, in order) for each follow-up comment."""
     room = COMMENT_BYTES - FOLLOW_UP_RESERVE
     chunks, current, used = [], [], 0
     for row in rows:
@@ -69,8 +77,9 @@ def follow_ups(heading, rows, *, first, total, cap):
         used += size
     if current:
         chunks.append(current)
-    withheld = sum(len(chunk) for chunk in chunks[MAX_FOLLOW_UPS:])
-    chunks = chunks[:MAX_FOLLOW_UPS]
+    # `limit`: the follow-ups this summary may still have, after those an earlier run posted.
+    withheld = sum(len(chunk) for chunk in chunks[max(limit, 0):])
+    chunks = chunks[:max(limit, 0)]
     comments, number = [], first
     for index, chunk in enumerate(chunks, 1):
         last = number + len(chunk) - 1
@@ -80,6 +89,6 @@ def follow_ups(heading, rows, *, first, total, cap):
         if withheld and index == len(chunks):
             lines += ["", f"{plural(withheld, 'more finding')} not posted: past the limit of {MAX_FOLLOW_UPS} "
                           "follow-up comments. The JSON report lists every finding."]
-        comments.append(text(lines))
+        comments.append((text(lines), len(chunk)))
         number = last + 1
     return comments

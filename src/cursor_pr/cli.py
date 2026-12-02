@@ -39,7 +39,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
-                     check_publication, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
+                     check_publication, publication_keys as source_publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import auto_delta, buildinfo, failures, guidance_target, more_findings, native_rerun, security, visual, walkthrough, f1
 
 
@@ -1094,24 +1094,32 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         # An advisory security review is a comment of its own shape, laid out and bounded by its module.
         if screen_past_cap(project, int(number), head, report) and before_post is not None:
             before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
-        rows = [row for row in security.more_rows(report) if row is not None]
+        past = [issue for issue in report["findings"] if issue.get("beyond_cap")]
+        items = [(finding_id(issue), row) for issue, row in zip(past, security.more_rows(report)) if row is not None]
+        held = {}
 
         def format_security(lines, attribution):
             # The retry keys (attribution=False) name the findings past the cap by a digest instead.
+            if attribution:
+                held["shown"] = 0  # Set again by the section this rendering fits, if it fits one.
             text = "\n".join(security.comment(report, receipt_lines=lines, attribution=attribution,
-                                               past_cap=attribution)) + "\n"
+                                               past_cap=attribution, held=held if attribution else None)) + "\n"
             return text if attribution else past_cap_digest(report) + text
 
         text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
             raise ReviewError("Security review exceeded the forge comment limit")
-        if any(issue.get("beyond_cap") for issue in report["findings"]):
-            options["keep_body"] = True
-        published = post_comment(project, int(number), head, text, state, **options)
-        published = published if isinstance(published, str) else text
+        mine = [key for key, _ in items[:held.get("shown", 0)]]
+        if past:
+            options["keep"] = json.dumps(mine)
+        recorded = post_comment(project, int(number), head, text, state, **options)
         label = providers.LABELS[report.get("provider", "cursor")]
-        post_follow_ups(project, int(number), head, state, f"{label} security review of {head}", published,
-                        rows, security.MAX_FINDINGS, report=report, before_post=before_post)
+        record = follow_up_record(project, int(number), head, state, text, options) if past else None
+        # A released-build body is matched against every finding past the cap, whatever this run's screening.
+        every = [(finding_id(issue), row) for issue in past if (row := security.finding_row(issue)) is not None]
+        post_follow_ups(project, int(number), head, state, f"{label} security review of {head}",
+                        published_ids(recorded, mine, every, record), items, security.MAX_FINDINGS,
+                        record=record, report=report, before_post=before_post)
         return
     label = providers.LABELS[report.get("provider", "cursor")]
     body = [f"{label} review of {head}", report["state"], *auto_delta.summary(report.get("delta"))]
@@ -1191,7 +1199,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     past_cap = [issue for issue in report["findings"] if issue.get("beyond_cap")]
     # None for a row holding text the forge helper refuses: it would make it refuse the whole comment.
     all_more_rows = [more_row(issue, withheld) for issue in past_cap]
-    more_rows = [row for row in all_more_rows if row is not None]
+    items = [(finding_id(issue), row) for issue, row in zip(past_cap, all_more_rows) if row is not None]
+    more_rows = [row for _, row in items]
+    held = {}  # How many of them the posted rendering's section holds.
     cap = report.get("max_findings", len(capped))
     findings = [finding_line(issue, withheld=withheld) for issue in capped]
     # In the header, which every shortened form of the comment keeps, even one with no room for the section.
@@ -1294,6 +1304,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
     def format_comment(lines, attribution):
+        if attribution:
+            held["shown"] = 0  # Set again by the section this rendering fits, if it fits one.
         footer = receipt.footer(lines, report.get("receipt") if attribution else None)
         header = top + (past_header if attribution else
                         [line for line in [past_cap_digest(report).rstrip("\n")] if line])
@@ -1330,7 +1342,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         # does not fit here follows in the follow-up comments.
         reading = walkthrough_section(report, FORGE_COMMENT_BYTES - size_of(text))
         section = more_findings.fitted_section(more_rows if attribution else [], cap,
-                                               FORGE_COMMENT_BYTES - size_of(text) - size_of(reading))
+                                               FORGE_COMMENT_BYTES - size_of(text) - size_of(reading),
+                                               held=held if attribution else None)
         return text.removesuffix(ending) + more_findings.text(section) + reading + ending
 
     # Ledger counts stay out of the comment: the ledger records this review only after the post.
@@ -1339,13 +1352,18 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         raise ReviewError("Review exceeded the forge comment limit")
     if recovery is not None:
         options["recovery"] = recovery
-    # Kept whenever there are findings past the cap, accepted or not, so the kept body is always the latest.
+    # Kept whenever there are findings past the cap, accepted or not, so the record is always this summary's.
+    mine = [key for key, _ in items[:held.get("shown", 0)]]
     if past_cap:
-        options["keep_body"] = True
-    published = post_comment(project, int(number), head, text, state, **options)
-    published = published if isinstance(published, str) else text  # A stand-in that returns nothing posts it.
-    post_follow_ups(project, int(number), head, state, f"{label} review of {head}", published, more_rows, cap,
-                    report=report, before_post=before_post)
+        options["keep"] = json.dumps(mine)
+    recorded = post_comment(project, int(number), head, text, state, **options)
+    record = follow_up_record(project, int(number), head, state, text, options) if past_cap else None
+    # A released-build body is matched against every finding past the cap, whatever this run's screening.
+    every = [(finding_id(issue), row) for issue in past_cap
+             if (row := more_row(dict(issue, refused=False), withheld)) is not None]
+    post_follow_ups(project, int(number), head, state, f"{label} review of {head}",
+                    published_ids(recorded, mine, every, record), items, cap,
+                    record=record, report=report, before_post=before_post)
 
 
 def planned_for_verification(pass_findings, cap):
@@ -1438,10 +1456,20 @@ def screen_past_cap(project, number, head, report, withheld=()):
     return state["asks"]
 
 
+def finding_id(issue):
+    """A finding's stable identity across runs, as the publication records hold it: every field either review
+    keeps two findings apart by (a security finding also by its side and rule)."""
+    return hashlib.sha256(json.dumps([issue.get(key) for key in ("path", "side", "line", "end_line", "rule",
+                                                                 "title", "message")])
+                          .encode("utf-8")).hexdigest()[:32]
+
+
 def past_cap_digest(report):
     """The line that stands for the findings past the cap in a summary's retry keys: every one of them, whatever
     the forge accepted, so a summary is recognised as posted however the screening went, and one with other
     findings past the cap is not."""
+    # The fields the released build digested, so its summaries keep their keys. Findings apart only by side or
+    # rule share a digest line here; the publication records still tell them apart.
     rows = [json.dumps([issue.get(key) for key in ("path", "line", "end_line", "title", "message")])
             for issue in report["findings"] if issue.get("beyond_cap")]
     if not rows:
@@ -1449,26 +1477,126 @@ def past_cap_digest(report):
     return f"{more_findings.TITLE}: {hashlib.sha256(chr(10).join(rows).encode('utf-8')).hexdigest()}\n"
 
 
-def post_follow_ups(project, number, head, state, heading, published, rows, cap, *, report=None, before_post=None):
-    """Post the findings past the cap that the published summary does not hold, after it and each once per head.
+def published_ids(recorded, mine, items=(), record=None):
+    """The findings past the cap the posted summary holds, from post_comment's record. A summary posted with no
+    record holds none as far as this run knows; a stand-in that returns no record posted this run's.
 
-    `published` is the summary the change shows, as post_comment returns it: the rows it holds are not posted
-    again, whatever this run's own rendering would hold. Each follow-up is published like the summary, so its
-    receipt suppresses a repeat. The summary is already public, so a follow-up that fails stops the rest and is
-    recorded in the report, never turning the summary's publication into a failure. An automatic review
-    rechecks its eligibility before each one, as it does before every other write derived from the summary."""
-    # Only the published "More findings" section counts, row by row: a capped row elsewhere in the summary
-    # can read the same as a finding past the cap.
-    start = published.find(f"<details><summary>{more_findings.TITLE}")
-    section = Counter(published[start:published.find("</details>", start)].split("\n")) if start >= 0 else Counter()
-    left = []
-    for row in rows:
-        if section[row] > 0:
-            section[row] -= 1
+    A summary the released build posted has its whole body kept instead of a record. It is read once, here: the
+    rows its "More findings" section holds, between the section's own delimiter lines, give the identities,
+    which are recorded beside its receipt, and the body is removed."""
+    if not isinstance(recorded, str):
+        return set(mine)
+    try:
+        value = json.loads(recorded) if recorded else []
+    except ValueError:
+        return set()
+    if isinstance(value, dict) and isinstance(value.get("legacy_body"), str):
+        shown = legacy_section_ids(value["legacy_body"], items)
+        if record is not None:
+            try:
+                private_file(record.with_suffix(".shown"), json.dumps(sorted(shown)))
+                record.with_suffix(".body").unlink(missing_ok=True)
+            except OSError as err:  # Without the record, the next run reads the body again.
+                print(f"cursor-review: could not record the earlier summary's findings: {type(err).__name__}",
+                      file=sys.stderr)
+        return shown
+    return {key for key in value if isinstance(key, str)} if isinstance(value, list) else set()
+
+
+def legacy_section_ids(body, items):
+    """The identities of `items` whose rows a summary body's "More findings" section holds, matched as whole
+    lines between the section's opening line and its closing `</details>` line."""
+    lines, inside, held = body.split("\n"), False, Counter()
+    for line in lines:
+        if not inside:
+            inside = line.startswith(f"<details><summary>{more_findings.TITLE}: ")
+        elif line == "</details>":
+            break
         else:
-            left.append(row)
-    shown = len(rows) - len(left)
-    bodies = more_findings.follow_ups(heading, left, first=shown + 1, total=len(rows), cap=cap)
+            held[line] += 1
+    shown = set()
+    for key, row in items:  # One line per finding: two whose rows read alike need two lines.
+        if held[row] > 0:
+            held[row] -= 1
+            shown.add(key)
+    return shown
+
+
+def follow_up_record(project, number, head, state, summary, options):
+    """Where the findings past the cap that follow-up comments carried are recorded, beside the summary's receipt."""
+    if project is None or state is None:
+        return None
+    key = source_publication_keys(project, number, head, summary, options.get("dedupe_body"),
+                                  options.get("legacy_dedupe_body"))[0]
+    return state / "publications" / (key + ".followed")
+
+
+def followed(record):
+    """(identities the follow-ups carried or held back, follow-ups posted) from the record beside the summary.
+    The follow-ups posted are counted as the distinct content keys recorded, so two runs that post the same
+    follow-up count it once."""
+    try:
+        value = json.loads(record.read_text(encoding="utf-8")) if record is not None else {}
+    except (OSError, ValueError):
+        return set(), 0
+    if not isinstance(value, dict):
+        return set(), 0
+    ids, keys = value.get("ids"), value.get("keys")
+    return ({key for key in ids if isinstance(key, str)} if isinstance(ids, list) else set(),
+            len({key for key in keys if isinstance(key, str)}) if isinstance(keys, list) else 0)
+
+
+def remember_followed(record, ids, key):
+    """Add the findings a follow-up carried (or the last one held back) and its content key to the record, under a
+    lock, so no later run posts them again or goes past the summary's limit of follow-ups."""
+    if record is None:
+        return
+    try:
+        record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        with (record.parent / (record.name + ".lock")).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            try:
+                value = json.loads(record.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                value = {}
+            value = value if isinstance(value, dict) else {}
+            done = {item for item in value.get("ids") or () if isinstance(item, str)}
+            keys = {item for item in value.get("keys") or () if isinstance(item, str)}
+            private_file(record, json.dumps({"ids": sorted(done | set(ids)), "keys": sorted(keys | {key})}))
+    except OSError as err:  # A later run may then post them again: twice, never nowhere.
+        print(f"cursor-review: could not record a posted follow-up: {type(err).__name__}", file=sys.stderr)
+
+
+def follow_up_key(heading, carried, summary=None):
+    """A follow-up's receipt key: the summary it follows and the findings it carries, not its number or its
+    rendered text, so a retry that renumbers or rewords it recognises it as posted."""
+    return json.dumps(["follow-up", heading, summary, sorted(key for key, _ in carried)])
+
+
+def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap, *, record=None, report=None,
+                    before_post=None):
+    """Post the findings past the cap that neither the published summary nor an earlier follow-up holds.
+
+    `items` are (identity, row) pairs. What was published is known by identity, from the records kept beside
+    the summary's receipt (the summary's under its publication lock, the follow-ups' after each post), never by
+    reading a body: a retry whose screening or layout differs skips every finding already posted. The summary
+    is already public, so a follow-up that fails stops the rest and is recorded in the report, never turning
+    the summary's publication into a failure. An automatic review rechecks its eligibility before each one."""
+    done, earlier = followed(record)
+    done |= set(shown_ids)
+    left = [(key, row) for key, row in items if key not in done]
+    rows = [row for _, row in items]
+    shown = len(items) - len(left)
+    chunks = more_findings.follow_up_chunks(heading, [row for _, row in left], first=shown + 1, total=len(rows),
+                                            cap=cap, limit=more_findings.MAX_FOLLOW_UPS - earlier)
+    bodies = [body for body, _ in chunks]
+    if left and not bodies:
+        # Earlier runs used every follow-up this summary may have: no comment can count these, so the report does.
+        print(f"cursor-review: {len(left)} findings past the cap not posted: the summary has its "
+              f"{more_findings.MAX_FOLLOW_UPS} follow-ups", file=sys.stderr)
+        if report is not None:
+            report["follow_ups"] = {"state": "limit-reached", "posted": 0, "planned": 0, "not_posted": len(left)}
+        return
     posted = 0
     try:
         for body in bodies:
@@ -1476,8 +1604,17 @@ def post_follow_ups(project, number, head, state, heading, published, rows, cap,
                 raise ReviewError("A follow-up comment exceeded the forge comment limit")
             if before_post is not None:
                 before_post()
-            post_comment(project, number, head, body, state)
+            start = sum(count for _, count in chunks[:posted])
+            own = left[start:start + chunks[posted][1]]  # The findings this follow-up carries, in order.
+            # The last one also settles the findings it counts as not posted, and is keyed on all it settles: one
+            # that counted none is not taken for one that counts some.
+            carried = left[start:] if posted == len(bodies) - 1 else own
+            content = follow_up_key(heading, carried, record.name if record is not None else None)
+            # The body as well, as the receipt's earlier key: a follow-up the released build posted under it is
+            # recognised too.
+            post_comment(project, number, head, body, state, dedupe_body=content, legacy_dedupe_body=body)
             posted += 1
+            remember_followed(record, [key for key, _ in carried], content)
     except Exception as err:  # noqa: BLE001  The summary is public: nothing here may undo its publication.
         print(f"cursor-review: follow-up comment {posted + 1} of {len(bodies)} was not posted: "
               f"{type(err).__name__}", file=sys.stderr)
