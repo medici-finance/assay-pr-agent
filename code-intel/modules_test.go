@@ -11,6 +11,7 @@ import (
 	"sync"
 	"testing"
 	"time"
+	"unsafe"
 )
 
 const (
@@ -498,5 +499,69 @@ func TestAModuleNeverLoadedIsCostedByItsOwnSizeNotTheAskingModules(t *testing.T)
 	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
 	if strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
+	}
+}
+
+func TestACrossModuleDefinitionNeverLoadsWhatWouldEvictTheAskingModule(t *testing.T) {
+	for _, bound := range []string{"count", "heap"} {
+		t.Run(bound, func(t *testing.T) {
+			api, store := testAPI(t, Allowed)
+			api.cfg.MaxLoadBytes = 0
+			groups := modularHead(t, api, store)
+			if bound == "count" {
+				api.cfg.MaxLoaded = 1
+			} else {
+				st, _ := store.Status(repoName, sha1)
+				dir := store.HeadDir(repoName, sha1)
+				ha, _ := api.load(context.Background(), dir, groupStatus(st, "go:a"))
+				hb, _ := api.load(context.Background(), dir, groupStatus(st, "go:b"))
+				// Both fit the whole cache, not the half a search may take.
+				api.cfg.MaxResident = ha.Resident() + hb.Resident() + 1
+				api.mu.Lock()
+				api.resident[groupKey(dir, st, "go:a")] = ha.Resident()
+				api.mu.Unlock()
+			}
+			// b calls a.F: loading a beside b would evict b, so every retry would load both again.
+			for i := 0; i < 2; i++ {
+				out := query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
+				if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:a"]` {
+					t.Fatalf("%v", out)
+				}
+			}
+			if got := groups(); strings.Join(got, " ") != "go:b" {
+				t.Fatalf("loads %v", got)
+			}
+		})
+	}
+}
+
+func TestAnExpiredQueryOnAModuleLessFileIsTimeout(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res := api.answer(ctx, "enclosing", queryRequest{Repo: repoName, SHA: sha1, Position: Position{Path: "c/x.go", Line: 1}}, 10)
+	if res.Status != StatusTimeout {
+		t.Fatalf("%+v", res)
+	}
+}
+
+func TestALoadInternsSymbolsAcrossItsIndexes(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	dir := store.HeadDir(repoName, sha1)
+	os.MkdirAll(dir, 0o750)
+	for _, name := range []string{"one.scip", "two.scip"} {
+		b := encodeIndex("file:///src", fixtureDoc{name + ".go", []fixtureOcc{{rng: []int32{0, 5, 6}, symbol: symA, typed: true}}})
+		os.WriteFile(filepath.Join(dir, name), b, 0o640)
+	}
+	h, err := api.load(context.Background(), dir, Status{Indexers: []IndexerRun{
+		{Language: "go:one", State: "ok", File: "one.scip"}, {Language: "go:two", State: "ok", File: "two.scip"}}})
+	if err != nil || len(h.docs) != 2 {
+		t.Fatal(h, err)
+	}
+	// The estimate counts a symbol once per head: both indexes must hold the one copy.
+	if unsafe.StringData(h.docs[0].Occurrences[0].Symbol) != unsafe.StringData(h.docs[1].Occurrences[0].Symbol) {
+		t.Fatal("each index keeps its own copy of a shared symbol")
 	}
 }

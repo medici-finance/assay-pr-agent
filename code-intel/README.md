@@ -262,7 +262,10 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - a query by position loads the module that holds the file (the deepest `go.mod` above it);
 - `definition` of a symbol another module defines loads that module too: scip-go names the
   repository's own modules with the commit as their version, so a symbol reads the same in
-  every module;
+  every module. When the two would not fit half the cache together (the same rule as a
+  `references` search, below), or `CODE_INTEL_MAX_LOADED` is under 2, the asking module answers
+  and the defining one is listed in `incomplete`: loading it would evict the asking module, and
+  every retry would load both again;
 - `references` searches the defining module and every module whose `go.mod` requires it, and
   merges their answers in path order. The worker records each module's path and the modules
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most

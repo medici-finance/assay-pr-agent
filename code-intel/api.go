@@ -325,6 +325,10 @@ func (a *API) answer(ctx context.Context, kind string, q queryRequest, limit int
 		a.logf("loading %s@%s: %v", q.Repo, q.SHA, err)
 		return Result{Status: StatusNotIndexed}
 	}
+	if ctx.Err() != nil {
+		// Past the deadline the answer is timeout, whatever the head holds.
+		return Result{Status: StatusTimeout}
+	}
 	if head == nil {
 		// No module of a head loaded by module holds the file or names the symbol's module.
 		return Result{Status: res.Status, Incomplete: failedUnits(st)}
@@ -572,6 +576,7 @@ func (a *API) load(ctx context.Context, dir string, st Status) (*Head, error) {
 	var indexes []*Index
 	var total int64
 	occurrences := 0
+	in := interner{}
 	for _, run := range st.Indexers {
 		if run.State != "ok" || run.File == "" || filepath.Base(run.File) != run.File {
 			continue
@@ -594,7 +599,7 @@ func (a *API) load(ctx context.Context, dir string, st Status) (*Head, error) {
 			return nil, errors.New("index changed while loading")
 		}
 		// The head's occurrence budget is shared: decoding stops as soon as it is spent.
-		ix, err := DecodeIndexLimit(ctx, b, MaxOccurrences-occurrences)
+		ix, err := decodeIndex(ctx, b, MaxOccurrences-occurrences, in)
 		if err != nil {
 			return nil, err
 		}

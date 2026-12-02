@@ -46,7 +46,8 @@ func mapBytes(n int, slot int64) int64 {
 }
 
 // residentBytes estimates the heap a head keeps once loaded: its documents and occurrences,
-// their strings (symbols once per head, as they are interned), and the lookup tables. It is
+// their strings (symbols once per head, as one load interns them across its indexes), and the
+// lookup tables. It is
 // computed once, when the head is built, and checked against the measured live heap by
 // TestResidentTracksTheLiveHeap.
 func (h *Head) residentBytes() int64 {
@@ -64,7 +65,7 @@ func (h *Head) residentBytes() int64 {
 		}
 	}
 	// Key strings. A document-local key is built for each map, so each holds its own; any
-	// other key is the symbol, interned once per index, so a symbol in both maps counts once.
+	// other key is the symbol, interned once per load, so a symbol in both maps counts once.
 	for key := range h.defs {
 		n += alloc(int64(len(key)))
 	}

@@ -370,6 +370,12 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			res, err := ask(ctx, home, kind, p, limit)
 			return res, home, unsearched, err
 		}
+		if a.cfg.MaxLoaded < 2 || !a.fits(dir, st, target, home.Resident()) {
+			// Loading the target would evict the asking module, so each retry would load both
+			// again: the home module answers, and names the target as not searched.
+			res, err := ask(ctx, home, kind, p, limit)
+			return res, home, []string{target}, err
+		}
 		th, err := a.other(ctx, dir, st, target)
 		if th == nil {
 			res, qerr := ask(ctx, home, kind, p, limit)
@@ -406,24 +412,12 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	// search: the answer has what fitted, and names the rest as not searched.
 	// A search takes at most half the cache, so it does not evict what the head's other queries
 	// (its other modules, its other languages) keep loaded.
-	budget := float64(a.cfg.MaxResident) / 2
-	var used, usedBytes int64
+	var used int64
 	for i, id := range ids {
-		var run IndexerRun
-		if j := slices.IndexFunc(st.Indexers, func(r IndexerRun) bool { return r.Language == id }); j >= 0 {
-			run = st.Indexers[j]
-		}
 		h := home
-		if id != homeID && a.cfg.MaxResident > 0 {
-			n, measured := a.knownResident(dir, st, id)
-			next := float64(n)
-			if !measured {
-				next = float64(run.Bytes) * residentPerIndexByte
-			}
-			if float64(used)+next > budget {
-				unsearched = append(unsearched, ids[i:]...)
-				break
-			}
+		if id != homeID && !a.fits(dir, st, id, used) {
+			unsearched = append(unsearched, ids[i:]...)
+			break
 		}
 		if id != homeID {
 			if h, err = a.other(ctx, dir, st, id); h == nil {
@@ -434,7 +428,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 				continue
 			}
 		}
-		used, usedBytes = used+h.Resident(), usedBytes+run.Bytes
+		used += h.Resident()
 		known = known || h.known(key)
 		found, more, err := h.Locations(ctx, key, false, limit)
 		if err != nil {
@@ -461,6 +455,25 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		locs, truncated = locs[:limit], true
 	}
 	return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, unsearched, nil
+}
+
+// fits reports whether module id, loaded beside modules of one query holding used bytes of
+// heap, keeps them within half the cache: a query takes at most half, so it does not evict
+// what the head's other queries keep loaded, nor, by its own loads, the modules it uses. A
+// module loaded before counts at its estimated heap, remembered past eviction; one never
+// loaded, at its index size times residentPerIndexByte.
+func (a *API) fits(dir string, st Status, id string, used int64) bool {
+	if a.cfg.MaxResident <= 0 {
+		return true
+	}
+	n, measured := a.knownResident(dir, st, id)
+	next := float64(n)
+	if !measured {
+		if j := slices.IndexFunc(st.Indexers, func(r IndexerRun) bool { return r.Language == id }); j >= 0 {
+			next = float64(st.Indexers[j].Bytes) * residentPerIndexByte
+		}
+	}
+	return float64(used)+next <= float64(a.cfg.MaxResident)/2
 }
 
 // other loads another module of the head for a cross-module answer. A module that cannot be
