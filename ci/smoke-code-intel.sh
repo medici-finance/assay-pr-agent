@@ -63,37 +63,45 @@ out=$(COPYFILE_DISABLE=1 tar -C "$fixture" -cf - . | docker run -i --rm --pull "
 printf '%s\n' "$out"
 fail=0
 # Each answer is checked on its own, in query order: the status line, the load line, then one
-# line per query. The program is single-quoted on purpose: the shell must not expand it. It runs
-# in a Python container, as ci/smoke-laya.sh's checker does, so the host needs only Docker.
-# SMOKE_CHECKER_IMAGE picks that image (by hand the default is pulled when not local).
-checker_image=${SMOKE_CHECKER_IMAGE:-python:3.12-slim-trixie}
+# line per query. The checker runs in the image under test, with the Node it ships for the
+# TypeScript and Python indexers, so the smoke test needs no other image and no registry: the
+# host needs only Docker, local or remote. The program is single-quoted on purpose: the shell
+# must not expand it.
 # shellcheck disable=SC2016
-if ! printf '%s\n' "$out" | docker run -i --rm --network none --read-only --cap-drop ALL \
-        --security-opt no-new-privileges:true "$checker_image" python -I -c '
-import json, sys
-lines = [l for l in sys.stdin.read().splitlines() if l.startswith("{")]
-status, answers = json.loads(lines[0]), [json.loads(l)["result"] for l in lines[2:]]
-main = "`py.pkg.app`/main()."
-want = [("py/pkg/util.py", 1), ("web/util.ts", 1), ("gomod/util.go", 3), ("java/src/p/Util.java", 4), ("rust/src/lib.rs", 1)]
-problems = []
-if status["state"] != "ready" or any(r["state"] != "ok" for r in status["indexers"]):
-    problems.append("an indexer failed: %s" % [(r["language"], r["state"]) for r in status["indexers"]])
-if len(answers) != 7:
-    problems.append("expected 7 answers, got %d" % len(answers))
-else:
-    for n, (answer, (path, line)) in enumerate(zip(answers, want), 1):
-        got = [(r["path"], r["line"]) for r in answer.get("results") or []]
-        if answer["status"] != "ok" or got != [(path, line)]:
-            problems.append("query %d: want %s:%d, got %s %s" % (n, path, line, answer["status"], got))
-    calls = [r for r in answers[5].get("results") or [] if (r["path"], r["line"]) == ("py/pkg/app.py", 5)]
-    if not calls or not (calls[0].get("enclosing") or {}).get("symbol", "").endswith(main):
-        problems.append("query 6: the call in main() is missing or has no enclosing main: %s" % answers[5])
-    if answers[6]["status"] != "ok" or not answers[6].get("symbol", "").endswith(main) \
-            or answers[6]["enclosing"]["range"]["line"] != 4:
-        problems.append("query 7: want main() from line 4, got %s" % answers[6])
-for p in problems:
-    print("smoke-code-intel:", p, file=sys.stderr)
-sys.exit(1 if problems else 0)
+if ! printf '%s\n' "$out" | docker run -i --rm --pull "${SMOKE_PULL:-never}" ${SMOKE_PLATFORM:+--platform "$SMOKE_PLATFORM"} \
+        --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
+        --entrypoint /opt/code-intel/node/bin/node "$image" -e '
+const lines = require("fs").readFileSync(0, "utf8").split("\n").filter((l) => l.startsWith("{"));
+const status = JSON.parse(lines[0]);
+const answers = lines.slice(2).map((l) => JSON.parse(l).result);
+const main = "`py.pkg.app`/main().";
+const want = [["py/pkg/util.py", 1], ["web/util.ts", 1], ["gomod/util.go", 3], ["java/src/p/Util.java", 4], ["rust/src/lib.rs", 1]];
+const show = JSON.stringify;
+const problems = [];
+if (status.state !== "ready" || status.indexers.some((r) => r.state !== "ok")) {
+  problems.push("an indexer failed: " + show(status.indexers.map((r) => [r.language, r.state])));
+}
+if (answers.length !== 7) {
+  problems.push("expected 7 answers, got " + answers.length);
+} else {
+  want.forEach(([path, line], i) => {
+    const answer = answers[i];
+    const got = (answer.results || []).map((r) => [r.path, r.line]);
+    if (answer.status !== "ok" || show(got) !== show([[path, line]])) {
+      problems.push("query " + (i + 1) + ": want " + path + ":" + line + ", got " + answer.status + " " + show(got));
+    }
+  });
+  const calls = (answers[5].results || []).filter((r) => r.path === "py/pkg/app.py" && r.line === 5);
+  if (!calls.length || !((calls[0].enclosing || {}).symbol || "").endsWith(main)) {
+    problems.push("query 6: the call in main() is missing or has no enclosing main: " + show(answers[5]));
+  }
+  const seven = answers[6];
+  if (seven.status !== "ok" || !(seven.symbol || "").endsWith(main) || seven.enclosing.range.line !== 4) {
+    problems.push("query 7: want main() from line 4, got " + show(seven));
+  }
+}
+for (const p of problems) console.error("smoke-code-intel: " + p);
+process.exit(problems.length ? 1 : 0);
 '; then
     fail=1
 fi

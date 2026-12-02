@@ -7,8 +7,10 @@ is limited by the repository's tag ruleset. CI streams `ci/` and `.github/workfl
 the tests.
 """
 import hashlib
+import json
 import os
 import re
+import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -223,12 +225,45 @@ class EmulationTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
-class CodeIntelSmokeScriptTests(unittest.TestCase):
-    """ci/smoke-code-intel.sh needs only Docker on the host, local or remote: the fixture is
-    streamed on stdin and the answers are checked in a container."""
+NODE = "/opt/code-intel/node/bin/node"
 
-    def run_smoke(self, env_extra):
-        """The script's docker calls, each as (arguments, stdin bytes), and the fixture's paths."""
+
+def code_intel_answers(changes=None):
+    """What a passing index-and-query run prints: status, load line, then one answer per query.
+
+    changes replaces answers by query number (1-based), or the status with key 0.
+    """
+    def at(path, line, **extra):
+        return {"path": path, "line": line, "column": 1, **extra}
+    main = "scip-python python fixture abc `py.pkg.app`/main()."
+    enclosing = {"symbol": main, "range": {"path": "py/pkg/app.py", "line": 4, "column": 1}}
+    status = {"state": "ready", "indexers": [{"language": l, "state": "ok"}
+                                             for l in ("python", "typescript", "java", "go:gomod", "rust:rust")]}
+    answers = {n: {"status": "ok", "symbol": "s", "results": [at(path, line)]}
+               for n, (path, line) in enumerate([("py/pkg/util.py", 1), ("web/util.ts", 1), ("gomod/util.go", 3),
+                                                 ("java/src/p/Util.java", 4), ("rust/src/lib.rs", 1)], 1)}
+    answers[6] = {"status": "ok", "symbol": "s", "results": [at("py/pkg/app.py", 1),
+                                                             at("py/pkg/app.py", 5, enclosing=enclosing)]}
+    answers[7] = {"status": "ok", "symbol": main, "enclosing": enclosing}
+    changes = dict(changes or {})
+    status = changes.pop(0, status)
+    answers.update(changes)
+    lines = ["2026/12/02 00:00:00 a log line", json.dumps(status), json.dumps({"documents": 11, "status": ""})]
+    lines += [json.dumps({"ms": 0.1, "result": answers[n]}) for n in sorted(answers)]
+    return "\n".join(lines) + "\n"
+
+
+class CodeIntelSmokeScriptTests(unittest.TestCase):
+    """ci/smoke-code-intel.sh needs only Docker on the host, local or remote, and no image but
+    the one under test: the fixture is streamed on stdin and the answers are checked by the
+    image's own Node."""
+
+    def run_smoke(self, env_extra, output=None):
+        """The script's docker calls, each as (arguments, stdin bytes), the fixture's paths and the run.
+
+        output, when given, is what the stub's index-and-query run prints, and the stub then runs
+        the script's checker program with the host's node, so the script's verdict is real.
+        """
         with tempfile.TemporaryDirectory() as tmp:
             calls = os.path.join(tmp, "calls")
             os.mkdir(calls)
@@ -236,18 +271,29 @@ class CodeIntelSmokeScriptTests(unittest.TestCase):
             with open(stub, "w") as f:
                 # Each call's arguments NUL-separated (the in-container script spans lines) and its stdin.
                 f.write('#!/bin/sh\nn=$(( $(ls "$DOCKER_STUB_CALLS" | wc -l) / 2 ))\n'
-                        'printf "%s\\0" "$@" > "$DOCKER_STUB_CALLS/$n.args"\ncat > "$DOCKER_STUB_CALLS/$n.stdin"\n')
+                        'printf "%s\\0" "$@" > "$DOCKER_STUB_CALLS/$n.args"\ncat > "$DOCKER_STUB_CALLS/$n.stdin"\n'
+                        '[ -n "${DOCKER_STUB_OUTPUT:-}" ] || exit 0\n'
+                        'case " $* " in\n'
+                        '  *" --entrypoint NODE "*)\n'
+                        '    while [ "$1" != code-intel:local ]; do shift; done; shift\n'
+                        '    exec node "$@" < "$DOCKER_STUB_CALLS/$n.stdin" ;;\n'
+                        '  *) cat "$DOCKER_STUB_OUTPUT" ;;\n'
+                        'esac\n'.replace("NODE", NODE))
             os.chmod(stub, 0o755)
             env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_CALLS": calls, **env_extra}
-            # The stub answers nothing, so the script reports failed queries; only the calls are checked.
-            subprocess.run(["sh", str(ROOT / "ci" / "smoke-code-intel.sh"), "code-intel:local"],
-                           capture_output=True, text=True, env=env)
+            if output is not None:
+                env["DOCKER_STUB_OUTPUT"] = os.path.join(tmp, "output")
+                Path(env["DOCKER_STUB_OUTPUT"]).write_text(output)
+            # Without output the stub answers nothing, so the script reports failed queries.
+            run = subprocess.run(["sh", str(ROOT / "ci" / "smoke-code-intel.sh"), "code-intel:local"],
+                                 capture_output=True, text=True, env=env)
             result = []
             for n in range(len(os.listdir(calls)) // 2):
                 result.append((Path(calls, "%d.args" % n).read_text().split("\0")[:-1],
                                Path(calls, "%d.stdin" % n).read_bytes()))
             with tarfile.open(os.path.join(calls, "0.stdin")) as archive:
                 names = {n.removeprefix("./") for n in archive.getnames()} - {"", "."}
+        self.run_result = run
         return result, names
 
     def test_the_fixture_is_streamed_not_mounted(self):
@@ -267,24 +313,59 @@ class CodeIntelSmokeScriptTests(unittest.TestCase):
             self.assertIn(path, names)
         self.assertFalse([n for n in names if os.path.basename(n).startswith("._")], names)
 
-    def test_the_answers_are_checked_in_a_container_not_with_the_host_python(self):
-        calls, _ = self.run_smoke({"SMOKE_CHECKER_IMAGE": "checker:local"})
-        self.assertEqual(len(calls), 2)
-        words, stdin = calls[1]
-        self.assertEqual(words[:2], ["run", "-i"])
-        self.assertEqual(words[words.index("--network") + 1], "none")
-        self.assertIn("--read-only", words)
-        image = words.index("checker:local")
-        self.assertEqual(words[image + 1:image + 4], ["python", "-I", "-c"])
-        self.assertIn("json.loads", words[image + 4])
-        self.assertEqual(stdin, b"\n")  # the index run's output, empty from the stub
+    def test_the_answers_are_checked_by_the_image_under_test(self):
+        # No second image: a runner that can reach no registry still smoke-tests what it built.
+        for env, platform, pull in (({}, None, "never"),
+                                    ({"SMOKE_PLATFORM": "linux/arm64", "SMOKE_PULL": "never"}, "linux/arm64", "never")):
+            with self.subTest(env=env):
+                calls, _ = self.run_smoke(env)
+                self.assertEqual(len(calls), 2)
+                words, stdin = calls[1]
+                self.assertEqual(words[:2], ["run", "-i"])
+                image = words.index("code-intel:local")
+                options = words[:image]
+                self.assertEqual(options[options.index("--entrypoint") + 1], NODE)
+                self.assertEqual(options[options.index("--pull") + 1], pull)
+                self.assertEqual(options[options.index("--platform") + 1] if "--platform" in options else None,
+                                 platform)
+                self.assertEqual(options[options.index("--network") + 1], "none")
+                self.assertIn("--read-only", options)
+                self.assertEqual(words[image + 1], "-e")
+                self.assertIn("JSON.parse", words[image + 2])
+                self.assertEqual(stdin, b"\n")  # the index run's output, empty from the stub
+                # Every call runs the image under test and nothing else.
+                for call, _ in calls:
+                    self.assertFalse([w for w in call if "python:" in w or "slim" in w], call)
+
+    @unittest.skipUnless(shutil.which("node"), "needs node to run the checker program")
+    def test_the_checker_passes_good_answers_and_fails_each_wrong_one(self):
+        self.run_smoke({}, output=code_intel_answers())
+        self.assertEqual(self.run_result.returncode, 0, self.run_result.stderr)
+        failing = {
+            "an indexer failed": {0: {"state": "ready", "indexers": [{"language": "go:gomod", "state": "failed"}]}},
+            "query 2": {2: {"status": "ok", "results": [{"path": "web/main.ts", "line": 1}]}},
+            "query 5": {5: {"status": "not_indexed"}},
+            "query 6": {6: {"status": "ok", "results": [{"path": "py/pkg/app.py", "line": 5}]}},
+            "query 7": {7: {"status": "ok", "symbol": "other()."}},
+        }
+        for problem, changes in failing.items():
+            with self.subTest(problem):
+                self.run_smoke({}, output=code_intel_answers(changes))
+                self.assertEqual(self.run_result.returncode, 1)
+                self.assertIn("smoke-code-intel: " + problem, self.run_result.stderr)
+        with self.subTest("missing answers"):
+            self.run_smoke({}, output="\n".join(code_intel_answers().splitlines()[:-2]) + "\n")
+            self.assertEqual(self.run_result.returncode, 1)
+            self.assertIn("expected 7 answers, got 5", self.run_result.stderr)
+        with self.subTest("no output"):
+            self.run_smoke({}, output="")
+            self.assertEqual(self.run_result.returncode, 1)
 
     def test_by_hand_it_uses_the_daemon_platform_and_a_local_image(self):
         calls, _ = self.run_smoke({})
         words = calls[0][0]
         self.assertNotIn("--platform", words)
         self.assertEqual(words[words.index("--pull") + 1], "never")
-        self.assertIn("python:3.12-slim-trixie", calls[1][0])
 
 
 class SmokeScriptTests(unittest.TestCase):
