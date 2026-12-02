@@ -345,6 +345,11 @@ To take the patch off again:
 kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client-remove.yaml
 ```
 
+It puts the reviewer back on the namespace's default account, as `pr-agent.yaml` ships it. If the
+reviewer ran as an account of its own before the client patch, copy the file and write that
+account's name in place of both `null`s, and patch with the copy: one request then takes the
+patch off and sets your account back.
+
 Applying `pr-agent.yaml` again does not do that: the account stays. If the cluster is reconciled
 from Git, list `reviewer-client.yaml` as a patch there instead of running `kubectl patch`. To take
 it off, drop that entry and, once that is reconciled, run the `kubectl patch` with
@@ -391,12 +396,12 @@ kubectl apply -f k8s/code-intel/opt-in/admission.yaml
 kubectl -n pr-agent create token pr-agent >/dev/null
 kubectl -n pr-agent rollout restart deploy/pr-agent
 kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
-kubectl -n pr-agent get events --field-selector type=Warning
+kubectl -n pr-agent get events --field-selector type=Warning --sort-by=.lastTimestamp
 ```
 
 The second line is expected to fail, with `ValidatingAdmissionPolicy
 'pr-agent-serviceaccount-tokens' ... denied request: A token of the pr-agent ServiceAccount is
-issued only to a kubelet, for a pod.` Run these one at a time. The policies take a second or
+issued only to a kubelet, for a pod (this request came from ...).` Run these one at a time. The policies take a second or
 two to take effect: repeat the second line until it is refused, and only then restart, or the
 new pod can be admitted before the policies hold and the rollout proves nothing. Only a refusal
 that names `pr-agent-serviceaccount-tokens` counts: any other error, such as a 403 from RBAC
@@ -411,7 +416,10 @@ tests anything once the reviewer runs as the account (`reviewer-client.yaml`, ab
 is stopped first, which can take its 30-second grace period, and nothing is admitted or refused
 before it is gone. If a policy then refuses the new one, the reviewer has no running pod until
 you act: do not wait for the timeout, the last line shows the refusal as soon as the old pod has
-gone, as an event that names a `pr-agent-serviceaccount-` policy. To back out:
+gone, as an event that names a `pr-agent-serviceaccount-` policy and ends with
+`(this request came from <name>)`: the username the control plane used, to write into the file
+before you try again. Events are listed oldest first, so look at the last ones: an event from an
+earlier try can still be listed. To back out:
 
 ```sh
 kubectl delete -f k8s/code-intel/opt-in/admission.yaml
@@ -433,6 +441,13 @@ gives up on a refused ReplicaSet after a few minutes of tries, and the reviewer 
 pod until something changes the Deployment. When the reviewer is running (you are backing out for
 another reason), stop after the second line: there is nothing to restart.
 
+If you may not create tokens in `pr-agent`, the second line fails with a 403 from RBAC, with or
+without the policies, so it can tell you nothing: do not wait on it. Check that the policy is gone
+instead, with `kubectl get validatingadmissionpolicybinding pr-agent-serviceaccount-tokens`,
+which then answers `NotFound`; wait half a minute more for every API server to drop it, and
+restart. When you apply, the same holds: the binding listed and half a minute's wait stand in for
+the refusal, and the watched rollout remains the test.
+
 Whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or
 exec into or debug its pods, is not stopped by the policies, and a ReplicaSet, a pod or a token
 from before they were applied is not looked at again (such a ReplicaSet still gets new pods).
@@ -446,7 +461,8 @@ and be sent the reviewer's requests, token included: the token crosses the pod n
 HTTP (code-intel/README.md, known gaps).
 
 To remove the service, take the client patch off the reviewer first (without the account its
-next pod would not start), then `kubectl delete -k k8s/code-intel`, which also deletes the index
+next pod would not start), and `kubectl delete -f k8s/code-intel/warm.yaml --ignore-not-found`
+if you applied the warming CronJob (without the account its pods would not start either), then `kubectl delete -k k8s/code-intel`, which also deletes the index
 and clones volumes, then the Secrets you created by hand
 (`kubectl -n pr-agent delete secret code-intel-fetch-auth code-intel-fetch-credentials
 --ignore-not-found`), and `kubectl delete -f k8s/code-intel/opt-in/admission.yaml` if you applied it. Deleting

@@ -231,8 +231,24 @@ class CodeIntelManifestTests(unittest.TestCase):
                 self.assertEqual(policy["failurePolicy"], "Fail")
                 self.assertEqual(set(policy), {"failurePolicy", "matchConstraints", "matchConditions", "validations"})
                 for validation in policy["validations"]:
-                    self.assertEqual(set(validation), {"expression", "message", "reason"})
+                    self.assertLessEqual({"expression", "message", "reason"}, set(validation))
+                    self.assertLessEqual(set(validation), {"expression", "message", "messageExpression", "reason"})
                     self.assertEqual(validation["reason"], "Forbidden")
+        # A refusal that depends on who asked names who asked, so that an operator whose control plane
+        # names its controllers or kubelets otherwise reads the name to write into the file. Its
+        # fixed message, the fallback, is the same text without the name.
+        said = {name: [(v["message"], " ".join(v.get("messageExpression", "").split())) for v in policy["validations"]]
+                for name, policy in policies.items()}
+
+        def naming(message):
+            return (message, "'" + message[:-1] + " (this request came from ' + request.userInfo.username + ').'")
+        self.assertEqual(said[prefix + "pods"], [naming(
+            "Only the pods of the pr-agent Deployment may run as the pr-agent ServiceAccount.")])
+        self.assertEqual(said[prefix + "replicasets"], [
+            naming("Only the ReplicaSets of the pr-agent Deployment may run pods as the pr-agent ServiceAccount."),
+            ("A ReplicaSet may not be changed to run pods as the pr-agent ServiceAccount.", "")])
+        self.assertEqual(said[prefix + "tokens"], [naming(
+            "A token of the pr-agent ServiceAccount is issued only to a kubelet, for a pod.")])
 
         def condition(name):
             [only] = policies[name]["matchConditions"]
@@ -328,15 +344,31 @@ class CodeIntelManifestTests(unittest.TestCase):
                    f"kubectl -n {NAMESPACE} rollout status deploy/{REVIEWER_DEPLOYMENT} --timeout=2m\n"]
         token = f"kubectl -n {NAMESPACE} create token {CALLER} >/dev/null\n"
         self.assertEqual(blocks[1].splitlines(keepends=True),
-                         [f"kubectl apply -f {path}\n", token, *restart, f"kubectl -n {NAMESPACE} get events --field-selector type=Warning\n"])
+                         [f"kubectl apply -f {path}\n", token, *restart, f"kubectl -n {NAMESPACE} get events --field-selector type=Warning --sort-by=.lastTimestamp\n"])
         # Backing out waits for the token to be issued again before it restarts the reviewer.
         self.assertEqual(blocks[2].splitlines(keepends=True), [f"kubectl delete -f {path}\n", token, *restart])
         self.assertIn("repeat the second line until it succeeds, and only then restart", " ".join(pinning.split()))
+        flat_pinning = " ".join(pinning.split())
+        # An operator who may not create tokens still has a way to know the policies are gone, and
+        # its restart does not wait on a check that cannot succeed.
+        self.assertIn("If you may not create tokens in `pr-agent`", flat_pinning)
+        self.assertIn(f"`kubectl get validatingadmissionpolicybinding {CALLER}-serviceaccount-tokens`", flat_pinning)
+        # A refusal names the username the control plane used.
+        self.assertIn("(this request came from <name>)", flat_pinning)
+        # Removing the service removes the nightly warming run too: without the account it gets no pod.
+        removal = flat_pinning[flat_pinning.index("To remove the service"):]
+        self.assertIn("`kubectl delete -f k8s/code-intel/warm.yaml --ignore-not-found`", removal)
         # Applying, too, waits for the token to be refused before the restart is the test.
         self.assertIn("repeat the second line until it is refused, and only then restart", " ".join(pinning.split()))
         self.assertIn("Only a refusal that names `pr-agent-serviceaccount-tokens` counts", " ".join(pinning.split()))
 
     def test_the_removal_patch_takes_back_all_the_client_patch_gives(self):
+        # The patch puts the reviewer on the namespace's default account, as pr-agent.yaml ships it.
+        # A reviewer that ran as an account of its own before is told how to go back to that one.
+        readme = " ".join((ROOT / "k8s" / "README.md").read_text().split())
+        self.assertIn("If the reviewer ran as an account of its own before the client patch", readme)
+        self.assertIn("If the reviewer ran as an account of its own before the client patch",
+                      " ".join((MANIFESTS / "reviewer-client-remove.yaml").read_text().replace("#", " ").split()))
         [given] = documents({"reviewer-client.yaml"})
         [taken] = documents({"reviewer-client-remove.yaml"})
         for patch in (given, taken):
