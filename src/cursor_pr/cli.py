@@ -1114,10 +1114,10 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             options["keep"] = json.dumps(mine)
         recorded = post_comment(project, int(number), head, text, state, **options)
         label = providers.LABELS[report.get("provider", "cursor")]
+        record = follow_up_record(project, int(number), head, state, text, options) if items else None
         post_follow_ups(project, int(number), head, state, f"{label} security review of {head}",
-                        published_ids(recorded, mine), items, security.MAX_FINDINGS,
-                        record=follow_up_record(project, int(number), head, state, text, options) if items else None,
-                        report=report, before_post=before_post)
+                        published_ids(recorded, mine, items, record), items, security.MAX_FINDINGS,
+                        record=record, report=report, before_post=before_post)
         return
     label = providers.LABELS[report.get("provider", "cursor")]
     body = [f"{label} review of {head}", report["state"], *auto_delta.summary(report.get("delta"))]
@@ -1355,10 +1355,10 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     if past_cap:
         options["keep"] = json.dumps(mine)
     recorded = post_comment(project, int(number), head, text, state, **options)
-    post_follow_ups(project, int(number), head, state, f"{label} review of {head}", published_ids(recorded, mine),
-                    items, cap,
-                    record=follow_up_record(project, int(number), head, state, text, options) if items else None,
-                    report=report, before_post=before_post)
+    record = follow_up_record(project, int(number), head, state, text, options) if items else None
+    post_follow_ups(project, int(number), head, state, f"{label} review of {head}",
+                    published_ids(recorded, mine, items, record), items, cap,
+                    record=record, report=report, before_post=before_post)
 
 
 def planned_for_verification(pass_findings, cap):
@@ -1472,16 +1472,44 @@ def past_cap_digest(report):
     return f"{more_findings.TITLE}: {hashlib.sha256(chr(10).join(rows).encode('utf-8')).hexdigest()}\n"
 
 
-def published_ids(recorded, mine):
+def published_ids(recorded, mine, items=(), record=None):
     """The findings past the cap the posted summary holds, from post_comment's record. A summary posted with no
-    record holds none as far as this run knows; a stand-in that returns no record posted this run's."""
+    record holds none as far as this run knows; a stand-in that returns no record posted this run's.
+
+    A summary the released build posted has its whole body kept instead of a record. It is read once, here: the
+    rows its "More findings" section holds, between the section's own delimiter lines, give the identities,
+    which are recorded beside its receipt, and the body is removed."""
     if not isinstance(recorded, str):
         return set(mine)
     try:
         value = json.loads(recorded) if recorded else []
     except ValueError:
         return set()
+    if isinstance(value, dict) and isinstance(value.get("legacy_body"), str):
+        shown = legacy_section_ids(value["legacy_body"], items)
+        if record is not None:
+            try:
+                private_file(record.with_suffix(".shown"), json.dumps(sorted(shown)))
+                record.with_suffix(".body").unlink(missing_ok=True)
+            except OSError as err:  # The body stays, and the next run reads it again.
+                print(f"cursor-review: could not record the earlier summary's findings: {type(err).__name__}",
+                      file=sys.stderr)
+        return shown
     return {key for key in value if isinstance(key, str)} if isinstance(value, list) else set()
+
+
+def legacy_section_ids(body, items):
+    """The identities of `items` whose rows a summary body's "More findings" section holds, matched as whole
+    lines between the section's opening line and its closing `</details>` line."""
+    lines, inside, held = body.split("\n"), False, set()
+    for line in lines:
+        if not inside:
+            inside = line.startswith(f"<details><summary>{more_findings.TITLE}: ")
+        elif line == "</details>":
+            break
+        else:
+            held.add(line)
+    return {key for key, row in items if row in held}
 
 
 def follow_up_record(project, number, head, state, summary, options):
@@ -1538,6 +1566,13 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
     chunks = more_findings.follow_up_chunks(heading, [row for _, row in left], first=shown + 1, total=len(rows),
                                             cap=cap, limit=more_findings.MAX_FOLLOW_UPS - earlier)
     bodies = [body for body, _ in chunks]
+    if left and not bodies:
+        # Earlier runs used every follow-up this summary may have: no comment can count these, so the report does.
+        print(f"cursor-review: {len(left)} findings past the cap not posted: the summary has its "
+              f"{more_findings.MAX_FOLLOW_UPS} follow-ups", file=sys.stderr)
+        if report is not None:
+            report["follow_ups"] = {"state": "limit-reached", "posted": 0, "planned": 0, "not_posted": len(left)}
+        return
     posted = 0
     try:
         for body in bodies:

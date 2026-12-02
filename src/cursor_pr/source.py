@@ -234,26 +234,6 @@ def publication_keys(project, number, head, body, dedupe_body=None, legacy_dedup
             for key_body in key_bodies]
 
 
-def prune_kept_bodies(directory):
-    """Remove the whole summary bodies an earlier build kept beside its receipts, once per state volume: no
-    build reads them any more, and they hold full review text."""
-    done = directory / "kept-bodies.pruned"
-    if done.exists():
-        return
-    left = 0
-    try:
-        for kept in directory.glob("*.body"):
-            try:
-                kept.unlink(missing_ok=True)
-            except OSError:
-                left += 1
-        private_file(done, "")  # Tried once: a body that could not be removed is not tried on every post.
-    except OSError as err:
-        log.warning("Could not remove the kept summary bodies (%s)", type(err).__name__)
-    if left:
-        log.warning("Could not remove %d kept summary bodies", left)
-
-
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None,
                  keep=None):
     """Publish `body` once per change and head.
@@ -279,11 +259,15 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         if not posted and legacy is not None:
             posted, legacy_owned = posted_marker(legacy, keys[0], keys[1])
         kept, published = directory / (keys[0] + ".shown"), keep
+        legacy_body = directory / (keys[0] + ".body")  # What the released build kept in place of a record.
         if keep is not None and posted:
             try:
                 published = kept.read_text(encoding="utf-8")
             except OSError:
-                published = ""  # Posted, but with no record: not this call's.
+                try:  # Handed over once, so the caller can record what that summary shows.
+                    published = json.dumps({"legacy_body": legacy_body.read_text(encoding="utf-8")})
+                except OSError:
+                    published = ""  # Posted, but with no record: not this call's.
         elif keep is not None:
             try:
                 private_file(kept, keep)
@@ -293,8 +277,10 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
                     kept.unlink(missing_ok=True)
                 except OSError:
                     pass
-        if keep is not None:
-            prune_kept_bodies(directory)
+            try:  # An earlier attempt's body would not describe this one either.
+                legacy_body.unlink(missing_ok=True)
+            except OSError:
+                pass
         marker = None
         if recovery is not None and not posted:
             path, outcome = recovery

@@ -471,13 +471,8 @@ class MoreFindingsTests(unittest.TestCase):
             recorded = list(publications.glob("*.shown"))
             self.assertEqual(len(recorded), 1)
             self.assertLess(recorded[0].stat().st_size, 4096)
-            # The whole bodies an earlier build kept, for this summary or any other, are removed once.
-            (publications / "kept-bodies.pruned").unlink()
-            stale = [recorded[0].with_suffix(".body"), publications / ("0" * 64 + ".body")]
-            for path in stale:
-                path.write_text("an earlier build's kept body")
-            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
-            self.assertFalse(any(path.exists() for path in stale))
+            # A body an earlier attempt kept for this summary, and no longer describing it, is removed.
+            self.assertEqual(list(publications.glob("*.body")), [])
 
     def test_a_retry_never_takes_a_summary_past_its_limit_of_follow_ups(self):
         report = self.receipted(self.report(6, 80, message="m" * 900))
@@ -545,6 +540,51 @@ class MoreFindingsTests(unittest.TestCase):
             cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
             self.assertEqual(cli.followed(record), ({"first", "second"}, 2))
         self.assertEqual(len(posts), 3)
+
+    def test_a_summary_the_released_build_posted_keeps_its_rows_after_the_upgrade(self):
+        # The released build kept the summary's whole body instead of a record. A replay after the upgrade reads
+        # it once for the rows its section shows, records them, removes the body, and posts none of them again.
+        report = self.receipted(self.report(6, 3, message="It renders </details> from user input."))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            publications = Path(tmp) / "publications"
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            (summary,) = sent
+            (record,) = publications.glob("*.shown")
+            record.unlink()
+            legacy = record.with_suffix(".body")
+            legacy.write_text(summary)
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(sent, [summary])
+            self.assertFalse(legacy.exists())
+            self.assertEqual(len(json.loads(record.read_text())), 3)
+
+    def test_findings_a_retry_cannot_post_past_the_follow_up_limit_are_counted(self):
+        report = self.receipted(self.report(6, 80, message="m" * 900))
+        answers = {"run": 1}
+
+        def forge(verb, project, *, publication, **_):
+            # Run 1 gets no answer past the first group, so it posts fewer rows; run 2 clears the rest.
+            if verb == "check-publication" and answers["run"] == 1 and "Finding 40 " in publication["Body"]:
+                raise subprocess.TimeoutExpired("pr-agent-forge", 15)
+
+        with patch.object(more_findings, "MAX_FOLLOW_UPS", 1), tempfile.TemporaryDirectory() as tmp, \
+                patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            answers["run"] = 2
+            retry = copy.deepcopy(report)
+            cli.publish("acme/app#1", self.head, retry, project=self.project(tmp), state=Path(tmp))
+        self.assertEqual(retry["follow_ups"]["state"], "limit-reached")
+        self.assertGreater(retry["follow_ups"]["not_posted"], 0)
+        check = forge_status.github(dict(retry, head=self.head), "https://example.org", "reviewed", "Detail.",
+                                    self.head)
+        self.assertIn(f"{retry['follow_ups']['not_posted']} more findings past the cap were not posted",
+                      check["output"]["summary"])
 
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))

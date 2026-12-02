@@ -119,12 +119,18 @@ def attribution(value):
 
 
 def limit_note(value):
-    """Fixed text and counts, when model findings past the cap have no annotation."""
+    """Fixed text and counts, when model findings past the cap have no annotation, and when a review could post
+    some of them in no comment because its summary already had every follow-up it may have."""
     past = sum(bool(f.get("beyond_cap")) for f in value["findings"])
     if not past:
         return ""
-    return (f"\n\nAnnotations mark the model findings within the cap only; the {past} past it have none. "
+    note = (f"\n\nAnnotations mark the model findings within the cap only; the {past} past it have none. "
             "The JSON report and the SARIF log list every finding.")
+    follow_ups = value.get("follow_ups")
+    if isinstance(follow_ups, dict) and type(left := follow_ups.get("not_posted")) is int and left > 0:
+        note += (f" {left} more finding{'s' if left > 1 else ''} past the cap {'were' if left > 1 else 'was'} "
+                 "not posted: the review comment already has its follow-up comments.")
+    return note
 
 
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):
