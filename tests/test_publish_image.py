@@ -325,6 +325,21 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("docker build --platform linux/arm64 ", step["run"])
         self.assertEqual(step["env"], {"SMOKE_PLATFORM": "linux/arm64"})
 
+    def test_a_pull_request_builds_and_tests_the_review_image_without_pushing(self):
+        workflow = self.load("container.yml")
+        self.assertIn("pull_request", workflow[True])
+        job = workflow["jobs"]["test"]
+        self.assertEqual(job["if"], "github.event_name == 'pull_request'")
+        self.assertEqual(job["runs-on"], "ubuntu-latest")  # never the publishing runner
+        self.assertNotIn("permissions", job)  # inherits contents: read only
+        self.assertNotIn("secrets.", yaml.safe_dump(job))
+        [step] = [s for s in job["steps"] if "run" in s]
+        self.assertEqual(step["run"].strip(), "ci/publish-image.sh")
+        self.assertEqual(step["env"]["CHECK_ONLY"], "1")
+        self.assertEqual(step["env"]["PLATFORMS"], "linux/amd64")
+        # Only pushes to main and tags reach the job that holds packages: write.
+        self.assertEqual(workflow["jobs"]["publish"]["if"], "github.event_name == 'push'")
+
     def test_no_promotion_workflows_remain(self):
         self.assertFalse((WORKFLOWS / "promote-release.yml").exists())
         self.assertFalse((WORKFLOWS / "release-tag.yml").exists())
@@ -343,3 +358,22 @@ class WorkflowTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CheckOnlyTests(unittest.TestCase):
+    def test_check_only_builds_and_runs_the_suite_and_pushes_nothing(self):
+        calls = []
+        pushed = publish("pull_request", "7/merge", calls, cwd=str(ROOT),
+                         env_extra={"CHECK_ONLY": "1", "RUN_SUITE": "1", "PLATFORMS": "linux/amd64"})
+        self.assertEqual(pushed, [])
+        self.assertEqual([c for c in calls if c.split()[0] in ("tag", "push", "login")], [])
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertIn(REPO + ":check-" + COMMIT, build)
+        runs = [c for c in calls if c.startswith("run ")]
+        self.assertTrue(runs and all("--network none" in c for c in runs))
+        self.assertTrue(any("unittest discover" in c for c in runs))
+
+    def test_without_check_only_a_pull_request_ref_builds_nothing(self):
+        calls = []
+        self.assertEqual(publish("pull_request", "7/merge", calls), [])
+        self.assertEqual([c for c in calls if c.startswith("build ")], [])

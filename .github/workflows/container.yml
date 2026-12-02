@@ -5,10 +5,13 @@ name: Publish review container
 # publishes only the tag's own alias (vX.Y.Z, or git-ref-<hash> for a name the registry cannot
 # take), so main is the only publisher of sha-<commit>. Who may create tags is limited by the
 # repository's tag ruleset (README).
+# Every pull request also builds the image and runs the suite inside it, the same way, without
+# pushing (CHECK_ONLY=1), so a change that breaks the in-image suite fails before it merges.
 on:
   push:
     branches: [main]
     tags: ['**']
+  pull_request:
 
 permissions:
   contents: read
@@ -21,7 +24,30 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  test:
+    if: github.event_name == 'pull_request'
+    # A hosted runner: pull request code never runs on the publishing runner, and this job has
+    # no write token and no secrets.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test in the image
+        env:
+          CHECK_ONLY: '1'
+          PLATFORMS: linux/amd64
+          IMAGE_REPOSITORY: assay-pr-agent-check
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          REF_KIND: pull_request
+          REF_NAME: ${{ github.ref_name }}
+        run: ci/publish-image.sh
+
   publish:
+    # Pushes reach this workflow only for main and tags (see on: above); no pull request gets
+    # packages: write or the publishing runner.
+    if: github.event_name == 'push'
     runs-on: ${{ vars.CONTAINER_RUNNER || 'ubuntu-latest' }}
     permissions:
       contents: read
