@@ -988,8 +988,9 @@ func TestAFailedDeletionPausesTheSizeRuleForThatPassOnly(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
 	a := head(t, store, sha1, StateReady, 4000, now.Add(-5*24*time.Hour))
-	b := head(t, store, sha2, StateReady, 400, now.Add(-4*24*time.Hour))
-	c := head(t, store, sha3, StateReady, 400, now.Add(-3*24*time.Hour))
+	// b and c are large enough that a's 10-byte remnant stays under the trash's share of the budget.
+	b := head(t, store, sha2, StateReady, 2000, now.Add(-4*24*time.Hour))
+	c := head(t, store, sha3, StateReady, 2000, now.Add(-3*24*time.Hour))
 	locked := filepath.Join(a, "locked")
 	os.MkdirAll(locked, 0o750)
 	os.WriteFile(filepath.Join(locked, "f"), make([]byte, 10), 0o640)
@@ -1360,14 +1361,39 @@ func TestTrashFromAnEarlierPassDoesNotPauseTheSizeRule(t *testing.T) {
 	os.WriteFile(filepath.Join(stuck, "f"), make([]byte, 10), 0o640)
 	os.Chmod(stuck, 0o500)
 	t.Cleanup(func() { os.Chmod(stuck, 0o750) })
-	older := head(t, store, sha1, StateReady, 100, now.Add(-3*time.Hour))
-	newer := head(t, store, sha2, StateReady, 100, now.Add(-2*time.Hour))
+	older := head(t, store, sha1, StateReady, 2000, now.Add(-3*time.Hour))
+	newer := head(t, store, sha2, StateReady, 2000, now.Add(-2*time.Hour))
 	sn, _ := treeSize(context.Background(), newer)
 	policy := testPolicy
-	policy.MaxBytes = sn + 1
+	policy.MaxBytes = sn + 1 // the remnant's 10 bytes are under 1/trashSlack of it
 	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
 	if exists(older) || !exists(newer) || len(evicted) != 1 {
 		t.Fatalf("a remnant in the trash paused the size rule (older=%v newer=%v evicted=%v err=%v)",
+			exists(older), exists(newer), evicted, err)
+	}
+}
+
+// Trash earlier passes left that holds more than its share of the budget means deletions keep
+// failing: the size rule waits rather than move served heads into the trash pass after pass.
+func TestTrashPastItsShareOfTheBudgetPausesTheSizeRule(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	stuck := filepath.Join(store.root, "indexes", deletePrefix+"x", "locked")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "f"), make([]byte, 100), 0o640)
+	os.Chmod(stuck, 0o500)
+	t.Cleanup(func() { os.Chmod(stuck, 0o750) })
+	older := head(t, store, sha1, StateReady, 2000, now.Add(-3*time.Hour))
+	newer := head(t, store, sha2, StateReady, 2000, now.Add(-2*time.Hour))
+	sn, _ := treeSize(context.Background(), newer)
+	policy := testPolicy
+	policy.MaxBytes = sn + 1 // 100 bytes of trash are over 1/trashSlack of it
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(older) || !exists(newer) || len(evicted) != 0 || !errors.Is(err, errTrashWaits) {
+		t.Fatalf("the size rule ran past trash that keeps failing to delete (older=%v newer=%v evicted=%v err=%v)",
 			exists(older), exists(newer), evicted, err)
 	}
 }
@@ -1454,7 +1480,10 @@ func TestALinkInTheTrashIsNeverPutBack(t *testing.T) {
 				t.Fatal(err)
 			}
 			if strings.HasSuffix(tc.name, "no status") {
-				os.Remove(filepath.Join(outside, "status.json")) // reported as a link, not read through it
+				// Reported as a link, not read through it.
+				if err := os.Remove(filepath.Join(outside, "status.json")); err != nil {
+					t.Fatal(err)
+				}
 			}
 			link := tc.link(store)
 			os.MkdirAll(filepath.Dir(link), 0o750)
@@ -1469,5 +1498,27 @@ func TestALinkInTheTrashIsNeverPutBack(t *testing.T) {
 				t.Fatalf("the link was not left in the trash and reported: %v, %v", lerr, err)
 			}
 		})
+	}
+}
+
+// Trash the pass cannot list holds bytes it cannot count: the size rule waits for it.
+func TestTrashThePassCannotListPausesTheSizeRule(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	legacy := filepath.Join(store.root, "evicting")
+	os.MkdirAll(filepath.Join(legacy, "head-x"), 0o750)
+	os.Chmod(legacy, 0o000)
+	t.Cleanup(func() { os.Chmod(legacy, 0o750) })
+	older := head(t, store, sha1, StateReady, 2000, now.Add(-3*time.Hour))
+	newer := head(t, store, sha2, StateReady, 2000, now.Add(-2*time.Hour))
+	sn, _ := treeSize(context.Background(), newer)
+	policy := testPolicy
+	policy.MaxBytes = sn + 1
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(older) || len(evicted) != 0 || !errors.Is(err, errTrashWaits) {
+		t.Fatalf("the size rule ran past trash it cannot list (older=%v evicted=%v err=%v)", exists(older), evicted, err)
 	}
 }

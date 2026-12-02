@@ -277,9 +277,11 @@ it failed to remove, a directory it cannot list and a use mark it cannot make. A
 cannot list also makes the size rule wait, since the bytes under it cannot be counted. What a deletion
 leaves behind stays in the trash until a later pass deletes it. No removal can give those bytes
 back, so the size rule never takes a head for them: it weighs the live heads alone against the
-budget, whatever the trash holds. A deletion that fails stops the size rule for the rest of that
-pass, so a failure that hits every head takes at most one head out of service per pass. When the
-trash takes the volume over the budget, the worker logs that. Whenever the tree is over budget, because
+budget, and a small remnant does not stop it. A deletion that fails stops the size rule for the
+rest of that pass, and while the trash earlier passes left holds more than 1% of the budget, or
+cannot be listed, the rule waits: deletions that keep failing then take at most a few heads out of
+service, and the trash stays small, until the cause is fixed. When the trash takes the volume over
+the budget, the worker logs that. Whenever the tree is over budget, because
 of trash, protected heads, or unreadable refs or a directory the size rule waits for, the worker
 logs it and why. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head

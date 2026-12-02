@@ -343,6 +343,13 @@ var errRuleWaits = errors.New("the index tree is over its budget, and the size r
 // errDeleteFailed reports a pass over budget whose size rule stopped after a deletion failed.
 var errDeleteFailed = errors.New("the index tree is over its budget, and the size rule stopped for this pass after a deletion failed")
 
+// trashSlack: trash left by earlier passes holding more than 1/trashSlack of the budget makes the
+// size rule wait.
+const trashSlack = 100
+
+// errTrashWaits reports a pass over budget whose size rule waits for trash earlier passes left.
+var errTrashWaits = errors.New("the index tree is over its budget, and the size rule waits until the trash can be emptied")
+
 // errTrashHolds reports a pass whose live heads fit the budget but whose trash, which it could not
 // delete, takes the volume over it. No head is taken for those bytes.
 var errTrashHolds = errors.New("the index tree is over its budget because of trash the pass could not delete")
@@ -379,8 +386,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// approved one is deleted. What can do neither is reported and left; it does not stop the pass.
 	// live is what the heads this pass can judge hold, trash what it could not delete. Trash still
 	// takes room, but no removal can give it back, so the size rule never takes a head for it: the
-	// rule weighs live bytes against the budget alone. Trash only shows in what the pass reports, so
-	// a remnant cannot pause the rule while the live heads are over the budget on their own.
+	// rule weighs live bytes against the budget alone. A small remnant does not pause the rule while
+	// the live heads are over the budget on their own; trash an earlier pass left that holds more
+	// than trashSlack of the budget does (see below).
 	var live, trash int64
 	// A deletion that fails in this pass stops the size rule for the rest of it: its cause may hold
 	// for every head, and the rule must not take one served head after another out of the tree
@@ -397,9 +405,13 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		}
 	}
 	indexes := filepath.Join(s.root, "indexes")
+	// Trash the pass cannot list holds bytes it cannot count: the size rule waits for it, as for
+	// trash past its share of the budget.
+	trashUnread := false
 	rootEntries, err := os.ReadDir(indexes)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
+		trashUnread = true
 	}
 	for _, e := range rootEntries {
 		if ctx.Err() != nil {
@@ -440,6 +452,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
+		trashUnread = true
 	}
 	for _, e := range entries {
 		if ctx.Err() != nil {
@@ -480,6 +493,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	if lerr == nil && info.IsDir() && !changed {
 		os.Remove(legacy) // once empty
 	}
+	startTrash := trash // what earlier passes left and this one could not delete either
 	// Recovery runs even with both rules off: a head a stopped pass left pending is put back.
 	if !p.enabled() {
 		return nil, errors.Join(failures...)
@@ -710,7 +724,11 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	// The size rule needs every counted repository's refs: a repository it cannot judge would hold
 	// bytes it can never give back, and the rule would take them from the others instead.
-	sizeRule := p.MaxBytes > 0 && live > p.MaxBytes && !hidden
+	// Trash that earlier passes left, past a small share of the budget, means deletions keep failing:
+	// the rule waits, so it does not move served heads into trash pass after pass until the volume
+	// fills. Below that share a remnant never stalls it.
+	trashWaits := trashUnread || startTrash > p.MaxBytes/trashSlack
+	sizeRule := p.MaxBytes > 0 && live > p.MaxBytes && !hidden && !trashWaits
 	for _, h := range heads {
 		// Tips protect only current-toolset heads, so only theirs make the rule wait.
 		if sizeRule && h.judged && h.current && tipsOf(h) == nil {
@@ -733,8 +751,10 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	if total := live + trash; p.MaxBytes > 0 && total > p.MaxBytes && ctx.Err() == nil {
 		why := errTrashHolds
 		switch {
-		case live > p.MaxBytes && failedDelete:
+		case live > p.MaxBytes && sizeRule && failedDelete:
 			why = errDeleteFailed
+		case live > p.MaxBytes && trashWaits:
+			why = errTrashWaits
 		case live > p.MaxBytes && !sizeRule, hidden:
 			// A directory it cannot list may hide live bytes, so trash may not be the only cause.
 			why = errRuleWaits
