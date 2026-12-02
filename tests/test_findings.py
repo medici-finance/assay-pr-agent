@@ -27,7 +27,9 @@ class ParseAnswerTests(unittest.TestCase):
         issues = [issue(), "text", {"relevant_file": "a.py", "start_line": True, "end_line": 2}, issue("a.py", 9),
                   issue("a.py", 4, 2), issue(header=" "), issue(header="xxxxx"), issue(header="Third"),
                   issue(header="Fourth"), issue(header="Fifth")]
-        parsed = engine.parse_answer(envelope(issues), ANCHORS, limit=3)
+        # The cap is a request, so a safety limit of three stands in for one that drops.
+        with patch.object(engine, "FINDINGS_SAFETY_LIMIT", 3):
+            parsed = engine.parse_answer(envelope(issues), ANCHORS, limit=1)
         self.assertEqual([f["title"] for f in parsed["findings"]], ["Possible Bug", "xxxxx", "Third"])
         self.assertEqual(sorted(d["reason"] for d in parsed["dropped"]),
                          ["cited line outside the reviewed patch", "cited line outside the reviewed patch",
@@ -345,7 +347,7 @@ review:
 
     def test_dropped_path_detail_stays_bounded_without_losing_reasons(self):
         raw = envelope([issue(), issue(body=""), issue(header="Next"), issue(header="Last")])
-        with patch.object(engine, "DROPPED_PATH_CHARS", len("a.py")):
+        with patch.object(engine, "DROPPED_PATH_CHARS", len("a.py")), patch.object(engine, "FINDINGS_SAFETY_LIMIT", 1):
             parsed = engine.parse_answer(raw, ANCHORS, limit=1)
         self.assertEqual([row["path"] for row in parsed["findings"]], ["a.py"])
         self.assertEqual(parsed["dropped"], [
@@ -464,7 +466,8 @@ class DroppedSummaryTests(unittest.TestCase):
         anchors = {"a.py": set(range(1, 20))}
         over = [issue(start=n, end=n) for n in range(1, 13)]
         for issues, shown in ((over + [issue(start=50, end=50)], True), (over, False)):
-            parsed = engine.parse_answer(envelope(issues), anchors, 6, explain_dropped=True)
+            with patch.object(engine, "FINDINGS_SAFETY_LIMIT", 6):
+                parsed = engine.parse_answer(envelope(issues), anchors, 6, explain_dropped=True)
             report = self.report(explain_dropped=True, findings=parsed["findings"], dropped=parsed["dropped"],
                                  passes=[{"state": "called"}])
             with self.subTest(rejection=shown), patch.object(cli, "post_comment") as post:

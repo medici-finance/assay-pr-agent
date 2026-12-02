@@ -281,7 +281,8 @@ class ReviewIntegrationTests(unittest.TestCase):
                   "severity": "critical"} for n in range(3)]
         report, _, _, _ = self.review([added("a.py", "x = 1"), added("AGENTS.md", "x")], model,
                                       extra=["--max-findings", "1"])
-        self.assertEqual(len(report["findings"]), 1)
+        # Past the cap model findings are shown after the first; policy findings are never capped.
+        self.assertEqual([bool(row.get("beyond_cap")) for row in report["findings"]], [False, True, True])
         self.assertEqual(len(report["policy_findings"]), 1)
 
 

@@ -13,13 +13,14 @@ import time
 
 from unidiff.errors import UnidiffParseError
 
-from . import engine, failures, receipt, review_rules, severity
+from . import engine, failures, more_findings, receipt, review_rules, severity
 from .engine import model_text, tokens
 from .providers import LABELS
 from .scanners import fence, tool_for, withheld
 from .source import ReviewError, command_prefix, hunks, valid_sha
 
-VERSION = "security-1"
+# security-2: an answer keeps its findings past the cap, which a cached security-1 result dropped.
+VERSION = "security-2"
 POLICY_FILE = ".assay-security.md"
 MAX_POLICY_BYTES = 8 * 1024
 MAX_FINDINGS = 8
@@ -404,9 +405,11 @@ def parse_answer(raw, anchors, *, candidate_ids=(), base_anchors=None):
             seen_findings.add(key)
             distinct.append(valid)
     findings = distinct
-    for extra in findings[MAX_FINDINGS:]:
+    # Past the cap a finding is still shown, after the others; only the safety limit drops one.
+    for extra in findings[engine.FINDINGS_SAFETY_LIMIT:]:
         dropped.append({"path": extra["path"], "line": extra["line"], "reason": engine.OVER_LIMIT})
-    findings = findings[:MAX_FINDINGS]
+    findings = [*findings[:MAX_FINDINGS],
+                *(dict(extra, beyond_cap=True) for extra in findings[MAX_FINDINGS:engine.FINDINGS_SAFETY_LIMIT])]
     assessments, seen = [], set()
     for row in verdicts:
         if not isinstance(row, dict):
@@ -475,7 +478,7 @@ def finding_row(issue):
                 f"Uncertain: {fence(issue['uncertain'])}")
 
 
-def comment(report, *, receipt_lines=(), attribution=True):
+def comment(report, *, receipt_lines=(), attribution=True, past_cap=True):
     """The posted comment. It says it is advisory, which trust boundary it used, and keeps the model's
     findings, its scanner assessments and the scanner coverage apart."""
     label = LABELS[report.get("provider", "cursor")]
@@ -500,13 +503,22 @@ def comment(report, *, receipt_lines=(), attribution=True):
         body.append("Estimate only: no model call.")
     elif state == "empty":
         body.append("No changed file has text the model can read.")
-    findings = [finding_row(issue) for issue in report.get("findings", [])]
+    findings = [finding_row(issue) for issue in report.get("findings", []) if not issue.get("beyond_cap")]
+    more = more_rows(report)
+    # In the section's heading, which is always kept: the follow-up comments could not carry them either.
+    refused = sum(row is None for row in more)
+    refusal = ([f"{refused} more finding{'s' if refused > 1 else ''} past the cap left out: "
+                "they could not be cleared for publication.", ""] if refused else [])
+    if shown := sum(row is not None for row in more):
+        refusal = [more_findings.pointer(shown, MAX_FINDINGS), "", *refusal]
+    if not past_cap:
+        refusal = []  # The retry keys: what the forge accepted past the cap can differ from run to run.
     # attribution=False: the plain line, which the retry keys are fitted with.
     footer = receipt.footer(receipt_lines, report.get("receipt") if attribution else None)
     sections = []  # (heading lines, rows): headings are always kept, rows only as room allows.
     if details.get("answered"):
         drops = Counter(item["reason"] for item in report.get("dropped", []))
-        sections.append((["", "**Findings**", ""], (findings or [
+        sections.append((["", "**Findings**", "", *refusal], (findings or [
             "No security findings in the reviewed scope. This is not a clean bill of health."]) + [
             f"Dropped {count} model finding{'s' if count > 1 else ''}: {reason}." for reason, count in sorted(drops.items())]))
     rows = details.get("candidates", [])
@@ -572,5 +584,18 @@ def comment(report, *, receipt_lines=(), attribution=True):
     heading = ["", "**Diagnostics not sent to the model**", ""]
     first = next((row for row in unsent if row is not None), None)
     if first is not None and room - size(heading) - 120 >= size([first]):
-        out += heading + rows_within(unsent, room - size(heading))
+        listed = heading + rows_within(unsent, room - size(heading))
+        out += listed
+        room -= size(listed)
+    # The findings past the cap take what is left, after the rows that have no other place to go: the
+    # follow-up comments carry the rest.
+    # past_cap=False: without the findings past the cap, which then go to the follow-up comments only.
+    out += more_findings.fitted_section([row for row in more if row is not None] if past_cap else [],
+                                        MAX_FINDINGS, room)
     return out + footer
+
+
+def more_rows(report):
+    """The rows of the findings past the cap, None for one holding text the forge does not publish."""
+    return [None if issue.get("refused") else finding_row(issue)
+            for issue in report.get("findings", []) if issue.get("beyond_cap")]

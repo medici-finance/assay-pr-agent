@@ -164,8 +164,8 @@ def publication(project, number, head, body, posted=False):
         WithheldIdentifiers=withheld_identifiers())
 
 
-def check_publication(project, number, head, body):
-    run_forge("check-publication", project, publication=publication(project, number, head, body))
+def check_publication(project, number, head, body, timeout=45):
+    run_forge("check-publication", project, publication=publication(project, number, head, body), timeout=timeout)
 
 
 def replacement_receipt(state, request, head):
@@ -225,16 +225,27 @@ def posted_marker(path, fitted_key, marker_key):
     return record.get("fitted_key", marker_key) == fitted_key, True
 
 
-def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
+def publication_keys(project, number, head, body, dedupe_body=None, legacy_dedupe_body=None):
+    """The deduplication keys of a comment: its fitted key first, then a legacy alias when there is one."""
+    key_bodies = [body if dedupe_body is None else dedupe_body]
+    if legacy_dedupe_body is not None:
+        key_bodies.append(legacy_dedupe_body)
+    return [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
+            for key_body in key_bodies]
+
+
+def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None,
+                 keep_body=False):
+    """Publish `body` once per change and head, and return the body the change shows: this one when this call
+    posts it, else the one kept when it was posted (keep_body), "" when none was kept.
+
+    keep_body keeps the body beside the receipt, written under the same lock before the forge call, so a run that
+    finds the comment posted reads what was published, never what its own rendering would have been."""
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     directory = state / "publications"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    key_bodies = [body if dedupe_body is None else dedupe_body]
-    if legacy_dedupe_body is not None:
-        key_bodies.append(legacy_dedupe_body)
-    keys = [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
-            for key_body in key_bodies]
+    keys = publication_keys(project, number, head, body, dedupe_body, legacy_dedupe_body)
     primary = directory / (keys[0] + ".posted")
     legacy = directory / (keys[1] + ".posted") if len(keys) == 2 and keys[0] != keys[1] else None
     with ExitStack() as locks:
@@ -246,6 +257,19 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         legacy_owned = False
         if not posted and legacy is not None:
             posted, legacy_owned = posted_marker(legacy, keys[0], keys[1])
+        kept, published = directory / (keys[0] + ".body"), body
+        if keep_body and posted:
+            try:
+                published = kept.read_text(encoding="utf-8")
+            except OSError:
+                published = ""
+        elif keep_body:
+            try:
+                private_file(kept, body)
+            except OSError as err:  # A replay then starts its follow-ups at the first row: twice, never nowhere.
+                log.warning("Could not keep the published body (%s)", type(err).__name__)
+        elif posted:
+            published = ""
         marker = None
         if recovery is not None and not posted:
             path, outcome = recovery
@@ -271,7 +295,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
                     private_file(primary, marker)
                 except OSError as err:
                     log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
-                    return
+                    return published
         elif recovery is not None and recovery[0] is not None:
             # The forge only checked a previously posted summary. Keep that shared marker intact.
             path, outcome = recovery
@@ -293,6 +317,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         except OSError as err:
             log.warning("Summary is confirmed, but a deduplication marker could not be saved (%s)",
                         type(err).__name__)
+        return published
 
 
 def valid_sha(value):
