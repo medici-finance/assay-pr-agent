@@ -163,9 +163,15 @@ type IndexerRun struct {
 	Documents int     `json:"documents,omitempty"`
 	// PeakRSS is the child's maximum resident set in bytes, where the platform reports it.
 	PeakRSS int64 `json:"peak_rss,omitempty"`
-	// occurrences counts the index's occurrences, for the head's budget; not stored.
-	occurrences int
-	Error       string `json:"error,omitempty"`
+	// Occurrences counts the index's occurrences, for the load budgets.
+	Occurrences int `json:"occurrences,omitempty"`
+	// Module and Requires are a Go module's path and the module paths its go.mod requires, so
+	// the API can tell which modules of a head loaded module by module may refer to a symbol.
+	// Requires is ["*"] when go.mod requires more than maxRequires modules, or any required
+	// path is empty, does not decode or is longer than maxModulePath.
+	Module   string   `json:"module,omitempty"`
+	Requires []string `json:"requires,omitempty"`
+	Error    string   `json:"error,omitempty"`
 }
 
 type Status struct {

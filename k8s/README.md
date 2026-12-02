@@ -290,8 +290,9 @@ kubectl -n pr-agent rollout status deploy/code-intel
      `code-intel-fetch` Service is deleted and created again: the worker keeps the address it
      started with. Create `code-intel-fetch-auth` before applying: the `code-intel` pod does not
      start without it.
-- **Limits.** `api`: 1 CPU, 3Gi, up to 2 heads decoded in memory plus one load, `GOMEMLIMIT` 2400MiB, at most
-  160 MiB of index per head. `worker`: 2 CPU, 4Gi, one
+- **Limits.** `api`: 1 CPU, 3Gi, heads decoded in memory up to 1024 MiB of estimated heap
+  (`CODE_INTEL_MAX_RESIDENT_MB`) plus one load, `GOMEMLIMIT` 2400MiB, at most 160 MiB of index
+  loaded at once (a larger head is loaded Go module by Go module). `worker`: 2 CPU, 4Gi, one
   indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume. `fetch`:
   1 CPU, 1Gi, one fetch per repository at a time, 600 s per fetch and as long again to stream
   its snapshot.
