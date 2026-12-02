@@ -44,7 +44,8 @@ class CodeIntelManifestTests(unittest.TestCase):
         cls.docs = list(documents(applied))
         cls.by = {(d["kind"], d["metadata"]["name"]): d for d in cls.docs}
         # No object is written twice: a second copy would be read here in place of the first.
-        assert len(cls.by) == len(cls.docs), sorted((d["kind"], d["metadata"]["name"]) for d in cls.docs)
+        if len(cls.by) != len(cls.docs):
+            raise AssertionError(f"an object is written twice: {sorted((d['kind'], d['metadata']['name']) for d in cls.docs)}")
         cls.pod = cls.by[("Deployment", "code-intel")]["spec"]["template"]["spec"]
         cls.containers = {c["name"]: c for c in cls.pod["containers"]}
 
@@ -215,9 +216,17 @@ class CodeIntelManifestTests(unittest.TestCase):
     def test_the_removal_patch_takes_back_all_the_client_patch_gives(self):
         [given] = documents({"reviewer-client.yaml"})
         [taken] = documents({"reviewer-client-remove.yaml"})
-        for key in ("apiVersion", "kind", "metadata"):
-            self.assertEqual(taken[key], given[key])
+        for patch in (given, taken):
+            # Each is a patch of the reviewer's Deployment, and of nothing but its pods' account,
+            # volumes and mounts: whatever else one gave, the other would have to take back.
+            self.assertEqual({key: patch[key] for key in ("apiVersion", "kind", "metadata")}, {
+                "apiVersion": "apps/v1", "kind": "Deployment", "metadata": {"name": REVIEWER_DEPLOYMENT, "namespace": NAMESPACE}})
+            self.assertEqual(set(patch), {"apiVersion", "kind", "metadata", "spec"})
+            self.assertEqual((set(patch["spec"]), set(patch["spec"]["template"])), ({"template"}, {"spec"}))
+            for container in patch["spec"]["template"]["spec"]["containers"]:
+                self.assertEqual(set(container), {"name", "volumeMounts"})
         gives, takes = given["spec"]["template"]["spec"], taken["spec"]["template"]["spec"]
+        self.assertEqual(set(gives), {"serviceAccountName", "containers", "volumes"})
         self.assertEqual(set(takes), {"serviceAccountName", "serviceAccount", "containers", "volumes"})
         # Both spellings of the account: the API server keeps either one alive from the other.
         self.assertIsNone(takes["serviceAccountName"])

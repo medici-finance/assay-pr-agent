@@ -202,21 +202,26 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 definition, references and enclosing queries for one commit of a configured repository. It is a
 spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the reviewer does not call it. Pin
 an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
-digest on both `image:` lines of `deployment.yaml`, set the API server address in `network.yaml`.
+digest on both `image:` lines of `deployment.yaml`, and set the API server address in `network.yaml`.
 The apply needs cluster-wide rights (a ClusterRoleBinding and the admission policies) and
 Kubernetes 1.30 or later:
 
 ```sh
 kubectl apply -k k8s/code-intel
+kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding
+kubectl -n pr-agent create token pr-agent >/dev/null
 kubectl -n pr-agent rollout status deploy/code-intel
-kubectl get validatingadmissionpolicy,validatingadmissionpolicybinding   # three pr-agent-serviceaccount-* of each
-kubectl -n pr-agent create token pr-agent                                # refused by the tokens policy
 ```
 
-The last two lines check the pinning described under Admission below; do not rely on it before
-they hold. If the `pr-agent` namespace does not exist yet, only the cluster-wide objects are
-created: apply `pr-agent.yaml`, then this again. On an older cluster the six admission objects
-are refused and the rest applies, so the service runs without the pinning.
+The second and third lines check the pinning described under Admission below. The second must
+list three `pr-agent-serviceaccount-` policies and three bindings. The third must fail, with
+`ValidatingAdmissionPolicy 'pr-agent-serviceaccount-tokens' ... denied request: A token of the
+pr-agent ServiceAccount is issued only to a kubelet, for a pod.` If it prints nothing, or fails
+with any other error, the pinning is not in force. It takes a second or two after the apply, so
+try once more; do not rely on it before both hold. If the `pr-agent` namespace does not exist
+yet, only the cluster-wide objects are created: apply `pr-agent.yaml`, then this again. On an
+older cluster the six admission objects are refused and the rest applies, so the service runs
+without the pinning.
 
 - **Pulling the image.** GHCR creates a new package as private, so the
   `assay-pr-agent-code-intel` package is private until its owner changes its visibility
@@ -251,8 +256,9 @@ are refused and the rest applies, so the service runs without the pinning.
   only its pods may run as the account, only its ReplicaSets may name it, and only a kubelet is
   given its token, for a pod. A pod made by hand and `kubectl create token pr-agent` are
   refused; a Job or another Deployment that names the account is accepted and gets no pod, which
-  shows in its events. The namespace and the account are written out in the file: change them
-  there if you deploy under other names, or the policies match nothing. Whoever may change the
+  shows in its events. The namespace, the account and the Deployment's name are written out in
+  the file: change them there if you deploy under other names, or the policies match nothing or
+  refuse the reviewer. Whoever may change the
   `pr-agent` Deployment, its ReplicaSets or its pods, or exec into its pods, is not stopped by
   them, and a pod or a token from before they were applied is not looked at again.
 - **Network.** Ingress only from the `pr-agent` pods on 8080. Egress only to the API server,
@@ -280,18 +286,25 @@ kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
 This restarts the reviewer, and it is where the admission policies first meet your control plane.
 They accept the ReplicaSet and Deployment controllers under the names a control plane run with
 per-controller credentials gives them (kubeadm's does), or as `system:kube-controller-manager`.
-The Deployment is `Recreate`: the old pod is stopped before the new one is admitted. If a policy
-refuses the new one, the reviewer has no pod, `rollout status` waits until its timeout, and
-`kubectl -n pr-agent get events --field-selector type=Warning` names the policy. Take the patch
-off again:
+The Deployment is `Recreate`: the old pod is stopped before the new one is admitted, so if a
+policy refuses the new one the reviewer has no running pod until you act. If none is running
+within a few seconds, do not wait for the timeout:
+`kubectl -n pr-agent get events --field-selector type=Warning` names the policy that refused it.
+Take the patch off again:
 
 ```sh
 kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client-remove.yaml
 ```
 
-Applying `pr-agent.yaml` again does not do that: the account stays. If the cluster is reconciled
-from Git, list `reviewer-client.yaml` as a patch there instead of running `kubectl patch`, and to
-take it off list `reviewer-client-remove.yaml` in its place.
+Applying `pr-agent.yaml` again does not do that: the account stays. If the reviewer already ran
+as the account before the policies were applied, restart it under the same watch
+(`kubectl -n pr-agent rollout restart deploy/pr-agent`), so that a refusal shows now and not at
+its next unattended restart.
+
+If the cluster is reconciled from Git, list `reviewer-client.yaml` as a patch there instead of
+running `kubectl patch`. To take it off, drop that entry and run the `kubectl patch` above once:
+dropping the entry alone leaves the account on, and so does listing
+`reviewer-client-remove.yaml` in its place.
 
 To remove the service, take the patch off the reviewer first (without the account its next pod
 would not start), then `kubectl delete -k k8s/code-intel`, which also deletes the index volume.
