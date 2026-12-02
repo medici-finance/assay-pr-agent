@@ -55,6 +55,11 @@ class RedactionTests(unittest.TestCase):
         self.assertIn("` Loop entry not validated `", body)
         self.assertIn("An entry such as `bot:[withheld]` in REVIEW_LOOP_ACCOUNTS", body)
 
+    def test_a_withheld_identifier_is_redacted_only_as_a_whole_token(self):
+        # The helper matches an identifier between token boundaries: a longer word that contains it is published.
+        self.assertEqual(scanners.redact("src/acme_client.py and Acmecorp", ["acme"]), "src/acme_client.py and Acmecorp")
+        self.assertEqual(scanners.redact("the acme key, ACME.", ["acme"]), "the [withheld] key, [withheld].")
+
     def test_a_telephone_shape_and_a_withheld_identifier_in_a_title_are_redacted(self):
         issue = finding(1, "Call +44 20 7946 0958 to reset it.", title="Acme-Internal key leaks")
         line = cli.finding_line(issue, withheld=["acme-internal"])
@@ -434,6 +439,89 @@ class FallbackTests(unittest.TestCase):
         self.assertTrue(replay["findings"][0].get("refused"))
         self.assertEqual([bool(issue.get("refused")) for issue in again["findings"]], [True, False, False])
 
+    def test_a_summary_that_was_never_posted_leaves_no_record_behind(self):
+        # The summary without finding 2 fails to post. The helper then accepts finding 2 and the whole summary is
+        # posted: finding 2 is in it, so neither a replay that skips it nor a later run keeps finding 2 out.
+        refusing, failing, posts = [True], [True], []
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if refusing[0] and "HELPER-ONLY" in body:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                if failing[0]:
+                    raise ReviewError("pr-agent-forge comment exited 1: POST https://api.github.com/x: 502 Bad Gateway")
+                posts.append(body)
+
+        def value():
+            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            refusing[0] = failing[0] = False
+            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            replay, later = value(), value()
+            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
+            cli.publish("acme/app#1", HEAD, later, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(posts), 1)
+        self.assertIn("` Finding 2 `", posts[0])
+        self.assertFalse(any(issue.get("refused") for issue in replay["findings"] + later["findings"]))
+
+    def test_a_record_that_cannot_be_written_fails_the_publication(self):
+        # The summary without finding 2 is posted, but nothing records that finding 2 was left out: a replay
+        # that skipped the summary would send it to the line comments and the check run. The run fails instead.
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge), \
+             patch.object(cli, "durable_private_file", side_effect=OSError("disk full")), \
+             patch.object(cli, "private_file", side_effect=OSError("disk full")):
+            with self.assertRaises(ReviewError) as failed:
+                cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
+                            project=project(tmp), state=Path(tmp))
+        self.assertIn("could not be recorded", str(failed.exception))
+
+    def test_a_finding_refused_only_for_its_verification_details_is_left_out(self):
+        # The row itself is clean; its verification line quotes what the helper refuses. Asked about together,
+        # the finding is left out with its line, instead of the whole summary failing.
+        issue = finding(2, "A finding.", verification_status="confirmed",
+                        verification_summary=dict(line=2, trigger="trigger HELPER-ONLY", consequence="consequence"))
+        value = report(finding(1), issue, finding(3))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment":
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(sent), 1)
+        self.assertNotIn("HELPER-ONLY", sent[0])
+        self.assertIn(cli.LEFT_OUT_ROW, sent[0])
+        self.assertTrue(value["findings"][1].get("refused"))
+
+    def test_a_record_naming_a_finding_not_rendered_still_leaves_out_the_others(self):
+        capped = report(finding(1), finding(2), finding(3))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, [finding(9), capped[1]])
+            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
+
+    def test_a_record_already_naming_the_findings_gains_no_entry(self):
+        capped = report(finding(1), finding(2), finding(3))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, capped[:2])
+            cli.add_left_out(path, capped[:2])
+            cli.add_left_out(path, capped[1:2])
+            self.assertEqual(len(list(path.iterdir())), 1)
+            cli.add_left_out(path, capped[2:])
+            self.assertEqual(len(list(path.iterdir())), 2)
+
     def test_two_writers_of_one_record_at_once_both_keep_what_they_left_out(self):
         # Two summaries of the same findings record at the same moment: the second writes while the first is
         # writing. Neither takes the other's findings out of the record a skipping replay reads.
@@ -443,7 +531,7 @@ class FallbackTests(unittest.TestCase):
             (state / "publications").mkdir()
             capped = value["findings"]
             path = cli.left_out_record(project(tmp), 1, HEAD, state, capped)
-            write, nested = cli.private_file, []
+            write, nested = cli.durable_private_file, []
 
             def interleaved(target, text):
                 if not nested:
@@ -451,7 +539,7 @@ class FallbackTests(unittest.TestCase):
                     cli.add_left_out(path, [capped[1]])  # The other writer, between this one's read and write.
                 return write(target, text)
 
-            with patch.object(cli, "private_file", side_effect=interleaved):
+            with patch.object(cli, "durable_private_file", side_effect=interleaved):
                 cli.add_left_out(path, [capped[0]])
             cli.mark_left_out("acme/app#1", HEAD, value, project=project(tmp), state=state)
         self.assertEqual([bool(issue.get("refused")) for issue in value["findings"]], [True, True, False])
