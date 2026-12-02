@@ -1105,8 +1105,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
             raise ReviewError("Security review exceeded the forge comment limit")
-        published = post_comment(project, int(number), head, text, state, **options,
-                                 keep_body=any(issue.get("beyond_cap") for issue in report["findings"]))
+        if any(issue.get("beyond_cap") for issue in report["findings"]):
+            options["keep_body"] = True
+        published = post_comment(project, int(number), head, text, state, **options)
         published = published if isinstance(published, str) else text
         label = providers.LABELS[report.get("provider", "cursor")]
         post_follow_ups(project, int(number), head, state, f"{label} security review of {head}", published,
@@ -1339,7 +1340,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     if recovery is not None:
         options["recovery"] = recovery
     # Kept whenever there are findings past the cap, accepted or not, so the kept body is always the latest.
-    published = post_comment(project, int(number), head, text, state, keep_body=bool(past_cap), **options)
+    if past_cap:
+        options["keep_body"] = True
+    published = post_comment(project, int(number), head, text, state, **options)
     published = published if isinstance(published, str) else text  # A stand-in that returns nothing posts it.
     post_follow_ups(project, int(number), head, state, f"{label} review of {head}", published, more_rows, cap,
                     report=report, before_post=before_post)
