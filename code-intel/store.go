@@ -339,7 +339,8 @@ func (s *Store) entries() []queueEntry {
 
 // running reports an entry whose head the worker is indexing: its file stays until the run ends,
 // and is how a run the worker died in is found and marked failed, so it is never superseded or
-// taken for room (removing it would free no room either).
+// taken for room. A head the worker has taken but not yet marked running is not seen as running:
+// that window, from Next to the status write, is not covered across the two processes.
 func (s *Store) running(e queueEntry) bool {
 	st, err := s.recorded(e.req.Repo, e.req.SHA)
 	return err == nil && st.State == StateRunning
@@ -358,14 +359,22 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 	// A warm request replaces the repository's older warm entries: they are not counted, and go
 	// only once the new one is accepted.
 	var superseded []string
-	if warm {
-		for _, e := range s.entries() {
-			if e.req.Warm && e.req.Repo == repo && e.path != path && !s.running(e) {
-				superseded = append(superseded, e.path)
+	// The entry of a warm head being indexed is kept but not counted: it is no longer waiting, so
+	// it neither holds a review's place nor a newer warm head's.
+	runningWarm, runningMine := 0, 0
+	for _, e := range s.entries() {
+		switch {
+		case !e.req.Warm || e.path == path:
+		case s.running(e):
+			runningWarm++
+			if e.req.Repo == repo {
+				runningMine++
 			}
+		case warm && e.req.Repo == repo:
+			superseded = append(superseded, e.path)
 		}
 	}
-	waiting, mine := -len(superseded), -len(superseded)
+	waiting, mine := -len(superseded)-runningWarm, -len(superseded)-runningMine
 	for _, e := range names {
 		if filepath.Ext(e.Name()) != ".json" {
 			continue
@@ -402,7 +411,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 		return errRepoQueueFull
 	}
 	if warm {
-		warmWaiting := -len(superseded)
+		warmWaiting := -len(superseded) - runningWarm
 		for _, e := range s.entries() {
 			if e.req.Warm {
 				warmWaiting++

@@ -361,8 +361,30 @@ func TestTheRunningHeadKeepsItsEntry(t *testing.T) {
 			t.Fatalf("%s: %v", sha, err)
 		}
 	}
-	if err := store.Enqueue(repoName, strings.Repeat("f", 40), 4, 1, time.Now()); !errors.Is(err, errQueueFull) {
+	// The running head holds no place: f fits beside it, and g finds four waiting.
+	if err := store.Enqueue(repoName, strings.Repeat("f", 40), 4, 1, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.Enqueue(repoName, strings.Repeat("g", 40), 4, 1, time.Now()); !errors.Is(err, errQueueFull) {
 		t.Fatalf("the running head's entry was taken for room: %v", err)
+	}
+	if _, err := os.Stat(store.queuePath(repoName, running)); err != nil {
+		t.Fatal("the running head lost its entry")
+	}
+}
+
+// A warm run holds no place in the queue while it runs: with a share of one, a review of another
+// head of the repository is admitted, and so is a newer warm head.
+func TestARunningWarmHeadHoldsNoPlace(t *testing.T) {
+	store := testStore(t)
+	running := strings.Repeat("a", 40)
+	store.EnqueueWarm(repoName, running, 2, 2, time.Now())
+	store.WriteStatus(Status{Repo: repoName, SHA: running, State: StateRunning, Updated: time.Now()})
+	if err := store.EnqueueWarm(repoName, strings.Repeat("b", 40), 2, 2, time.Now()); err != nil {
+		t.Fatalf("a newer warm head: %v", err)
+	}
+	if err := store.Enqueue(repoName, strings.Repeat("c", 40), 2, 2, time.Now()); err != nil {
+		t.Fatalf("a review: %v", err) // takes the waiting warm head's place, not the running one's
 	}
 	if _, err := os.Stat(store.queuePath(repoName, running)); err != nil {
 		t.Fatal("the running head lost its entry")
