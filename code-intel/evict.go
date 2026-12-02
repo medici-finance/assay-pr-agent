@@ -397,17 +397,20 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// A directory the scan cannot list hides bytes it cannot count: the size rule waits for it, as it
 	// does for unreadable refs.
 	hidden := false
+	// Trash the pass cannot list or measure holds bytes it cannot count: the size rule waits for it,
+	// as for trash past its share of the budget.
+	trashUnread := false
 	left := func(name, entry string, err error) {
 		failures = append(failures, fmt.Errorf("trash %s: %w", name, err))
-		if p.MaxBytes > 0 {
-			n, _ := treeSize(ctx, entry)
+		// A link or file under a trash name is no head a pass moved there and no pass will empty it:
+		// reported, but it never makes the size rule wait.
+		if p.MaxBytes > 0 && !errors.Is(err, errNotAHead) {
+			n, err := treeSize(ctx, entry)
 			trash += n
+			trashUnread = trashUnread || (err != nil && ctx.Err() == nil)
 		}
 	}
 	indexes := filepath.Join(s.root, "indexes")
-	// Trash the pass cannot list holds bytes it cannot count: the size rule waits for it, as for
-	// trash past its share of the budget.
-	trashUnread := false
 	rootEntries, err := os.ReadDir(indexes)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
@@ -753,6 +756,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		switch {
 		case live > p.MaxBytes && sizeRule && failedDelete:
 			why = errDeleteFailed
+		case live > p.MaxBytes && hidden:
+			// A directory it cannot list may hide live bytes: named first, whatever the trash holds.
+			why = errRuleWaits
 		case live > p.MaxBytes && trashWaits:
 			why = errTrashWaits
 		case live > p.MaxBytes && !sizeRule, hidden:

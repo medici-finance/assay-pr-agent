@@ -279,7 +279,7 @@ leaves behind stays in the trash until a later pass deletes it. No removal can g
 back, so the size rule never takes a head for them: it weighs the live heads alone against the
 budget, and a small remnant does not stop it. A deletion that fails stops the size rule for the
 rest of that pass, and while the trash earlier passes left holds more than 1% of the budget, or
-cannot be listed, the rule waits: deletions that keep failing then take at most a few heads out of
+cannot be listed or measured, the rule waits: deletions that keep failing then take at most a few heads out of
 service, and the trash stays small, until the cause is fixed. When the trash takes the volume over
 the budget, the worker logs that. Whenever the tree is over budget, because
 of trash, protected heads, or unreadable refs or a directory the size rule waits for, the worker
@@ -297,7 +297,8 @@ the pending head back where it came from, whether or not its status can still be
 finishes only the deletions that were confirmed. This recovery runs even while both rules are off.
 A pending head whose place now holds a ready head of the same commit is removed; one whose place
 holds anything else is kept and reported. A pass only ever moves a directory, so a link or a file
-under a pending name is never put back: it stays in the trash and is reported. The trash directory
+under a pending name is never put back: it stays in the trash and is reported, and it never makes
+the size rule wait. The trash directory
 an earlier version used is drained the same way. An earlier version never reads the
 `indexes/evicting-*` names, so after a rollback, what a stopped pass left there is neither put
 back nor deleted: it takes room, unserved, until this version runs again.

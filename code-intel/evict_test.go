@@ -1411,7 +1411,9 @@ func TestTrashOverTheBudgetIsReported(t *testing.T) {
 	os.WriteFile(filepath.Join(stuck, "f"), make([]byte, 100), 0o640)
 	os.Chmod(stuck, 0o500)
 	t.Cleanup(func() { os.Chmod(stuck, 0o750) })
-	kept := head(t, store, sha1, StateReady, 100, now.Add(-2*time.Hour))
+	// Large enough that the trash's 100 bytes stay under its share of the budget: the rule weighs
+	// the head alone, and does not wait.
+	kept := head(t, store, sha1, StateReady, 20000, now.Add(-2*time.Hour))
 	sk, _ := treeSize(context.Background(), kept)
 	policy := testPolicy
 	policy.MaxBytes = sk + 50 // the head fits; with the trash's 100 bytes the volume does not
@@ -1497,6 +1499,13 @@ func TestALinkInTheTrashIsNeverPutBack(t *testing.T) {
 			if _, lerr := os.Lstat(link); lerr != nil || !errors.Is(err, errNotAHead) {
 				t.Fatalf("the link was not left in the trash and reported: %v, %v", lerr, err)
 			}
+			target := filepath.Join(outside, "python.scip")
+			if tc.name == "earlier version's entry" {
+				target = filepath.Join(outside, "head", "python.scip")
+			}
+			if !exists(target) {
+				t.Fatal("what the link names was changed through it")
+			}
 		})
 	}
 }
@@ -1520,5 +1529,50 @@ func TestTrashThePassCannotListPausesTheSizeRule(t *testing.T) {
 	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
 	if !exists(older) || len(evicted) != 0 || !errors.Is(err, errTrashWaits) {
 		t.Fatalf("the size rule ran past trash it cannot list (older=%v evicted=%v err=%v)", exists(older), evicted, err)
+	}
+}
+
+// Trash the pass cannot measure may hold any number of bytes: the size rule waits for it, as for
+// trash past its share of the budget.
+func TestTrashThePassCannotMeasurePausesTheSizeRule(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	closed := filepath.Join(store.root, "indexes", deletePrefix+"x", "closed")
+	os.MkdirAll(closed, 0o750)
+	os.WriteFile(filepath.Join(closed, "f"), make([]byte, 5000), 0o640)
+	os.Chmod(closed, 0o000) // neither deleted nor walked: its bytes cannot be counted
+	t.Cleanup(func() { os.Chmod(closed, 0o750) })
+	older := head(t, store, sha1, StateReady, 2000, now.Add(-3*time.Hour))
+	newer := head(t, store, sha2, StateReady, 2000, now.Add(-2*time.Hour))
+	sn, _ := treeSize(context.Background(), newer)
+	policy := testPolicy
+	policy.MaxBytes = sn + 1
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(older) || len(evicted) != 0 || !errors.Is(err, errTrashWaits) {
+		t.Fatalf("the size rule ran past trash it cannot measure (older=%v evicted=%v err=%v)", exists(older), evicted, err)
+	}
+}
+
+// A file under a pending name is no head and no pass will empty it: it is reported, but it never
+// makes the size rule wait.
+func TestAFileUnderAPendingNameDoesNotPauseTheSizeRule(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	older := head(t, store, sha1, StateReady, 2000, now.Add(-3*time.Hour))
+	newer := head(t, store, sha2, StateReady, 2000, now.Add(-2*time.Hour))
+	name := filepath.Join(store.root, "indexes", fmt.Sprintf("%s%s-%s-%s-1", pendingPrefix, repoID(repoName), sha3,
+		store.toolset.ID()))
+	if err := os.WriteFile(name, make([]byte, 5000), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	sn, _ := treeSize(context.Background(), newer)
+	policy := testPolicy
+	policy.MaxBytes = sn + 1
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if exists(older) || len(evicted) != 1 || !errors.Is(err, errNotAHead) || !exists(name) {
+		t.Fatalf("a file under a pending name paused the size rule (older=%v evicted=%v err=%v)", exists(older), evicted, err)
 	}
 }
