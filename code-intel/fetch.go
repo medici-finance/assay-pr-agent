@@ -861,6 +861,44 @@ func clearLeftovers(dir string) {
 	}
 }
 
+// The names the previous version (before the work directory) gave its leftovers at the volume's
+// top: .drop-<UnixNano in base 36> for a clone being removed (strconv.FormatInt, so no leading
+// zero), and .init-<a uint32 in decimal> for one being made (os.MkdirTemp's suffix,
+// strconv.FormatUint, so no leading zero). No clone name is part of either.
+var (
+	previousDrop = regexp.MustCompile(`^\.drop-([1-9a-z][0-9a-z]*)$`)
+	previousInit = regexp.MustCompile(`^\.init-(0|[1-9][0-9]{0,9})$`)
+	// previousSince is before the previous version could have run: a stamp older is not its.
+	previousSince = time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+)
+
+// previousLeftover reports whether the entry name at the volume's top is one the previous version
+// left: named exactly as it named them (a .drop- stamp no later than now), a real directory, not
+// a symbolic link, owned by this process's user.
+func previousLeftover(root, name string) bool {
+	switch m := previousDrop.FindStringSubmatch(name); {
+	case m != nil:
+		n, err := strconv.ParseInt(m[1], 36, 64)
+		if err != nil || n < previousSince.UnixNano() || n > time.Now().UnixNano() {
+			return false
+		}
+	default:
+		m = previousInit.FindStringSubmatch(name)
+		if m == nil {
+			return false
+		}
+		if _, err := strconv.ParseUint(m[1], 10, 32); err != nil {
+			return false
+		}
+	}
+	info, err := os.Lstat(filepath.Join(root, name))
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	return ok && int(st.Uid) == os.Geteuid()
+}
+
 // clearAllLeftovers empties the work directory (clones half made by an init that was killed, or
 // half removed) and runs clearLeftovers on every clone that is the service's: one it marked, or
 // a configured repository's, which it fetches into. For the start of the fetch service, before
@@ -885,8 +923,16 @@ func (f *Fetcher) clearAllLeftovers() {
 			switch name := e.Name(); {
 			case strings.HasPrefix(name, workDirName+"-new-"):
 				f.logf("left alone on the clones volume: %s, likely a work directory this service began but did not finish (at most an empty marker file; safe to remove if so)", name)
+			case previousLeftover(root, name):
+				// Once, at start: the previous version's leftovers (a pod stopped mid-removal or
+				// mid-init), which it swept at its own start and which may fill the volume.
+				if err := os.RemoveAll(filepath.Join(root, name)); err != nil {
+					f.logf("removing the previous version's leftover %s: %v", name, err)
+				} else {
+					f.logf("removed the previous version's leftover %s", name)
+				}
 			case strings.HasPrefix(name, ".drop-") || strings.HasPrefix(name, ".init-"):
-				f.logf("left alone on the clones volume (an earlier version's leftover, or not this service's): %s", name)
+				f.logf("left alone on the clones volume (not named as the previous version named its leftovers, or not its own): %s", name)
 			}
 		}
 	}

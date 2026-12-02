@@ -1047,8 +1047,7 @@ func TestALookAlikeCloneTheServiceDidNotMakeStays(t *testing.T) {
 	partial := filepath.Join(lookAlike, "objects", "pack", "tmp_pack_x")
 	os.MkdirAll(filepath.Dir(partial), 0o750)
 	os.WriteFile(partial, []byte("operator data"), 0o640)
-	named := []string{filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36)),
-		filepath.Join(f.root, ".init-1234567")}
+	named := []string{filepath.Join(f.root, ".drop-backup"), filepath.Join(f.root, ".init-notes")}
 	for _, dir := range named {
 		os.MkdirAll(dir, 0o750)
 	}
@@ -1173,6 +1172,57 @@ func TestAnUnmarkedCloneOfAnotherRepositoryStays(t *testing.T) {
 	f.Ensure(context.Background(), a, mainSHA)
 	if _, err := os.Stat(data); err != nil {
 		t.Fatalf("an unmarked directory at another repository's clone path was removed: %v", err)
+	}
+}
+
+// At start, what the previous version left at the volume's top when a pod stopped mid-way goes:
+// a .drop-<base-36 UnixNano> or .init-<os.MkdirTemp digits> directory, named exactly as it named
+// them, a real directory owned by the service's user. A look-alike in any other form, or a
+// symbolic link, stays.
+func TestStartRemovesThePreviousVersionsLeftovers(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	stamp := func(at time.Time) string { return strconv.FormatInt(at.UnixNano(), 36) }
+	legacy := []string{
+		filepath.Join(f.root, ".drop-"+stamp(time.Now().Add(-time.Hour))),
+		filepath.Join(f.root, ".init-1234567"),
+		filepath.Join(f.root, ".init-4294967295"),
+	}
+	for _, dir := range legacy {
+		os.MkdirAll(filepath.Join(dir, "objects", "pack"), 0o750)
+		os.WriteFile(filepath.Join(dir, "objects", "pack", "pack-a.pack"), []byte("x"), 0o640)
+	}
+	target := t.TempDir()
+	os.WriteFile(filepath.Join(target, "keep"), []byte("theirs"), 0o640)
+	link := filepath.Join(f.root, ".drop-"+stamp(time.Now().Add(-2*time.Hour)))
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatal(err)
+	}
+	file := filepath.Join(f.root, ".init-42")
+	os.WriteFile(file, []byte("theirs"), 0o640)
+	stay := []string{
+		filepath.Join(f.root, ".drop-backup"),
+		filepath.Join(f.root, ".drop-backup2024ab"),
+		filepath.Join(f.root, ".drop-"+stamp(time.Date(2010, 1, 1, 0, 0, 0, 0, time.UTC))),
+		filepath.Join(f.root, ".drop-"+stamp(time.Now().Add(time.Hour))),
+		filepath.Join(f.root, ".init-12345678901"),
+		filepath.Join(f.root, ".init-4294967296"),
+		filepath.Join(f.root, ".init-01"),
+	}
+	for _, dir := range stay {
+		os.MkdirAll(dir, 0o750)
+	}
+	f.clearAllLeftovers()
+	for _, dir := range legacy {
+		if _, err := os.Lstat(dir); !errors.Is(err, fs.ErrNotExist) {
+			t.Errorf("%s, the previous version's, was left: %v", filepath.Base(dir), err)
+		}
+	}
+	for _, p := range append(stay, link, file, filepath.Join(target, "keep")) {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("%s, not the previous version's, was removed: %v", filepath.Base(p), err)
+		}
 	}
 }
 

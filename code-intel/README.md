@@ -144,10 +144,13 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   makes with a marker of its own; one it did not make is left alone, and no clone is made until
   it is removed. Nothing else on the volume is removed or swept; a clone made before the marker
   existed is removed only by its own repository's requests, never to make room for another's, and one left
-  by a repository since dropped stays until removed by hand, as do the `.drop-*` and `.init-*`
-  directories an earlier version left at the volume's top when a pod stopped mid-way. The service
-  logs each of these at start (one may be what keeps the volume in its reserve), and any
-  `.code-intel-new-*` it began but did not finish making (it holds at most an empty marker file and is safe to remove). Marked clones of no repository
+  by a repository since dropped stays until removed by hand. What the previous version left at
+  the volume's top when a pod stopped mid-way is removed once, at start: a directory named
+  exactly as it named them (`.drop-<UnixNano in base 36>`, `.init-<decimal uint32>`), not a
+  symbolic link, owned by the service's user. Anything else of those prefixes stays. The service
+  logs what it leaves alone at start (one may be what keeps the volume in its reserve), and any
+  `.code-intel-new-*` it began but did not finish making (it holds at most an empty marker file
+  and is safe to remove). Marked clones of no repository
   `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
   first, until the volume is out of the reserve. If it is still inside, one request takes at
   most one clone in use: the least recently used idle, marked clone of another repository, or the
