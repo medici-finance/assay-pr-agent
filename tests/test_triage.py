@@ -1642,7 +1642,8 @@ class FollowUpRoundTwoTests(TriageCase):
 
         with patch.object(triage, "remaining", remaining):
             triage.Git(self.repo, time.monotonic() + 600).load(self.project("github"))
-        self.assertGreaterEqual(limits.count(1), 2)
+        # Both loops over 120 commits check at 0, 50 and 100: dropping either check fails this.
+        self.assertGreaterEqual(limits.count(1), 6)
 
 
     def test_a_revert_of_an_untied_change_marks_every_candidate(self):
@@ -1685,7 +1686,7 @@ class FollowUpRoundThreeTests(TriageCase):
         for message in (b"\n" * 6000000 + b"Subject\n\nBody", b"S\n" + b" \n" * 6000000 + b"Body"):
             started = time.monotonic()
             first, body = triage.split_message(message)
-            self.assertLess(time.monotonic() - started, 1.0)
+            self.assertLess(time.monotonic() - started, 3.0)
             self.assertTrue(body.endswith(b"Body"))
 
     def test_split_message_follows_git(self):

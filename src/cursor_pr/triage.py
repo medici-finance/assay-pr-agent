@@ -363,6 +363,7 @@ class Git:
         self.merges, self.squashed = merged, squashed
         # Changes whose commit is known unambiguously: a merge commit, or a squash commit that repeats the title.
         self.exact = set(merged)
+        self.loosely_reverted = None
 
     def tie_squashes(self, changes):
         """Take each "(#N)" subject as change N's squash commit only where the change shows it may be: the change
@@ -386,9 +387,12 @@ class Git:
 
     def candidate_reverted(self, number):
         """Whether a change whose commit is not known exactly (no merge commit, no squash repeating its title) has any
-        commit whose subject ends in its number reverted: any of them may be its squash, and this only clears flags."""
-        return number not in self.exact and any(self.commits[at][0] in self.reverted
-                                                for at in self.squashed.get(number, ()))
+        commit whose subject ends in its number reverted: any of them may be its squash, and this only clears flags.
+        Computed once per run, after the reverted set is final."""
+        if self.loosely_reverted is None:
+            self.loosely_reverted = {n for n, found in self.squashed.items() if n not in self.exact
+                                     and any(self.commits[at][0] in self.reverted for at in found)}
+        return number in self.loosely_reverted
 
     def revert_merges(self):
         """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
