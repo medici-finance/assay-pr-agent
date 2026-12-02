@@ -1886,5 +1886,37 @@ class RevisionTwoTests(TriageCase):
         self.assertTrue(report["delivered"])
 
 
+    def test_an_ordered_item_that_cannot_interrupt_stays_lazy_text(self):
+        project = self.project("github")
+        self.assertEqual(triage.links(project, "> quoted\n2.     x\nFixes #5"), {})
+        self.assertEqual(triage.links(project, "Intro `x\n2.     y\nFixes #5 `"), {})
+        self.assertEqual(triage.links(project, "Intro\n2.     Fixes #5"), {})
+
+    def test_a_record_past_its_raw_limit_stops_the_scan_however_it_is_read(self):
+        commit_from_stdin(self.repo, "\n" * 2500 + "Fix widget" + " " * 2500 + "\n\nCloses #5", "--cleanup=verbatim")
+        real = os.read
+        for size in (512, 1 << 20):
+            with self.subTest(size=size), patch.object(triage, "MAX_RECORD_BYTES", 3000, create=True), \
+                    patch.object(triage.os, "read", lambda fd, n, size=size: real(fd, min(n, size))):
+                report = triage.report_issue(self.project("github"), 5, FakeForge(
+                    [issue(5, "Widget")], [change(9, "Fix", "Closes #5")]))
+                self.assertFalse(report["delivered"])
+                self.assertIn("the commit scan stopped at its byte limit: no delivered flag is raised",
+                              report["incomplete"])
+
+    def test_a_first_paragraph_of_many_padded_lines_is_cut_in_bounded_memory(self):
+        import tracemalloc
+        commit_from_stdin(self.repo, "ab \n" * 2000000 + "\nCloses #5", "--cleanup=verbatim")
+        tracemalloc.start()
+        try:
+            git = triage.Git(self.repo)
+            git.load(self.project("github"))
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertEqual(git.commits[0][1], ("ab\n" * 2000000)[:triage.COMMIT_SUBJECT - 1])
+        self.assertLess(peak, 80 << 20)
+
+
 if __name__ == "__main__":
     unittest.main()

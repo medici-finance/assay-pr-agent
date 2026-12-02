@@ -46,6 +46,8 @@ MAX_LOG_BYTES = 32 << 20
 # The commit scan counts MAX_LOG_BYTES on each message as Git's %s and %b give it, padding removed, as base did. The
 # raw bytes it reads (%B, padding included) are bounded separately, and generously.
 RAW_LOG_FACTOR = 4
+# One commit message as written, padding included: a longer one stops the commit scan, however Git's output arrives.
+MAX_RECORD_BYTES = 32 << 20
 MAX_REVERTED_MERGES = 20
 MAX_REVERT_FOLLOW = 1000  # commits followed into one reverted merge
 MAX_MENTIONS = 40
@@ -174,8 +176,8 @@ class Git:
         """Run a git command whose output can be large, reading it as it comes. Returns (output, capped): capped when
         the output passed MAX_LOG_BYTES, in which case the rest is never read and the command is stopped.
         With record, each NUL-ended record is handed to it as it arrives and nothing is returned as output: record
-        returns False once what it keeps passes the limit. Then the raw bytes read, a record waiting for its end
-        included, are bounded at RAW_LOG_FACTOR times MAX_LOG_BYTES."""
+        returns False once what it keeps passes the limit. Then the raw bytes read are bounded at RAW_LOG_FACTOR
+        times MAX_LOG_BYTES, and each record, finished or still arriving, at MAX_RECORD_BYTES."""
         limit = remaining(self.deadline, GIT_SECONDS)
         ends = time.monotonic() + limit
         command = ["git", "--literal-pathspecs", "--no-replace-objects", "-c", "log.showSignature=false",
@@ -191,7 +193,8 @@ class Git:
                         raise CallTimeout(f"git {args[0]} timed out")
                     chunk = os.read(proc.stdout.fileno(), 1 << 20)
                     if not chunk:
-                        if record is not None and output and not record(bytes(output)):
+                        if record is not None and output and (
+                                len(output) > MAX_RECORD_BYTES or not record(bytes(output))):
                             capped = True
                         break
                     output += chunk
@@ -204,12 +207,21 @@ class Git:
                     read += len(chunk)
                     cut = output.rfind(b"\0", len(output) - len(chunk))  # Only the new bytes: linear.
                     if cut != -1:
-                        done = bytes(output[:cut])
+                        with memoryview(output) as view:
+                            done = bytes(view[:cut])  # One copy; the view is released before the buffer shrinks.
                         del output[:cut + 1]
-                        if not all(map(record, done.split(b"\0"))):
-                            capped = True
+                        entries = done.split(b"\0")
+                        del done
+                        entries.reverse()
+                        while entries:  # Each record is released once parsed.
+                            entry = entries.pop()
+                            if len(entry) > MAX_RECORD_BYTES or not record(entry):
+                                capped = True
+                                break
+                        del entries
+                        if capped:
                             break
-                    if read > RAW_LOG_FACTOR * MAX_LOG_BYTES:
+                    if read > RAW_LOG_FACTOR * MAX_LOG_BYTES or len(output) > MAX_RECORD_BYTES:
                         capped = True
                         break
                 if not capped:
@@ -301,10 +313,10 @@ class Git:
                 return True
             first, body = split_message(parts[1])
             # Each line's trailing whitespace removed, as Git's %s does, before the limit and the cap are counted, so
-            # padding never spends either. One regex pass, no Python step per line.
-            first = TRAILING_SPACE.sub(b"\n", first).rstrip(b" \t\r")
+            # padding never spends either. A regex pass per piece of the paragraph, no Python step per line.
+            first, length = without_trailing_space(first, COMMIT_SUBJECT)
             # Counted as base's %H, %s and %b were: a record past the limit is not kept, as the one it cut through.
-            kept += len(parts[0]) + len(first) + len(body) + 3
+            kept += len(parts[0]) + length + len(body) + 3
             if kept > MAX_LOG_BYTES:
                 return False
             if len(first) > COMMIT_SUBJECT:  # A whole first paragraph is the subject.
@@ -501,6 +513,25 @@ def joined(first):
 WHITESPACE = re.compile(rb"[ \t\n\r]*")
 # A match starts only where a run of whitespace starts, so a long run inside a line is scanned once: linear.
 TRAILING_SPACE = re.compile(rb"(?<![ \t\r])[ \t\r]+\n")
+STRIP_PIECE = 256 << 10
+
+
+def without_trailing_space(first, keep):
+    """(first, each line's trailing whitespace removed as Git's %s removes it, its length). Only the first pieces are
+    kept, past keep bytes when there are more; the rest is counted, not kept. Done in pieces that end at a line end, so
+    the regex never holds more than a piece's matches in memory: base had Git do this in C."""
+    kept, length, position = [], 0, 0
+    while position < len(first):
+        end = first.find(b"\n", position + STRIP_PIECE)
+        end = len(first) if end == -1 else end + 1
+        piece = TRAILING_SPACE.sub(b"\n", first[position:end])
+        if end == len(first):
+            piece = piece.rstrip(b" \t\r")
+        if length <= keep:
+            kept.append(piece)
+        length += len(piece)
+        position = end
+    return b"".join(kept), length
 PARAGRAPH_END = re.compile(rb"\n[ \t\r]*(?:\n|\Z)")
 
 
@@ -632,6 +663,7 @@ INDENTED = r"(?: {4}| {0,3}\t)"
 QUOTE_END = re.compile(r"[ \t]{0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]+\S|0{0,8}1[.)][ \t]+\S"
                        r"|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 # A list item: its marker and the whitespace after it. Five columns or more of it open the item with indented code.
+INTERRUPTING_ITEM = re.compile(r"[ \t]{0,3}(?:[-*+]|0{0,8}1[.)])[ \t]")
 LIST_ITEM = re.compile(r"[ \t]{0,3}(?:[-*+]|[0-9]{1,9}[.)])([ \t]+)\S")
 PARAGRAPH_BREAK = re.compile(rf"[ \t]{{0,3}}>|{FENCE}|(?: {{4}}| {{0,3}}\t)")
 
@@ -710,8 +742,16 @@ def without_code(text):
     for line in text.split("\n"):
         if closer is None and line.strip():
             if opens_with_code(line):
-                # A list item opening with indented code (CommonMark): it ends a block quote and its text is code. Where
-                # it could not interrupt a paragraph ("2." after text), masking it only removes flags.
+                if (quoted or paragraph) and not INTERRUPTING_ITEM.match(line):
+                    # Unless it can interrupt, it is lazy text of the quote or paragraph: masked all the same, and
+                    # its spans still pair with the paragraph's. CommonMark: only a bullet or a "1." item interrupts.
+                    if quoted:
+                        lines.append("")
+                    else:
+                        paragraph.append((line, True))
+                    continue
+                # A list item opening with indented code (CommonMark): it ends a block quote or a paragraph, and its
+                # text is code.
                 flush()
                 quoted = False
                 lines.append("")
