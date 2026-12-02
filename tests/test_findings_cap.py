@@ -595,6 +595,39 @@ class MoreFindingsTests(unittest.TestCase):
                           "- same row", "1 more finding in the follow-up comments below.", "", "</details>"])
         self.assertEqual(cli.legacy_section_ids(body, [("a", "- same row"), ("b", "- same row")]), {"a"})
 
+    def test_a_follow_up_posted_but_not_recorded_is_not_posted_again_under_another_number(self):
+        report = self.receipted(self.report(6, 40, message="m" * 900))
+        sent, remember, calls = [], cli.remember_followed, []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        def stops_after_the_second_post(record, ids, key):
+            calls.append(key)
+            if len(calls) != 2:  # The run stops between posting follow-up 2 and recording it.
+                remember(record, ids, key)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with patch.object(cli, "remember_followed", side_effect=stops_after_the_second_post):
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+            first = len(sent)
+            self.assertGreater(first, 2)
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+        self.assertEqual(len(sent), first, "the retry renumbers follow-up 2 but carries the same findings")
+        joined = "".join(sent)
+        for n in range(7, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_a_follow_up_two_runs_post_counts_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / "summary.followed"
+            key = cli.follow_up_key("Review", [("a", "row a"), ("b", "row b")])
+            cli.remember_followed(record, ["a", "b"], key)
+            cli.remember_followed(record, ["a", "b"], key)
+            self.assertEqual(cli.followed(record), ({"a", "b"}, 1))
+
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))
 

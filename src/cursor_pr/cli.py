@@ -1532,31 +1532,45 @@ def follow_up_record(project, number, head, state, summary, options):
 
 
 def followed(record):
-    """(identities the follow-ups carried or held back, follow-ups posted) from the record beside the summary."""
+    """(identities the follow-ups carried or held back, follow-ups posted) from the record beside the summary.
+    The follow-ups posted are counted as the distinct content keys recorded, so two runs that post the same
+    follow-up count it once."""
     try:
         value = json.loads(record.read_text(encoding="utf-8")) if record is not None else {}
     except (OSError, ValueError):
         return set(), 0
     if not isinstance(value, dict):
         return set(), 0
-    keys, posts = value.get("ids"), value.get("posts")
-    return ({key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set(),
-            posts if type(posts) is int and posts >= 0 else 0)
+    ids, keys = value.get("ids"), value.get("keys")
+    return ({key for key in ids if isinstance(key, str)} if isinstance(ids, list) else set(),
+            len({key for key in keys if isinstance(key, str)}) if isinstance(keys, list) else 0)
 
 
-def remember_followed(record, keys, posts=0):
-    """Add findings a follow-up carried (or the last one held back) and the follow-ups posted to the record,
-    under a lock, so no later run posts them again or goes past the summary's limit of follow-ups."""
+def remember_followed(record, ids, key):
+    """Add the findings a follow-up carried (or the last one held back) and its content key to the record, under a
+    lock, so no later run posts them again or goes past the summary's limit of follow-ups."""
     if record is None:
         return
     try:
         record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (record.parent / (record.name + ".lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            done, count = followed(record)
-            private_file(record, json.dumps({"ids": sorted(done | set(keys)), "posts": count + posts}))
+            try:
+                value = json.loads(record.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                value = {}
+            value = value if isinstance(value, dict) else {}
+            done = {item for item in value.get("ids") or () if isinstance(item, str)}
+            keys = {item for item in value.get("keys") or () if isinstance(item, str)}
+            private_file(record, json.dumps({"ids": sorted(done | set(ids)), "keys": sorted(keys | {key})}))
     except OSError as err:  # A later run may then post them again: twice, never nowhere.
         print(f"cursor-review: could not record a posted follow-up: {type(err).__name__}", file=sys.stderr)
+
+
+def follow_up_key(heading, carried):
+    """A follow-up's receipt key: the findings it carries, not its number or its rendered text, so a retry that
+    renumbers or rewords it recognises it as posted."""
+    return json.dumps(["follow-up", heading, sorted(key for key, _ in carried)])
 
 
 def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap, *, record=None, report=None,
@@ -1590,12 +1604,14 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
                 raise ReviewError("A follow-up comment exceeded the forge comment limit")
             if before_post is not None:
                 before_post()
-            post_comment(project, number, head, body, state)
+            start = sum(count for _, count in chunks[:posted])
+            own = left[start:start + chunks[posted][1]]  # The findings this follow-up carries, in order.
+            content = follow_up_key(heading, own)
+            post_comment(project, number, head, body, state, dedupe_body=content)
             posted += 1
-            # Each carries the next of `left` in order; the last also settles those it counts as not posted.
-            start = sum(count for _, count in chunks[:posted - 1])
-            carried = left[start:] if posted == len(bodies) else left[start:start + chunks[posted - 1][1]]
-            remember_followed(record, [key for key, _ in carried], posts=1)
+            # The last one also settles the findings it counts as not posted.
+            carried = left[start:] if posted == len(bodies) else own
+            remember_followed(record, [key for key, _ in carried], content)
     except Exception as err:  # noqa: BLE001  The summary is public: nothing here may undo its publication.
         print(f"cursor-review: follow-up comment {posted + 1} of {len(bodies)} was not posted: "
               f"{type(err).__name__}", file=sys.stderr)
