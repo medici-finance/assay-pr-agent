@@ -38,7 +38,11 @@ def run_group(cmd, input, timeout, **kwargs):
     except subprocess.TimeoutExpired as exc:
         # Keep what the CLI printed before the deadline: it can include the turn's usage.
         kill_group()
-        exc.stdout, exc.stderr = process.communicate()
+        try:
+            # Bounded: a helper outside the group could still hold the pipes open.
+            exc.stdout, exc.stderr = process.communicate(timeout=10)
+        except subprocess.TimeoutExpired:
+            pass
         raise
     finally:
         kill_group()
@@ -138,7 +142,7 @@ def interrupted(signum, _frame):
 
 
 if __name__ == "__main__":
-    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT, signal.SIGINT):
         signal.signal(sig, interrupted)
     with tempfile.TemporaryDirectory(prefix="assay-judge-login-") as login_dir:
         main(login_dir)

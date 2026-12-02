@@ -237,7 +237,7 @@ time.sleep(60)
                 rows = list(csv.DictReader(stream))
             # One assignment had a timed-out judge call beside a metered one: its cell is blank,
             # while the summary still counts the metered call.
-            next(row for row in rows if row["judge_input"])["judge_input"] = ""
+            next(row for row in rows if int(row["judge_calls"]) > 0)["judge_input"] = ""
             with cases.open("w") as stream:
                 writer = csv.DictWriter(stream, fieldnames=rows[0])
                 writer.writeheader()
