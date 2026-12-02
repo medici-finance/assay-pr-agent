@@ -1,0 +1,777 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+)
+
+const (
+	sha2 = "1111111111111111111111111111111111111111"
+	sha3 = "2222222222222222222222222222222222222222"
+	sha4 = "3333333333333333333333333333333333333333"
+)
+
+var testPolicy = EvictPolicy{MaxAge: 14 * 24 * time.Hour, MaxBytes: 1 << 30, Recent: time.Hour}
+
+// head writes a head of the given state and size, last used at used.
+func head(t *testing.T, store *Store, sha, state string, size int, used time.Time) string {
+	t.Helper()
+	dir := store.HeadDir(repoName, sha)
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "python.scip"), make([]byte, size), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.WriteStatus(Status{Repo: repoName, SHA: sha, State: state, Updated: used}); err != nil {
+		t.Fatal(err)
+	}
+	os.Chtimes(filepath.Join(dir, "status.json"), used, used)
+	os.WriteFile(filepath.Join(dir, usedMarker), nil, 0o640)
+	os.Chtimes(filepath.Join(dir, usedMarker), used, used)
+	return dir
+}
+
+func exists(path string) bool {
+	_, err := os.Stat(path)
+	return err == nil
+}
+
+func noTips(context.Context, string) (map[string]bool, error) { return map[string]bool{}, nil }
+
+func evictRepos() Repos { return Repos{repoName: {Name: repoName, Checkout: "/repos/r"}} }
+
+func TestOldHeadsAreEvictedAndRecentOnesKept(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	recent := head(t, store, sha2, StateReady, 10, now.Add(-2*24*time.Hour))
+	evicted, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exists(old) || !exists(recent) || len(evicted) != 1 {
+		t.Fatalf("old kept=%v recent kept=%v evicted=%v", exists(old), exists(recent), evicted)
+	}
+	// Nothing half-deleted is left in the index tree or the trash.
+	if leftovers, _ := filepath.Glob(filepath.Join(store.root, "evicting", "*")); len(leftovers) != 0 {
+		t.Fatalf("leftovers %v", leftovers)
+	}
+}
+
+func TestSizeBudgetEvictsLeastRecentlyUsedFirst(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	a := head(t, store, sha1, StateReady, 400, now.Add(-5*24*time.Hour))
+	b := head(t, store, sha2, StateReady, 400, now.Add(-4*24*time.Hour))
+	c := head(t, store, sha3, StateReady, 400, now.Add(-3*24*time.Hour))
+	policy := testPolicy
+	sb, _ := treeSize(context.Background(), b)
+	sc, _ := treeSize(context.Background(), c)
+	policy.MaxBytes = sb + sc // room for two of the three
+	if _, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); err != nil {
+		t.Fatal(err)
+	}
+	if exists(a) || !exists(b) || !exists(c) {
+		t.Fatalf("a=%v b=%v c=%v", exists(a), exists(b), exists(c))
+	}
+}
+
+func TestProtectedHeadsSurviveAgeAndSizePressure(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	long := now.Add(-60 * 24 * time.Hour)
+	running := head(t, store, sha1, StateRunning, 100, long)
+	tip := head(t, store, sha2, StateReady, 100, long)
+	queued := head(t, store, sha3, StateReady, 100, long) // kept by its queue entry alone
+	if err := store.Enqueue(repoName, sha3, 10, 1, long); err != nil {
+		t.Fatal(err)
+	}
+	// A query marked this head a moment ago, though its status is old.
+	used := head(t, store, sha4, StateReady, 100, long)
+	if err := store.MarkUsed(repoName, sha4, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	tips := func(context.Context, string) (map[string]bool, error) { return map[string]bool{sha2: true}, nil }
+	policy := testPolicy
+	policy.MaxBytes = 1
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), tips, now)
+	if !errors.Is(err, errOverBudget) {
+		t.Fatalf("a pass that kept more than the budget reported %v", err)
+	}
+	for name, dir := range map[string]string{"running": running, "ref tip": tip, "queued": queued, "used": used} {
+		if !exists(dir) {
+			t.Errorf("%s head was evicted", name)
+		}
+	}
+	if len(evicted) != 0 {
+		t.Fatalf("evicted %v", evicted)
+	}
+}
+
+func TestEvictionFailsClosed(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	long := now.Add(-60 * 24 * time.Hour)
+	// The refs cannot be read: no head of that repository is evicted.
+	a := head(t, store, sha1, StateReady, 10, long)
+	broken := func(context.Context, string) (map[string]bool, error) { return nil, errors.New("git failed") }
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), broken, now); err == nil ||
+		!strings.Contains(err.Error(), "git failed") {
+		t.Fatalf("the unreadable refs were not reported: %v", err)
+	}
+	if !exists(a) {
+		t.Fatal("a head was evicted although the refs could not be read")
+	}
+	// A status that cannot be read, and a repository no longer configured, are left alone.
+	b := head(t, store, sha2, StateReady, 10, long)
+	os.WriteFile(filepath.Join(b, "status.json"), []byte("{"), 0o640)
+	os.Chtimes(filepath.Join(b, "status.json"), long, long)
+	other := filepath.Join(store.root, "indexes", repoID("github.com/o/gone"), sha3, store.toolset.ID())
+	os.MkdirAll(other, 0o750)
+	os.WriteFile(filepath.Join(other, "status.json"), []byte(`{"state":"ready"}`), 0o640)
+	os.Chtimes(filepath.Join(other, "status.json"), long, long)
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(b) || !exists(other) {
+		t.Fatalf("unreadable kept=%v unconfigured kept=%v", exists(b), exists(other))
+	}
+	if exists(a) {
+		t.Fatal("an old head was kept once the refs could be read")
+	}
+}
+
+func TestAnInterruptedEvictionIsFinished(t *testing.T) {
+	store := testStore(t)
+	trash := filepath.Join(store.root, "evicting", "x")
+	os.MkdirAll(trash, 0o750)
+	os.WriteFile(filepath.Join(trash, "python.scip"), []byte("x"), 0o640)
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if exists(trash) {
+		t.Fatal("the leftover of an interrupted eviction stays")
+	}
+}
+
+func TestRefTipsReadTheCheckout(t *testing.T) {
+	repo, sha := gitRepo(t)
+	tips, err := RefTips(context.Background(), repo, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tips[sha] {
+		t.Fatalf("%s not among %v", sha, tips)
+	}
+	if _, err := RefTips(context.Background(), filepath.Join(t.TempDir(), "missing"), t.TempDir()); err == nil {
+		t.Fatal("a missing checkout reads as having no refs")
+	}
+	// A repository with no ref at all is not known to have no default branch: it is unreadable.
+	empty := t.TempDir()
+	cmd := exec.Command("git", "init", "-q", empty)
+	cmd.Env = gitEnv(t.TempDir())
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v %s", err, out)
+	}
+	if _, err := RefTips(context.Background(), empty, t.TempDir()); err == nil {
+		t.Fatal("a checkout with no refs reads as having no tips")
+	}
+	// Git does not look above the checkout for a repository.
+	inner := filepath.Join(repo, "pkg")
+	if _, err := RefTips(context.Background(), inner, t.TempDir()); err == nil {
+		t.Fatal("a directory inside another repository reads that repository's refs")
+	}
+}
+
+func TestQueriesAndIndexRequestsMarkTheHeadUsed(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store)
+	marker := filepath.Join(store.HeadDir(repoName, sha1), "used")
+	body := `{"repo":"` + repoName + `","sha":"` + sha1 + `","path":"pkg/a.py","line":1,"column":5}`
+	call(t, api.Handler(), "POST", "/v1/definition", "good", body)
+	first, err := os.Stat(marker)
+	if err != nil {
+		t.Fatalf("a query left no use marker: %v", err)
+	}
+	// An index request for a ready head marks it too, once the last mark is a minute old.
+	old := time.Now().Add(-2 * time.Minute)
+	os.Chtimes(marker, old, old)
+	api.used = map[string]time.Time{}
+	call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`)
+	second, _ := os.Stat(marker)
+	if !second.ModTime().After(old) || first.Size() != 0 {
+		t.Fatalf("the index request did not mark the head: %v", second.ModTime())
+	}
+}
+
+func TestTheWorkerEvictsOnlyWhenDue(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	w := &Worker{store: store, repos: evictRepos(), evict: testPolicy, tips: noTips, logf: func(string, ...any) {}}
+	w.maybeEvict(context.Background(), now)
+	if exists(old) {
+		t.Fatal("the first idle pass did not evict")
+	}
+	again := head(t, store, sha2, StateReady, 10, now.Add(-30*24*time.Hour))
+	w.maybeEvict(context.Background(), now.Add(time.Minute))
+	if !exists(again) {
+		t.Fatal("a second pass ran within the interval")
+	}
+	w.maybeEvict(context.Background(), now.Add(evictEvery+time.Minute))
+	if exists(again) {
+		t.Fatal("the pass after the interval did not run")
+	}
+	// Eviction off: nothing is removed.
+	off := head(t, store, sha3, StateReady, 10, now.Add(-30*24*time.Hour))
+	w.evict = EvictPolicy{}
+	w.maybeEvict(context.Background(), now.Add(3*evictEvery))
+	if !exists(off) || !strings.Contains(off, sha3) {
+		t.Fatal("eviction ran while switched off")
+	}
+}
+
+func TestEvictionSettings(t *testing.T) {
+	t.Setenv("CODE_INTEL_EVICT_AFTER_DAYS", "0")
+	t.Setenv("CODE_INTEL_MAX_INDEX_GIB", "8")
+	w, err := newWorker(testStore(t), evictRepos())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w.evict.MaxAge != 0 || w.evict.MaxBytes != 8<<30 || w.evict.Recent != time.Hour || w.tips == nil {
+		t.Fatalf("policy %+v", w.evict)
+	}
+	t.Setenv("CODE_INTEL_MAX_INDEX_GIB", "-1")
+	if _, err := newWorker(testStore(t), evictRepos()); err == nil {
+		t.Fatal("a negative budget was accepted")
+	}
+}
+
+func TestAHeadUsedOrQueuedDuringThePassIsKept(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	long := now.Add(-60 * 24 * time.Hour)
+	used := head(t, store, sha1, StateReady, 10, long)
+	queued := head(t, store, sha2, StateReady, 10, long) // kept by the entry made during the pass alone
+	// The refs are read after the scan saw both heads idle: a query and an index request arrive then.
+	tips := func(context.Context, string) (map[string]bool, error) {
+		store.MarkUsed(repoName, sha1, time.Now())
+		store.Enqueue(repoName, sha2, 10, 1, time.Now())
+		return map[string]bool{}, nil
+	}
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), tips, now); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(used) || !exists(queued) {
+		t.Fatalf("used kept=%v queued kept=%v", exists(used), exists(queued))
+	}
+}
+
+func TestSymlinkedEntriesAreNeverFollowed(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	outside := t.TempDir()
+	victim := filepath.Join(outside, sha1, store.toolset.ID())
+	os.MkdirAll(victim, 0o750)
+	os.WriteFile(filepath.Join(victim, "status.json"), []byte(`{"state":"ready"}`), 0o640)
+	long := now.Add(-60 * 24 * time.Hour)
+	os.Chtimes(filepath.Join(victim, "status.json"), long, long)
+	os.MkdirAll(filepath.Join(store.root, "indexes"), 0o750)
+	if err := os.Symlink(outside, filepath.Join(store.root, "indexes", repoID(repoName))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(victim) {
+		t.Fatal("eviction followed a symbolic link out of the index tree")
+	}
+}
+
+func TestRefsAreReadOnlyForRepositoriesWithCandidates(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	head(t, store, sha1, StateReady, 10, now) // recent: no candidate
+	calls := 0
+	tips := func(context.Context, string) (map[string]bool, error) { calls++; return map[string]bool{}, nil }
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), tips, now); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 0 {
+		t.Fatalf("refs read %d times with nothing to evict", calls)
+	}
+}
+
+func TestABusyWorkerStillEvictsBetweenRequests(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	if err := store.Enqueue(repoName, sha2, 10, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	var waiting atomic.Bool
+	tips := func(context.Context, string) (map[string]bool, error) {
+		// The pass runs while the request is still waiting, not only once the queue is empty.
+		st, _ := store.Status(repoName, sha2)
+		waiting.Store(st.State == StateQueued)
+		return map[string]bool{}, nil
+	}
+	w := &Worker{store: store, repos: Repos{repoName: {Name: repoName, Checkout: t.TempDir()}}, evict: testPolicy,
+		tips: tips, logf: func(string, ...any) {}, scratch: t.TempDir(), total: time.Second}
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	deadline := time.Now().Add(5 * time.Second)
+	for exists(old) && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	if exists(old) || !waiting.Load() {
+		t.Fatalf("evicted=%v while the request waited=%v", !exists(old), waiting.Load())
+	}
+}
+
+func TestFailedHeadsKeepTheirAttempts(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	failed := head(t, store, sha1, StateFailed, 10, now.Add(-60*24*time.Hour))
+	policy := testPolicy
+	policy.MaxBytes = 1
+	store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(failed) {
+		t.Fatal("a failed head, and with it its attempt count, was evicted")
+	}
+}
+
+func TestOnlyRemovableHeadsCountTowardTheBudget(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	long := now.Add(-3 * 24 * time.Hour)
+	// A repository no longer configured holds more than the budget; it can never be removed here.
+	gone := filepath.Join(store.root, "indexes", repoID("github.com/o/gone"), sha3, store.toolset.ID())
+	os.MkdirAll(gone, 0o750)
+	os.WriteFile(filepath.Join(gone, "python.scip"), make([]byte, 5000), 0o640)
+	os.WriteFile(filepath.Join(gone, "status.json"), []byte(`{"state":"ready"}`), 0o640)
+	mine := head(t, store, sha1, StateReady, 100, long)
+	policy := testPolicy
+	policy.MaxBytes = 1000
+	if _, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); err != nil {
+		t.Fatal(err)
+	}
+	if !exists(mine) {
+		t.Fatal("a configured head was evicted to make room for one that can never be removed")
+	}
+}
+
+func TestFailedRemovalsAreReported(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	parent := filepath.Dir(old)
+	os.Chmod(parent, 0o500) // the head cannot be renamed out of its commit directory
+	defer os.Chmod(parent, 0o750)
+	evicted, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if err == nil || len(evicted) != 0 || !exists(old) {
+		t.Fatalf("evicted=%v err=%v", evicted, err)
+	}
+}
+
+func TestAFailedUseMarkIsTriedAgain(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	api, store := testAPI(t, Allowed)
+	ready(t, store)
+	dir := store.HeadDir(repoName, sha1)
+	os.Chmod(dir, 0o500)
+	api.markUsed(repoName, sha1)
+	os.Chmod(dir, 0o750)
+	api.markUsed(repoName, sha1)
+	if !exists(filepath.Join(dir, "used")) {
+		t.Fatal("a mark that failed was remembered as made and not tried again")
+	}
+}
+
+func TestUnreadableRefsStopTheSizeRule(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	other := "github.com/o/other"
+	repos := Repos{repoName: {Name: repoName, Checkout: "/repos/r"}, other: {Name: other, Checkout: "/repos/other"}}
+	// The other repository's refs cannot be read; its old head is large and can never be removed.
+	big := filepath.Join(store.root, "indexes", repoID(other), sha3, store.toolset.ID())
+	os.MkdirAll(big, 0o750)
+	os.WriteFile(filepath.Join(big, "python.scip"), make([]byte, 5000), 0o640)
+	b, _ := json.Marshal(Status{Repo: other, SHA: sha3, State: StateReady, Updated: now.Add(-3 * 24 * time.Hour)})
+	os.WriteFile(filepath.Join(big, "status.json"), b, 0o640)
+	os.WriteFile(filepath.Join(big, usedMarker), nil, 0o640) // every ready head has its mark
+	os.Chtimes(filepath.Join(big, usedMarker), now.Add(-3*24*time.Hour), now.Add(-3*24*time.Hour))
+	mine := head(t, store, sha1, StateReady, 100, now.Add(-4*24*time.Hour))
+	tips := func(_ context.Context, checkout string) (map[string]bool, error) {
+		if checkout == "/repos/other" {
+			return nil, errors.New("git timed out")
+		}
+		return map[string]bool{}, nil
+	}
+	policy := testPolicy
+	policy.MaxBytes = 1000
+	_, err := store.Evict(context.Background(), policy, repos, tips, now)
+	if !exists(mine) || !exists(big) {
+		t.Fatalf("mine kept=%v big kept=%v", exists(mine), exists(big))
+	}
+	if err == nil || !strings.Contains(err.Error(), "git timed out") {
+		t.Fatalf("the unreadable refs were not reported: %v", err)
+	}
+}
+
+func TestATrashThatCannotBeEmptiedDoesNotStopEviction(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	stuck := filepath.Join(store.root, "evicting", "head-x", "locked")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "f"), []byte("x"), 0o640)
+	os.Chmod(stuck, 0o500)
+	defer os.Chmod(stuck, 0o750)
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	_, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if exists(old) || err == nil {
+		t.Fatalf("old kept=%v err=%v", exists(old), err)
+	}
+}
+
+func TestAnIndexRequestNeverAnswersReadyForARemovedHead(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store)
+	dir := store.HeadDir(repoName, sha1)
+	long := time.Now().Add(-60 * 24 * time.Hour)
+	os.Chtimes(filepath.Join(dir, "status.json"), long, long)
+	b, _ := json.Marshal(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: long,
+		Indexers: []IndexerRun{{Language: "python", State: "ok", File: "python.scip"}}})
+	store.WriteStatus(Status{})
+	os.WriteFile(filepath.Join(dir, "status.json"), b, 0o640)
+	os.Chtimes(filepath.Join(dir, "status.json"), long, long)
+	// The worker's pass runs at the worst moment: after the request read the status.
+	api.afterStatus = func() {
+		store.Evict(context.Background(), testPolicy, evictRepos(), noTips, time.Now())
+	}
+	w, out := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`)
+	if out["state"] == StateReady && !exists(dir) {
+		t.Fatalf("answered %d ready for a head that is gone", w.Code)
+	}
+}
+
+func TestNestedTagsArePeeledToTheirCommit(t *testing.T) {
+	repo, first := gitRepo(t)
+	run := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(gitEnv(t.TempDir()), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t",
+			"GIT_COMMITTER_EMAIL=t@e")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	os.WriteFile(filepath.Join(repo, "pkg", "b.py"), []byte("x = 1\n"), 0o640)
+	run("add", "-A")
+	run("commit", "-q", "-m", "two")
+	second := run("rev-parse", "HEAD")
+	// The second commit is reachable only through a tag of a tag.
+	run("tag", "-a", "inner", "-m", "inner", second)
+	run("tag", "-a", "outer", "-m", "outer", "inner")
+	run("tag", "-d", "inner")
+	run("reset", "-q", "--hard", first)
+	tips, err := RefTips(context.Background(), repo, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tips[second] || !tips[first] {
+		t.Fatalf("tips %v lack %s or %s", tips, second, first)
+	}
+}
+
+func TestBytesLeftInTheTrashStillCount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	a := head(t, store, sha1, StateReady, 400, now.Add(-5*24*time.Hour))
+	b := head(t, store, sha2, StateReady, 400, now.Add(-4*24*time.Hour))
+	// a can be renamed away but not deleted: a directory inside it is not writable.
+	locked := filepath.Join(a, "locked")
+	os.MkdirAll(locked, 0o750)
+	os.WriteFile(filepath.Join(locked, "f"), make([]byte, 400), 0o640)
+	os.Chmod(locked, 0o500)
+	t.Cleanup(func() {
+		filepath.WalkDir(store.root, func(p string, d os.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				os.Chmod(p, 0o750)
+			}
+			return nil
+		})
+	})
+	sb, _ := treeSize(context.Background(), b)
+	policy := testPolicy
+	policy.MaxAge = 0
+	policy.MaxBytes = sb + 1 // b alone fits; a's bytes stay on the volume in the trash
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if err == nil {
+		t.Fatal("the failed deletion was not reported")
+	}
+	if exists(b) {
+		t.Fatalf("the pass stopped as if a's bytes were reclaimed (evicted %v)", evicted)
+	}
+}
+
+func TestTagsOfTreesAndBlobsNameNoHeadButDoNotFail(t *testing.T) {
+	repo, sha := gitRepo(t)
+	run := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(gitEnv(t.TempDir()), "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("tag", "-a", "tree-tag", "-m", "a tree", sha+"^{tree}")
+	run("tag", "-a", "blob-tag", "-m", "a blob", run("rev-parse", sha+":pkg/a.py"))
+	tips, err := RefTips(context.Background(), repo, t.TempDir())
+	if err != nil {
+		t.Fatalf("a tag of a tree or a blob made the refs unreadable: %v", err)
+	}
+	if !tips[sha] {
+		t.Fatalf("%s not among %v", sha, tips)
+	}
+}
+
+func TestAHeadMarkedJustBeforeItsRenameIsPutBack(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	// The api marks the head after the worker's last check, before the rename.
+	store.beforeRename = func(string) { store.MarkUsed(repoName, sha1, time.Now()) }
+	evicted, _ := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if !exists(old) || len(evicted) != 0 {
+		t.Fatalf("kept=%v evicted=%v", exists(old), evicted)
+	}
+}
+
+func TestOnlyTheBytesAPartialDeletionLeftStillCount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	a := head(t, store, sha1, StateReady, 4000, now.Add(-5*24*time.Hour))
+	b := head(t, store, sha2, StateReady, 400, now.Add(-4*24*time.Hour))
+	locked := filepath.Join(a, "locked")
+	os.MkdirAll(locked, 0o750)
+	os.WriteFile(filepath.Join(locked, "f"), make([]byte, 10), 0o640)
+	os.Chmod(locked, 0o500)
+	t.Cleanup(func() {
+		filepath.WalkDir(store.root, func(p string, d os.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				os.Chmod(p, 0o750)
+			}
+			return nil
+		})
+	})
+	sb, _ := treeSize(context.Background(), b)
+	policy := testPolicy
+	policy.MaxAge = 0
+	policy.MaxBytes = sb + 100 // b and a's 10 undeletable bytes fit once a's 4000 are gone
+	store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(b) {
+		t.Fatal("b was evicted for bytes a's deletion had already freed")
+	}
+}
+
+func TestATrashThatCannotBeEmptiedHoldsTheSizeRule(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	stuck := filepath.Join(store.root, "evicting", "head-x", "locked")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "f"), make([]byte, 5000), 0o640)
+	os.Chmod(stuck, 0o500)
+	defer os.Chmod(stuck, 0o750)
+	recent := head(t, store, sha1, StateReady, 10, now.Add(-2*24*time.Hour))
+	policy := testPolicy
+	policy.MaxBytes = 1000
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(recent) || err == nil {
+		t.Fatalf("a head was evicted for bytes no eviction can free (kept=%v, err=%v)", exists(recent), err)
+	}
+}
+
+func TestAHeadThatCannotBeJudgedAfterItsRenameIsPutBack(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	// Its status becomes unreadable between the last check and the rename.
+	store.beforeRename = func(dir string) { os.WriteFile(filepath.Join(dir, "status.json"), []byte("{"), 0o640) }
+	evicted, _ := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if !exists(old) || len(evicted) != 0 {
+		t.Fatalf("kept=%v evicted=%v", exists(old), evicted)
+	}
+}
+
+func TestAHeadLeftPendingByACrashIsRestored(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	dir := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	// The worker stopped after moving the head out and before checking it again.
+	pending := filepath.Join(store.root, "evicting", "pending-x")
+	os.MkdirAll(pending, 0o750)
+	if err := os.Rename(dir, filepath.Join(pending, "head")); err != nil {
+		t.Fatal(err)
+	}
+	// An approved deletion that was interrupted is finished.
+	approved := filepath.Join(store.root, "evicting", "delete-y", "head")
+	os.MkdirAll(approved, 0o750)
+	os.WriteFile(filepath.Join(approved, "python.scip"), []byte("x"), 0o640)
+	policy := testPolicy
+	policy.MaxAge = 0 // only the recovery is under test
+	store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(filepath.Join(dir, "python.scip")) {
+		t.Fatal("a head whose removal was never confirmed was deleted")
+	}
+	if exists(filepath.Dir(approved)) {
+		t.Fatal("an approved deletion was not finished")
+	}
+}
+
+func TestAHeadWithoutAUseMarkIsKeptAndGetsOne(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	long := now.Add(-30 * 24 * time.Hour)
+	dir := head(t, store, sha1, StateReady, 10, long)
+	os.Remove(filepath.Join(dir, usedMarker))
+	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	marker, err := os.Stat(filepath.Join(dir, usedMarker))
+	if !exists(dir) || err != nil {
+		t.Fatalf("a head with no use mark: kept=%v, mark=%v", exists(dir), err)
+	}
+	// Dated at the pass: a head from before marks existed gets a full MaxAge before it can go.
+	if marker.ModTime().Before(now.Add(-time.Minute)) {
+		t.Fatalf("the new mark is backdated to %v", marker.ModTime())
+	}
+	// A head of a repository no longer configured is left untouched.
+	gone := filepath.Join(store.root, "indexes", repoID("github.com/o/gone"), sha3, store.toolset.ID())
+	os.MkdirAll(gone, 0o750)
+	os.WriteFile(filepath.Join(gone, "status.json"), []byte(`{"state":"ready"}`), 0o640)
+	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if exists(filepath.Join(gone, usedMarker)) {
+		t.Fatal("a mark was written into a head the pass does not judge")
+	}
+	// A ready status brings its mark, so the api never needs a new file to mark a head.
+	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: now})
+	if !exists(filepath.Join(store.HeadDir(repoName, sha2), usedMarker)) {
+		t.Fatal("a ready status was written without its use mark")
+	}
+}
+
+func TestRefsGitWarnsAboutAreUnreadable(t *testing.T) {
+	repo, _ := gitRepo(t)
+	// A malformed loose ref: git skips it with a warning and lists the others.
+	os.WriteFile(filepath.Join(repo, ".git", "refs", "heads", "broken"), []byte("not an object id\n"), 0o640)
+	if _, err := RefTips(context.Background(), repo, t.TempDir()); err == nil {
+		t.Fatal("refs git skipped with a warning were read as complete")
+	}
+}
+
+func TestPendingTrashThatCanNeverGoBackIsCleared(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	// A stop right after the pending directory was made: nothing is in it.
+	empty := filepath.Join(store.root, "evicting", "pending-a")
+	os.MkdirAll(empty, 0o750)
+	// A pending copy whose place already holds the same head, indexed again since.
+	dir := head(t, store, sha1, StateReady, 10, now.Add(-2*24*time.Hour))
+	copyDir := filepath.Join(store.root, "evicting", "pending-b", "head")
+	os.MkdirAll(copyDir, 0o750)
+	b, _ := os.ReadFile(filepath.Join(dir, "status.json"))
+	os.WriteFile(filepath.Join(copyDir, "status.json"), b, 0o640)
+	policy := testPolicy
+	policy.MaxAge = 0
+	policy.MaxBytes = 1 << 30
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if exists(empty) || exists(filepath.Dir(copyDir)) || !exists(dir) {
+		t.Fatalf("empty=%v copy=%v head kept=%v err=%v", exists(empty), exists(filepath.Dir(copyDir)), exists(dir), err)
+	}
+}
+
+func TestADetachedHeadThatCannotBeReadMakesTheRefsUnreadable(t *testing.T) {
+	repo, _ := gitRepo(t)
+	os.WriteFile(filepath.Join(repo, ".git", "HEAD"), []byte("4444444444444444444444444444444444444444\n"), 0o640)
+	if _, err := RefTips(context.Background(), repo, t.TempDir()); err == nil {
+		t.Fatal("a detached HEAD at a missing commit was read as no tip")
+	}
+	// An unborn branch names nothing, and is no error.
+	repo2, _ := gitRepo(t)
+	os.WriteFile(filepath.Join(repo2, ".git", "HEAD"), []byte("ref: refs/heads/unborn\n"), 0o640)
+	if _, err := RefTips(context.Background(), repo2, t.TempDir()); err != nil {
+		t.Fatalf("an unborn branch made the refs unreadable: %v", err)
+	}
+}
+
+func TestTrashProblemsAreReportedWhenNoHeadIsLeft(t *testing.T) {
+	store := testStore(t)
+	stuck := filepath.Join(store.root, "evicting", "pending-c", "head")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "status.json"), []byte("{"), 0o640) // cannot say where it belongs
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, time.Now()); err == nil {
+		t.Fatal("a pending head that could not go back was not reported")
+	}
+	if !exists(stuck) {
+		t.Fatal("a pending head that could not go back was deleted")
+	}
+}
+
+func TestAPendingCopyIsKeptWhenItsPlaceHoldsNoReadyHead(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	dir := head(t, store, sha1, StateFailed, 10, now) // indexed again, and that run failed
+	copyDir := filepath.Join(store.root, "evicting", "pending-d", "head")
+	os.MkdirAll(copyDir, 0o750)
+	b, _ := json.Marshal(Status{Repo: repoName, SHA: sha1, Toolset: store.toolset.ID(), State: StateReady})
+	os.WriteFile(filepath.Join(copyDir, "status.json"), b, 0o640)
+	_, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if !exists(copyDir) || err == nil || !exists(dir) {
+		t.Fatalf("copy kept=%v err=%v", exists(copyDir), err)
+	}
+}
+
+func TestAWarmQueuedHeadIsKept(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	if err := store.EnqueueWarm(repoName, sha1, 10, 1, now); err != nil {
+		t.Fatal(err)
+	}
+	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if !exists(old) {
+		t.Fatal("a head with a warm queue entry was evicted")
+	}
+}
