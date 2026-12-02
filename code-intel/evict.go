@@ -392,8 +392,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 					// The mark is left group-writable, so an api of another user can refresh it.
 					f, err := os.CreateTemp(h.dir, ".used-*")
 					if err == nil {
+						err = f.Chmod(markerMode) // through the descriptor: the name could be swapped
 						f.Close()
-						if err = os.Chmod(f.Name(), markerMode); err == nil {
+						if err == nil {
 							if err = os.Chtimes(f.Name(), now, now); err == nil {
 								err = os.Link(f.Name(), filepath.Join(h.dir, usedMarker))
 							}
