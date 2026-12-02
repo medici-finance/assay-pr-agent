@@ -1070,6 +1070,32 @@ class F1Tests(unittest.TestCase):
             self.assertTrue(first in rows and first - 1 not in rows and last + 1 not in rows
                             and 100_000 in heads and 100_001 not in heads and "1" not in heads)
 
+    def test_a_served_added_line_of_a_diff_over_the_cap_can_still_be_cited(self):
+        self.git("checkout", "--", "x.py")
+        (self.repo / "many.txt").write_text("".join(f"old {n}\n" for n in range(20)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "many")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "many.txt").write_text("".join(f"new {n}\n" for n in range(20)))
+        self.git("commit", "-qam", "rewrite")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            log = self.root / "served"
+            # One page of the patch: its headers, the 20 removals and the first added lines.
+            call = {"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                    "params": {"name": "diff", "arguments": {"path": "many.txt", "limit": 30}}}
+            f1_navigator.serve(nav, [json.dumps(call)], io.StringIO(), log)
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 10):
+                complete, touched = self.opened(nav, log)
+                def kept(line):
+                    item = dict(file="many.txt", start_line=line, end_line=line, message="m", severity="high",
+                                changed_file="many.txt", changed_line=line)
+                    return len(f1.validated([item], nav)[0])
+                # The diff is never credited, but an added line the pass was served can be cited;
+                # one it was not served cannot.
+                self.assertEqual((complete, touched), (set(), {"many.txt"}))
+                self.assertEqual((kept(3), kept(19)), (1, 0))
+
     def test_a_timed_out_git_call_is_an_input_error(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
                                                       str(self.root))) as nav:

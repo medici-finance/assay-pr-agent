@@ -201,6 +201,10 @@ class Navigator:
         self.paths = tuple(self.changes)
         self.shapes = {}
         self.shape_failures = set()
+        # Paths over MAX_SHAPE_ROWS, and the added head lines a pass was actually served of each. A
+        # served line can still be cited; the diff itself is never credited as opened.
+        self.too_large = set()
+        self.served_heads = {}
         self.binary = {}
 
     @staticmethod
@@ -475,6 +479,7 @@ class Navigator:
             if too_many:
                 rows = heads = None  # Released before the error, never cached.
                 self.shape_failures.add(path)
+                self.too_large.add(path)
                 raise InputError("This frozen diff changes too many lines to be checked.")
             if status or os.fstat(diagnostics.fileno()).st_size:
                 # A Git error, or a diff that outran the full shape limit, is not tried again: each later
@@ -641,6 +646,15 @@ def credit(progress, changed, rows, column):
     return sum(value is True for value in progress.values()) == len(changed)
 
 
+def served(nav, path, receipt):
+    """Keep the added head lines a page of a too-large diff delivered, at most 100 a page, so the
+    receipt cap bounds them."""
+    added = receipt.get("added")
+    if isinstance(added, list):
+        nav.served_heads.setdefault(path, array.array("I")).extend(
+            line for line in added[:100] if type(line) is int and 0 < line < 2 ** 32)
+
+
 def coverage(nav, receipts, seconds=SHAPE_SECONDS):
     """Replay a pass's diff receipts: the paths whose every changed row arrived whole, and the paths
     of which any non-empty row arrived. Patch shapes not already known are computed only within
@@ -655,6 +669,9 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
         column, rows = receipt["column"], [tuple(row) for row in receipt["rows"]]
         if any(nonempty for _, _, nonempty in rows):
             touched.add(path)
+        if path in nav.too_large:
+            served(nav, path, receipt)
+            continue
         remaining = deadline - time.monotonic()
         if path in complete or (path not in nav.shapes and remaining <= 0):
             continue
@@ -664,6 +681,8 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
             budget = SHAPE_SECONDS if remaining >= SHAPE_SECONDS - 1 else max(remaining, 0.001)
             changed = nav.patch_shape(path, seconds=budget)[0]
         except (ValueError, OSError, subprocess.SubprocessError):
+            if path in nav.too_large:
+                served(nav, path, receipt)
             continue
         if credit(progress.setdefault(path, {}), changed, rows, column):
             complete.add(path)
@@ -727,7 +746,11 @@ def serve(nav, requests, output, diff_log):
                     receipt = {"id": f"{os.getpid()}:{next(RECEIPTS)}", "path": page["path"],
                                "column": params["arguments"].get("column", 1),
                                "rows": [[row["line"], row["next_column"] - 1 if "next_column" in row else None,
-                                         bool(row["text"])] for row in page["rows"]]}
+                                         bool(row["text"])] for row in page["rows"]],
+                               # The head lines of the added rows this page delivered from their start.
+                               "added": [row["head_line"] for row in page["rows"] if "head_line" in row
+                                         and params["arguments"].get("column", 1) == 1
+                                         and row["text"].startswith("+")]}
                     with open(diff_log, "a", encoding="utf-8") as log:
                         log.write("\n" + json.dumps(receipt) + "\n")
         print(json.dumps(result, separators=(",", ":")), file=output, flush=True)
