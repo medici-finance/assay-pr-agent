@@ -923,7 +923,8 @@ class Context:
             if is_revert(subject, body):
                 continue
             for number, how in links(project, f"{first}\n\n{body}").items():
-                self.commit_links.setdefault(number, []).append((sha, subject, how))
+                # The paragraph already held, joined only when shown: no second copy of it lives for the run.
+                self.commit_links.setdefault(number, []).append((sha, first, how))
         self.titles = [("issue", n, row, tokens(row.get("title"))) for n, row in self.issues.items()]
         self.titles += [("change", n, row, tokens(row.get("title"))) for n, row in self.changes.items()]
         # Each title under each of its words, so an issue is scored only against titles that share a word with it.
@@ -1153,8 +1154,8 @@ def facts(ctx, target, with_identifiers=True):
     number, body = target["number"], target.get("body") or ""
     linked = linked_changes(ctx, number)
     named_by = ctx.commit_links.get(number, [])
-    commits = [{"sha": sha, "subject": clean(subject), "relation": how, "reverted": sha in ctx.git.reverted}
-               for sha, subject, how in named_by]
+    commits = [{"sha": sha, "subject": clean(joined(first)), "relation": how, "reverted": sha in ctx.git.reverted}
+               for sha, first, how in named_by]
     # The forge reads first: Git searches of a large tree can spend the run's budget, and a read past it ends the run.
     shown = mentions(ctx, target, notes)
     similar = candidates(ctx, target, notes)

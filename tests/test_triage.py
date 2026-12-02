@@ -1918,5 +1918,14 @@ class RevisionTwoTests(TriageCase):
         self.assertLess(peak, 80 << 20)
 
 
+    def test_a_commit_link_keeps_no_second_copy_of_a_subject(self):
+        commit(self.repo, "Fix widget\nacross two lines #5\n\nCloses #5")
+        ctx = triage.Context(self.project("github"), FakeForge([issue(5, "Widget")]))
+        (_, subject, _), = ctx.commit_links[5]
+        self.assertIs(subject, ctx.git.commits[0][1])
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertEqual(report["commits"][0]["subject"], "Fix widget across two lines #5")
+
+
 if __name__ == "__main__":
     unittest.main()
