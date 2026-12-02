@@ -97,7 +97,7 @@ func goModFile(file string) (module string, requires []string) {
 	if len(module) > maxModulePath {
 		module = ""
 	}
-	if anything || len(requires) > maxRequires {
+	if anything || len(requires) > maxRequires || old && len(requires) >= maxRequires {
 		requires = []string{"*"}
 	} else if old {
 		// What it lists, it requires: those it names stay named, and "*" adds the rest.
@@ -249,12 +249,15 @@ func moduleUnit(st Status, module string) string {
 
 // searchSet lists the indexed Go modules that may refer to a symbol of module: home first, then
 // the module itself and those whose go.mod requires it (named), then those whose metadata
-// cannot rule it out: a go.mod taken to require anything ("*"), or a module whose path is
-// unknown (its go.mod could not be read, or another module declares the same path). named is
+// cannot rule it out: a go.mod taken to require anything ("*") or whose requires are unknown,
+// or, for a symbol of the head's own modules (inRepo), a module whose path is unknown (its
+// go.mod could not be read, or another module declares the same path): it may be the symbol's
+// module. A module whose path is unknown but whose requires were read lists every dependency
+// it imports from, as any other module does. named is
 // false when no go.mod names the module (the standard library, or a dependency only modules of
 // the last kind may require): any module may then refer to it, and the caller lists those not
 // in ids as not searched.
-func searchSet(st Status, module, home string) (ids []string, named bool) {
+func searchSet(st Status, module, home string, inRepo bool) (ids []string, named bool) {
 	if home != "" {
 		ids = append(ids, home)
 	}
@@ -270,7 +273,7 @@ func searchSet(st Status, module, home string) (ids []string, named bool) {
 		}
 		if names {
 			ids = append(ids, run.Language)
-		} else if run.Module == "" || slices.Contains(run.Requires, "*") {
+		} else if slices.Contains(run.Requires, "*") || run.Module == "" && (inRepo || len(run.Requires) == 0) {
 			possible = append(possible, run.Language)
 		}
 	}
@@ -294,7 +297,7 @@ func homeGroup(st Status, p Position) string {
 		return id
 	}
 	// A module that requires it, else one whose metadata cannot rule it out.
-	if ids, _ := searchSet(st, module, ""); len(ids) > 0 && module != stdlibModule {
+	if ids, _ := searchSet(st, module, "", inRepository(st, p.Symbol)); len(ids) > 0 && module != stdlibModule {
 		return ids[0]
 	}
 	// No go.mod names the module (the standard library): any module may refer to it. The
@@ -371,7 +374,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		res, err := ask(ctx, home, kind, p, limit)
 		return res, home, nil, err
 	}
-	ids, named := searchSet(st, module, homeID)
+	ids, named := searchSet(st, module, homeID, inRepository(st, sym))
 	if module == stdlibModule {
 		ids, named = ids[:min(len(ids), 1)], false
 	}
@@ -460,6 +463,7 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		}
 	}
 	var rest []string
+	othersKnow := false
 	if !inRepository(st, sym) {
 		rest = candidates[1:]
 	} else if len(candidates) > 1 {
@@ -472,12 +476,11 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, left, nil
 		}
 		rest = left
-		if !known {
-			// Searched, and none of them knows the symbol: not left out, so not listed.
-			unsearched = slices.DeleteFunc(unsearched, func(id string) bool {
-				return slices.Contains(candidates, id) && !slices.Contains(left, id)
-			})
-		}
+		// Searched for a definition, none found: not left out, so not listed.
+		unsearched = slices.DeleteFunc(unsearched, func(id string) bool {
+			return slices.Contains(candidates, id) && !slices.Contains(left, id)
+		})
+		othersKnow = known && !home.known(key)
 	}
 	if home.known(key) && len(rest) == 0 {
 		// The home module knows the symbol, and every module that could define it was searched.
@@ -487,6 +490,11 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		if !slices.Contains(unsearched, id) {
 			unsearched = append(unsearched, id)
 		}
+	}
+	if othersKnow {
+		// Another module uses the symbol, and none searched defines it: where it is defined is
+		// unknown, as a module that uses a symbol it neither defines nor declares answers.
+		return Result{Status: StatusOK, Symbol: sym}, home, unsearched, nil
 	}
 	res, err := ask(ctx, home, "definition", p, limit)
 	return res, home, unsearched, err
@@ -502,8 +510,8 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 // loaded, at its index size times residentPerIndexByte (another module's heap-per-byte says
 // little: a small module's is mostly fixed overhead), so a search that loads it may overshoot
 // once, and later ones use what it measured. A module that would not fit is skipped and named
-// as not searched; the search goes on to the next, so a module already loaded, or a smaller
-// one, after it is still searched.
+// as not searched, as is every later one not loaded already; a module already loaded after it
+// is still searched.
 // A search takes at most half the cache, so it does not evict what the head's other queries
 // (its other modules, its other languages) keep loaded. It loads at most half the cache's
 // entries too (queryEntries): the default (128) leaves 64, the Go modules a head may have,
@@ -513,10 +521,14 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 	defs bool, limit int) (locs []Location, truncated, known bool, unsearched []string, err error) {
 	var used int64
 	loads := 1 // the home module
+	cut := false
 	for _, id := range ids {
 		h := home
 		if id != homeID && !a.isLoaded(dir, st, id) {
-			if loads >= a.queryEntries() || !a.fits(dir, st, id, used) {
+			if cut || loads >= a.queryEntries() || !a.fits(dir, st, id, used) {
+				// After one is cut, no other is loaded: a later load could evict a module
+				// further on that is loaded now, and each retry would load the other back.
+				cut = true
 				unsearched = append(unsearched, id)
 				continue
 			}

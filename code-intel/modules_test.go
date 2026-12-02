@@ -317,6 +317,17 @@ func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 			t.Errorf("%q: %q %v, want %s", version, m, r, want)
 		}
 	}
+	// What an old go.mod lists, plus "*", stays within the bound on what one go.mod records.
+	var full strings.Builder
+	full.WriteString("module m\nrequire (\n")
+	for i := 0; i < maxRequires; i++ {
+		fmt.Fprintf(&full, "\texample.com/r%d v1\n", i)
+	}
+	full.WriteString(")\n")
+	os.WriteFile(f, []byte(full.String()), 0o640)
+	if _, r := goModFile(f); strings.Join(r, ",") != "*" {
+		t.Errorf("%d requires and no go directive: %d recorded", maxRequires, len(r))
+	}
 	// A go directive after a require that does not decode does not make the requires complete.
 	os.WriteFile(f, []byte("module m\nrequire \"example.com/\\q\" v0\ngo 1.22\n"), 0o640)
 	if _, r := goModFile(f); strings.Join(r, ",") != "*" {
@@ -778,6 +789,13 @@ func TestASearchGoesOnPastAModuleThatDoesNotFit(t *testing.T) {
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,c/c.go:2" ||
 		jsonString(out["incomplete"]) != `["go:b"]` {
 		t.Fatalf("%v", out)
+	} // c not loaded: after b is cut, nothing more is loaded, though c would fit.
+	api.mu.Lock()
+	api.drop(groupKey(store.HeadDir(repoName, sha1), st, "go:c"))
+	api.mu.Unlock()
+	out = query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b","go:c"]` {
+		t.Fatalf("%v", out)
 	}
 }
 
@@ -834,5 +852,45 @@ func TestAModuleSearchedForADefinitionIsNotListed(t *testing.T) {
 	}
 	if got := groups(); strings.Join(got, " ") != "go:b go:a" {
 		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestAModuleWhosePathIsUnknownIsSearchedForWhatItMayRequire(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a's path is unknown, but its go.mod (1.17 or later) was read: it does not require yaml,
+	// so it cannot refer to it. b, which requires it, is searched alone.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Module, st.Indexers[1].Requires = "", []string{"example.com/q"}
+	store.WriteStatus(st)
+	out := query(t, api, "references", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	if out["status"] != StatusNotFound || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestADefinitionOnlyAnotherModuleUsesIsOKWithNoResults(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	// a, which defines F, failed; c (path unknown) calls F; d requires a and does not mention F.
+	addModuleC(t, store, "")
+	dir := store.HeadDir(repoName, sha1)
+	idx := encodeIndex("file:///src/d", fixtureDoc{"d.go", []fixtureOcc{{rng: []int32{0, 1, 2}, symbol: symB, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-d.scip"), idx, 0o640)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].State = "failed"
+	st.Indexers[2].Requires = nil
+	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:d", State: "ok", File: "go-d.scip", Prefix: "d",
+		Bytes: int64(len(idx)), Occurrences: 1, Module: "example.com/d", Requires: []string{"example.com/a"}})
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+symA+`"`)
+	// Only a, which failed, is listed (as every answer lists a failed unit); c was searched.
+	if out["status"] != StatusOK || out["results"] != nil || jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("%v", out)
 	}
 }

@@ -326,8 +326,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   anything; a `go.mod` whose `go` directive is missing or before 1.17, which need not list
   every module it imports from, is taken to require what it lists and anything else; a module path over 512 bytes, one that does not
   decode, or one two modules declare, is treated as unknown, so the module may define
-  anything). A module taken to require anything, or whose path is unknown, is searched too,
-  after those that name the module. References to a dependency no `go.mod` names (one that
+  anything). A module taken to require anything is searched too, after those that name the
+  module, and so is one whose path is unknown when the symbol is of the head's own modules
+  (scip-go gives them the commit as their version) or its requires could not be read. References to a dependency no `go.mod` names (one that
   only such modules may require) search the asking module and those, and list the other
   modules in `incomplete`. References to the standard library search the asking module only,
   and list the others: any module may use it, so it would load them all;
@@ -344,9 +345,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
   A module already loaded is always searched, as using it loads and evicts nothing; its heap
   and its entry still count toward what a later load must fit beside.
-  A module that would not fit is skipped and listed in `incomplete` (otherwise each retry
-  would evict what the last one loaded, and time out); the search goes on to the next, so a
-  module loaded already, or a smaller one, after it is still searched;
+  The first module that would not fit, and every later one not loaded already, is listed in
+  `incomplete` (otherwise each retry would evict what the last one loaded, and time out); a
+  module loaded already after it is still searched;
 - a query by symbol starts from the module that defines it, or else one whose `go.mod` names it,
   or else one whose metadata cannot rule it out, or else (the standard library) the first
   module. `references` searches the others that may refer to it too. A `definition` lists
