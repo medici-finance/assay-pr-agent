@@ -494,7 +494,10 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 			*took = true // one per request
 		}
 	}
-	if s := state(); s != reclaimInside || f.fetchesRunning() == 0 {
+	// The count is read on both sides of the reading: a fetch that ends during it may have
+	// cleared the pack the reading holds.
+	before := f.fetchesRunning()
+	if s := state(); s != reclaimInside || before+f.fetchesRunning() == 0 {
 		return s
 	}
 	return reclaimUnsure

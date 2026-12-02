@@ -1004,6 +1004,29 @@ func TestAFailedFetchOnAnUnreadableVolumeIsNotCharged(t *testing.T) {
 	}
 }
 
+// A fetch that ends while reclaim reads the free space is still seen: the reading may hold its
+// partial pack, so the answer is unsure, not inside.
+func TestAFetchEndingAsTheVolumeIsReadIsSeen(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	f.minFree = 1 << 20
+	f.fetching = 1 // another repository's failed fetch, its pack still on the volume
+	var calls atomic.Int32
+	f.free = func(string) (uint64, error) {
+		if calls.Add(1) == 2 { // the last reading: the other fetch clears its pack and ends
+			f.mu.Lock()
+			f.fetching--
+			f.mu.Unlock()
+		}
+		return 0, nil
+	}
+	took := false
+	if r := f.reclaim(ClonePath(f.root, repo, false), &took); r != reclaimUnsure {
+		t.Fatalf("reclaim answered %v from a reading a fetch ended during", r)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
