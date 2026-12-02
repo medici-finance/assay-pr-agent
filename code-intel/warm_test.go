@@ -508,3 +508,17 @@ func TestTheWorkerRecordsTheTip(t *testing.T) {
 		t.Fatalf("a newer request for an indexed head did not move the tip: %v", tip)
 	}
 }
+
+// Sequence numbers come from the clock, but never fall below the recorded tip's: a clock set back,
+// or an API restarted on a node behind, does not leave every new warm request ignored.
+func TestATipSequenceStaysAboveTheRecordedOne(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ahead := time.Now().Add(time.Hour).UnixNano()
+	if err := store.RecordTip(repoName, sha1, ahead); err != nil {
+		t.Fatal(err)
+	}
+	call(t, api.Handler(), "POST", "/v1/index", "good", warmBody(sha2))
+	if r, ok := queued(t, store, sha2); !ok || r.Tip <= ahead {
+		t.Fatalf("%+v %v", r, ok)
+	}
+}

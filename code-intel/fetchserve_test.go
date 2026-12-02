@@ -238,7 +238,8 @@ func TestFillingTheVolumeMidFetchIsAFullVolume(t *testing.T) {
 	}
 }
 
-// A fetch the watcher killed is a full volume even when removing its partial pack made room again.
+// A fetch the watcher killed is a full volume, and drops its clone, even when removing its partial
+// pack made room again: the next one would cross the reserve the same way.
 func TestAFetchKilledForTheReserveIsAFullVolume(t *testing.T) {
 	hold := make(chan struct{})
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { <-hold }))
@@ -258,8 +259,35 @@ func TestAFetchKilledForTheReserveIsAFullVolume(t *testing.T) {
 		errors.Is(err, errForgeUnavailable) {
 		t.Fatalf("%v", err)
 	}
-	if _, err := os.Stat(ClonePath(f.root, repo, false)); err != nil {
-		t.Fatalf("a volume with room again dropped the clone: %v", err)
+	if _, err := os.Stat(ClonePath(f.root, repo, false)); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone was kept: %v", err)
+	}
+}
+
+// A volume already inside its reserve when a fetch is needed drops that repository's clone, so it
+// does not stay there for good; one whose free space cannot be read drops nothing.
+func TestAVolumeInsideTheReserveDropsTheClone(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatal(err)
+	}
+	dir := ClonePath(f.root, repo, false)
+	f.minFree = 1 << 20
+	f.free = func(string) (uint64, error) { return 0, errors.New("statfs") }
+	if err := f.Ensure(context.Background(), repo, prSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("an unreadable volume dropped the clone: %v", err)
+	}
+	f.free = func(string) (uint64, error) { return 0, nil }
+	if err := f.Ensure(context.Background(), repo, prSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone was kept: %v", err)
 	}
 }
 

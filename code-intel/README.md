@@ -126,10 +126,11 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   per fetch, and as long again to stream the snapshot; a transfer that stays under 1 byte/s for
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
-  leave less than 1 GiB free on the clones volume. However a fetch ends, if it left the volume
-  inside that reserve, that repository's clone is removed whole (removing needs no free space)
-  and the head is answered as a full volume, uncharged; the next request clones again. So no
-  one fetch leaves every other refused. A peer that stops sending its request, or stops
+  leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
+  reserve, is killed for eating into it, or leaves it there, that repository's clone is removed
+  whole (removing needs no free space) and the head is answered as a full volume, uncharged; the
+  next request clones again. So the volume does not stay full: the cost, once it is near the
+  reserve, is a repository cloned again from scratch. A peer that stops sending its request, or stops
   reading the snapshot, loses its connection after 30 s, and the service serves at most four
   requests at once. The locks and partial packs a killed fetch
   leaves are removed before the next fetch of that repository, and in every clone when the
@@ -351,7 +352,9 @@ and no code-intel pod mounts a volume of the reviewer's. The steps are in
 [k8s/README.md](../k8s/README.md#code-intel-service-spike): replace each `"checkout"` in
 `repos.json` with the repository's `"remote"`, create the `code-intel-fetch-auth` Secret, and
 apply `k8s/code-intel` again. Indexes are kept: an index is stored by commit, not by where the
-commit was read. The first request for each repository clones it; later ones fetch only the
+commit was read. Until a warm request's head is indexed, though, no default-branch head is a
+tip, so with eviction on, the default-branch index lasts only by age and use; trigger a sync
+after upgrading to record one. The first request for each repository clones it; later ones fetch only the
 commit asked for.
 
 ## Warming indexes

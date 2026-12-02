@@ -137,18 +137,28 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error)
 	// would refuse every later fetch, its partial pack takes space. This repository's lock is
 	// held, so no other git process is writing into the clone.
 	clearLeftovers(dir)
-	if free, err := f.free(f.root); err != nil || free < f.minFree {
-		return errVolumeFull
+	// A fetch that finds the clones volume inside its reserve, is killed for eating into it, or
+	// leaves it there, gets the room back the one way that needs no free blocks: this
+	// repository's clone goes whole, the head is answered as a full volume, uncharged, and the
+	// next request clones again. So the volume never stays inside the reserve for good.
+	free, ferr := f.free(f.root)
+	if ferr != nil {
+		return errVolumeFull // cannot tell: fetch nothing, remove nothing
 	}
-	// However the fetch ends, a clones volume it left inside the reserve gets that room back the
-	// one way that needs no free blocks: this repository's clone goes whole, and the next request
-	// clones it again. Every other repository keeps fetching.
+	inReserve := free < f.minFree
 	defer func() {
-		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
+		if !inReserve {
+			free, ferr := f.free(f.root)
+			inReserve = ferr == nil && free < f.minFree
+		}
+		if inReserve {
 			f.dropClone(dir)
-			err = fmt.Errorf("%w: the fetch left less than the reserve free; the clone was removed", errVolumeFull)
+			err = fmt.Errorf("%w: the clones volume is inside its reserve; this repository's clone was removed", errVolumeFull)
 		}
 	}()
+	if inReserve {
+		return errVolumeFull
+	}
 	// Watch the volume while the fetch runs: one that eats into the reserve is killed.
 	fctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
@@ -167,7 +177,7 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error)
 	}()
 	err = f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...)
 	// Read as git returns, before the watcher can fire during the checks below.
-	killedFull := errors.Is(context.Cause(fctx), errVolumeFull)
+	inReserve = errors.Is(context.Cause(fctx), errVolumeFull)
 	stop(nil)
 	if err != nil {
 		clearLeftovers(dir)
@@ -179,10 +189,6 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) (err error)
 		ccancel()
 		if present {
 			return nil
-		}
-		if killedFull {
-			// Its partial pack is gone with the leftovers, so the volume may have room again.
-			return fmt.Errorf("%w: the fetch would have filled it", errVolumeFull)
 		}
 		if errors.Is(err, errNoSuchCommit) {
 			return err

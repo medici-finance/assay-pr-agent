@@ -283,7 +283,8 @@ kubectl -n pr-agent rollout status deploy/code-intel
   3. Apply `k8s/code-intel` again. It adds the `code-intel-fetch` ServiceAccount, Deployment
      and Service (`fetch.yaml`), the `code-intel-clones` volume (`storage.yaml`) and the
      `code-intel-fetch` NetworkPolicy, and puts the `code-intel` pod's egress back to the API
-     server plus the fetch service. Indexes are kept. If the `code-intel` pod started before the
+     server plus the fetch service. Indexes are kept; the default-branch one is a tip for
+     eviction again once a sync after the upgrade has warmed it. If the `code-intel` pod started before the
      `code-intel-fetch` Service existed, its worker exits asking for a restart:
      `kubectl -n pr-agent rollout restart deploy/code-intel`. The same restart is needed after the
      `code-intel-fetch` Service is deleted and created again: the worker keeps the address it

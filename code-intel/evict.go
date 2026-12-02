@@ -107,6 +107,15 @@ func readTip(path string) (string, int64, error) {
 	return sha, seq, nil
 }
 
+// TipSeq is the sequence number of repo's recorded tip, 0 for none or one that cannot be read.
+func (s *Store) TipSeq(repo string) int64 {
+	_, seq, err := readTip(filepath.Join(s.tipsDir(), repoID(repo)))
+	if err != nil {
+		return 0
+	}
+	return seq
+}
+
 // recordedTip is the head RecordTip last recorded for a repository's index directory, as a ref
 // tip set: none recorded is an empty set (nothing warmed yet), and one that cannot be read keeps
 // every head of the repository, as unreadable refs do.

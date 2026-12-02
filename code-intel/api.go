@@ -252,7 +252,8 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 	// that finds it indexed.
 	var tip int64
 	if warm {
-		a.tipSeq = max(time.Now().UnixNano(), a.tipSeq+1)
+		// From the clock, and above the last one and the recorded tip's, whatever the clock did.
+		a.tipSeq = max(time.Now().UnixNano(), a.tipSeq+1, a.store.TipSeq(repo)+1)
 		tip = a.tipSeq
 		if st.State == StateReady {
 			if err := a.store.EnqueueTip(repo, sha, tip, a.cfg.MaxQueue, len(a.repos), time.Now()); err != nil {
