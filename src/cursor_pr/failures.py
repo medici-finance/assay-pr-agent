@@ -51,7 +51,7 @@ PLAIN = {
     PROVIDER_TIMEOUT: "The model provider did not answer within the time limit.",
     MONTHLY_ALLOWANCE: "This deployment's monthly model allowance is used up.",
     REPOSITORY_UNAVAILABLE: "Assay PR Agent could not fetch the repository's code.",
-    PERSONAL_DATA: "Its answer quoted text shaped like personal data, such as an e-mail address or a telephone "
+    PERSONAL_DATA: "The review held text shaped like personal data, such as an e-mail address or a telephone "
                    "number, which Assay PR Agent does not publish.",
     INTERNAL: None,
 }

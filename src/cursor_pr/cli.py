@@ -1375,8 +1375,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                         if "verification_summary" in issue]
         top.append(f"{len(left_out)} finding{'s' if len(left_out) > 1 else ''} left out: "
                    f"{'they' if len(left_out) > 1 else 'it'} could not be cleared for publication.")
-        if recovery is not None and recovery[0] is not None and recovery[0].is_symlink():
+        if recovery is not None and recovery[0] is not None and recovery[0].is_symlink() and not recovery[0].exists():
             # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
+            # A link to a marker that exists records a summary that was posted: it is kept.
             recovery[0].unlink(missing_ok=True)
         recorded, text, options, mine = post_summary()
     record = follow_up_record(project, int(number), head, state, text, options) if past_cap else None
@@ -1443,6 +1444,9 @@ def screen_past_cap(project, number, head, report, withheld=()):
     return screen_rows(project, number, head, pending, refuse)
 
 
+REFUSED_BY_HELPER = "the forge helper refused it"
+
+
 def screen_rows(project, number, head, pending, refuse):
     """Ask the forge helper about the (finding, row) pairs of `pending`, and call `refuse(group, why)` with those
     it refuses or could not be asked about. Returns how many asks were made."""
@@ -1465,7 +1469,7 @@ def screen_rows(project, number, head, pending, refuse):
         except Exception:  # noqa: BLE001  A refusal, or an error the helper reported: the rows must not go out.
             pass
         if len(group) == 1:
-            refuse(group, "the forge helper refused it")
+            refuse(group, REFUSED_BY_HELPER)
             return
         half = len(group) // 2
         screen(group[:half])
@@ -1485,24 +1489,27 @@ def screen_rows(project, number, head, pending, refuse):
     return state["asks"]
 
 
-# How the forge helper refuses a comment body for its content (Assay's checkComment), naming only a rule and line.
-CONTENT_REFUSAL = re.compile(r"\bcomment body refused by [a-z][a-z0-9.-]* at line \d+\b")
-
-
 def refused_within_cap(err, project, number, head, capped, withheld):
-    """The findings within the cap whose rows the forge helper refuses, after it refused a summary for its content.
-    Empty when the refusal was not about content or no finding explains it: the summary then cannot be posted."""
-    if project is None or not isinstance(err, ForgeCommentError) or not CONTENT_REFUSAL.search(str(err)):
+    """The findings within the cap whose rows the forge helper refuses, after it refused a summary for its
+    personal-data scan. Empty when the refusal was another, when no finding explains it, or when any row could not
+    be asked about: a finding the helper never refused is not left out, and the summary then cannot be posted."""
+    if (project is None or not isinstance(err, ForgeCommentError)
+            or not failures.PERSONAL_DATA_REFUSAL.search(str(err))):
         return []
-    refused = []
+    refused, unasked = [], []
 
     def refuse(group, why):
-        refused.extend(issue for issue, _ in group)
-        print(f"cursor-review: {len(group)} finding{'s' if len(group) > 1 else ''} left out of the summary: {why}",
-              file=sys.stderr)
+        (refused if why == REFUSED_BY_HELPER else unasked).extend(issue for issue, _ in group)
 
     screen_rows(project, number, head, [(issue, comment_text([finding_line(issue, withheld=withheld)]).removesuffix("\n"))
                                         for issue in capped], refuse)
+    if unasked:
+        print(f"cursor-review: the summary was refused and {len(unasked)} of its findings could not be screened",
+              file=sys.stderr)
+        return []
+    if refused:
+        print(f"cursor-review: {len(refused)} finding{'s' if len(refused) > 1 else ''} left out of the summary: "
+              f"{REFUSED_BY_HELPER}", file=sys.stderr)
     return refused
 
 

@@ -1,6 +1,7 @@
 """A finding that quotes text shaped like personal data still publishes: the span is redacted, a finding the
 forge helper refuses anyway is left out and counted, and a refusal that stops the summary is named."""
 import os
+import subprocess
 from pathlib import Path
 import tempfile
 import unittest
@@ -123,6 +124,39 @@ class FallbackTests(unittest.TestCase):
             with self.assertRaises(ForgeCommentError) as caught:
                 cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
         self.assertEqual(failures.classify(caught.exception)[0], failures.PERSONAL_DATA)
+
+    def test_findings_the_helper_could_not_be_asked_about_are_never_left_out(self):
+        # Only a refusal leaves a finding out: a slow helper fails the publication instead of emptying the summary.
+        value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication":
+                raise subprocess.TimeoutExpired(["pr-agent-forge", verb], 15)
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL)
+            sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(sent, [])
+
+    def test_a_refusal_for_another_rule_leaves_no_finding_out(self):
+        value = report(finding(1), finding(2, "It names HELPER-ONLY."))
+        sent, asked = [], []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication":
+                asked.append(publication["Body"])
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("pii.email", "secret.github-token"))
+            sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual((sent, asked), ([], []))
 
     def test_a_failure_that_is_no_refusal_is_not_retried(self):
         value = report(finding(1))
