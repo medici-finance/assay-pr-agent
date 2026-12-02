@@ -763,7 +763,9 @@ class TrustedScriptTests(unittest.TestCase):
         # Off the list too: named as a loop account, its issue needs a person's admission all the same.
         with patch.dict(os.environ, {"REVIEW_LOOP_ACCOUNTS": "loop:300@github.com"}):
             self.answers["comments"] = []
-            self.assertEqual(self.item()[0], 1)
+            code, output = self.item()
+            self.assertEqual(code, 1, output)
+            self.assertIn("opened by a loop account", output)  # refused as a loop's, not merely as untrusted
             self.answers["comments"] = [self.comment(self.LATE, account=100)]
             self.assertEqual(self.item()[0], 0)
 
