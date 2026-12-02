@@ -331,6 +331,21 @@ func (s *Store) entries() []queueEntry {
 	return out
 }
 
+// Restore puts back the entry of a yielded warm run that a review took the place of meanwhile,
+// so the head runs after the reviews. A newer warm entry for the repository supersedes it.
+func (s *Store) Restore(req Request, path string) {
+	if _, err := os.Stat(path); err == nil {
+		return
+	}
+	for _, e := range s.entries() {
+		if e.req.Warm && e.req.Repo == req.Repo {
+			return
+		}
+	}
+	b, _ := json.Marshal(req)
+	writeAtomic(path, b)
+}
+
 // ReviewWaiting reports a review-time request waiting in this toolset's queue besides the entry
 // at own (the run asking), and whether own itself has become a review-time request.
 func (s *Store) ReviewWaiting(own string) (other, promoted bool) {

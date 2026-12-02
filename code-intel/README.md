@@ -206,8 +206,8 @@ unreachable request is logged and dropped, never retried on the spot.
   phase of a request, so a slow or absent service never holds the sync loop. A head the service
   accepted is not asked for again; one it refused, or that could not be asked, is asked for again
   on the next sync. At most 16 heads wait to be asked for; more are dropped until the next sync.
-- **Nightly**: the `code-intel-warm` CronJob (`k8s/code-intel/warm.yaml`, after the
-  repository-index CronJob) runs `cursor-review-code-intel-warm`, which asks once for each managed
+- **Nightly**: the `code-intel-warm` CronJob (`k8s/code-intel/warm.yaml`, applied on its own,
+  not by the Kustomization; after the repository-index CronJob) runs `cursor-review-code-intel-warm`, which asks once for each managed
   project's synced head. It catches what the sync missed: a full warm queue, a restart, a new
   indexer image (whose toolset has no index for the head yet).
 

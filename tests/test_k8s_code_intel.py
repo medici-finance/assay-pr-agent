@@ -18,7 +18,7 @@ NPM = ROOT / "code-intel" / "indexers" / "package.json"
 GROUP = "code-intel.assay.medici-finance.dev"
 AUDIENCE = "code-intel.assay.medici-finance.dev"
 # Not applied with the rest: the patch that lets the reviewer call the service.
-OPTIONAL = {"reviewer-client.yaml"}
+OPTIONAL = {"reviewer-client.yaml", "warm.yaml"}
 
 
 def documents(names=None):
@@ -138,7 +138,7 @@ class CodeIntelManifestTests(unittest.TestCase):
                                              "ports": [{"protocol": "TCP", "port": 8080}]}])
 
     def test_the_nightly_warming_run_is_restricted(self):
-        job = self.by[("CronJob", "code-intel-warm")]["spec"]
+        job = next(documents({"warm.yaml"}))["spec"]
         self.assertEqual(job["concurrencyPolicy"], "Forbid")
         template = job["jobTemplate"]["spec"]["template"]
         # Its own label: the reviewer's Service and policies, which select pr-agent, never reach it.

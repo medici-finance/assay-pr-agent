@@ -294,3 +294,21 @@ func TestTheWorkerDropsAWarmHeadWhenTheVolumeIsLow(t *testing.T) {
 		t.Fatalf("a warm head ran on a low volume: %+v", st)
 	}
 }
+
+// A yielded warm run whose entry a review took the place of is queued again behind the reviews,
+// unless a newer warm head of the repository supersedes it.
+func TestAYieldedRunWhoseEntryWasDisplacedRunsLater(t *testing.T) {
+	store := testStore(t)
+	req := Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}
+	path := store.queuePath(repoName, sha1)
+	store.Restore(req, path)
+	if e := store.entries(); len(e) != 1 || !e[0].req.Warm || e[0].req.SHA != sha1 {
+		t.Fatalf("%+v", e)
+	}
+	os.Remove(path)
+	store.EnqueueWarm(repoName, strings.Repeat("b", 40), 8, 1, time.Now())
+	store.Restore(req, path)
+	if e := store.entries(); len(e) != 1 || e[0].req.SHA == sha1 {
+		t.Fatalf("a superseded head came back: %+v", e)
+	}
+}

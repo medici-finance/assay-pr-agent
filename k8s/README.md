@@ -235,7 +235,8 @@ kubectl -n pr-agent rollout status deploy/code-intel
   `reviewer-client.yaml`, not applied by the Kustomization, is the patch that runs the
   reviewer pod as `pr-agent` and mounts such a token into the `reviewer` and `sync` containers;
   the `sync` container then asks for each head it syncs to be indexed ahead of review.
-- **Warming.** The `code-intel-warm` CronJob (`warm.yaml`) asks nightly, as `pr-agent`, for
+- **Warming.** The `code-intel-warm` CronJob (`warm.yaml`, applied on its own, not by the
+  Kustomization) asks nightly, as `pr-agent`, for
   each managed project's synced head to be indexed ahead of review. Warm requests wait behind
   review-time ones and hold at most half the queue ([details](../code-intel/README.md#warming-indexes)).
 - **Network.** Ingress only from the `pr-agent` pods and the `code-intel-warm` run, on 8080. Egress only to the API server,

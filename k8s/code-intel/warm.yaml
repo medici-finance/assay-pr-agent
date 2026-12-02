@@ -1,4 +1,5 @@
-# Nightly warming: asks code-intel to index each managed project's synced default-branch head, so
+# Not applied by kustomization.yaml: apply it on its own (kubectl apply -n pr-agent -f) to turn
+# nightly warming on. Nightly warming: asks code-intel to index each managed project's synced default-branch head, so
 # the head is usually indexed before /review. A warm request waits behind every review-time
 # request, holds at most half the queue and never retries a failed head (code-intel/README.md,
 # "Warming indexes"). The sync container warms each head as it syncs it once reviewer-client.yaml
