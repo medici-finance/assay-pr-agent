@@ -38,6 +38,7 @@ COMMIT_BODY = 64 << 10
 # The end of a long commit body is kept too, since merge trailers and closing lines come last.
 COMMIT_TAIL = 4 << 10
 MAX_TOUCHED = 500000
+MAX_REVERTED_MERGES = 20
 MAX_MENTIONS = 40
 MAX_CITED = 20
 MAX_NAMES = 40
@@ -172,10 +173,12 @@ class Git:
     def load(self, project):
         self.head = self.run("rev-parse", "--verify", "HEAD^{commit}")[1].decode().strip()
         # A managed checkout is detached at the default branch: origin/HEAD then names it, when Git has recorded it.
-        code, name = self.run("symbolic-ref", "--quiet", "--short", "HEAD", ok=(0, 1, 128))
+        # Full ref names, so a tag that shares the branch's name cannot turn "main" into "heads/main".
+        code, name = self.run("symbolic-ref", "--quiet", "HEAD", ok=(0, 1, 128))
+        name = name.strip().removeprefix(b"refs/heads/")
         if code:
-            code, name = self.run("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
-            name = name.removeprefix(b"origin/")
+            code, name = self.run("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
+            name = name.strip().removeprefix(b"refs/remotes/origin/")
         self.branch = clean(name.decode("utf-8", "replace").strip(), 200) if code == 0 else None
         self.branch_inferred = False
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
@@ -199,7 +202,7 @@ class Git:
             name = name.strip("\n")
             if not name or name in self.touched:
                 continue
-            if len(self.touched) >= MAX_TOUCHED:
+            if len(self.touched) + len(self.touched_dirs) >= MAX_TOUCHED:
                 self.history_capped = True
                 break
             self.touched.add(name)
@@ -224,6 +227,16 @@ class Git:
                     merged[int(number)] = sha
         self.merges = {**squashed, **merged}
 
+    def revert_merges(self):
+        """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound."""
+        for sha in sorted(self.reverted)[:MAX_REVERTED_MERGES]:
+            try:
+                code, out = self.run("rev-list", "--max-count=1000", f"{sha}^2", f"^{sha}^1", "--", ok=(0, 128))
+            except TriageError:
+                continue
+            if code == 0:
+                self.reverted.update(out.decode().split())
+
     def resolve(self, prefix):
         def lookup():
             code, out = self.run("rev-parse", "--verify", "--quiet", "--end-of-options", prefix + "^{commit}",
@@ -240,7 +253,8 @@ class Git:
     def exists(self, paths):
         """Whether each path is an entry of the default branch's tree. Trees only: no blob is read."""
         names = [path.rstrip("/") for path in paths]
-        listed = self.run("ls-tree", "-z", "--name-only", self.head, "--", *names)[1]
+        # -t lists the trees it walks through too, so a directory named beside a file inside it is still seen.
+        listed = self.run("ls-tree", "-t", "-z", "--name-only", self.head, "--", *names)[1]
         found = set(listed.decode("utf-8", "replace").split("\0"))
         return [name in found for name in names]
 
@@ -305,6 +319,11 @@ def links(project, text):
     return out
 
 
+def is_revert(title, body):
+    """Whether a change or commit undoes another, as Git's and the forges' revert texts say."""
+    return bool(re.match(r'Revert "', title or "") or re.search(r"This reverts (?:commit|merge request)", body or ""))
+
+
 def tokens(title):
     return frozenset(word for word in re.findall(r"[a-z0-9]+", (title or "").lower())
                      if len(word) >= 3 and word not in STOP)
@@ -316,6 +335,7 @@ class Context:
     def __init__(self, project, forge, deadline=None):
         self.project, self.forge, self.deadline = project, forge, deadline
         self.reads = 0
+        self.short = False  # Whether a read was ever refused for the budget.
         self.known = {}
         self.notes = []
         self.git = Git(project.checkout, deadline)
@@ -336,7 +356,6 @@ class Context:
             bases = Counter(row.get("base") for row in self.changes.values() if state_of(row) == "merged" and row.get("base"))
             if bases:
                 self.git.branch, self.git.branch_inferred = clean(bases.most_common(1)[0][0], 200), True
-                self.notes.append("the default branch is taken as the most common target of merged changes")
         if self.git.shallow:
             self.notes.append("local history is shallow: commit facts may be missing")
         if self.git.scan_capped:
@@ -350,12 +369,23 @@ class Context:
             if index % 500 == 0:
                 remaining(deadline, 1)
             if state_of(change) == "merged":
-                self.reverted_changes.update(int(n) for n in re.findall(reverts, change.get("body") or ""))
+                undone = re.findall(reverts, change.get("body") or "")
+                self.reverted_changes.update(int(n) for n in undone)
+                if undone or is_revert(change.get("title"), change.get("body")):
+                    continue  # A revert quotes the title it undoes: its keywords deliver nothing.
                 for number, how in links(project, f"{change.get('title', '')}\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
+        if project.provider == "gitlab":
+            # GitLab's Revert button can commit straight to the default branch.
+            for _, _, body in self.git.commits:
+                self.reverted_changes.update(int(n) for n in re.findall(reverts, body))
+        self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
+        self.git.revert_merges()
         for index, (sha, subject, body) in enumerate(self.git.commits):
             if index % 500 == 0:
                 remaining(deadline, 1)
+            if is_revert(subject, body):
+                continue
             for number, how in links(project, f"{subject}\n{body}").items():
                 self.commit_links.setdefault(number, []).append((sha, subject, how))
         self.titles = [("issue", n, row, tokens(row.get("title"))) for n, row in self.issues.items()]
@@ -365,6 +395,7 @@ class Context:
         """Read issues not yet read, within the budget. Returns how many were left unread."""
         wanted = [n for n in dict.fromkeys(numbers) if n not in self.known]
         allowed = wanted[:max(0, MAX_ISSUE_READS - self.reads)]
+        self.short = self.short or len(allowed) < len(wanted)
         for start in range(0, len(allowed), READ_BATCH):
             batch = allowed[start:start + READ_BATCH]
             self.reads += len(batch)
@@ -381,7 +412,7 @@ class Context:
 
     def budget_note(self):
         """One note for the run, about the budget alone, so it tells nothing about any one issue."""
-        if self.project.provider == "gitlab" and self.reads >= MAX_ISSUE_READS:
+        if self.project.provider == "gitlab" and self.short:
             return ["the issue read budget is spent: some references and closest titles are not shown"]
         return []
 
@@ -463,7 +494,7 @@ def cited_commits(ctx, body, notes):
     return rows
 
 
-def named(body, notes):
+def named(body, notes, with_identifiers=True):
     paths, identifiers = [], []
     spans = (re.sub(r"(?::[0-9]+(?:-[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)$", "", match.strip().removeprefix("./"))
              for match in SPAN.findall(body or ""))
@@ -474,7 +505,8 @@ def named(body, notes):
             paths.append(span)
         elif FILE_SUFFIX.search(span):
             continue  # A bare file name may live in any directory: it is not checked at the root.
-        elif IDENTIFIER.fullmatch(span) and len(span) >= 3 and not re.fullmatch(r"[0-9a-f]{7,40}", span):
+        elif (with_identifiers and IDENTIFIER.fullmatch(span) and len(span) >= 3
+              and not re.fullmatch(r"[0-9a-f]{7,40}", span)):
             identifiers.append(span)
     if len(paths) + len(identifiers) > MAX_NAMES:
         notes.append(f"only the first {MAX_NAMES} named paths and identifiers were checked")
@@ -484,9 +516,7 @@ def named(body, notes):
 
 
 def check_names(ctx, body, notes, with_identifiers=True):
-    paths, identifiers = named(body, notes)
-    if not with_identifiers:
-        identifiers = []
+    paths, identifiers = named(body, notes, with_identifiers)
     path_rows = []
     try:
         existing = ctx.git.exists(paths) if paths else []
@@ -586,7 +616,7 @@ def report_issue(project, number, forge, deadline=None):
         raise TriageError(f"#{number} cannot be reported as an issue of {project.slug}")
     report = facts(ctx, target)
     report["incomplete"] = ctx.notes + report["incomplete"] + ctx.budget_note()
-    report["head"], report["branch"] = ctx.git.head, ctx.git.branch
+    report["head"], report["branch"], report["branch_inferred"] = ctx.git.head, ctx.git.branch, ctx.git.branch_inferred
     return report
 
 
@@ -636,7 +666,8 @@ def sweep(project, forge, deadline=None):
             notes.append(f"#{target['number']} could not be reported: {clean(exc, 200)}")
     notes += ctx.budget_note()
     complete = not notes and not any(row["incomplete"] for row in rows)
-    return {"project": project.slug, "head": ctx.git.head, "branch": ctx.git.branch, "open_issues": len(targets),
+    return {"project": project.slug, "head": ctx.git.head, "branch": ctx.git.branch,
+            "branch_inferred": ctx.git.branch_inferred, "open_issues": len(targets),
             "reported": len(rows), "skipped_confidential": skipped, "unread": unread + failed, "complete": complete,
             "incomplete": notes, "issues": rows}
 
@@ -652,7 +683,7 @@ def render_issue(report, provider):
         return "not checked" if value is None else yes if value else no
 
     lines = [f"Issue #{report['number']} {report['title']} ({report['state']}) at {report['head'][:12]}"
-             f" ({report['branch'] or 'branch unknown'})",
+             f" ({report['branch'] or 'branch unknown'}{', inferred from merged changes' if report['branch_inferred'] else ''})",
              f"flags: {flags(report)}"]
     lines += [f"  delivered? {line}" for line in report["evidence"]["delivered"]]
     lines += [f"  stale? {line}" for line in report["evidence"]["stale"]]

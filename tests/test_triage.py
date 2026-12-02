@@ -457,9 +457,11 @@ class RoundTwoTests(TriageCase):
         changes = [change(9, "Work", "Closes #5"), change(10, "More", base="main"), change(11, "Stacked", base="feature/a"),
                    change(12, "Stacked", "Closes #6", base="feature/a"), change(13, "Other", base="main")]
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget"), issue(6, "Gadget")], changes))
-        self.assertEqual(report["branch"], "main")
+        self.assertEqual((report["branch"], report["branch_inferred"]), ("main", True))
         self.assertTrue(report["delivered"])
-        self.assertIn("the default branch is taken as the most common target of merged changes", report["incomplete"])
+        # An inference, not a gap: a managed checkout's sweep can still be complete.
+        self.assertEqual(report["incomplete"], [])
+        self.assertTrue(triage.sweep(self.project("github"), FakeForge([issue(7, "Lone")], changes))["complete"])
         report = triage.report_issue(self.project("github"), 6, FakeForge([issue(5, "Widget"), issue(6, "Gadget")], changes))
         self.assertFalse(report["delivered"])
 
@@ -659,6 +661,76 @@ class RoundThreeTests(TriageCase):
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(triage.main(["--issue", "org/repo#5"]), 0)
         self.assertEqual(seen, [["github/github.com/org/repo"]])
+
+
+class RoundFourTests(TriageCase):
+    def test_a_directory_and_a_file_inside_it_both_exist(self):
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Bug", "The `src/` package; see `src/app.py`")]))
+        self.assertEqual([(row["path"], row["exists"]) for row in report["paths"]], [("src", True), ("src/app.py", True)])
+        self.assertFalse(report["stale"])
+
+    def test_a_gitlab_revert_undoes_the_merge_commit_too(self):
+        commit(self.repo, "Merge branch 'fix' into 'main'\n\nCloses #5\n\nSee merge request org/repo!2")
+        forge = FakeForge([issue(5, "Widget")], [change(2, "Fix", "Closes #5"),
+                                                 change(3, "Revert", "This reverts merge request !2")])
+        self.assertFalse(triage.report_issue(self.project("gitlab"), 5, forge)["delivered"])
+
+    def test_a_gitlab_revert_committed_to_the_default_branch_is_seen(self):
+        commit(self.repo, "Merge branch 'fix' into 'main'\n\nCloses #5\n\nSee merge request org/repo!2")
+        commit(self.repo, "Revert \"Fix\"\n\nThis reverts merge request !2")
+        report = triage.report_issue(self.project("gitlab"), 5, FakeForge([issue(5, "Widget")], [change(2, "Fix", "Closes #5")]))
+        self.assertFalse(report["delivered"])
+
+    def test_reverting_a_merge_undoes_the_commits_it_brought(self):
+        git(self.repo, "checkout", "-q", "-b", "fix")
+        commit(self.repo, "Fix crash\n\nFixes #5", **{"src/fix.py": "x\n"})
+        git(self.repo, "checkout", "-q", "main")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff", "fix", "-m",
+                        "Merge pull request #9 from org/fix"], check=True, capture_output=True,
+                       env={**os.environ, **GIT_ENV})
+        merge = git(self.repo, "rev-parse", "HEAD")
+        subprocess.run(["git", "-C", str(self.repo), "revert", "--no-edit", "-m", "1", merge], check=True,
+                       capture_output=True, env={**os.environ, **GIT_ENV})
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")],
+                                                                         [change(9, "Fix", "Fixes #5")]))
+        self.assertFalse(report["delivered"])
+
+    def test_a_sweep_counts_only_the_names_it_checks(self):
+        body = " ".join(f"`name_{n}`" for n in range(45)) + " `src/app.py`"
+        row = triage.sweep(self.project("github"), FakeForge([issue(5, "Widget", body)]))["issues"][0]
+        self.assertEqual(row["incomplete"], [])
+        self.assertEqual(row["paths"][0]["exists"], True)
+
+    def test_the_budget_note_needs_a_read_that_was_refused(self):
+        forge = FakeForge([issue(1, "One"), issue(2, "Two")])
+        with patch.object(triage, "MAX_ISSUE_READS", 2):
+            sweep = triage.sweep(self.project("gitlab"), forge)
+        self.assertEqual(sweep["incomplete"], [])
+
+    def test_deep_paths_count_against_the_history_cap(self):
+        deep = "/".join(f"d{n}" for n in range(30))
+        commit(self.repo, "Deep", **{f"t{n}/{deep}/f.txt": "x\n" for n in range(3)})
+        with patch.object(triage, "MAX_TOUCHED", 40):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`gone/away.py`")]))
+        self.assertEqual(report["paths"][0]["in_history"], None)
+
+
+class AfterRoundFourTests(TriageCase):
+    def test_a_revert_quoting_a_closing_title_does_not_deliver(self):
+        fix = commit(self.repo, "Fix widget, closes #5")
+        commit(self.repo, f'Revert "Fix widget, closes #5"\n\nThis reverts commit {fix}.')
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fixes #5: widget crash"),
+                                                 change(10, 'Revert "Fixes #5: widget crash"', "Reverts org/repo#9")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertFalse(report["delivered"], report["evidence"])
+
+    def test_a_branch_name_shared_with_a_tag_is_still_the_branch(self):
+        git(self.repo, "tag", "main")
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Work", "Closes #5")]))
+        self.assertEqual(report["branch"], "main")
+        self.assertTrue(report["delivered"])
 
 
 class SweepLimitTests(TriageCase):
