@@ -1452,8 +1452,10 @@ def screen_past_cap(project, number, head, report, withheld=()):
 
 
 def finding_id(issue):
-    """A finding's stable identity across runs: what the retry keys digest and the publication records hold."""
-    return hashlib.sha256(json.dumps([issue.get(key) for key in ("path", "line", "end_line", "title", "message")])
+    """A finding's stable identity across runs, as the publication records hold it: every field either review
+    keeps two findings apart by (a security finding also by its side and rule)."""
+    return hashlib.sha256(json.dumps([issue.get(key) for key in ("path", "side", "line", "end_line", "rule",
+                                                                 "title", "message")])
                           .encode("utf-8")).hexdigest()[:32]
 
 

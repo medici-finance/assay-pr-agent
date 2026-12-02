@@ -520,6 +520,11 @@ class MoreFindingsTests(unittest.TestCase):
                             state=Path(tmp))
         self.assertEqual(len(sent), 3, "the summary and two follow-ups in all")
 
+    def test_security_findings_apart_only_by_rule_or_side_have_their_own_identity(self):
+        finding = {"path": "app.py", "line": 1, "end_line": 1, "title": "T", "message": "M", "rule": "R1"}
+        self.assertNotEqual(cli.finding_id(finding), cli.finding_id(dict(finding, rule="R2")))
+        self.assertNotEqual(cli.finding_id(finding), cli.finding_id(dict(finding, side="base")))
+
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))
 
