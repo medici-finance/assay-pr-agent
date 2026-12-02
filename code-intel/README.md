@@ -234,7 +234,7 @@ answers were the same as from the whole head loaded at once. A cold query that l
 modules took 0.6 s; warm queries under 1 ms.
 
 The api container keeps loaded heads (or modules) by their estimated heap, least recently used
-first out, up to `CODE_INTEL_MAX_RESIDENT_MB` (1024) and `CODE_INTEL_MAX_LOADED` (32) entries,
+first out, up to `CODE_INTEL_MAX_RESIDENT_MB` (1024) and `CODE_INTEL_MAX_LOADED` (128, above the 64 Go modules a head may have) entries,
 and logs each load with its size. Measured with `code-intel query` (its first line reports the
 estimate, `resident_bytes`, and the measured `live_heap_bytes`):
 

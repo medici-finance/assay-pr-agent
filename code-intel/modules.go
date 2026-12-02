@@ -236,6 +236,9 @@ func homeGroup(st Status, p Position) string {
 // 1.3 (measured; README, Large heads and memory), rounded up.
 const residentPerIndexByte = 1.5
 
+// unknownModule reports an indexed Go module whose path the worker could not read.
+func unknownModule(run IndexerRun) bool { return isGo(run) && run.State == "ok" && run.Module == "" }
+
 // otherModules lists the indexed Go modules other than those in ids.
 func otherModules(st Status, ids ...string) []string {
 	var out []string
@@ -282,11 +285,11 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	ids, all := searchSet(st, module, homeID)
 	var unsearched []string
 	switch {
-	case !all && (kind == "references" || p.Path == ""):
+	case !all && (kind == "references" || p.Path == "" || slices.ContainsFunc(st.Indexers, unknownModule)):
 		// No go.mod names the module: any module may refer to it. A definition asked by
 		// position is complete from its own module (no module of the head defines such a
-		// symbol); references, and a query by symbol that started from an arbitrary module,
-		// are not.
+		// symbol, when every module's path is known); references, and a query by symbol that
+		// started from an arbitrary module, are not.
 		unsearched = otherModules(st, homeID)
 	case kind == "definition" && p.Path == "" && moduleUnit(st, module) == "":
 		// A dependency's symbol, asked by name: the answer comes from the first module that
@@ -296,6 +299,11 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 				unsearched = append(unsearched, id)
 			}
 		}
+	}
+	if kind == "definition" && home.known(key) &&
+		(len(home.defs[key]) > 0 || !slices.ContainsFunc(st.Indexers, unknownModule)) {
+		// The home module defines the symbol, or knows it and no other module could: complete.
+		unsearched = nil
 	}
 	if kind == "definition" {
 		target := moduleUnit(st, module)
@@ -325,7 +333,9 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			size += float64(run.Bytes) * residentPerIndexByte
 		}
 	}
-	if a.cfg.MaxResident > 0 && size > float64(a.cfg.MaxResident) {
+	// The count matters too: past MaxLoaded entries, eviction is by count. The default (128) is
+	// above the 64 Go modules a head may have, so this binds only when it is set lower.
+	if a.cfg.MaxResident > 0 && size > float64(a.cfg.MaxResident) || len(ids) > a.cfg.MaxLoaded {
 		keep := []string{homeID}
 		if target := moduleUnit(st, module); target != "" && target != homeID {
 			keep = append(keep, target)

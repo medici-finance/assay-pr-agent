@@ -37,7 +37,7 @@ const authTimeout = 3 * time.Second
 const failedRetry = 10 * time.Minute
 
 var DefaultAPIConfig = APIConfig{QueryTimeout: 2 * time.Second, LoadTimeout: 60 * time.Second, MaxResults: 100,
-	MaxQueue: 64, MaxLoaded: 32, MaxLoadBytes: MaxIndexBytes, MaxResident: DefaultMaxResident}
+	MaxQueue: 64, MaxLoaded: 128, MaxLoadBytes: MaxIndexBytes, MaxResident: DefaultMaxResident}
 
 // MaxIndexBytes bounds the .scip bytes the API loads at once: a whole head, or, for a head over
 // it, one Go module or the head's other units together (modules.go). The worker refuses a

@@ -236,8 +236,9 @@ func TestASymbolOfAModuleNoGoModNamesIsAnsweredFromOneModule(t *testing.T) {
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:2" || jsonString(out["incomplete"]) != `["go:b"]` {
 		t.Fatalf("%v", out)
 	}
+	// The first module knows the symbol, and no module of the head defines it: complete.
 	out = query(t, api, "definition", `"symbol":"`+symStd+`"`)
-	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:b"]` {
+	if out["status"] != StatusOK || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}
 	// A dependency both modules require: the first is asked, and the other, which may mention
@@ -287,5 +288,30 @@ func TestGoModFileIsBounded(t *testing.T) {
 	}
 	if m, r := goModFile(write("module m\n" + strings.Repeat("// padding\n", 30000))); m != "" || r != nil {
 		t.Fatalf("oversized go.mod read: %q %v", m, r)
+	}
+}
+
+func TestASearchOverTheLoadedCountIsCutToo(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	api.cfg.MaxLoaded = 1
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+}
+
+func TestADefinitionIsCompleteOnlyWhenEveryModulePathIsKnown(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	// a's go.mod could not be read: the symbol's module may be a.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Module = ""
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"path":"b/main.go","line":4,"column":6`)
+	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("%v", out)
 	}
 }
