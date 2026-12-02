@@ -232,8 +232,8 @@ func (s *Store) WriteStatus(st Status) error {
 		// umask, so an api running as another user of the volume's group can refresh it.
 		path := filepath.Join(s.HeadDir(st.Repo, st.SHA), usedMarker)
 		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, markerMode); err == nil {
+			f.Chmod(markerMode) // before it can be seen by name with the umask's mode
 			f.Close()
-			os.Chmod(path, markerMode)
 			when := st.Updated
 			if when.IsZero() {
 				when = time.Now()

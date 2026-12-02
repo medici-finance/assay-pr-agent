@@ -817,6 +817,13 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 			t.Fatalf("a worker's use mark is not group-writable: %v %v", info.Mode(), err)
 		}
 	}
+	// A mark made before marks were group-writable is widened by the next pass.
+	earlier := head(t, store, sha3, StateReady, 10, now.Add(-2*24*time.Hour))
+	os.Chmod(filepath.Join(earlier, usedMarker), 0o640)
+	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if info, err := os.Stat(filepath.Join(earlier, usedMarker)); err != nil || info.Mode().Perm()&0o020 == 0 {
+		t.Fatalf("an existing mark was not made group-writable: %v %v", info.Mode(), err)
+	}
 	marker := filepath.Join(store.HeadDir(repoName, sha1), usedMarker)
 	stale := now.Add(-3 * time.Hour)
 	os.Chtimes(marker, stale, stale)

@@ -71,11 +71,11 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 	if err != nil {
 		return err
 	}
+	f.Chmod(markerMode) // the umask may have taken the group's write bit
 	if err := f.Close(); err != nil {
 		return err
 	}
-	os.Chmod(path, markerMode) // the umask may have taken the group's write bit
-	return setUse(path, t)     // the worker may have made the mark meanwhile
+	return setUse(path, t) // the worker may have made the mark meanwhile
 }
 
 // setUse dates a mark at t, or at the current time when this user may write the mark but does not
@@ -399,6 +399,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 					}
 					if err != nil && !errors.Is(err, fs.ErrExist) {
 						failures = append(failures, fmt.Errorf("marking %s, kept until it has a mark: %w", h.name, err))
+					}
+				}
+				if statusErr == nil {
+					// A mark made before marks were group-writable is widened, so an api running as
+					// another user can refresh it. Only the mark's owner can; others are left as they are.
+					if info, err := os.Lstat(filepath.Join(h.dir, usedMarker)); err == nil && info.Mode().IsRegular() &&
+						info.Mode().Perm()&0o020 == 0 {
+						os.Chmod(filepath.Join(h.dir, usedMarker), markerMode)
 					}
 				}
 				h.lastUse = use
