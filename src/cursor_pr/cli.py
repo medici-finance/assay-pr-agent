@@ -473,7 +473,7 @@ def row_head(issue, *, compact=False, shorten_path=False, withheld=()):
     # must neither make the helper refuse the summary nor hide the finding.
     path = scanners.redact(issue["path"], withheld)
     if shorten_path and len(path) > 80:
-        tag = hashlib.sha256(issue["path"].encode("utf-8")).hexdigest()[:12]
+        tag = hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]  # Of the path as shown: no digest of a redacted span.
         path = f"…/{path[-80:]} [{tag}]"
     status = issue.get("verification_status")
     prefix = {"confirmed": "Confirmed ", "unverified": "Unverified "}.get(status, "")
@@ -1390,7 +1390,12 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
             # A link to a marker that exists records a summary that was posted: it is kept.
             recovery[0].unlink(missing_ok=True)
-        recorded, text, options, mine = post_summary()
+        try:
+            recorded, text, options, mine = post_summary()
+        except BaseException:
+            for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
+                issue.pop("refused", None)
+            raise
     record = follow_up_record(project, int(number), head, state, text, options) if past_cap else None
     # A released-build body is matched against every finding past the cap, whatever this run's screening.
     every = [(finding_id(issue), row) for issue in past_cap

@@ -1,5 +1,6 @@
 """A finding that quotes text shaped like personal data still publishes: the span is redacted, a finding the
 forge helper refuses anyway is left out and counted, and a refusal that stops the summary is named."""
+import hashlib
 import os
 import subprocess
 from pathlib import Path
@@ -73,8 +74,13 @@ class RedactionTests(unittest.TestCase):
         body = self.posted(report(finding(1), dict(finding(2), path="src/ops@corp.io/handler.py")))
         self.assertFalse(scanners.withheld(body))
         self.assertIn("- ` src/[withheld]/handler.py `:2 — [Medium] ` Finding 2 `. ", body)
-        long = dict(finding(3), path="ops@corp.io/" + "d" * 100 + "/f.py")
-        self.assertFalse(scanners.withheld(cli.finding_line(long, compact=True, shorten_path=True)))
+        long = dict(finding(3), path="d" * 100 + "/ops@corp.io/f.py")
+        row = cli.finding_line(long, compact=True, shorten_path=True)
+        self.assertFalse(scanners.withheld(row))
+        # The abbreviation's tag is a digest of the path as shown, never of the redacted text.
+        self.assertIn(hashlib.sha256(scanners.redact(long["path"]).encode()).hexdigest()[:12], row)
+        # A check-run annotation must carry the real path, so a finding on such a file gets none.
+        self.assertEqual(forge_status.annotations(report(dict(finding(1), path="src/ops@corp.io/handler.py"))), [])
 
     def test_a_redaction_never_leaves_a_new_address_shape_behind(self):
         for text in ("a@b.com@c.org", "x[y]@z.io", "mail a@b.co.uk, c@d.io"):
@@ -127,6 +133,20 @@ class FallbackTests(unittest.TestCase):
         # Nor is it sent again as a line comment or a check-run annotation.
         self.assertEqual([row[1] for row in inline.comments(value)[0]], [1, 3])
         self.assertNotIn("HELPER-ONLY", str(forge_status.annotations(value)))
+
+    def test_a_retry_refused_again_leaves_no_finding_marked(self):
+        # Finding 2 is refused on its own, and a header line the screening cannot explain is refused too.
+        value = report(finding(1), finding(2, "It names HELPER-ONLY."))
+        value["omitted"] = ["HEADER-ONLY"]
+
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"] or "HEADER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertFalse(any(issue.get("refused") for issue in value["findings"]))
 
     def test_a_refusal_no_finding_explains_still_fails_the_publication(self):
         value = report(finding(1), finding(2))

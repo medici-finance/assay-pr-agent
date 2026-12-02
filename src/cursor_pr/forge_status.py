@@ -79,7 +79,9 @@ def annotation_rows(findings, withheld):
     rows = []
     for f in sorted(findings, key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
-        if not (f.get("anchored", True) and safe_path(f["path"]) and type(line) is int and line > 0
+        # An annotation carries the real path, which cannot be redacted: a path redaction would change gets none.
+        if not (f.get("anchored", True) and safe_path(f["path"]) and redact(f["path"], withheld) == f["path"]
+                and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
             continue
         label = severity.label(f, withheld=withheld)
