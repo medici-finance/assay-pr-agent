@@ -213,12 +213,22 @@ kubectl -n pr-agent rollout status deploy/code-intel
   `system:auth-delegator` only. Its token is a projected volume mounted into the `api`
   container only; `automountServiceAccountToken` is off for the pod.
 - **Callers.** A request must carry a projected token with the audience
-  `code-intel.assay.medici-finance.dev`. The service checks it with a TokenReview, then asks a
-  SubjectAccessReview whether the caller may `get` or `create` `indexes` in the
+  `code-intel.assay.medici-finance.dev`. The service checks it with a TokenReview, accepts
+  only the `pr-agent` ServiceAccount of its namespace (`CODE_INTEL_CALLER_SERVICEACCOUNT`), then
+  asks a SubjectAccessReview whether it may `get` or `create` `indexes` in the
   `code-intel.assay.medici-finance.dev` group, named after the repository. The
-  `code-intel-client` Role grants that to the `pr-agent` ServiceAccount only.
+  `code-intel-client` Role grants that to the `pr-agent` ServiceAccount only, for the
+  repositories its `resourceNames` list: add a repository there when you add it to
+  `code-intel-repos`.
   `reviewer-client.yaml`, not applied by the Kustomization, is the patch that runs the
   reviewer pod as `pr-agent` and mounts such a token into the `reviewer` container.
+- **Admission.** `admission.yaml` holds three ValidatingAdmissionPolicies, bound to the
+  `pr-agent` namespace, that pin the `pr-agent` ServiceAccount to the `pr-agent` Deployment:
+  only its pods may run as the account, only its ReplicaSets may name it, and only a kubelet is
+  given its token, for a pod. A pod made by hand, a Job or `kubectl create token pr-agent` is
+  refused. They are cluster-wide objects, so applying them needs the same rights as the
+  ClusterRoleBinding, and they need Kubernetes 1.30 or later. Whoever may change the `pr-agent`
+  Deployment, or exec into its pods, is not stopped by them.
 - **Network.** Ingress only from the `pr-agent` pods on 8080. Egress only to the API server,
   for the reviews; the address is cluster-specific and the file ships a documentation address
   (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a

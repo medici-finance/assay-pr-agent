@@ -150,6 +150,10 @@ func serve() error {
 	if audience == "" || namespace == "" {
 		return errors.New("CODE_INTEL_AUDIENCE and CODE_INTEL_NAMESPACE are required")
 	}
+	caller, err := callerUsername(namespace, os.Getenv("CODE_INTEL_CALLER_SERVICEACCOUNT"))
+	if err != nil {
+		return err
+	}
 	kube, err := NewInCluster()
 	if err != nil {
 		return err
@@ -166,7 +170,7 @@ func serve() error {
 	if cfg.MaxLoaded, err = envInt("CODE_INTEL_MAX_LOADED", cfg.MaxLoaded); err != nil {
 		return err
 	}
-	auth := &KubeAuthorizer{API: kube, Audience: audience, Namespace: namespace,
+	auth := &KubeAuthorizer{API: kube, Audience: audience, Namespace: namespace, Caller: caller,
 		Allow: 30 * time.Second, Deny: 5 * time.Second, MaxCached: 1024}
 	api := NewAPI(cfg, store, repos, auth)
 	addr := env("CODE_INTEL_LISTEN", ":8080")

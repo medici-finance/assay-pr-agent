@@ -61,8 +61,66 @@ func (s *stubKube) Post(_ context.Context, path string, in, out any) error {
 const reviewer = "system:serviceaccount:pr-agent:pr-agent"
 
 func newAuth(k *stubKube) *KubeAuthorizer {
-	return &KubeAuthorizer{API: k, Audience: "code-intel", Namespace: "code-intel", Allow: 30 * time.Second,
-		Deny: 5 * time.Second, MaxCached: 8}
+	return &KubeAuthorizer{API: k, Audience: "code-intel", Namespace: "code-intel", Caller: reviewer,
+		Allow: 30 * time.Second, Deny: 5 * time.Second, MaxCached: 8}
+}
+
+// The access review passes any subject with wildcard rights (cluster-admin, a controller), and a
+// pod can ask for a token of any audience for its own ServiceAccount. So only the one configured
+// ServiceAccount is a caller, and the access review is not asked for anyone else.
+func TestAuthorizeRefusesEveryOtherSubjectWhateverRBACGrants(t *testing.T) {
+	for _, username := range []string{
+		"system:serviceaccount:kube-system:generic-garbage-collector", // wildcard rights in most clusters
+		"system:serviceaccount:pr-agent:code-intel",                   // another account of the namespace
+		"system:serviceaccount:other:pr-agent",                        // the same name in another namespace
+		"system:serviceaccount:pr-agent:pr-agent-2",
+		"system:serviceaccount:pr-agent:pr-agent:x",
+		"system:admin", "kubernetes-admin", "pr-agent",
+		reviewer + " ", " " + reviewer, "System:serviceaccount:pr-agent:pr-agent",
+	} {
+		k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: username, allowed: true}
+		d, reason := newAuth(k).Authorize(context.Background(), "tok", "get", "github.com/o/r")
+		if d != Forbidden {
+			t.Errorf("%q: got %v (%s), want Forbidden", username, d, reason)
+		}
+		if len(k.calls) != 1 || !strings.HasSuffix(k.calls[0], "/tokenreviews") {
+			t.Errorf("%q: the access review was asked: %v", username, k.calls)
+		}
+	}
+}
+
+// Without a caller set nobody is one, the reviewer included.
+func TestAuthorizeWithNoCallerSetRefusesEveryone(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	a.Caller = ""
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+		t.Fatalf("got %v, want Forbidden", d)
+	}
+	if len(k.calls) != 1 {
+		t.Fatalf("the access review was asked: %v", k.calls)
+	}
+}
+
+// The caller is named by its ServiceAccount alone and is always of the service's own namespace:
+// no setting can name a user, a group or an account elsewhere.
+func TestCallerUsername(t *testing.T) {
+	if got, err := callerUsername("pr-agent", "pr-agent"); err != nil || got != reviewer {
+		t.Fatalf("%q %v", got, err)
+	}
+	if got, err := callerUsername("ns-1", "reviewer.v2"); err != nil || got != "system:serviceaccount:ns-1:reviewer.v2" {
+		t.Fatalf("%q %v", got, err)
+	}
+	for _, c := range [][2]string{
+		{"pr-agent", ""}, {"", "pr-agent"}, {"pr-agent", "pr-agent:x"}, {"pr-agent", "system:serviceaccount:pr-agent:pr-agent"},
+		{"pr-agent", "*"}, {"pr-agent", "pr agent"}, {"pr-agent", "Pr-Agent"}, {"pr-agent", "-pr-agent"}, {"pr-agent", "pr-agent."},
+		{"pr:agent", "pr-agent"}, {"pr.agent", "pr-agent"}, {"pr-agent", "pr-agent\n"}, {"pr-agent", strings.Repeat("a", 254)},
+		{strings.Repeat("a", 64), "pr-agent"},
+	} {
+		if got, err := callerUsername(c[0], c[1]); err == nil {
+			t.Errorf("namespace %q, account %q: accepted as %q", c[0], c[1], got)
+		}
+	}
 }
 
 func TestAuthorizeAllowsTheReviewer(t *testing.T) {
@@ -93,7 +151,8 @@ func TestAuthorizeRefusals(t *testing.T) {
 		"other audience":     {stubKube{authenticated: true, audiences: []string{"https://kubernetes.default.svc"}, username: reviewer, allowed: true}, "tok", Unauthenticated},
 		"no audiences":       {stubKube{authenticated: true, username: reviewer, allowed: true}, "tok", Unauthenticated},
 		"no user":            {stubKube{authenticated: true, audiences: []string{"code-intel"}, allowed: true}, "tok", Unauthenticated},
-		"not allowed":        {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: "system:serviceaccount:x:y"}, "tok", Forbidden},
+		"not allowed":        {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}, "tok", Forbidden},
+		"another subject":    {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: "system:serviceaccount:x:y", allowed: true}, "tok", Forbidden},
 		"denied":             {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true, denied: true}, "tok", Forbidden},
 		"token review down":  {stubKube{tokenErr: errors.New("HTTP 500")}, "tok", Unavailable},
 		"access review down": {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, sarErr: errors.New("timeout")}, "tok", Unavailable},

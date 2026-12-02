@@ -13,6 +13,7 @@ spec:
 ---
 # The repositories callers may name, and where their checkouts are on the repos volume. A
 # managed project's checkout is /repos/<provider>/<host>/<path>/current (k8s/README.md).
+# List each name in the code-intel-client Role's resourceNames too (rbac.yaml).
 apiVersion: v1
 kind: ConfigMap
 metadata:

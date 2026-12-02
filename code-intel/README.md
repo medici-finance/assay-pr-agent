@@ -66,11 +66,20 @@ The service never falls back to a name search.
 1. **TokenReview** with `spec.audiences: [CODE_INTEL_AUDIENCE]`. The token must be valid for that
    audience. The pod's ordinary API token, issued for the API server's audience, is refused,
    and a code-intel token cannot be used against the API server.
-2. **SubjectAccessReview** for the reviewed user: verb `get` or `create` on resource `indexes`
+2. **One caller.** The reviewed user must be the ServiceAccount named by
+   `CODE_INTEL_CALLER_SERVICEACCOUNT`, in the service's own namespace (`pr-agent` in the shipped
+   manifests). Every other subject answers 403 before any access review, so wildcard RBAC rights
+   (cluster-admin, some controllers) do not make a caller. The setting takes an account's name
+   only, and the service does not start without it.
+3. **SubjectAccessReview** for that user: verb `get` or `create` on resource `indexes`
    of API group `code-intel.assay.medici-finance.dev`, in the service's namespace, with the
-   repository as the resource name. No API server serves that group; RBAC grants it anyway: of the shipped roles
-   only `code-intel-client` does (wildcard subjects such as cluster-admin also pass), bound to the reviewer's `pr-agent` ServiceAccount.
-   Add `resourceNames` to the Role to limit it to some repositories.
+   repository as the resource name. No API server serves that group; RBAC grants it anyway: the
+   `code-intel-client` Role does, bound to the reviewer's `pr-agent` ServiceAccount, for the
+   repositories its `resourceNames` list. A repository added to `repos.json` answers 403 until it
+   is listed there too.
+
+`k8s/code-intel/admission.yaml` keeps the account to the reviewer: admission policies let only
+the pods of the `pr-agent` Deployment run as it, and only a kubelet take its token for a pod.
 
 The service's own ServiceAccount is bound to `system:auth-delegator` (create TokenReviews and
 SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) and 5 s
@@ -139,9 +148,10 @@ split a name into extra javac arguments in the `@argfile`).
   in a user namespace.
 - **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
   for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
-- **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
-  GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
-  limit even the reviewer to some repositories.
+- **The reviewer's pod.** Whoever may change the `pr-agent` Deployment or its ReplicaSets, or
+  exec into or debug its pods, can use the reviewer's token: the admission policies stop other
+  pods and `kubectl create token`, not these. They need Kubernetes 1.30 or later, and they do
+  not look again at pods and ReplicaSets that named the account before they were applied.
 - **No eviction.** Old heads are never deleted from the index volume.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
@@ -185,16 +195,19 @@ The spike implements the endpoint and the manual trigger below. Two triggers wou
 indexed before `/review`:
 
 - **Nightly, for default branches**: a step in the repository-index CronJob
-  (`k8s/repository-index.yaml`), or a sibling CronJob running as the `pr-agent`
-  ServiceAccount, that posts `POST /v1/index` for each managed project's synced head.
+  (`k8s/repository-index.yaml`), or a sibling CronJob, that posts `POST /v1/index` for each
+  managed project's synced head. Either needs its own entry in the service's caller setting, the
+  Role and the admission policies: today only the reviewer's pods are a caller.
 - **On push**: the sync service, after it fetches a pull request head, posts the same request
   asynchronously, so the head is usually indexed by the time `/review` runs. The reviewer then
   queries with a short deadline and treats `not_indexed` and `timeout` as "no evidence".
 
-Manual trigger, from a workstation with access to the namespace:
+Manual trigger, from a workstation that may exec into the reviewer's pod. The token is the one
+`reviewer-client.yaml` mounts there; `kubectl create token pr-agent` is refused by the admission
+policies.
 
 ```sh
-TOKEN=$(kubectl -n pr-agent create token pr-agent --audience code-intel.assay.medici-finance.dev --duration 10m)
+TOKEN=$(kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token)
 kubectl -n pr-agent port-forward svc/code-intel 8080:8080 &
 curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
   -d '{"repo":"github.com/medici-finance/assay-pr-agent","sha":"<full sha>"}' http://127.0.0.1:8080/v1/index

@@ -17,6 +17,12 @@ DOCKERFILE = ROOT / "code-intel" / "Dockerfile"
 NPM = ROOT / "code-intel" / "indexers" / "package.json"
 GROUP = "code-intel.assay.medici-finance.dev"
 AUDIENCE = "code-intel.assay.medici-finance.dev"
+# The reviewer's ServiceAccount, and the namespace and Deployment it is pinned to.
+CALLER = "pr-agent"
+NAMESPACE = "pr-agent"
+REVIEWER_DEPLOYMENT = "pr-agent"
+POLICY = "ValidatingAdmissionPolicy"
+BINDING = "ValidatingAdmissionPolicyBinding"
 # Not applied with the rest: the patch that lets the reviewer call the service.
 OPTIONAL = {"reviewer-client.yaml"}
 
@@ -90,15 +96,95 @@ class CodeIntelManifestTests(unittest.TestCase):
 
     def test_only_the_reviewer_identity_may_call(self):
         role = self.by[("Role", "code-intel-client")]
-        self.assertEqual(role["rules"], [{"apiGroups": [GROUP], "resources": ["indexes"], "verbs": ["get", "create"]}])
+        # Only the repositories the service is configured with, by name: no rule without names.
+        repos = [repo["name"] for repo in json.loads(self.by[("ConfigMap", "code-intel-repos")]["data"]["repos.json"])["repos"]]
+        self.assertTrue(repos)
+        self.assertEqual(role["rules"], [{"apiGroups": [GROUP], "resources": ["indexes"], "resourceNames": repos,
+                                          "verbs": ["get", "create"]}])
         binding = self.by[("RoleBinding", "code-intel-client")]
-        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": "pr-agent", "namespace": "pr-agent"}])
+        self.assertEqual(binding["subjects"], [{"kind": "ServiceAccount", "name": CALLER, "namespace": NAMESPACE}])
+        self.assertEqual(binding["roleRef"], {"apiGroup": "rbac.authorization.k8s.io", "kind": "Role", "name": "code-intel-client"})
+        # No other binding in these manifests gives the client role, or anything, to another subject.
+        granted = [d["metadata"]["name"] for d in self.docs if d["kind"] in ("RoleBinding", "ClusterRoleBinding")]
+        self.assertEqual(sorted(granted), ["code-intel-auth-delegator", "code-intel-client"])
         api = {e["name"]: e.get("value") for e in self.containers["api"]["env"]}
         self.assertEqual(api["CODE_INTEL_AUDIENCE"], AUDIENCE)
+        # The service itself accepts that one account and no other subject, whatever RBAC grants.
+        self.assertEqual(api["CODE_INTEL_CALLER_SERVICEACCOUNT"], CALLER)
+        self.assertIn(("ServiceAccount", CALLER), self.by)
+        self.assertNotIn("CODE_INTEL_CALLER_SERVICEACCOUNT", {e["name"] for e in self.containers["worker"].get("env", [])})
         for document in self.docs:
             if document["kind"] in ("Role", "ClusterRole"):
                 for rule in document["rules"]:
                     self.assertNotIn("*", rule["verbs"] + rule.get("resources", []) + rule.get("apiGroups", []))
+
+    def test_the_callers_account_is_pinned_to_the_reviewer_deployment(self):
+        policies = {name: d["spec"] for (kind, name), d in self.by.items() if kind == POLICY}
+        bindings = {name: d["spec"] for (kind, name), d in self.by.items() if kind == BINDING}
+        prefix = f"{CALLER}-serviceaccount-"
+        self.assertEqual(sorted(policies), [prefix + "pods", prefix + "replicasets", prefix + "tokens"])
+        # One binding per policy, of the same name. Each refuses (no warn-only or audit-only), in
+        # the reviewer's namespace alone, and takes no parameters.
+        self.assertEqual(sorted(bindings), sorted(policies))
+        for name, binding in bindings.items():
+            with self.subTest(binding=name):
+                self.assertEqual(binding, {"policyName": name, "validationActions": ["Deny"], "matchResources": {
+                    "namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": NAMESPACE}}}})
+        for (kind, name), document in self.by.items():
+            if kind in (POLICY, BINDING):
+                self.assertEqual(document["apiVersion"], "admissionregistration.k8s.io/v1")
+                self.assertEqual(set(document["metadata"]), {"name"})  # cluster-wide: no namespace
+        rules = {name: policy["matchConstraints"] for name, policy in policies.items()}
+        self.assertEqual(rules[prefix + "pods"], {"resourceRules": [
+            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["pods"]}]})
+        self.assertEqual(rules[prefix + "replicasets"], {"resourceRules": [
+            {"apiGroups": ["apps"], "apiVersions": ["v1"], "operations": ["CREATE", "UPDATE"], "resources": ["replicasets"]}]})
+        self.assertEqual(rules[prefix + "tokens"], {"resourceRules": [
+            {"apiGroups": [""], "apiVersions": ["v1"], "operations": ["CREATE"], "resources": ["serviceaccounts/token"]}]})
+        for name, policy in policies.items():
+            with self.subTest(policy=name):
+                # A policy that cannot be evaluated refuses. It looks only at requests that name
+                # the account, and every rule of it refuses with 403.
+                self.assertEqual(policy["failurePolicy"], "Fail")
+                self.assertEqual(set(policy), {"failurePolicy", "matchConstraints", "matchConditions", "validations"})
+                [condition] = policy["matchConditions"]
+                self.assertIn(f'== "{CALLER}"', condition["expression"])
+                for validation in policy["validations"]:
+                    self.assertEqual(set(validation), {"expression", "message", "reason"})
+                    self.assertEqual(validation["reason"], "Forbidden")
+
+        def expressions(name):
+            return [" ".join(v["expression"].split()) for v in policies[name]["validations"]]
+        controllers = "system:serviceaccount:kube-system:{}-controller"
+        # A pod: made by the ReplicaSet controller, for a ReplicaSet.
+        [pod] = expressions(prefix + "pods")
+        self.assertIn(f'request.userInfo.username in ["{controllers.format("replicaset")}", "system:kube-controller-manager"]', pod)
+        self.assertIn('o.controller && o.apiVersion == "apps/v1" && o.kind == "ReplicaSet")', pod)
+        # Both spellings of the field name the account.
+        for name, where in ((prefix + "pods", "object.spec"), (prefix + "replicasets", "object.spec.template.spec")):
+            condition = " ".join(policies[name]["matchConditions"][0]["expression"].split())
+            for field in ("serviceAccountName", "serviceAccount"):
+                self.assertIn(f'{where}.{field} == "{CALLER}"', condition)
+        # A ReplicaSet: made by the Deployment controller for the reviewer's Deployment, by name;
+        # and none is changed into one that names the account.
+        created, changed = expressions(prefix + "replicasets")
+        self.assertTrue(created.startswith('request.operation != "CREATE" || ('))
+        self.assertIn(f'request.userInfo.username in ["{controllers.format("deployment")}", "system:kube-controller-manager"]', created)
+        self.assertIn(f'o.controller && o.apiVersion == "apps/v1" && o.kind == "Deployment" && o.name == "{REVIEWER_DEPLOYMENT}"))', created)
+        self.assertTrue(changed.startswith('request.operation != "UPDATE" || ('))
+        for field in ("serviceAccountName", "serviceAccount"):
+            self.assertIn(f'oldObject.spec.template.spec.{field} == "{CALLER}"', changed)
+        # A token: to a kubelet, for a pod.
+        self.assertEqual(policies[prefix + "tokens"]["matchConditions"][0]["expression"], f'request.name == "{CALLER}"')
+        [token] = expressions(prefix + "tokens")
+        self.assertEqual(token, 'request.userInfo.username.startsWith("system:node:") '
+                                '&& request.userInfo.groups.exists(g, g == "system:nodes") '
+                                '&& has(object.spec.boundObjectRef) && has(object.spec.boundObjectRef.kind) '
+                                '&& object.spec.boundObjectRef.kind == "Pod"')
+        # The Deployment the account is pinned to is the one the client patch gives the account to.
+        patch = next(documents({"reviewer-client.yaml"}))
+        self.assertEqual((patch["metadata"]["name"], patch["metadata"]["namespace"]), (REVIEWER_DEPLOYMENT, NAMESPACE))
+        self.assertEqual(patch["spec"]["template"]["spec"]["serviceAccountName"], CALLER)
 
     def test_client_patch_mounts_an_audience_token_into_the_reviewer_only(self):
         patch = next(documents({"reviewer-client.yaml"}))
