@@ -309,9 +309,10 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 	}
 	for ctx.Err() == nil {
+		// Between requests, so no head is being indexed; a due pass runs under load too.
+		w.maybeEvict(ctx, time.Now())
 		req, path, ok := w.store.Next()
 		if !ok {
-			w.maybeEvict(ctx, time.Now()) // idle: no head is being indexed
 			select {
 			case <-ctx.Done():
 			case <-time.After(poll):

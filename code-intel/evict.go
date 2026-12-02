@@ -1,7 +1,8 @@
 package main
 
 // Eviction of old heads from the index volume. The worker runs it between requests, so the head
-// it is indexing is never a candidate. It fails closed: a head it cannot judge is kept.
+// it is indexing is never a candidate. It fails closed: a head it cannot judge is kept, and each
+// candidate is checked again just before it is removed.
 //
 // A head is kept when
 //   - it is queued or running, or a queue entry names it (under any toolset);
@@ -14,13 +15,15 @@ package main
 // Any other head unused for MaxAge is evicted; then, while the volume holds more than MaxBytes,
 // the least recently used. A head is renamed out of the index tree in one step before it is
 // removed, so no reader ever sees half of one: a load that races the eviction fails and answers
-// not_indexed, never a wrong result. A head already loaded keeps serving from memory.
+// not_indexed, never a wrong result. The api reads a head's status before its memory, so a removed
+// head answers not_indexed even while it is still loaded.
 
 import (
 	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -89,10 +92,32 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 }
 
 type evictable struct {
-	dir, name string
-	size      int64
-	lastUse   time.Time
-	kept      bool
+	dir, repoKey, sha, checkout, name string
+	size                              int64
+	lastUse                           time.Time
+	kept                              bool
+}
+
+// errOverBudget reports a pass that kept more than the budget: every head left was protected.
+var errOverBudget = errors.New("the index tree is over its budget; every head left is kept")
+
+func busy(st Status) bool { return st.State == StateQueued || st.State == StateRunning }
+
+// queuedHead reports whether a queue entry, under any toolset, names the head. An unreadable queue
+// counts as naming it.
+func (s *Store) queuedHead(repoKey, sha string) bool {
+	entries, err := os.ReadDir(filepath.Join(s.root, "queue"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	} else if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), repoKey+"-"+sha+"-") {
+			return true
+		}
+	}
+	return false
 }
 
 // Evict runs one pass and returns the heads it removed, as repo@sha.
@@ -110,16 +135,6 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	for _, r := range repos {
 		byID[repoID(r.Name)] = r
 	}
-	queued := map[string]bool{}
-	if entries, err := os.ReadDir(filepath.Join(s.root, "queue")); err == nil {
-		for _, e := range entries {
-			if parts := strings.SplitN(e.Name(), "-", 3); len(parts) == 3 {
-				queued[parts[0]+"-"+parts[1]] = true
-			}
-		}
-	} else if !errors.Is(err, fs.ErrNotExist) {
-		return nil, err // the queue cannot be read: nothing is known to be idle
-	}
 	root := filepath.Join(s.root, "indexes")
 	repoDirs, err := os.ReadDir(root)
 	if errors.Is(err, fs.ErrNotExist) {
@@ -129,36 +144,65 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	var heads []*evictable
 	var total int64
+	// Only plain directories are walked: a symbolic link on the volume is never followed.
 	for _, rd := range repoDirs {
-		repo, known := byID[rd.Name()]
-		var refTips map[string]bool
-		tipsErr := errors.New("no reader")
-		if known && tips != nil {
-			refTips, tipsErr = tips(ctx, repo.Checkout)
+		if !rd.IsDir() {
+			continue
 		}
+		repo, known := byID[rd.Name()]
 		shaDirs, _ := os.ReadDir(filepath.Join(root, rd.Name()))
 		for _, sd := range shaDirs {
+			if !sd.IsDir() {
+				continue
+			}
 			toolDirs, _ := os.ReadDir(filepath.Join(root, rd.Name(), sd.Name()))
 			for _, td := range toolDirs {
 				if ctx.Err() != nil {
 					return nil, ctx.Err()
 				}
-				h := &evictable{dir: filepath.Join(root, rd.Name(), sd.Name(), td.Name()),
-					name: repo.Name + "@" + sd.Name()}
+				if !td.IsDir() {
+					continue
+				}
+				h := &evictable{dir: filepath.Join(root, rd.Name(), sd.Name(), td.Name()), repoKey: rd.Name(),
+					sha: sd.Name(), checkout: repo.Checkout, name: repo.Name + "@" + sd.Name()}
 				var sizeErr error
-				h.size, sizeErr = treeSize(h.dir)
-				total += h.size
+				if p.MaxBytes > 0 {
+					h.size, sizeErr = treeSize(ctx, h.dir)
+					total += h.size
+				}
 				st, use, statusErr := lastUse(h.dir)
 				h.lastUse = use
-				h.kept = !known || tipsErr != nil || sizeErr != nil || statusErr != nil || !fullSHA.MatchString(sd.Name()) ||
-					!td.IsDir() || refTips[sd.Name()] || queued[rd.Name()+"-"+sd.Name()] ||
-					st.State == StateQueued || st.State == StateRunning || now.Sub(use) < p.Recent
+				h.kept = !known || sizeErr != nil || statusErr != nil || !fullSHA.MatchString(sd.Name()) || busy(st) ||
+					now.Sub(use) < p.Recent || s.queuedHead(rd.Name(), sd.Name())
 				heads = append(heads, h)
 			}
 		}
 	}
+	refTips := map[string]map[string]bool{} // nil when a repository's refs cannot be read
+	// idle checks a candidate again just before it is removed: the scan may be minutes old.
+	idle := func(h *evictable) bool {
+		t, read := refTips[h.repoKey]
+		if !read {
+			if tips != nil {
+				var err error
+				if t, err = tips(ctx, h.checkout); err != nil {
+					t = nil
+				}
+			}
+			refTips[h.repoKey] = t
+		}
+		if t == nil || t[h.sha] || ctx.Err() != nil {
+			return false
+		}
+		st, use, err := lastUse(h.dir)
+		return err == nil && !busy(st) && now.Sub(use) >= p.Recent && !s.queuedHead(h.repoKey, h.sha)
+	}
 	var evicted []string
 	remove := func(h *evictable) {
+		if !idle(h) {
+			h.kept = true
+			return
+		}
 		if err := os.MkdirAll(trash, 0o750); err != nil {
 			return
 		}
@@ -179,6 +223,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	if p.MaxAge > 0 {
 		for _, h := range heads {
+			if ctx.Err() != nil {
+				break
+			}
 			if !h.kept && now.Sub(h.lastUse) >= p.MaxAge {
 				remove(h)
 			}
@@ -196,15 +243,21 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		}
 	}
 	os.Remove(trash)
-	return evicted, nil
+	if p.MaxBytes > 0 && total > p.MaxBytes && ctx.Err() == nil {
+		return evicted, fmt.Errorf("%w (%d bytes over %d)", errOverBudget, total-p.MaxBytes, p.MaxBytes)
+	}
+	return evicted, ctx.Err()
 }
 
 // treeSize adds up the regular files under dir.
-func treeSize(dir string) (int64, error) {
+func treeSize(ctx context.Context, dir string) (int64, error) {
 	var total int64
 	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
 		if err != nil {
 			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
 		}
 		if d.Type().IsRegular() {
 			info, err := d.Info()

@@ -124,7 +124,8 @@ For each request the worker:
 
 ### Eviction
 
-Between requests, at most once an hour, the worker removes old heads from the index volume.
+Between requests, at most once an hour (so under steady load too), the worker removes old
+heads from the index volume.
 A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the index tree
 holds more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently used
 heads are removed. Setting either to 0 turns that rule off. A head's last use is its latest
@@ -142,10 +143,11 @@ Eviction fails closed. These heads are always kept:
 - a head whose status cannot be read, or whose repository is no longer configured.
 
 A pull request head fetched by id is on no ref, so it is kept only while it is used. Asking for
-it again (`POST /v1/index`) keeps it. A removed head is renamed out of the index tree in one
-step before it is deleted. A load that races the removal answers `not_indexed`, never a wrong
-result. A head the api has already loaded keeps answering from memory. Asking for a removed
-head again indexes it again.
+it again (`POST /v1/index`) keeps it. Each head is checked again just before it is removed, then
+renamed out of the index tree in one step and deleted. A query that races the removal answers
+`not_indexed`, never a wrong result. A removed head answers `not_indexed` from then on, even if
+the api still holds it in memory, until a new index request indexes it again. When protected
+heads alone exceed the budget, nothing more is removed and the worker logs it.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
