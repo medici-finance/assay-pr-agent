@@ -192,15 +192,31 @@ class AutomaticReviewTests(unittest.TestCase):
         class Started(Exception):
             pass
 
+        import logging
+        root = logging.getLogger()
+        before = (root.level, list(root.handlers))
         with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row]), "REVIEW_STATE_DIR": str(self.state)}), \
                 patch("sys.argv", ["cursor-review-poll"]), \
                 patch("cursor_pr.poll.load_config", return_value={"p": project_from(row)}), \
                 patch("cursor_pr.poll.providers.cursor_account", return_value=nullcontext()), \
                 patch("cursor_pr.poll.forge_credentials", return_value=nullcontext()), \
                 patch("cursor_pr.poll.check_security_budget"), patch("cursor_pr.poll.Jobs", side_effect=Started), \
+                patch("cursor_pr.poll.logging.basicConfig") as configured, \
                 self.assertLogs("cursor_pr.trusted", "WARNING") as logs, self.assertRaises(Started):
             poll.main()
         self.assertIn("are paused: the project lists no contributors and no trusted list is configured", logs.output[0])
+        # The poller's own logging set-up is not run in the test process, where it would print every
+        # later test's INFO lines (each HTTP request to the fake servers) for the rest of the run.
+        configured.assert_called_once()
+        self.assertEqual((root.level, list(root.handlers)), before)
+
+    def test_the_fake_servers_requests_are_not_logged(self):
+        # Every test's HTTP requests to the fake servers would otherwise print once INFO logging is on.
+        import logging
+        for name in ("httpx", "httpcore"):
+            # Their own level, not the effective one: the root logger is at WARNING until something
+            # (the poller) configures it at INFO.
+            self.assertGreaterEqual(logging.getLogger(name).level, logging.WARNING, name)
 
     def test_status_reads_the_list_once(self):
         from cursor_pr import poll, trusted
