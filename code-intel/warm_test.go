@@ -295,8 +295,6 @@ func TestTheWorkerDropsAWarmHeadWhenTheVolumeIsLow(t *testing.T) {
 	}
 }
 
-// The head the worker is running keeps its entry: a newer warm head of the repository does not
-// replace it, and a review needing room does not take it, so a review asking for the running head
 // A review asking for the head being warmed promotes the run even when its entry is gone: a newer
 // warm head replaced it, or a review took its place. The run then sees a review-time entry of its
 // own and does not yield.
@@ -323,6 +321,19 @@ func TestAReviewPromotesARunningHeadWhoseEntryIsGone(t *testing.T) {
 				t.Fatal("the running head was not promoted: another review would preempt it")
 			}
 		})
+	}
+}
+
+// A head the worker finished after the review read it running is not queued again: the worker
+// removes its entry after writing its status, so the status is read again under the queue lock.
+func TestPromotingARunNeverQueuesAFinishedHead(t *testing.T) {
+	store := testStore(t)
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Attempts: 1, Updated: time.Now()})
+	if err := store.PromoteRunning(repoName, sha1, 8, 1, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if e := store.entries(); len(e) != 0 {
+		t.Fatalf("a failed head was queued again past its retry wait: %+v", e)
 	}
 }
 

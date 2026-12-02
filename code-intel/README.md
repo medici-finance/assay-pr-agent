@@ -193,7 +193,8 @@ warm request never stands in a review's way:
   share or the warm half has filled meanwhile);
 - it replaces the repository's older warm entry, whose head the new one supersedes, once the new
   entry is written. A review asking for a head being warmed keeps the run from yielding even when
-  its entry has gone: it gets a review-time entry of its own, unless the queue is full of reviews;
+  its entry has gone: it gets a review-time entry of its own, unless the queue or the
+  repository's share is full of reviews;
 - it never queues a failed head again, so it spends none of a head's three attempts;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot
   be read), and the worker drops a warm head instead of running it when the volume has filled

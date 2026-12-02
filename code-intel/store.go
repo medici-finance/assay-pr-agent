@@ -271,8 +271,12 @@ func (s *Store) Enqueue(repo, sha string, limit, repos int, now time.Time) error
 
 // PromoteRunning makes the run of a head a review now waits for its own: it promotes the head's
 // warm entry, or, when a newer warm head or a review took that entry's place, queues a review-time
-// one at the same path. Either way the run sees its entry review-time and no longer yields.
+// one at the same path. Either way the run sees its entry review-time and no longer yields. A head
+// no longer running (the worker writes its status before removing its entry) is only promoted.
 func (s *Store) PromoteRunning(repo, sha string, limit, repos int, now time.Time) error {
+	if st, err := s.Status(repo, sha); err != nil || st.State != StateRunning {
+		return s.Promote(repo, sha)
+	}
 	return s.Enqueue(repo, sha, limit, repos, now)
 }
 
