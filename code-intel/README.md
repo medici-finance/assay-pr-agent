@@ -533,16 +533,16 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   and never moves the start. `references` searches the others that may refer to it too. A
   `definition` by name then searches the modules whose `go.mod` names the symbol's module,
   within the same budget, in the status's order whatever the cache holds. For a dependency's
-  symbol, which no module of the head defines, it does so only when neither the starting module
-  nor a module searched for its definition knows the symbol, and stops at the first that knows
-  it, which answers. For a symbol of the head's own modules it does so
-  unless one searched defines it, goes on past any that only uses it (the starting module
-  included), and stops only at one that defines it; if none does, the first that uses it answers (`ok` with no results), and
-  those after the one that ends the search are listed. Either way, a module that did not fit is
-  listed whichever module answers. The others are listed in `incomplete` unless the module
-  that answers knows a dependency's symbol (or one whose path is unknown defines it) and no
-  module that could define it was left unsearched; for a symbol of the head's own modules, a
-  module that only uses it does not clear them.
+  symbol it does so only when neither the starting module nor a module searched for its
+  definition knows the symbol, and stops at the first that knows it, which answers. For a
+  symbol of the head's own modules it does so unless one searched defines it, goes on past any
+  that only uses it (the starting module included), and stops only at one that defines it; if
+  none does, the first that uses it answers (`ok` with no results). Either way, the modules
+  after the one that ends the search, and those that did not fit, are listed in `incomplete`
+  whichever module answers: a module may define even a dependency's symbol, through a local
+  replace. The other modules not searched are listed too, unless the module that answers knows
+  a dependency's symbol and every module that could define it was searched; for a symbol of
+  the head's own modules, a module that only uses it does not clear them.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

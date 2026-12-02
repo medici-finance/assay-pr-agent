@@ -1000,7 +1000,8 @@ func TestWhichModuleEndsADefinitionByNameDoesNotDependOnTheCache(t *testing.T) {
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
 	// a, first, is taken to require anything and does not use yaml; b and c both require and
-	// use it, and c is loaded already. b, first in the status, answers.
+	// use it, and c is loaded already. b, first in the status, answers, and c, after it and
+	// not searched, is listed.
 	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
 	dir := store.HeadDir(repoName, sha1)
 	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: yaml, typed: true}}})
@@ -1016,7 +1017,7 @@ func TestWhichModuleEndsADefinitionByNameDoesNotDependOnTheCache(t *testing.T) {
 	store.WriteStatus(st)
 	query(t, api, "enclosing", `"path":"c/c.go","line":2`)
 	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
-	if out["status"] != StatusOK || out["symbol"] != yaml || out["incomplete"] != nil {
+	if out["status"] != StatusOK || out["symbol"] != yaml || jsonString(out["incomplete"]) != `["go:c"]` {
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:c go:a go:b" {
@@ -1559,6 +1560,35 @@ func TestADependencyDefinitionByNameListsANamingModuleThatDidNotFit(t *testing.T
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:a go:c" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestADependencyDefinitionByNameListsTheNamingModulesAfterTheOneThatAnswers(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, first, is taken to require anything and does not know yaml; b requires yaml and only
+	// calls it; c requires yaml and defines it (a local replace). b knows it and answers; c,
+	// after it and not searched, may define it: listed.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	dir := store.HeadDir(repoName, sha1)
+	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: yaml, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-b.scip"), ib, 0o640)
+	addModuleC(t, store, "example.com/c", "gopkg.in/yaml.v3")
+	ic := encodeIndex("file:///src/c", fixtureDoc{"c.go", []fixtureOcc{
+		{rng: []int32{0, 5, 6}, symbol: yaml, roles: RoleDefinition, enclosing: []int32{0, 0, 2, 1}, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-c.scip"), ic, 0o640)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires = []string{"*"}
+	st.Indexers[2].Requires, st.Indexers[2].Bytes = []string{"gopkg.in/yaml.v3"}, int64(len(ib))
+	st.Indexers[3].Bytes, st.Indexers[3].RequiresAny = int64(len(ic)), boolPtr(false)
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
+	if jsonString(out["incomplete"]) != `["go:c"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
 		t.Fatalf("loads %v", got)
 	}
 }
