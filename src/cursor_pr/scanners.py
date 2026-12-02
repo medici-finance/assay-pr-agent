@@ -28,6 +28,7 @@ import zlib
 import httpx
 
 from . import scan_cache
+from .more_findings import plural
 from .artifacts import LIMIT, fetch_report
 from .source import ReviewError, base_line, git, hunks
 
@@ -1101,11 +1102,11 @@ def summary(checks):
             ci = sum(c["source"] == "ci" for c in group)
             count = sum(len(c["findings"]) for c in group)
             incomplete = sum(c["state"] != "complete" for c in group)
-            lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {count} findings, {incomplete} incomplete.")
+            lines.append(f"- {tool}: {ci} CI, {len(group)-ci} local, {plural(count, 'finding')}, {incomplete} incomplete.")
     # Dependency advisories come before lint, as without a baseline; rows the head adds lead each group.
     entries = unavailable + introduced_advisories + advisories + introduced + findings
     for finding in entries[:30]:
         lines.append(f"- {fence(finding, ROW_LIMIT)}")
     if len(entries) > 30:
-        lines.append(f"{len(entries)-30} additional entries omitted.")
+        lines.append(f"{plural(len(entries) - 30, 'additional entry', 'additional entries')} omitted.")
     return lines

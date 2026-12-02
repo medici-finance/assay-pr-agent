@@ -64,8 +64,8 @@ def is_receipt(body):
                                and extra[0] in {retry_line(command) for command in RETRY_COMMANDS.values()})))
 
 
-def permitted(project):
-    return bool(trusted.automatic_contributors(project) and project.auto_review.target_branches)
+def permitted(project, environ=None):
+    return bool(trusted.automatic_contributors(project, environ) and project.auto_review.target_branches)
 
 
 def read(db, project, number):

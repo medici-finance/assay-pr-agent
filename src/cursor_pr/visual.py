@@ -9,6 +9,7 @@ import re
 import unicodedata
 
 from . import failures, receipt
+from .more_findings import plural
 from .engine import model_text
 from .providers import LABELS
 from .scanners import fence
@@ -478,7 +479,8 @@ def limited_rows(rows, allowance):
             kept.append(row)
             remaining -= size
     if len(kept) != len(rows):
-        kept.append(f"{len(rows) - len(kept)} additional entries omitted to fit the comment limit.")
+        kept.append(f"{plural(len(rows) - len(kept), 'additional entry', 'additional entries')} omitted to fit "
+                    "the comment limit.")
     return kept
 
 

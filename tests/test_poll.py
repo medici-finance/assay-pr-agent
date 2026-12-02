@@ -4,6 +4,7 @@ import os
 import re
 import sqlite3
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
@@ -16,6 +17,9 @@ from cursor_pr import buildinfo, history
 from cursor_pr.config import load_config, project_from
 from cursor_pr.discovery import is_request, public_gitlab_request
 from cursor_pr.poll import Jobs, cycle, run_review
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_env  # noqa: E402  (a helper beside the tests)
 
 
 class PollTests(unittest.TestCase):
@@ -130,6 +134,21 @@ class PollTests(unittest.TestCase):
             cycle(self.projects,self.state,Jobs(self.state),since,review)
             self.assertEqual(reviews, [(self.gl.key,3),(self.gh.key,3)])
             visibility.assert_called_once()
+
+    def test_a_list_that_appears_while_polling_is_remembered_for_the_next_start(self):
+        from cursor_pr import trusted
+        trusted_env.isolate(self, self.state)
+        jobs = Jobs(self.state)
+        trusted.note_configuration(self.state)  # started without a list
+        self.assertFalse((self.state / trusted.MARKER).exists())
+        # The list appears while the poller runs, and the next cycle applies it: it is remembered.
+        with patch.dict(os.environ, {trusted.NAME: "a:1@github.com"}):
+            cycle({}, self.state, jobs, {})
+        self.assertTrue((self.state / trusted.MARKER).exists())
+        # Restarted after the list was removed: said, as for a list configured at startup.
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            trusted.note_configuration(self.state)
+        self.assertIn("was configured at an earlier start and is not now", logs.output[0])
 
     def test_worker_passes_configured_ci_producer_to_review(self):
         from dataclasses import replace

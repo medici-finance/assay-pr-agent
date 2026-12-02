@@ -135,12 +135,12 @@ class PublishOrderTests(unittest.TestCase):
         self.assertEqual(laya[True]["push"], {"branches": ["main"], "tags": ["**"]})
 
     def test_only_pushes_to_main_or_a_tag_reach_the_publishing_job(self):
-        # The push trigger is main and tags only. Laya's pull-request job never gets the write
-        # token; the reviewer workflow has no pull_request trigger at all.
+        # The push trigger is main and tags only. Each workflow's pull-request job builds and
+        # tests without the write token; only a push reaches the publishing job.
         laya, reviewer = self.workflows()
-        self.assertEqual(laya["jobs"]["publish"]["if"], "github.event_name == 'push'")
-        self.assertEqual(set(laya[True]), {"push", "pull_request"})
-        self.assertEqual(set(reviewer[True]), {"push"})
+        for workflow in (laya, reviewer):
+            self.assertEqual(workflow["jobs"]["publish"]["if"], "github.event_name == 'push'")
+            self.assertEqual(set(workflow[True]), {"push", "pull_request"})
         for workflow in (laya, reviewer):
             self.assertEqual(workflow["permissions"], {"contents": "read"})
             self.assertEqual(workflow["jobs"]["publish"]["permissions"], {"contents": "read", "packages": "write"})

@@ -405,6 +405,14 @@ class SummaryScannerTests(unittest.TestCase):
         self.assertTrue(comment[7].endswith("final words `"))
         self.assertEqual(comment[-1], "5 additional entries omitted.")
 
+    def test_tool_counts_use_the_singular_for_one_finding(self):
+        one = scanners.completed("hadolint", "Dockerfile", "ci", [{"line": 3, "rule": "DL3008", "message": "Pin versions"}])
+        two = scanners.completed("zizmor", ".github/workflows/ci.yml", "local",
+                                 [{"line": n, "rule": "unpinned-uses", "message": "Pin it"} for n in (1, 2)])
+        lines = scanners.summary([one, two])
+        self.assertIn("- hadolint: 1 CI, 0 local, 1 finding, 0 incomplete.", lines)
+        self.assertIn("- zizmor: 0 CI, 1 local, 2 findings, 0 incomplete.", lines)
+
     def test_osv_findings_leave_room_for_coverage_failures(self):
         unavailable = dict(scanners.completed("osv-scanner", "other/uv.lock", "local", []),
                            state="could-not-check", reason="database unavailable")
@@ -413,7 +421,7 @@ class SummaryScannerTests(unittest.TestCase):
         # The advisories come first, so an ordering by input would drop the unavailable scan.
         comment = scanners.summary([scanners.completed("osv-scanner", LOCK, "local", advisories), unavailable])
         self.assertIn("other/uv.lock — could not check: database unavailable", comment[2])
-        self.assertEqual(comment[-1], "1 additional entries omitted.")
+        self.assertEqual(comment[-1], "1 additional entry omitted.")
 
     def test_a_long_path_leaves_the_advisory_whole_and_cuts_its_description_visibly(self):
         path = "deep/" * 39 + "uv.lock"
