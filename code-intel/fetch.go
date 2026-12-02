@@ -92,7 +92,7 @@ type Fetcher struct {
 
 	// Tests: beforeTake runs as reclaim is about to take a clone in use, and afterClear after a
 	// failed fetch's leftovers are cleared.
-	beforeTake, afterClear func()
+	beforeTake, afterClear, removing func()
 }
 
 // DefaultMinFree is the space on the clones volume that fetches leave free.
@@ -179,10 +179,19 @@ func (f *Fetcher) lease(dir string) func() {
 // and reports that: the checks and the rename that takes the clone away are made together under
 // f.mu, which a fetch takes to count itself as running, so no fetch begins between them.
 func (f *Fetcher) dropUnread(dir string, noFetch bool) (dropped, fetching bool) {
+	gone, dropped, fetching := f.detachUnread(dir, noFetch)
+	if dropped {
+		f.removeDetached(gone)
+	}
+	return dropped, fetching
+}
+
+// detachUnread is dropUnread up to the removal: it returns where the clone was renamed to (or dir
+// itself, to be removed in place), for the caller to remove once it has released its locks.
+func (f *Fetcher) detachUnread(dir string, noFetch bool) (gone string, dropped, fetching bool) {
 	f.mu.Lock()
 	read := f.readers[dir] > 0
 	fetching = noFetch && f.fetching > 0
-	gone := ""
 	if !read && !fetching {
 		gone = f.detach(dir)
 	}
@@ -190,16 +199,15 @@ func (f *Fetcher) dropUnread(dir string, noFetch bool) (dropped, fetching bool) 
 	switch {
 	case read:
 		f.logf("keeping a clone a snapshot is being read from, inside the clones volume's reserve")
-		return false, false
+		return "", false, false
 	case fetching:
-		return false, true
+		return "", false, true
 	case gone == "" && noFetch:
-		return false, false // removed in place, it could outlast the check
+		return "", false, false // removed in place, it could outlast the check
 	case gone == "":
 		gone = dir
 	}
-	f.removeDetached(gone)
-	return true, false
+	return gone, true, false
 }
 
 // ensureLocked is Ensure's work, under the repository's lock.
@@ -372,6 +380,9 @@ func (f *Fetcher) detach(dir string) string {
 }
 
 func (f *Fetcher) removeDetached(gone string) {
+	if f.removing != nil {
+		f.removing()
+	}
 	if err := os.RemoveAll(gone); err != nil {
 		f.logf("removing a clone to keep the reserve: %v", err)
 	}
@@ -445,8 +456,8 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
 	for _, c := range inUse {
-		if s := state(); s != reclaimInside || *took {
-			return s
+		if *took || state() != reclaimInside {
+			break // the last answer below sees a fetch that runs meanwhile too
 		}
 		if f.beforeTake != nil {
 			f.beforeTake()
@@ -558,8 +569,12 @@ func (f *Fetcher) dropIdle(repo, dir string) (dropped, fetching bool) {
 	default:
 		return false, false
 	}
-	defer func() { <-lock }()
-	return f.dropUnread(dir, true)
+	gone, dropped, fetching := f.detachUnread(dir, true)
+	<-lock // the clone is renamed away: its repository need not wait for the removal
+	if dropped {
+		f.removeDetached(gone)
+	}
+	return dropped, fetching
 }
 
 // initClone creates an empty bare repository at dir if none is there, atomically: a clone half

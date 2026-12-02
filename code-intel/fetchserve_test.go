@@ -902,6 +902,62 @@ func TestAFetchBeginningAsAReclaimTakesACloneKeepsIt(t *testing.T) {
 	}
 }
 
+// A request that already took its one clone in use still answers unsure, not inside, while
+// another fetch runs: its own clone and answer are kept.
+func TestARequestThatTookACloneIsUnsureWhileAnotherFetchRuns(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, c.Name: c}
+	for _, r := range []Repo{a, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.minFree = 1 << 20
+	f.free = func(string) (uint64, error) { return 0, nil }
+	f.mu.Lock()
+	f.fetching = 1 // another repository's fetch
+	f.mu.Unlock()
+	took := true // the request's earlier reclaim took one
+	if r := f.reclaim(ClonePath(f.root, a, false), &took); r != reclaimUnsure {
+		t.Fatalf("reclaim answered %v while another fetch ran", r)
+	}
+}
+
+// Another repository's lock is released as soon as its clone is renamed away, not held through
+// the removal of the tree: a request for that repository does not wait on it.
+func TestAnotherRepositorysLockIsFreeWhileItsCloneIsRemoved(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, c.Name: c}
+	for _, r := range []Repo{a, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cDir := ClonePath(f.root, c, false)
+	f.minFree = 1 << 20
+	f.free = fullWhile(cDir)
+	held := -1
+	f.removing = func() {
+		if _, err := os.Stat(cDir); errors.Is(err, fs.ErrNotExist) {
+			held = len(f.locks[c.Name])
+		}
+	}
+	if err := f.Ensure(context.Background(), a, prSHA); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if held != 0 {
+		t.Fatalf("c's lock was held while its clone was removed: %d", held)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
