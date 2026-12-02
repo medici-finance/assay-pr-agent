@@ -122,10 +122,19 @@ def shape(navigator, path, budget=None):
 def file_level(navigator, path, budget=None):
     """Whether the frozen diff changes path as a whole: deleted, its file mode or type changed, its
     content binary, or no head line to cite at all (an added empty file)."""
-    return (isinstance(path, str) and path in navigator.changes and
-            # Facts that need no shape first, so a spent shape budget cannot hide them.
-            (navigator.changes[path] == "D" or navigator.has_binary_side(path) or shape(navigator, path, budget)[2]
-             or not shape(navigator, path, budget)[1]))
+    if not (isinstance(path, str) and path in navigator.changes):
+        return False
+    # Facts that need no shape first, so a spent shape budget cannot hide them.
+    if navigator.changes[path] == "D" or navigator.has_binary_side(path) or path in navigator.mode_changes:
+        return True
+    try:
+        rows, heads, mode = shape(navigator, path, budget)
+    except f1_navigator.InputError:
+        # A diff over the row cap still knows its mode change, parsed from the headers before the rows.
+        if path in navigator.mode_changes:
+            return True
+        raise
+    return mode or not heads
 
 
 def in_change(navigator, path, start, end, budget=None):
@@ -142,7 +151,8 @@ def in_change(navigator, path, start, end, budget=None):
         if path not in navigator.too_large:  # Only the cap, learned just now, has an answer here.
             raise
     # A diff too large to shape: only an added line a pass was served is known to have changed.
-    return any(start <= line <= end for line in navigator.served_heads.get(path, ()))
+    served = navigator.served_lines(path)
+    return served is not None and served.between(start, end)
 
 
 def validated(items, navigator, budget=None):
