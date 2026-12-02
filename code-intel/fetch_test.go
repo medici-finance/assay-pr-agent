@@ -211,7 +211,7 @@ func gitHTTPServer(t *testing.T, bare string) (*httptest.Server, func() []string
 func TestFetchCredentialGoesInAHeaderOnly(t *testing.T) {
 	bare, _, prSHA := remoteRepo(t)
 	srv, seen := gitHTTPServer(t, bare)
-	const token = "ghs_secretTOKENvalue123"
+	const token = "not-a-real-token-for-tests"
 	creds := t.TempDir()
 	os.WriteFile(filepath.Join(creds, "forge"), []byte(token+"\n"), 0o600)
 	private := Repo{Name: repoName, Remote: srv.URL + "/remote.git", Token: "forge"}
