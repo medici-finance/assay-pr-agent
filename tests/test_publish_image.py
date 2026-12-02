@@ -275,7 +275,8 @@ class CodeIntelSmokeScriptTests(unittest.TestCase):
                         '[ -n "${DOCKER_STUB_OUTPUT:-}" ] || exit 0\n'
                         'case " $* " in\n'
                         '  *" --entrypoint NODE "*)\n'
-                        '    while [ "$1" != code-intel:local ]; do shift; done; shift\n'
+                        '    while [ $# -gt 0 ] && [ "$1" != code-intel:local ]; do shift; done\n'
+                        '    [ $# -gt 0 ] || { echo "stub: no image in the checker call" >&2; exit 2; }; shift\n'
                         '    exec node "$@" < "$DOCKER_STUB_CALLS/$n.stdin" ;;\n'
                         '  *) cat "$DOCKER_STUB_OUTPUT" ;;\n'
                         'esac\n'.replace("NODE", NODE))
@@ -286,7 +287,7 @@ class CodeIntelSmokeScriptTests(unittest.TestCase):
                 Path(env["DOCKER_STUB_OUTPUT"]).write_text(output)
             # Without output the stub answers nothing, so the script reports failed queries.
             run = subprocess.run(["sh", str(ROOT / "ci" / "smoke-code-intel.sh"), "code-intel:local"],
-                                 capture_output=True, text=True, env=env)
+                                 capture_output=True, text=True, env=env, timeout=60)
             result = []
             for n in range(len(os.listdir(calls)) // 2):
                 result.append((Path(calls, "%d.args" % n).read_text().split("\0")[:-1],
