@@ -468,53 +468,38 @@ def find_scope(chain, head):
     return node
 
 
-def elif_of(node):
-    """The If that an `elif` of this If is: all its orelse holds, at the if's own column."""
-    if isinstance(node, ast.If) and len(node.orelse) == 1 and isinstance(node.orelse[0], ast.If) \
-            and node.orelse[0].col_offset == node.col_offset:
-        return node.orelse[0]
-    return None
-
-
 def guard_lines(parsed, block):
     """The lines of the guards in one statement list, sorted, and read once per list however many
-    hunks ask. An elif is a guard of the list that holds its if."""
+    hunks ask."""
     cache = parsed.__dict__.setdefault("guard_lines", {})
     if id(block) not in cache:  # The list belongs to the parsed tree, so its id names it throughout.
-        lines = set()
-        for item in block:
-            if isinstance(item, GUARDS):
-                lines.add(item.lineno)
-                while (item := elif_of(item)) is not None:
-                    lines.add(item.lineno)
-        cache[id(block)] = sorted(lines)
+        cache[id(block)] = sorted({item.lineno for item in block if isinstance(item, GUARDS)})
     return cache[id(block)]
 
 
 def blocks_by_line(parsed, scope, column):
-    """(lines, blocks): from each line on, up to the next, the innermost statement list of `scope`
-    that has a statement at `column` and holds the line, as (order, list), or None where none does.
+    """(lines, blocks, firsts, spans) for the statement lists of `scope` that have a statement at `column`.
 
+    blocks[i] is the innermost of them that holds the lines from lines[i] up to lines[i + 1], as
+    (order, list), or None where none does. spans are all of them as (first line, -last line, -order,
+    list), sorted, and firsts their first lines. order is the place a scan of the scope meets the list in.
     The scope is walked once, whatever columns are asked for, and each column's lists are put in
-    order once, so each hunk finds its block with one bisect instead of a scan of every block.
+    order once, so each hunk finds its block by bisection instead of a scan of every block.
     Statement lists hold one another or share no line, so one pass over them sorted by first line,
     with the open ones on a stack, gives the innermost at every line. Of two over the very same
     lines (a one-line statement's body that goes on below at the statement's column), it is the one
-    met first, the outer.
-    The orelse that holds an elif is not a block of its own: the chain belongs to the list its if is in."""
+    met first, the outer."""
     cache = parsed.__dict__.setdefault("blocks", {})
     if id(scope) not in cache:
-        columns, chained = {}, set()
+        columns = {}
         for item, inner, holder in statements(scope):
             if not inner:
                 columns.setdefault(item.col_offset, {}).setdefault(id(holder), holder)
-                if elif_of(item) is not None:
-                    chained.add(id(item.orelse))
-        cache[id(scope)] = columns, chained, {}
-    columns, chained, built = cache[id(scope)]
+        cache[id(scope)] = columns, {}
+    columns, built = cache[id(scope)]
     if column not in built:
         spans = sorted((holder[0].lineno, -holder[-1].end_lineno, -order, holder)
-                       for order, holder in enumerate(columns.get(column, {}).values()) if id(holder) not in chained)
+                       for order, holder in enumerate(columns.get(column, {}).values()))
         lines, blocks, opened = [], [], []
 
         def close():
@@ -528,7 +513,7 @@ def blocks_by_line(parsed, scope, column):
             opened.append((-last, -order, holder))
         while opened:
             close()
-        built[column] = lines, blocks
+        built[column] = lines, blocks, [span[0] for span in spans], spans
     return built[column]
 
 
@@ -537,8 +522,8 @@ def nearby_guard(guard, chain, block, base, head, start, end, at, shown):
 
     The block is the same def/class body found by name in the head, or for a guard inside an inner
     block (an if or a loop), the head block at the guard's column around where it was removed.
-    Each hunk costs two bisects and the guards within NEARBY lines of it, whatever the function's size
-    and whatever column its guard was at."""
+    Each hunk costs a few bisects and the guards within NEARBY lines of it, whatever the function's
+    size and whatever column its guard was at."""
     scope = head_scope(chain, head)
     # The base's own chain must be found by its names as well: of a getter and a setter of one name,
     # the one the head keeps is not known to be the one that held the guard.
@@ -547,18 +532,19 @@ def nearby_guard(guard, chain, block, base, head, start, end, at, shown):
     if block is (chain[-1].body if chain else base.tree.body):
         target = scope.body
     else:
-        lines, blocks = blocks_by_line(head, scope, guard.col_offset)
+        lines, blocks, firsts, spans = blocks_by_line(head, scope, guard.col_offset)
         if "code" not in head.__dict__:  # The lines that are neither blank nor a comment.
             head.code = [number for number, line in enumerate(head.lines, 1)
                          if line.strip() and not line.lstrip().startswith("#")]
         # The guard stood between two lines of code. Its block starts no later than the second and
         # ends no earlier than the first: blank and comment lines between do not end a block.
-        # A block starts on a line of code, so it holds the first of the two or starts at the second,
-        # and the innermost block at each of the two is the smallest of those that do.
+        # Of the blocks that hold the first of the two, the innermost is the smallest. Any other
+        # starts after it and no later than the second, and there are few of those.
         spot = bisect_right(head.code, at)
         before, after = head.code[spot - 1] if spot else 0, head.code[spot] if spot < len(head.code) else at + 1
-        around = [blocks[index] for index in (bisect_right(lines, before) - 1, bisect_right(lines, after) - 1)
-                  if index >= 0 and blocks[index] is not None]
+        index = bisect_right(lines, before) - 1
+        around = [blocks[index]] if index >= 0 and blocks[index] is not None else []
+        around.extend((-order, holder) for _, _, order, holder in spans[bisect_right(firsts, before):bisect_right(firsts, after)])
         if not around:
             return None
         target = min(around, key=lambda found: (found[1][-1].end_lineno - found[1][0].lineno, found[0]))[1]
@@ -709,30 +695,17 @@ def imported_module(alias, importer, parents):
 
 
 def call_lines(parsed, name, source):
-    """The lines of call_sites()."""
-    return set(call_sites(parsed, name, source))
-
-
-def call_sites(parsed, name, source):
-    """Line -> whether the call there is bound to `source` whatever the import search path is, for each
-    call of the module-level function `name` defined in `source`, read with Python's scopes.
+    """Lines that call the module-level function `name` defined in `source`, read with Python's scopes.
 
     A bare call counts when the name is not bound in the calling scope, or is imported from that
     module. A builtin of the same name, a parameter, a local, or an import from another module is not
     ours. A dotted call counts through a chain ending in the module's name (pkg.config.load()), unless
     the chain starts at a parameter such as self or cls, at a local, or at an import of another module
-    (import json; json.load()). Comments, strings and docstrings hold no calls.
-
-    A relative import names one file, so it counts only when that file is the source. A name taken
-    from it (from ..config import load) is then the source's whatever module elsewhere answers to the
-    same name (True), and so is the source's own call of its def. An absolute import, a name nothing
-    binds, or a call through the module itself (config.load()), which a package may bind to something
-    else, is the source's by a name another module nearer the caller may answer to (False)."""
+    (import json; json.load()). Comments, strings and docstrings hold no calls."""
     if parsed is None or not parsed.python:
-        return {}
+        return set()
     stem = module_stem(source)
     own = module_names(source)
-    whole = source.removesuffix(".py").removesuffix("/__init__").replace("/", ".")
     if "calls" not in parsed.__dict__:  # Walked once per file, whatever names are looked up in it.
         importing = [node for node in ast.walk(parsed.tree) if isinstance(node, (ast.Import, ast.ImportFrom))]
         parents = {id(alias): node for node in importing for alias in node.names}
@@ -747,46 +720,33 @@ def call_sites(parsed, name, source):
     verdicts = {}
 
     def ours(bindings, rest=None):
-        """(ours, fixed): whether what binds a called name (rest is None) or a dotted chain's root is
-        the source's, and whether it is so without the import search path.
+        """Whether what binds a called name (rest is None) or a dotted chain's root is the source's.
 
         In the source itself, a bare name must be its module-level def and nothing else: a nested def
         or a method of that name is another function. Elsewhere it must be imported under that very
         name from the source (from config import load, not import reload as load). A chain's root
-        must be an import of the source module itself. A relative import must name the source's own
-        path; an absolute one may name any of the names the source can be imported by.
+        must be an import of the source module itself.
         Read once per binding list: a name bound thousands of times is not rescanned for each call
         or each chain through it. The lists stay alive in the file's cached call sites, so an id
         names one list throughout."""
         if id(bindings) not in verdicts:
-            absolute, relative, bare = set(), set(), parsed.path != source
-            for item in bindings:
-                statement = parents.get(id(item)) if isinstance(item, ast.alias) else None
-                module = imported_module(item, parsed.path, parents) if statement is not None else None
-                dotted = getattr(statement, "level", 0) > 0
-                (relative if dotted else absolute).add(module)
-                bare = bare and module is not None and item.name.rsplit(".", 1)[-1] == name and (
-                    module.rpartition(".")[0] == whole if dotted else module.rsplit(".", 1)[0] in own)
-            if parsed.path == source:
-                bare = all(isinstance(item, FUNCTIONS) and id(item) in top for item in bindings)
-            verdicts[id(bindings)] = absolute, relative, bare, bare and not (absolute and parsed.path != source)
-        absolute, relative, bare, fixed = verdicts[id(bindings)]
-        if rest is None:
-            return bare, fixed
+            modules = [imported_module(item, parsed.path, parents) if isinstance(item, ast.alias) else None
+                       for item in bindings]
+            verdicts[id(bindings)] = set(modules), (
+                all(isinstance(item, FUNCTIONS) and id(item) in top for item in bindings) if parsed.path == source
+                else all(module is not None and item.name.rsplit(".", 1)[-1] == name and module.rsplit(".", 1)[0] in own
+                         for item, module in zip(bindings, modules)))
+        modules, bare = verdicts[id(bindings)]
         # Every module the root may be, followed by the rest of the chain, must be a name of the source.
-        # A module taken from its package (from .. import config) may be what the package's __init__
-        # binds under that name: never ours whatever the search path is.
-        return (absolute <= {module.removesuffix(rest) for module in own if module.endswith(rest)}
-                and relative <= ({whole.removesuffix(rest)} if whole.endswith(rest) else set())), False
-    found = {}
+        return bare if rest is None else modules <= {module.removesuffix(rest) for module in own if module.endswith(rest)}
+    found = set()
     for node, envs in sites:
         function = node.func
         if isinstance(function, ast.Name) and function.id == name:
             bindings = resolve(envs, name)
             # Unbound, it is ours by its name, unless that is a builtin's or a star import may bind it.
-            counts, fixed = ours(bindings) if bindings is not None else (not hasattr(builtins, name) and not stars, False)
-            if counts:
-                found[function.lineno] = found.get(function.lineno, False) or fixed
+            if ours(bindings) if bindings is not None else not hasattr(builtins, name) and not stars:
+                found.add(function.lineno)
         elif (isinstance(function, ast.Attribute) and function.attr == name and stem.isidentifier()
               and dotted_tail(function.value) == stem):
             chain, root = [], function.value
@@ -797,10 +757,8 @@ def call_sites(parsed, name, source):
             rest = "".join("." + part for part in reversed(chain))
             # Unbound, the chain is ours by its module's name (self and cls are parameters, so bound),
             # unless it starts at a builtin: dict.fromkeys() is not a call into utils/dict.py.
-            counts, fixed = (ours(bindings, rest) if bindings is not None
-                             else (not hasattr(builtins, root.id) and not stars, False))
-            if counts:
-                found[function.end_lineno] = found.get(function.end_lineno, False) or fixed
+            if ours(bindings, rest) if bindings is not None else not hasattr(builtins, root.id) and not stars:
+                found.add(function.end_lineno)
     return found
 
 
@@ -1089,34 +1047,44 @@ def signals_of(file, parsed, shown, blobs, deadline):
         return
     # Names the base already imported in the same scope are not new, wherever they were: a moved
     # import is not looked up, but the same import added to another function is.
-    # Callbacks side by side have no names and share a scope. There the base's imports are counted, and
-    # matched to the head's: first to those on lines the patch leaves alone, then to those on changed
-    # lines in the order they are written. Only what is left over is new.
+    # A function without a name is not one scope: callbacks side by side share it. For an import
+    # written straight in one, the base's are counted and matched to the head's: first to those on
+    # lines the patch leaves alone, then to those on changed lines in the order they are written.
+    # Only what is left over is new.
     known = Counter((scope, module, name) for _, _, module, name, scope, _ in imports(base)) if base else Counter()
-    # Each import statement on a changed line, keyed by its first added line: one bisect per statement,
-    # so a hunk of thousands of imports is read in n log n, and the deadline is checked as it goes.
+    # Each new import statement, keyed by its first added line: one bisect per statement, so a hunk of
+    # thousands of imports is read in n log n, and the deadline is checked as it goes.
     added = sorted(line.target_line_no for hunk in parsed for line in hunk if line.is_added)
-    changed, matched = [], Counter()
+    pending, unnamed, matched = {}, [], Counter()
     for count, (first, last, module, name, scope, line) in enumerate(imports(head)):
         if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
             yield None
             return
+        key = (scope, module, name)
+        if scope and scope[-1] == "":
+            index = bisect_left(added, first)
+            if index < len(added) and added[index] <= last:
+                unnamed.append((added[index], first, last, module, name, key, line))
+            else:
+                matched[key] += 1
+            continue
+        # A name written on a line the prompt does not show (beyond the hunk's context) is not used.
+        if key in known or line not in shown:
+            continue
         index = bisect_left(added, first)
         if index < len(added) and added[index] <= last:
-            changed.append((added[index], first, last, module, name, scope, line))
-        elif "" in scope:
-            matched[scope, module, name] += 1
-    pending = {}
-    for at, first, last, module, name, scope, line in changed:
-        key = (scope, module, name)
-        if "" in scope and matched[key] < known[key]:
+            pending.setdefault(added[index], {}).setdefault((first, last), ([], []))[0].append((module, name))
+    for count, (at, first, last, module, name, key, line) in enumerate(unnamed):
+        if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
+            yield None
+            return
+        have = known[key]
+        if matched[key] < have:
             matched[key] += 1
-        # A name written on a line the prompt does not show (beyond the hunk's context) is not used.
-        elif ("" in scope or key not in known) and line in shown:
-            # A name the base's scope did not import at all comes before one it has one more of, so
-            # the names one statement may give go to those first.
-            names = pending.setdefault(at, {}).setdefault((first, last), ([], []))
-            names[key in known].append((module, name))
+        elif line in shown:
+            # A name the base's callbacks did not import at all comes before one they have one more
+            # of, so the names one statement may give go to those first.
+            pending.setdefault(at, {}).setdefault((first, last), ([], []))[have > 0].append((module, name))
     head_routes, base_routes = {}, {}
     for side, found in ((head, head_routes), (base, base_routes)):
         if deadline is not None and time.monotonic() >= deadline:
@@ -1213,7 +1181,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         """Lines of the head `target` that call `term` from `source`, computed once per file and name."""
         if (target, term, source) not in callers:
             parsed = blobs.parsed(target)[1]
-            callers[target, term, source] = (call_sites(parsed, term, source), parsed)
+            callers[target, term, source] = (call_lines(parsed, term, source), parsed)
         return callers[target, term, source]
 
     def shadowed(target, source):
@@ -1355,9 +1323,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
                             break
                     else:
                         lines, parsed = calls(target, term, path)
-                        # A call bound to the source by a relative import, or in the source itself,
-                        # is its caller whatever other module answers to the same name.
-                        if number in lines and (lines[number] or not shadowed(target, path)):
+                        if number in lines and not shadowed(target, path):
                             add("Possible caller", target, number, parsed.lines[number-1])
                             break
         except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError, IndexError):

@@ -1953,49 +1953,28 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "from lib import helper\n"})
         self.assertEqual(self.evidence(base, head), [])
 
-    def test_a_caller_bound_by_a_relative_import_is_not_hidden_by_a_module_of_the_same_name(self):
+    def test_a_nearer_module_of_the_same_name_hides_a_caller_however_it_imports(self):
+        # A relative import does not go by the search path, but what it binds can still be something
+        # else: a package's own attribute, a later star import, a global another function rebinds, a
+        # package beside the module. None of that is worked out, so the nearer module hides the caller.
         guarded = "def load(path):\n    if not path:\n        return\n    return read(path)\n"
         base = self.commit({"pkg/config.py": guarded, "pkg/sub/pkg/config.py": "def load(path): pass\n",
-                            "pkg/sub/run.py": "pass\n", "pkg/sub/job.py": "pass\n"})
-        head = self.commit({"pkg/config.py": "def load(path):\n    return read(path)\n",
-                            "pkg/sub/run.py": "from ..config import load\ncfg = load(name)\n"})
-        self.assertEqual(self.evidence(base, head, shown="pkg/config.py"), ["Possible caller pkg/sub/run.py:2: cfg = load(name)"])
-        # An absolute import there goes by the search path, where pkg/sub/pkg/config.py may be what is found.
-        again = self.commit({"pkg/sub/run.py": "pass\n", "pkg/sub/job.py": "from pkg.config import load\ncfg = load(name)\n"})
-        self.assertEqual(self.evidence(base, again, shown="pkg/config.py"), [])
-        through = self.commit({"pkg/sub/job.py": "pass\n", "pkg/sub/run.py": "from .. import config\ncfg = config.load(name)\n",
-                               "pkg/__init__.py": "from .settings import config\n"})
-        self.assertEqual(self.evidence(base, through, shown="pkg/config.py"), [])
-        # A relative import names one file. It is no caller of another whose path ends in the same names.
-        for text in ("from .config import load\nload(1)\n", "from . import config\nconfig.load(1)\n"):
-            self.assertEqual(edit_evidence.call_lines(edit_evidence.parse("app/tasks.py", text), "load", "backend/app/config.py"), set())
-
-        def sites(text, path="pkg/sub/run.py"):
-            return edit_evidence.call_sites(edit_evidence.parse(path, text), "load", "pkg/config.py")
-        # True: bound to the source whatever the search path is. False: by a name another module may answer to.
-        self.assertEqual(sites("from ..config import load\nload(1)\n"), {2: True})
-        # A module taken from its package may be what the package's __init__ binds under that name.
-        self.assertEqual(sites("from .. import config\nconfig.load(1)\n"), {2: False})
-        self.assertEqual(sites("from pkg.config import load\nload(1)\nimport pkg.config\npkg.config.load()\n"), {2: False, 4: False})
-        self.assertEqual(sites("try:\n    from ..config import load\nexcept ImportError:\n    from pkg.config import load\nload(1)\n"),
-                         {5: False})
-        self.assertEqual(sites("load(1)\n"), {1: False})
-        self.assertEqual(sites("def load(path): pass\nload(1)\n", "pkg/config.py"), {2: True})
-        # From the repository's root, `from .. import load` binds the module load.py, not its function.
-        self.assertEqual(edit_evidence.call_sites(edit_evidence.parse("a/run.py", "from .. import load\nload(1)\n"), "load", "load.py"), {})
-        self.assertEqual(edit_evidence.call_sites(edit_evidence.parse("a/run.py", "from ..load import load\nload(1)\n"), "load", "load.py"),
-                         {2: True})
-
-    def test_a_call_in_the_source_itself_is_not_hidden_by_a_module_of_the_same_name(self):
-        body = "def load(path):\n{}    return read(path)\n" + "\n" * 8 + "def boot():\n    return load(DEFAULT)\n"
-        base = self.commit({"pkg/config.py": body.format("    if not path:\n        return\n"),
-                            "pkg/pkg/config.py": "def load(path): pass\n"})
-        head = self.commit({"pkg/config.py": body.format("")})
-
-        def lookup(cache, revision, terms, *, kinds):
-            return [("pkg/config.py", 12, "caller")] if kinds == ("caller",) else []
-        with patch.object(edit_evidence.repo_index, "lookup", side_effect=lookup):
-            self.assertEqual(self.evidence(base, head), ["Possible caller pkg/config.py:12: return load(DEFAULT)"])
+                            "pkg/__init__.py": "from .settings import config\n", "pkg/sub/run.py": "pass\n"})
+        callers = ("from .. import config\ncfg = config.load(name)\n",
+                   "from ..config import load\ncfg = load(name)\n",
+                   "from ..config import load\nfrom .helpers import *\ncfg = load(name)\n",
+                   "from ..config import load\ndef patch():\n    global load\n    load = fake\ncfg = load(name)\n",
+                   "from pkg.config import load\ncfg = load(name)\n")
+        for number, caller in enumerate(callers):
+            with self.subTest(caller=caller):
+                before = self.commit({"pkg/config.py": guarded, "pkg/sub/run.py": f"pass  # {number}\n"})
+                head = self.commit({"pkg/config.py": "def load(path):\n    return read(path)\n", "pkg/sub/run.py": caller})
+                self.assertEqual(self.evidence(before, head, shown="pkg/config.py"), [])
+        # With no nearer module it is a possible caller, as before.
+        before = self.commit({"pkg/config.py": guarded, "pkg/sub/run.py": "pass\n", "pkg/sub/pkg/config.py": "pass\n"})
+        self.git("rm", "-q", "pkg/sub/pkg/config.py")
+        head = self.commit({"pkg/config.py": "def load(path):\n    return read(path)\n", "pkg/sub/run.py": callers[1]})
+        self.assertEqual(self.evidence(before, head, shown="pkg/config.py"), ["Possible caller pkg/sub/run.py:2: cfg = load(name)"])
 
     def test_a_receiver_imported_from_another_module_is_judged_by_its_name_and_its_module_is_not_read(self):
         # Whether an imported name is a router is in a module the patch does not show. It is not read:
@@ -2091,6 +2070,11 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual(self.git("diff", base, head, "--", "t.js").count("\n+  const"), 2)
         self.assertEqual(self.evidence(base, head), ["Import target lib.js:4: export const d = 1;"]
                          + [f"Import target lib.js:{line}: export const {name} = 1;" for line, name in enumerate("abc", 1)])
+        # So does a function with a name, though a callback is around it.
+        wrapped = 'module.exports = function () {\n  function init() {\n    const db = require("./db");\n%s    return db;\n  }\n};\n'
+        base = self.commit({"w.js": wrapped % ""})
+        head = self.commit({"w.js": wrapped % '    const again = require("./db");\n'})
+        self.assertEqual(self.evidence(base, head), [])
         # A scope with a name is one scope in the base and in the head. What it imported, it imports:
         # a second import of the name in it is not new, and no changed line that keeps its import is.
         body = "def run(fast):\n    from lib import a, b, c{}\n    a()\n" + "    x = 1\n" * 8 + "{}    return 1\n"
@@ -2133,24 +2117,35 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"m.py": inner.format("")})
         self.assertEqual(self.evidence(base, head), [])
 
-    def test_an_elif_is_a_guard_of_the_block_its_if_is_in(self):
+    def test_the_guards_near_a_hunk_are_those_a_scan_of_the_block_found(self):
+        # A guard exactly NEARBY lines above the hunk is near it; one line farther is not.
+        def body(filler, removed):
+            return ("def f(x):\n    if x.keep:\n        return 0\n" + "    a = 1\n" * filler
+                    + ("    if x.gone:\n        return 1\n" if removed else "") + "    b = 2\n" * 6)
+        shown = []
+        for filler in (edit_evidence.NEARBY + 1, edit_evidence.NEARBY + 2):
+            base = self.commit({"app.py": body(filler, True)})
+            head = self.commit({"app.py": body(filler, False)})
+            start = local_change(self.repo, base, head).files[0]
+            shown.append((edit_evidence.hunks(start)[0].target_start - 2, self.evidence(base, head)))
+        self.assertEqual(shown, [(edit_evidence.NEARBY, ["Nearby guard app.py:2: if x.keep:"]), (edit_evidence.NEARBY + 1, [])])
+        # An elif is no guard of the block its if is in, and the else part that holds it is a block, as before:
+        # a removed elif, and a guard removed below a chain, show nothing of the chain or of the block around it.
         chain = "def kind(x):\n    if x.a:\n" + "        a = 1\n" * 5 + "{}    elif x.c:\n        return 3\n"
         base = self.commit({"app.py": chain.format("    elif x.b:\n        return 2\n")})
         head = self.commit({"app.py": chain.format("")})
-        # The removed elif stood in the chain, whose other tests are in the function's body, not in the else part.
-        self.assertEqual(self.evidence(base, head), ["Nearby guard app.py:2: if x.a:"])
-        # A guard removed below a chain in a loop is looked for in the loop's body, not in the chain's last branch.
-        loop = ("def sync(items):\n    for item in items:\n        if item.a:\n            p()\n        elif item.b:\n            q()\n{}"
-                + "        b = 2\n" * 6 + "        if item.late:\n            continue\n        c = 3\n")
+        self.assertEqual(self.evidence(base, head), [])
+        loop = ("def sync(items):\n    for item in items:\n        assert item.ready\n" + "        a = 1\n" * 5
+                + "        if item.a:\n            p()\n        elif item.b:\n            q()\n{}" + "        b = 2\n" * 6)
         base = self.commit({"app.py": loop.format("        if item.gone:\n            continue\n")})
         head = self.commit({"app.py": loop.format("")})
-        self.assertEqual(self.evidence(base, head), ["Nearby guard app.py:3: if item.a:"])
-        # And an elif the hunk does not show is a guard near it, nearer here than the chain's if.
-        later = ("def kind(x):\n    if x.a:\n        return 1\n    elif x.b:\n" + "        b = 1\n" * 5
-                 + "    elif x.c:\n        return 3\n{}    d = 4\n    return d\n")
-        base = self.commit({"app.py": later.format("    if x.gone:\n        return 0\n")})
-        head = self.commit({"app.py": later.format("")})
-        self.assertEqual(self.evidence(base, head), ["Nearby guard app.py:4: elif x.b:"])
+        self.assertEqual(self.evidence(base, head), [])
+        # A block whose first statement stands on a line that begins like a comment (the end of a
+        # string of several lines) is a block all the same, and the smallest around the hunk.
+        text = ('def f(x):\n    for i in x:\n        for j in """a\n#bc""": pass\n{}' + "        a = 1\n" * 4 + "        assert x\n")
+        base = self.commit({"m.py": text.format("        if i:\n            continue\n")})
+        head = self.commit({"m.py": text.format("")})
+        self.assertEqual(self.evidence(base, head), [])
 
 
 if __name__ == "__main__":
