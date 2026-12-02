@@ -466,7 +466,8 @@ def total_usage(passes):
     return totals or None
 
 
-def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withheld=()):
+def row_head(issue, *, compact=False, shorten_path=False, withheld=()):
+    """A finding's row up to its message: path, line, severity and title."""
     # Fence displayed text after clipping so the shortened value stays literal.
     path = issue["path"]
     if shorten_path and len(path) > 80:
@@ -476,9 +477,13 @@ def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withhel
     prefix = {"confirmed": "Confirmed ", "unverified": "Unverified "}.get(status, "")
     # Redacted whole, before clipping: a refused span cut at the limit would no longer match.
     title = fence(scanners.redact(prefix + issue["title"], withheld), 60 if compact else None)
+    return f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. "
+
+
+def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withheld=()):
     message = fence(scanners.redact(issue["message"], withheld), COMPACT_FINDING_MESSAGE if compact else clip)
     earlier = issue.get("carried_from")
-    return (f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. {message}"
+    return (row_head(issue, compact=compact, shorten_path=shorten_path, withheld=withheld) + message
             + (" (shortened)" if clip else "")
             + (f" (from the review of `{auto_delta.short(earlier)}`, file unchanged since)" if earlier else ""))
 
@@ -1357,14 +1362,16 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         mine = [key for key, _ in items[:held.get("shown", 0)]]
         if past_cap:
             options["keep"] = json.dumps(mine)
+        attempted["text"] = text
         return post_comment(project, int(number), head, text, state, **options), text, options, mine
 
+    attempted = {}
     try:
         recorded, text, options, mine = post_summary()
     except ForgeCommentError as err:
         # Redaction mirrors only part of the helper's rules. When it refuses the summary for its content anyway,
         # the findings within the cap it refuses are left out and counted, and the rest is posted.
-        left_out = refused_within_cap(err, project, int(number), head, capped, withheld)
+        left_out = refused_within_cap(err, project, int(number), head, rendered_rows(attempted.get("text", ""), capped, withheld))
         if not left_out:
             raise
         if before_post is not None:
@@ -1493,11 +1500,28 @@ def screen_rows(project, number, head, pending, refuse, refusal=None):
     return state["asks"]
 
 
-def refused_within_cap(err, project, number, head, capped, withheld):
+def rendered_rows(text, issues, withheld):
+    """(finding, row) for each of `issues` as the summary `text` holds its row, whole, shortened, compact or
+    abbreviated: the rows are in the order of `issues`. Empty when a row is not found, so nothing is screened that
+    was not sent."""
+    lines, at, rows = text.split("\n"), 0, []
+    for issue in issues:
+        starts = tuple(row_head(issue, compact=compact, shorten_path=shorten, withheld=withheld)
+                       for compact in (False, True) for shorten in (False, True))
+        found = next((index for index in range(at, len(lines)) if lines[index].startswith(starts)), None)
+        if found is None:
+            return []
+        rows.append((issue, lines[found]))
+        at = found + 1
+    return rows
+
+
+def refused_within_cap(err, project, number, head, rows):
     """The findings within the cap whose rows the forge helper refuses, after it refused a summary for its
-    personal-data scan. Empty when the refusal was another, when no finding explains it, or when any row could not
-    be asked about: a finding the helper never refused is not left out, and the summary then cannot be posted."""
-    if (project is None or not isinstance(err, ForgeCommentError)
+    personal-data scan, asked about each finding's row as that summary held it. Empty when the refusal was another,
+    when no finding explains it, or when any row could not be asked about: a finding the helper never refused is
+    not left out, and the summary then cannot be posted."""
+    if (project is None or not rows or not isinstance(err, ForgeCommentError)
             or not failures.PERSONAL_DATA_REFUSAL.search(str(err))):
         return []
     refused, unasked = [], []
@@ -1507,8 +1531,7 @@ def refused_within_cap(err, project, number, head, capped, withheld):
 
     # Only a personal-data refusal names a row: any other error of an ask, another content rule included, leaves
     # its rows not asked about, and the publication fails as before.
-    screen_rows(project, number, head, [(issue, comment_text([finding_line(issue, withheld=withheld)]).removesuffix("\n"))
-                                        for issue in capped], refuse,
+    screen_rows(project, number, head, rows, refuse,
                 refusal=lambda error: bool(failures.PERSONAL_DATA_REFUSAL.search(str(error))))
     if unasked:
         print(f"cursor-review: the summary was refused and {len(unasked)} of its findings could not be screened",

@@ -129,6 +129,39 @@ class FallbackTests(unittest.TestCase):
                 cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
         self.assertEqual(failures.classify(caught.exception)[0], failures.PERSONAL_DATA)
 
+    def test_the_rows_screened_are_the_rows_the_refused_summary_held(self):
+        # A summary too large for full paths abbreviates them: a path whose shaped part was cut off never reached
+        # the helper, so the finding it belongs to is not what the helper refused.
+        long_dir = "/".join(["d" * 60] * 32)
+        value = report(finding(1, "It names HELPER-ONLY."),
+                       *[dict(finding(n), path=f"{long_dir}/f{n}.py") for n in range(2, 12)],
+                       dict(finding(12), path=f"ops@corp.dev/{long_dir}/f12.py"))
+        value["max_findings"] = 12
+        sent, refused_bodies = [], []
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if "HELPER-ONLY" in body or "@corp.dev" in body:  # The helper refuses both, the path as an address.
+                refused_bodies.append(body)
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(body)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertNotIn("@corp.dev", refused_bodies[0])  # The first summary held finding 12 abbreviated.
+        self.assertEqual(len(sent), 1)
+        self.assertIn("1 finding left out", sent[0])
+        self.assertNotIn("` Finding 1 `", sent[0])
+        self.assertIn("` Finding 12 `", sent[0])
+
+    def test_a_policy_row_on_the_same_line_is_not_taken_for_the_finding_row(self):
+        issue = finding(1, "Model text.")
+        text = ("- ` src/cursor_pr/trusted.py `:1 — [Medium] ` Policy rule `. ` Policy text. `\n"
+                + cli.finding_line(issue) + "\n")
+        self.assertEqual(cli.rendered_rows(text, [issue], ()), [(issue, cli.finding_line(issue))])
+        self.assertEqual(cli.rendered_rows("no rows\n", [issue], ()), [])
+
     def test_findings_the_helper_could_not_be_asked_about_are_never_left_out(self):
         # Only a refusal leaves a finding out: a slow helper fails the publication instead of emptying the summary.
         value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
