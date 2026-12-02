@@ -187,8 +187,8 @@ class FallbackTests(unittest.TestCase):
         self.assertIn("` Finding 12 `", sent[0])
 
     def test_the_retry_posts_the_screened_rows_without_laying_them_out_again(self):
-        # Leaving out a long row frees room in which a fresh layout would show finding 12's path whole: text the
-        # helper was never asked about. The retry keeps every other row exactly as the refused summary held it.
+        # Leaving out a long row frees room in which a fresh layout would show abbreviated paths whole: text the
+        # helper was never asked about. The retry keeps every other line exactly as the refused summary held it.
         long_dir = "/".join(["d" * 60] * 32)
         value = report(dict(finding(1, "It names HELPER-ONLY."), path=f"{long_dir}/f1.py"),
                        *[dict(finding(n), path=f"{long_dir}/f{n}.py") for n in range(2, 9)],
@@ -214,8 +214,40 @@ class FallbackTests(unittest.TestCase):
         self.assertIn("1 finding left out: it could not be cleared for publication.", retry)
         self.assertNotIn("` Finding 1 `", retry)
         # Every other line of the refused summary is posted as it was.
-        kept = [line for line in first.split("\n") if "` Finding 1 `" not in line]
-        self.assertEqual([line for line in retry.split("\n") if "left out" not in line], kept)
+        kept = [line if "` Finding 1 `" not in line else cli.LEFT_OUT_ROW for line in first.split("\n")]
+        lines = retry.split("\n")
+        count = lines.index("1 finding left out: it could not be cleared for publication.")
+        self.assertEqual(lines[count + 1], cli.LEFT_OUT_ROW)  # Before the first row, which stands where it was.
+        self.assertEqual(lines[:count] + lines[count + 1:], kept)
+
+    def test_the_retry_keeps_the_verification_positions_and_drops_the_left_out_details(self):
+        # The left-out finding's verification line repeats what the helper refused: kept, the retry is refused too.
+        def checked(n, note):
+            return finding(n, f"It names {note}." if note else "A finding.", verification_status="confirmed",
+                           verification_summary=dict(line=n, trigger=f"trigger of {n} {note}".strip(),
+                                                     consequence=f"consequence of {n}"))
+        value = report(checked(1, ""), checked(2, "HELPER-ONLY"), checked(3, ""))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(sent), 1)
+        lines = sent[0].split("\n")
+        rows = [line for line in lines if line.startswith("- ` src/cursor_pr/trusted.py `:") or line == cli.LEFT_OUT_ROW]
+        # The second row stands where finding 2 was, so "finding 3" still names the third row.
+        self.assertEqual(rows[1], cli.LEFT_OUT_ROW)
+        self.assertIn("` Confirmed Finding 3 `", rows[2])
+        self.assertTrue(any(line.startswith("- Verification details for finding 3 (head line 3)") for line in lines))
+        self.assertTrue(any(line.startswith("- Verification details for finding 1 (") for line in lines))
+        self.assertFalse(any("finding 2" in line for line in lines))
+        self.assertLess(lines.index("1 finding left out: it could not be cleared for publication."),
+                        lines.index(rows[0]))
 
     def test_a_policy_row_on_the_same_line_is_not_taken_for_the_finding_row(self):
         issue = finding(1, "Model text.")

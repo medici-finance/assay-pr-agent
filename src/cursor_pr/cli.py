@@ -1379,7 +1379,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             raise
         # The retry is the refused summary without the refused rows, every other line exactly as it was screened:
         # laid out again, the room they leave could show text the helper was never asked about.
-        text = without_rows(attempted["text"], rows, left_out)
+        text = without_rows(attempted["text"], rows, left_out, capped)
         if size_of(text) > FORGE_COMMENT_BYTES:
             raise err
         options, mine = dict(attempted["options"]), attempted["mine"]
@@ -1529,21 +1529,30 @@ def rendered_rows(text, issues, withheld):
     return rows
 
 
-def without_rows(text, rows, left_out):
-    """`text` without the rows of the findings in `left_out`, with one line counting them where the first row was.
-    `rows` are the (finding, row) pairs `rendered_rows` found in `text`, in order."""
-    lines, at, first, drop = text.split("\n"), 0, None, set()
+LEFT_OUT_ROW = "- Finding left out: it could not be cleared for publication."
+
+
+def without_rows(text, rows, left_out, capped):
+    """`text` with each row of a finding in `left_out` replaced by a fixed line, which keeps the positions the
+    verification lines name, those findings' verification lines dropped, and one line counting them before the
+    first row. `rows` are the (finding, row) pairs `rendered_rows` found in `text`, in order; `capped` is the
+    order the verification lines number."""
+    lines, at, first = text.split("\n"), 0, None
     for issue, row in rows:
         at = lines.index(row, at)
         first = at if first is None else first
         if any(issue is out for out in left_out):
-            drop.add(at)
+            lines[at] = LEFT_OUT_ROW
         at += 1
-    kept = [line for index, line in enumerate(lines) if index not in drop]
+    # Matched by position, not whole text: a verification line the summary shortened still goes.
+    details = tuple(head for position, issue in enumerate(capped, 1) if any(issue is out for out in left_out)
+                    for head in (f"- Verification details for finding {position} (",
+                                 f"- Verification details unavailable for finding {position}."))
+    lines = lines[:at] + [line for line in lines[at:] if not line.startswith(details)]
     count = len(left_out)
-    kept.insert(first, f"{count} finding{'s' if count > 1 else ''} left out: "
-                       f"{'they' if count > 1 else 'it'} could not be cleared for publication.")
-    return "\n".join(kept)
+    lines.insert(first, f"{count} finding{'s' if count > 1 else ''} left out: "
+                        f"{'they' if count > 1 else 'it'} could not be cleared for publication.")
+    return "\n".join(lines)
 
 
 def refused_within_cap(err, project, number, head, rows):
