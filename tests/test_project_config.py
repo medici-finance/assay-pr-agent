@@ -122,7 +122,8 @@ class DefaultBranchTest(unittest.TestCase):
 
     def test_an_unsafe_default_branch_is_refused(self):
         for name in (5, "", "-main", "/main", "main/", "a..b", "a//b", "a b", "a~1", "a^", "a:b", "a?", "a*", "a[",
-                     "a\\b", "a.lock", "a@{1}", "@", ".hidden", "a/.b", "x" * 256, "maïn"):
+                     "a\\b", "a.lock", "a@{1}", "@", ".hidden", "a/.b", "x" * 256, "maïn",
+                     "HEAD", "refs/heads/main", "a.lock/b"):
             with self.subTest(name=name), self.assertRaises(ValueError) as raised:
                 parse_projects([ROW | {"default_branch": name}])
             self.assertIn("default_branch", str(raised.exception))

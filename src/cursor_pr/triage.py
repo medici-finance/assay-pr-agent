@@ -12,6 +12,7 @@ import selectors
 import subprocess
 import sys
 import time
+from pathlib import Path
 
 from . import source
 from .config import load_config
@@ -37,6 +38,7 @@ COMMIT_SCAN = 10000
 COMMIT_BODY = 64 << 10
 # The end of a long commit body is kept too, since merge trailers and closing lines come last.
 COMMIT_TAIL = 4 << 10
+COMMIT_SUBJECT = 4 << 10
 MAX_TOUCHED = 500000
 # Each history scan reads at most this much of git log's output, as it streams, never all of it at once.
 MAX_LOG_BYTES = 32 << 20
@@ -129,9 +131,11 @@ class Forge:
         return self.call("changes-updated", (), LISTING_SECONDS)
 
 
-def git_env():
+def git_env(root):
     # No GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_* or other Git variables from the caller: Git reads only the checkout.
     env = {key: value for key, value in source.child_env().items() if not key.startswith("GIT_")}
+    # A checkout that holds no repository is an error: Git never looks above it for another repository to read.
+    env["GIT_CEILING_DIRECTORIES"] = str(Path(root).resolve().parent)
     # Never fetch a missing object of a partial clone, prompt, or take an optional lock: local objects only.
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     return env
@@ -150,7 +154,7 @@ class Git:
             result = subprocess.run(
                 ["git", "--literal-pathspecs", "--no-replace-objects", "-c", "log.showSignature=false",
                  "-c", "log.follow=false", "-C", str(self.root), *args],
-                input=data, capture_output=True, env=git_env(), timeout=remaining(self.deadline, GIT_SECONDS))
+                input=data, capture_output=True, env=git_env(self.root), timeout=remaining(self.deadline, GIT_SECONDS))
         except subprocess.TimeoutExpired:
             raise CallTimeout(f"git {args[0]} timed out") from None
         if result.returncode not in ok:
@@ -166,7 +170,7 @@ class Git:
         command = ["git", "--literal-pathspecs", "--no-replace-objects", "-c", "log.showSignature=false",
                    "-c", "log.follow=false", "-C", str(self.root), *args]
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                              env=git_env()) as proc, selectors.DefaultSelector() as selector:
+                              env=git_env(self.root)) as proc, selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
             output, capped = bytearray(), False
             try:
@@ -245,14 +249,13 @@ class Git:
         for entry in entries:
             parts = entry.strip(b"\n").split(b"\x1f", 2)
             if len(parts) == 3:
-                body = parts[2]
+                subject, body = parts[1], parts[2]
+                if len(subject) > COMMIT_SUBJECT:  # Git joins a whole first paragraph into the subject.
+                    subject = without_cut_word(subject[:COMMIT_SUBJECT], subject, end=True)
                 if len(body) > COMMIT_BODY:
-                    # Each side loses the word the cut went through, so a cut "#123" never reads as "#12".
                     head, tail = body[:COMMIT_BODY - COMMIT_TAIL], body[-COMMIT_TAIL:]
-                    head = re.sub(rb"\S+\Z", b"", head) if not body[len(head):len(head) + 1].isspace() else head
-                    tail = re.sub(rb"\A\S+", b"", tail) if not body[-COMMIT_TAIL - 1:-COMMIT_TAIL].isspace() else tail
-                    body = head + b"\n" + tail
-                self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], parts[1], body)))
+                    body = without_cut_word(head, body, end=True) + b"\n" + without_cut_word(tail, body, end=False)
+                self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], subject, body)))
         del entries
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
@@ -383,6 +386,19 @@ class Git:
             "grep", "-q", "-I", "-F", "-w", "--no-textconv", "-e", name, self.head, "--", ok=(0, 1))[0] == 0)
 
 
+def without_cut_word(part, whole, *, end):
+    """A cut piece of whole without the word the cut went through, so a cut "#123" never reads as "#12". The piece is
+    whole's start (end=True: the cut is at its end) or its end. Linear: a byte search, never a backtracking match."""
+    if end:
+        if whole[len(part):len(part) + 1].isspace() or not part:
+            return part
+        return part[:max(part.rfind(space) for space in (b" ", b"\t", b"\n", b"\r", b"\f", b"\v")) + 1]
+    if whole[-len(part) - 1:-len(part)].isspace() or not part:
+        return part
+    found = re.search(rb"\s", part)
+    return part[found.start():] if found else b""
+
+
 def references(project, text, limit=500):
     """Same-project references in text, in order and without repeats, as (kind, number).
 
@@ -471,7 +487,7 @@ def without_code(text):
     text = (text or "").replace("\r\n", "\n")
     if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}|\t|[ \t]{0,3}>)", text):
         return text
-    lines, closer, closer_indent, paragraph, quoted = [], None, 0, [], False
+    lines, closer, opened_at, paragraph, quoted = [], None, 0, [], False
 
     def flush():
         # A code span may cross line breaks, but not out of its paragraph. Each line's own spans are masked as well,
@@ -513,7 +529,7 @@ def without_code(text):
                 fence = opener.group(2) or opener.group(3)
                 # A closer indented four or more past the opener is the block's own text: the fence stays open.
                 closer = re.compile(rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$")
-                closer_indent = len(opener.group(1).expandtabs(4)) + 3
+                opened_at = len(opener.group(1).expandtabs(4))
                 lines.append("")
                 continue
             if line.strip() and re.match(r"(?: {4}|\t)", line):
@@ -522,8 +538,15 @@ def without_code(text):
             quoted = False
             lines.append("")  # A blank line, spaces alone included: it ends a paragraph and a block quote.
             continue
-        if closer.match(line) and len(line[:len(line) - len(line.lstrip(" \t"))].expandtabs(4)) <= closer_indent:
-            closer = None
+        indent = len(line[:len(line) - len(line.lstrip(" \t"))].expandtabs(4))
+        if closer.match(line) and indent <= opened_at + 3:
+            if indent < opened_at:
+                # Shallower than the opener, as when a fence in a list item is followed by one at the margin: it may
+                # end the item and open a fence of its own, so the block stays masked until that one closes.
+                run = line.strip()
+                closer, opened_at = re.compile(rf"[ \t]*{re.escape(run[0])}{{{len(run)},}}[ \t]*$"), indent
+            else:
+                closer = None
         lines.append("")
     flush()
     return "\n".join(lines)

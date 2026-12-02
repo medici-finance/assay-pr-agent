@@ -162,9 +162,11 @@ def project_base(row):
 
 def safe_branch(name):
     """A branch name Git accepts and no command can read as an option or a revision expression: ASCII letters,
-    digits, ".", "_", "-" and "/" separators, at most 200 characters."""
+    digits, ".", "_", "-" and "/" separators, at most 200 characters. Not HEAD and not a full ref name: the name as
+    the forge reports it."""
     return (isinstance(name, str)
-            and re.fullmatch(r"(?!.*\.\.)(?!.*//)(?!.*/[.-])(?!.*\.lock$)(?!.*[/.]$)[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}",
+            and re.fullmatch(r"(?!.*\.\.)(?!.*//)(?!.*/[.-])(?!.*\.lock(?:/|$))(?!.*[/.]$)(?!HEAD$)(?!refs/)"
+                             r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}",
                              name) is not None)
 
 

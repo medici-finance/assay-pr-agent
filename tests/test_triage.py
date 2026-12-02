@@ -1331,6 +1331,32 @@ class RevisionFourRoundTwoCorrectnessTests(TriageCase):
         self.assertEqual(report["commits"], [])
 
 
+class RevisionFourRoundThreePerformanceTests(TriageCase):
+    def test_the_body_cut_is_linear(self):
+        body = b"x" * (triage.COMMIT_BODY - triage.COMMIT_TAIL - 10) + b" y" + b"z" * 20000
+        started = time.monotonic()
+        head = triage.without_cut_word(body[:triage.COMMIT_BODY - triage.COMMIT_TAIL], body, end=True)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertTrue(head.endswith(b" "))
+
+    def test_a_long_subject_is_cut_without_shortening_a_reference(self):
+        commit(self.repo, "x" * (triage.COMMIT_SUBJECT - 4) + " #123" + "y" * 100)
+        report = triage.report_issue(self.project("github"), 12, FakeForge([issue(12, "Other")]))
+        self.assertEqual(report["commits"], [])
+
+
+class RevisionFourRoundThreeSafetyTests(TriageCase):
+    def test_a_checkout_that_is_no_repository_never_reads_the_one_above(self):
+        inner = self.repo / "empty-checkout"
+        inner.mkdir()
+        project = Project("github", URLS["github"], "org/repo", inner, frozenset({1}))
+        with self.assertRaises(triage.TriageError):
+            triage.report_issue(project, 5, FakeForge([issue(5, "Widget")]))
+
+    def test_a_fence_closed_shallower_than_it_opened_opens_another(self):
+        self.assertEqual(triage.links(self.project("github"), "- item\n\n    ```\n    x\n```\nFixes #5\n```"), {})
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),
