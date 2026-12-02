@@ -11,7 +11,7 @@ import httpx
 from . import severity
 from .receipt import attribution as footer_line
 from .gitlab_tls import client_options
-from .scanners import fence, safe_path, withheld as refused
+from .scanners import fence, safe_path
 from .source import ReviewError, check_publication, reviewer_token, withheld_identifiers
 
 log = logging.getLogger(__name__)
@@ -90,34 +90,13 @@ def annotation_rows(findings, withheld):
     return rows
 
 
-def annotated(findings):
-    """The model findings an annotation may carry. One past the cap that the comment leaves out is left out here
-    too: one the forge helper refused when asked (`refused`, see cli.screen_past_cap), or whose text the local
-    check refuses, as the annotation quotes it (cut, line breaks joined). The helper refuses the whole check for
-    one such annotation."""
-    def kept(f):
-        if not f.get("beyond_cap"):
-            return True
-        return not f.get("refused") and not any(isinstance(f.get(key), str) and refused(fence(f[key], limit))
-                                                for key, limit in (("path", None), ("title", 255), ("message", 700)))
-    return [f for f in findings if kept(f)]
-
-
-def annotation_groups(value, withheld=()):
-    """(model rows within the cap, policy rows, model rows past the cap), each in the slots the ones before
-    leave: findings past the cap never take a slot the policy findings had before they were shown."""
-    findings = annotated(value["findings"])
-    capped = annotation_rows([f for f in findings if not f.get("beyond_cap")], withheld)[:ANNOTATIONS]
-    policy = annotation_rows(value.get("policy_findings", []), withheld)[:ANNOTATIONS - len(capped)]
-    past = annotation_rows([f for f in findings if f.get("beyond_cap")], withheld)
-    return capped, policy, past[:ANNOTATIONS - len(capped) - len(policy)]
-
-
 def annotations(value, *, withheld=()):
-    """Model annotations within the cap ranked as they always were, then policy findings, then the model findings
-    past the cap, each in the slots left over."""
-    capped, policy, past = annotation_groups(value, withheld)
-    return capped + policy + past
+    """Model annotations ranked and capped as they always were; policy findings take only the slots left over.
+    Only the findings within the cap: the ones past it are in the review comment, the JSON report and SARIF, and
+    as annotations they could take the check run past what the forge helper publishes."""
+    rows = annotation_rows([f for f in value["findings"] if not f.get("beyond_cap")], withheld)[:ANNOTATIONS]
+    spare = ANNOTATIONS - len(rows)
+    return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 
 
 def rerun_external_id(check, head):
@@ -139,25 +118,21 @@ def attribution(value):
     return "\n\n" + footer_line(receipt) if isinstance(receipt, dict) and "agent_version" in receipt else ""
 
 
-def limit_note(value, groups=None):
-    """Fixed text and counts, when GitHub's annotation limit leaves out model findings with a line."""
-    capped, _, past = groups if groups is not None else annotation_groups(value)
-    # Those with a line an annotation can mark: the groups hold them all unless the limit cut them.
-    count = len(annotation_rows(annotated(value["findings"]), ()))
-    if count <= (marked := len(capped) + len(past)):
+def limit_note(value):
+    """Fixed text and counts, when model findings past the cap have no annotation."""
+    past = sum(bool(f.get("beyond_cap")) for f in value["findings"])
+    if not past:
         return ""
-    return (f"\n\nAnnotations mark {marked} of the {count} model findings with a line, those within the cap "
-            "first; the JSON report and SARIF log list every finding.")
+    return (f"\n\nAnnotations mark the model findings within the cap only; the {past} past it are in the "
+            "review comment, the JSON report and the SARIF log.")
 
 
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):
-    groups = annotation_groups(value, withheld)
     body = {"name": NAME, "head_sha": head, "status": "completed",
             "conclusion": "success" if value["state"] in COMPLETE else "failure", "details_url": url,
-            "output": {"title": title,
-                       "summary": f"Assay PR Agent review of {head}\n\n{detail}{limit_note(value, groups)}"
-                                  f"{attribution(value)}",
-                       "annotations": [row for group in groups for row in group]}}
+            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}{limit_note(value)}"
+                                                  f"{attribution(value)}",
+                       "annotations": annotations(value, withheld=withheld)}}
     if external_id is not None:
         body["external_id"] = external_id  # Lets a failed rerun tell its own check from another review's.
     return body

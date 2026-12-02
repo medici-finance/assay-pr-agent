@@ -428,15 +428,32 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         summary = sent[0]
         self.assertNotIn("ghp_", summary)
-        self.assertIn("1 more finding past the cap left out: they held text the forge does not publish.", summary)
+        self.assertIn("1 more finding past the cap left out: the forge did not accept them for publication.", summary)
         for n in (7, 9):
             self.assertEqual(summary.count(f"` Finding {n} `"), 1, n)
-        # Asked once together, then in halves: never once per publication point.
-        self.assertLessEqual(len(asked), 4)
+        # Asked once together, then in halves (all; [7]; [8, 9]; [8]; [9]): never once per publication point.
+        self.assertEqual(len(asked), 5)
         self.assertTrue(report["findings"][7]["refused"])
-        annotations = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
-        self.assertNotIn("ghp_", json.dumps(annotations))
-        self.assertEqual(len(annotations["output"]["annotations"]), 8)
+        self.assertNotIn("ghp_", json.dumps(forge_status.github(report, "https://example.org", "reviewed", "Detail.",
+                                                                self.head)))
+
+    def test_rows_too_many_for_one_ask_are_screened_in_groups_and_none_is_lost(self):
+        # Forty rows of 900 bytes are more than the helper takes in one body: no group may be refused for its size.
+        report = self.report(6, 40, message="m" * 900)
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if len(publication["Body"].encode("utf-8")) > 16 * 1024:
+                raise source.ReviewError("refused: body too large")
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
+        self.assertFalse(any(row.get("refused") for row in report["findings"]))
+        joined = "".join(sent)
+        for n in range(7, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
 
     def test_a_refused_finding_past_the_cap_never_stops_the_follow_ups(self):
         report = self.report(6, 40, message="m" * 900)
@@ -514,7 +531,7 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
         joined = "".join(call.args[3] for call in post.call_args_list)
         self.assertNotIn("Acme-Internal", joined)
-        self.assertIn("1 more finding past the cap left out: they held text the forge does not publish.", joined)
+        self.assertIn("1 more finding past the cap left out: the forge did not accept them for publication.", joined)
 
     def test_a_security_review_shows_findings_past_its_cap(self):
         rows = [{"file": "app.py", "line": n, "end_line": n, "relevant_code": f"line {n}", "severity": "high",
@@ -550,15 +567,14 @@ class MoreFindingsTests(unittest.TestCase):
                    if key in ("title", "rule", "message", "uncertain") else value for key, value in issue.items()}
         self.assertLess(more_findings.size_of(security.finding_row(bounded)), more_findings.ROW_BYTES)
 
-    def test_the_check_run_says_when_annotations_stop_short(self):
-        for count, noted in ((50, False), (51, True)):
-            with self.subTest(count=count):
-                report = dict(self.report(6, count - 6), head=self.head)
-                # A finding without a line gets no annotation and is not counted as one the limit left out.
-                report["findings"].append(dict(self.finding(0), line=None))
+    def test_the_check_run_annotates_findings_within_the_cap_and_names_the_rest(self):
+        for past, noted in ((0, False), (60, True)):
+            with self.subTest(past=past):
+                report = dict(self.report(6, past, message="m" * 900), head=self.head)
                 body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
-                self.assertEqual(len(body["output"]["annotations"]), 50)
-                self.assertEqual(f"Annotations mark 50 of the {count} model findings with a line" in body["output"]["summary"], noted)
+                # Annotations past the cap could take the check run past what the forge helper publishes.
+                self.assertEqual(len(body["output"]["annotations"]), 6)
+                self.assertEqual(f"the {past} past it are in the review comment" in body["output"]["summary"], noted)
 
     def test_an_overflowing_summary_with_a_file_without_text_still_posts(self):
         report = self.report(6, 3, message="m" * 4000)
@@ -575,7 +591,7 @@ class MoreFindingsTests(unittest.TestCase):
         bodies = self.posts(report)
         joined = "".join(bodies)
         self.assertNotIn("admin@example.com", joined)
-        self.assertIn("1 more finding past the cap left out: they held text the forge does not publish.", bodies[0])
+        self.assertIn("1 more finding past the cap left out: the forge did not accept them for publication.", bodies[0])
         self.assertIn("<details><summary>More findings: 2 past the 6-finding cap</summary>", bodies[0])
         for n in (7, 9):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
@@ -616,13 +632,6 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual(post.call_count, 1)
         self.assertEqual((report["follow_ups"]["state"], report["follow_ups"]["error"]), ("failed", "'missing'"))
 
-    def test_a_refused_finding_past_the_cap_gets_no_annotation(self):
-        report = dict(self.report(6, 3), head=self.head)
-        report["findings"][7]["message"] = "Mail admin@example.com for access."
-        body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
-        self.assertNotIn("admin@example.com", json.dumps(body))
-        self.assertEqual(len(body["output"]["annotations"]), 8)
-
     def test_a_security_count_of_refused_findings_sits_in_the_kept_heading(self):
         rows = [{"path": "app.py", "line": n, "end_line": n, "severity": "high", "rule": "Rule",
                  "title": f"Finding {n}", "message": "Introduced here.", "uncertain": "none"} for n in range(1, 11)]
@@ -632,8 +641,8 @@ class MoreFindingsTests(unittest.TestCase):
                   "dropped": [], "omitted": [], "security": {"answered": True}}
         text = "\n".join(security.comment(report))
         self.assertIn("**Findings**\n\n1 more finding past the 8-finding cap follows the others, under More "
-                      "findings below, and in follow-up comments when this one cannot hold them.\n\n1 more finding past the cap left out: they "
-                      "held text the forge does not publish.\n", text)
+                      "findings below, and in follow-up comments when this one cannot hold them.\n\n1 more finding past the cap left out: the "
+                      "forge did not accept them for publication.\n", text)
 
     def test_a_follow_up_is_the_reviewers_own_comment_not_discussion(self):
         from cursor_pr import context
@@ -642,29 +651,6 @@ class MoreFindingsTests(unittest.TestCase):
         for body in bodies:
             self.assertTrue(context.is_review_summary(body), body[:120])
         self.assertFalse(context.is_review_summary(f"Cursor review of {self.head}, continued (1 of 2)\nI disagree."))
-
-    def test_a_refused_shape_split_by_a_line_break_past_the_cap_gets_no_annotation(self):
-        report = dict(self.report(6, 3), head=self.head)
-        report["findings"][7]["message"] = "Call +1\n2025550123 for access."
-        body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
-        self.assertNotIn("2025550123", json.dumps(body))
-
-    def test_refused_text_past_what_an_annotation_quotes_does_not_withhold_it(self):
-        report = dict(self.report(6, 3), head=self.head)
-        report["findings"][7]["message"] = "x " * 400 + "Mail admin@example.com for access."
-        body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
-        self.assertEqual(len(body["output"]["annotations"]), 9)
-        self.assertNotIn("admin@example.com", json.dumps(body))
-
-    def test_findings_past_the_cap_take_no_annotation_slot_from_a_policy_finding(self):
-        report = dict(self.report(6, 60), head=self.head)
-        report["policy_findings"] = [dict(path="ci/policy.yml", line=1, end_line=1, title="Policy changed",
-                                          message="A review policy file changed.")]
-        body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
-        annotations = body["output"]["annotations"]
-        self.assertEqual(len(annotations), 50)
-        self.assertEqual(annotations[6]["path"], "ci/policy.yml")
-        self.assertIn("Annotations mark 49 of the 66 model findings with a line", body["output"]["summary"])
 
     def test_the_summary_points_to_findings_past_the_cap_when_it_has_no_room_for_their_section(self):
         report = self.report(6, 3, message="m" * 900)

@@ -1104,7 +1104,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
         if len(text.encode("utf-8")) > security.MAX_COMMENT_BYTES:
             raise ReviewError("Security review exceeded the forge comment limit")
-        published = post_comment(project, int(number), head, text, state, keep_body=bool(rows), **options)
+        published = post_comment(project, int(number), head, text, state, **options,
+                                 keep_body=any(issue.get("beyond_cap") for issue in report["findings"]))
         published = published if isinstance(published, str) else text
         label = providers.LABELS[report.get("provider", "cursor")]
         post_follow_ups(project, int(number), head, state, f"{label} security review of {head}", published,
@@ -1195,7 +1196,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     past_header = [more_findings.pointer(len(more_rows), cap)] if more_rows else []
     if refused_more := len(all_more_rows) - len(more_rows):
         past_header.append(f"{refused_more} more finding{'s' if refused_more > 1 else ''} past the cap left out: "
-                           "they held text the forge does not publish.")
+                           "the forge did not accept them for publication.")
     # Only the findings within the cap: the section is the one place a finding past the cap appears in the
     # summary, and only with the rows the forge helper accepted (see screen_past_cap).
     verification = [verification_line(issue, position) for position, issue in enumerate(capped, 1)
@@ -1291,7 +1292,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
     def format_comment(lines, attribution):
         footer = receipt.footer(lines, report.get("receipt") if attribution else None)
-        header = top + (past_header if attribution else [past_cap_digest(report).rstrip("\n")])
+        header = top + (past_header if attribution else
+                        [line for line in [past_cap_digest(report).rstrip("\n")] if line])
         text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
@@ -1334,7 +1336,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         raise ReviewError("Review exceeded the forge comment limit")
     if recovery is not None:
         options["recovery"] = recovery
-    published = post_comment(project, int(number), head, text, state, keep_body=bool(more_rows), **options)
+    # Kept whenever there are findings past the cap, accepted or not, so the kept body is always the latest.
+    published = post_comment(project, int(number), head, text, state, keep_body=bool(past_cap), **options)
     published = published if isinstance(published, str) else text  # A stand-in that returns nothing posts it.
     post_follow_ups(project, int(number), head, state, f"{label} review of {head}", published, more_rows, cap,
                     report=report, before_post=before_post)
@@ -1360,9 +1363,11 @@ def deep_ranks(deep_findings):
 
 
 # A finding past the cap reaches a forge only once the forge helper has accepted its row. The screening asks the
-# helper about rows together and splits a refused group in halves, within this many asks of at most this long.
+# helper about rows together and splits a refused group in halves, within this many asks of at most this long,
+# and stops asking once the screening as a whole has taken this long.
 SCREEN_ASKS = 16
 SCREEN_SECONDS = 15
+SCREEN_BUDGET_SECONDS = 60
 
 
 def screen_past_cap(project, number, head, report, withheld=()):
@@ -1380,9 +1385,11 @@ def screen_past_cap(project, number, head, report, withheld=()):
     for issue in report["findings"]:
         if issue.get("beyond_cap") and not issue.get("refused"):
             row = security.finding_row(issue) if security_review else more_row(issue, withheld)
-            if row is not None:
+            if row is None:
+                issue["refused"] = True  # The local check refused it: left out everywhere as well.
+            else:
                 pending.append((issue, row))
-    state = {"asks": 0, "stopped": False}
+    state = {"asks": 0, "stopped": False, "until": time.monotonic() + SCREEN_BUDGET_SECONDS}
 
     def refuse(group, why):
         for issue, _ in group:
@@ -1390,35 +1397,38 @@ def screen_past_cap(project, number, head, report, withheld=()):
         print(f"cursor-review: {len(group)} finding{'s' if len(group) > 1 else ''} past the cap left out: {why}",
               file=sys.stderr)
 
-    def screen(group, refused=False):
-        """Whether every row of `group` was accepted; `refused` when the group is already known to be refused."""
-        if state["stopped"] or state["asks"] >= SCREEN_ASKS:
+    def screen(group):
+        if state["stopped"] or state["asks"] >= SCREEN_ASKS or time.monotonic() >= state["until"]:
             refuse(group, "the forge helper could not be asked")
-            return False
-        if not refused:
-            state["asks"] += 1
-            try:
-                check_publication(project, number, head, "".join(row + "\n" for _, row in group),
-                                  timeout=SCREEN_SECONDS)
-                return True
-            except (subprocess.TimeoutExpired, OSError):
-                state["stopped"] = True  # No answer: asking again would only spend the review's time.
-                refuse(group, "the forge helper did not answer")
-                return False
-            except Exception:  # noqa: BLE001  A refusal, or an error the helper reported: the rows must not go out.
-                pass
+            return
+        state["asks"] += 1
+        try:
+            check_publication(project, number, head, "".join(row + "\n" for _, row in group), timeout=SCREEN_SECONDS)
+            return
+        except (subprocess.TimeoutExpired, OSError):
+            state["stopped"] = True  # No answer: asking again would only spend the review's time.
+            refuse(group, "the forge helper did not answer")
+            return
+        except Exception:  # noqa: BLE001  A refusal, or an error the helper reported: the rows must not go out.
+            pass
         if len(group) == 1:
             refuse(group, "the forge helper refused it")
-            return False
+            return
         half = len(group) // 2
-        if screen(group[:half]):
-            screen(group[half:], refused=True)  # The first half passed, so the refusal is in the second.
-        else:
-            screen(group[half:])
-        return False
+        screen(group[:half])
+        screen(group[half:])
 
-    if pending:
-        screen(pending)
+    # Asked in groups that fit one comment, so the helper's size limit never reads as a refusal of the rows.
+    group, size = [], 0
+    for item in pending:
+        row_size = size_of(item[1]) + 1
+        if group and size + row_size > more_findings.COMMENT_BYTES - more_findings.FOLLOW_UP_RESERVE:
+            screen(group)
+            group, size = [], 0
+        group.append(item)
+        size += row_size
+    if group:
+        screen(group)
 
 
 def past_cap_digest(report):
@@ -3150,11 +3160,6 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                       and not getattr(args, "shepherd_evidence", False))
     # Only an automatic review rechecks its eligibility before each derived write.
     automatic_writes = {"before_post": before_post} if before_post is not None else {}
-    if publish_status and getattr(args, "forge_project", None) is not None and getattr(args, "change", None):
-        # The check run's annotations take only findings past the cap the forge helper accepted. A posted
-        # summary has already asked; a check run without one asks here.
-        screen_past_cap(args.forge_project, int(args.change.rsplit("#", 1)[1]), report["head"], report,
-                        withheld_identifiers(args.forge_project.visibility))
     report["forge_status"] = forge_status.outcome(args, report, **automatic_writes) if publish_status else "skipped"
     args.check_posted = report["forge_status"] == "posted"
     if report["forge_status"] == "failed":

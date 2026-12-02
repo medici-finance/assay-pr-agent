@@ -508,9 +508,11 @@ def comment(report, *, receipt_lines=(), attribution=True, past_cap=True):
     # In the section's heading, which is always kept: the follow-up comments could not carry them either.
     refused = sum(row is None for row in more)
     refusal = ([f"{refused} more finding{'s' if refused > 1 else ''} past the cap left out: "
-                "they held text the forge does not publish.", ""] if refused else [])
+                "the forge did not accept them for publication.", ""] if refused else [])
     if shown := sum(row is not None for row in more):
         refusal = [more_findings.pointer(shown, MAX_FINDINGS), "", *refusal]
+    if not past_cap:
+        refusal = []  # The retry keys: what the forge accepted past the cap can differ from run to run.
     # attribution=False: the plain line, which the retry keys are fitted with.
     footer = receipt.footer(receipt_lines, report.get("receipt") if attribution else None)
     sections = []  # (heading lines, rows): headings are always kept, rows only as room allows.
