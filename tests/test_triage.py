@@ -1357,6 +1357,33 @@ class RevisionFourRoundThreeSafetyTests(TriageCase):
         self.assertEqual(triage.links(self.project("github"), "- item\n\n    ```\n    x\n```\nFixes #5\n```"), {})
 
 
+class RevisionFourRoundFourTests(TriageCase):
+    def test_an_html_comment_holds_no_directive(self):
+        for text in ("<!-- e.g. Fixes #123 -->", "<!--\nFixes #123\n-->", "<!-- never closed\nFixes #123"):
+            with self.subTest(text=text):
+                self.assertEqual(triage.links(self.project("github"), text), {})
+        self.assertEqual(triage.links(self.project("github"), "<!-- note -->\nFixes #5"), {5: "closes"})
+        self.assertEqual(triage.without_code("a<!--x\ny-->b").count("\n"), 1)
+
+    def test_a_fence_on_a_list_marker_line_is_a_fence(self):
+        for text in ("- ```sh\n  fixes #5\n  ```", "1. ~~~\n   Closes #5\n   ~~~"):
+            with self.subTest(text=text):
+                self.assertEqual(triage.links(self.project("github"), text), {})
+        self.assertEqual(triage.links(self.project("github"), "- ```sh\n  x\n  ```\nFixes #5"), {5: "closes"})
+
+    def test_a_keyword_needs_a_space_or_colon_before_its_reference(self):
+        for provider in ("github", "gitlab"):
+            with self.subTest(forge=provider):
+                self.assertNotEqual(triage.links(self.project(provider), "fixes#5"), {5: "closes"})
+                self.assertEqual(triage.links(self.project(provider), "Fixes: #5"), {5: "closes"})
+
+    def test_a_description_at_the_helpers_bound_loses_its_cut_word(self):
+        body = "x" * (triage.HELPER_TEXT - 9) + " Fixes #12"
+        forge = FakeForge([issue(12, "Other")], [change(9, "Work", body)])
+        report = triage.report_issue(self.project("github"), 12, forge)
+        self.assertFalse(report["delivered"])
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),

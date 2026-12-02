@@ -39,6 +39,7 @@ COMMIT_BODY = 64 << 10
 # The end of a long commit body is kept too, since merge trailers and closing lines come last.
 COMMIT_TAIL = 4 << 10
 COMMIT_SUBJECT = 4 << 10
+HELPER_TEXT = 64 << 10  # The helper's bound on each title and body it returns.
 MAX_TOUCHED = 500000
 # Each history scan reads at most this much of git log's output, as it streams, never all of it at once.
 MAX_LOG_BYTES = 32 << 20
@@ -399,6 +400,15 @@ def without_cut_word(part, whole, *, end):
     return part[found.start():] if found else b""
 
 
+def uncut(text):
+    """Forge text without the word the helper's 64 KiB bound may have cut through, so a cut "#123" never reads as
+    "#12". Text that only reaches the bound loses one word, which is harmless."""
+    text = text if isinstance(text, str) else ""
+    if len(text) * 4 < HELPER_TEXT - 4 or len(text.encode()) < HELPER_TEXT - 4:
+        return text
+    return text[:max(text.rfind(space) for space in (" ", "\t", "\n", "\r", "\f", "\v")) + 1]
+
+
 def references(project, text, limit=500):
     """Same-project references in text, in order and without repeats, as (kind, number).
 
@@ -476,7 +486,22 @@ def without_spans(text, extra=()):
     return "".join(kept)
 
 
-PARAGRAPH_BREAK = re.compile(r"[ \t]{0,3}>|[ \t]*(?:`{3,}(?![^`]*`)|~{3,})|(?: {4}|\t)")
+# A fence opens at any indent, after a list marker too ("- ```sh"): treating more as code only removes flags.
+FENCE = r"([ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)?)(?:(`{3,})(?![^`]*`)|(~{3,}))"
+PARAGRAPH_BREAK = re.compile(rf"[ \t]{{0,3}}>|{FENCE}|(?: {{4}}|\t)")
+
+
+def without_comments(text):
+    """Text with each HTML comment blanked, line breaks kept: a template's example there is never rendered. One left
+    open runs to the end. Linear: each comment is found with one search for its end."""
+    kept, position = [], 0
+    while (start := text.find("<!--", position)) != -1:
+        end = text.find("-->", start + 4)
+        end = len(text) if end == -1 else end + 3
+        kept += [text[position:start], "\n" * text.count("\n", start, end)]
+        position = end
+    kept.append(text[position:])
+    return "".join(kept)
 
 
 def without_code(text):
@@ -485,6 +510,8 @@ def without_code(text):
     keywords and revert lines alike. Line breaks are kept, so a keyword never reaches a reference on another line.
     Where Markdown is ambiguous here, more is masked: that only ever removes flags."""
     text = (text or "").replace("\r\n", "\n")
+    if "<!--" in text:
+        text = without_comments(text)
     if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}|\t|[ \t]{0,3}>)", text):
         return text
     lines, closer, opened_at, paragraph, quoted = [], None, 0, [], False
@@ -523,7 +550,7 @@ def without_code(text):
                 continue
             # CommonMark: a backtick fence's info string has no backtick, so "```x```" is a code span, not a fence.
             # At any indent, as inside a list item: treating more as code only removes flags.
-            opener = re.match(r"([ \t]*)(?:(`{3,})(?![^`]*`)|(~{3,}))", line)
+            opener = re.match(FENCE, line)
             if opener:
                 quoted = False
                 fence = opener.group(2) or opener.group(3)
@@ -569,7 +596,7 @@ def links(project, text):
     listed = REF_LIST if project.provider == "gitlab" else f"({REF})"
     # "issue #5" leaves "issue " in the matched list; references() finds the number either way.
     for words, how in ((REFERRING, "refers"), (CLOSING[project.provider], "closes")):
-        for match in re.finditer(rf"(?i)\b(?:{words})\b:?[ \t]*{listed}", text or ""):
+        for match in re.finditer(rf"(?i)\b(?:{words})\b(?::[ \t]*|[ \t]+){listed}", text or ""):
             put(references(project, match.group(1)), how)
     return out
 
@@ -607,6 +634,8 @@ class Context:
             if listing.get("incomplete"):
                 reason = listing.get("limitReason") or "incomplete"
                 self.notes.append(f"{name} listing stopped early ({clean(reason, 40)})")
+        for row in [*changes.get("records", []), *issues.get("records", [])]:
+            row["title"], row["body"] = uncut(row.get("title")), uncut(row.get("body"))
         self.changes = {row["number"]: row for row in changes.get("records", [])}
         self.changes_complete = not changes.get("incomplete")
         # GitHub numbers issues and pull requests in one sequence: a number the change listing holds is never an issue.
@@ -696,6 +725,7 @@ class Context:
                     self.stalled = isinstance(exc, CallTimeout)
             for row in answer.get("items", []):
                 if row.get("number") in batch:
+                    row["title"], row["body"] = uncut(row.get("title")), uncut(row.get("body"))
                     self.known[row["number"]] = row
             for row in answer.get("refused", []):
                 # Not found or gone (a confidential issue the token cannot see is not found too), a record the forge
