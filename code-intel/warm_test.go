@@ -297,35 +297,32 @@ func TestTheWorkerDropsAWarmHeadWhenTheVolumeIsLow(t *testing.T) {
 
 // The head the worker is running keeps its entry: a newer warm head of the repository does not
 // replace it, and a review needing room does not take it, so a review asking for the running head
-// can always promote it.
-func TestTheRunningHeadKeepsItsEntry(t *testing.T) {
-	store := testStore(t)
-	running := strings.Repeat("a", 40)
-	store.EnqueueWarm(repoName, running, 4, 1, time.Now())
-	store.WriteStatus(Status{Repo: repoName, SHA: running, State: StateRunning, Updated: time.Now()})
-	for _, sha := range []string{"b", "c", "d"} {
-		enqueue := store.Enqueue
-		if sha == "b" {
-			enqueue = store.EnqueueWarm // a newer warm head: it must not replace the running one
-		}
-		if err := enqueue(repoName, strings.Repeat(sha, 40), 4, 1, time.Now()); err != nil {
-			t.Fatalf("%s: %v", sha, err)
-		}
-	}
-	// A full queue: a review takes the newer warm head's place, not the running one's.
-	if err := store.Enqueue(repoName, strings.Repeat("e", 40), 4, 1, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.Promote(repoName, running); err != nil {
-		t.Fatal(err)
-	}
-	if _, promoted := store.ReviewWaiting(store.queuePath(repoName, running)); !promoted {
-		t.Fatal("the running head's entry was replaced or taken, so promotion found nothing")
-	}
-	// No room left but the running head's: a review is refused, not given it.
-	if err := store.Enqueue(repoName, strings.Repeat("f", 40), 4, 1, time.Now()); !errors.Is(err, errQueueFull) &&
-		!errors.Is(err, errRepoQueueFull) {
-		t.Fatalf("%v", err)
+// A review asking for the head being warmed promotes the run even when its entry is gone: a newer
+// warm head replaced it, or a review took its place. The run then sees a review-time entry of its
+// own and does not yield.
+func TestAReviewPromotesARunningHeadWhoseEntryIsGone(t *testing.T) {
+	for _, gone := range []string{"superseded", "taken"} {
+		t.Run(gone, func(t *testing.T) {
+			api, store := testAPI(t, Allowed)
+			h := api.Handler()
+			call(t, h, "POST", "/v1/index", "good", warmBody(sha1))
+			store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateRunning, Updated: time.Now()})
+			if gone == "superseded" {
+				call(t, h, "POST", "/v1/index", "good", warmBody(strings.Repeat("b", 40)))
+			} else {
+				os.Remove(store.queuePath(repoName, sha1))
+			}
+			if _, err := os.Stat(store.queuePath(repoName, sha1)); err == nil {
+				t.Fatal("the entry is still there")
+			}
+			if w, out := call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`); w.Code != 200 ||
+				out["state"] != StateRunning {
+				t.Fatalf("%d %v", w.Code, out)
+			}
+			if _, promoted := store.ReviewWaiting(store.queuePath(repoName, sha1)); !promoted {
+				t.Fatal("the running head was not promoted: another review would preempt it")
+			}
+		})
 	}
 }
 
@@ -350,13 +347,13 @@ func TestAYieldedRunWhoseEntryWasDisplacedRunsLater(t *testing.T) {
 	store := testStore(t)
 	req := Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}
 	path := store.queuePath(repoName, sha1)
-	store.Restore(req, path, 8)
+	store.Restore(req, path, 8, 1)
 	if e := store.entries(); len(e) != 1 || !e[0].req.Warm || e[0].req.SHA != sha1 {
 		t.Fatalf("%+v", e)
 	}
 	os.Remove(path)
 	store.EnqueueWarm(repoName, strings.Repeat("b", 40), 8, 1, time.Now())
-	store.Restore(req, path, 8)
+	store.Restore(req, path, 8, 1)
 	if e := store.entries(); len(e) != 1 || e[0].req.SHA == sha1 {
 		t.Fatalf("a superseded head came back: %+v", e)
 	}
@@ -370,8 +367,19 @@ func TestRestoreRespectsTheQueueLimit(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	store.Restore(Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}, store.queuePath(repoName, sha1), 2)
+	store.Restore(Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}, store.queuePath(repoName, sha1), 2, 1)
 	if e := store.entries(); len(e) != 2 {
 		t.Fatalf("the queue holds %d entries past its limit of 2", len(e))
+	}
+	// Nor the repository's share: two of eight for each of four repositories.
+	store = testStore(t)
+	for _, sha := range []string{"b", "c"} {
+		if err := store.Enqueue(repoName, strings.Repeat(sha, 40), 8, 4, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	store.Restore(Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}, store.queuePath(repoName, sha1), 8, 4)
+	if e := store.entries(); len(e) != 2 {
+		t.Fatalf("the repository holds %d entries past its share of 2", len(e))
 	}
 }

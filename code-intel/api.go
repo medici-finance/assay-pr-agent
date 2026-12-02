@@ -200,8 +200,18 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 			// A review now waits for a head warming queued or is running: it leaves the warm tier, in its
 			// place, and a running warm run no longer yields.
 			// Promote only rewrites a waiting entry: one the worker has taken meanwhile stays taken.
+			// A running head's entry may be gone (superseded, or taken for a review's room): its
+			// run is promoted with a review-time entry of its own, or, in a queue full of reviews
+			// it would yield to anyway, left as it is.
 			a.queue.Lock()
-			err = a.store.Promote(body.Repo, body.SHA)
+			if st.State == StateRunning {
+				err = a.store.PromoteRunning(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
+				if errors.Is(err, errQueueFull) || errors.Is(err, errRepoQueueFull) {
+					err = nil
+				}
+			} else {
+				err = a.store.Promote(body.Repo, body.SHA)
+			}
 			a.queue.Unlock()
 			if err != nil {
 				errorJSON(w, http.StatusInternalServerError, "could not queue")

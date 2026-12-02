@@ -189,10 +189,11 @@ warm request never stands in a review's way:
 - a warm run gives the worker up to a review-time request: within one poll (2 s) the run is
   stopped, then its indexer killed and its job directory removed, which can take some seconds
   more. It goes back to the queue, not counted as an attempt, the indexes it had published are
-  removed, and it starts again after the review (dropped instead if the queue has filled);
+  removed, and it starts again after the review (dropped instead if the queue, the repository's
+  share or the warm half has filled meanwhile);
 - it replaces the repository's older warm entry, whose head the new one supersedes, once the new
-  entry is written. The entry of the head being indexed is never replaced or dropped, so a review
-  asking for that head always moves it ahead;
+  entry is written. A review asking for a head being warmed keeps the run from yielding even when
+  its entry has gone: it gets a review-time entry of its own, unless the queue is full of reviews;
 - it never queues a failed head again, so it spends none of a head's three attempts;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot
   be read), and the worker drops a warm head instead of running it when the volume has filled

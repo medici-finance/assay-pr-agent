@@ -348,7 +348,7 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			if err := w.store.WriteStatus(st); err != nil {
 				log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
 			}
-			w.store.Restore(req, path, DefaultAPIConfig.MaxQueue)
+			w.store.Restore(req, path, DefaultAPIConfig.MaxQueue, len(w.repos))
 			if published, err := filepath.Glob(filepath.Join(w.store.HeadDir(req.Repo, req.SHA), "*.scip")); err == nil {
 				for _, file := range published {
 					os.Remove(file)

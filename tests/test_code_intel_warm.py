@@ -65,7 +65,7 @@ class WarmRequestTests(unittest.TestCase):
     def test_a_refused_or_unreachable_service_is_dropped_without_raising(self):
         warm.SAID.said.clear()
         refused = httpx.Response(429, json={"error": "full"}, request=httpx.Request("POST", "http://x"))
-        for effect in (refused, httpx.ConnectError("down"), httpx.ReadTimeout("slow")):
+        for effect in (refused, httpx.ConnectError("down"), httpx.ReadTimeout("slow"), httpx.InvalidURL("bad")):
             with self.subTest(effect=effect), \
                     patch.object(warm.httpx, "post", **({"return_value": effect} if isinstance(effect, httpx.Response)
                                                        else {"side_effect": effect})), \

@@ -269,6 +269,13 @@ func (s *Store) Enqueue(repo, sha string, limit, repos int, now time.Time) error
 	return s.enqueue(repo, sha, limit, repos, now, false)
 }
 
+// PromoteRunning makes the run of a head a review now waits for its own: it promotes the head's
+// warm entry, or, when a newer warm head or a review took that entry's place, queues a review-time
+// one at the same path. Either way the run sees its entry review-time and no longer yields.
+func (s *Store) PromoteRunning(repo, sha string, limit, repos int, now time.Time) error {
+	return s.Enqueue(repo, sha, limit, repos, now)
+}
+
 // Promote makes a warm entry waiting for the head a review-time one, keeping its place. With
 // no entry it does nothing: it never queues a head the worker has just taken or finished.
 func (s *Store) Promote(repo, sha string) error {
@@ -334,35 +341,20 @@ func (s *Store) entries() []queueEntry {
 // writeEntry writes a queue entry; tests replace it.
 var writeEntry = writeAtomic
 
-// running reports the head of a queue entry the worker is indexing: its entry is never superseded
-// or taken for room, so a review asking for that head can always promote it.
-func (s *Store) running(e queueEntry) bool {
-	st, err := s.Status(e.req.Repo, e.req.SHA)
-	return err == nil && st.State == StateRunning
-}
-
 // Restore puts back the entry of a yielded warm run that a review took the place of meanwhile,
-// so the head runs after the reviews. A newer warm entry for the repository supersedes it, and a
-// queue of limit entries, or with its warm half taken, drops it: warming is best-effort.
-func (s *Store) Restore(req Request, path string, limit int) {
+// so the head runs after the reviews. A newer warm entry for the repository supersedes it, and it
+// is admitted as a warm request is, within the queue's limit, the repository's share and the warm
+// half, or dropped: warming is best-effort.
+func (s *Store) Restore(req Request, path string, limit, repos int) {
 	if _, err := os.Stat(path); err == nil {
 		return
 	}
-	entries := s.entries()
-	warm := 0
-	for _, e := range entries {
+	for _, e := range s.entries() {
 		if e.req.Warm && e.req.Repo == req.Repo {
 			return
 		}
-		if e.req.Warm {
-			warm++
-		}
 	}
-	if len(entries) >= limit || warm >= max(1, limit/2) {
-		return
-	}
-	b, _ := json.Marshal(req)
-	writeAtomic(path, b)
+	s.enqueue(req.Repo, req.SHA, limit, repos, req.Requested, true)
 }
 
 // ReviewWaiting reports a review-time request waiting in this toolset's queue besides the entry
@@ -393,7 +385,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 	var superseded []string
 	if warm {
 		for _, e := range s.entries() {
-			if e.req.Warm && e.req.Repo == repo && e.path != path && !s.running(e) {
+			if e.req.Warm && e.req.Repo == repo && e.path != path {
 				superseded = append(superseded, e.path)
 			}
 		}
@@ -414,7 +406,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 		// the oldest of any.
 		var oldest *queueEntry
 		for _, e := range s.entries() {
-			if e.req.Warm && (mine < share || e.req.Repo == repo) && !s.running(e) &&
+			if e.req.Warm && (mine < share || e.req.Repo == repo) &&
 				(oldest == nil || e.req.Requested.Before(oldest.req.Requested)) {
 				oldest = &e
 			}

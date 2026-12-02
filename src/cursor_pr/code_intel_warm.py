@@ -78,7 +78,7 @@ def request(config, project, sha):
         response = httpx.post(url + "/v1/index", json={"repo": name, "sha": sha, "warm": True},
                               headers={"Authorization": "Bearer " + token}, timeout=SECONDS,
                               follow_redirects=False, trust_env=False)
-    except (OSError, ValueError, httpx.HTTPError) as err:
+    except (OSError, ValueError, httpx.HTTPError, httpx.InvalidURL) as err:
         if SAID(name, type(err).__name__):
             log.warning("Code-intel warming skipped %s: %s", name, type(err).__name__)
         return None
