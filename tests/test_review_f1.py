@@ -1110,15 +1110,60 @@ class F1Tests(unittest.TestCase):
                 f1_navigator.coverage(nav, [])
                 self.assertEqual(kept(3), 0)
 
-    def test_a_spent_replay_budget_stops_reading_the_log(self):
+    def test_a_spent_replay_budget_credits_nothing_more(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
                                                       str(self.root))) as nav:
+            nav.patch_shape("x.py")  # Even a shape already known credits nothing past the deadline.
+            read = []
             def receipts():
-                for n in range(2):
-                    yield {"path": "x.py", "column": 1, "rows": [[n + 1, None, True]]}
-                raise AssertionError("read on after the deadline")
-            # The pass still shows it read a diff; the pages left unread stay uncredited.
+                for n in range(3):
+                    read.append(n)
+                    yield {"path": "x.py", "column": 1, "rows": [[row, None, True] for row in range(1, 10)]}
             self.assertEqual(f1_navigator.coverage(nav, receipts(), seconds=-1), (set(), {"x.py"}))
+            # The log is still read to its end, within the reader's caps, for the lines it served.
+            self.assertEqual(read, [0, 1, 2])
+            self.assertEqual(f1_navigator.coverage(nav, receipts())[0], {"x.py"})
+    def large_rewrite(self, name="many.txt", executable=False):
+        self.git("checkout", "--", "x.py")
+        (self.repo / name).write_text("".join(f"old {n}\n" for n in range(20)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "many")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / name).write_text("".join(f"new {n}\n" for n in range(20)))
+        self.git("add", ".")
+        if executable:
+            self.git("update-index", "--chmod=+x", name)
+        self.git("commit", "-qm", "rewrite")
+        return f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"), str(self.root))
+
+    def test_served_lines_are_collected_past_the_coverage_deadline(self):
+        with contextlib.closing(self.large_rewrite()) as nav:
+            log = self.root / "served"
+            # Two pages: the headers and the 20 removals, then the 20 additions.
+            calls = [{"jsonrpc": "2.0", "id": n, "method": "tools/call",
+                      "params": {"name": "diff", "arguments": {"path": "many.txt", "start_line": start, "limit": 25}}}
+                     for n, start in ((1, 1), (2, 26))]
+            f1_navigator.serve(nav, [json.dumps(c) for c in calls], io.StringIO(), log)
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 10):
+                with self.assertRaises(f1_navigator.InputError):
+                    nav.patch_shape("many.txt")
+                # The budget is spent: nothing is credited, but the second page's lines can be cited.
+                self.assertEqual(f1_navigator.coverage(nav, f1_navigator.receipts(log.read_text()), seconds=-1),
+                                 (set(), {"many.txt"}))
+                item = dict(file="many.txt", start_line=18, end_line=18, message="m", severity="high",
+                            changed_file="many.txt", changed_line=18)
+                self.assertEqual(len(f1.validated([item], nav)[0]), 1)
+                # The served lines are looked up sorted, not scanned for each finding.
+                self.assertIsInstance(nav.served_heads["many.txt"], f1_navigator.Lines)
+
+    def test_a_mode_change_on_a_diff_over_the_cap_stays_a_file_level_cause(self):
+        with contextlib.closing(self.large_rewrite("run.sh", executable=True)) as nav:
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 10):
+                # The finding's own check is the first to shape the diff and learn it is over the cap.
+                item = dict(file="x.py", start_line=1, end_line=1, message="m", severity="high",
+                            changed_file="run.sh", changed_line=0)
+                self.assertEqual(len(f1.validated([item], nav)[0]), 1)
+                self.assertEqual(len(f1.validated([dict(item, file="run.sh")], nav)[0]), 1)
 
     def test_a_timed_out_git_call_is_an_input_error(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),

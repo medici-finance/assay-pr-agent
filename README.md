@@ -332,6 +332,7 @@ The list is `REVIEW_TRUSTED_SUBMITTERS`, a comma-separated list of `login:numeri
 - **The installation** is the forge's base URL without `https://`: the host in lowercase, then a port if it is not 443, then the path prefix the forge is served under, with no trailing slash. For a project it is the project URL less its `owner/project` path, so `https://git.example.com:8443/gitlab/acme/api` belongs to `git.example.com:8443/gitlab`, and `https://github.com/acme/api` to `github.com`.
 - **An entry applies only on its own installation.** An account ID means something only there, so two forges on one host, told apart by port or by path, are two installations with separate accounts.
 - **Older forms** (`github:login:id`, `github.com:login:id`) are refused, with a message saying what to write instead.
+- **A list that goes away is noted.** The poller records in its state directory that it ran with a list. If a later start has none, because the Compose or Kubernetes opt-in was dropped, it logs once that automatic reviews are no longer filtered by the list.
 - **The numeric ID is what the reviewer checks.** The login is for the people who read the list.
 
 With a list:
@@ -703,10 +704,11 @@ once that pass has received every added and removed line of it in full, includin
 findings and the review is marked partial. `/help` lists `/review-f1` only when it is enabled. F1 runs no static scanners and reads no CI reports, and rejects `--scanner-ci`. Both passes receive the
 target commit's [repository review guidance](#repository-review-guidance) for the changed paths, under the same
 default-branch condition as other reviews, and the comment reports it. Each pass can run
-for up to one hour, and working out coverage after the passes shares one ten-minute budget, including reading the
-log of served pages, which stops once the budget is spent; diffs it does not reach count as unread. Only a pass's first 10,000 diff pages count toward its
+for up to one hour, and working out coverage after the passes shares one ten-minute budget; once it is spent
+nothing more is credited, and diffs it does not reach count as unread. The rest of the log of served pages is still
+read, without running Git, to keep the lines each page served. Only a pass's first 10,000 diff pages count toward its
 coverage. A diff with more than a million added and removed lines together is never counted as opened;
-a finding on it can cite only an added line its own pass was actually served. There is no configured input-token or finding-count budget. An installation or repository monthly
+a finding on it can cite only an added line its own pass was actually served, or name a mode change as its cause. There is no configured input-token or finding-count budget. An installation or repository monthly
 input allowance precludes this mode because its input cannot be reserved in advance.
 
 The report records each pass and its provider-reported input, cached input and output tokens. Its prompt estimate
