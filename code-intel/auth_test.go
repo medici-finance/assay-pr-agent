@@ -256,8 +256,14 @@ func TestAnExpiredAllowDoesNotShadowANewerRefusal(t *testing.T) {
 	}
 	calls := len(k.calls)
 	// Within the refusal's 5 s, the refusal is reused: the expired allow must not hide it.
+	now = now.Add(5*time.Second - time.Millisecond)
 	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden || len(k.calls) != calls {
 		t.Fatalf("%v; reviewed again (%d calls, was %d)", d, len(k.calls), calls)
+	}
+	// At 5 s it has expired.
+	now = now.Add(time.Millisecond)
+	if a.Authorize(context.Background(), "tok", "get", "r"); len(k.calls) == calls {
+		t.Fatal("a refusal was reused for longer than Deny")
 	}
 }
 
@@ -399,6 +405,27 @@ func TestOverlappingReviewsThatAgreeAreCached(t *testing.T) {
 	}
 }
 
+func TestOverlappingRefusalsOfDifferentKindsAreNotCachedEither(t *testing.T) {
+	// One review is told the token is not authenticated, an overlapping one that its user is
+	// forbidden: 401 and 403 differ like allow and refusal do.
+	k := &stubKube{audiences: []string{"code-intel"}, username: reviewer}
+	a := newAuth(k)
+	k.during = func(string) { // at the first review's token review, another request is reviewed
+		k.during, k.authenticated = nil, true
+		if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+			t.Errorf("the overlapping request was %v", d)
+		}
+		k.authenticated = false
+	}
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Unauthenticated {
+		t.Fatal(d)
+	}
+	calls := len(k.calls)
+	if a.Authorize(context.Background(), "tok", "get", "r"); len(k.calls) == calls {
+		t.Fatal("answered from the cache although a 401 and a 403 overlapped")
+	}
+}
+
 func TestADisagreementIsSeenWithoutTheFirstAnswerInTheCache(t *testing.T) {
 	// Refusals, or allows, are not cached at all here, so the first of two overlapping answers
 	// leaves nothing in the cache for the second to be compared with. The second is still not
@@ -425,9 +452,9 @@ func TestADisagreementIsSeenWithoutTheFirstAnswerInTheCache(t *testing.T) {
 
 func TestADecisionIsNotCachedWhileAnOlderReviewThatMayContradictItStillRuns(t *testing.T) {
 	// A slow review is under way throughout. Beside it, two reviews disagree, and then two more
-	// requests are allowed one after the other. The first of those two changes the answer once
-	// more, so only the second one's allow is cached. The slow review then refuses: the cached
-	// allow goes, and its own answer is not cached either.
+	// requests are allowed one after the other. The first of those two differs from the refusal
+	// before it, so only the second one's allow is cached. The slow review then refuses: the
+	// cached allow goes, and its own answer is not cached either.
 	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}
 	a := newAuth(k)
 	request := requestTold(t, k, a)
@@ -443,7 +470,7 @@ func TestADecisionIsNotCachedWhileAnOlderReviewThatMayContradictItStillRuns(t *t
 		})
 		request(false)
 		if !reviewed(true) || !reviewed(true) {
-			t.Error("a decision was cached although the answer changed while its review ran")
+			t.Error("a decision was cached although it differed from the one before it")
 		}
 		if reviewed(true) {
 			t.Error("an allow whose review saw no change was not cached")
@@ -453,8 +480,8 @@ func TestADecisionIsNotCachedWhileAnOlderReviewThatMayContradictItStillRuns(t *t
 	if !reviewed(true) {
 		t.Fatal("answered from the cache after the slow review contradicted what was cached")
 	}
-	if len(a.flights) != 0 {
-		t.Fatalf("%d flights left with no review under way", len(a.flights))
+	if a.flights != nil {
+		t.Fatalf("%d flights kept with no review under way", len(a.flights))
 	}
 }
 
@@ -585,8 +612,8 @@ func TestAReviewThatPanicsLeavesItsKeysFlight(t *testing.T) {
 		a.Authorize(context.Background(), "good", "get", "r")
 		t.Error("the panic did not reach the caller")
 	}()
-	if len(a.flights) != 0 {
-		t.Fatalf("%d flights left by a review that panicked", len(a.flights))
+	if a.flights != nil {
+		t.Fatalf("%d flights kept by a review that panicked", len(a.flights))
 	}
 	panics = false
 	if d, _ := a.Authorize(context.Background(), "good", "get", "r"); d != Allowed {
@@ -662,6 +689,7 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 	a := newAuth(nil)
 	a.MaxCached = 4
 	a.API = kubeFunc(func(_ context.Context, _ string, in, out any) error {
+		runtime.Gosched() // so that reviews overlap, on one processor too
 		answerByToken(in, out)
 		return nil
 	})
@@ -690,8 +718,8 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 			t.Errorf("%s: %d in order, %d by key, limit 4", name, n, len(c.byKey))
 		}
 	}
-	if len(a.flights) != 0 {
-		t.Errorf("%d flights left with no review under way", len(a.flights))
+	if a.flights != nil {
+		t.Errorf("%d flights kept with no review under way", len(a.flights))
 	}
 }
 
@@ -745,8 +773,8 @@ func TestAPermissionChangeUnderRequestsAtTheSameTimeLeavesNoOlderAnswerCached(t 
 			}()
 		}
 		wg.Wait()
-		if len(a.flights) != 0 {
-			t.Fatalf("%d flights left with no review under way", len(a.flights))
+		if a.flights != nil {
+			t.Fatalf("%d flights kept with no review under way", len(a.flights))
 		}
 	}
 }

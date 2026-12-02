@@ -131,7 +131,7 @@ type KubeAuthorizer struct {
 	mu       sync.Mutex
 	allows   cache
 	refusals cache                // never one for a key that has an allow
-	flights  map[[32]byte]*flight // the keys that have a review under way
+	flights  map[[32]byte]*flight // the keys that have a review under way; nil when none has
 }
 
 // flight is what the reviews of one key that are under way know of each other.
@@ -204,7 +204,10 @@ func (a *KubeAuthorizer) finish(key [32]byte, changes int, d Decision, reason st
 	defer a.mu.Unlock()
 	f := a.flights[key]
 	if f.reviews--; f.reviews == 0 {
-		delete(a.flights, key)
+		// A map keeps the room of its largest size, so the last flight to go takes the map along.
+		if delete(a.flights, key); len(a.flights) == 0 {
+			a.flights = nil
+		}
 	}
 	if d == Unavailable || !cacheable {
 		return
