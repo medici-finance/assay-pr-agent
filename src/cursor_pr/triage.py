@@ -467,8 +467,8 @@ class Git:
         That commit stands for delivery (merges) only when the change shows it may: a merge commit, a squash that
         repeats the title, or a change merged into the default branch. A change merged into another branch whose number
         a default-branch subject only cites, and an unlisted change, are not delivered by it. A change merged into
-        another branch is checked against that branch's history only when a report asks for its merge commit
-        (merge_of), so a run never spends Git lookups on changes it does not report."""
+        another branch is checked against that branch's history only when a report asks for its merge commit or a
+        revert names it (merge_of), so a run spends no Git lookups on other changes."""
         for number, found in self.squashed.items():
             if number in self.merges:
                 continue
