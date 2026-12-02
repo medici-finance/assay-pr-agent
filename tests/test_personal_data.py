@@ -578,7 +578,7 @@ class FallbackTests(unittest.TestCase):
             cli.confirm_posted(path, "key", "reduced")  # Both bodies were taken: what either left out counts.
             self.assertEqual(cli.recorded_left_out(path, capped), [capped[0], capped[2]])
             cli.add_left_out(path, [capped[0]], "key", "reduced")
-            self.assertEqual(len(list(path.glob("*.json"))), 2)  # The same entry again is the same file.
+            self.assertEqual(len(list(path.glob("*.json"))), 3)  # Each attempt adds an entry of its own.
 
     def test_an_entry_written_after_another_body_was_confirmed_still_counts(self):
         # The whole body was taken, then the helper's rules tightened: a later run left a finding out of a body it
@@ -607,6 +607,48 @@ class FallbackTests(unittest.TestCase):
             with patch.object(cli.os, "open", side_effect=recording):
                 cli.add_left_out(path, [capped[0]], "key", "reduced")
             self.assertIn(Path(tmp), opened)
+
+    def test_a_renewed_refusal_of_the_same_body_counts_again(self):
+        # A reduced body failed to post, the whole summary was posted and confirmed, then the helper refused the
+        # same finding again and the fallback rendered the same reduced body. Its post is only checked against
+        # the whole one, so it is never confirmed: the new entry is not the one that confirmation superseded.
+        capped = report(finding(1), finding(2), finding(3))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, [capped[1]], "key", "reduced")
+            cli.confirm_posted(path, "key", "whole")
+            self.assertIsNone(cli.recorded_left_out(path, capped))
+            cli.add_left_out(path, [capped[1]], "key", "reduced")
+            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
+
+    def test_a_renewed_refusal_through_publish_keeps_the_finding_out_of_a_replay(self):
+        # The same sequence through publish: the replay that skips the posted summary keeps finding 2 out.
+        refusing, posts = [True], []
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if refusing[0] and "HELPER-ONLY" in body:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                if not posts and "HELPER-ONLY" not in body:
+                    posts.append(None)
+                    raise ReviewError("The forge is unavailable")  # The reduced body's post fails.
+                posts.append(body)
+
+        def value():
+            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ReviewError):
+                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            refusing[0] = False
+            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))  # The whole summary.
+            refusing[0] = True
+            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))  # Refused again.
+            replay = value()
+            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
+        self.assertIn("HELPER-ONLY", posts[-1])
+        self.assertTrue(replay["findings"][1].get("refused"))
 
     def test_an_entry_written_before_still_syncs_its_record(self):
         # An earlier attempt at this body wrote the entry, then stopped before the record was synced. The retry

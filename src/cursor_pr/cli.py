@@ -1801,16 +1801,12 @@ def sync_directory(path):
 
 def add_left_out(path, left_out, summary, body):
     """Add a durable entry for the findings in `left_out` of the body `body` of the summary `summary` to the
-    record at `path`. It is named by all three, and never read first. Raises OSError."""
+    record at `path`, and never read first. Each call adds an entry of its own, under a name no other attempt
+    has: a confirmation that superseded an earlier attempt at the same body never names a renewed refusal.
+    Raises OSError."""
     item = {"ids": sorted({finding_id(issue) for issue in left_out}), "summary": summary, "body": body}
-    name = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:32] + ".json"
-    if (path / name).is_file():
-        # Written whole before (a rename puts it there), as an earlier attempt at this body did. That attempt
-        # can have stopped before the entry's name was synced into the record.
-        sync_directory(path)
-    else:
-        path.mkdir(mode=0o700, exist_ok=True)
-        durable_private_file(path / name, json.dumps(item, sort_keys=True))
+    path.mkdir(mode=0o700, exist_ok=True)
+    durable_private_file(path / (os.urandom(16).hex() + ".json"), json.dumps(item, sort_keys=True))
     # The record itself survives a crash too, even when an earlier attempt or another writer made it and
     # could not sync it, or has not yet.
     sync_directory(path.parent)
