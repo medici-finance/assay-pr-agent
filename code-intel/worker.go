@@ -42,9 +42,10 @@ type Worker struct {
 	lastEvict time.Time
 }
 
-// maybeEvict runs an eviction pass when one is due. Called only between requests.
+// maybeEvict runs an eviction pass when one is due. Called only between requests. With both rules
+// off, the pass only puts back what a stopped pass left pending.
 func (w *Worker) maybeEvict(ctx context.Context, now time.Time) {
-	if !w.evict.enabled() || !w.lastEvict.IsZero() && now.Sub(w.lastEvict) < evictEvery {
+	if !w.lastEvict.IsZero() && now.Sub(w.lastEvict) < evictEvery {
 		return
 	}
 	w.lastEvict = now
