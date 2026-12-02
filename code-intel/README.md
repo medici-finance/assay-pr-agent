@@ -165,12 +165,15 @@ split a name into extra javac arguments in the `@argfile`).
   would be sent the reviewer's requests, token included.
 - **Who may run as the reviewer.** By default nothing keeps the `pr-agent` ServiceAccount to the
   reviewer: whoever may create a pod or a token in the namespace can call the service as it.
-  `k8s/code-intel/opt-in/admission.yaml` closes that with admission policies. It is opt-in
+  `k8s/code-intel/opt-in/admission.yaml` narrows that with admission policies. It is opt-in
   because the policies name the usernames the cluster's controllers act under, and refuse the
   reviewer's own rollout where those differ (`k8s/README.md`, "Pinning the account"). With it
   applied, whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or exec into
   or debug its pods, can still use the reviewer's token, and pods, ReplicaSets and tokens from
-  before it was applied are not looked at again.
+  before it was applied are not looked at again. So can whoever may impersonate a kubelet or the
+  controllers the policies name, have a token written into a service-account-token Secret (which
+  code-intel refuses unless the API server's `--api-audiences` lists its audience), or create a
+  pod with the Service's labels (plain HTTP, above).
 - **No eviction.** Old heads are never deleted from the index volume. Warming adds a head each time a default branch moves.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
@@ -268,8 +271,8 @@ curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
 `kubectl port-forward` reaches the pod from the node's side, so the ingress rule does not stop
 it; the token check still applies. With the opt-in admission policies applied
 (`k8s/code-intel/opt-in/admission.yaml`), `kubectl create token pr-agent` is refused: read the
-token mounted in the reviewer's pod into the variable instead, which is good for at most an hour
-and no longer than that pod
+token mounted in the reviewer's pod into the variable instead, again before each use: the
+kubelet replaces it before it expires, it is good for at most an hour and no longer than that pod
 (`TOKEN=$(kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- cat /var/run/code-intel/token)`).
 
 ## Build and test

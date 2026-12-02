@@ -138,6 +138,14 @@ class CodeIntelManifestTests(unittest.TestCase):
             self.assertNotIn("admissionregistration", path.read_text(), path.name)
         kustomization = yaml.safe_load((MANIFESTS / "kustomization.yaml").read_text())
         self.assertFalse([name for name in kustomization["resources"] if "opt-in" in name or "admission" in name])
+        # No Kustomization anywhere under k8s/ pulls the file in, the reviewer's own included.
+        for path in (ROOT / "k8s").rglob("*"):
+            if path.name.lower().startswith("kustomization") and path.suffix in (".yaml", ".yml", ""):
+                listed = yaml.safe_load(path.read_text()) or {}
+                for name in listed.get("resources", []) + [p if isinstance(p, str) else p.get("path", "")
+                                                           for p in listed.get("patches", []) + listed.get("components", [])]:
+                    self.assertNotIn("admission", name, path)
+                    self.assertNotIn("code-intel/opt-in", name, path)
         # The opt-in directory holds that one manifest, and no kustomization that could pull it in.
         # Other files (an editor's backup, a Finder record) apply nothing and are ignored.
         manifests = [path.name for path in ADMISSION.parent.iterdir()

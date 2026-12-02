@@ -14,7 +14,9 @@
 # control plane before you apply this, and make the reviewer's next rollout under watch.
 # To back out: kubectl delete -f k8s/code-intel/opt-in/admission.yaml, wait until
 # `kubectl -n pr-agent create token pr-agent` works again (the delete takes a second or two to
-# take effect), and only then `kubectl -n pr-agent rollout restart deploy/pr-agent`.
+# take effect; with several API servers, until it has worked several times over half a minute),
+# and only then, if the reviewer has no running pod, `kubectl -n pr-agent rollout restart
+# deploy/pr-agent`. The README's "Pinning the account" has the steps.
 #
 # Three policies, one per way a pod or a request gets the account's token (not a Secret, below).
 # Each looks only at requests that name the

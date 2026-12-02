@@ -351,7 +351,10 @@ new pod can be admitted before the policies hold and the rollout proves nothing.
 that names `pr-agent-serviceaccount-tokens` counts: any other error, such as a 403 from RBAC
 because you may not create tokens there, says nothing about the policies. Each API server loads
 the policies on its own, and a reply speaks only for the server that gave it: with several API
-servers, wait until the line has been refused several times in a row over half a minute. Run the last
+servers, wait until the line has been refused several times in a row over half a minute. That
+still speaks only for the servers you reached, and the controllers may use another one (on
+kubeadm each controller manager talks to its own node's): the watched rollout is good evidence,
+not proof. Run the last
 line in a second terminal while the status waits, and again until the rollout ends. The restart only
 tests anything once the reviewer runs as the account (`reviewer-client.yaml`, above). Its old pod
 is stopped first, which can take its 30-second grace period, and nothing is admitted or refused
@@ -372,9 +375,14 @@ until it has succeeded several times in a row over half a minute). The restart i
 accepted, but the ReplicaSet or pod it leads to is refused while the policies still hold, as
 before, and the controller that was refused (the ReplicaSet controller for a pod, the Deployment
 controller for a ReplicaSet) waits longer before each new try, so the reviewer can then stay down
-for a minute or more. Without the
-restart the controller does try again by itself, 22 seconds after a minute of refusals on a test
-cluster and later the longer it was refused. Whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or
+for a minute or more. Do not leave out the restart when the reviewer has no running pod: the
+ReplicaSet controller does try a refused pod again by itself, 22 seconds after a minute of
+refusals on a test cluster and later the longer it was refused, but the Deployment controller
+gives up on a refused ReplicaSet after a few minutes of tries, and the reviewer then stays at no
+pod until something changes the Deployment. When the reviewer is running (you are backing out for
+another reason), stop after the second line: there is nothing to restart.
+
+Whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or
 exec into or debug its pods, is not stopped by the policies, and a ReplicaSet, a pod or a token
 from before they were applied is not looked at again (such a ReplicaSet still gets new pods).
 They trust the username a request carries, so whoever may impersonate a kubelet or one of the
@@ -382,6 +390,9 @@ controllers passes them. Nor do they look at Secrets: whoever may create a Secre
 long-lived token of the account written into one (type `kubernetes.io/service-account-token`).
 Such a token carries no audience of its own, so code-intel refuses it unless the API server's
 `--api-audiences` lists the service's audience, but the API server accepts it as `pr-agent`.
+And whoever may create a pod in `pr-agent` can still give it the `code-intel` Service's labels,
+and be sent the reviewer's requests, token included: the token crosses the pod network over plain
+HTTP (code-intel/README.md, known gaps).
 
 To remove the service, take the client patch off the reviewer first (without the account its
 next pod would not start), then `kubectl delete -k k8s/code-intel`, which also deletes the index
