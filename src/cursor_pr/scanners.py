@@ -1,9 +1,11 @@
 """Native scanner summaries and opt-in, anchored rule IDs for Regular."""
-from collections import Counter, defaultdict
+from collections import Counter, defaultdict, deque
+import atexit
 import contextlib
 import ctypes
 import json
 import multiprocessing
+import multiprocessing.util  # Registers multiprocessing's exit handler now: see _await_finishing.
 import os
 from pathlib import Path, PurePosixPath
 import pickle
@@ -304,16 +306,30 @@ def local(root, head, tool, path, cache, *, timeout=90, offline=False):
         return result
 
 
-# Seconds a recovery without a base scan (see compare_base) may take, within the deadline.
+# Seconds a recovery of both revisions (see _Lane) may take with no base scan beside it, within the deadline.
 RECOVERY_SECONDS = 30
-# Seconds reserved before a deadline to kill and reap a recovery child.
+# Seconds between two looks at whether a recovery was told to end, as when the review is interrupted.
+POLL_SECONDS = 0.05
+# Seconds a comparison that is abandoned waits for its running recovery to end its process group.
+STOP_SECONDS = 0.5
+# Seconds a reviewer that exits waits, in all, for a recovery still being ended and for the removals of
+# recovery directories still running.
+EXIT_SECONDS = 2
+# Seconds reserved before a deadline to kill a recovery's group and reap its process.
 REAP_SECONDS = 0.25
+# Seconds a recovery's own process takes at most to reap its killed group before it exits.
+GROUP_SECONDS = 2
 # Seconds reserved, before that, for checking a result that arrived just in time.
 PARSE_SECONDS = 0.25
 # Of that, what is kept back for returning on time once the child is reaped.
 REAP_MARGIN = 0.05
 # Largest recovery result read back, in bytes of JSON.
 RESULT_LIMIT = 8 * 1024 * 1024
+# Most memory, as _size estimates it, of the recovery results a comparison holds before the reviewer takes
+# them. Past it, a further result is refused and its baseline stays unavailable; the first is always kept.
+RESULT_BACKLOG = RESULT_LIMIT
+# What a decoded row costs beyond its text: its dict, its string and number objects.
+ROW_BYTES = 400
 
 
 def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_profile=None):
@@ -323,6 +339,9 @@ def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_
     caller's base scan of base_profile stands), or None. The caller checks that every head occurrence
     is kept.
     """
+    # Probed here, in the bounded child: a profile that cannot be reached ends the recovery at once.
+    if not scan_cache.reachable(tool, cache):
+        return None
     again = local(head_root, head, tool, path, cache, offline=True)
     if again["state"] != "complete" or not again.get("profile"):
         return None
@@ -364,53 +383,145 @@ def _remove_after_group(scratch, group):
     shutil.rmtree(scratch, ignore_errors=True)
 
 
-def _kill_own_group():
-    # Only a group this process leads: never the reviewer's, if making its own group did not happen.
-    if os.getpgrp() == os.getpid():
-        os.killpg(0, signal.SIGKILL)
+def _reap_group(group, deadline):
+    """Reap this process's children in a killed group until none is left, or the deadline."""
+    while (remaining := deadline - time.monotonic()) > 0:
+        try:
+            pid, _ = os.waitpid(-group, os.WNOHANG)
+        except ChildProcessError:
+            return
+        if not pid:
+            time.sleep(min(0.01, remaining))
+
+
+# Set in the recovery's own process once it has killed its group and only reaps it. A plain flag, not a
+# threading.Event: it is read in signal handlers, which must never wait for a lock the code they
+# interrupted holds.
+_ending = False
+
+
+def _end_group(group):
+    """SIGKILL the recovery's group and exit. Its worker, a member, dies here. The recovery's own process
+    is outside the group: it then reaps the group, GROUP_SECONDS at most, so that no zombie is left to
+    a PID 1 that does not reap, and exits."""
+    global _ending
+    # The limit no longer applies, however the ending started: the reaping has its own bound and is not
+    # cut short by it.
+    with contextlib.suppress(Exception):
+        signal.setitimer(signal.ITIMER_REAL, 0)
+    with contextlib.suppress(OSError):
+        os.killpg(group, signal.SIGKILL)
+    _ending = True  # Only after the kill: a signal before it starts the ending over, and so still kills.
+    _reap_group(group, time.monotonic() + GROUP_SECONDS)
     os._exit(1)
 
 
-def _abandoned(scratch):
+def _hand_over(scratch, group, held=()):
+    """Fork a helper outside the group that removes the scratch directory once the group is gone, and
+    wait for it to be out of the group, 1 s at most. The helper closes the descriptors in held."""
+    with contextlib.suppress(OSError):
+        ready, told = os.pipe()
+        if os.fork() == 0:
+            try:
+                os.setsid()
+                os.write(told, b"x")  # Out of the group: a kill of the group cannot reach it now.
+                # Not the result pipe: the reviewer must see it close when the recovery ends, not when
+                # this helper does. Only the named descriptors, which takes no time whatever the limit.
+                for fd in held:
+                    if fd != told:
+                        with contextlib.suppress(OSError):
+                            os.close(fd)
+                _remove_after_group(scratch, group)
+            finally:
+                os._exit(0)
+        os.close(told)
+        select.select([ready], [], [], 1)
+        os.close(ready)
+
+
+def _abandoned(scratch, group, waited=True, held=()):
     """The reviewer is gone, or the limit passed while scanners may still run: a helper outside the group
     removes the scratch directory once the group is gone, then the group is ended."""
-    group = os.getpgrp()  # Read now: once the group is killed, nothing names it any more.
+    if _ending:
+        # Told again while it reaps a group it has already ended. The directory is handed over, since the
+        # reviewer that would remove it may be gone. If someone waits for this process, as a reviewer that
+        # exits does after its SIGTERM, it exits at once; if not (the reviewer is gone), the reaping
+        # goes on to its own bound.
+        try:
+            _hand_over(scratch, group, held)
+        finally:
+            if waited:
+                os._exit(1)
+        return
     try:
-        with contextlib.suppress(OSError):
-            ready, told = os.pipe()
-            if os.fork() == 0:
-                try:
-                    os.setsid()
-                    os.write(told, b"x")  # Out of the group: the kill below cannot reach it now.
-                    _remove_after_group(scratch, group)
-                finally:
-                    os._exit(0)
-            os.close(told)
-            select.select([ready], [], [], 1)
-            os.close(ready)
+        _hand_over(scratch, group, held)
     finally:
-        _kill_own_group()
+        _end_group(group)
+
+
+def _watch(parent, scratch, group, held=()):
+    """End the recovery as soon as this process's parent is gone."""
+    def watch():
+        while os.getppid() == parent:
+            time.sleep(0.1)
+        _abandoned(scratch, group, waited=False, held=held)
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
+def _subreaper():
+    """On Linux, have this process, the recovery's own, adopt the descendants its scanners orphan. It is
+    set in no other process: the reviewer adopts nothing, whatever its base scans leave behind."""
+    if sys.platform.startswith("linux"):
+        with contextlib.suppress(Exception):
+            ctypes.CDLL(None, use_errno=True).prctl(36, 1, 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
 
 
 def _bounded_child(send, work, args, limit, scratch, parent):
-    """The recovery's process, in a group of its own with the scanners and Git commands it runs.
+    """The recovery's own process. It makes a process group, named by its process ID, for a worker it
+    forks and the scanners and Git commands that worker runs, and then leaves the group itself.
 
-    It ends that group itself when it is done or fails, and the reviewer reaps it. At its limit, or as
-    soon as the reviewer is gone (a group kill of the review no longer reaches it), it first forks one
-    helper outside the group that removes its temporary directory once the group is gone (after 10 s at
-    most) and then exits. Its temporary files go to an unpredictable directory the reviewer named.
+    So it outlives the group's end. It ends the group when the worker is done or fails, at its limit, on
+    SIGTERM, and as soon as the reviewer is gone, and the reviewer may end the group at any time. Each
+    time it reaps what the group leaves, the worker and, as a subreaper on Linux, the orphans of its
+    scanners, and exits; the reviewer reaps only this process. At its limit, on SIGTERM and when the
+    reviewer is gone, a helper outside the group first takes over the removal of the temporary directory
+    (after 10 s at most). The worker ends the group in the same way if this process is gone.
     """
+    home = os.getpgrp()
+    os.setpgid(0, 0)
+    group = os.getpid()
     try:
-        os.setpgid(0, 0)
-        signal.signal(signal.SIGALRM, lambda *_: _abandoned(scratch))
+        _subreaper()
+        worker = os.fork()
+        if worker == 0:
+            _recovery_work(send, work, args, scratch, group)
+        # Back to the reviewer's group, at once: a kill of the recovery's group no longer reaches this
+        # process. If that fails, or the kill comes before it, this process dies with the group and
+        # reaps nothing. So too where the reviewer's group cannot be named (it reads as 0 when its
+        # leader is outside this PID namespace): 0 names this process's own group, so the call changes
+        # nothing.
+        with contextlib.suppress(OSError):
+            os.setpgid(0, home)
+        send.close()
+        # The reviewer handles its own interrupt, and ends the group; this process then reaps it.
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
+        # SIGTERM too: multiprocessing sends it to a child still alive when the reviewer exits normally.
+        for number in (signal.SIGALRM, signal.SIGTERM):
+            signal.signal(number, lambda *_: _abandoned(scratch, group))
         signal.setitimer(signal.ITIMER_REAL, max(0.01, limit - time.monotonic()))
+        _watch(parent, scratch, group)
+        os.waitpid(worker, 0)
+    finally:
+        # The worker is done, failed or was killed: end whatever a scanner left behind, and reap.
+        _end_group(group)
 
-        def watch():
-            while os.getppid() == parent:
-                time.sleep(0.1)
-            _abandoned(scratch)
 
-        threading.Thread(target=watch, daemon=True).start()
+def _recovery_work(send, work, args, scratch, group):
+    """The recovery's worker, in the group: it runs work(*args) and writes the result. Its temporary files
+    go to an unpredictable directory the reviewer named. It never returns."""
+    try:
+        _watch(group, scratch, group, (send.fileno(),))  # The group is named by the process ID of the worker's parent.
         os.mkdir(scratch, 0o700)
         os.environ["TMPDIR"] = scratch
         tempfile.tempdir = scratch
@@ -425,18 +536,22 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         while view:
             view = view[os.write(send.fileno(), view):]
     finally:
-        # Done or failed: remove scratch, then end the group and anything a scanner left behind. A
+        # Done or failed: remove scratch and exit; the recovery's own process then ends the group. A
         # scanner helper that outlived a subprocess.run timeout may still write here; the reviewer
         # removes the directory again once the group is gone.
-        with contextlib.suppress(Exception):
-            send.close()
-        shutil.rmtree(scratch, ignore_errors=True)
-        _kill_own_group()
+        try:
+            with contextlib.suppress(Exception):
+                send.close()
+            shutil.rmtree(scratch, ignore_errors=True)
+        finally:
+            os._exit(0)
 
 
 def _end_session(child):
-    """SIGKILL the child's process group, or the child if it has no group yet. Called only while the
-    child is not yet reaped, so its process ID (and so its group ID) cannot belong to anyone else."""
+    """SIGKILL the recovery's process group, or the recovery's own process if there is no such group, not
+    yet or no more. Called only while that process is not yet reaped, so its process ID, which names
+    the group, cannot belong to anyone else. Outside the group, it survives the kill, reaps the group
+    and exits."""
     try:
         os.killpg(child.pid, signal.SIGKILL)
     except OSError:
@@ -445,25 +560,6 @@ def _end_session(child):
         # The child may have made its group between the two calls; its ID is still held.
         with contextlib.suppress(OSError):
             os.killpg(child.pid, signal.SIGKILL)
-
-
-def _reap_group(group, deadline):
-    """Reap what is left of a killed group (Linux, where this process is a subreaper for it)."""
-    while (remaining := deadline - time.monotonic()) > 0:
-        try:
-            pid, _ = os.waitpid(-group, os.WNOHANG)
-        except ChildProcessError:
-            return
-        if not pid:
-            time.sleep(min(0.01, remaining))
-
-
-def _subreaper(on):
-    """On Linux, adopt orphaned descendants while a recovery runs, so its killed scanners are reaped here
-    and do not pile up as zombies under a PID 1 that does not reap."""
-    if sys.platform.startswith("linux"):
-        with contextlib.suppress(Exception):
-            ctypes.CDLL(None, use_errno=True).prctl(36, int(on), 0, 0, 0)  # PR_SET_CHILD_SUBREAPER
 
 
 def _rows(rows):
@@ -489,9 +585,10 @@ def _result(data):
     return value
 
 
-def _read(fd, deadline):
-    """Everything written to fd until it closes, or None at the deadline. Reading stops once more than
-    RESULT_LIMIT bytes arrived; the caller rejects such a result by its length."""
+def _read(fd, deadline, ended=None):
+    """Everything written to fd until it closes, or None at the deadline or once ended() says so, which
+    is asked every POLL_SECONDS. Reading stops once more than RESULT_LIMIT bytes arrived; the caller
+    rejects such a result by its length."""
     os.set_blocking(fd, False)
     chunks, size = [], 0
     # A selector, not select(): it has no limit on the descriptor's number.
@@ -499,8 +596,10 @@ def _read(fd, deadline):
         selector.register(fd, selectors.EVENT_READ)
         while True:
             remaining = deadline - time.monotonic()
-            if remaining <= 0 or not selector.select(remaining):
+            if remaining <= 0 or (ended is not None and ended()):
                 return None
+            if not selector.select(remaining if ended is None else min(remaining, POLL_SECONDS)):
+                continue
             try:
                 chunk = os.read(fd, 65536)
             except BlockingIOError:
@@ -513,20 +612,64 @@ def _read(fd, deadline):
                 return b"".join(chunks)
 
 
-def bounded(work, args, deadline):
-    """work(*args) in a spawned child process, or None; it returns before the absolute deadline.
+# Threads a reviewer that exits waits for, EXIT_SECONDS in all: a lane still ending its recovery, and the
+# removals of recovery directories still running.
+_FINISHING = set()
 
-    Only small arguments go to the child, and its result comes back as raw bytes the reviewer reads until
+
+def _remove_later(scratch, group):
+    """Remove a recovery's directory once its group is gone, on a thread of its own: whoever waits for
+    the recovery never waits for the removal."""
+    def remove():
+        try:
+            _remove_after_group(scratch, group)
+        finally:
+            _FINISHING.discard(threading.current_thread())
+
+    thread = threading.Thread(target=remove, name="scanner-recovery-removal", daemon=True)
+    _FINISHING.add(thread)
+    try:
+        thread.start()
+    except RuntimeError:
+        # No thread to be had, as when the reviewer is exiting: removed here, after the kill. The caller
+        # is the recovery lane, not the reviewer's own thread.
+        _FINISHING.discard(thread)
+        _remove_after_group(scratch, group)
+
+
+def _await_finishing():
+    """At exit: a lane still ending its recovery and the removals still running get EXIT_SECONDS in all.
+    The threads are daemons, so one that is stuck (a group that will not die, a file system that hangs)
+    cannot make this wait longer. It runs before multiprocessing's exit handler, which was registered
+    first (exit handlers run last in, first out): a lane ends its recovery itself, the whole group, before
+    multiprocessing sends SIGTERM to a child still alive and reaps it."""
+    end = time.monotonic() + EXIT_SECONDS
+    # Looked at again after each wait: a lane that ends its recovery hands its directory to a removal.
+    while (threads := list(_FINISHING)) and (remaining := end - time.monotonic()) > 0:
+        try:
+            threads[0].join(remaining)
+        except RuntimeError:
+            time.sleep(min(remaining, 0.01))  # Not started yet.
+
+
+atexit.register(_await_finishing)
+
+
+def bounded(work, args, deadline, ended=None):
+    """work(*args) in a spawned child process, or None; it returns before the absolute deadline, and
+    within POLL_SECONDS + REAP_SECONDS of ended() turning true, if that is given.
+
+    Only small arguments go to the child, and its result comes back as raw bytes the caller reads until
     REAP_SECONDS + PARSE_SECONDS before the deadline (no child starts with less time than that left).
-    A child still running then has its process group (the scanners and Git commands it started included)
-    killed, and the reviewer reaps it.
+    Whatever still runs then is killed: the recovery's process group, which holds its worker and the
+    scanners and Git commands that started. The recovery's own process reaps the group and the caller
+    reaps that process, and no other. The recovery's directory is removed on another thread (_remove_later).
     """
     cutoff = deadline - REAP_SECONDS - PARSE_SECONDS
     if cutoff - time.monotonic() <= 0:
         return None
     child = receive = send = None
     try:
-        _subreaper(True)
         # Named here, without touching the disk, so the reviewer can remove it; unpredictable, so no
         # other user of the temporary directory can claim it first.
         scratch = os.path.join(tempfile.gettempdir(), "review-recovery-" + secrets.token_hex(16))
@@ -538,7 +681,7 @@ def bounded(work, args, deadline):
                                 args=(send, work, args, deadline, scratch, os.getpid()))
         child.start()
         send.close()
-        data = _read(receive.fileno(), cutoff)
+        data = _read(receive.fileno(), cutoff, ended)
         return None if data is None else _result(data)
     except (OSError, ValueError, TypeError, pickle.PickleError, AttributeError, RecursionError, AssertionError):
         # AssertionError: multiprocessing refuses to start a child from a daemonic process.
@@ -547,41 +690,202 @@ def bounded(work, args, deadline):
         # Also on an interrupt, even one that came while the child was starting.
         try:
             if child is not None and child.pid is not None:
-                # Not yet reaped (returncode is set only by reaping), so the group ID is still held: kill
-                # the group whether the child is running or already dead, then reap.
-                if child._popen.returncode is None:
-                    _end_session(child)
-                # A stuck process (uninterruptible I/O) holds the review no longer than REAP_SECONDS.
-                reap = min(deadline - REAP_MARGIN, time.monotonic() + REAP_SECONDS)
-                child.join(max(0, reap - time.monotonic()))
-                if child.exitcode is not None:
-                    _reap_group(child.pid, reap)
-                # Removed in the background once the group is gone: a dying scanner may still be writing,
-                # and a scanner can leave many files, while the review goes on now.
                 try:
-                    threading.Thread(target=_remove_after_group, args=(scratch, child.pid), daemon=True).start()
-                except RuntimeError:
-                    shutil.rmtree(scratch, ignore_errors=True)
+                    # Not yet reaped (returncode is set only by reaping), so the group ID is still held: kill
+                    # the group whether the child is running or already dead. The child reaps the group
+                    # and exits, and is reaped here: this process adopts and reaps nothing else.
+                    if child._popen.returncode is None:
+                        _end_session(child)
+                    # A stuck process (uninterruptible I/O) holds the caller no longer than REAP_SECONDS.
+                    reap = min(deadline - REAP_MARGIN, time.monotonic() + REAP_SECONDS)
+                    child.join(max(0, reap - time.monotonic()))
+                finally:
+                    # Whatever interrupted the kill or the reaping: the directory is never left to nobody.
+                    _remove_later(scratch, child.pid)
         finally:
-            _subreaper(False)
             for end in (receive, send):
                 if end is not None:
                     end.close()
 
 
+def _size(result):
+    """What holding a decoded recovery result costs, roughly, in bytes: its row text and ROW_BYTES a row.
+    The rows were checked by _result: their values are strings."""
+    if not isinstance(result, dict):
+        return 0
+    return sum(len(row.get("rule", "")) + len(row.get("message", "")) + len(row.get("advisory_summary", "")) + ROW_BYTES
+               for rows in (result.get("findings"), result.get("baseline")) if isinstance(rows, list)
+               for row in rows if isinstance(row, dict))
+
+
+class _Lane:
+    """The recoveries of one comparison, beside its base scans.
+
+    One background thread runs them in the order they are handed over, each in a child process of its
+    own (see bounded), one at a time: a recovery, once started, is never ended to make room for another.
+    The reviewer's own thread hands a recovery over and goes on with its base scans; when those are done
+    it takes the results as they come and waits for them until the deadline at most. A result that is
+    there by then is still applied, which is labelling and no scan. It runs no step of a recovery, so no
+    recovery can hold a base scan up or hold the review past the deadline, and a recovery waits for no
+    base scan, only for the recoveries handed over before it. Base scans and recoveries all scan
+    offline: neither changes the advisory archive the other reads. What the two do share is the
+    machine: one recovery's scanner can run beside one base scan's, and where there is no processor
+    to spare for it, each is slowed by the other for as long as both run.
+
+    A recovery of both revisions, for a head without a profile, has RECOVERY_SECONDS, counted from the
+    end of the base scans if it started beside them: that long with no base scan beside it. One that
+    scans the head alone, for a base scan already made, may run until the deadline. The first kind is
+    handed over before any base scan starts (see _base_scans) and so runs first.
+    """
+
+    def __init__(self, deadline):
+        self.deadline = deadline
+        self.state = threading.Condition()
+        self.waiting, self.done = deque(), deque()
+        self.closed = self.stopped = self.ended = False
+        self.failure = self.thread = self.closed_at = None
+        self.held = 0  # What the results in done cost (see _size).
+
+    def add(self, job, args):
+        """Hand a recovery over: recover(*args), whose result results() yields with job."""
+        if self.deadline - time.monotonic() <= 0:
+            return
+        if self.thread is None:
+            thread = threading.Thread(target=self._run, name="scanner-recoveries", daemon=True)
+            # A reviewer that exits waits for the lane to end its recovery and hand its directory on.
+            _FINISHING.add(thread)
+            try:
+                thread.start()
+                self.thread = thread
+            except RuntimeError:
+                return  # No thread to be had: the baselines stay unavailable.
+            finally:
+                # Also on an interrupt, which may or may not have left a thread running: one that never
+                # started would be waited for at exit in vain, and one that did has no recovery yet.
+                if self.thread is None:
+                    _FINISHING.discard(thread)
+        # Only a lane that stop() and the exit wait know of is given a recovery to run.
+        with self.state:
+            self.waiting.append((job, args))
+            self.state.notify_all()
+
+    def _run(self):
+        try:
+            while True:
+                with self.state:
+                    while not (self.waiting or self.closed or self.stopped):
+                        self.state.wait()
+                    if self.stopped or not self.waiting:
+                        return
+                    job, args = self.waiting.popleft()
+                result = bounded(recover, args, self.deadline, lambda started=time.monotonic(), args=args: (
+                    self.stopped or self._had_its_time(started, args)))
+                size = _size(result)
+                with self.state:
+                    # The results not yet taken are bounded, whatever the number of recoveries: past
+                    # RESULT_BACKLOG a result is refused, as one that failed, and its baseline stays
+                    # unavailable.
+                    if self.held and self.held + size > RESULT_BACKLOG:
+                        print("cursor-review: a scanner recovery result was not kept: too many results waited "
+                              "to be compared", file=sys.stderr)
+                        result, size = None, 0
+                    self.held += size
+                    self.done.append((job, result, size))
+                    self.state.notify_all()
+        except Exception as error:
+            # A defect, not a recovery that failed: raised in the reviewer's thread by results().
+            with self.state:
+                self.failure = error
+        finally:
+            _FINISHING.discard(threading.current_thread())
+            with self.state:
+                self.ended = True
+                self.state.notify_all()
+
+    def _had_its_time(self, started, args):
+        """Whether a recovery of both revisions has had its time: RECOVERY_SECONDS since the later of its
+        start and the end of the base scans, less what bounded keeps back before any limit, so the lane
+        is free again within RECOVERY_SECONDS. The last argument is the profile of a base scan already
+        made: with one, the recovery scans the head alone and has until the deadline."""
+        closed_at = self.closed_at
+        return (not args[-1] and closed_at is not None and time.monotonic() - max(started, closed_at)
+                >= RECOVERY_SECONDS - REAP_SECONDS - PARSE_SECONDS)
+
+    def results(self):
+        """The base scans are done: yield each recovery's job and result as it finishes, waiting until
+        none is left or the deadline has come; what has finished by then is yielded all the same. A result
+        is given away as it is yielded: the lane keeps only those not yet taken, which are the ones that
+        finished while the base scans still ran or while an earlier result was being applied. Those are
+        bounded by RESULT_BACKLOG."""
+        with self.state:
+            self.closed_at = time.monotonic()
+            self.closed = True
+            self.state.notify_all()
+        while True:
+            with self.state:
+                while (not self.done and self.thread is not None and not self.ended
+                       and (remaining := self.deadline - time.monotonic()) > 0):
+                    self.state.wait(remaining)
+                if not self.done:
+                    # What finished before a defect is applied first, as when recoveries ran one after another.
+                    if self.failure is not None:
+                        raise self.failure
+                    return
+                job, result, size = self.done.popleft()
+                self.held -= size
+            yield job, result
+
+    def stop(self):
+        """Start no further recovery and end the one that runs. Waits for that only while the deadline
+        has time left, and STOP_SECONDS at most: its child also ends itself, at its limit or once the
+        reviewer is gone."""
+        with self.state:
+            self.stopped = True
+            self.state.notify_all()
+        if self.thread is not None:
+            self.thread.join(max(0, min(STOP_SECONDS, self.deadline - time.monotonic())))
+
+
 def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, head=""):
     """Compare diagnostic inventories from identical scanner profiles, preserving all head evidence.
 
-    Profiled local scans are compared first, each with one base scan while the deadline has time left.
-    Then recoveries, each in one child process ended at its limit (see bounded): a local head scan without
-    a profile has its head and base rescanned, within RECOVERY_SECONDS; then a head whose profile moved
-    before its base scan (an advisory refresh in between) has the head rescanned, and the base as well
-    unless that base scan read the same archive, with what is left of the deadline. A recovery that does not finish, or loses a head
-    occurrence, leaves the head's findings unchanged with the baseline unavailable.
+    Each profiled local scan is compared with one base scan while the deadline has time left. A local
+    head scan without a profile, or one whose profile moved before its base scan (an advisory refresh in
+    between), is recovered beside the base scans (see _Lane), in a child process ended at its limit
+    (see bounded): the head is rescanned, and the base too unless the base scan already made read the
+    same archive. A recovery that does not finish, or loses a head occurrence, leaves the head's findings
+    unchanged with the baseline unavailable.
     """
+    lane = _Lane(deadline)
+    try:
+        _base_scans(checks, files, head_root, base_root, base, cache, deadline, head, lane)
+        for (tool, file, check, base_scan), result in lane.results():
+            # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
+            if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
+                                  - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
+                continue
+            # Reuse the saved base scan only for the very snapshot the rescan read.
+            if result["baseline"] is None and base_scan and base_scan["profile"] == result["profile"]:
+                baseline = base_scan["findings"]
+            else:
+                baseline = result["baseline"]
+            if baseline is None:
+                continue
+            check["findings"], check["profile"] = result["findings"], result["profile"]
+            label(tool, file, check, baseline)
+    finally:
+        # However the comparison ends: an interrupt leaves no recovery running.
+        lane.stop()
+
+
+def _base_scans(checks, files, head_root, base_root, base, cache, deadline, head, lane):
+    """The reviewer's own pass: classify each check, scan the base of each profiled one, and hand every
+    recovery to the lane without waiting for it."""
     files = {file.path: file for file in files}
-    recoveries = []
-    for (tool, path), check in sorted(checks.items()):
+    # Local heads without a profile first: no base scan is needed to know they must be recovered, so their
+    # recoveries, the ones of both revisions, are handed over before any base scan starts.
+    for (tool, path), check in sorted(checks.items(), key=lambda item: (
+            item[1].get("source") != "local" or bool(item[1].get("profile")), item[0])):
         if check["state"] != "complete" or not check["findings"]:
             continue
         check["comparison"] = "unavailable"
@@ -615,10 +919,11 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
             baseline = []
         elif entry.startswith((b"100644 blob ", b"100755 blob ")) and tool_for(old_path) == tool and check["source"] == "local":
             if not check.get("profile"):
-                # Only when a profile could be reached at all, and only while there is time: the probe
-                # reads no file contents, but it does touch the advisory store.
-                if head and deadline - time.monotonic() > 0 and scan_cache.reachable(tool, cache):
-                    recoveries.append((tool, path, check, file, old_path, root, None))
+                # No base scan can match it: both revisions are recovered beside the base scans that follow,
+                # which read the advisory archive offline as the recovery does.
+                # Only small arguments go over: paths, revisions and, below, the base scan's profile.
+                if head:
+                    lane.add((tool, file, check, None), (head_root, head, root, base, tool, path, old_path, cache, None))
                 continue
             remaining = deadline - time.monotonic()
             if remaining <= 0:
@@ -630,31 +935,13 @@ def compare_base(checks, files, head_root, base_root, base, cache, deadline, *, 
                 # A base scan without a profile cannot be matched however often it runs.
                 if head and before.get("profile"):
                     # The base is done: the recovery rescans only the head, if its snapshot matches.
-                    recoveries.append((tool, path, check, file, old_path, root, before))
+                    lane.add((tool, file, check, before), (head_root, head, root, base, tool, path, old_path, cache,
+                                                           before["profile"]))
                 continue
             baseline = before["findings"]
         else:
             # A CI artifact attests the head, but does not identify its rule set or advisory DB.
             continue
-        label(tool, file, check, baseline)
-    # Capped recoveries first: a head-only one may use all that is left of the budget.
-    for tool, path, check, file, old_path, root, base_scan in sorted(recoveries, key=lambda r: r[6] is not None):
-        # With the base scan done, the head rescan may use what is left of the review's budget.
-        limit = deadline if base_scan else min(deadline, time.monotonic() + RECOVERY_SECONDS)
-        result = bounded(recover, (head_root, head, root, base, tool, path, old_path, cache,
-                                   base_scan and base_scan["profile"]), limit)
-        # The rescan must keep every head occurrence: it aligns snapshots, it never drops a finding.
-        if result is None or (Counter((r["rule"], r["message"], r["line"]) for r in check["findings"])
-                              - Counter((r["rule"], r["message"], r["line"]) for r in result["findings"])):
-            continue
-        # Reuse the saved base scan only for the very snapshot the rescan read.
-        if result["baseline"] is None and base_scan and base_scan["profile"] == result["profile"]:
-            baseline = base_scan["findings"]
-        else:
-            baseline = result["baseline"]
-        if baseline is None:
-            continue
-        check["findings"], check["profile"] = result["findings"], result["profile"]
         label(tool, file, check, baseline)
 
 
