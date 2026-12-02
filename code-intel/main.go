@@ -245,9 +245,10 @@ func worker() error {
 		return err
 	}
 	// Waiting covers a fetch of the same repository already running, then this one, then
-	// streaming the snapshot (each bounded by the fetch timeout in the fetch service).
+	// streaming the snapshot (each bounded by the fetch timeout in the fetch service), plus the
+	// checks after each fetch and listing the tree.
 	client := &SnapshotClient{URL: fetchURL, AuthFile: env("CODE_INTEL_FETCH_AUTH", defaultFetchAuth),
-		Wait: 3*fetchTimeout + 30*time.Second}
+		Wait: 3*fetchTimeout + 2*time.Minute}
 	w.remote = client.Snapshot
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()

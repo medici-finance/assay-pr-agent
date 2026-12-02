@@ -128,7 +128,7 @@ id: GitHub does for any commit reachable from a branch or a pull request head.
   leave less than 1 GiB free on the clones volume. The locks and partial packs a killed fetch
   leaves are removed before the next fetch of that repository, and in every clone when the
   service starts (after an out-of-memory kill, say). The worker waits at most three times the
-  timeout plus 30 s (set the same timeout in both pods), within its per-commit deadline
+  timeout plus two minutes (set the same timeout in both pods), within its per-commit deadline
   (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`). The fetch stops when the worker hangs up. The worker
   indexes one head at a time, so a slow fetch holds up the queue for that long.
 - **Fails closed.** A fetch that fails or times out, a remote that does not send the commit, a

@@ -116,7 +116,7 @@ spec:
             - name: GOMEMLIMIT
               value: 1GiB
             # How long the fetch service may take for one commit (keep it equal to fetch.yaml's).
-            # The worker waits up to three times this, plus 30 s: for a fetch of the same
+            # The worker waits up to three times this, plus 2 min: for a fetch of the same
             # repository already running, its own, and streaming the snapshot.
             - name: CODE_INTEL_FETCH_TIMEOUT_SECONDS
               value: "600"

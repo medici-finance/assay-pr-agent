@@ -283,7 +283,10 @@ kubectl -n pr-agent rollout status deploy/code-intel
      `code-intel-fetch` NetworkPolicy, and puts the `code-intel` pod's egress back to the API
      server plus the fetch service. Indexes are kept. If the `code-intel` pod started before the
      `code-intel-fetch` Service existed, its worker exits asking for a restart:
-     `kubectl -n pr-agent rollout restart deploy/code-intel`.
+     `kubectl -n pr-agent rollout restart deploy/code-intel`. The same restart is needed after the
+     `code-intel-fetch` Service is deleted and created again: the worker keeps the address it
+     started with. Create `code-intel-fetch-auth` before applying: the `code-intel` pod does not
+     start without it.
 - **Limits.** `api`: 1 CPU, 3Gi, up to 2 heads decoded in memory plus one load, `GOMEMLIMIT` 2400MiB, at most
   160 MiB of index per head. `worker`: 2 CPU, 4Gi, one
   indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume. `fetch`:
