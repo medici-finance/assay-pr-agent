@@ -267,7 +267,9 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			f.dropRetired(dir)
 			inReserve = true
 		case !inReserve && !unsure:
-			if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
+			if free, ferr := f.free(f.root); ferr != nil {
+				unsure = true // cannot tell, as before the fetch
+			} else if free < f.minFree {
 				r := f.reclaim(dir, &took)
 				inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 			}

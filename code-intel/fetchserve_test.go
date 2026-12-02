@@ -982,6 +982,28 @@ func TestAClonesRootIsListedNotMatched(t *testing.T) {
 	}
 }
 
+// A fetch that failed when the volume's free space can no longer be read is the volume's, not
+// the commit's: answered as a full volume, uncharged.
+func TestAFailedFetchOnAnUnreadableVolumeIsNotCharged(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	f.minFree = 1 << 20
+	var calls atomic.Int32
+	f.free = func(string) (uint64, error) {
+		if calls.Add(1) == 1 {
+			return 1 << 30, nil // before the fetch
+		}
+		return 0, errors.New("statfs failed")
+	}
+	if err := f.Ensure(context.Background(), repo, strings.Repeat("1", 40)); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(ClonePath(f.root, repo, false)); err != nil {
+		t.Fatalf("the clone was removed: %v", err)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {

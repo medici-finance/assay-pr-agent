@@ -165,6 +165,22 @@ func (s *Store) TipSeq(repo string) int64 {
 // promotion of a warm entry is the one rewrite left, and keeps the entry's tip.)
 func (s *Store) tipIntentsDir() string { return filepath.Join(s.root, "tip-intents") }
 
+// notes lists the notes whose names start with prefix, in name order. Listed, not globbed: the
+// store root's own name is never read as a pattern.
+func (s *Store) notes(prefix string) []string {
+	entries, err := os.ReadDir(s.tipIntentsDir())
+	if err != nil {
+		return nil
+	}
+	var paths []string
+	for _, e := range entries {
+		if name := e.Name(); strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".json") {
+			paths = append(paths, filepath.Join(s.tipIntentsDir(), name))
+		}
+	}
+	return paths
+}
+
 // tipIntentMaxAge is how long an intent waits for its head to be indexed: one for a head that
 // failed, or whose queue entry was lost, goes after it.
 const tipIntentMaxAge = 24 * time.Hour
@@ -192,11 +208,9 @@ func (s *Store) NoteTip(repo, sha string, seq int64) error {
 	if err := writeAtomic(filepath.Join(dir, name), b); err != nil {
 		return err
 	}
-	if old, err := filepath.Glob(filepath.Join(dir, prefix+"*-"+sha+".json")); err == nil {
-		for _, p := range old {
-			if filepath.Base(p) < name {
-				os.Remove(p)
-			}
+	for _, p := range s.notes(prefix) {
+		if base := filepath.Base(p); strings.HasSuffix(base, "-"+sha+".json") && base < name {
+			os.Remove(p)
 		}
 	}
 	return nil
@@ -217,9 +231,8 @@ func (s *Store) TipFloor(repo string) int64 {
 // a new warm request above it, so an API restarted with its clock behind does not leave an older
 // note to decide the tip.
 func (s *Store) NotedSeq(repo string) int64 {
-	paths, _ := filepath.Glob(filepath.Join(s.tipIntentsDir(), repoID(repo)+"-*.json"))
 	var top int64
-	for _, p := range paths {
+	for _, p := range s.notes(repoID(repo) + "-") {
 		f := strings.SplitN(strings.TrimPrefix(filepath.Base(p), repoID(repo)+"-"), "-", 2)
 		if n, err := strconv.ParseInt(f[0], 10, 64); err == nil && n > top {
 			top = n
@@ -236,10 +249,7 @@ func (s *Store) NotedSeq(repo string) int64 {
 // tipIntentMaxAge (its head failed, its entry was lost, or the tip could not be written all that
 // time) is removed, and so is one that cannot be read.
 func (s *Store) ApplyTipIntents(now time.Time) {
-	paths, err := filepath.Glob(filepath.Join(s.tipIntentsDir(), "*.json"))
-	if err != nil {
-		return
-	}
+	paths := s.notes("")
 	// Failures logged for notes gone since (applied, replaced or expired) are forgotten.
 	s.tipMu.Lock()
 	for p := range s.tipLogged {
@@ -291,7 +301,9 @@ func (s *Store) ApplyTipIntents(now time.Time) {
 			s.tipMu.Lock()
 			delete(s.tipLogged, p)
 			s.tipMu.Unlock()
-		case err == nil && (st.State == StateQueued || st.State == StateRunning):
+		case err != nil:
+			// The head may still be queued or running: the note waits, however old.
+		case st.State == StateQueued || st.State == StateRunning:
 		case old:
 			os.Remove(p)
 		}

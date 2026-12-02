@@ -630,6 +630,41 @@ func TestANoteThatWaitsTooLongGoes(t *testing.T) {
 	}
 }
 
+// A note whose head's status cannot be read keeps waiting, however old: the head may still be
+// queued or running.
+func TestANoteWaitsWhileItsHeadsStatusCannotBeRead(t *testing.T) {
+	_, store := testAPI(t, Allowed)
+	if err := store.NoteTip(repoName, sha1, 5); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(store.HeadDir(repoName, sha1), "status.json"), 0o750) // unreadable as a file
+	if _, err := store.Status(repoName, sha1); err == nil {
+		t.Fatal("the status was read")
+	}
+	store.ApplyTipIntents(time.Now().Add(tipIntentMaxAge + time.Minute))
+	if n := noted(t, store); len(n) != 1 {
+		t.Fatalf("noted: %+v", n)
+	}
+}
+
+// A store root whose name holds pattern characters is listed as it is: its notes are seen and
+// applied.
+func TestNotesUnderARootWithPatternCharactersAreApplied(t *testing.T) {
+	store := testStore(t)
+	store.root = filepath.Join(store.root, "data[1]")
+	if err := store.NoteTip(repoName, sha1, 5); err != nil {
+		t.Fatal(err)
+	}
+	if n := store.NotedSeq(repoName); n != 5 {
+		t.Fatalf("noted sequence: %d", n)
+	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now()})
+	store.ApplyTipIntents(time.Now())
+	if tip, _ := store.recordedTip(repoID(repoName)); !tip[sha1] {
+		t.Fatalf("the note was not applied: %v", tip)
+	}
+}
+
 // The worker applies the noted tips between requests.
 func TestTheWorkerAppliesNotedTips(t *testing.T) {
 	repo, sha := gitRepo(t)
