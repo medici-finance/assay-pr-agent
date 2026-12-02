@@ -330,6 +330,17 @@ func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 	if _, r, a := goModFile(f); len(r) != maxRequires || !slices.Contains(r, "example.com/r63") || !a {
 		t.Errorf("%d requires and no go directive: %v recorded", maxRequires, r)
 	}
+	// Over the limit, the list is not kept: "*" alone, and requiresAny says nothing more.
+	full.Reset()
+	full.WriteString("module m\nrequire (\n")
+	for i := 0; i <= maxRequires; i++ {
+		fmt.Fprintf(&full, "\texample.com/r%d v1\n", i)
+	}
+	full.WriteString(")\n")
+	os.WriteFile(f, []byte(full.String()), 0o640)
+	if _, r, a := goModFile(f); strings.Join(r, ",") != "*" || a {
+		t.Errorf("%d requires and no go directive: %v %v", maxRequires+1, r, a)
+	}
 	// A go directive after a require that does not decode does not make the requires complete.
 	os.WriteFile(f, []byte("module m\nrequire \"example.com/\\q\" v0\ngo 1.22\n"), 0o640)
 	if _, r, _ := goModFile(f); strings.Join(r, ",") != "*" {
@@ -723,13 +734,12 @@ func TestModulesTakenToRequireAnythingAreSearched(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
-	// a.F's module, example.com/a, is a dependency here: a's own path is example.com/a2. a's
-	// go.mod was over the requires limit, and b's is before Go 1.17 and lists only yaml, so
-	// neither names example.com/a, and either may require it. A whole head answers from both,
-	// and so does a head loaded by module.
+	// No module has example.com/a as its path (a's own is example.com/a2), and both go.mods
+	// were over the requires limit, so neither names example.com/a, and either may require it.
+	// A whole head answers from both, and so does a head loaded by module.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Module, st.Indexers[1].Requires = "example.com/a2", []string{"*"}
-	st.Indexers[2].Requires, st.Indexers[2].RequiresAny = []string{"gopkg.in/yaml.v3"}, true
+	st.Indexers[2].Requires = []string{"*"}
 	store.WriteStatus(st)
 	out := query(t, api, "references", `"path":"b/main.go","line":3,"column":4`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
@@ -897,5 +907,28 @@ func TestADefinitionOnlyAnotherModuleUsesIsOKWithNoResults(t *testing.T) {
 	// Only a, which failed, is listed (as every answer lists a failed unit); c was searched.
 	if out["status"] != StatusOK || out["results"] != nil || jsonString(out["incomplete"]) != `["go:a"]` {
 		t.Fatalf("%v", out)
+	}
+}
+
+func TestAnOldGoModIsSearchedForADependencyOnly(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// c's go.mod is before Go 1.17 and names neither a nor yaml. It may use a dependency it does
+	// not name, but not a module of the head: it would have to replace that module by name.
+	addModuleC(t, store, "example.com/c")
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[3].RequiresAny = true
+	store.WriteStatus(st)
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
+	}
+	out = query(t, api, "references", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	if got := groups(); strings.Join(got, " ") != "go:a go:b go:c" {
+		t.Fatalf("dependency: loads %v (%v)", got, out)
 	}
 }

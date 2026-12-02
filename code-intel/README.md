@@ -324,8 +324,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
   512 bytes; past that, or for a require that does not decode, a module is taken to require
   anything; a `go.mod` whose `go` directive is missing or before 1.17, which need not list
-  every module it imports from, is taken to require what it lists and anything else (recorded
-  beside the modules it names, which stay named); a module path over 512 bytes, one that does not
+  every module it imports from, is taken to require what it lists and any dependency
+  (recorded beside the modules it names, which stay named; a module of the head it must
+  still name with a `replace`); a module path over 512 bytes, one that does not
   decode, or one two modules declare, is treated as unknown, so the module may define
   anything). A module taken to require anything is searched too, after those that name the
   module, and so is one whose path is unknown when the symbol is of the head's own modules
@@ -336,7 +337,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - `definition` of a symbol of the head's own modules (scip-go gives them the commit as their
   version) whose module is no module's path, and which the asking module does not define,
   searches the modules whose path is unknown, as many as fit (the same rule as a
-  `references` search), and lists the rest in `incomplete`. A dependency's or the standard
+  `references` search), and lists the rest in `incomplete`. When only one of those uses the
+  symbol and none defines it, the answer is `ok` with no results, as when the asking module
+  uses a symbol it neither defines nor declares. A dependency's or the standard
   library's definition is answered by the asking module alone; a module whose path is
   unknown is listed, not loaded;
 - a `references` search searches the asking module, then the defining one, then the others,
