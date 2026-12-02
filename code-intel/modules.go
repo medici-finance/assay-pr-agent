@@ -15,6 +15,7 @@ import (
 	"path"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -66,7 +67,9 @@ func goModFile(file string) (module string, requires []string) {
 				requires = append(requires, unquote(f[0]))
 			}
 		case len(f) >= 2 && f[1] == "(":
-			block = f[0]
+			if !slices.Contains(f[2:], ")") { // "require ()" opens and closes on one line
+				block = f[0]
+			}
 		case f[0] == "module" && len(f) >= 2:
 			module = unquote(f[1])
 		case (f[0] == "require" || f[0] == "replace") && len(f) >= 2:
@@ -82,7 +85,7 @@ func goModFile(file string) (module string, requires []string) {
 		return dup
 	})
 	for _, r := range requires {
-		anything = anything || len(r) > maxModulePath
+		anything = anything || r == "" || len(r) > maxModulePath
 	}
 	if len(module) > maxModulePath {
 		module = ""
@@ -93,7 +96,35 @@ func goModFile(file string) (module string, requires []string) {
 	return module, requires
 }
 
-func unquote(s string) string { return strings.Trim(s, "\"`") }
+// unquote decodes a go.mod token as Go's own parser does: a quoted string is unquoted, and one
+// that does not decode gives "", which the caller treats as unknown.
+func unquote(s string) string {
+	if !strings.HasPrefix(s, `"`) && !strings.HasPrefix(s, "`") {
+		return s
+	}
+	u, err := strconv.Unquote(s)
+	if err != nil {
+		return ""
+	}
+	return u
+}
+
+// forgetSharedModulePaths clears the path of Go modules that declare the same one: which of
+// them defines a symbol of that path cannot be told, so each is treated as a module whose
+// path is unknown (it may define anything, and is always searched).
+func forgetSharedModulePaths(runs []IndexerRun) {
+	count := map[string]int{}
+	for _, run := range runs {
+		if isGo(run) && run.Module != "" {
+			count[run.Module]++
+		}
+	}
+	for i := range runs {
+		if isGo(runs[i]) && count[runs[i].Module] > 1 {
+			runs[i].Module = ""
+		}
+	}
+}
 
 // byModule reports whether a head is too large to load whole. A status from before units
 // recorded their occurrences was written under one budget for the whole head, so it loads whole.
@@ -304,6 +335,14 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		(len(home.defs[key]) > 0 || !slices.ContainsFunc(st.Indexers, unknownModule)) {
 		// The home module defines the symbol, or knows it and no other module could: complete.
 		unsearched = nil
+	} else if kind == "definition" && len(home.defs[key]) == 0 && moduleUnit(st, module) == "" {
+		// No module with a known path defines it, but a module whose go.mod could not be read
+		// may: those are named as not searched.
+		for _, run := range st.Indexers {
+			if unknownModule(run) && run.Language != homeID && !slices.Contains(unsearched, run.Language) {
+				unsearched = append(unsearched, run.Language)
+			}
+		}
 	}
 	if kind == "definition" {
 		target := moduleUnit(st, module)

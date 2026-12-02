@@ -281,6 +281,10 @@ func TestGoModFileIsBounded(t *testing.T) {
 	if _, r := goModFile(write("module m\nrequire example.com/b v1\nreplace example.com/a => ../a\nreplace (\n\texample.com/b => ../b\n\texample.com/c v1 => ../c\n)\n")); strings.Join(r, ",") != "example.com/b,example.com/a,example.com/c" {
 		t.Fatalf("replace: %v", r)
 	}
+	// An empty block on one line closes there.
+	if _, r := goModFile(write("module m\nrequire ()\nrequire example.com/a v1\n")); strings.Join(r, ",") != "example.com/a" {
+		t.Fatalf("require (): %v", r)
+	}
 	// "require(" with no space opens a block too, as Go's own go.mod lexer has it.
 	if m, r := goModFile(write("module m\nrequire(\n\texample.com/a v1\n)\nreplace(\n\texample.com/a => ../a\n)\n")); m != "m" ||
 		strings.Join(r, ",") != "example.com/a" {
@@ -313,5 +317,32 @@ func TestADefinitionIsCompleteOnlyWhenEveryModulePathIsKnown(t *testing.T) {
 	out := query(t, api, "definition", `"path":"b/main.go","line":4,"column":6`)
 	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:a"]` {
 		t.Fatalf("%v", out)
+	}
+	// b requires a, whose path is unknown: a.F's definition may be there.
+	out = query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
+	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("%v", out)
+	}
+}
+
+func TestQuotedGoModPathsAreDecodedOrDistrusted(t *testing.T) {
+	f := filepath.Join(t.TempDir(), "go.mod")
+	os.WriteFile(f, []byte("module \"example.com/\\u0062\"\nrequire \"example.com/\\x61\" v0\nrequire `example.com/c` v0\n"), 0o640)
+	if m, r := goModFile(f); m != "example.com/b" || strings.Join(r, ",") != "example.com/a,example.com/c" {
+		t.Fatalf("%q %v", m, r)
+	}
+	// A quoted path that does not decode is not trusted: no module path, and any require.
+	os.WriteFile(f, []byte("module \"example.com/\\q\"\nrequire \"example.com/\\q\" v0\n"), 0o640)
+	if m, r := goModFile(f); m != "" || strings.Join(r, ",") != "*" {
+		t.Fatalf("%q %v", m, r)
+	}
+}
+
+func TestModulesSharingAPathHaveNone(t *testing.T) {
+	runs := []IndexerRun{{Language: "go:a", Module: "m"}, {Language: "go:b", Module: "m"}, {Language: "go:c", Module: "c"},
+		{Language: "python", Module: ""}}
+	forgetSharedModulePaths(runs)
+	if runs[0].Module != "" || runs[1].Module != "" || runs[2].Module != "c" {
+		t.Fatalf("%+v", runs)
 	}
 }

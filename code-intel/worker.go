@@ -168,6 +168,7 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		w.logf("%s@%s %s:%s %s in %.1fs (%d documents, %d bytes, peak %d MiB)%s", req.Repo, req.SHA[:12],
 			u.Language, u.Dir, res.State, res.Seconds, res.Documents, res.Bytes, res.PeakRSS>>20, suffix(res.Error))
 	}
+	forgetSharedModulePaths(st.Indexers)
 	st.State, st.Updated = StateFailed, time.Now().UTC()
 	for _, r := range st.Indexers {
 		if r.State == "ok" {

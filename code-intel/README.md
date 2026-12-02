@@ -160,6 +160,9 @@ split a name into extra javac arguments in the `@argfile`).
   finishes (up to the 2 s deadline), on top of the heads kept and one load.
 - **References to the standard library** in a head loaded module by module search only the
   module asked about: the others are listed in `incomplete` (see Large heads).
+- **A cold search across many modules** loads them one at a time and queues only the load in
+  progress: when they take longer than the 2 s deadline together, the first queries answer
+  `timeout`, each leaving one more module loaded, before one answers.
 - **Rust.** Only the outermost Cargo.toml of a tree is indexed, so crates below a root crate that
   are not workspace members (`fuzz/`, `benches/`) are not.
 
