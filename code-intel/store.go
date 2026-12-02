@@ -212,7 +212,7 @@ type Store struct {
 	// tipMu orders the worker's tip writes (RecordTip).
 	tipMu sync.Mutex
 	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
-	beforeRename func(dir string)
+	beforeRename func(dir, to string)
 }
 
 func repoID(name string) string {
@@ -259,9 +259,11 @@ func (s *Store) WriteStatus(st Status) error {
 	}
 	if st.State == StateReady {
 		// The use mark comes with a ready status, so marking the head later needs no new file. If it
-		// cannot be made, eviction keeps the head until it has one.
-		path := filepath.Join(s.HeadDir(st.Repo, st.SHA), "used")
-		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640); err == nil {
+		// cannot be made, eviction keeps the head until it has one. It is group-writable whatever the
+		// umask, so an api running as another user of the volume's group can refresh it.
+		path := filepath.Join(s.HeadDir(st.Repo, st.SHA), usedMarker)
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, markerMode); err == nil {
+			f.Chmod(markerMode) // before it can be seen by name with the umask's mode
 			f.Close()
 			when := st.Updated
 			if when.IsZero() {
