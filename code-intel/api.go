@@ -271,7 +271,7 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 		tip = a.tipSeq
 		switch st.State {
 		case StateReady, StateQueued, StateRunning:
-			if err := a.store.NoteTip(repo, sha, tip); err != nil {
+			if err := a.store.NoteTip(repo, sha, tip, a.cfg.MaxQueue); err != nil {
 				a.logf("noting the tip of %s: %v", repo, err)
 			}
 		}

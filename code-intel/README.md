@@ -143,14 +143,14 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   (clones being made or removed) lives in the volume's `.code-intel/` directory, which the service
   makes with a marker of its own; one it did not make is left alone, and no clone is made until
   it is removed. Nothing else on the volume is removed or swept; a clone made before the marker
-  existed is removed only while its repository is configured, under the rules below, and one left
+  existed is removed only by its own repository's requests, never to make room for another's, and one left
   by a repository since dropped stays until removed by hand, as do the `.drop-*` and `.init-*`
   directories an earlier version left at the volume's top when a pod stopped mid-way. The service
   logs each of these at start (one may be what keeps the volume in its reserve), and any
   `.code-intel-new-*` it began but did not finish making (empty, safe to remove). Marked clones of no repository
   `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
   first, until the volume is out of the reserve. If it is still inside, one request takes at
-  most one clone in use: the least recently used idle clone of another repository, or the
+  most one clone in use: the least recently used idle, marked clone of another repository, or the
   requester's own clone of the other object format. It takes none while another fetch is
   writing its pack or has yet to clear a failed one's (which may be all that holds the volume
   in the reserve; a fetch that begins or ends as a clone is taken is seen, and the free space
@@ -295,7 +295,8 @@ Eviction fails closed. These heads are always kept:
   does not cost an older indexed one its tip. A note waits while its head is queued or running,
   or while its head's status cannot be read. One older than a day is dropped once its head is
   neither, including an indexed head whose tip still cannot be written (a full store volume, say);
-  a note that cannot be parsed is dropped at once.
+  a note that cannot be parsed is dropped at once. Pending notes are bounded like the queue
+  (`MaxQueue`): past it the oldest go first, never a repository's newest.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the

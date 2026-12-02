@@ -181,7 +181,7 @@ func (f *Fetcher) lease(dir string) func() {
 // away are made together under f.mu, which a fetch takes to count itself as running and to stop
 // counting once its leftovers are cleared, so no fetch begins or ends between them.
 func (f *Fetcher) dropUnread(dir string, forRoom bool) (dropped, unsure bool) {
-	gone, dropped, unsure := f.detachUnread(dir, forRoom)
+	gone, dropped, unsure := f.detachUnread(dir, forRoom, false)
 	if dropped {
 		f.removeDetached(gone)
 	}
@@ -190,9 +190,18 @@ func (f *Fetcher) dropUnread(dir string, forRoom bool) (dropped, unsure bool) {
 
 // detachUnread is dropUnread up to the removal: it returns where the clone was renamed to (or dir
 // itself, to be removed in place), for the caller to remove once it has released its locks.
-func (f *Fetcher) detachUnread(dir string, forRoom bool) (gone string, dropped, unsure bool) {
+//
+// otherRepo is a clone of a repository other than the requester's: it is taken only if it carries
+// the service's marker, checked under f.mu with the rest. An unmarked clone (made before the
+// marker, or a directory someone else put at that path) goes only by its own repository's
+// requests.
+func (f *Fetcher) detachUnread(dir string, forRoom, otherRepo bool) (gone string, dropped, unsure bool) {
 	f.mu.Lock()
 	read := f.readers[dir] > 0
+	if otherRepo && !marked(dir) {
+		f.mu.Unlock()
+		return "", false, false
+	}
 	out := false
 	if forRoom && !read {
 		unsure = f.fetching > 0
@@ -665,7 +674,7 @@ func (f *Fetcher) dropIdle(repo, dir string) (dropped, unsure bool) {
 	default:
 		return false, false
 	}
-	gone, dropped, unsure := f.detachUnread(dir, true)
+	gone, dropped, unsure := f.detachUnread(dir, true, true)
 	<-lock // the clone is renamed away: its repository need not wait for the removal
 	if dropped {
 		f.removeDetached(gone)

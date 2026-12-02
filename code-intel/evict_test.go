@@ -1285,10 +1285,10 @@ func TestANotedTipKeepsItsHead(t *testing.T) {
 	old := head(t, store, sha2, StateReady, 10, now.Add(-30*24*time.Hour))
 	tips := func(context.Context, string) (map[string]bool, error) { return nil, errors.New("no checkout") }
 	repos := Repos{repoName: {Name: repoName, Remote: "https://h/o/r"}}
-	if err := store.NoteTip(repoName, sha1, 1); err != nil {
+	if err := store.NoteTip(repoName, sha1, 1, 64); err != nil {
 		t.Fatal(err)
 	}
-	if err := store.NoteTip(repoName, sha3, 2); err != nil { // sha3 has no state yet: it waits
+	if err := store.NoteTip(repoName, sha3, 2, 64); err != nil { // sha3 has no state yet: it waits
 		t.Fatal(err)
 	}
 	store.ApplyTipIntents(now)

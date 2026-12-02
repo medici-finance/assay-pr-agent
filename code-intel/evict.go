@@ -195,8 +195,10 @@ type tipIntent struct {
 // has a state. It adds a record of its own, never rewriting one, then removes its head's records
 // of lower sequence, which the new one replaces. Records for other heads stay: the newer head
 // may never be indexed, and an older one already indexed must still become the tip until a
-// newer one is recorded. The worker removes those (ApplyTipIntents).
-func (s *Store) NoteTip(repo, sha string, seq int64) error {
+// newer one is recorded. The worker removes those (ApplyTipIntents). At most limit notes are kept,
+// as the queue is bounded (0: no bound): past it the oldest go first, never a repository's newest
+// nor the one just written, so a flood of warm requests cannot grow them without end.
+func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	if !fullSHA.MatchString(sha) || seq <= 0 {
 		return errors.New("not a full commit id and sequence")
 	}
@@ -213,7 +215,57 @@ func (s *Store) NoteTip(repo, sha string, seq int64) error {
 			os.Remove(p)
 		}
 	}
+	if limit > 0 {
+		s.boundNotes(limit, name)
+	}
 	return nil
+}
+
+// noteKey splits a note's name: its repository id and its zero-padded sequence.
+func noteKey(name string) (repo, seq string, ok bool) {
+	repo, rest, ok := strings.Cut(name, "-")
+	if !ok || len(rest) < 20 {
+		return "", "", false
+	}
+	return repo, rest[:20], true
+}
+
+// boundNotes removes the oldest notes until at most limit are left, keeping each repository's
+// newest, then, only if that is not enough, the oldest of the rest, but never keep (just written).
+func (s *Store) boundNotes(limit int, keep string) {
+	paths := s.notes("")
+	if len(paths) <= limit {
+		return
+	}
+	newest := map[string]string{}
+	for _, p := range paths {
+		base := filepath.Base(p)
+		if repo, _, ok := noteKey(base); ok && base > newest[repo] {
+			newest[repo] = base
+		}
+	}
+	sort.Slice(paths, func(i, j int) bool {
+		_, a, _ := noteKey(filepath.Base(paths[i]))
+		_, b, _ := noteKey(filepath.Base(paths[j]))
+		return a < b
+	})
+	left := len(paths)
+	for _, spareNewest := range []bool{true, false} {
+		for i, p := range paths {
+			if left <= limit {
+				return
+			}
+			base := filepath.Base(p)
+			repo, _, _ := noteKey(base)
+			if p == "" || base == keep || spareNewest && newest[repo] == base {
+				continue
+			}
+			if os.Remove(p) == nil {
+				left--
+			}
+			paths[i] = ""
+		}
+	}
 }
 
 // TipFloor is the number a new warm request for repo must stay above: the highest of its pending

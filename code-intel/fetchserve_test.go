@@ -1152,6 +1152,30 @@ func TestAWorkDirectoryNotFinishedIsMadeAgain(t *testing.T) {
 	}
 }
 
+// Another repository's clone is taken for room only if it carries the service's marker: an
+// unmarked directory at a configured repository's clone path (made before the marker, or by
+// someone else) is removed only by its own repository's requests.
+func TestAnUnmarkedCloneOfAnotherRepositoryStays(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b}
+	f.locks[b.Name] = make(chan struct{}, 1)
+	bDir := ClonePath(f.root, b, false)
+	data := filepath.Join(bDir, "objects", "operator-data")
+	os.MkdirAll(filepath.Dir(data), 0o750)
+	os.WriteFile(data, []byte("not the service's"), 0o640)
+	long := time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, long, long)
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir)
+	f.Ensure(context.Background(), a, mainSHA)
+	if _, err := os.Stat(data); err != nil {
+		t.Fatalf("an unmarked directory at another repository's clone path was removed: %v", err)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {

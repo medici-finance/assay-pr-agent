@@ -615,7 +615,7 @@ func TestTheNewestWarmRequestKeepsTheTipOfAnActiveHead(t *testing.T) {
 // unreadable one at once.
 func TestANoteThatWaitsTooLongGoes(t *testing.T) {
 	_, store := testAPI(t, Allowed)
-	if err := store.NoteTip(repoName, sha1, 5); err != nil {
+	if err := store.NoteTip(repoName, sha1, 5, 64); err != nil {
 		t.Fatal(err)
 	}
 	junk := filepath.Join(store.tipIntentsDir(), "junk.json")
@@ -634,7 +634,7 @@ func TestANoteThatWaitsTooLongGoes(t *testing.T) {
 // queued or running.
 func TestANoteWaitsWhileItsHeadsStatusCannotBeRead(t *testing.T) {
 	_, store := testAPI(t, Allowed)
-	if err := store.NoteTip(repoName, sha1, 5); err != nil {
+	if err := store.NoteTip(repoName, sha1, 5, 64); err != nil {
 		t.Fatal(err)
 	}
 	os.MkdirAll(filepath.Join(store.HeadDir(repoName, sha1), "status.json"), 0o750) // unreadable as a file
@@ -652,7 +652,7 @@ func TestANoteWaitsWhileItsHeadsStatusCannotBeRead(t *testing.T) {
 func TestNotesUnderARootWithPatternCharactersAreApplied(t *testing.T) {
 	store := testStore(t)
 	store.root = filepath.Join(store.root, "data[1]")
-	if err := store.NoteTip(repoName, sha1, 5); err != nil {
+	if err := store.NoteTip(repoName, sha1, 5, 64); err != nil {
 		t.Fatal(err)
 	}
 	if n := store.NotedSeq(repoName); n != 5 {
@@ -665,12 +665,43 @@ func TestNotesUnderARootWithPatternCharactersAreApplied(t *testing.T) {
 	}
 }
 
+// Pending notes are bounded, as the queue is: past the bound the oldest go first, but never a
+// repository's newest, so each repository keeps the note that decides its tip.
+func TestPendingNotesAreBounded(t *testing.T) {
+	store := testStore(t)
+	note := func(repo, sha string, seq int64) {
+		t.Helper()
+		if err := store.NoteTip(repo, sha, seq, 3); err != nil {
+			t.Fatal(err)
+		}
+	}
+	has := func(repo, sha string) bool {
+		for _, in := range noted(t, store) {
+			if in.Repo == repo && in.SHA == sha {
+				return true
+			}
+		}
+		return false
+	}
+	note(repoName, sha1, 1)
+	note(repoName, sha2, 2)
+	note("other", sha1, 3)
+	note(repoName, sha3, 4)
+	if n := noted(t, store); len(n) != 3 || has(repoName, sha1) || !has("other", sha1) || !has(repoName, sha3) {
+		t.Fatalf("noted: %+v", n)
+	}
+	note("other", sha2, 5)
+	if n := noted(t, store); len(n) != 3 || has(repoName, sha2) || !has(repoName, sha3) || !has("other", sha2) {
+		t.Fatalf("noted: %+v", n)
+	}
+}
+
 // The worker applies the noted tips between requests.
 func TestTheWorkerAppliesNotedTips(t *testing.T) {
 	repo, sha := gitRepo(t)
 	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "ok")}, time.Minute)
 	store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Updated: time.Now()})
-	if err := store.NoteTip(repoName, sha, 5); err != nil {
+	if err := store.NoteTip(repoName, sha, 5, 64); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
@@ -692,7 +723,7 @@ func TestANoteWaitsForItsQueuedHead(t *testing.T) {
 	_, store := testAPI(t, Allowed)
 	store.Enqueue(repoName, sha1, 4, 1, time.Now())
 	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateQueued, Updated: time.Now()})
-	if err := store.NoteTip(repoName, sha1, 5); err != nil {
+	if err := store.NoteTip(repoName, sha1, 5, 64); err != nil {
 		t.Fatal(err)
 	}
 	store.ApplyTipIntents(time.Now().Add(2 * tipIntentMaxAge))
@@ -714,7 +745,7 @@ func TestATipSequenceStaysAboveAPendingNote(t *testing.T) {
 	ahead := time.Now().Add(time.Hour).UnixNano()
 	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now()})
 	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: time.Now()})
-	if err := store.NoteTip(repoName, sha1, ahead); err != nil {
+	if err := store.NoteTip(repoName, sha1, ahead, 64); err != nil {
 		t.Fatal(err)
 	}
 	call(t, api.Handler(), "POST", "/v1/index", "good", warmBody(sha2))
@@ -747,7 +778,7 @@ func TestANewerNoteLeavesAnOlderHeadsNote(t *testing.T) {
 		t.Fatalf("the indexed head lost its tip to a newer note: %v", tip)
 	}
 	// A note older than the recorded tip goes, even while its head waits.
-	if err := store.NoteTip(repoName, sha2, 1); err != nil {
+	if err := store.NoteTip(repoName, sha2, 1, 64); err != nil {
 		t.Fatal(err)
 	}
 	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateRunning, Updated: time.Now()})
@@ -766,7 +797,7 @@ func TestATipSequenceSeesANoteAppliedMeanwhile(t *testing.T) {
 	ahead := time.Now().Add(time.Hour).UnixNano()
 	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now()})
 	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: time.Now()})
-	if err := store.NoteTip(repoName, sha1, ahead); err != nil {
+	if err := store.NoteTip(repoName, sha1, ahead, 64); err != nil {
 		t.Fatal(err)
 	}
 	once := false
