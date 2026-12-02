@@ -1015,3 +1015,71 @@ func TestADefinitionByNameFallsBackToTheFirstModule(t *testing.T) {
 }
 
 func boolPtr(b bool) *bool { return &b }
+
+// depHead is modularHead with a, the first module, using example.com/dep (which no go.mod names)
+// and c, whose go.mod is over the requires limit and which does not use it.
+func depHead(t *testing.T, api *API, store *Store) (func() []string, string) {
+	t.Helper()
+	groups := modularHead(t, api, store)
+	dep := "scip-go gomod example.com/dep v1.0.0 `example.com/dep`/G()."
+	dir := store.HeadDir(repoName, sha1)
+	ia := encodeIndex("file:///src/a", fixtureDoc{"f.go", []fixtureOcc{{rng: []int32{0, 1, 2}, symbol: dep, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-a.scip"), ia, 0o640)
+	addModuleC(t, store, "example.com/c", "*")
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Bytes = int64(len(ia))
+	store.WriteStatus(st)
+	return groups, dep
+}
+
+func TestReferencesByNameSearchTheFirstModuleToo(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups, dep := depHead(t, api, store)
+	// a's status was written before requires_any: it may use dep through a dependency it does
+	// not list, and it is where such a query started before. It is searched beside c.
+	out := query(t, api, "references", `"symbol":"`+dep+`"`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:1" || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:c go:a" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestTheFirstModuleIsNotAskedWhenItsGoModRulesTheModuleOut(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups, dep := depHead(t, api, store)
+	// a's go.mod (1.17 or later) lists every module it uses, and not example.com/dep.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].RequiresAny = boolPtr(false)
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+dep+`"`)
+	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:a","go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:c" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestTheFirstModuleIsNotLoadedAfterACandidateSearch(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// X is of a module of the head that no module has as its path and no go.mod names. b and c
+	// have unknown paths: b starts, c is searched as a module that may define X. a, the first
+	// module (status from before requires_any), is then listed rather than loaded as well.
+	addModuleC(t, store, "", "example.com/q")
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[2].Module, st.Indexers[2].Requires = "", []string{"example.com/q"}
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"scip-go gomod example.com/z `+sha1+" `example.com/z`"+`/X()."`)
+	if out["status"] != StatusNotFound || !strings.Contains(jsonString(out["incomplete"]), `"go:a"`) {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b go:c" {
+		t.Fatalf("loads %v", got)
+	}
+}

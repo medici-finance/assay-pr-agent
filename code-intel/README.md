@@ -463,8 +463,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   `references` search), and lists the rest in `incomplete`. When one or more of those use the
   symbol and none defines it, the answer is `ok` with no results, as when the asking module
   uses a symbol it neither defines nor declares. A dependency's or the standard
-  library's definition is answered by the asking module alone; a module whose path is
-  unknown is listed, not loaded;
+  library's definition is answered by the asking module (and, asked by name, the first module
+  as below); a module whose path is unknown is not loaded to look for its definition, but
+  listed;
 - a `references` search searches the asking module, then the defining one, then the others,
   while together they fit half the cache by their estimated heap and by its entries
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
@@ -480,9 +481,11 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   module. `references` searches the others that may refer to it too. A `definition` lists
   them in `incomplete` unless the starting module knows the symbol (or one whose path is
   unknown defines it) and no module that could define it was left unsearched. When no
-  `go.mod` names the module and the starting module does not know the symbol, the first
-  module is asked too (when it fits), as it may use the symbol through a dependency its
-  `go.mod` does not list.
+  `go.mod` names the module (other than the standard library), the first module, where such a
+  query started before, is searched too unless its `go.mod` rules the module out, as it may
+  use the symbol through a dependency it does not list: `references` searches it with the
+  others; a `definition` asks it when the starting module does not know the symbol and it is
+  loaded, or fits and no other module was searched, and otherwise lists it.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`
