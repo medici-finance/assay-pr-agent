@@ -471,3 +471,67 @@ func TestRefusalsAreCachedWhenLiveAllowsFillTheirShare(t *testing.T) {
 		t.Fatalf("%v; an allow was flushed (%d calls, was %d)", d, k.count(), calls)
 	}
 }
+
+func TestAWaiterWithTimeLeftRetriesAReviewThatTimedOut(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
+		gate: make(chan struct{}), entered: make(chan struct{}, 16)}
+	a := newAuth(k)
+	a.ReviewTimeout = 100 * time.Millisecond
+	go func() {
+		// The first review is held past its own limit; the next one is answered.
+		waitFor(t, func() bool {
+			stubMu.Lock()
+			defer stubMu.Unlock()
+			return k.cancelled == 1
+		})
+		close(k.gate)
+	}()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	if d, reason := a.Authorize(ctx, "tok", "get", "r"); d != Allowed {
+		t.Fatalf("%v: %s", d, reason)
+	}
+}
+
+func TestAWaiterPastItsDeadlineGetsNoSharedDecision(t *testing.T) {
+	for i := 0; i < 20; i++ {
+		k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
+			gate: make(chan struct{}), entered: make(chan struct{}, 16)}
+		a := newAuth(k)
+		ctx, cancel := context.WithCancel(context.Background())
+		// Between joining and waiting, the request's deadline passes and the review finishes:
+		// both are ready when it waits.
+		testHookAfterJoin = func() {
+			cancel()
+			close(k.gate)
+			waitFor(t, func() bool {
+				a.mu.Lock()
+				defer a.mu.Unlock()
+				return len(a.inflight) == 0
+			})
+		}
+		d, _ := a.Authorize(ctx, "tok", "get", "r")
+		testHookAfterJoin = nil
+		if d != Unavailable {
+			t.Fatalf("run %d: %v after the request's deadline", i, d)
+		}
+	}
+}
+
+func TestAFullRefusalShareEvictsOnlyEnoughToMakeRoom(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}
+	a := newAuth(k)
+	a.MaxRefused = 8
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	for i := 0; i < 9; i++ {
+		a.Authorize(context.Background(), "bad"+strconv.Itoa(i), "get", "r")
+		now = now.Add(100 * time.Millisecond)
+	}
+	calls := k.count()
+	for i := 2; i < 9; i++ { // the newest ones are still cached
+		if d, _ := a.Authorize(context.Background(), "bad"+strconv.Itoa(i), "get", "r"); d != Forbidden || k.count() != calls {
+			t.Fatalf("bad%d: %v; reviewed again (%d calls, was %d)", i, d, k.count(), calls)
+		}
+	}
+}

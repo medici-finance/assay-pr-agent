@@ -26,6 +26,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -132,13 +133,17 @@ type KubeAuthorizer struct {
 	inflight map[[32]byte]*inflight
 }
 
+// testHookAfterJoin, when set by a test, runs between joining a review and waiting on it.
+var testHookAfterJoin func()
+
 // inflight is one review that the requests missing its key wait on. It is cancelled when the
 // last of them stops waiting, so a review never outlives every request that wants it.
 type inflight struct {
 	done     chan struct{} // closed once decision and reason are set
 	decision Decision
 	reason   string
-	waiters  int // requests waiting on it; guarded by mu
+	timedOut bool // the review stopped at its own time limit; set before done is closed
+	waiters  int  // requests waiting on it; guarded by mu
 	cancel   context.CancelFunc
 }
 
@@ -154,17 +159,29 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 		return Unauthenticated, "no bearer token"
 	}
 	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
+	d, reason, timedOut := a.attempt(ctx, key, token, verb, repo)
+	if timedOut && ctx.Err() == nil {
+		// The shared review ran out of its own time, which began with whichever request
+		// started it; this request still has some of its own, so it tries once more.
+		d, reason, _ = a.attempt(ctx, key, token, verb, repo)
+	}
+	return d, reason
+}
+
+// attempt answers from the cache or from the key's shared review, starting one if none is in
+// flight. timedOut says the shared review stopped at its own time limit.
+func (a *KubeAuthorizer) attempt(ctx context.Context, key [32]byte, token, verb, repo string) (Decision, string, bool) {
 	a.mu.Lock()
 	if c, ok := a.cache[key]; ok {
 		if a.clock().Before(c.expires) {
 			a.mu.Unlock()
-			return c.decision, c.reason
+			return c.decision, c.reason, false
 		}
 		a.remove(key)
 	}
 	if ctx.Err() != nil {
 		a.mu.Unlock()
-		return Unavailable, "waiting for the access review: " + ctx.Err().Error()
+		return Unavailable, "waiting for the access review: " + ctx.Err().Error(), false
 	}
 	call, ok := a.inflight[key]
 	if !ok {
@@ -184,10 +201,16 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	call.waiters++
 	a.mu.Unlock()
+	if testHookAfterJoin != nil {
+		testHookAfterJoin()
+	}
 	select {
 	case <-call.done:
-		return call.decision, call.reason
 	case <-ctx.Done():
+	}
+	// Both can be ready at once: a request past its own deadline gets no decision, as it would
+	// not have had one from a review of its own.
+	if ctx.Err() != nil {
 		a.mu.Lock()
 		call.waiters--
 		if call.waiters == 0 && a.inflight[key] == call {
@@ -196,8 +219,9 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 			call.cancel()
 		}
 		a.mu.Unlock()
-		return Unavailable, "waiting for the access review: " + ctx.Err().Error()
+		return Unavailable, "waiting for the access review: " + ctx.Err().Error(), false
 	}
+	return call.decision, call.reason, call.timedOut
 }
 
 // run reviews one key, caches the decision and hands it to the waiting requests. A panic in
@@ -223,6 +247,7 @@ func (a *KubeAuthorizer) run(ctx context.Context, key [32]byte, call *inflight, 
 			delete(a.inflight, key)
 		}
 		call.decision, call.reason = d, reason
+		call.timedOut = d == Unavailable && errors.Is(ctx.Err(), context.DeadlineExceeded)
 		close(call.done)
 		a.mu.Unlock()
 	}()
@@ -252,18 +277,25 @@ func (a *KubeAuthorizer) store(key [32]byte, c cached) {
 		return
 	}
 	if count >= limit {
+		// Expired entries of this kind go first, then the oldest live ones, an eighth of the
+		// share at a time so that the scan is not repeated on every write.
 		now := a.clock()
+		var live []aged
 		for k, e := range a.cache {
-			if (e.decision != Allowed) == refusal && !now.Before(e.expires) {
+			if (e.decision != Allowed) != refusal {
+				continue
+			}
+			if !now.Before(e.expires) {
 				a.remove(k)
 				count--
+			} else {
+				live = append(live, aged{k, e.expires})
 			}
 		}
 		if count >= limit {
-			for k, e := range a.cache {
-				if (e.decision != Allowed) == refusal {
-					a.remove(k)
-				}
+			sort.Slice(live, func(i, j int) bool { return live[i].expires.Before(live[j].expires) })
+			for _, e := range live[:min(len(live), max(limit/8, count-limit+1))] {
+				a.remove(e.key)
 			}
 		}
 	}
@@ -274,6 +306,11 @@ func (a *KubeAuthorizer) store(key [32]byte, c cached) {
 	if refusal {
 		a.refusals++
 	}
+}
+
+type aged struct {
+	key     [32]byte
+	expires time.Time
 }
 
 func (a *KubeAuthorizer) maxCached() int {
