@@ -72,14 +72,24 @@ if [ "$check_only" = 1 ]; then
 elif [ "$REF_KIND" = tag ]; then
     image="$IMAGE_REPOSITORY:$aliases"
 fi
-docker build --platform "$build_platforms" \
+# The build's output (thousands of lines of downloads and compilation) is kept in a file and shown
+# only when the build fails, in full, so a failure is never hidden.
+build_log=$(mktemp)
+if ! docker build --platform "$build_platforms" \
     --label "org.opencontainers.image.source=$SOURCE_URL" \
     --label "org.opencontainers.image.revision=$COMMIT_SHA" \
     --label "org.opencontainers.image.created=$built_at" \
     --build-arg "REVIEW_BUILD_SHA=$COMMIT_SHA" \
     --build-arg "REVIEW_BUILD_TAGS=$aliases" \
     --build-arg "REVIEW_BUILD_TIMESTAMP=$built_at" \
-    -t "$image" "$build_context"
+    -t "$image" "$build_context" > "$build_log" 2>&1; then
+    cat "$build_log" >&2
+    rm -f "$build_log"
+    echo "The image build failed; its full output is above." >&2
+    exit 1
+fi
+rm -f "$build_log"
+echo "Built $image for $build_platforms"
 if [ "$run_suite" = 1 ]; then
     # Stream the tests, the bench suite, the k8s manifest and the CI files they exercise into the
     # running image so this also works with a remote Docker daemon.
@@ -101,7 +111,7 @@ for platform in $platforms; do
         docker run -i --rm --pull never --platform "$platform" --network none --read-only --cap-drop ALL \
             --security-opt no-new-privileges:true --tmpfs /tmp:mode=1777,size=1g,exec \
             --entrypoint sh "$image" \
-            -ec 'mkdir -p /tmp/reviewer-tests && tar -xf - -C /tmp/reviewer-tests && python -m unittest discover -s /tmp/reviewer-tests/tests -v' < "$test_archive"
+            -ec 'mkdir -p /tmp/reviewer-tests && tar -xf - -C /tmp/reviewer-tests && python -m unittest discover -s /tmp/reviewer-tests/tests' < "$test_archive"
     fi
     # An image-specific check of the built image (the Laya service: ci/smoke-laya.sh), before any push.
     if [ -n "${SMOKE_TEST:-}" ]; then

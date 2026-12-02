@@ -41,9 +41,12 @@ def publish(kind, name, calls_out=None, root=None, env_extra=None, cwd=None, che
         with open(stub, "w") as f:
             # The log path comes through the environment, quoted, so spaces in it are safe.
             # `docker info` reports the containerd image store unless STUB_CLASSIC_STORE is set.
+            # `docker build` prints a line of build output, and fails when STUB_BUILD_FAILS is set.
             f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n'
                     'if [ "$1" = info ] && [ -z "${STUB_CLASSIC_STORE:-}" ]; then\n'
-                    '  echo \'[["driver-type","io.containerd.snapshotter.v1"]]\'\nfi\n')
+                    '  echo \'[["driver-type","io.containerd.snapshotter.v1"]]\'\nfi\n'
+                    'if [ "$1" = build ]; then\n  echo "STUB-BUILD-OUTPUT step 1/99"\n'
+                    '  if [ -n "${STUB_BUILD_FAILS:-}" ]; then exit 1; fi\nfi\n')
         os.chmod(stub, 0o755)
         smoke = os.path.join(tmp, "smoke")
         with open(smoke, "w") as f:
@@ -568,6 +571,27 @@ class CheckOnlyTests(unittest.TestCase):
         runs = [c for c in calls if c.startswith("run ")]
         self.assertTrue(runs and all("--network none" in c for c in runs))
         self.assertTrue(any("unittest discover" in c for c in runs))
+
+    def test_the_suite_in_the_image_is_not_verbose(self):
+        # One line per test filled the publish log; a failure still prints in full without -v.
+        calls = []
+        publish("pull_request", "7/merge", calls, cwd=str(ROOT),
+                env_extra={"CHECK_ONLY": "1", "RUN_SUITE": "1", "PLATFORMS": "linux/amd64"})
+        [run] = [c for c in calls if c.startswith("run ")]
+        self.assertIn("python -m unittest discover -s /tmp/reviewer-tests/tests", run)
+        self.assertNotRegex(run, r"unittest discover[^']* -v\b")
+
+    def test_a_build_that_succeeds_keeps_its_output_out_of_the_log(self):
+        run, calls = publish("branch", "main", check=False)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("STUB-BUILD-OUTPUT", run.stdout + run.stderr)
+        self.assertIn("Built " + REPO + ":sha-" + COMMIT, run.stdout)
+
+    def test_a_build_that_fails_shows_its_full_output_and_pushes_nothing(self):
+        run, calls = publish("branch", "main", env_extra={"STUB_BUILD_FAILS": "1"}, check=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("STUB-BUILD-OUTPUT step 1/99", run.stderr)
+        self.assertEqual([c for c in calls if c.split()[0] in ("run", "tag", "push", "login")], [])
 
     def test_without_check_only_a_pull_request_ref_builds_nothing(self):
         calls = []
