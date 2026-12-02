@@ -153,8 +153,10 @@ type IndexerRun struct {
 	// the API can tell which modules of a head loaded module by module may refer to a symbol.
 	// Requires is ["*"] when go.mod requires more than maxRequires modules, or any required
 	// path is empty, does not decode or is longer than maxModulePath. RequiresAny is set when
-	// the go directive is missing or before 1.17: such a go.mod need not list every module it
-	// imports from, so the module may require others beside those listed in Requires.
+	// the go directive is missing, does not parse, or is before 1.17: such a go.mod need not
+	// list every module it imports from, so the module may require others beside those listed
+	// in Requires. It is false when Requires is ["*"], or when the go.mod could not be read
+	// (both already taken to require anything).
 	Module      string   `json:"module,omitempty"`
 	Requires    []string `json:"requires,omitempty"`
 	RequiresAny bool     `json:"requires_any,omitempty"`

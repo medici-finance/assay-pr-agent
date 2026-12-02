@@ -30,9 +30,10 @@ const MaxHeadBytes = 512 << 20
 // Bounds on what one go.mod adds to the head's status, which the API reads on every query:
 // the file read, the length of a module path, and the module paths recorded. Past the last
 // two the module is taken to require anything, so no module that may refer to a symbol is left
-// out of a search. A module whose go.mod declares a Go version before 1.17, or none (which Go
-// reads as 1.16), is taken to require what it lists and anything else: before 1.17 a go.mod
-// need not list a module whose packages it imports when another requirement brings it in.
+// out of a search. A module whose go.mod declares a Go version before 1.17 (a 1.17 pre-release
+// included), one that does not parse, or none (which Go reads as 1.16), is taken to require
+// what it lists and any dependency: before 1.17 a go.mod need not list a module whose packages
+// it imports when another requirement brings it in.
 const (
 	maxGoModBytes = 256 << 10
 	maxModulePath = 512
@@ -40,7 +41,8 @@ const (
 )
 
 // goModFile reads a go.mod's module path and required (or replaced) module paths, and whether
-// it may require others too (requiresAny: its go directive is missing or before 1.17). It
+// it may require others too (requiresAny: its go directive is missing, does not parse, or is
+// before 1.17). It
 // reads only the module, go, require and replace directives, line by line. requires is ["*"],
 // and requiresAny false, when the list cannot be recorded whole; module and requires are
 // empty when the file cannot be read, which the API also takes as requiring anything.
