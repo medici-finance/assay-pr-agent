@@ -1118,6 +1118,16 @@ class RevisionFourTests(TriageCase):
         self.assertTrue(report["delivered"])
         self.assertNotIn("the default branch is unknown: no delivered flag is raised", report["incomplete"])
 
+    def test_the_configuration_does_not_stand_in_for_a_head_off_the_default_branch(self):
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git(self.repo, "checkout", "-q", "-b", "feature")
+        commit(self.repo, "Feature work\n\nFixes #5")
+        git(self.repo, "checkout", "-q", "--detach")
+        report = triage.report_issue(self.configured("github", "main"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertIsNone(report["branch"])
+        self.assertFalse(report["delivered"])
+
     def test_the_checkouts_own_answer_wins_over_the_configuration(self):
         report = triage.report_issue(self.configured("github", "develop"), 5, FakeForge(
             [issue(5, "Widget")], [change(9, "Work", "Closes #5")]))
@@ -1150,6 +1160,60 @@ class RevisionFourTests(TriageCase):
         # Not found is an answer, not a failure: a confidential issue the token cannot see is not found either.
         missing = triage.sweep(self.project("gitlab"), Refusing(rows, reason="read issue failed (HTTP 404)"))
         self.assertNotIn("some issue reads failed or timed out: what they would show is missing", missing["incomplete"])
+        for reason in ("read issue failed (HTTP 410)", "forge returned a mismatched or incomplete issue"):
+            with self.subTest(reason=reason):
+                answered = triage.sweep(self.project("gitlab"), Refusing(rows, reason=reason))
+                self.assertNotIn("some issue reads failed or timed out: what they would show is missing",
+                                 answered["incomplete"])
+
+    def test_a_revert_commit_opening_is_read_from_the_message_as_written(self):
+        commit(self.repo, "Fix widget (#9)\n\nCloses #5")
+        commit(self.repo, 'Revert "Docs"\n\n> context\nReverts org/repo#9')
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")],
+                                                                         [change(9, "Fix widget", "Closes #5")]))
+        self.assertFalse(report["linked_changes"][0]["reverted"])
+
+
+class RevisionFourReviewTests(TriageCase):
+    def test_a_code_span_across_a_line_break_is_no_directive(self):
+        self.assertEqual(triage.links(self.project("github"), "Use `x\nCloses #5` here"), {})
+        self.assertEqual(triage.links(self.project("github"), "Use `x\n\nCloses #5` here"), {5: "closes"})
+        # The masked text keeps its lines, so a keyword still never reaches a reference on another line.
+        self.assertEqual(triage.without_code("a `b\nc` d\ne").count("\n"), 2)
+
+    def test_a_multiline_code_span_in_a_change_description_delivers_nothing(self):
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Docs", "Write it as `the\nCloses #5` example")])
+        self.assertFalse(triage.report_issue(self.project("github"), 5, forge)["delivered"])
+
+    def test_a_revert_in_a_multiline_code_span_clears_nothing(self):
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix", "Closes #5"),
+                                                 change(13, "Docs", "Write `x\nReverts org/repo#9` like so")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertFalse(report["linked_changes"][0]["reverted"])
+        self.assertTrue(report["delivered"])
+
+    def test_a_revert_text_quoted_as_code_does_not_make_a_change_a_revert(self):
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Docs", "Closes #5\n\n```\nThis reverts commit abc\n```")])
+        self.assertTrue(triage.report_issue(self.project("github"), 5, forge)["delivered"])
+
+    def test_a_project_url_inside_another_url_is_no_reference(self):
+        for provider in ("github", "gitlab"):
+            url = URLS[provider] + ("/issues/5" if provider == "github" else "/-/issues/5")
+            for text in (f"Closes https://example.com/?next={url}", f"Closes https://example.com/{url}",
+                         f"Closes https://example.com/?a=1&b={url}"):
+                with self.subTest(forge=provider, text=text):
+                    self.assertEqual(triage.links(self.project(provider), text), {})
+            with self.subTest(forge=provider):
+                self.assertEqual(triage.links(self.project(provider), f"Closes {url}"), {5: "closes"})
+                self.assertEqual(triage.links(self.project(provider), f"See [it]({url})"), {5: "mentions"})
+
+    def test_branch_names_are_compared_whole(self):
+        long = "b" * 200
+        git(self.repo, "checkout", "-q", "-b", long + "x")
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Work", "Closes #5", base=long + "y")])
+        self.assertFalse(triage.report_issue(self.project("github"), 5, forge)["delivered"])
+        same = FakeForge([issue(5, "Widget")], [change(9, "Work", "Closes #5", base=long + "x")])
+        self.assertTrue(triage.report_issue(self.project("github"), 5, same)["delivered"])
 
 
 class SweepLimitTests(TriageCase):

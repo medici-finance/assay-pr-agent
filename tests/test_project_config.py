@@ -110,8 +110,6 @@ class ConfigurationSourceTest(unittest.TestCase):
         self.assertEqual([p.slug for p in service.call_args.args[1].values()], ["org/repo"])
 
 
-if __name__ == "__main__":
-    unittest.main()
 
 
 class DefaultBranchTest(unittest.TestCase):
@@ -137,3 +135,7 @@ class DefaultBranchTest(unittest.TestCase):
             projects = load_config(state)
             self.assertEqual(next(iter(projects.values())).default_branch, "trunk")
             self.assertEqual(json.loads((state / "projects.json").read_text())["projects"][0]["default_branch"], "trunk")
+
+
+if __name__ == "__main__":
+    unittest.main()

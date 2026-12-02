@@ -117,7 +117,8 @@ class Project:
     security_review: bool = False
     walkthrough: str = "off"
     # The forge's default branch, for when the checkout cannot tell (a managed checkout is detached with no
-    # origin/HEAD). Empty means not configured.
+    # origin/HEAD). Empty means not configured. A default-branch read from Assay is requested; once it lands, triage
+    # prefers it and keeps this field as an override.
     default_branch: str = ""
 
     @property

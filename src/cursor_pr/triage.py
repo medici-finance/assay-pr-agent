@@ -217,8 +217,12 @@ class Git:
         code, name = self.run("symbolic-ref", "--quiet", "HEAD", ok=(0, 1, 128))
         name = name.strip().removeprefix(b"refs/heads/")
         name_from_head = code == 0
+        # Whether origin/HEAD exists. When it does but does not contain the checked-out commit, the commit is not
+        # shown to be on the default branch, and no configured name may stand in for it.
+        self.origin_head = False
         if code:
             code, name = self.run("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
+            self.origin_head = code == 0
             name = name.strip().removeprefix(b"refs/remotes/origin/")
             # Detached: the name holds only if origin/HEAD contains this commit, not for a feature or bisect commit.
             if code == 0:
@@ -229,7 +233,8 @@ class Git:
                     contained = False  # Not known in time: the branch is unknown, the run goes on.
                 if not contained:
                     code = 1
-        self.branch = clean(name.decode("utf-8", "replace").strip(), 200) if code == 0 else None
+        # The whole name, so two branches that share a long prefix are never taken for one; cut only for display.
+        self.branch = name.decode("utf-8", "replace").strip() if code == 0 else None
         self.branch_source = None if self.branch is None else "checkout" if name_from_head else "origin/HEAD"
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
         output, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%s%x1f%b",
@@ -371,7 +376,8 @@ def references(project, text, limit=500):
     every reference there is "any", resolved later against the listings."""
     slug = re.escape(project.slug)
     pattern = re.compile(
-        rf"(?i:{re.escape(project.url)})/(?:-/)?(issues|pull|merge_requests)/{NUMBER}"
+        # A URL starts the token it stands in: the project's URL inside another URL's path or query names nothing.
+        rf"(?<![^\s(<\[{{\"'*_|,;:])(?i:{re.escape(project.url)})/(?:-/)?(issues|pull|merge_requests)/{NUMBER}"
         rf"|(?<![\w./-])(?i:{slug})([#!]){NUMBER}"
         rf"|(?<![\w./#!&>-])([#!]){NUMBER}")
     found, seen = [], set()
@@ -394,8 +400,9 @@ def references(project, text, limit=500):
 
 
 def without_spans(line):
-    """A line with each code span replaced by a NUL: a run of backticks pairs with the next run of the same length. Linear:
-    each run's partner is found in one right-to-left pass, so no line can make the match backtrack."""
+    """Text with each code span replaced by a NUL: a run of backticks pairs with the next run of the same length. A span
+    may cross line breaks within a paragraph; each one it held is kept after the NUL, so the text keeps its lines.
+    Linear: each run's partner is found in one right-to-left pass, so no text can make the match backtrack."""
     runs = [(match.start(), match.end()) for match in re.finditer(r"`+", line)]
     partner, last = [None] * len(runs), {}
     for index in range(len(runs) - 1, -1, -1):
@@ -409,19 +416,34 @@ def without_spans(line):
             index += 1
             continue
         # Not a space: a keyword must not reach a reference across a span ("Fixes `KeyError` #5").
-        kept += [line[position:runs[index][0]], "\x00"]
+        kept += [line[position:runs[index][0]], "\x00", "\n" * line.count("\n", runs[index][1], runs[closing][0])]
         position, index = runs[closing][1], closing + 1
     kept.append(line[position:])
     return "".join(kept)
 
 
 def without_code(text):
-    """Text with Markdown fenced blocks and code spans blanked: an example there is not a directive."""
+    """Text with Markdown code blocks, code spans and block quotes blanked: an example or a quotation there is not a
+    directive. The one Markdown mask for every directive read from a description or message: closing and referring
+    keywords and revert lines alike. Line breaks are kept, so a keyword never reaches a reference on another line."""
     text = (text or "").replace("\r\n", "\n")
     if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}|\t|[ \t]{0,3}>)", text):
         return text
-    lines, closer = [], None
+    lines, closer, paragraph = [], None, []
+
+    def flush():
+        # A code span may cross line breaks, but not out of its paragraph.
+        if paragraph:
+            joined = "\n".join(paragraph)
+            lines.extend((without_spans(joined) if "`" in joined else joined).split("\n"))
+            paragraph.clear()
+
     for line in text.split("\n"):
+        if closer is None and line.strip() and not re.match(r"[ \t]{0,3}>|[ \t]*(?:`{3,}(?![^`]*`)|~{3,})|(?: {4}|\t)",
+                                                            line):
+            paragraph.append(line)
+            continue
+        flush()
         if closer is None:
             if re.match(r"[ \t]{0,3}>", line):
                 lines.append("")  # A block quote quotes someone: its keywords, code or not, are no directive.
@@ -437,11 +459,12 @@ def without_code(text):
             if re.match(r"(?: {4}|\t)", line):
                 lines.append("")  # An indented code block.
                 continue
-            lines.append(without_spans(line) if "`" in line else line)
+            lines.append(line)  # A blank line: it ends a paragraph.
             continue
         if closer.match(line):
             closer = None
         lines.append("")
+    flush()
     return "\n".join(lines)
 
 
@@ -470,8 +493,10 @@ def links(project, text):
 def is_revert(title, body):
     """Whether a change or commit undoes another, as Git's and the forges' revert texts say."""
     # A revert pull request merged with a merge commit carries its 'Revert "..."' title as the body's first line.
-    return bool(re.match(r'Revert "', title or "") or re.match(r'\s*Revert "', body or "")
-                or re.search(r"This reverts (?:commit|merge request)", body or ""))
+    # A revert text quoted as code or in a block quote is an example: the change is no revert.
+    body = without_code(body)
+    return bool(re.match(r'Revert "', title or "") or re.match(r'\s*Revert "', body)
+                or re.search(r"This reverts (?:commit|merge request)", body))
 
 
 def tokens(title):
@@ -502,7 +527,7 @@ class Context:
         self.issues = {row["number"]: row for row in issues.get("records", [])
                        if not (project.provider == "github" and row["number"] in self.changes)}
         self.git.load(project)
-        if self.git.branch is None and project.default_branch:
+        if self.git.branch is None and project.default_branch and not self.git.origin_head:
             # The checkout cannot tell (a managed checkout is detached with no origin/HEAD): the configured one.
             self.git.branch, self.git.branch_source = project.default_branch, "configuration"
         if self.git.branch is None:
@@ -537,7 +562,8 @@ class Context:
                 for number, how in links(project, f"{change.get('title', '')}\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
         for _, subject, body in self.git.commits:
-            if subject.startswith('Revert "') and (undone := re.match(opening, without_code(body).lstrip("\n"))):
+            # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
+            if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
         self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
         self.git.revert_merges()
@@ -571,9 +597,11 @@ class Context:
                 if row.get("number") in batch:
                     self.known[row["number"]] = row
             for row in answer.get("refused", []):
-                # Not found (a confidential issue the token cannot see is not found too), a pull request or a bad
-                # number are answers. Anything else, a rate limit or a server error included, is a failed read.
-                if not re.search(r"\(HTTP 404\)|names a pull request|must be positive", str(row.get("reason", ""))):
+                # Not found or gone (a confidential issue the token cannot see is not found too), a record the forge
+                # answers but the library cannot match to an issue, a pull request or a bad number are answers, the
+                # same on every run. Anything else, a rate limit or a server error included, is a failed read.
+                if not re.search(r"\(HTTP 40[49]\)|\(HTTP 410\)|mismatched or incomplete|names a pull request|"
+                                 r"must be positive", str(row.get("reason", ""))):
                     self.read_failed = True
             for n in batch:
                 self.known.setdefault(n, None)
@@ -582,7 +610,11 @@ class Context:
     def on_default(self, change):
         """Whether a merged change reached the default branch: its target is the branch, or Git shows its merge."""
         return change["number"] in self.git.merges or (
-            self.git.branch is not None and clean(change.get("base"), 200) == self.git.branch)
+            self.git.branch is not None and str(change.get("base") or "") == self.git.branch)
+
+    def branch(self):
+        """The default branch's name for a report: bounded and safe for a terminal line."""
+        return None if self.git.branch is None else clean(self.git.branch, 200)
 
     def run_notes(self):
         """Notes for the run as a whole, about the budget and failed reads alone, so none tells about one issue."""
@@ -763,7 +795,7 @@ def facts(ctx, target, with_identifiers=True):
     delivered = []
     for row in linked if not ctx.git.revert_capped else []:
         if row["relation"] == "closes" and not row["reverted"] and (
-                row["merge_commit"] is not None or (ctx.git.branch is not None and row["base"] == ctx.git.branch)):
+                row["merge_commit"] is not None or ctx.on_default(ctx.changes[row["number"]])):
             delivered.append(f"change {ctx.change_ref(row['number'])} (merged into {row['base'] or 'its base'}) closes it")
     if not ctx.git.revert_capped:
         # Unfollowed reverted merges may have undone any fix: the evidence is listed, but nothing is flagged.
@@ -801,7 +833,7 @@ def report_issue(project, number, forge, deadline=None):
                           "or it could not be read")
     report = facts(ctx, target)
     report["incomplete"] = ctx.notes + report["incomplete"] + ctx.run_notes()
-    report["head"], report["branch"], report["branch_source"] = ctx.git.head, ctx.git.branch, ctx.git.branch_source
+    report["head"], report["branch"], report["branch_source"] = ctx.git.head, ctx.branch(), ctx.git.branch_source
     return report
 
 
@@ -851,7 +883,7 @@ def sweep(project, forge, deadline=None):
             notes.append(f"#{target['number']} could not be reported: {clean(exc, 200)}")
     notes += ctx.run_notes()
     complete = not notes and not any(row["incomplete"] for row in rows)
-    return {"project": project.slug, "head": ctx.git.head, "branch": ctx.git.branch,
+    return {"project": project.slug, "head": ctx.git.head, "branch": ctx.branch(),
             "branch_source": ctx.git.branch_source,
             "open_issues": len(targets),
             "reported": len(rows), "skipped_confidential": skipped, "unread": unread + failed, "complete": complete,
