@@ -1,5 +1,6 @@
 # Code-intel service (spike, issue #235): the code-intel binary and pinned SCIP indexers for
-# Python, TypeScript/JavaScript, Go, Java and Rust. The running container needs no network.
+# Python, TypeScript/JavaScript, Go, Java and Rust. Only the fetch container needs
+# the network, to fetch code-intel's own clones from the forge.
 #
 # Build from the repository root:  docker build -f code-intel/Dockerfile -t code-intel code-intel
 # Smoke test with the real indexers:  ci/smoke-code-intel.sh code-intel

@@ -81,7 +81,7 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertFalse(mounts["fetch"]["clones"].get("readOnly", False))
         self.assertNotIn("indexes", mounts["fetch"])
         # The worker asks fetch for commits over a socket the api container does not mount.
-        self.assertIn("fetch-socket", mounts["worker"])
+        self.assertTrue(mounts["worker"]["fetch-socket"]["readOnly"])
         self.assertIn("fetch-socket", mounts["fetch"])
         self.assertNotIn("fetch-socket", mounts["api"])
         self.assertIn("emptyDir", volumes["fetch-socket"])

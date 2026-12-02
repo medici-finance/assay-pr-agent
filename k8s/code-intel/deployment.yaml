@@ -131,7 +131,9 @@ spec:
             - {name: indexes, mountPath: /data}
             - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
             - {name: clones, mountPath: /clones, readOnly: true}
-            - {name: fetch-socket, mountPath: /run/code-intel-fetch}
+            # Read-only: connecting needs no write to the volume, and an indexer cannot replace
+            # the socket with its own.
+            - {name: fetch-socket, mountPath: /run/code-intel-fetch, readOnly: true}
             - {name: scratch, mountPath: /scratch}
             # The JVM and Node write small files under /tmp regardless of TMPDIR.
             - {name: tmp, mountPath: /tmp}

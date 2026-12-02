@@ -91,8 +91,8 @@ var (
 )
 
 // Repo is one repository the service may index, by the name callers use. Its commits come
-// either from code-intel's own clone of Remote (fetch.go) or from a local Checkout (the
-// comparison script's index command).
+// from code-intel's own clone of Remote (fetch.go); only the local index command, for the
+// comparison script, reads a Checkout instead.
 type Repo struct {
 	Name     string `json:"name"`
 	Checkout string `json:"checkout,omitempty"`
@@ -104,8 +104,9 @@ type Repo struct {
 
 type Repos map[string]Repo
 
-// LoadRepos reads {"repos": [{"name": ..., "remote": ..., "token": ...}]} (or "checkout" in
-// place of "remote"). Callers can only name a repository listed here; they never pass a path.
+// LoadRepos reads {"repos": [{"name": ..., "remote": ..., "token": ...}]}. Callers can only
+// name a repository listed here; they never pass a path. A "checkout" is refused: nothing mounts
+// one any more, and a leftover entry from before must stop the service, not fail every head.
 func LoadRepos(path string) (Repos, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -119,16 +120,16 @@ func LoadRepos(path string) (Repos, error) {
 	}
 	out := Repos{}
 	for _, r := range raw.Repos {
-		if r.Name == "" || len(r.Name) > 256 || (r.Checkout == "") == (r.Remote == "") ||
-			(r.Checkout != "" && !filepath.IsAbs(r.Checkout)) {
-			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and either a remote or an absolute checkout", path)
+		if r.Name == "" || len(r.Name) > 256 || r.Remote == "" {
+			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and a remote", path)
 		}
-		if r.Remote != "" {
-			if err := validRemote(r.Remote); err != nil {
-				return nil, fmt.Errorf("repos %s: %q: %w", path, r.Name, err)
-			}
+		if r.Checkout != "" {
+			return nil, fmt.Errorf("repos %s: %q: \"checkout\" is no longer read; name the repository's https \"remote\" (code-intel/README.md, upgrading)", path, r.Name)
 		}
-		if r.Token != "" && (r.Remote == "" || !credentialName.MatchString(r.Token)) {
+		if err := validRemote(r.Remote); err != nil {
+			return nil, fmt.Errorf("repos %s: %q: %w", path, r.Name, err)
+		}
+		if r.Token != "" && !credentialName.MatchString(r.Token) {
 			return nil, fmt.Errorf("repos %s: %q: a token names a key of the fetch credentials, for a remote", path, r.Name)
 		}
 		if _, dup := out[r.Name]; dup {

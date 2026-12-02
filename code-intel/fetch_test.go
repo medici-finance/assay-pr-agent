@@ -52,6 +52,7 @@ func testFetcher(t *testing.T, repo Repo) (*Fetcher, *strings.Builder) {
 	var mu sync.Mutex
 	f := NewFetcher(t.TempDir(), "", t.TempDir(), 30*time.Second, Repos{repo.Name: repo})
 	f.anyScheme = true
+	f.minFree = 0
 	f.logf = func(format string, args ...any) {
 		mu.Lock()
 		defer mu.Unlock()
@@ -78,6 +79,27 @@ func TestFetchClonesTheCommitByIDAndSnapshotsFromIt(t *testing.T) {
 	if err != nil || snap.Files != 2 {
 		t.Fatalf("%+v %v", snap, err)
 	}
+	// A fetch killed part way leaves shallow.lock and a partial pack; the next one still runs.
+	os.WriteFile(filepath.Join(clone, "shallow.lock"), nil, 0o640)
+	os.WriteFile(filepath.Join(clone, "objects", "pack", "tmp_pack_x"), []byte("partial"), 0o640)
+	other := strings.Repeat("4", 40)
+	if err := f.Ensure(context.Background(), repo, other); err == nil {
+		t.Fatal("a missing commit was fetched")
+	}
+	if _, err := os.Stat(filepath.Join(clone, "objects", "pack", "tmp_pack_x")); err == nil {
+		t.Fatal("a partial pack was left")
+	}
+	// In a clone that holds main only, a stale shallow.lock does not block fetching the pull
+	// request head.
+	f2, _ := testFetcher(t, repo)
+	clone2 := ClonePath(f2.root, repoName)
+	if err := f2.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(filepath.Join(clone2, "shallow.lock"), nil, 0o640)
+	if err := f2.Ensure(context.Background(), repo, prSHA); err != nil {
+		t.Fatalf("a stale shallow.lock blocked the fetch: %v", err)
+	}
 	// A commit already in the clone is not fetched again: with the remote gone it still answers.
 	os.RemoveAll(bare)
 	if err := f.Ensure(context.Background(), repo, prSHA); err != nil {
@@ -86,6 +108,9 @@ func TestFetchClonesTheCommitByIDAndSnapshotsFromIt(t *testing.T) {
 	// One commit deep: the clone holds the commits asked for, recorded as shallow.
 	if b, err := os.ReadFile(filepath.Join(clone, "shallow")); err != nil || !strings.Contains(string(b), prSHA) {
 		t.Fatalf("shallow: %q %v", b, err)
+	}
+	if info, err := os.Stat(clone); err != nil || info.Mode().Perm() != 0o750 {
+		t.Fatalf("clone mode: %v %v", info.Mode(), err)
 	}
 	if _, err := os.Stat(filepath.Join(clone, "hooks")); err == nil {
 		t.Fatal("the clone has a hooks directory from a template")
@@ -112,6 +137,12 @@ func TestFetchFailsClosed(t *testing.T) {
 	if err := f.Ensure(context.Background(), Repo{Name: "other", Remote: "file://" + bare}, missing); err == nil {
 		t.Fatal("an unconfigured repository was fetched")
 	}
+	// A volume without the reserve left is not fetched into.
+	f.minFree = 1 << 62
+	if err := f.Ensure(context.Background(), repo, missing); err == nil || !strings.Contains(err.Error(), "full") {
+		t.Fatalf("fetched into a full volume: %v", err)
+	}
+	f.minFree = 0
 	// repos.json's https-only rule holds outside tests.
 	f.anyScheme = false
 	if err := f.Ensure(context.Background(), repo, missing); err == nil || !strings.Contains(err.Error(), "https") {
@@ -350,6 +381,20 @@ func TestFetchSocket(t *testing.T) {
 			c.Close()
 		}
 	}()
+	// A socket not there yet (fetch starting) is waited for, up to the client's deadline.
+	fetchDialWait = 3 * time.Second
+	defer func() { fetchDialWait = time.Minute }()
+	late := filepath.Join(dir, "late.sock")
+	g, _ := testFetcher(t, repo)
+	lateDone := make(chan error, 1)
+	go func() {
+		time.Sleep(1500 * time.Millisecond)
+		lateDone <- serveFetch(ctx, late, g, repos)
+	}()
+	defer func() { cancel(); <-lateDone }()
+	if err := FetchClient(late, 20*time.Second)(context.Background(), repoName, prSHA); err != nil {
+		t.Fatalf("a fetch service that came up late: %v", err)
+	}
 	start := time.Now()
 	if err := FetchClient(filepath.Join(dir, "slow.sock"), 200*time.Millisecond)(context.Background(), repoName, prSHA); err == nil {
 		t.Fatal("a server that never answered was taken as success")

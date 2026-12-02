@@ -113,10 +113,16 @@ branch or a pull request head.
 
 - **Bounded.** One fetch per repository at a time, `CODE_INTEL_FETCH_TIMEOUT_SECONDS` (600) per
   fetch, and a fetch that moves under 1 KiB/s for a minute is dropped sooner. git and its helpers
-  run in their own process group, killed at the deadline. The worker waits at most twice the
-  timeout plus 30 s, and never past its own per-commit deadline.
+  run in their own process group, killed at the deadline, and `index-pack` runs one thread. A
+  fetch is refused, or killed, when it would leave less than 1 GiB free on the clones volume.
+  The lock and partial pack a killed fetch leaves are removed before the next. The worker waits
+  at most twice the timeout plus 30 s (set the same timeout in both containers), and never past
+  its own per-commit deadline; the fetch stops when the worker hangs up. The worker indexes one
+  head at a time, so a slow fetch holds up the queue for that long.
 - **Fails closed.** A fetch that fails or times out, or a remote that does not send the commit,
-  fails the head (`fetch: ...` in its status; queries answer `not_indexed`). Nothing falls back
+  fails the head (`fetch: ...` in its status; queries answer `not_indexed`). Every pack goes
+  through `index-pack`, which moves it into place whole, so a killed fetch never leaves a commit
+  without its tree. Nothing falls back
   to another copy of the repository. A failed head is retried as any other.
 - **Hardened git.** No system or global configuration, no prompt or credential helper, the
   remote's `https` scheme only (`protocol.allow=never`), no redirects, no hooks, no automatic gc.
@@ -128,8 +134,13 @@ branch or a pull request head.
   rotated one is used at once) and given to that one git process as an `Authorization` header
   scoped to the remote's URL, through its environment: never in an argument, the clone's
   configuration, a status or the log. A private repository whose key is missing is not fetched.
-- **Space.** Clones are never garbage-collected, so the volume grows with the commits fetched;
-  one commit deep keeps each fetch to roughly one tree's new objects.
+- **Space.** Clones are never garbage-collected or repacked (the worker reads a clone while the
+  next fetch writes it), so the volume grows with the commits fetched, and each fetch adds a
+  pack, which slows object lookups once there are thousands. The last commit fetched is kept as a
+  ref, so the next fetch receives only the objects that commit lacks. Deleting a clone's directory, or the volume, resets it: the
+  next request clones again.
+- **Startup.** The worker waits up to a minute for the socket, so a head taken while `fetch` is
+  starting or restarting does not fail for that alone.
 
 For each request the worker:
 

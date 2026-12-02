@@ -10,8 +10,10 @@
 #     reaches it by the KUBERNETES_SERVICE_HOST address. On Cilium, a CiliumNetworkPolicy with
 #     toEntities: [kube-apiserver] expresses the same rule without an address.
 #   - DNS and HTTPS to public addresses, for the fetch container to reach the forge. Private
-#     ranges are excluded, as in pr-agent-egress. Narrow the HTTPS rule to your forge's
-#     addresses if your CNI can (a CiliumNetworkPolicy with toFQDNs, say).
+#     ranges are excluded, as in pr-agent-egress, plus benchmark, reserved and NAT64 ranges.
+#     A cluster whose pod or Service addresses are globally routable (some IPv6 clusters) must
+#     add them to the except lists. Narrow the HTTPS rule to your forge's addresses if your CNI
+#     can (a CiliumNetworkPolicy with toFQDNs, say).
 #
 # The rules are per pod, so every container could use them: the worker's indexers too. They
 # hold no token or credential; the API server sees them as anonymous.
@@ -77,11 +79,15 @@ spec:
               - 192.168.0.0/16
               - 100.64.0.0/10
               - 169.254.0.0/16
+              - 198.18.0.0/15
+              - 240.0.0.0/4
         - ipBlock:
             cidr: ::/0
             except:
               - fc00::/7
               - fe80::/10
+              # NAT64 reaches IPv4 addresses, private ones included.
+              - 64:ff9b::/96
       ports:
         - protocol: TCP
           port: 443
