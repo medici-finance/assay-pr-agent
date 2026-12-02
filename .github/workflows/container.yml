@@ -44,6 +44,27 @@ jobs:
           REF_NAME: ${{ github.ref_name }}
         run: ci/publish-image.sh
 
+  test-arm64:
+    # The same check natively on a hosted arm64 runner, only while publishing also targets
+    # linux/arm64 (IMAGE_PLATFORMS), so an arm64-only failure shows before merging rather than
+    # blocking the publish after it. No write token, no secrets, no emulation.
+    if: github.event_name == 'pull_request' && contains(vars.IMAGE_PLATFORMS, 'linux/arm64')
+    runs-on: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Build and test in the image
+        env:
+          CHECK_ONLY: '1'
+          PLATFORMS: linux/arm64
+          IMAGE_REPOSITORY: assay-pr-agent-check
+          SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          COMMIT_SHA: ${{ github.sha }}
+          REF_KIND: pull_request
+          REF_NAME: ${{ github.ref_name }}
+        run: ci/publish-image.sh
+
   publish:
     # Pushes reach this workflow only for main and tags (see on: above); no pull request gets
     # packages: write or the publishing runner.

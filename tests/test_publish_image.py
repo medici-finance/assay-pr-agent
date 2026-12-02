@@ -340,6 +340,18 @@ class WorkflowTests(unittest.TestCase):
         # Only pushes to main and tags reach the job that holds packages: write.
         self.assertEqual(workflow["jobs"]["publish"]["if"], "github.event_name == 'push'")
 
+    def test_a_pull_request_also_checks_arm64_whenever_publishing_targets_it(self):
+        workflow = self.load("container.yml")
+        amd64, arm64 = workflow["jobs"]["test"], workflow["jobs"]["test-arm64"]
+        self.assertEqual(arm64["if"],
+                         "github.event_name == 'pull_request' && contains(vars.IMAGE_PLATFORMS, 'linux/arm64')")
+        self.assertEqual(arm64["runs-on"], "ubuntu-24.04-arm")  # native, no emulation
+        self.assertNotIn("permissions", arm64)
+        self.assertNotIn("secrets.", yaml.safe_dump(arm64))
+        [a], [b] = ([s for s in job["steps"] if "run" in s] for job in (amd64, arm64))
+        self.assertEqual(b["run"], a["run"])
+        self.assertEqual(b["env"], {**a["env"], "PLATFORMS": "linux/arm64"})
+
     def test_no_promotion_workflows_remain(self):
         self.assertFalse((WORKFLOWS / "promote-release.yml").exists())
         self.assertFalse((WORKFLOWS / "release-tag.yml").exists())
