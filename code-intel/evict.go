@@ -403,8 +403,13 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	left := func(name, entry string, err error) {
 		failures = append(failures, fmt.Errorf("trash %s: %w", name, err))
 		// A link or file under a trash name is no head a pass moved there and no pass will empty it:
-		// reported, but it never makes the size rule wait.
-		if p.MaxBytes > 0 && !errors.Is(err, errNotAHead) {
+		// reported, but it never makes the size rule wait. A real directory is counted, without
+		// following any link inside it (an earlier version's entry whose head is a link still holds
+		// whatever files sit beside it).
+		if info, lerr := os.Lstat(entry); lerr == nil && !info.IsDir() {
+			return
+		}
+		if p.MaxBytes > 0 {
 			n, err := treeSize(ctx, entry)
 			trash += n
 			trashUnread = trashUnread || (err != nil && ctx.Err() == nil)

@@ -1576,3 +1576,35 @@ func TestAFileUnderAPendingNameDoesNotPauseTheSizeRule(t *testing.T) {
 		t.Fatalf("a file under a pending name paused the size rule (older=%v evicted=%v err=%v)", exists(older), evicted, err)
 	}
 }
+
+// An earlier version's pending entry whose head is a dangling link is kept in the trash, and the
+// files beside that link still count: the link is not followed, and the entry is not skipped.
+func TestFilesBesideALinkedHeadStillCount(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	entry := filepath.Join(store.root, "evicting", "pending-x")
+	os.MkdirAll(entry, 0o750)
+	if err := os.WriteFile(filepath.Join(entry, "left"), make([]byte, 5000), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(t.TempDir(), "gone"), filepath.Join(entry, "head")); err != nil {
+		t.Fatal(err)
+	}
+	kept := head(t, store, sha1, StateReady, 100, now.Add(-2*time.Hour))
+	sk, _ := treeSize(context.Background(), kept)
+	policy := testPolicy
+	policy.MaxBytes = sk + 100 // the head fits; the 5000 bytes beside the link do not
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !errors.Is(err, errNotAHead) || !errors.Is(err, errTrashHolds) {
+		t.Fatalf("the entry's bytes were not counted: %v", err)
+	}
+	if !exists(filepath.Join(entry, "left")) || !exists(kept) {
+		t.Fatal("the entry or the head was removed")
+	}
+	// Over its share of the budget, those bytes make the size rule wait like any other trash.
+	other := head(t, store, sha2, StateReady, 100, now.Add(-3*time.Hour))
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(other) || len(evicted) != 0 || !errors.Is(err, errTrashWaits) {
+		t.Fatalf("the size rule ran past them (evicted=%v err=%v)", evicted, err)
+	}
+}
