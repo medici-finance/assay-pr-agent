@@ -267,7 +267,7 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 	if warm {
 		// From the clock, and above the last one, the recorded tip's and any pending note's,
 		// whatever the clock did.
-		a.tipSeq = max(time.Now().UnixNano(), a.tipSeq+1, a.store.TipSeq(repo)+1, a.store.NotedSeq(repo)+1)
+		a.tipSeq = max(time.Now().UnixNano(), a.tipSeq+1, a.store.TipFloor(repo)+1)
 		tip = a.tipSeq
 		switch st.State {
 		case StateReady, StateQueued, StateRunning:

@@ -136,9 +136,10 @@ type tipIntent struct {
 }
 
 // NoteTip is the API's side: a warm request with sequence number seq named sha, which already
-// has a state. It adds a record of its own, never rewriting one, then removes the repository's
-// records of lower sequence: the newest warm request names the branch head. The worker may be
-// reading one of those as it goes; it then records a tip the newer record replaces.
+// has a state. It adds a record of its own, never rewriting one, then removes its head's records
+// of lower sequence, which the new one replaces. Records for other heads stay: the newer head
+// may never be indexed, and an older one already indexed must still become the tip until a
+// newer one is recorded. The worker removes those (ApplyTipIntents).
 func (s *Store) NoteTip(repo, sha string, seq int64) error {
 	if !fullSHA.MatchString(sha) || seq <= 0 {
 		return errors.New("not a full commit id and sequence")
@@ -151,7 +152,7 @@ func (s *Store) NoteTip(repo, sha string, seq int64) error {
 	if err := writeAtomic(filepath.Join(dir, name), b); err != nil {
 		return err
 	}
-	if old, err := filepath.Glob(filepath.Join(dir, prefix+"*.json")); err == nil {
+	if old, err := filepath.Glob(filepath.Join(dir, prefix+"*-"+sha+".json")); err == nil {
 		for _, p := range old {
 			if filepath.Base(p) < name {
 				os.Remove(p)
@@ -159,6 +160,17 @@ func (s *Store) NoteTip(repo, sha string, seq int64) error {
 		}
 	}
 	return nil
+}
+
+// TipFloor is the number a new warm request for repo must stay above: the highest of its pending
+// notes and its recorded tip. The notes are read first. The worker records a note's tip before
+// it removes the note, so a note applied while this runs is seen by one read or the other.
+func (s *Store) TipFloor(repo string) int64 {
+	noted := s.NotedSeq(repo)
+	if s.betweenTipReads != nil {
+		s.betweenTipReads()
+	}
+	return max(noted, s.TipSeq(repo))
 }
 
 // NotedSeq is the highest sequence number of repo's pending notes, 0 for none: the API numbers
@@ -178,8 +190,9 @@ func (s *Store) NotedSeq(repo string) int64 {
 
 // ApplyTipIntents is the worker's side, between requests: each noted head now indexed is
 // recorded as its repository's tip (RecordTip, so the sequence decides, not the order) and its
-// record removed. A record whose head is still queued or running waits for it, however long
-// that takes (the repository's next note replaces it in any case). Any other record older than
+// record removed. A record numbered at or below the recorded tip is removed: it can no longer
+// become the tip. A record whose head is still queued or running waits for it, however long
+// that takes. Any other record older than
 // tipIntentMaxAge (its head failed, its entry was lost, or the tip could not be written all that
 // time) is removed, and so is one that cannot be read.
 func (s *Store) ApplyTipIntents(now time.Time) {
@@ -210,6 +223,11 @@ func (s *Store) ApplyTipIntents(now time.Time) {
 		}
 		var in tipIntent
 		if json.Unmarshal(b, &in) != nil || !fullSHA.MatchString(in.SHA) || in.Tip <= 0 {
+			os.Remove(p)
+			continue
+		}
+		if in.Tip <= s.TipSeq(in.Repo) {
+			// A newer tip is recorded: this one can no longer become it.
 			os.Remove(p)
 			continue
 		}

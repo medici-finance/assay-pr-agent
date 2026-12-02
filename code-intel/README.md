@@ -259,8 +259,10 @@ Eviction fails closed. These heads are always kept:
   only by one with a higher number, so runs that end out of order cannot move it back. A warm
   request for a head that is already indexed, queued or running (for a review or an older warm
   request) is noted under `tip-intents/` with its own number instead, for the worker to record
-  once the head is indexed; the api never rewrites a queue entry to carry a tip. A note waits while its head is
-  queued or running; one older than a day whose head is neither is dropped.
+  once the head is indexed; the api never rewrites a queue entry to carry a tip. A note stays
+  until a tip with its number or a higher one is recorded, so a newer head that is never indexed
+  does not cost an older indexed one its tip. A note waits while its head is queued or running;
+  one older than a day whose head is neither is dropped.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the

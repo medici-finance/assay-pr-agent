@@ -434,8 +434,8 @@ func TestWarmRequestsCarryTheTipToTheWorker(t *testing.T) {
 	if !ok || second.Warm || second.Tip == 0 {
 		t.Fatalf("a promoted warm entry: %+v %v", second, ok)
 	}
-	// A head already indexed is not queued: its tip is noted, with a newer sequence still, and
-	// replaces the repository's older note.
+	// A head already indexed is not queued: its tip is noted, with a newer sequence still. The
+	// older note, for another head, stays until a newer tip is recorded.
 	store.WriteStatus(Status{Repo: repoName, SHA: sha3, State: StateReady, Updated: time.Now()})
 	if w, _ := call(t, h, "POST", "/v1/index", "good", warmBody(sha3)); w.Code != 200 {
 		t.Fatalf("%d", w.Code)
@@ -443,7 +443,7 @@ func TestWarmRequestsCarryTheTipToTheWorker(t *testing.T) {
 	if third, ok := queued(t, store, sha3); ok {
 		t.Fatalf("a warm request for an indexed head queued it: %+v", third)
 	}
-	if n := noted(t, store); len(n) != 1 || n[0].SHA != sha3 || n[0].Tip <= second.Tip {
+	if n := noted(t, store); len(n) != 2 || n[1].SHA != sha3 || n[1].Tip <= second.Tip || n[0].SHA != sha1 {
 		t.Fatalf("noted: %+v", n)
 	}
 	if _, err := os.Stat(store.tipsDir()); !errors.Is(err, fs.ErrNotExist) {
@@ -673,7 +673,7 @@ func TestANoteWaitsForItsQueuedHead(t *testing.T) {
 }
 
 // A pending note numbered ahead of the clock (an API restarted with its clock behind) does not
-// outrank the next warm request: that one is numbered above it and replaces it.
+// outrank the next warm request: that one is numbered above it, and its head becomes the tip.
 func TestATipSequenceStaysAboveAPendingNote(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	ahead := time.Now().Add(time.Hour).UnixNano()
@@ -681,6 +681,65 @@ func TestATipSequenceStaysAboveAPendingNote(t *testing.T) {
 	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: time.Now()})
 	if err := store.NoteTip(repoName, sha1, ahead); err != nil {
 		t.Fatal(err)
+	}
+	call(t, api.Handler(), "POST", "/v1/index", "good", warmBody(sha2))
+	n := noted(t, store)
+	if len(n) != 2 || n[1].SHA != sha2 || n[1].Tip <= ahead {
+		t.Fatalf("noted: %+v", n)
+	}
+	store.ApplyTipIntents(time.Now())
+	if tip, _ := store.recordedTip(repoID(repoName)); !tip[sha2] {
+		t.Fatalf("the newest warm request's head is not the tip: %v", tip)
+	}
+}
+
+// A note for a newer head does not take an older indexed head's note with it: if the newer head
+// is never indexed, the older one still becomes the tip. Once a newer tip is recorded, an older
+// note that waits for its head goes.
+func TestANewerNoteLeavesAnOlderHeadsNote(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	h := api.Handler()
+	store.RecordTip(repoName, sha3, 1) // the previous tip
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now()})
+	call(t, h, "POST", "/v1/index", "good", warmBody(sha1)) // A, indexed: noted
+	call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha2+`"}`)
+	call(t, h, "POST", "/v1/index", "good", warmBody(sha2)) // B, queued for a review: noted
+	// B fails before the worker's next pass.
+	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateFailed, Attempts: 3, Updated: time.Now()})
+	os.Remove(store.queuePath(repoName, sha2))
+	store.ApplyTipIntents(time.Now())
+	if tip, _ := store.recordedTip(repoID(repoName)); !tip[sha1] {
+		t.Fatalf("the indexed head lost its tip to a newer note: %v", tip)
+	}
+	// A note older than the recorded tip goes, even while its head waits.
+	if err := store.NoteTip(repoName, sha2, 1); err != nil {
+		t.Fatal(err)
+	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateRunning, Updated: time.Now()})
+	store.ApplyTipIntents(time.Now())
+	for _, n := range noted(t, store) {
+		if n.Tip <= store.TipSeq(repoName) {
+			t.Fatalf("a note below the recorded tip stayed: %+v", n)
+		}
+	}
+}
+
+// A note the worker applies while a warm request is being numbered is seen by one of the two
+// reads: the request is numbered above it, so it is not ignored.
+func TestATipSequenceSeesANoteAppliedMeanwhile(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ahead := time.Now().Add(time.Hour).UnixNano()
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now()})
+	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: time.Now()})
+	if err := store.NoteTip(repoName, sha1, ahead); err != nil {
+		t.Fatal(err)
+	}
+	once := false
+	store.betweenTipReads = func() {
+		if !once {
+			once = true
+			store.ApplyTipIntents(time.Now()) // records sha1 at ahead, removes its note
+		}
 	}
 	call(t, api.Handler(), "POST", "/v1/index", "good", warmBody(sha2))
 	if n := noted(t, store); len(n) != 1 || n[0].SHA != sha2 || n[0].Tip <= ahead {

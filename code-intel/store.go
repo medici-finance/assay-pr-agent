@@ -215,6 +215,8 @@ type Store struct {
 	tipLogged map[string]bool
 	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
 	beforeRename func(dir string)
+	// betweenTipReads, when set, runs between TipFloor's two reads (tests).
+	betweenTipReads func()
 }
 
 func repoID(name string) string {
