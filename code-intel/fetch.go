@@ -85,15 +85,11 @@ type Fetcher struct {
 	// removal holds too.
 	mu      sync.Mutex
 	readers map[string]int
-	// kills counts each repository's fetches killed for the reserve since its last success.
-	kills map[string]int
+	// fetching counts the git fetches running.
+	fetching int
 	// reclaimMu runs one volume-wide reclaim at a time.
 	reclaimMu sync.Mutex
 }
-
-// maxCollateralKills is how many fetches of a repository in a row, killed for the reserve, may
-// each take another repository's idle clone with them.
-const maxCollateralKills = 2
 
 // DefaultMinFree is the space on the clones volume that fetches leave free.
 const DefaultMinFree = 1 << 30
@@ -101,7 +97,7 @@ const DefaultMinFree = 1 << 30
 func NewFetcher(root, credentials, home string, timeout time.Duration, repos Repos) *Fetcher {
 	f := &Fetcher{root: root, credentials: credentials, home: home, timeout: timeout, logf: log.Printf,
 		locks: map[string]chan struct{}{}, minFree: DefaultMinFree, free: freeBytes, repos: repos,
-		readers: map[string]int{}, kills: map[string]int{}}
+		readers: map[string]int{}}
 	for name, r := range repos {
 		if r.Remote != "" {
 			f.locks[name] = make(chan struct{}, 1)
@@ -145,9 +141,6 @@ func (f *Fetcher) EnsureLeased(ctx context.Context, repo Repo, sha string) (rele
 	// Runs before the lock is let go.
 	defer func() {
 		if err == nil {
-			f.mu.Lock()
-			delete(f.kills, repo.Name)
-			f.mu.Unlock()
 			release = f.lease(dir)
 			// Its last use, which the volume-wide reclaim goes by.
 			now := time.Now()
@@ -196,7 +189,7 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	if err := f.initClone(ctx, dir, sha256Objects); err != nil {
 		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
 			// Room for the next request, if other clones can give it.
-			f.reclaim(dir, false, true)
+			f.reclaim(dir)
 			return fmt.Errorf("%w: %v", errVolumeFull, err)
 		}
 		return err
@@ -217,14 +210,14 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	// held, so no other git process is writing into the clone.
 	clearLeftovers(dir)
 	// A fetch that finds the clones volume inside its reserve, or leaves it there, first takes
-	// the room from other clones (reclaim): those of repositories no longer configured, then
-	// other repositories' least recently used ones. If that is not enough, or the fetch was
-	// killed for eating into the reserve, the room comes back the one way that needs no free
-	// blocks: this repository's clone goes whole, the head is answered as a full volume,
-	// uncharged, and the next request clones again. When the reclaim cannot tell (another is
-	// running, or the free space cannot be read), the clone stays: before the fetch, the head
-	// is answered as a full volume, uncharged; after it, with the fetch's own answer. So the volume never stays inside the
-	// reserve for good, and no clone a snapshot is being read from is removed.
+	// the room from other clones (reclaim). If that is not enough, or the fetch was killed for
+	// eating into the reserve (then clones of no configured repository go too), the room comes
+	// back the one way that needs no free blocks: this repository's clone goes whole, the head
+	// is answered as a full volume, uncharged, and the next request clones again. When the
+	// reclaim cannot tell (another reclaim or fetch is running, or the free space cannot be
+	// read), the clone stays: a fetch that worked keeps its answer, anything else is a full
+	// volume, uncharged. So the volume never stays inside the reserve for good, and no clone a
+	// snapshot is being read from is removed.
 	free, ferr := f.free(f.root)
 	if ferr != nil {
 		return errVolumeFull // cannot tell: fetch nothing, remove nothing
@@ -233,7 +226,7 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	// The head is a full volume then, and this clone is kept.
 	inReserve, unsure := false, false
 	if free < f.minFree {
-		r := f.reclaim(dir, false, true)
+		r := f.reclaim(dir)
 		inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 	}
 	killed := false
@@ -241,23 +234,20 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 		switch {
 		case killed:
 			// What it freed by clearing its partial pack says nothing of what the next fetch
-			// needs: retired clones go, another repository's least recently used one (for
-			// the first maxCollateralKills kills in a row only, so a repository that never
-			// fits the volume does not take every other clone with it), and this one.
-			f.mu.Lock()
-			f.kills[repo.Name]++
-			streak := f.kills[repo.Name]
-			f.mu.Unlock()
-			f.reclaim(dir, true, streak <= maxCollateralKills)
+			// needs: clones of no configured repository go, and so does this one. Clones in
+			// use stay: a repository that does not fit beside them needs a larger volume.
+			f.dropRetired(dir)
 			inReserve = true
 		case !inReserve && !unsure:
 			if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
-				r := f.reclaim(dir, false, true)
+				r := f.reclaim(dir)
 				inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 			}
 		}
-		// After the fetch, an unsure reclaim keeps the clone and the fetch's own answer: the
-		// next request finds the volume as it is then.
+		if unsure && !inReserve && err != nil && !errors.Is(err, errVolumeFull) {
+			// A fetch that failed with the volume in its reserve: the volume's, not the commit's.
+			err = fmt.Errorf("%w: the clones volume is inside its reserve: %v", errVolumeFull, err)
+		}
 		if inReserve {
 			msg := "this repository's clone was removed"
 			if !f.dropUnread(dir) {
@@ -287,7 +277,13 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			}
 		}
 	}()
+	f.mu.Lock()
+	f.fetching++
+	f.mu.Unlock()
 	err = f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...)
+	f.mu.Lock()
+	f.fetching--
+	f.mu.Unlock()
 	// Read as git returns, before the watcher can fire during the checks below.
 	killed = errors.Is(context.Cause(fctx), errVolumeFull)
 	stop(nil)
@@ -341,20 +337,16 @@ func (f *Fetcher) dropClone(dir string) {
 }
 
 // reclaim makes room on the clones volume while it is inside its reserve, from clones other than
-// keep (the requester's): first those no configured repository uses (a repository dropped from
-// repos.json, or one whose remote changed), then other repositories' clones, least recently used
-// first, each only while no fetch of that repository runs and no snapshot is read from it. It
-// stops as soon as the volume is out of the reserve, and removes nothing more once its free
-// space cannot be read. The requester's own clone of the other object format goes like another
-// repository's (its lock is the requester's, held already). With killed (a fetch was killed for
-// eating into the reserve, so the free space now says nothing of what the next one needs),
-// every clone of no configured repository goes, and, with others, the least recently used idle
-// clone of one other repository: each such kill frees more, so a fetch that fits the volume
-// gets room within a few retries (unless another reclaim is running then). It never waits:
-// when another reclaim is running, it leaves the room to that one. It reports whether the
-// volume is out of the reserve, still inside it, or unsure: another reclaim is running (it may
-// yet make the room), or the free space could not be read.
-func (f *Fetcher) reclaim(keep string, killed, others bool) reclaimResult {
+// keep (the requester's). First those no configured repository uses (a repository dropped from
+// repos.json, or one whose remote changed), oldest first, until the volume is out of the
+// reserve. Then, if it is still inside, at most one clone in use: the least recently used idle
+// clone of another repository, or the requester's own clone of the other object format. None
+// is taken while another fetch is writing its pack, which may be all that holds the volume in
+// the reserve, nor one whose repository's fetch runs or that a snapshot is read from. It never
+// waits, and removes nothing once the free space cannot be read. It reports whether the volume
+// is out of the reserve, still inside it, or unsure: another reclaim or fetch is running (and
+// may yet change it), or the free space could not be read.
+func (f *Fetcher) reclaim(keep string) reclaimResult {
 	state := func() reclaimResult {
 		free, err := f.free(f.root)
 		switch {
@@ -372,7 +364,7 @@ func (f *Fetcher) reclaim(keep string, killed, others bool) reclaimResult {
 		return reclaimUnsure
 	}
 	defer f.reclaimMu.Unlock()
-	if s := state(); s == reclaimUnsure || s == reclaimOut && !killed {
+	if s := state(); s != reclaimInside {
 		return s
 	}
 	// What an earlier removal could not finish.
@@ -381,57 +373,22 @@ func (f *Fetcher) reclaim(keep string, killed, others bool) reclaimResult {
 			os.RemoveAll(dir)
 		}
 	}
-	owner := map[string]string{} // clone path -> repository name
-	for name, r := range f.repos {
-		if r.Remote != "" {
-			owner[ClonePath(f.root, r, false)] = name
-			owner[ClonePath(f.root, r, true)] = name
-		}
-	}
-	type clone struct {
-		dir, repo string
-		used      time.Time
-	}
-	var retired, rest []clone
-	dirs, _ := filepath.Glob(filepath.Join(f.root, "*.git"))
-	for _, dir := range dirs {
-		info, err := os.Lstat(dir)
-		if dir == keep || err != nil || !info.IsDir() {
-			continue
-		}
-		c := clone{dir, owner[dir], info.ModTime()}
-		if c.repo == "" {
-			retired = append(retired, c)
-		} else {
-			rest = append(rest, c)
-		}
-	}
-	for _, list := range [][]clone{retired, rest} {
-		sort.Slice(list, func(i, j int) bool { return list[i].used.Before(list[j].used) })
-	}
+	owner := f.cloneOwners()
+	retired, inUse := f.otherClones(keep, owner)
 	for _, c := range retired {
-		if s := state(); s == reclaimUnsure || s == reclaimOut && !killed {
+		if s := state(); s != reclaimInside {
 			return s
 		}
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
-	if !killed && len(rest) > 0 && f.otherFetchRuns(owner[keep]) {
-		// Another repository's fetch may be what holds the volume in its reserve, for as long
-		// as its pack is being written: its own watcher deals with that. Clones that are in use
-		// are left alone until it is done.
-		if s := state(); s == reclaimOut {
-			return s
-		}
+	if s := state(); s != reclaimInside || len(inUse) == 0 {
+		return s
+	}
+	if f.fetchesRunning() > 0 {
 		return reclaimUnsure
 	}
-	for _, c := range rest {
-		if killed && !others {
-			break
-		}
-		if s := state(); s == reclaimUnsure || s == reclaimOut && !killed {
-			return s
-		}
+	for _, c := range inUse {
 		var dropped bool
 		if c.repo == owner[keep] {
 			dropped = f.dropUnread(c.dir) // the requester's lock, held already
@@ -440,12 +397,67 @@ func (f *Fetcher) reclaim(keep string, killed, others bool) reclaimResult {
 		}
 		if dropped {
 			f.logf("removed the least recently used clone of %s, for the clones volume's reserve", c.repo)
-			if killed {
-				break // one per kill
-			}
+			break // one per request
 		}
 	}
 	return state()
+}
+
+// dropRetired removes every clone of no configured repository: after a fetch killed for the
+// reserve, whose partial pack, now cleared, says nothing of what the next fetch needs. It does
+// nothing while another reclaim runs or once the free space cannot be read.
+func (f *Fetcher) dropRetired(keep string) {
+	if !f.reclaimMu.TryLock() {
+		return
+	}
+	defer f.reclaimMu.Unlock()
+	retired, _ := f.otherClones(keep, f.cloneOwners())
+	for _, c := range retired {
+		if _, err := f.free(f.root); err != nil {
+			return
+		}
+		f.dropClone(c.dir)
+		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
+	}
+}
+
+type cloneDir struct {
+	dir, repo string
+	used      time.Time
+}
+
+// cloneOwners maps each configured repository's clone paths, of both object formats, to its name.
+func (f *Fetcher) cloneOwners() map[string]string {
+	owner := map[string]string{}
+	for name, r := range f.repos {
+		if r.Remote != "" {
+			owner[ClonePath(f.root, r, false)] = name
+			owner[ClonePath(f.root, r, true)] = name
+		}
+	}
+	return owner
+}
+
+// otherClones lists the clones other than keep, those of no configured repository apart from the
+// rest, each least recently used first.
+func (f *Fetcher) otherClones(keep string, owner map[string]string) (retired, inUse []cloneDir) {
+	dirs, _ := filepath.Glob(filepath.Join(f.root, "*.git"))
+	for _, dir := range dirs {
+		info, err := os.Lstat(dir)
+		if dir == keep || err != nil || !info.IsDir() {
+			continue
+		}
+		c := cloneDir{dir, owner[dir], info.ModTime()}
+		if c.repo == "" {
+			retired = append(retired, c)
+		} else {
+			inUse = append(inUse, c)
+		}
+	}
+	for _, list := range [][]cloneDir{retired, inUse} {
+		sort.Slice(list, func(i, j int) bool { return list[i].used.Before(list[j].used) })
+	}
+	return retired, inUse
 }
 
 type reclaimResult int
@@ -456,14 +468,11 @@ const (
 	reclaimUnsure
 )
 
-// otherFetchRuns reports a fetch running for a repository other than repo.
-func (f *Fetcher) otherFetchRuns(repo string) bool {
-	for name, lock := range f.locks {
-		if name != repo && len(lock) > 0 {
-			return true
-		}
-	}
-	return false
+// fetchesRunning is the number of git fetches writing into a clone now.
+func (f *Fetcher) fetchesRunning() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.fetching
 }
 
 // dropIdle removes another repository's clone if no fetch of that repository runs (its lock is

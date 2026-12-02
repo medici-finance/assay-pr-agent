@@ -125,23 +125,21 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
   leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
-  reserve, or leaves it there, other clones make room first: those of no repository `repos.json`
-  still names (a repository dropped from it, or one whose remote changed), oldest first, then
-  other repositories' clones (and the requester's own clone of the other object format), least
-  recently used first, but none of those while another repository's fetch is running, whose
-  partial pack may be all that holds the volume in its reserve. A clone is never removed while
-  another request's fetch of it runs or a snapshot is being streamed from it, and no other clone once the
-  volume's free space cannot be read. A request that finds the volume inside its reserve while another
-  request's reclaim is running does not wait for it: it is answered as a full volume, uncharged,
-  and keeps its clone (one whose fetch is already done keeps its answer as well). If the reclaim is not
-  enough, or the fetch was killed for eating into the reserve (then every clone of no configured
-  repository goes, and one more least recently used idle clone, so a retry
-  usually has more room, though not when another reclaim was running at the kill, and only for
-  the first two kills in a row of that repository, so one that never fits the volume does not
-  empty it of every other clone), that
-  repository's own clone is removed whole (removing needs no free space) and the
-  head is answered as a full volume, uncharged; the next request clones again. So the volume
-  does not stay full: the cost, once it is near the reserve, is a repository cloned again from
+  reserve, or leaves it there, other clones make room first. Clones of no repository
+  `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
+  first, until the volume is out of the reserve. If it is still inside, one request takes at
+  most one clone in use: the least recently used idle clone of another repository, or the
+  requester's own clone of the other object format. It takes none while another fetch is
+  writing its pack (which may be all that holds the volume in the reserve), none whose
+  repository's fetch runs or that a snapshot is being streamed from, and nothing once the
+  volume's free space cannot be read. A request does not wait for another request's reclaim:
+  if it cannot tell, it keeps its clone, and is answered as a full volume, uncharged (a fetch
+  that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
+  eating into the reserve (then every clone of no configured repository goes too, but no clone
+  in use: a repository that does not fit beside the others needs a larger volume), that
+  repository's own clone is removed whole (removing needs no free space) and the head is
+  answered as a full volume, uncharged; the next request clones again. So the volume does not
+  stay full: the cost, once it is near the reserve, is a repository cloned again from
   scratch. A peer that stops sending its request, or stops
   reading the snapshot, loses its connection after 30 s, and the service serves at most four
   requests at once. The locks and partial packs a killed fetch
