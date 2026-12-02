@@ -2,6 +2,7 @@
 forge helper refuses anyway is left out and counted, and a refusal that stops the summary is named."""
 import hashlib
 import os
+import shutil
 import subprocess
 from pathlib import Path
 import tempfile
@@ -263,8 +264,8 @@ class FallbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
             for allowed in (False, True):
                 refusing[0] = not allowed
-                for record in Path(tmp).glob("publications/*.left-out"):
-                    record.unlink()  # The keys alone recognise the summary: the record is not what does it.
+                for record in Path(tmp).glob("publications/*.left-out.d"):
+                    shutil.rmtree(record)  # The keys alone recognise the summary: the record is not what does it.
                 value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
                 cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
         self.assertEqual(len(posts), 1)
@@ -432,6 +433,28 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(len(posts), 2)
         self.assertTrue(replay["findings"][0].get("refused"))
         self.assertEqual([bool(issue.get("refused")) for issue in again["findings"]], [True, False, False])
+
+    def test_two_writers_of_one_record_at_once_both_keep_what_they_left_out(self):
+        # Two summaries of the same findings record at the same moment: the second writes while the first is
+        # writing. Neither takes the other's findings out of the record a skipping replay reads.
+        value = report(finding(1), finding(2), finding(3))
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp)
+            (state / "publications").mkdir()
+            capped = value["findings"]
+            path = cli.left_out_record(project(tmp), 1, HEAD, state, capped)
+            write, nested = cli.private_file, []
+
+            def interleaved(target, text):
+                if not nested:
+                    nested.append(True)
+                    cli.add_left_out(path, [capped[1]])  # The other writer, between this one's read and write.
+                return write(target, text)
+
+            with patch.object(cli, "private_file", side_effect=interleaved):
+                cli.add_left_out(path, [capped[0]])
+            cli.mark_left_out("acme/app#1", HEAD, value, project=project(tmp), state=state)
+        self.assertEqual([bool(issue.get("refused")) for issue in value["findings"]], [True, True, False])
 
     def test_a_policy_row_like_a_finding_row_is_never_taken_for_it(self):
         # The policy row, ahead of the model's, renders the same path, line, severity and title. Only its message

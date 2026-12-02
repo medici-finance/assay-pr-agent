@@ -1422,7 +1422,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         keys = source_publication_keys(project, int(number), head, attempted["text"],
                                        options.get("dedupe_body"), options.get("legacy_dedupe_body"))
         directory = state / "publications"
-        return directory / (keys[0] + ".left-out"), keys, directory
+        return directory / (keys[0] + LEFT_OUT), keys, directory
 
     def posted_before():
         """Whether this very summary was posted earlier, as post_comment tells it: only then are the findings its
@@ -1694,22 +1694,44 @@ def left_out_record(project, number, head, state, capped):
         return None
     key = hashlib.sha256(json.dumps([project.key, number, head, sorted(finding_id(issue) for issue in capped)])
                          .encode()).hexdigest()
-    return state / "publications" / (key + ".left-out")
+    return state / "publications" / (key + LEFT_OUT)
+
+
+# A left-out record is a directory of entries, one for each set of findings a write left out, named by that set:
+# a write only adds its own entry and never reads, so writers running at once never lose one another's.
+LEFT_OUT = ".left-out.d"
+
+
+def entry_ids(path):
+    """The finding identities one entry holds, or ()."""
+    try:
+        ids = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    return ids if isinstance(ids, list) and all(isinstance(value, str) for value in ids) else ()
 
 
 def recorded_ids(path):
-    """The finding identities a left-out record holds, or None."""
-    try:
-        ids = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
-    except (OSError, ValueError):
+    """Every finding identity the record at `path` holds, from all its entries, or None. The single file an
+    earlier build of this record kept, at the same name without the directory suffix, counts as one entry."""
+    if path is None:
         return None
-    return ids if isinstance(ids, list) and ids and all(isinstance(value, str) for value in ids) else None
+    try:
+        entries = [entry for entry in path.iterdir() if entry.suffix == ".json"]
+    except OSError:
+        entries = []
+    ids = {value for entry in [*entries, path.with_name(path.name.removesuffix(".d"))]
+           for value in entry_ids(entry)}
+    return sorted(ids) or None
 
 
 def add_left_out(path, left_out):
-    """Add the findings in `left_out` to the record at `path`."""
+    """Add an entry for the findings in `left_out` to the record at `path`."""
+    ids = sorted({finding_id(issue) for issue in left_out})
+    name = hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:32] + ".json"
     try:
-        private_file(path, json.dumps(sorted({*(recorded_ids(path) or ()), *map(finding_id, left_out)})))
+        path.mkdir(mode=0o700, exist_ok=True)
+        private_file(path / name, json.dumps(ids))
     except OSError as error:
         print(f"cursor-review: could not record the findings left out ({type(error).__name__})", file=sys.stderr)
 
