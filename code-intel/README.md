@@ -496,8 +496,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   unknown when the symbol is of the head's own modules (scip-go gives them the commit as their
   version) and no module has the symbol's module path, or when it records no requires (a head
   indexed before an unreadable `go.mod` was recorded as requiring anything records it so). All
-  of these are taken in the status's order: metadata decides which modules are searched, never
-  in what order. References to a dependency no `go.mod` names
+  of these are listed in the status's order: metadata decides which modules are searched, never
+  in what order (a `references` search takes those already loaded early, below). References to a dependency no `go.mod` names
   (one that only such modules may require) search the asking module and those, and list the other
   modules in `incomplete`. References to the standard library search the asking module only,
   and list the others: any module may use it, so it would load them all (a module of the head
@@ -520,19 +520,22 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   the search goes on with the next, so a module too large to load never keeps a later one that
   fits from being searched (the budget is still spent in turn). A `references` search takes
   the asking module, then the defining one (weighed beside the asking module alone), then
-  every module already loaded (using them loads nothing and makes them the most recently used,
-  so no load this search makes evicts them; their heap counts toward what a load must fit
-  beside), then the others in the status's order;
+  every module already loaded (using them loads nothing; their heap counts toward what a load
+  must fit beside), then the others in the status's order. So the cache can decide which of two
+  modules that do not both fit is searched. Before its first load, a search makes the modules it
+  may use that are loaded the most recently used, so no load it makes evicts one of them;
 - a query by symbol starts from the module that defines it, or else the first one that may
   require it (it names it, is taken to require anything, or its path is unknown), or else (the
   standard library, or a dependency no `go.mod` names) the first module, as before modules
   metadata was recorded: that metadata only adds modules to search after the starting one,
-  and never moves the start. `references` searches the others that may refer to it too. When
-  neither the starting module nor a module searched for its definition knows the symbol, a
-  `definition` then searches the modules whose `go.mod` names the symbol's module, within the
-  same budget, in the status's order whatever the cache holds. For a dependency's symbol,
-  which no module of the head defines, it stops at the first that knows it, which answers. For a symbol of the head's own modules it stops only at
-  one that defines it; if none does, the first that uses it answers (`ok` with no results), and
+  and never moves the start. `references` searches the others that may refer to it too. A
+  `definition` by name then searches the modules whose `go.mod` names the symbol's module,
+  within the same budget, in the status's order whatever the cache holds. For a dependency's
+  symbol, which no module of the head defines, it does so only when neither the starting module
+  nor a module searched for its definition knows the symbol, and stops at the first that knows
+  it, which answers. For a symbol of the head's own modules it does so
+  unless one searched defines it, goes on past any that only uses it (the starting module
+  included), and stops only at one that defines it; if none does, the first that uses it answers (`ok` with no results), and
   those that did not fit are listed. The others are listed in `incomplete` unless the module
   that answers knows the symbol (or one whose path is unknown defines it) and no module that
   could define it was left unsearched.

@@ -229,10 +229,10 @@ func TestAStandardLibraryDefinitionAskedByPositionIsComplete(t *testing.T) {
 	}
 }
 
-func TestASymbolOfAModuleNoGoModNamesIsAnsweredFromOneModule(t *testing.T) {
+func TestASymbolOfAModuleNoGoModNamesIsAnsweredFromTheModulesThatMayUseIt(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
-	modularHead(t, api, store)
+	groups := modularHead(t, api, store)
 	out := query(t, api, "references", `"symbol":"`+symStd+`"`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:2" || jsonString(out["incomplete"]) != `["go:b"]` {
 		t.Fatalf("%v", out)
@@ -247,9 +247,13 @@ func TestASymbolOfAModuleNoGoModNamesIsAnsweredFromOneModule(t *testing.T) {
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Requires = []string{"gopkg.in/yaml.v3"}
 	store.WriteStatus(st)
+	before := len(groups())
 	out = query(t, api, "definition", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
 	if out["status"] != StatusNotFound || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
+	}
+	if got := groups()[before:]; strings.Join(got, " ") != "go:b" {
+		t.Fatalf("loads %v", got)
 	}
 }
 
@@ -921,7 +925,9 @@ func TestAddedModulesAreSearchedInIndexOrder(t *testing.T) {
 		RequiresAny: boolPtr(false)})
 	store.WriteStatus(st)
 	n := measured(t, api, store, false, map[string]string{"go:a": "a/f.go", "go:b": "b/main.go", "go:c": "c/c.go"})
+	api.mu.Lock()
 	api.cfg.MaxResident = 2*n["go:c"] + 2*max(n["go:a"], n["go:b"]) + min(n["go:a"], n["go:b"]) - 1
+	api.mu.Unlock()
 	before := len(groups())
 	out := query(t, api, "references", `"path":"c/c.go","line":2,"column":4`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:1,c/c.go:2" ||
@@ -944,6 +950,35 @@ func TestTheDefiningModuleIsWeighedBesideTheAskingOneAlone(t *testing.T) {
 	m := measured(t, api, store, true, map[string]string{"go:b": "b/main.go", "go:c": "c/c.go"})
 	api.mu.Lock()
 	api.cfg.MaxResident = 2*(m["go:b"]+n["go:a"]) + m["go:c"]
+	api.mu.Unlock()
+	before := len(groups())
+	out := query(t, api, "references", `"path":"b/main.go","line":3,"column":4`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3,c/c.go:2" ||
+		out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups()[before:]; strings.Join(got, " ") != "go:a" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestALoadDoesNotEvictALoadedModuleTheSearchHasStillToUse(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// b asks about a.F; c, loaded first and so the least recently used, uses it too. Another
+	// entry fills the cache, so loading a evicts one: not c, which the search has still to use.
+	addModuleC(t, store, "example.com/c", "example.com/a")
+	n := measured(t, api, store, false, map[string]string{"go:a": "a/f.go"})
+	c := measured(t, api, store, true, map[string]string{"go:c": "c/c.go"})
+	m := measured(t, api, store, true, map[string]string{"go:b": "b/main.go"})
+	limit := 2*(m["go:b"]+n["go:a"]) + c["go:c"]
+	done := make(chan struct{})
+	close(done)
+	api.mu.Lock()
+	api.cfg.MaxResident = limit
+	api.loaded["other"] = &loading{done: done, head: &Head{resident: limit}}
+	api.order = append(api.order, "other")
 	api.mu.Unlock()
 	before := len(groups())
 	out := query(t, api, "references", `"path":"b/main.go","line":3,"column":4`)
@@ -1370,6 +1405,80 @@ func TestADefinitionByNameGoesPastAModuleThatOnlyUsesTheSymbol(t *testing.T) {
 	st.Indexers[3].Bytes, st.Indexers[3].RequiresAny = int64(len(ic)), boolPtr(false)
 	store.WriteStatus(st)
 	out := query(t, api, "definition", `"symbol":"`+x+`"`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "c/c.go:1" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b go:c" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestADefinitionByNameGoesPastAnyModuleThatOnlyUsesTheSymbol(t *testing.T) {
+	for _, user := range []string{"home", "unknown path"} {
+		t.Run(user, func(t *testing.T) {
+			api, store := testAPI(t, Allowed)
+			api.cfg.MaxLoadBytes = 0
+			groups := modularHead(t, api, store)
+			// X is of example.com/z, a module of the head that no module has as its path. a,
+			// first, is taken to require anything; c requires z and defines X. The one that calls
+			// X is a itself, or b, whose path is unknown: either way the definition is c's.
+			x := "scip-go gomod example.com/z " + sha1 + " `example.com/z`/X()."
+			dir := store.HeadDir(repoName, sha1)
+			use := fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: x, typed: true}}}
+			st, _ := store.Status(repoName, sha1)
+			if user == "home" {
+				ia := encodeIndex("file:///src/a", fixtureDoc{"f.go", use.occs})
+				os.WriteFile(filepath.Join(dir, "go-a.scip"), ia, 0o640)
+				st.Indexers[1].Bytes = int64(len(ia))
+			} else {
+				ib := encodeIndex("file:///src/b", use)
+				os.WriteFile(filepath.Join(dir, "go-b.scip"), ib, 0o640)
+				st.Indexers[2].Module, st.Indexers[2].Bytes = "", int64(len(ib))
+			}
+			st.Indexers[1].Requires = []string{"*"}
+			store.WriteStatus(st)
+			addModuleC(t, store, "example.com/c", "example.com/z")
+			ic := encodeIndex("file:///src/c", fixtureDoc{"c.go", []fixtureOcc{
+				{rng: []int32{0, 5, 6}, symbol: x, roles: RoleDefinition, enclosing: []int32{0, 0, 2, 1}, typed: true}}})
+			os.WriteFile(filepath.Join(dir, "go-c.scip"), ic, 0o640)
+			st, _ = store.Status(repoName, sha1)
+			st.Indexers[3].Bytes, st.Indexers[3].RequiresAny = int64(len(ic)), boolPtr(false)
+			store.WriteStatus(st)
+			out := query(t, api, "definition", `"symbol":"`+x+`"`)
+			if out["status"] != StatusOK || strings.Join(paths(out), ",") != "c/c.go:1" || out["incomplete"] != nil {
+				t.Fatalf("%v", out)
+			}
+			want := "go:a go:c"
+			if user != "home" {
+				want = "go:a go:b go:c"
+			}
+			if got := groups(); strings.Join(got, " ") != want {
+				t.Fatalf("loads %v", got)
+			}
+		})
+	}
+}
+
+func TestADefinitionByNameDoesNotListANamingModuleItSearched(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, first, is taken to require anything and does not know yaml; b, whose path is unknown,
+	// requires yaml and does not use it; c requires yaml and defines it (a local replace). c
+	// answers, and b, searched before it, is not listed.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	dir := store.HeadDir(repoName, sha1)
+	addModuleC(t, store, "example.com/c", "gopkg.in/yaml.v3")
+	ic := encodeIndex("file:///src/c", fixtureDoc{"c.go", []fixtureOcc{
+		{rng: []int32{0, 5, 6}, symbol: yaml, roles: RoleDefinition, enclosing: []int32{0, 0, 2, 1}, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-c.scip"), ic, 0o640)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires = []string{"*"}
+	st.Indexers[2].Module, st.Indexers[2].Requires = "", []string{"gopkg.in/yaml.v3"}
+	st.Indexers[2].RequiresAny = boolPtr(false)
+	st.Indexers[3].Bytes, st.Indexers[3].RequiresAny = int64(len(ic)), boolPtr(false)
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "c/c.go:1" || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}

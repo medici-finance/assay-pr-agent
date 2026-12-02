@@ -261,8 +261,8 @@ func moduleUnit(st Status, module string) string {
 // searchSet lists the indexed Go modules that may refer to a symbol of module: home first, then,
 // in the status's order, the module itself, those whose go.mod requires it (named), and those
 // whose metadata cannot rule it out. Metadata only decides which modules are listed, never
-// their order, so a module that does not fit the cache cannot take the place of an earlier one
-// that does. Those that cannot rule it out are:
+// their order (search may still take those already loaded early). Those that cannot rule it
+// out are:
 //   - a go.mod taken to require anything ("*": over the requires limit, or not read);
 //   - one before Go 1.17 (RequiresAny), for a dependency's symbol: such a go.mod must still
 //     name, by a replace, a module of the head it builds against;
@@ -522,13 +522,15 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		othersKnow = known && !home.known(key)
 	}
 	var knower *Head
-	if p.Path == "" && !home.known(key) && !othersKnow {
-		// Asked by name, and neither the home module nor a module searched above knows the
-		// symbol: the modules whose go.mod names its module are searched after it, within what
-		// is left of the same budget. For a dependency's symbol, which no module of the head
-		// defines, the search ends at the first that knows it, which answers as the home module
-		// would have had it known the symbol. For a symbol of the head's own modules it ends
-		// only at one that defines it: one that only uses it answers when none does, and those
+	used := home.known(key) || othersKnow
+	if p.Path == "" && (!used || inRepository(st, sym)) {
+		// Asked by name, and not defined by a module searched above: the modules whose go.mod
+		// names its module are searched after them, within what is left of the same budget.
+		// For a dependency's symbol, which no module of the head defines, this is only when no
+		// module searched knows it, and the search ends at the first that does, which answers
+		// as the home module would have had it known the symbol. For a symbol of the head's own
+		// modules it ends only at one that defines it, past any that only uses it (the home
+		// module included); a module that only uses it answers when none defines it, and those
 		// that did not fit are listed. The start does not move: the home module is asked first.
 		var naming []string
 		for _, run := range st.Indexers {
@@ -555,14 +557,18 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 					}
 				}
 			}
-			if len(locs) > 0 {
-				return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, rest, nil
-			}
-			knower = k
 			for _, id := range naming {
 				if !slices.Contains(left, id) {
 					searched = append(searched, id)
 				}
+			}
+			if len(locs) > 0 {
+				// Those searched before it, defining nothing, are not listed.
+				rest = slices.DeleteFunc(rest, func(id string) bool { return slices.Contains(searched, id) })
+				return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, rest, nil
+			}
+			if !used {
+				knower = k
 			}
 		}
 	}
@@ -632,15 +638,18 @@ const (
 //
 // Without a stop, the turns are: the home module, then first (the defining module, so that
 // it is weighed beside the home module alone), then every module already loaded (they cost
-// no load, their heap counts toward what a later load must fit beside, and using them makes
-// them the most recently used, so a load this search makes does not evict them), then the
-// others in ids' order. With a stop, ids' order alone, so which module ends the search does
-// not depend on what the cache holds.
+// no load, and their heap counts toward what a later load must fit beside), then the others
+// in ids' order. With a stop, ids' order alone, so which module ends the search does not
+// depend on what the cache holds. Either way, the modules of ids already loaded are made the
+// most recently used before the first load, so no load evicts one the search has still to use.
 func (a *API) search(ctx context.Context, dir string, st Status, home *Head, homeID string, ids []string, key string,
 	first string, defs bool, stop stopAt, b *budget, limit int) (locs []Location, truncated, known bool, unsearched []string, found *Head, err error) {
 	if b == nil {
 		b = &budget{loads: 1} // the home module
 	}
+	// Every module of ids already loaded becomes the most recently used before any load, so
+	// a load this search makes evicts none it has still to use.
+	a.touchLoaded(dir, st, ids)
 	order := ids
 	if stop == stopNever {
 		var lead, warm, cold []string
@@ -730,6 +739,18 @@ func (a *API) isLoaded(dir string, st Status, id string) bool {
 	defer a.mu.Unlock()
 	l, ok := a.loaded[groupKey(dir, st, id)]
 	return ok && done(l) && l.head != nil
+}
+
+// touchLoaded makes each of ids that is loaded the most recently used, in ids' order.
+func (a *API) touchLoaded(dir string, st Status, ids []string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, id := range ids {
+		key := groupKey(dir, st, id)
+		if l, ok := a.loaded[key]; ok && done(l) && l.head != nil {
+			a.touch(key)
+		}
+	}
 }
 
 // fits reports whether module id, already loaded or loaded beside modules of one query holding used bytes of
