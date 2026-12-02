@@ -1646,12 +1646,6 @@ class FollowUpRoundTwoTests(TriageCase):
         self.assertGreaterEqual(limits.count(1), 6)
 
 
-    def test_a_revert_of_an_untied_change_marks_every_candidate(self):
-        commit(self.repo, "Prepare widget backport (#9)")
-        commit(self.repo, "Fix widget (#9)\n\nCloses #5")
-        commit(self.repo, 'Revert "Fix widget (#9)" (#12)\n\nReverts org/repo#9')
-        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
-
     def test_later_revert_entries_count_after_unbalanced_text_or_without_bullets(self):
         a = commit(self.repo, "Fix gadget\n\nCloses #6")
         b = commit(self.repo, "Fix widget\n\nCloses #5")
@@ -1716,14 +1710,6 @@ class FollowUpRoundThreeTests(TriageCase):
         with patch.object(triage.Git, "run", side_effect=AssertionError("git ran")):
             with self.assertRaises(triage.TriageError):
                 triage.Git(inner).load(self.project("github"))
-
-
-    def test_a_reverted_change_tied_by_the_fallback_marks_every_candidate(self):
-        commit(self.repo, "Prepare widget (#9)")
-        commit(self.repo, "Fix widget handling (#9)\n\nCloses #5")
-        commit(self.repo, 'Revert "Fix widget handling (#9)" (#12)\n\nReverts org/repo#9')
-        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget")])
-        self.assertFalse(triage.report_issue(self.project("github"), 5, forge)["delivered"])
 
 
 
@@ -1795,22 +1781,40 @@ class RevisionOneTests(TriageCase):
         self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
 
 
-    def test_a_reverted_squash_clears_a_change_tied_by_the_fallback(self):
-        commit(self.repo, "Note widget plan (#9)")
-        real = commit(self.repo, "Fix widget handling (#9)")
-        commit(self.repo, f'Revert "Fix widget handling (#9)"\n\nThis reverts commit {real}.')
-        report = triage.report_issue(self.project("github"), 5, FakeForge(
-            [issue(5, "Widget")], [change(9, "Fix widget", "Closes #5")]))
-        self.assertTrue(report["linked_changes"][0]["reverted"])
-        self.assertFalse(report["delivered"])
-
-
     def test_a_squashed_revert_quoting_a_closing_subject_closes_nothing(self):
         fix = commit(self.repo, "Fixes #5 crash")
         commit(self.repo, f'Undo crash work (#12)\n\n* Revert "Fixes #5 crash"\n\nThis reverts commit {fix}.')
         git(self.repo, "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m",
             f'Undo again (#13)\r\n\r\n* Revert "Fixes #5 crash"\r\n\r\nThis reverts commit {fix}.')
         self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Crash")]))["delivered"])
+
+
+
+class RevisionTwoTests(TriageCase):
+    """Findings of the deployed review of #287 at ae7eda65: one commit per change."""
+
+    def test_reverting_a_later_citing_commit_leaves_the_change_active(self):
+        commit(self.repo, "Custom squash title (#9)")
+        docs = commit(self.repo, "Docs for widget (#9)")
+        commit(self.repo, f'Revert "Docs for widget (#9)"\n\nThis reverts commit {docs}.')
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Fix widget", "Closes #5")]))
+        self.assertFalse(report["linked_changes"][0]["reverted"])
+        self.assertTrue(report["delivered"])
+
+    def test_reverting_a_change_leaves_another_commit_citing_its_number_active(self):
+        commit(self.repo, "Custom squash title (#9)")
+        commit(self.repo, "Fix other thing (#9)\n\nCloses #6")
+        commit(self.repo, 'Revert "Custom squash title (#9)" (#12)\n\nReverts org/repo#9')
+        report = triage.report_issue(self.project("github"), 6, FakeForge(
+            [issue(6, "Other")], [change(9, "Fix widget")]))
+        self.assertEqual([row["reverted"] for row in report["commits"]], [False])
+        self.assertTrue(report["delivered"])
+
+    def test_the_subject_cap_applies_after_trailing_spaces_are_removed(self):
+        git(self.repo, "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m",
+            "Rework" + " " * (triage.COMMIT_SUBJECT + 10) + "\nFixes #5\n\nBody")
+        self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Rework")]))["delivered"])
 
 
 if __name__ == "__main__":

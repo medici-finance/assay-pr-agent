@@ -282,7 +282,11 @@ class Git:
             if len(parts) == 2:
                 first, body = split_message(parts[1])
                 if len(first) > COMMIT_SUBJECT:  # A whole first paragraph is the subject.
-                    first = without_cut_word(first[:COMMIT_SUBJECT], first, end=True)
+                    # Cut after removing each line's trailing whitespace, as Git's %s does, so padding never spends
+                    # the cap. One regex pass, no Python step per line.
+                    first = TRAILING_SPACE.sub(b"\n", first).rstrip(b" \t\r")
+                    if len(first) > COMMIT_SUBJECT:
+                        first = without_cut_word(first[:COMMIT_SUBJECT], first, end=True)
                 if len(body) > COMMIT_BODY:
                     head, tail = body[:COMMIT_BODY - COMMIT_TAIL], body[-COMMIT_TAIL:]
                     body = without_cut_word(head, body, end=True) + b"\n" + without_cut_word(tail, body, end=False)
@@ -361,38 +365,31 @@ class Git:
         # A subject that ends in "(#N)" may only cite #N: the context ties it to the change once it can check that.
         # Until then it is weaker evidence, which may still clear a flag (a revert of #N marks it) but never raise one.
         self.merges, self.squashed = merged, squashed
-        # Changes whose commit is known unambiguously: a merge commit, or a squash commit that repeats the title.
-        self.exact = set(merged)
-        self.loosely_reverted = None
+        # Each change's one commit, which a revert of the change marks: filled in by tie_squashes.
+        self.own = dict(merged)
 
     def tie_squashes(self, changes):
-        """Take each "(#N)" subject as change N's squash commit only where the change shows it may be: the change
-        merged into the default branch, or the subject is its title as GitHub writes a squash subject. A change merged
-        into another branch is otherwise only cited, and an unlisted change cannot be checked."""
+        """Tie each change to exactly one commit: its merge commit, else the oldest commit whose subject repeats its
+        title as GitHub writes a squash subject ("<title> (#N)"), else the oldest commit whose subject ends in "(#N)".
+        A revert of the change marks that one commit, and the change reads as reverted only when that commit is.
+
+        That commit stands for delivery (merges) only when the change shows it may: a merge commit, a squash that
+        repeats the title, or a change merged into the default branch. A change merged into another branch whose number
+        a default-branch subject only cites, and an unlisted change, are not delivered by it."""
         for number, found in self.squashed.items():
-            row = changes.get(number)
-            if number in self.merges or row is None or state_of(row) != "merged":
+            if number in self.merges:
                 continue
-            # The oldest candidate that repeats the title, as GitHub writes a squash subject; else, for a change merged
-            # into the default branch, the oldest candidate.
-            title = f'{(row.get("title") or "").strip()} (#{number})'
+            row = changes.get(number)
+            title = None if row is None else f'{(row.get("title") or "").strip()} (#{number})'
             tied = next((self.commits[at][0] for at in reversed(found) if joined(self.commits[at][1]).strip() == title),
                         None)
-            if tied is not None:
-                self.exact.add(number)
-            elif self.branch is not None and str(row.get("base") or "") == self.branch:
-                tied = self.commits[found[-1]][0]
+            self.own[number] = tied or self.commits[found[-1]][0]
+            if row is None or state_of(row) != "merged":
+                continue
+            if tied is None and self.branch is not None and str(row.get("base") or "") == self.branch:
+                tied = self.own[number]
             if tied is not None:
                 self.merges[number] = tied
-
-    def candidate_reverted(self, number):
-        """Whether a change whose commit is not known exactly (no merge commit, no squash repeating its title) has any
-        commit whose subject ends in its number reverted: any of them may be its squash, and this only clears flags.
-        Computed once per run, after the reverted set is final."""
-        if self.loosely_reverted is None:
-            self.loosely_reverted = {n for n, found in self.squashed.items() if n not in self.exact
-                                     and any(self.commits[at][0] in self.reverted for at in found)}
-        return number in self.loosely_reverted
 
     def revert_merges(self):
         """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
@@ -476,6 +473,7 @@ def joined(first):
 # A line holding only whitespace ends the first paragraph; each space is tried once after its line break: linear.
 # Git's own isspace: space, tab, line feed and carriage return (not form feed or vertical tab).
 WHITESPACE = re.compile(rb"[ \t\n\r]*")
+TRAILING_SPACE = re.compile(rb"[ \t\r]+\n")
 PARAGRAPH_END = re.compile(rb"\n[ \t\r]*(?:\n|\Z)")
 
 
@@ -830,15 +828,8 @@ class Context:
             # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
             if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
-        # A reverted change whose commit is known (its merge commit, or the squash that repeats its title) marks only
-        # that commit: another commit that merely cites the number did its own work. Otherwise the squash may be any
-        # commit whose subject ends in the number (a tie by the oldest candidate can pick one that only cites it), so
-        # each is marked: that can only clear flags.
-        for n in self.reverted_changes:
-            if n in self.git.merges:
-                self.git.reverted.add(self.git.merges[n])
-            if n not in self.git.exact:
-                self.git.reverted.update(self.git.commits[at][0] for at in self.git.squashed.get(n, ()))
+        # A reverted change marks its one commit: another commit that only cites its number did its own work.
+        self.git.reverted.update(self.git.own[n] for n in self.reverted_changes if n in self.git.own)
         self.git.revert_merges()
         if self.git.revert_capped:
             self.notes.append("some reverted merges were not followed: no delivered flag is raised")
@@ -965,8 +956,8 @@ def linked_changes(ctx, number):
         rows.append({"number": change["number"], "title": clean(change.get("title")), "relation": how,
                      "base": clean(change.get("base"), 200), "merged_at": change.get("mergedAt"),
                      "merge_commit": merge,
-                     "reverted": change["number"] in ctx.reverted_changes or merge in ctx.git.reverted
-                     or ctx.git.candidate_reverted(change["number"])})
+                     "reverted": change["number"] in ctx.reverted_changes
+                     or ctx.git.own.get(change["number"]) in ctx.git.reverted})
     return sorted(rows, key=lambda row: row["number"])
 
 
