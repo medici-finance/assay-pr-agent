@@ -283,11 +283,19 @@ it. Change the manifests before, or together with, the image: applying this dire
 commit the image was built from does both. If you keep your own copy of the Deployment, add the
 variable to the `api` container's `env` first, and only then change the two image digests. An
 older image ignores the variable, so adding it early is safe. With a new image and no variable
-the pod restarts in a loop and the service is down (the Deployment is `Recreate`);
+the `api` container restarts in a loop (`CrashLoopBackOff`) and the service is down;
 `kubectl -n pr-agent logs deploy/code-intel -c api` ends with
-`CODE_INTEL_CALLER_SERVICEACCOUNT is not set: ...`. The same apply adds `resourceNames` to the
-Role and the admission policies above, and from then on `kubectl create token pr-agent` is
-refused.
+`CODE_INTEL_CALLER_SERVICEACCOUNT is not set: ...`.
+
+Applying this directory at the new commit changes two more things for an existing install. It
+limits the `code-intel-client` Role to the repositories in its `resourceNames`, and the shipped
+list names this repository only: list yours there, as in `code-intel-repos`, or the reviewer
+answers 403 for them. And it adds the admission policies, which need Kubernetes 1.30: run the two
+check lines above, and if the reviewer already runs as `pr-agent`, restart it under watch as
+described below. From then on `kubectl create token pr-agent` is refused; use the token mounted
+in the reviewer's pod (`code-intel/README.md`, manual trigger). If you only add the variable to
+your own Deployment, you get the one-caller check and neither of these: your Role keeps working
+as it is.
 
 Nothing can call the service until the reviewer runs as the `pr-agent` ServiceAccount. That is
 `reviewer-client.yaml`, which the Kustomization does not apply:

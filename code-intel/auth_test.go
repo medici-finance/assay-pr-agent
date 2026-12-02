@@ -81,8 +81,9 @@ func (f kubeFunc) Post(ctx context.Context, path string, in, out any) error {
 }
 
 // answerByToken authenticates a token that starts with "good" as the reviewer, the one caller
-// the service accepts, and allows it; its UID is the token, so the access review can tell the
-// tokens apart. Every other token is the user "user-<token>", who is not the caller.
+// the service accepts; its UID is the token, so the access review can tell the tokens apart. The
+// access review allows it, unless it starts with "goodno": that is the reviewer asking for what
+// its Role does not name. Every other token is the user "user-<token>", who is not the caller.
 func answerByToken(in, out any) {
 	switch v := in.(type) {
 	case *tokenReview:
@@ -93,7 +94,8 @@ func answerByToken(in, out any) {
 			o.Status.User.Username = reviewer
 		}
 	case *subjectAccessReview:
-		out.(*subjectAccessReview).Status.Allowed = v.Spec.User == reviewer && strings.HasPrefix(v.Spec.UID, "good")
+		out.(*subjectAccessReview).Status.Allowed = v.Spec.User == reviewer && strings.HasPrefix(v.Spec.UID, "good") &&
+			!strings.HasPrefix(v.Spec.UID, "goodno")
 	}
 }
 
@@ -837,14 +839,19 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 300; i++ {
-				token, want := "good"+strconv.Itoa((g+i)%6), Allowed
-				if i%2 == 1 {
+				// Three kinds of token: the reviewer allowed, the reviewer refused by the access
+				// review, and another user refused before it. An allow carries the caller's name,
+				// one name for every allowed token; a refusal starts with the refused user's.
+				token, want, who := "good"+strconv.Itoa((g+i)%6), Allowed, reviewer
+				switch i % 3 {
+				case 1:
+					token, want = "goodno"+strconv.Itoa((g+i)%6), Forbidden
+				case 2:
 					token, want = "bad"+strconv.Itoa((g+i)%6), Forbidden
+					who = "user-" + token
 				}
 				d, reason := a.Authorize(context.Background(), token, "get", "r")
-				// An allow carries the caller's name, which is one name for every token that is
-				// allowed. A refusal carries the refused user's, which is this token's own.
-				if d != want || (d == Allowed && reason != reviewer) || (d == Forbidden && !strings.HasPrefix(reason, "user-"+token+" ")) {
+				if d != want || (d == Allowed && reason != who) || (d == Forbidden && !strings.HasPrefix(reason, who+" ")) {
 					t.Errorf("%s: %v %q", token, d, reason)
 					return
 				}
@@ -913,7 +920,7 @@ func TestAPermissionChangeUnderRequestsAtTheSameTimeLeavesNoOlderAnswerCached(t 
 		}
 		wg.Wait()
 		if !given.Load() {
-			t.Fatalf("round %d: no access review answered %v, so nothing was tested", round, after)
+			t.Fatalf("round %d: no access review gave the answer after the change, so nothing was tested", round)
 		}
 		if a.flights != nil {
 			t.Fatalf("%d flights kept with no review under way", len(a.flights))

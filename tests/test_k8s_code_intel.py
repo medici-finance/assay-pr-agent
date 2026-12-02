@@ -223,8 +223,10 @@ class CodeIntelManifestTests(unittest.TestCase):
         upgrade = " ".join(upgrade.split())
         setting = "CODE_INTEL_CALLER_SERVICEACCOUNT"
         self.assertIn(f"`{setting}` (`{CALLER}` in `deployment.yaml`)", upgrade)
+        self.assertIn("Change the manifests before, or together with, the image", upgrade)
         self.assertIn("add the variable to the `api` container's `env` first, and only then change the two image digests", upgrade)
-        self.assertIn(f"`{setting} is not set: ...`", upgrade)
+        self.assertIn("An older image ignores the variable", upgrade)
+        self.assertIn(f"`kubectl -n {NAMESPACE} logs deploy/code-intel -c api` ends with `{setting} is not set: ...`", upgrade)
         # What it names is what the shipped Deployment sets, on the container it names.
         self.assertIn({"name": setting, "value": CALLER}, self.containers["api"]["env"])
         self.assertEqual(len([c for c in self.containers.values() if "image" in c]), 2)
