@@ -150,7 +150,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   symbolic link, owned by the service's user. Anything else of those prefixes stays. The service
   logs what it leaves alone at start (one may be what keeps the volume in its reserve), and any
   `.code-intel-new-*` it began but did not finish making (it holds at most an empty marker file
-  and is safe to remove). Marked clones of no repository
+  and is safe to remove). Before rolling back to a version without `.code-intel/`, remove
+  `.code-intel/` by hand: that version never looks inside it, so a clone a stopped pod was
+  removing there would stay. Marked clones of no repository
   `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
   first, until the volume is out of the reserve. If it is still inside, one request takes at
   most one clone in use: the least recently used idle, marked clone of another repository, or the

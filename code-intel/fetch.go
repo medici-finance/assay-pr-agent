@@ -413,8 +413,9 @@ func (f *Fetcher) removeDetached(gone string) {
 }
 
 // The service's own work on the clones volume: clones being made (initPrefix) and being removed
-// (dropPrefix) live in one directory it owns, workDir. Nothing outside it is ever swept: a
-// name is no proof of ownership. Each clone the service makes carries cloneMarker, and a clone
+// (dropPrefix) live in one directory it owns, workDir. Nothing outside it is swept (a name is
+// no proof of ownership), but for the previous version's exactly named leftovers at the
+// volume's top, removed at start (previousLeftover). Each clone the service makes carries cloneMarker, and a clone
 // of no configured repository is removed only if it does: a directory someone else put on the
 // volume, or a clone made before the marker, never is.
 const (
@@ -621,7 +622,9 @@ func (f *Fetcher) cloneOwners() map[string]string {
 	return owner
 }
 
-// cloneName is the name ClonePath gives a clone: nothing else on the volume is ever removed.
+// cloneName is the name ClonePath gives a clone. Apart from clones, the work directory's entries
+// and, at start, the previous version's exactly named leftovers (previousLeftover), nothing on
+// the volume is ever removed.
 var cloneName = regexp.MustCompile(`^[0-9a-f]{32}(-sha256)?\.git$`)
 
 // otherClones lists the clones other than keep, those of no configured repository apart from the
