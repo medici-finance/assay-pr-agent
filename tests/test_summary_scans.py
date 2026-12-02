@@ -1364,9 +1364,10 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                   "    close = staticmethod(lambda: os.close(write))\n"
                   "real_watch = scanners._watch\n"
                   "def watch(parent, scratch, group, held=()):\n"
-                  "    real_watch(parent, scratch, group, held)\n"
+                  "    started = real_watch(parent, scratch, group, held)\n"
                   "    if parent != group:  # The supervisor's, called once its handlers are in place.\n"
                   "        open(marker + '.ready', 'w').close()\n"
+                  "    return started\n"
                   "scanners._watch = watch\n"
                   "limit = time.monotonic() + 3\n"
                   "open(marker + '.limit', 'w').write(repr(limit))\n"
@@ -2027,9 +2028,33 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
             free = lane.state.acquire(timeout=2)
             if free:
                 lane.state.release()
+            began = time.monotonic()
+            lane.stop()  # While the notice is still blocked.
+            stopped = time.monotonic() - began
             release.set()
-            lane.stop()
         self.assertTrue(free, "the lane held its lock while the notice was written")
+        self.assertLess(stopped, scanners.STOP_SECONDS + 1)
+
+    def test_a_refusal_notice_that_fails_is_no_defect(self):
+        # Fails when a stderr that is closed turns a refused result into a defect raised in the reviewer.
+        row = dict(rule="PYSEC-1", line=None, message="x" * 400)
+
+        class Closed:
+            def write(self, text):
+                raise BrokenPipeError
+
+            def flush(self):
+                pass
+
+        with patch.object(scanners, "bounded", return_value={"findings": [row], "profile": "p", "baseline": []}), \
+                patch.object(scanners, "RESULT_BACKLOG", 1000), patch.object(scanners.sys, "stderr", Closed()):
+            lane = scanners._Lane(time.monotonic() + 30)
+            lane.add(0, (0,))
+            lane.add(1, (1,))
+            lane.add(2, (2,))
+            self.assertTrue(eventually(lambda: len(lane.done) == 3 or lane.failure is not None, 10))
+            taken = list(lane.results())
+        self.assertEqual([result is not None for _, result in taken], [True, False, False])
 
     def test_a_result_of_wide_characters_is_counted_at_what_it_costs(self):
         # Fails when a string is counted by its characters: one character beyond the basic plane makes
@@ -2043,7 +2068,7 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
     def test_the_removal_helper_keeps_none_of_the_reviewers_output(self):
         # Fails when the helper keeps the standard descriptors: a supervisor reading the reviewer's
         # output to its end would wait for the helper, up to 10 s.
-        group = subprocess.Popen(["sleep", "8"], start_new_session=True)
+        group = subprocess.Popen(["sleep", "30"], start_new_session=True)
         self.addCleanup(lambda: (group.poll() is None and group.kill(), group.wait()))
         script = ("import sys; sys.path.insert(0, sys.argv[1])\n"
                   "from cursor_pr import scanners\n"
@@ -2051,7 +2076,8 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         began = time.monotonic()
         subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
                         str(self.root / "quiet.scratch"), str(group.pid)], capture_output=True, timeout=60)
-        self.assertLess(time.monotonic() - began, 5)
+        # The helper waits up to 10 s for the group: anything near that means it held the output.
+        self.assertLess(time.monotonic() - began, 8)
 
     def test_a_single_result_over_the_backlog_is_still_kept(self):
         row = dict(rule="PYSEC-1", line=None, message="x" * 4000)

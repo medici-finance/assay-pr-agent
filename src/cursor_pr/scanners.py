@@ -328,8 +328,8 @@ RESULT_LIMIT = 8 * 1024 * 1024
 # Most memory, as _size estimates it, of the recovery results a comparison holds before the reviewer takes
 # them. Past it, a further result is refused and its baseline stays unavailable; the first is always kept.
 RESULT_BACKLOG = RESULT_LIMIT
-# What a decoded row costs beyond its text: its dict, its string and number objects.
-ROW_BYTES = 400
+# What a decoded row costs beyond its strings, which _size counts on their own: its dict and line number.
+ROW_BYTES = 260
 
 
 def recover(head_root, head, base_root, base, tool, path, old_path, cache, base_profile=None):
@@ -507,7 +507,8 @@ def _bounded_child(send, work, args, limit, scratch, parent):
         # reaps nothing. So too where the reviewer's group cannot be named (it reads as 0 when its
         # leader is outside this PID namespace): 0 names this process's own group, so the call changes
         # nothing. That is a known limit, not handled: there, ending the group ends this process too, and
-        # the worker and the scanners' orphans go to PID 1, which may not reap them. Likewise, a kill of
+        # the worker and the scanners' orphans go to the nearest subreaper or the namespace's PID 1, which
+        # may be the reviewer itself and may not reap them. Likewise, a kill of
         # the reviewer's whole group that comes after the worker has exited and before this process ends
         # the group can leave a scanner helper running. Keeping this process out of both groups would
         # need the reviewer to learn the worker's group, which is more code than it saves.
@@ -803,9 +804,11 @@ class _Lane:
                     self.done.append((job, result, size))
                     self.state.notify_all()
                 if refused:
-                    # Written with the lock released: a stderr that blocks holds up no results() or stop().
-                    print("cursor-review: a scanner recovery result was not kept: too many results waited "
-                          "to be compared", file=sys.stderr)
+                    # Written with the lock released: a stderr that blocks holds up no results() or stop()
+                    # (which waits STOP_SECONDS at most). One that fails is no defect of the lane.
+                    with contextlib.suppress(OSError, ValueError):
+                        print("cursor-review: a scanner recovery result was not kept: too many results waited "
+                              "to be compared", file=sys.stderr)
         except Exception as error:
             # A defect, not a recovery that failed: raised in the reviewer's thread by results().
             with self.state:
