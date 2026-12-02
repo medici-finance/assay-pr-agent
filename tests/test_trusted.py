@@ -463,6 +463,12 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(len(re.findall(r"^\d\. ", people, re.M)), 5)
         self.assertIn("When in doubt, leave it", people)
         self.assertIn("(AGENTS.md#before-you-publish)", people)
+        # Question 1 asks whether the text was read, so it must be a "yes"; only questions 2 to 5 block on "yes".
+        # A rule that stopped on any "yes" could never be met by someone who did read it.
+        rule = 'Post only when question 1 is a "yes" and questions 2 to 5 are each a "no"'
+        self.assertIn(rule, " ".join(people.split()))
+        self.assertIn(rule, " ".join(section.split()))
+        self.assertNotIn('A "yes" to any question', " ".join(people.split()))
 
     def test_the_setup_fetches_main_even_where_the_clone_refspec_leaves_it_out(self):
         # A clone whose fetch refspec omits main keeps a stale origin/main after a plain `git fetch origin`.

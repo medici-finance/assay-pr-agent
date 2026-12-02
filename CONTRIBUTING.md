@@ -145,8 +145,9 @@ The checklist, run on the final text just before you post:
 4. Does anything look like a credential, even a revoked or test one?
 5. Is there a pasted log, transcript or screenshot that should be a few quoted lines instead?
 
-A "yes" to any question means fix it before you post; a "not sure" means ask a maintainer
-privately first. When in doubt, leave it
+Post only when question 1 is a "yes" and questions 2 to 5 are each a "no". A "no" to question 1
+means read it all first; a "yes" to any of questions 2 to 5 means fix it before you post; a "not
+sure" means ask a maintainer privately first. When in doubt, leave it
 out, and say where an authorised reader can find it in words that name nothing on this list,
 such as "the operator's runbook" or "sent to a maintainer privately"; never an internal URL, a
 private repository name or a ticket link.
