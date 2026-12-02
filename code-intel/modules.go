@@ -192,6 +192,11 @@ func groupName(id string) string {
 
 func short(sha string) string { return sha[:min(12, len(sha))] }
 
+// stdlibModule is the module scip-go names the standard library with. Every module may refer
+// to it and none defines it, so a query on it is answered from the asking module, with the
+// other modules listed as not searched, rather than loading them all.
+const stdlibModule = "github.com/golang/go/src"
+
 // goModuleOf is the module of a scip-go symbol ("scip-go gomod <module> <version> ..."), or "".
 func goModuleOf(sym string) string {
 	f := strings.SplitN(sym, " ", 5)
@@ -355,6 +360,9 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		return res, home, nil, err
 	}
 	ids, named := searchSet(st, module, homeID)
+	if module == stdlibModule {
+		ids, named = ids[:min(len(ids), 1)], false
+	}
 	var unsearched []string
 	if !named && (kind == "references" || p.Path == "") {
 		// No go.mod names the module: it may be the standard library, which any module may refer
@@ -438,7 +446,9 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		}
 	}
 	var rest []string
-	if len(candidates) > 1 {
+	if module == stdlibModule {
+		rest = candidates[1:] // none defines it; listed, not loaded
+	} else if len(candidates) > 1 {
 		locs, truncated, _, left, err := a.search(ctx, dir, st, home, homeID, candidates, key, true, limit)
 		if err != nil {
 			return Result{}, home, nil, err

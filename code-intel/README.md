@@ -221,8 +221,7 @@ split a name into extra javac arguments in the `@argfile`).
 - **Memory under churn.** An evicted head stays in memory while a query that already holds it
   finishes (up to the 2 s deadline), on top of the heads kept and one load.
 - **References to the standard library** in a head loaded module by module search only the
-  module asked about, and the modules whose metadata cannot rule a module out: the others
-  are listed in `incomplete` (see Large heads).
+  module asked about: the others are listed in `incomplete` (see Large heads).
 - **A cold search across many modules** loads them one at a time and queues only the load in
   progress: when they take longer than the 2 s deadline together, the first queries answer
   `timeout`, each leaving one more module loaded, before one answers.
@@ -328,12 +327,15 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   module is taken to require anything; a module path over 512 bytes, one that does not
   decode, or one two modules declare, is treated as unknown, so the module may define
   anything). A module taken to require anything, or whose path is unknown, is searched too,
-  after those that name the module. References to a symbol of a module no `go.mod` names
-  (the standard library, or a dependency only such modules may require) search the asking
-  module and those, and list the other modules in `incomplete`;
+  after those that name the module. References to a dependency no `go.mod` names (one that
+  only such modules may require) search the asking module and those, and list the other
+  modules in `incomplete`. References to the standard library search the asking module only,
+  and list the others: any module may use it, so it would load them all;
 - `definition` of a symbol whose module is no module's path, and which the asking module does
   not define, searches the modules whose path is unknown, as many as fit (the same rule as a
-  `references` search), and lists the rest in `incomplete`;
+  `references` search), and lists the rest in `incomplete`. A standard-library definition is
+  answered by the asking module alone: no module of the head defines it, though one whose
+  path is unknown is listed;
 - a `references` search searches the asking module, then the defining one, then the others,
   while together they fit half the cache by their estimated heap and by its entries
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the

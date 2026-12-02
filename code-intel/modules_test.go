@@ -317,6 +317,33 @@ func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 			t.Errorf("%q: %q %v, want %s", version, m, r, want)
 		}
 	}
+	// A go directive after a require that does not decode does not make the requires complete.
+	os.WriteFile(f, []byte("module m\nrequire \"example.com/\\q\" v0\ngo 1.22\n"), 0o640)
+	if _, r := goModFile(f); strings.Join(r, ",") != "*" {
+		t.Errorf("go after a bad require: %v", r)
+	}
+}
+
+func TestAStandardLibraryQueryLoadsNoOtherModule(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a's go.mod requires anything and its path is unknown: it may refer to, or define, any
+	// symbol but the standard library's, which no module of the head defines and any may use.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Module, st.Indexers[1].Requires = "", []string{"*"}
+	store.WriteStatus(st)
+	out := query(t, api, "references", `"path":"b/main.go","line":4,"column":6`)
+	if strings.Join(paths(out), ",") != "b/main.go:4" || jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("references %v", out)
+	}
+	out = query(t, api, "definition", `"path":"b/main.go","line":4,"column":6`)
+	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:a"]` {
+		t.Fatalf("definition %v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b" {
+		t.Fatalf("loads %v", got)
+	}
 }
 
 func TestASearchOverTheLoadedCountIsCutToo(t *testing.T) {
@@ -683,21 +710,22 @@ func TestModulesTakenToRequireAnythingAreSearched(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
-	// Both go.mods were over the requires limit: neither names the symbol's module, and either
-	// may require it. A whole head answers from both, and so does a head loaded by module.
+	// a.F's module, example.com/a, is a dependency here: a's own path is example.com/a2. Both
+	// go.mods were over the requires limit, so neither names example.com/a, and either may
+	// require it. A whole head answers from both, and so does a head loaded by module.
 	st, _ := store.Status(repoName, sha1)
-	st.Indexers[1].Requires = []string{"*"}
+	st.Indexers[1].Module, st.Indexers[1].Requires = "example.com/a2", []string{"*"}
 	st.Indexers[2].Requires = []string{"*"}
 	store.WriteStatus(st)
-	out := query(t, api, "references", `"path":"b/main.go","line":4,"column":6`)
-	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:2,b/main.go:4" || out["incomplete"] != nil {
+	out := query(t, api, "references", `"path":"b/main.go","line":3,"column":4`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}
-	// A module whose go.mod rules the symbol's module out is still not searched, and listed:
-	// the module may be the standard library, which any module may use.
+	// A module whose go.mod rules the module out is not searched, but listed: no go.mod
+	// names the module, so which modules use it is not known.
 	addModuleC(t, store, "example.com/c")
-	out = query(t, api, "references", `"symbol":"`+symStd+`"`)
-	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:2,b/main.go:4" ||
+	out = query(t, api, "references", `"symbol":"`+symA+`"`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" ||
 		jsonString(out["incomplete"]) != `["go:c"]` {
 		t.Fatalf("%v", out)
 	}
