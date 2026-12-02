@@ -882,6 +882,29 @@ class ConservativeFlagTests(TriageCase):
         self.assertIn("some reverted merges were not followed: no delivered flag is raised", report["incomplete"])
 
 
+class RoundTwoRevisionTests(TriageCase):
+    def test_code_spans_of_many_lengths_stay_linear(self):
+        line = "".join("`" * n + "a" for n in range(1, 360))
+        started = time.monotonic()
+        triage.without_code(line)
+        self.assertLess(time.monotonic() - started, 0.5)
+        self.assertEqual(triage.without_code("a ``x`` b `y` c ``` d"), "a \x00 b \x00 c ``` d")
+
+    def test_a_keyword_does_not_reach_a_reference_across_a_code_span(self):
+        for provider in self.both():
+            for body in ("Fixes `KeyError` #5", "Closes `org/repo` #5", "Closes `x`#5", "Closes #4 `and` #5"):
+                with self.subTest(body=body):
+                    self.assertNotEqual(triage.links(self.project(provider), body).get(5), "closes")
+
+    def test_an_unfinished_stale_check_says_so(self):
+        commit(self.repo, "Remove old", **{"src/old.py": None})
+        with patch.object(triage.Git, "removed_plainly", lambda self, path: None):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/old.py`")]))
+        self.assertFalse(report["stale"])
+        self.assertIn("some removed paths were not checked: Git check budget spent or a check timed out",
+                      report["incomplete"])
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),

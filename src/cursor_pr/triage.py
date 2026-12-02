@@ -290,8 +290,10 @@ class Git:
         """Whether an ordinary commit on the default branch's own line deleted the path: not a merge, not a revert.
         Anything else (a reverted change, a path only a merged branch had) is evidence without a flag."""
         def lookup():
+            # Within the scanned commits only: a deletion older than the scan never flags, so no walk to the root.
+            window = [f"^{self.commits[-1][0]}"] if self.scan_capped and self.commits else []
             out = self.run("log", "--first-parent", "-1", "--diff-filter=D", "--format=%P%x1f%s%x1f%b", self.head,
-                           "--", path.rstrip("/"))[1].decode("utf-8", "replace")
+                           *window, "--", path.rstrip("/"))[1].decode("utf-8", "replace")
             if not out.strip():
                 return False
             parents, subject, body = (out.split("\x1f", 2) + ["", ""])[:3]
@@ -332,6 +334,28 @@ def references(project, text, limit=500):
     return found
 
 
+def without_spans(line):
+    """A line with each code span replaced by a NUL: a run of backticks pairs with the next run of the same length. Linear:
+    each run's partner is found in one right-to-left pass, so no line can make the match backtrack."""
+    runs = [(match.start(), match.end()) for match in re.finditer(r"`+", line)]
+    partner, last = [None] * len(runs), {}
+    for index in range(len(runs) - 1, -1, -1):
+        size = runs[index][1] - runs[index][0]
+        partner[index] = last.get(size)
+        last[size] = index
+    kept, position, index = [], 0, 0
+    while index < len(runs):
+        closing = partner[index]
+        if closing is None:
+            index += 1
+            continue
+        # Not a space: a keyword must not reach a reference across a span ("Fixes `KeyError` #5").
+        kept += [line[position:runs[index][0]], "\x00"]
+        position, index = runs[closing][1], closing + 1
+    kept.append(line[position:])
+    return "".join(kept)
+
+
 def without_code(text):
     """Text with Markdown fenced blocks and code spans blanked: an example there is not a directive."""
     text = (text or "").replace("\r\n", "\n")
@@ -351,8 +375,7 @@ def without_code(text):
             if re.match(r"(?: {4}|\t)", line):
                 lines.append("")  # An indented code block.
                 continue
-            # A code span: a run of backticks to the next run of the same length.
-            lines.append(re.sub(r"(`+)(?!`).*?(?<!`)\1(?!`)", " ", line))
+            lines.append(without_spans(line) if "`" in line else line)
             continue
         if closer.match(line):
             closer = None
@@ -666,8 +689,15 @@ def facts(ctx, target, with_identifiers=True):
                       if row["relation"] == "closes" and not row["reverted"]]
     # Only a removed path flags stale. A cited commit off the default branch may be the branch commit of a change
     # that was squash-merged, so it is reported without a flag.
-    stale = [f"{row['path']} was deleted on the default branch" for row in paths
-             if not row["exists"] and row["in_history"] and ctx.git.removed_plainly(row["path"])]
+    stale, unchecked = [], False
+    for row in paths:
+        if not row["exists"] and row["in_history"]:
+            plain = ctx.git.removed_plainly(row["path"])
+            unchecked = unchecked or plain is None
+            if plain:
+                stale.append(f"{row['path']} was deleted on the default branch")
+    if unchecked:
+        notes.append("some removed paths were not checked: Git check budget spent or a check timed out")
     return {
         "number": number, "title": clean(target.get("title")), "state": state_of(target),
         "delivered": bool(delivered), "stale": bool(stale), "evidence": {"delivered": delivered, "stale": stale},
