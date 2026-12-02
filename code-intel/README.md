@@ -89,6 +89,16 @@ SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) an
 that refuses with an error (an expired or wrong-audience token, or a failing authentication
 backend) answers 401 and is not cached either.
 
+Each request that misses the cache asks Kubernetes itself, within its own 3 s, and never waits
+for another request's review. Requests that miss the same key at the same time each ask. If
+one is allowed and another refused, because a permission changed while they ran, neither
+answer stays cached, and requests for the key are answered by Kubernetes until a review
+begins after the last differing answer and ends without another. An outage, or a refusal
+with an error, is not an answer in this sense: it is not cached, and it leaves an allow from
+a review beside it in place. The service keeps up to 1024 allows and, apart from them, up to
+1024 refusals, and a full one drops only its oldest entry. Refused tokens therefore cannot
+flush the allows, and a refusal is cached however many allows there are.
+
 ## The sandbox
 
 The pod has two containers, `api` and `worker`, sharing only the index volume. `api` holds the
