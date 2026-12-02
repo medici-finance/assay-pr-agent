@@ -1384,6 +1384,15 @@ class RevisionFourRoundFourTests(TriageCase):
         self.assertFalse(report["delivered"])
 
 
+class RevisionFourFinalTests(TriageCase):
+    def test_a_revert_with_an_edited_subject_still_marks_its_target(self):
+        fix = commit(self.repo, "Fix crash\n\nFixes #5")
+        commit(self.repo, f"Back out crash fix: broke login\n\nThis reverts commit {fix}.")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Crash")]))
+        self.assertTrue(report["commits"][0]["reverted"])
+        self.assertFalse(report["delivered"])
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),

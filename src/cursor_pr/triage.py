@@ -296,9 +296,10 @@ class Git:
         merged, squashed = {}, {}
         # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
         for sha, subject, body in self.commits:
-            # Only git's own revert form: a 'Revert "..."' subject whose body opens with "This reverts commit <sha>".
-            # A squashed revert of several commits opens with a '* Revert "..."' bullet instead; a trailer may follow.
-            if subject.startswith('Revert "') and re.match(
+            # Only git's own revert form: a body that opens with "This reverts commit <sha>", whatever the subject (an
+            # author may rewrite git's 'Revert "..."' one). A squashed revert of several commits opens with a
+            # '* Revert "..."' bullet instead; a trailer may follow.
+            if re.match(
                     r'(?:\* Revert "[^\n]*"\n+)?This reverts commit [0-9a-f]{40}(?![0-9a-f])', body.lstrip("\n")):
                 # Every commit a squashed revert of several lists, each on a line of its own.
                 self.reverted.update(re.findall(r"(?m)^This reverts commit ([0-9a-f]{40})(?![0-9a-f])", body))
