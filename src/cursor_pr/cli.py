@@ -1491,7 +1491,7 @@ def published_ids(recorded, mine, items=(), record=None):
             try:
                 private_file(record.with_suffix(".shown"), json.dumps(sorted(shown)))
                 record.with_suffix(".body").unlink(missing_ok=True)
-            except OSError as err:  # The body stays, and the next run reads it again.
+            except OSError as err:  # Without the record, the next run reads the body again.
                 print(f"cursor-review: could not record the earlier summary's findings: {type(err).__name__}",
                       file=sys.stderr)
         return shown
@@ -1501,15 +1501,20 @@ def published_ids(recorded, mine, items=(), record=None):
 def legacy_section_ids(body, items):
     """The identities of `items` whose rows a summary body's "More findings" section holds, matched as whole
     lines between the section's opening line and its closing `</details>` line."""
-    lines, inside, held = body.split("\n"), False, set()
+    lines, inside, held = body.split("\n"), False, Counter()
     for line in lines:
         if not inside:
             inside = line.startswith(f"<details><summary>{more_findings.TITLE}: ")
         elif line == "</details>":
             break
         else:
-            held.add(line)
-    return {key for key, row in items if row in held}
+            held[line] += 1
+    shown = set()
+    for key, row in items:  # One line per finding: two whose rows read alike need two lines.
+        if held[row] > 0:
+            held[row] -= 1
+            shown.add(key)
+    return shown
 
 
 def follow_up_record(project, number, head, state, summary, options):

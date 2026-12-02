@@ -128,8 +128,8 @@ def limit_note(value):
             "The JSON report and the SARIF log list every finding.")
     follow_ups = value.get("follow_ups")
     if isinstance(follow_ups, dict) and type(left := follow_ups.get("not_posted")) is int and left > 0:
-        note += (f" {left} more finding{'s' if left > 1 else ''} past the cap {'were' if left > 1 else 'was'} "
-                 "not posted: the review comment already has its follow-up comments.")
+        note += (f" {left} of them {'were' if left > 1 else 'was'} not posted in any comment: the review comment "
+                 "already has its follow-up comments.")
     return note
 
 

@@ -583,8 +583,13 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertGreater(retry["follow_ups"]["not_posted"], 0)
         check = forge_status.github(dict(retry, head=self.head), "https://example.org", "reviewed", "Detail.",
                                     self.head)
-        self.assertIn(f"{retry['follow_ups']['not_posted']} more findings past the cap were not posted",
+        self.assertIn(f"{retry['follow_ups']['not_posted']} of them were not posted in any comment",
                       check["output"]["summary"])
+
+    def test_the_migration_counts_each_line_once_for_findings_whose_rows_read_alike(self):
+        body = "\n".join(["Summary", "", "<details><summary>More findings: 2 past the 6-finding cap</summary>", "",
+                          "- same row", "1 more finding in the follow-up comments below.", "", "</details>"])
+        self.assertEqual(cli.legacy_section_ids(body, [("a", "- same row"), ("b", "- same row")]), {"a"})
 
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))
