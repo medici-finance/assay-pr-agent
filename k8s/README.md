@@ -419,7 +419,8 @@ is stopped first, which can take its 30-second grace period, and nothing is admi
 before it is gone. If a policy then refuses the new one, the reviewer has no running pod until
 you act: do not wait for the timeout, the last line shows the refusal as soon as the old pod has
 gone, as an event that names a `pr-agent-serviceaccount-` policy and includes
-`(this request came from <name>)`. A name may go into the file only from two events: a
+`(this request came from <name>)`. Back out first (below) to bring the reviewer back, and only
+then work out the name. A name may go into the file only from two events: a
 `FailedCreate` on the reviewer's newest ReplicaSet, for the pod the ReplicaSet controller was
 refused (the name goes into the pods list), and a `ReplicaSetCreateError` on the `pr-agent`
 Deployment, for the ReplicaSet the Deployment controller was refused (the name goes into the
@@ -452,7 +453,9 @@ ReplicaSet controller does try a refused pod again by itself, 22 seconds after a
 refusals on a test cluster and later the longer it was refused, but the Deployment controller
 gives up on a refused ReplicaSet after a few minutes of tries, and the reviewer then stays at no
 pod until something changes the Deployment. When the reviewer is running (you are backing out for
-another reason), stop after the second line: there is nothing to restart.
+another reason), stop after the second line: there is nothing to restart. If you deleted the
+warming CronJob to apply the policies, apply it again now
+(`kubectl -n pr-agent apply -f k8s/code-intel/warm.yaml`).
 
 If you may not create tokens in `pr-agent`, the second line fails with a 403 from RBAC, with or
 without the policies, so it can tell you nothing: do not wait on it. Check that the bindings are
@@ -460,9 +463,10 @@ gone instead, with `kubectl get validatingadmissionpolicybinding
 pr-agent-serviceaccount-pods pr-agent-serviceaccount-replicasets pr-agent-serviceaccount-tokens`,
 which then answers `NotFound` for all three; wait half a minute more, which is usually enough for
 every API server to drop them but not guaranteed, and restart, as above only when the reviewer
-has no running pod. If the restart is refused all the same, restart again a little later. If you
-may not read the bindings either (they are cluster-wide), ask whoever deleted them to confirm, or
-wait a minute and restart, and again if it is refused. When you apply without token rights, the bindings listed say
+has no running pod. The restart itself is always accepted: a refusal shows as before, in the
+events and as `rollout status` timing out, and then restart again a little later. If you may not
+read the bindings either (they are cluster-wide), check that the delete printed `deleted` for all
+six objects, wait a minute, and restart on the same terms. When you apply without token rights, the bindings listed say
 only that the objects exist, not that the API servers enforce them: you have no check of your
 own that they refuse, so ask someone who may create tokens to run the second line for you, or
 accept that a watched rollout made too early can pass without being judged.

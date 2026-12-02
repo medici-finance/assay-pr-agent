@@ -71,9 +71,11 @@
 # (system:kube-controller-manager); a kubelet is a system:node: user of the group system:nodes.
 # If yours are named otherwise, write their names into the two lists below before applying. A
 # refusal names the username it saw ("this request came from ..."), but write in only a
-# controller's own name, from a refusal of the reviewer's own ReplicaSet or pod: never a person's,
-# an add-on's or a node's, which would let that identity past the policies (k8s/README.md,
-# "Pinning the account").
+# controller's own name, from a FailedCreate on the reviewer's ReplicaSet or a
+# ReplicaSetCreateError on its Deployment, and confirm it in the API server's audit log or the
+# controller manager's setup first, since anyone who may create events can write one: never a
+# person's, an add-on's or a node's, which would let that identity past the policies
+# (k8s/README.md, "Pinning the account").
 # The tokens policy names a kubelet as the Node authorizer does (a system:node: user of the group
 # system:nodes); where kubelets act under another name, the reviewer's new pod gets no token and
 # its running pod's token is not renewed, so its calls fail within the hour.
