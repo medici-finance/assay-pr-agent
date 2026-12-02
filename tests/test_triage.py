@@ -177,7 +177,7 @@ class StaleTests(TriageCase):
         self.assertEqual(rows[short], {"commit": short, "resolved": cited, "on_default_branch": True, "behind": 2})
         self.assertFalse(rows[side]["on_default_branch"])
         # A commit off the default branch may be a squash-merged change's own commit: reported, never flagged.
-        self.assertFalse(report["stale"])
+        self.assertNotIn("stale", report)
 
     def test_a_citation_unknown_to_local_git_is_reported_but_not_flagged(self):
         # It may name another repository's commit, or an ambiguous prefix: unknown is not evidence of staleness.
@@ -185,7 +185,7 @@ class StaleTests(TriageCase):
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", f"see {missing}")]))
         self.assertEqual(report["cited_commits"], [{"commit": missing, "resolved": None, "on_default_branch": False,
                                                     "behind": None}])
-        self.assertFalse(report["stale"])
+        self.assertNotIn("stale", report)
 
     def test_hex_that_is_not_a_commit_citation_is_ignored(self):
         full = "0123456789abcdef0123456789abcdef01234567"
@@ -206,7 +206,7 @@ class StaleTests(TriageCase):
                 self.assertEqual([(row["resolved"], row["on_default_branch"]) for row in report["cited_commits"]],
                                  [(side, False)])
 
-    def test_paths_removed_since_flag_stale_and_paths_never_present_do_not(self):
+    def test_paths_removed_since_and_paths_never_present_are_reported(self):
         commit(self.repo, "Remove old", **{"src/old.py": None})
         body = "Touches `src/old.py`, `src/app.py`, `src/planned.py` and `present_name` but not `absent_name`."
         report = triage.report_issue(self.project("gitlab"), 5, FakeForge([issue(5, "Refactor", body)]))
@@ -217,12 +217,11 @@ class StaleTests(TriageCase):
         ])
         self.assertEqual(report["identifiers"], [{"name": "present_name", "exists": True},
                                                  {"name": "absent_name", "exists": False}])
-        self.assertTrue(report["stale"])
-        self.assertEqual(report["evidence"]["stale"], ["src/old.py was deleted on the default branch"])
+        self.assertNotIn("stale", report)  # Evidence only in this cut.
 
     def test_an_issue_with_nothing_missing_is_not_stale(self):
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Tidy", "`src/app.py`")]))
-        self.assertFalse(report["stale"])
+        self.assertNotIn("stale", report)
         self.assertFalse(report["delivered"])
 
 
@@ -599,7 +598,7 @@ class RoundThreeTests(TriageCase):
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`vendor/lib` and `src/`")]))
         self.assertEqual([(row["path"], row["exists"]) for row in report["paths"]],
                          [("vendor/lib", True), ("src", True)])
-        self.assertFalse(report["stale"])
+        self.assertNotIn("stale", report)
 
     def test_a_ref_named_like_a_prefix_is_not_the_citation(self):
         git(self.repo, "checkout", "-q", "-b", "side")
@@ -668,7 +667,7 @@ class RoundFourTests(TriageCase):
         report = triage.report_issue(self.project("github"), 5, FakeForge(
             [issue(5, "Bug", "The `src/` package; see `src/app.py`")]))
         self.assertEqual([(row["path"], row["exists"]) for row in report["paths"]], [("src", True), ("src/app.py", True)])
-        self.assertFalse(report["stale"])
+        self.assertNotIn("stale", report)
 
     def test_a_gitlab_revert_undoes_the_merge_commit_too(self):
         commit(self.repo, "Merge branch 'fix' into 'main'\n\nCloses #5\n\nSee merge request org/repo!2")
@@ -819,7 +818,7 @@ class RevisionTwoTests(TriageCase):
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/resolved.py`")]))
         self.assertEqual(report["paths"], [{"path": "src/resolved.py", "exists": False, "in_history": True}])
         # Removed by a merge's resolution: evidence, not a stale flag.
-        self.assertFalse(report["stale"])
+        self.assertNotIn("stale", report)
 
 
 class RevisionTwoFollowUpTests(TriageCase):
@@ -855,7 +854,7 @@ class ConservativeFlagTests(TriageCase):
         commit(self.repo, f'Revert "Add new module"\n\nThis reverts commit {added}.', **{"src/new.py": None})
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Add", "Create `src/new.py`")]))
         self.assertEqual(report["paths"], [{"path": "src/new.py", "exists": False, "in_history": True}])
-        self.assertFalse(report["stale"])
+        self.assertNotIn("stale", report)
 
     def test_a_path_only_a_merged_branch_had_is_evidence_not_stale(self):
         git(self.repo, "checkout", "-q", "-b", "feature")
@@ -865,7 +864,7 @@ class ConservativeFlagTests(TriageCase):
         subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff", "feature", "-m", "Merge feature"],
                        check=True, capture_output=True, env={**os.environ, **GIT_ENV})
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Add", "`src/draft.py`")]))
-        self.assertFalse(report["stale"])
+        self.assertNotIn("stale", report)
 
     def test_indented_code_is_code(self):
         project = self.project("github")
@@ -896,13 +895,33 @@ class RoundTwoRevisionTests(TriageCase):
                 with self.subTest(body=body):
                     self.assertNotEqual(triage.links(self.project(provider), body).get(5), "closes")
 
-    def test_an_unfinished_stale_check_says_so(self):
-        commit(self.repo, "Remove old", **{"src/old.py": None})
-        with patch.object(triage.Git, "removed_plainly", lambda self, path: None):
-            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/old.py`")]))
-        self.assertFalse(report["stale"])
-        self.assertIn("some removed paths were not checked: Git check budget spent or a check timed out",
-                      report["incomplete"])
+
+class EvidenceOnlyTests(TriageCase):
+    def test_removed_paths_are_evidence_and_raise_no_flag(self):
+        commit(self.repo, "Move it", **{"src/old.py": None, "src/moved.py": "x\n"})
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/old.py`")]))
+        self.assertEqual(report["paths"], [{"path": "src/old.py", "exists": False, "in_history": True}])
+        self.assertNotIn("stale", report)
+        self.assertNotIn("stale", report["evidence"])
+        line = triage.render_sweep(triage.sweep(self.project("github"), FakeForge([issue(5, "Bug", "`src/old.py`")])))
+        self.assertNotIn("stale?", line)
+
+    def test_a_reverted_closing_commit_in_the_evidence_suppresses_delivered(self):
+        # A rebase merge: no merge commit or "(#9)" subject ties the change to its commit.
+        fix = commit(self.repo, "Fix widget\n\nCloses #5")
+        commit(self.repo, f"Back out the fix\n\nThis reverts commit {fix}.")
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertFalse(report["delivered"])
+
+    def test_a_github_revert_commit_body_clears_the_change(self):
+        squash = commit(self.repo, "Fix widget (#9)\n\nCloses #5")
+        commit(self.repo, "Revert the widget fix (#12)\n\nReverts org/repo#9")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")],
+                                                                         [change(9, "Fix widget", "Closes #5")]))
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
+        self.assertTrue(report["linked_changes"][0]["reverted"])
+        self.assertFalse(report["delivered"])
 
 
 class SweepLimitTests(TriageCase):

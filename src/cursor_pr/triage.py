@@ -286,20 +286,6 @@ class Git:
             return True
         return None if self.scan_capped or self.history_capped or self.shallow else False
 
-    def removed_plainly(self, path):
-        """Whether an ordinary commit on the default branch's own line deleted the path: not a merge, not a revert.
-        Anything else (a reverted change, a path only a merged branch had) is evidence without a flag."""
-        def lookup():
-            # Within the scanned commits only: a deletion older than the scan never flags, so no walk to the root.
-            window = [f"^{self.commits[-1][0]}"] if self.scan_capped and self.commits else []
-            out = self.run("log", "--first-parent", "-1", "--diff-filter=D", "--format=%P%x1f%s%x1f%b", self.head,
-                           *window, "--", path.rstrip("/"))[1].decode("utf-8", "replace")
-            if not out.strip():
-                return False
-            parents, subject, body = (out.split("\x1f", 2) + ["", ""])[:3]
-            return len(parents.split()) == 1 and not is_revert(subject, body)
-        return self.check(("removed", path), lookup)
-
     def has_identifier(self, name):
         return self.check(("name", name), lambda: self.run(
             "grep", "-q", "-I", "-F", "-w", "--no-textconv", "-e", name, self.head, "--", ok=(0, 1))[0] == 0)
@@ -463,10 +449,9 @@ class Context:
                     continue  # A revert quotes the title it undoes: its keywords deliver nothing.
                 for number, how in links(project, f"{change.get('title', '')}\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
-        if project.provider == "gitlab":
-            # GitLab's Revert button can commit straight to the default branch.
-            for _, _, body in self.git.commits:
-                self.reverted_changes.update(int(n) for n in re.findall(reverts, body))
+        # A revert can reach the default branch as a commit: GitLab's Revert button, or a squash of a revert PR.
+        for _, _, body in self.git.commits:
+            self.reverted_changes.update(int(n) for n in re.findall(reverts, body))
         self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
         self.git.revert_merges()
         if self.git.revert_capped:
@@ -687,20 +672,15 @@ def facts(ctx, target, with_identifiers=True):
         # Unfollowed reverted merges may have undone any fix: the evidence is listed, but nothing is flagged.
         delivered += [f"commit {row['sha'][:12]} on the default branch closes it" for row in commits
                       if row["relation"] == "closes" and not row["reverted"]]
-    # Only a removed path flags stale. A cited commit off the default branch may be the branch commit of a change
-    # that was squash-merged, so it is reported without a flag.
-    stale, unchecked = [], False
-    for row in paths:
-        if not row["exists"] and row["in_history"]:
-            plain = ctx.git.removed_plainly(row["path"])
-            unchecked = unchecked or plain is None
-            if plain:
-                stale.append(f"{row['path']} was deleted on the default branch")
-    if unchecked:
-        notes.append("some removed paths were not checked: Git check budget spent or a check timed out")
+    if any(row["relation"] == "closes" and row["reverted"] for row in commits):
+        # A closing commit that was reverted may be the very change listed as merged (a rebase merge leaves no merge
+        # commit to tie them): with a reverted fix in the evidence, nothing is flagged.
+        delivered = []
+    # This cut raises no stale flag: removed paths, cited commits off the default branch and how far behind they are
+    # are evidence only, since a rename, a rebase merge or an issue that asked for the removal all look the same.
     return {
         "number": number, "title": clean(target.get("title")), "state": state_of(target),
-        "delivered": bool(delivered), "stale": bool(stale), "evidence": {"delivered": delivered, "stale": stale},
+        "delivered": bool(delivered), "evidence": {"delivered": delivered},
         "linked_changes": linked, "commits": commits[:MAX_COMMITS], "commits_total": len(commits),
         "mentions": mentions(ctx, target, notes),
         "cited_commits": cited, "paths": paths, "identifiers": identifiers,
@@ -777,7 +757,7 @@ def sweep(project, forge, deadline=None):
 
 
 def flags(row):
-    return " ".join(name + "?" for name in ("delivered", "stale") if row[name]) or "-"
+    return "delivered?" if row["delivered"] else "-"
 
 
 def render_issue(report, provider):
@@ -790,7 +770,6 @@ def render_issue(report, provider):
              f" ({report['branch'] or 'branch unknown'}{', inferred from merged changes' if report['branch_inferred'] else ''})",
              f"flags: {flags(report)}"]
     lines += [f"  delivered? {line}" for line in report["evidence"]["delivered"]]
-    lines += [f"  stale? {line}" for line in report["evidence"]["stale"]]
     sections = (
         ("linked merged changes", [f"{ref}{row['number']} {row['relation']}, into {row['base'] or '?'}, merge commit "
                                    f"{(row['merge_commit'] or 'not found in local Git')[:12]}"
@@ -829,7 +808,7 @@ def render_sweep(report):
              f"{report['unread']} not read"]
     lines += [f"incomplete: {note}" for note in report["incomplete"]]
     for row in report["issues"]:
-        evidence = "; ".join(row["evidence"]["delivered"] + row["evidence"]["stale"])
+        evidence = "; ".join(row["evidence"]["delivered"])
         lines.append(f"#{row['number']} {flags(row)} {row['title']}" + (f" -- {evidence}" if evidence else "")
                      + (" [incomplete]" if row["incomplete"] else ""))
     return "\n".join(lines)
