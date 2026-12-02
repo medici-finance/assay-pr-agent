@@ -39,7 +39,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
-                     check_publication, publication_keys as source_publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
+                     check_publication, posted_marker as source_posted_marker, publication_keys as source_publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import auto_delta, buildinfo, failures, guidance_target, more_findings, native_rerun, security, visual, walkthrough, f1
 
 
@@ -1403,44 +1403,41 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
             # A link to a marker that exists records a summary that was posted: it is kept.
             recovery[0].unlink(missing_ok=True)
-        # Recorded before the post, as its receipt's record is: a replay that skips the posted summary reads it.
-        path = left_out_record(project, int(number), head, state, capped) if screened else None
-        previous = None
-        if path is not None:
-            try:
-                previous = path.read_text(encoding="utf-8").rstrip("\n")
-            except OSError:
-                pass
-            try:
-                private_file(path, json.dumps(sorted(finding_id(issue) for issue in left_out)))
-            except OSError as error:
-                print(f"cursor-review: could not record the findings left out ({type(error).__name__})",
-                      file=sys.stderr)
+        # Recorded before the post, and only ever added to: a replay that skips the posted summary reads them,
+        # and a run that fails, or runs beside another, never takes back what a posted summary left out.
+        if screened and project is not None and state is not None:
+            for path in (summary_paths()[0], left_out_record(project, int(number), head, state, capped)):
+                add_left_out(path, left_out)
         try:
             recorded = post_comment(project, int(number), head, text, state, **options)
         except BaseException:
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
                 issue.pop("refused", None)
-            if path is not None:  # The record goes back to what the summary posted earlier left out, if any.
-                try:
-                    path.unlink(missing_ok=True) if previous is None else private_file(path, previous)
-                except OSError:
-                    pass
             raise
         return recorded, text, options, mine
 
+    def summary_paths():
+        """This summary's own left-out record, beside its receipt, and its receipt's markers (fitted, legacy)."""
+        options = attempted["options"]
+        keys = source_publication_keys(project, int(number), head, attempted["text"],
+                                       options.get("dedupe_body"), options.get("legacy_dedupe_body"))
+        directory = state / "publications"
+        return directory / (keys[0] + ".left-out"), keys, directory
+
     def posted_before():
-        """Whether this very summary was posted earlier: only then are the findings recorded as left out taken
-        without asking. Another summary with the same findings asks the helper about each row itself."""
+        """Whether this very summary was posted earlier, as post_comment tells it: only then are the findings its
+        own record names left out without asking. Another summary with the same findings asks about each row."""
         if project is None or state is None:
             return False
-        key = source_publication_keys(project, int(number), head, attempted["text"],
-                                      attempted["options"].get("dedupe_body"))[0]
-        return (state / "publications" / (key + ".posted")).is_file()
+        _, keys, directory = summary_paths()
+        if source_posted_marker(directory / (keys[0] + ".posted"), keys[0], keys[0])[0]:
+            return True
+        return (len(keys) == 2 and keys[0] != keys[1]
+                and source_posted_marker(directory / (keys[1] + ".posted"), keys[0], keys[1])[0])
 
     render_summary()
     try:
-        if known := (recorded_left_out(project, int(number), head, state, capped) if posted_before() else None):
+        if known := (recorded_left_out(summary_paths()[0], capped) if posted_before() else None):
             # Posted already, without these: the same summary is checked again, with no new asks.
             recorded, text, options, mine = post_without(None, known, screened=False)
         else:
@@ -1690,8 +1687,9 @@ def legacy_section_ids(body, items):
 
 
 def left_out_record(project, number, head, state, capped):
-    """Where the findings within the cap that a summary left out are recorded: by the change, its head and those
-    findings, so a replay that skips the posted summary still reads it (mark_left_out)."""
+    """Where the findings within the cap that any summary of these findings left out are recorded together: by
+    the change, its head and those findings, so a replay that skips the posted summary reads it without
+    rendering it (mark_left_out). Each summary also keeps its own record, beside its receipt."""
     if project is None or state is None or not capped:
         return None
     key = hashlib.sha256(json.dumps([project.key, number, head, sorted(finding_id(issue) for issue in capped)])
@@ -1699,17 +1697,28 @@ def left_out_record(project, number, head, state, capped):
     return state / "publications" / (key + ".left-out")
 
 
-def recorded_left_out(project, number, head, state, capped):
-    """The findings of `capped` an earlier summary left out, when it recorded them and each is here."""
-    path = left_out_record(project, number, head, state, capped)
+def recorded_ids(path):
+    """The finding identities a left-out record holds, or None."""
     try:
         ids = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
     except (OSError, ValueError):
         return None
-    if not isinstance(ids, list) or not ids or not all(isinstance(value, str) for value in ids):
-        return None
+    return ids if isinstance(ids, list) and ids and all(isinstance(value, str) for value in ids) else None
+
+
+def add_left_out(path, left_out):
+    """Add the findings in `left_out` to the record at `path`."""
+    try:
+        private_file(path, json.dumps(sorted({*(recorded_ids(path) or ()), *map(finding_id, left_out)})))
+    except OSError as error:
+        print(f"cursor-review: could not record the findings left out ({type(error).__name__})", file=sys.stderr)
+
+
+def recorded_left_out(path, capped):
+    """The findings of `capped` the record at `path` names, when each it names is here."""
+    ids = set(recorded_ids(path) or ())
     found = [issue for issue in capped if finding_id(issue) in ids]
-    return found if len(found) == len(ids) else None
+    return found if ids and {finding_id(issue) for issue in found} == ids else None
 
 
 def mark_left_out(address, head, report, *, project=None, state=None):
@@ -1717,7 +1726,8 @@ def mark_left_out(address, head, report, *, project=None, state=None):
     its line comments and check-run annotations."""
     capped = [issue for issue in report.get("findings", ()) if not issue.get("beyond_cap")]
     state = state if state is not None else state_dir()  # As publish reads it.
-    for issue in recorded_left_out(project, int(address.rsplit("#", 1)[1]), head, state, capped) or ():
+    for issue in recorded_left_out(left_out_record(project, int(address.rsplit("#", 1)[1]), head, state, capped),
+                                   capped) or ():
         issue["refused"] = True
 
 

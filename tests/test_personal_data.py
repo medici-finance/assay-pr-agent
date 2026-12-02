@@ -379,18 +379,59 @@ class FallbackTests(unittest.TestCase):
         self.assertIn("` Finding 2 `", posts[1])
         self.assertNotIn("refused", value["findings"][1])
 
-    def test_a_record_written_for_a_summary_that_could_not_be_posted_is_taken_back(self):
+    def test_a_record_written_for_a_summary_that_could_not_be_posted_is_not_trusted_by_its_replay(self):
+        # The post failed after the record was written: the replay asks about each row again.
+        fail, asks = [True], []
+
         def forge(verb, project, *, publication, **_):
-            if verb == "comment" and "HELPER-ONLY" not in publication["Body"]:
-                raise ReviewError("pr-agent-forge comment exited 1: POST https://api.github.com/x: 502 Bad Gateway")
-            if "HELPER-ONLY" in publication["Body"]:
+            body = publication["Body"]
+            if verb == "check-publication":
+                asks.append(body)
+            if "HELPER-ONLY" in body:
                 raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and fail[0]:
+                raise ReviewError("pr-agent-forge comment exited 1: POST https://api.github.com/x: 502 Bad Gateway")
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
             with self.assertRaises(ForgeCommentError):
-                cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
-                            project=project(tmp), state=Path(tmp))
-            self.assertEqual(list(Path(tmp).glob("publications/*.left-out")), [])
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+            self.assertFalse(any(issue.get("refused") for issue in value["findings"]))
+            fail[0], asks[:] = False, []
+            cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
+                        project=project(tmp), state=Path(tmp))
+        self.assertTrue(asks)
+
+    def test_two_summaries_of_the_same_findings_each_keep_what_they_left_out(self):
+        # The helper's rules changed between two summaries at the same head: the first left out finding 1, the
+        # second finding 2. A replay that skips the first still keeps finding 1 out of its line comments.
+        refused, posts = ["ONE-ONLY"], []
+
+        def forge(verb, project, *, publication, **_):
+            if refused[0] in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                posts.append(publication["Body"])
+
+        def value(*omitted):
+            made = report(finding(1, "It names ONE-ONLY."), finding(2, "It names TWO-ONLY."), finding(3))
+            made["omitted"] = list(omitted)
+            return made
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, value("docs/a.md"), project=project(tmp), state=Path(tmp))
+            refused[0] = "TWO-ONLY"
+            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            replay = value("docs/a.md")
+            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
+            # The first summary, replayed in full once the helper refuses neither, is checked as it was posted:
+            # its own record leaves out finding 1 only.
+            refused[0] = "NEITHER"
+            again = value("docs/a.md")
+            cli.publish("acme/app#1", HEAD, again, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(posts), 2)
+        self.assertTrue(replay["findings"][0].get("refused"))
+        self.assertEqual([bool(issue.get("refused")) for issue in again["findings"]], [True, False, False])
 
     def test_a_policy_row_like_a_finding_row_is_never_taken_for_it(self):
         # The policy row, ahead of the model's, renders the same path, line, severity and title. Only its message
