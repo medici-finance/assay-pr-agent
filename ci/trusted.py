@@ -368,7 +368,7 @@ def item(entries, address, expect_head=None, expect_digest=None):
     head = node.get("headRefOid") if node.get("__typename") == "PullRequest" else None
     text = digest(node.get("title"), node.get("body"))
     if expect_head is not None and expect_head != head:
-        return False, (f"{address}: the head is not {expect_head}, which you expected. Only if this check "
+        return False, (f"{address}: the head is {head}, not {expect_head}, which you expected. Only if this check "
                        "follows your own push, GitHub may not show it yet: retry at most three times. Otherwise "
                        "someone else moved it: stop, and do not adopt the new head")
     if expect_digest is not None and expect_digest != text:
