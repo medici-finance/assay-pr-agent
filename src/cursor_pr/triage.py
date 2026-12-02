@@ -1,0 +1,1137 @@
+"""Report whether issues look delivered, with the evidence on staleness, from forge reads and local Git only.
+
+review-triage is advisory and read only: it makes no model call and no forge write, and never labels, closes or
+assigns anything. Every forge read goes through the pr-agent-forge helper's read operations.
+"""
+import argparse
+import difflib
+import json
+import os
+import re
+import selectors
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+from . import source
+from .config import load_config
+from .credentials import forge_credentials
+from .setup import apply_saved_setup, state_dir
+
+# The helper operations this command may call. All of them only read.
+READ_VERBS = ("issues", "issues-updated", "changes-updated")
+
+# The per-run budget, stated in the README. The two listings are bounded by Assay's library (100 pages on GitHub,
+# 25 on GitLab, 8 MiB of JSON) and say when they stop early. Single-issue reads, which GitLab needs to see the
+# confidential flag, stop at MAX_ISSUE_READS. Git lookups for one cited commit, path or identifier stop at
+# MAX_GIT_CHECKS, each up to three Git commands. The whole run stops at RUN_SECONDS, and a sweep then reports the
+# issues it finished. A single call that passes its own time limit only leaves that check or issue unfinished.
+MAX_ISSUE_READS = 200
+MAX_GIT_CHECKS = 400
+READ_BATCH = 5
+RUN_SECONDS = 600
+LISTING_SECONDS = 180
+READ_SECONDS = 60
+GIT_SECONDS = 60
+COMMIT_SCAN = 10000
+COMMIT_BODY = 64 << 10
+# The end of a long commit body is kept too, since merge trailers and closing lines come last.
+COMMIT_TAIL = 4 << 10
+COMMIT_SUBJECT = 4 << 10
+HELPER_TEXT = 64 << 10  # The helper's bound on each title and body it returns.
+MAX_TOUCHED = 500000
+# Each history scan reads at most this much of git log's output, as it streams, never all of it at once.
+MAX_LOG_BYTES = 32 << 20
+MAX_REVERTED_MERGES = 20
+MAX_REVERT_FOLLOW = 1000  # commits followed into one reverted merge
+MAX_MENTIONS = 40
+MAX_CITED = 20
+MAX_NAMES = 40
+MAX_COMMITS = 10
+CANDIDATES = 8
+
+NUMBER = r"([1-9][0-9]{0,8})(?![0-9])"
+CLOSING = {
+    "github": r"close[sd]?|fix(?:e[sd])?|resolve[sd]?",
+    "gitlab": r"clos(?:e[sd]?|ing)|fix(?:e[sd]|ing)?|resolv(?:e[sd]?|ing)|implement(?:s|ed|ing)?",
+}
+REFERRING = r"addresses(?:[ \t]+part[ \t]+of)?|part[ \t]+of|refs?|relates[ \t]+to|related[ \t]+to"
+# Each repetition is bounded and possessive, so a long run of path characters cannot make a match backtrack.
+REF = r"(?:https://[^\s,;)>\]]{1,300}+|[\w./-]{0,120}+[#!][0-9]{1,9})"
+# GitLab's closing pattern: an optional "issue" word, and items separated by commas, "and" or spaces alone.
+GITLAB_REF = rf"(?:issues?[ \t]+)?{REF}"
+REF_LIST = rf"({GITLAB_REF}(?:(?:[ \t]*,[ \t]*(?:and[ \t]+)?|[ \t]+and[ \t]+|[ \t]+){GITLAB_REF})*+)"
+# A cited commit: a full ID standing alone, a shorter prefix where the text says it is a commit, or a link to one of
+# the project's own commits. A prefix needs a hex letter: a run of digits alone is read as a number.
+FULL_SHA = re.compile(r"(?<![\w#!.:/@-])([0-9a-f]{40})(?![\w-])")
+SHORT_SHA = re.compile(r"(?i:\bcommits?\b|\bsha\b)[ \t:]*`?([0-9a-f]{7,40}(?:`?(?:[ \t]*,[ \t]*|[ \t]+and[ \t]+)`?"
+                       r"[0-9a-f]{7,40}){0,19}+)(?![\w-])|`([0-9a-f]{7,40})`")
+SPAN = re.compile(r"`([^`\n]{1,200})`")
+PATH = re.compile(r"[\w.@+-]+(?:/[\w.@+-]+)*/?")
+FILE_SUFFIX = re.compile(r"\.(?:py|go|md|js|mjs|ts|tsx|jsx|json|ya?ml|toml|sh|bash|txt|html|css|cfg|ini|lock|sql|rs|rb"
+                         r"|java|c|h|mod|sum|patch|xml|csv)$")
+IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:[.-][A-Za-z_][A-Za-z0-9_]*)*")
+STOP = frozenset("the and for with from into that this when not are was its add use".split())
+RANK = {"mentions": 1, "refers": 2, "closes": 3}
+
+
+class TriageError(Exception):
+    pass
+
+
+class DeadlineError(TriageError):
+    """The run's time budget is spent."""
+
+
+class CallTimeout(TriageError):
+    """One forge or Git call passed its own time limit; the run's budget may still have time left."""
+
+
+def clean(text, limit=200):
+    """Forge text made safe for a terminal line: no control characters, bounded."""
+    text = "".join(ch if ch.isprintable() else " " for ch in str(text or ""))
+    return text[:limit]
+
+
+def state_of(row):
+    state = str(row.get("state", "")).lower()
+    return clean("open" if state == "opened" else state, 20)
+
+
+def remaining(deadline, limit):
+    if deadline is None:
+        return limit
+    left = deadline - time.monotonic()
+    if left <= 1:  # Too little left to start a call that could finish.
+        raise DeadlineError("the run's time budget is spent")
+    return min(limit, left)
+
+
+class Forge:
+    """The forge reads review-triage makes, through the helper's read-only operations."""
+
+    def __init__(self, project, deadline=None):
+        self.project, self.deadline = project, deadline
+
+    def call(self, verb, numbers, limit):
+        if verb not in READ_VERBS:
+            raise TriageError("review-triage only reads")
+        try:
+            return source.run_forge(verb, self.project, numbers=list(numbers), timeout=remaining(self.deadline, limit))
+        except subprocess.TimeoutExpired:
+            raise CallTimeout(f"the forge read {verb} timed out") from None
+
+    def issues(self, numbers):
+        return self.call("issues", numbers, READ_SECONDS)
+
+    def issues_updated(self):
+        return self.call("issues-updated", (), LISTING_SECONDS)
+
+    def changes_updated(self):
+        return self.call("changes-updated", (), LISTING_SECONDS)
+
+
+def git_env(root):
+    # No GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_* or other Git variables from the caller: Git reads only the checkout.
+    env = {key: value for key, value in source.child_env().items() if not key.startswith("GIT_")}
+    # A checkout that holds no repository is an error: Git never looks above it for another repository to read.
+    env["GIT_CEILING_DIRECTORIES"] = str(Path(root).resolve().parent)
+    # Never fetch a missing object of a partial clone, prompt, or take an optional lock: local objects only.
+    env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
+    return env
+
+
+class Git:
+    """Local Git facts about the project's checkout, whose HEAD stands for the default branch."""
+
+    def __init__(self, root, deadline=None):
+        self.root, self.deadline = root, deadline
+        self.checks = 0
+        self.cache = {}
+
+    def run(self, *args, data=None, ok=(0,)):
+        try:
+            result = subprocess.run(
+                ["git", "--literal-pathspecs", "--no-replace-objects", "-c", "log.showSignature=false",
+                 "-c", "log.follow=false", "-C", str(self.root), *args],
+                input=data, capture_output=True, env=git_env(self.root), timeout=remaining(self.deadline, GIT_SECONDS))
+        except subprocess.TimeoutExpired:
+            raise CallTimeout(f"git {args[0]} timed out") from None
+        if result.returncode not in ok:
+            reason = source.failure_reason(result)
+            raise TriageError(f"git {args[0]} exited {result.returncode}" + (f": {reason}" if reason else ""))
+        return result.returncode, result.stdout
+
+    def stream(self, *args):
+        """Run a git command whose output can be large, reading it as it comes. Returns (output, capped): capped when
+        the output passed MAX_LOG_BYTES, in which case the rest is never read and the command is stopped."""
+        limit = remaining(self.deadline, GIT_SECONDS)
+        ends = time.monotonic() + limit
+        command = ["git", "--literal-pathspecs", "--no-replace-objects", "-c", "log.showSignature=false",
+                   "-c", "log.follow=false", "-C", str(self.root), *args]
+        with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                              env=git_env(self.root)) as proc, selectors.DefaultSelector() as selector:
+            selector.register(proc.stdout, selectors.EVENT_READ)
+            output, capped = bytearray(), False
+            try:
+                while True:
+                    left = ends - time.monotonic()
+                    if left <= 0 or not selector.select(left):
+                        raise CallTimeout(f"git {args[0]} timed out")
+                    chunk = os.read(proc.stdout.fileno(), 1 << 20)
+                    if not chunk:
+                        break
+                    output += chunk
+                    if len(output) > MAX_LOG_BYTES:
+                        del output[MAX_LOG_BYTES:]
+                        capped = True
+                        break
+                if not capped:
+                    # Git may close its output a moment before it exits: wait for it rather than kill it.
+                    proc.wait(timeout=max(0, ends - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise CallTimeout(f"git {args[0]} timed out") from None
+            finally:
+                if capped or proc.poll() is None:
+                    proc.kill()
+                proc.wait()
+            if not capped and proc.returncode:
+                raise TriageError(f"git {args[0]} exited {proc.returncode}")
+        return output, capped
+
+    def check(self, key, lookup):
+        """One budgeted lookup, cached for the run. None when the run's budget of Git checks is spent, or when the
+        lookup passed its own time limit."""
+        if key in self.cache:
+            return self.cache[key]
+        if self.checks >= MAX_GIT_CHECKS:
+            return None
+        self.checks += 1
+        try:
+            value = lookup()
+        except TriageError:  # A call past its limit, or an object a partial clone lacks: not checked.
+            value = None
+        self.cache[key] = value
+        return value
+
+    def load(self, project):
+        self.head = self.run("rev-parse", "--verify", "HEAD^{commit}")[1].decode().strip()
+        # A managed checkout is detached at the default branch: origin/HEAD then names it, when Git has recorded it.
+        # Full ref names, so a tag that shares the branch's name cannot turn "main" into "heads/main".
+        code, name = self.run("symbolic-ref", "--quiet", "HEAD", ok=(0, 1, 128))
+        name = name.strip().removeprefix(b"refs/heads/")
+        name_from_head = code == 0
+        if code:
+            code, name = self.run("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
+            name = name.strip().removeprefix(b"refs/remotes/origin/")
+            # Detached: the name holds only if origin/HEAD contains this commit, not for a feature or bisect commit.
+            if code == 0:
+                try:
+                    contained = self.run("merge-base", "--is-ancestor", self.head, "refs/remotes/origin/HEAD",
+                                         ok=(0, 1, 128))[0] == 0
+                except CallTimeout:
+                    contained = False  # Not known in time: the branch is unknown, the run goes on.
+                if not contained:
+                    code = 1
+        # The whole name, so two branches that share a long prefix are never taken for one; cut only for display.
+        self.branch = name.decode("utf-8", "replace").strip() if code == 0 else None
+        self.branch_source = None if self.branch is None else "checkout" if name_from_head else "origin/HEAD"
+        self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
+        output, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%s%x1f%b",
+                                              self.head)
+        # Parsed record by record from the bytes, each field decoded on its own after the cut. Memory stays within a
+        # few times the bytes read (a non-ASCII character makes Python store a string at up to 4 bytes per character).
+        entries = output.split(b"\0")
+        del output
+        if self.log_capped:
+            entries.pop()  # The record the limit cut through.
+        self.commits = []
+        for entry in entries:
+            parts = entry.strip(b"\n").split(b"\x1f", 2)
+            if len(parts) == 3:
+                subject, body = parts[1], parts[2]
+                if len(subject) > COMMIT_SUBJECT:  # Git joins a whole first paragraph into the subject.
+                    subject = without_cut_word(subject[:COMMIT_SUBJECT], subject, end=True)
+                if len(body) > COMMIT_BODY:
+                    head, tail = body[:COMMIT_BODY - COMMIT_TAIL], body[-COMMIT_TAIL:]
+                    body = without_cut_word(head, body, end=True) + b"\n" + without_cut_word(tail, body, end=False)
+                self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], subject, body)))
+        del entries
+        self.scan_capped = len(self.commits) > COMMIT_SCAN
+        del self.commits[COMMIT_SCAN:]
+        # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
+        # A merge lists only what its result changed against every parent: the paths a conflict resolution added or
+        # removed. Its branches' own changes come from their commits, which the walk visits anyway.
+        try:
+            listed, self.history_capped = self.stream("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames",
+                                                      "--diff-merges=dense-combined", "--name-only", "--format=",
+                                                      self.head)
+        except DeadlineError:
+            raise
+        except TriageError:
+            # The path scan only feeds evidence: past its limit or failing, path history is unknown; the run goes on.
+            listed, self.history_capped = b"", True
+        names = listed.split(b"\0")
+        del listed
+        if self.history_capped:
+            names.pop()
+        self.touched, self.touched_dirs = set(), set()
+        names.reverse()
+        while names:  # Each name's bytes are freed as soon as it is decoded.
+            name = names.pop().strip(b"\n").decode("utf-8", "replace")
+            if not name or name in self.touched:
+                continue
+            if len(self.touched) + len(self.touched_dirs) >= MAX_TOUCHED:
+                self.history_capped = True
+                break
+            self.touched.add(name)
+            parent = name.rpartition("/")[0]
+            while parent and parent not in self.touched_dirs:
+                self.touched_dirs.add(parent)
+                parent = parent.rpartition("/")[0]
+        del names
+        self.reverted = set()
+        self.revert_capped = False
+        merged, squashed = {}, {}
+        # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
+        for sha, subject, body in self.commits:
+            # Only git's own revert form: a body that opens with "This reverts commit <sha>", whatever the subject (an
+            # author may rewrite git's 'Revert "..."' one). A squashed revert of several commits opens with a
+            # '* Revert "..."' bullet instead; a trailer may follow.
+            if re.match(
+                    r'(?:\* Revert "[^\n]*"\n+)?This reverts commit [0-9a-f]{40}(?![0-9a-f])', body.lstrip("\n")):
+                # Every commit a squashed revert of several lists, each on a line of its own.
+                self.reverted.update(re.findall(r"(?m)^This reverts commit ([0-9a-f]{40})(?![0-9a-f])", body))
+            if project.provider == "github":
+                if found := re.match(r"Merge pull request #([1-9][0-9]{0,8}) from ", subject):
+                    merged[int(found.group(1))] = sha
+                elif found := re.search(r"\(#([1-9][0-9]{0,8})\)$", subject.strip()):
+                    squashed[int(found.group(1))] = sha
+                continue
+            for group, number in re.findall(r"^See merge request (\S+)!([1-9][0-9]{0,8})$", body, re.MULTILINE):
+                if group.casefold() == project.slug.casefold():
+                    merged[int(number)] = sha
+        self.merges = {**squashed, **merged}
+
+    def revert_merges(self):
+        """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
+        merges were reverted than the bound allows, revert_capped is set and commit evidence carries no flag."""
+        self.revert_capped = False
+        if not self.reverted:
+            return
+        try:
+            _, out = self.run("rev-list", "--no-walk", "--min-parents=2", "--ignore-missing", "--stdin",
+                              data="".join(sha + "\n" for sha in sorted(self.reverted)).encode())
+        except TriageError:
+            self.revert_capped = True
+            return
+        merges = sorted(out.decode().split())
+        self.revert_capped = len(merges) > MAX_REVERTED_MERGES
+        for sha in merges[:MAX_REVERTED_MERGES]:
+            try:
+                code, out = self.run("rev-list", f"--max-count={MAX_REVERT_FOLLOW + 1}", f"{sha}^2", f"^{sha}^1", "--",
+                                     ok=(0, 128))
+            except TriageError:
+                self.revert_capped = True
+                continue
+            brought = out.decode().split()
+            # A merge followed only in part, or not at all (a shallow boundary), leaves commit evidence unflagged.
+            if code or len(brought) > MAX_REVERT_FOLLOW:
+                self.revert_capped = True
+            self.reverted.update(brought[:MAX_REVERT_FOLLOW])
+
+    def configured_holds(self, name):
+        """Whether a configured default branch may name the checkout. Every ref that could show the commit off that
+        branch must contain it: origin/HEAD (symbolic or plain) and the branch's own remote and local refs. With none
+        of them, as in a managed checkout, nothing contradicts the configuration."""
+        for ref in ("refs/remotes/origin/HEAD", f"refs/remotes/origin/{name}", f"refs/heads/{name}"):
+            try:
+                if self.run("rev-parse", "--verify", "--quiet", "--end-of-options", ref + "^{commit}", ok=(0, 1, 128))[0]:
+                    continue  # No such ref.
+                if self.run("merge-base", "--is-ancestor", self.head, ref, ok=(0, 1, 128))[0]:
+                    return False
+            except CallTimeout:
+                return False  # Not known in time: the branch is unknown, the run goes on.
+        return True
+
+    def resolve(self, prefix):
+        def lookup():
+            code, out = self.run("rev-parse", "--verify", "--quiet", "--end-of-options", prefix + "^{commit}",
+                                 ok=(0, 1, 128))
+            sha = out.decode().strip()
+            # A ref named like the prefix resolves first; only the object the prefix names is the citation.
+            if code or not sha.startswith(prefix):
+                return ("unknown",)
+            if self.run("merge-base", "--is-ancestor", sha, self.head, ok=(0, 1))[0]:
+                return (sha, False, None)
+            return (sha, True, int(self.run("rev-list", "--count", f"{sha}..{self.head}")[1]))
+        return self.check(("commit", prefix), lookup)
+
+    def exists(self, paths):
+        """Whether each path is an entry of the default branch's tree. Trees only: no blob is read."""
+        names = [path.rstrip("/") for path in paths]
+        # -t lists the trees it walks through too, so a directory named beside a file inside it is still seen.
+        listed = self.run("ls-tree", "-t", "-z", "--name-only", self.head, "--", *names)[1]
+        found = set(listed.decode("utf-8", "replace").split("\0"))
+        return [name in found for name in names]
+
+    def in_history(self, path):
+        """Whether a commit of the scan touched the path; None when the scan cannot rule it out."""
+        path = path.rstrip("/")
+        if path in self.touched or path in self.touched_dirs:
+            return True
+        return None if self.scan_capped or self.history_capped or self.shallow else False
+
+    def has_identifier(self, name):
+        return self.check(("name", name), lambda: self.run(
+            "grep", "-q", "-I", "-F", "-w", "--no-textconv", "-e", name, self.head, "--", ok=(0, 1))[0] == 0)
+
+
+def without_cut_word(part, whole, *, end):
+    """A cut piece of whole without the word the cut went through, so a cut "#123" never reads as "#12". The piece is
+    whole's start (end=True: the cut is at its end) or its end. Linear: a byte search, never a backtracking match."""
+    if end:
+        if whole[len(part):len(part) + 1].isspace() or not part:
+            return part
+        return part[:max(part.rfind(space) for space in (b" ", b"\t", b"\n", b"\r", b"\f", b"\v")) + 1]
+    if whole[-len(part) - 1:-len(part)].isspace() or not part:
+        return part
+    found = re.search(rb"\s", part)
+    return part[found.start():] if found else b""
+
+
+def uncut(text):
+    """Forge text without the word the helper's 64 KiB bound may have cut through, so a cut "#123" never reads as
+    "#12". Text that only reaches the bound loses one word, which is harmless."""
+    text = text if isinstance(text, str) else ""
+    if len(text) * 4 < HELPER_TEXT - 4 or len(text.encode()) < HELPER_TEXT - 4:
+        return text
+    return text[:max(text.rfind(space) for space in (" ", "\t", "\n", "\r", "\f", "\v")) + 1]
+
+
+def references(project, text, limit=500):
+    """Same-project references in text, in order and without repeats, as (kind, number).
+
+    On GitLab the kind is issue (#N) or change (!N). GitHub numbers issues and pull requests in one sequence, so
+    every reference there is "any", resolved later against the listings."""
+    slug = re.escape(project.slug)
+    pattern = re.compile(
+        # A URL starts the token it stands in: the project's URL inside another URL's path or query names nothing.
+        rf"(?<![^\s(<\[\"])(?i:{re.escape(project.url)})/(?:-/)?(issues|pull|merge_requests)/{NUMBER}"
+        rf"|(?<![\w./=?-])(?i:{slug})([#!]){NUMBER}"
+        rf"|(?<![\w./#!&>=?-])([#!]){NUMBER}")
+    found, seen = [], set()
+    for match in pattern.finditer(text or ""):
+        if match.group(1):
+            kind, number = ("issue" if match.group(1).lower() == "issues" else "change"), match.group(2)
+        else:
+            sigil, number = (match.group(3), match.group(4)) if match.group(3) else (match.group(5), match.group(6))
+            kind = "issue" if sigil == "#" else "change"
+        if project.provider == "github":
+            if not match.group(1) and kind == "change":
+                continue  # "!N" means nothing on GitHub
+            kind = "any"
+        if (kind, int(number)) not in seen:
+            seen.add((kind, int(number)))
+            found.append((kind, int(number)))
+            if len(found) >= limit:
+                break
+    return found
+
+
+def span_intervals(text, escapes):
+    """Where the code spans of text are, as (start, end) pairs: a run of backticks pairs with the next run of the same
+    length. With escapes, a run's first backtick after an odd number of backslashes is literal, as outside a span.
+    Linear: each run's partner is found in one right-to-left pass, so no text can make the match backtrack."""
+    runs = []
+    for match in re.finditer(r"`+", text):
+        begin = match.start()
+        if escapes:
+            slash = begin
+            while slash > 0 and text[slash - 1] == "\\":  # Each backslash run precedes one backtick run: linear.
+                slash -= 1
+            begin += (begin - slash) % 2
+        if begin < match.end():
+            runs.append((begin, match.end()))
+    partner, last = [None] * len(runs), {}
+    for index in range(len(runs) - 1, -1, -1):
+        size = runs[index][1] - runs[index][0]
+        partner[index] = last.get(size)
+        last[size] = index
+    found, index = [], 0
+    while index < len(runs):
+        closing = partner[index]
+        if closing is None:
+            index += 1
+            continue
+        found.append((runs[index][0], runs[closing][1]))
+        index = closing + 1
+    return found
+
+
+def without_spans(text, extra=()):
+    """Text with each code span replaced by a NUL, read both with and without backslash escapes, and with any extra
+    (start, end) intervals masked too: a stray backtick can then only mask more, never unmask a span. A span may cross
+    line breaks within a paragraph; each one it held is kept after the NUL, so the text keeps its lines."""
+    intervals = sorted([*span_intervals(text, False), *span_intervals(text, True), *extra])
+    kept, position = [], 0
+    for begin, end in intervals:
+        if end <= position:
+            continue
+        begin = max(begin, position)
+        # Not a space: a keyword must not reach a reference across a span ("Fixes `KeyError` #5").
+        kept += [text[position:begin], "\x00", "\n" * text.count("\n", begin, end)]
+        position = end
+    kept.append(text[position:])
+    return "".join(kept)
+
+
+# A fence opens at any indent, after a list marker too ("- ```sh"): treating more as code only removes flags.
+FENCE = r"([ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)?)(?:(`{3,})(?![^`]*`)|(~{3,}))"
+PARAGRAPH_BREAK = re.compile(rf"[ \t]{{0,3}}>|{FENCE}|(?: {{4}}|\t)")
+
+
+def without_comments(text):
+    """Text with each HTML comment blanked, line breaks kept: a template's example there is never rendered. One left
+    open runs to the end. Linear: each comment is found with one search for its end."""
+    kept, position = [], 0
+    while (start := text.find("<!--", position)) != -1:
+        end = text.find("-->", start + 4)
+        end = len(text) if end == -1 else end + 3
+        kept += [text[position:start], "\n" * text.count("\n", start, end)]
+        position = end
+    kept.append(text[position:])
+    return "".join(kept)
+
+
+def without_code(text):
+    """Text with Markdown code blocks, code spans and block quotes blanked: an example or a quotation there is not a
+    directive. The one Markdown mask for every directive read from a description or message: closing and referring
+    keywords and revert lines alike. Line breaks are kept, so a keyword never reaches a reference on another line.
+    Where Markdown is ambiguous here, more is masked: that only ever removes flags."""
+    text = (text or "").replace("\r\n", "\n")
+    if "<!--" in text:
+        text = without_comments(text)
+    if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}|\t|[ \t]{0,3}>)", text):
+        return text
+    lines, closer, opened_at, paragraph, quoted = [], None, 0, [], False
+
+    def flush():
+        # A code span may cross line breaks, but not out of its paragraph. Each line's own spans are masked as well,
+        # so a stray backtick earlier in the paragraph cannot pair with a span's opener and unmask it.
+        if paragraph:
+            joined = "\n".join(line for line, _ in paragraph)
+            if "`" in joined:
+                extra, offset = [], 0
+                for line, _ in paragraph:
+                    extra += [(offset + a, offset + b) for a, b in span_intervals(line, False)]
+                    offset += len(line) + 1
+                joined = without_spans(joined, extra)
+            for (_, code), masked in zip(paragraph, joined.split("\n"), strict=True):
+                lines.append("" if code else masked)
+            paragraph.clear()
+
+    for line in text.split("\n"):
+        if closer is None and line.strip():
+            breaks = PARAGRAPH_BREAK.match(line)
+            if quoted and not breaks:
+                lines.append("")  # A lazy continuation of a block quote's paragraph is quoted too.
+                continue
+            if not breaks or (paragraph and re.match(r"(?: {4}|\t)", line) and not PARAGRAPH_BREAK.match(line.lstrip())):
+                # An indented line cannot interrupt a paragraph: its spans pair with the paragraph's. Its own text is
+                # still blanked, as an indented code block would be.
+                paragraph.append((line, bool(breaks)))
+                continue
+        flush()
+        if closer is None:
+            if re.match(r"[ \t]{0,3}>", line):
+                quoted = True
+                lines.append("")  # A block quote quotes someone: its keywords, code or not, are no directive.
+                continue
+            # CommonMark: a backtick fence's info string has no backtick, so "```x```" is a code span, not a fence.
+            # At any indent, as inside a list item: treating more as code only removes flags.
+            opener = re.match(FENCE, line)
+            if opener:
+                quoted = False
+                fence = opener.group(2) or opener.group(3)
+                # A closer indented four or more past the opener is the block's own text: the fence stays open.
+                closer = re.compile(rf"[ \t]*{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$")
+                opened_at = len(opener.group(1).expandtabs(4))
+                lines.append("")
+                continue
+            if line.strip() and re.match(r"(?: {4}|\t)", line):
+                lines.append("")  # An indented code block.
+                continue
+            quoted = False
+            lines.append("")  # A blank line, spaces alone included: it ends a paragraph and a block quote.
+            continue
+        indent = len(line[:len(line) - len(line.lstrip(" \t"))].expandtabs(4))
+        if closer.match(line) and indent <= opened_at + 3:
+            if indent < opened_at:
+                # Shallower than the opener, as when a fence in a list item is followed by one at the margin: it may
+                # end the item and open a fence of its own, so the block stays masked until that one closes.
+                run = line.strip()
+                closer, opened_at = re.compile(rf"[ \t]*{re.escape(run[0])}{{{len(run)},}}[ \t]*$"), indent
+            else:
+                closer = None
+        lines.append("")
+    flush()
+    return "\n".join(lines)
+
+
+def links(project, text):
+    """The issues one change or commit text refers to, each with its strongest relation: closes, refers or mentions.
+
+    GitHub closes only the reference right after each keyword; GitLab also closes a list ("Closes #1, #2 and #3").
+    Code blocks and spans are left out: a quoted "Closes #5" is an example, not a directive."""
+    out = {}
+    text = without_code(text)
+
+    def put(found, how):
+        for kind, number in found:
+            if kind in ("issue", "any") and RANK[how] > RANK.get(out.get(number), 0):
+                out[number] = how
+
+    put(references(project, text), "mentions")
+    listed = REF_LIST if project.provider == "gitlab" else f"({REF})"
+    # "issue #5" leaves "issue " in the matched list; references() finds the number either way.
+    for words, how in ((REFERRING, "refers"), (CLOSING[project.provider], "closes")):
+        for match in re.finditer(rf"(?i)\b(?:{words})\b(?::[ \t]*|[ \t]+){listed}", text or ""):
+            put(references(project, match.group(1)), how)
+    return out
+
+
+def is_revert(title, body):
+    """Whether a change or commit undoes another, as Git's and the forges' revert texts say."""
+    # A revert pull request merged with a merge commit carries its 'Revert "..."' title as the body's first line.
+    # A revert text quoted as code or in a block quote is an example: the change is no revert. The text opens the body
+    # of a revert; one further down, as in a squash of a branch that reverted a commit of its own, is not the change's.
+    body = without_code(body)
+    return bool(re.match(r'Revert "', title or "") or re.match(r'\s*Revert "', body)
+                or re.match(r"\s*This reverts (?:commit|merge request)", body))
+
+
+def tokens(title):
+    return frozenset(word for word in re.findall(r"[a-z0-9]+", (title or "").lower())
+                     if len(word) >= 3 and word not in STOP)
+
+
+class Context:
+    """The listings, their indexes, local Git and the read budget shared by every issue in one run."""
+
+    def __init__(self, project, forge, deadline=None):
+        self.project, self.forge, self.deadline = project, forge, deadline
+        self.reads = 0
+        self.short = False  # Whether a read was ever refused for the budget.
+        self.read_failed = False  # Whether a batch of issue reads failed or timed out.
+        self.stalled = False  # Whether a batch of issue reads timed out: later reads would likely wait as long.
+        self.known = {}
+        self.notes = []
+        self.git = Git(project.checkout, deadline)
+        issues = forge.issues_updated()
+        changes = forge.changes_updated()
+        for name, listing in (("issue", issues), ("change", changes)):
+            if listing.get("incomplete"):
+                reason = listing.get("limitReason") or "incomplete"
+                self.notes.append(f"{name} listing stopped early ({clean(reason, 40)})")
+        for row in [*changes.get("records", []), *issues.get("records", [])]:
+            row["title"], row["body"] = uncut(row.get("title")), uncut(row.get("body"))
+        self.changes = {row["number"]: row for row in changes.get("records", [])}
+        self.changes_complete = not changes.get("incomplete")
+        # GitHub numbers issues and pull requests in one sequence: a number the change listing holds is never an issue.
+        self.issues = {row["number"]: row for row in issues.get("records", [])
+                       if not (project.provider == "github" and row["number"] in self.changes)}
+        self.git.load(project)
+        if self.git.branch is None and project.default_branch and self.git.configured_holds(project.default_branch):
+            # The checkout cannot tell (a managed checkout is detached with no origin/HEAD): the configured one, unless
+            # a ref shows the checked-out commit is off it. An Assay default-branch read is to be preferred once it
+            # exists, with this setting kept as an override.
+            self.git.branch, self.git.branch_source = project.default_branch, "configuration"
+        if self.git.branch is None:
+            # Not guessed: with the default branch unknown, nothing can show a change reached it.
+            self.notes.append("the default branch is unknown: no delivered flag is raised")
+        if self.git.log_capped:
+            self.notes.append("the commit scan stopped at its byte limit: no delivered flag is raised")
+        if self.git.shallow:
+            self.notes.append("local history is shallow: commit facts may be missing")
+        if self.git.scan_capped:
+            self.notes.append(f"scanned the latest {COMMIT_SCAN} commits of the default branch")
+        # Indexed once per run, so each issue costs a lookup, not a scan of every change and commit.
+        self.change_links, self.commit_links = {}, {}
+        reverts = (rf"(?im)^Reverts[ \t]+(?:{re.escape(project.slug)})?#([1-9][0-9]{{0,8}})(?![0-9])" if project.provider == "github"
+                   # GitLab's own revert text, on a line of its own: prose that mentions a revert reverts nothing.
+                   else r"(?im)^[ \t]*This[ \t]+reverts[ \t]+merge[ \t]+request[ \t]+!([1-9][0-9]{0,8})(?![0-9])")
+        # The same revert of a change, made as a commit (GitLab's Revert button, or a squashed revert pull request):
+        # only a 'Revert "..."' subject whose message opens with it.
+        opening = (rf"(?i)Reverts[ \t]+(?:{re.escape(project.slug)})?#([1-9][0-9]{{0,8}})(?![0-9])" if project.provider == "github"
+                   else r"(?i)This reverts merge request !([1-9][0-9]{0,8})(?![0-9])")
+        self.reverted_changes = set()
+        for index, change in enumerate(self.changes.values()):
+            if index % 500 == 0:
+                remaining(deadline, 1)
+            if state_of(change) == "merged":
+                # A revert line quoted as code or in a block quote is an example, not a revert.
+                undone = re.findall(reverts, without_code(change.get("body") or ""))
+                if self.on_default(change):
+                    # Only a revert that reached the default branch clears a fix there.
+                    self.reverted_changes.update(int(n) for n in undone)
+                if undone or is_revert(change.get("title"), change.get("body")):
+                    continue  # A revert quotes the title it undoes: its keywords deliver nothing.
+                # A blank line between: the title is a paragraph of its own, as on the forge.
+                for number, how in links(project, f"{change.get('title', '')}\n\n{change.get('body', '')}").items():
+                    self.change_links.setdefault(number, []).append((change, how))
+        for _, subject, body in self.git.commits:
+            # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
+            if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
+                self.reverted_changes.add(int(undone.group(1)))
+        self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
+        self.git.revert_merges()
+        if self.git.revert_capped:
+            self.notes.append("some reverted merges were not followed: no delivered flag is raised")
+        for index, (sha, subject, body) in enumerate(self.git.commits):
+            if index % 50 == 0:
+                remaining(deadline, 1)
+            if is_revert(subject, body):
+                continue
+            for number, how in links(project, f"{subject}\n\n{body}").items():
+                self.commit_links.setdefault(number, []).append((sha, subject, how))
+        self.titles = [("issue", n, row, tokens(row.get("title"))) for n, row in self.issues.items()]
+        self.titles += [("change", n, row, tokens(row.get("title"))) for n, row in self.changes.items()]
+        # Each title under each of its words, so an issue is scored only against titles that share a word with it.
+        self.by_token = {}
+        for index, (_, _, _, words) in enumerate(self.titles):
+            for word in words:
+                self.by_token.setdefault(word, []).append(index)
+
+    def read(self, numbers):
+        """Read issues not yet read, within the budget. Returns how many were left unread."""
+        wanted = [n for n in dict.fromkeys(numbers) if n not in self.known]
+        allowed = wanted[:max(0, MAX_ISSUE_READS - self.reads)]
+        self.short = self.short or len(allowed) < len(wanted)
+        for start in range(0, len(allowed), READ_BATCH):
+            batch = allowed[start:start + READ_BATCH]
+            self.reads += len(batch)
+            if self.stalled:
+                # One read past its time limit is enough: the run's budget is kept for the rest, and the note is the
+                # same as for the read that timed out.
+                answer = {}
+            else:
+                try:
+                    answer = self.forge.issues(batch)
+                except (CallTimeout, source.ReviewError) as exc:
+                    # Recorded as unreadable, so the batch is neither charged twice nor retried, and the run says a
+                    # read failed: a timeout is never an empty answer. The note names no issue, so none is told apart.
+                    answer, self.read_failed = {}, True
+                    self.stalled = isinstance(exc, CallTimeout)
+            for row in answer.get("items", []):
+                if row.get("number") in batch:
+                    row["title"], row["body"] = uncut(row.get("title")), uncut(row.get("body"))
+                    self.known[row["number"]] = row
+            for row in answer.get("refused", []):
+                # Not found or gone (a confidential issue the token cannot see is not found too), a record the forge
+                # answers but the library cannot match to an issue, a pull request or a bad number are answers, the
+                # same on every run. Anything else, a rate limit or a server error included, is a failed read.
+                if not re.search(r"\(HTTP 40[49]\)|\(HTTP 410\)|mismatched or incomplete|names a pull request|"
+                                 r"must be positive", str(row.get("reason", ""))):
+                    self.read_failed = True
+            for n in batch:
+                self.known.setdefault(n, None)
+        return len(wanted) - len(allowed)
+
+    def on_default(self, change):
+        """Whether a merged change reached the default branch: its target is the branch, or Git shows its merge."""
+        return change["number"] in self.git.merges or (
+            self.git.branch is not None and str(change.get("base") or "") == self.git.branch)
+
+    def branch(self):
+        """The default branch's name for a report: bounded and safe for a terminal line."""
+        return None if self.git.branch is None else clean(self.git.branch, 200)
+
+    def run_notes(self):
+        """Notes for the run as a whole, about the budget and failed reads alone, so none tells about one issue."""
+        notes = []
+        if self.project.provider == "gitlab" and self.short:
+            notes.append("the issue read budget is spent: some references and closest titles are not shown")
+        if self.read_failed:
+            notes.append("some issue reads failed or timed out: what they would show is missing")
+        return notes
+
+    def visible(self, number):
+        """Whether an issue may be shown: on GitLab only once read and found not confidential."""
+        if self.project.provider != "gitlab":
+            return True
+        row = self.known.get(number)
+        return bool(row) and not row.get("confidential")
+
+    def change_ref(self, number):
+        return ("!" if self.project.provider == "gitlab" else "#") + str(number)
+
+
+def mentions(ctx, target, notes):
+    found = []
+    for kind, number in references(ctx.project, f"{target.get('title', '')}\n{target.get('body', '')}",
+                                   limit=MAX_MENTIONS + 2):
+        if kind == "any":
+            # A number neither listing holds may be a change a truncated listing left out.
+            kind = ("change" if number in ctx.changes else
+                    "issue" if number in ctx.issues or ctx.changes_complete else "unknown")
+        if (kind, number) not in found and not (kind in ("issue", "unknown") and number == target["number"]):
+            found.append((kind, number))
+    if len(found) > MAX_MENTIONS:
+        notes.append(f"only the first {MAX_MENTIONS} references were checked")
+        found = found[:MAX_MENTIONS]
+    if ctx.project.provider == "gitlab":
+        ctx.read([n for kind, n in found if kind == "issue"])
+    rows = []
+    for kind, number in found:
+        if kind == "change":
+            row = ctx.changes.get(number)
+            state = state_of(row) if row else "not listed"
+            entry = {"kind": "change", "number": number, "state": state}
+            if state == "merged":
+                entry["merge_commit"] = ctx.git.merges.get(number)
+            rows.append(entry)
+        elif kind == "unknown":
+            rows.append({"kind": "unknown", "number": number, "state": "not listed"})
+        elif ctx.project.provider == "gitlab":
+            # Confidential, unreadable or left unread for the budget: all read the same, so none is told apart.
+            rows.append({"kind": "issue", "number": number,
+                         "state": state_of(ctx.known[number]) if ctx.visible(number) else "not shown"})
+        else:
+            row = ctx.issues.get(number)
+            rows.append({"kind": "issue", "number": number, "state": state_of(row) if row else "not listed"})
+    return sorted(rows, key=lambda row: (row["number"], row["kind"]))
+
+
+def linked_changes(ctx, number):
+    rows = []
+    for change, how in ctx.change_links.get(number, []):
+        merge = ctx.git.merges.get(change["number"])
+        rows.append({"number": change["number"], "title": clean(change.get("title")), "relation": how,
+                     "base": clean(change.get("base"), 200), "merged_at": change.get("mergedAt"),
+                     "merge_commit": merge,
+                     "reverted": change["number"] in ctx.reverted_changes or merge in ctx.git.reverted})
+    return sorted(rows, key=lambda row: row["number"])
+
+
+def cited_commits(ctx, body, notes):
+    own = re.compile(rf"(?i:{re.escape(ctx.project.url)})/(?:-/)?commits?/([0-9a-f]{{7,40}})(?![\w-])")
+    found = FULL_SHA.findall(body or "") + own.findall(body or "")
+    for listed, single in SHORT_SHA.findall(body or ""):
+        found += re.findall(r"[0-9a-f]{7,40}", listed) if listed else [single]
+    cited = [sha for sha in dict.fromkeys(found) if len(sha) == 40 or re.search(r"[a-f]", sha)]
+    if len(cited) > MAX_CITED:
+        notes.append(f"only the first {MAX_CITED} cited commits were checked")
+        cited = cited[:MAX_CITED]
+    rows = []
+    for sha in cited:
+        found = ctx.git.resolve(sha)
+        if found is None:
+            notes.append("some cited commits were not checked: Git check budget spent or a check timed out")
+            continue
+        resolved, on_default, behind = (None, False, None) if found == ("unknown",) else found
+        rows.append({"commit": sha, "resolved": resolved, "on_default_branch": on_default, "behind": behind})
+    return rows
+
+
+def named(body, notes, with_identifiers=True):
+    paths, identifiers = [], []
+    spans = (re.sub(r"(?::[0-9]+(?:-[0-9]+)?|#L[0-9]+(?:-L?[0-9]+)?)$", "", match.strip().removeprefix("./"))
+             for match in SPAN.findall(body or ""))
+    for span in dict.fromkeys(spans):
+        if not span or "://" in span or span.startswith(("-", "/")) or ".." in span.split("/"):
+            continue
+        if PATH.fullmatch(span) and ("/" in span or span in ("Dockerfile", "Makefile")):
+            paths.append(span)
+        elif FILE_SUFFIX.search(span):
+            continue  # A bare file name may live in any directory: it is not checked at the root.
+        elif (with_identifiers and IDENTIFIER.fullmatch(span) and len(span) >= 3
+              and not re.fullmatch(r"[0-9a-f]{7,40}", span)):
+            identifiers.append(span)
+    if len(paths) + len(identifiers) > MAX_NAMES:
+        notes.append(f"only the first {MAX_NAMES} named paths and identifiers were checked")
+        paths = paths[:MAX_NAMES]
+        identifiers = identifiers[:MAX_NAMES - len(paths)]
+    return paths, identifiers
+
+
+def check_names(ctx, body, notes, with_identifiers=True):
+    paths, identifiers = named(body, notes, with_identifiers)
+    path_rows = []
+    # One budgeted check, like a cited commit or an identifier: a sweep names paths in issue after issue.
+    existing = ctx.git.check(("paths", tuple(paths)), lambda: ctx.git.exists(paths)) if paths else []
+    if existing is None:
+        notes.append("the named paths were not checked: Git check budget spent or Git did not answer")
+        paths, existing = [], []
+    if paths:
+        for path, exists in zip(paths, existing):
+            path_rows.append({"path": path.rstrip("/") or path, "exists": exists,
+                              "in_history": True if exists else ctx.git.in_history(path)})
+    identifier_rows = [{"name": name, "exists": ctx.git.has_identifier(name)} for name in identifiers]
+    if any(row["in_history"] is None for row in path_rows):
+        notes.append("the history of some missing paths is beyond the scanned commits")
+    if any(row["exists"] is None for row in identifier_rows):
+        notes.append("some identifiers were not checked: Git check budget spent or a check timed out")
+    return path_rows, identifier_rows
+
+
+def candidates(ctx, target, notes):
+    own = tokens(target.get("title"))
+    if not own:
+        return []
+    scored = []
+    sharing = set()
+    for word in own:
+        sharing.update(ctx.by_token.get(word, ()))
+    for kind, number, row, theirs in (ctx.titles[index] for index in sharing):
+        if kind == "issue" and number == target["number"]:
+            continue
+        overlap = len(own & theirs)
+        if overlap:
+            scored.append((-overlap / len(own | theirs), kind, number, row))
+    scored.sort(key=lambda item: item[:3])
+    # Only the leading scores are compared character by character, to order titles that share as many words.
+    lead = scored[:CANDIDATES * 4]
+    title = (target.get("title") or "").lower()
+    lead.sort(key=lambda item: (item[0], -difflib.SequenceMatcher(None, title, (item[3].get("title") or "").lower())
+                                .ratio(), item[1], item[2]))
+    ranked = lead + scored[CANDIDATES * 4:]
+    picked = []
+    for start in range(0, len(ranked), CANDIDATES):
+        if len(picked) == CANDIDATES:
+            break
+        chunk = ranked[start:start + CANDIDATES]
+        if ctx.project.provider == "gitlab":
+            # An issue that is not shown is left out silently, whatever the reason, so none is told apart.
+            ctx.read([number for _, kind, number, _ in chunk if kind == "issue"])
+        for score, kind, number, row in chunk:
+            if len(picked) == CANDIDATES:
+                break
+            if kind == "issue" and not ctx.visible(number):
+                continue
+            shown = (ctx.known.get(number) or row) if kind == "issue" else row
+            picked.append({"kind": kind, "number": number, "state": state_of(shown), "title": clean(shown.get("title")),
+                           "score": round(-score, 3)})
+    return picked
+
+
+def facts(ctx, target, with_identifiers=True):
+    """Everything review-triage reports about one issue it may show. A sweep leaves identifiers out: each one is a
+    search of the whole tree, and no flag depends on them."""
+    notes = []
+    number, body = target["number"], target.get("body") or ""
+    linked = linked_changes(ctx, number)
+    named_by = ctx.commit_links.get(number, [])
+    commits = [{"sha": sha, "subject": clean(subject), "relation": how, "reverted": sha in ctx.git.reverted}
+               for sha, subject, how in named_by]
+    # The forge reads first: Git searches of a large tree can spend the run's budget, and a read past it ends the run.
+    shown = mentions(ctx, target, notes)
+    similar = candidates(ctx, target, notes)
+    cited = cited_commits(ctx, body, notes)
+    paths, identifiers = check_names(ctx, body, notes, with_identifiers)
+    delivered = []
+    for row in linked if not ctx.git.revert_capped else []:
+        if row["relation"] == "closes" and not row["reverted"] and (
+                row["merge_commit"] is not None or ctx.on_default(ctx.changes[row["number"]])):
+            delivered.append(f"change {ctx.change_ref(row['number'])} (merged into {row['base'] or 'its base'}) closes it")
+    if not ctx.git.revert_capped:
+        # Unfollowed reverted merges may have undone any fix: the evidence is listed, but nothing is flagged.
+        delivered += [f"commit {row['sha'][:12]} on the default branch closes it" for row in commits
+                      if row["relation"] == "closes" and not row["reverted"]]
+    if ctx.git.branch is None or ctx.git.log_capped:
+        delivered = []  # The run's notes say why.
+    if any(row["relation"] == "closes" and row["reverted"] for row in commits + linked):
+        # A closing commit or change that was reverted may be the very fix listed elsewhere (a rebase merge leaves no
+        # merge commit to tie them): with a reverted fix in the evidence, nothing is flagged.
+        delivered = []
+    # This cut raises no stale flag: removed paths, cited commits off the default branch and how far behind they are
+    # are evidence only, since a rename, a rebase merge or an issue that asked for the removal all look the same.
+    return {
+        "number": number, "title": clean(target.get("title")), "state": state_of(target),
+        "delivered": bool(delivered), "evidence": {"delivered": delivered},
+        "linked_changes": linked, "commits": commits[:MAX_COMMITS], "commits_total": len(commits),
+        "mentions": shown,
+        "cited_commits": cited, "paths": paths, "identifiers": identifiers,
+        "candidates": similar, "incomplete": list(dict.fromkeys(notes)),
+    }
+
+
+def report_issue(project, number, forge, deadline=None):
+    ctx = Context(project, forge, deadline)
+    ctx.read([number])
+    target = ctx.known.get(number)
+    if target is None and project.provider == "github":
+        target = ctx.issues.get(number)  # GitHub has no confidential issues: a failed read falls back to the listing
+    # One answer for a confidential issue, a pull request, a number that is not an issue and a read that failed: only
+    # an existing issue's read can be slow enough to fail, so a separate answer for that would hint at a hidden one.
+    if (target is None or (project.provider == "gitlab" and target.get("confidential"))
+            or (project.provider == "github" and number in ctx.changes)):
+        raise TriageError(f"#{number} cannot be reported as an issue of {project.slug}: it is not one, "
+                          "or it could not be read")
+    report = facts(ctx, target)
+    report["incomplete"] = ctx.notes + report["incomplete"] + ctx.run_notes()
+    report["head"], report["branch"], report["branch_source"] = ctx.git.head, ctx.branch(), ctx.git.branch_source
+    return report
+
+
+def sweep(project, forge, deadline=None):
+    ctx = Context(project, forge, deadline)
+    open_numbers = sorted(n for n, row in ctx.issues.items() if state_of(row) == "open")
+    unread = skipped = failed = 0
+    notes = list(ctx.notes)
+    if project.provider == "gitlab":
+        # The listing carries no confidential flag, so an open issue is read before it is shown or counted.
+        try:
+            unread = ctx.read(open_numbers)
+        except DeadlineError:
+            unread = sum(n not in ctx.known for n in open_numbers)
+            notes.append("the run's time budget was spent reading issues")
+        except (TriageError, source.ReviewError) as exc:
+            unread = sum(n not in ctx.known for n in open_numbers)
+            notes.append(f"reading open issues stopped: {clean(exc, 200)}")
+        targets = []
+        for n in open_numbers:
+            if n not in ctx.known:
+                continue
+            row = ctx.known[n]
+            if row is None:
+                failed += 1
+            elif row.get("confidential"):
+                skipped += 1
+            elif state_of(row) == "open":
+                targets.append(row)
+        if unread:
+            notes.append(f"{unread} listed open issues were not checked; they are not counted and may include "
+                         "confidential issues")
+        if failed:
+            notes.append(f"{failed} listed open issues could not be read; they are not counted")
+    else:
+        targets = [ctx.issues[n] for n in open_numbers]
+    rows = []
+    for index, target in enumerate(targets):
+        try:
+            remaining(deadline, 1)
+            rows.append(facts(ctx, target, with_identifiers=False))
+        except DeadlineError as exc:
+            notes.append(f"{len(targets) - index} open issues were not reported: {exc}")
+            break
+        except (TriageError, source.ReviewError) as exc:
+            # One issue's failure, such as a call past its own time limit, leaves the others to report.
+            notes.append(f"#{target['number']} could not be reported: {clean(exc, 200)}")
+    notes += ctx.run_notes()
+    complete = not notes and not any(row["incomplete"] for row in rows)
+    return {"project": project.slug, "head": ctx.git.head, "branch": ctx.branch(),
+            "branch_source": ctx.git.branch_source,
+            "open_issues": len(targets),
+            "reported": len(rows), "skipped_confidential": skipped, "unread": unread + failed, "complete": complete,
+            "incomplete": notes, "issues": rows}
+
+
+def flags(row):
+    return "delivered?" if row["delivered"] else "-"
+
+
+def render_issue(report, provider):
+    ref = "!" if provider == "gitlab" else "#"
+
+    def checked(value, yes, no):
+        return "not checked" if value is None else yes if value else no
+
+    lines = [f"Issue #{report['number']} {report['title']} ({report['state']}) at {report['head'][:12]}"
+             f" ({report['branch'] or 'branch unknown'})",
+             f"flags: {flags(report)}"]
+    lines += [f"  delivered? {line}" for line in report["evidence"]["delivered"]]
+    sections = (
+        ("linked merged changes", [f"{ref}{row['number']} {row['relation']}, into {row['base'] or '?'}, merge commit "
+                                   f"{(row['merge_commit'] or 'not found in local Git')[:12]}"
+                                   + (", reverted" if row["reverted"] else "")
+                                   for row in report["linked_changes"]]),
+        ("commits naming it", [f"{row['sha'][:12]} {row['relation']}{' (reverted)' if row['reverted'] else ''}: "
+                               f"{row['subject']}" for row in report["commits"]]
+         + ([f"and {report['commits_total'] - len(report['commits'])} older"]
+            if report["commits_total"] > len(report["commits"]) else [])),
+        ("references", [f"{ref if row['kind'] == 'change' else '#'}{row['number']} {row['state']}"
+                        + (f", merge commit {(row['merge_commit'] or 'not found in local Git')[:12]}"
+                           if "merge_commit" in row else "") for row in report["mentions"]]),
+        ("cited commits", [f"{row['commit'][:12]} " + ("not in local Git" if row["resolved"] is None else
+                           f"{row['behind']} commits behind" if row["on_default_branch"] else "not on the default branch")
+                           for row in report["cited_commits"]]),
+        ("paths", [f"{row['path']} " + ("exists" if row["exists"] else
+                                        "removed since" if row["in_history"] else
+                                        "never touched by the scanned commits" if row["in_history"] is False else
+                                        "history unknown")
+                   for row in report["paths"]]),
+        ("identifiers", [f"{row['name']} " + checked(row["exists"], "found", "not found")
+                         for row in report["identifiers"]]),
+        ("closest titles", [f"{ref if row['kind'] == 'change' else '#'}{row['number']} ({row['state']}, {row['score']})"
+                            f" {row['title']}" for row in report["candidates"]]),
+        ("incomplete", report["incomplete"]),
+    )
+    for title, rows in sections:
+        lines.append(f"{title}: " + ("none" if not rows else ""))
+        lines += [f"  {line}" for line in rows]
+    return "\n".join(lines)
+
+
+def render_sweep(report):
+    lines = [f"{report['project']} at {report['head'][:12]}: {report['open_issues']} open issues, "
+             f"{report['reported']} reported, {report['skipped_confidential']} confidential skipped, "
+             f"{report['unread']} not read"]
+    lines += [f"incomplete: {note}" for note in report["incomplete"]]
+    for row in report["issues"]:
+        evidence = "; ".join(row["evidence"]["delivered"])
+        lines.append(f"#{row['number']} {flags(row)} {row['title']}" + (f" -- {evidence}" if evidence else "")
+                     + (" [incomplete]" if row["incomplete"] else ""))
+    return "\n".join(lines)
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(prog="review-triage", description=__doc__.splitlines()[0])
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--issue", metavar="[HOST/]OWNER/REPO#N", help="Report on one issue of a configured project")
+    mode.add_argument("--sweep", metavar="[HOST/]OWNER/REPO", help="Report on every open issue of a configured project")
+    parser.add_argument("--json", action="store_true", help="Print the report as JSON")
+    args = parser.parse_args(argv)
+    state = state_dir().resolve()
+    try:
+        # Forge settings and credentials only: no provider key is loaded.
+        apply_saved_setup(state, sync_only=True)
+        # Without saved projects load_config would prompt or migrate a legacy file; this command only reads.
+        if "REVIEW_PROJECTS" not in os.environ and not (state / "projects.json").exists():
+            raise ValueError("No configured projects: run cursor-review-setup or set REVIEW_PROJECTS")
+        projects = load_config(state)
+    except (OSError, ValueError) as exc:
+        print(f"review-triage: {clean(exc, 400)}", file=sys.stderr)
+        return 1
+    address, _, number = args.issue.rpartition("#") if args.issue else (args.sweep, "", "")
+    # OWNER/REPO, or HOST[/PATH]/OWNER/REPO to choose among projects of that name on different forge hosts.
+    matches = [p for p in projects.values()
+               if address.casefold() in (p.slug.casefold(), p.url.removeprefix("https://").casefold())]
+    if len(matches) > 1:
+        print(f"review-triage: {clean(address, 200)} names more than one configured project; "
+              "add its host, as in github.com/OWNER/REPO", file=sys.stderr)
+        return 2
+    project = matches[0] if matches else None
+    if project is None or (args.issue and not re.fullmatch(r"[1-9][0-9]{0,8}", number)):
+        print("review-triage: use a [HOST/]OWNER/REPO[#N] address from the configured review projects", file=sys.stderr)
+        return 2
+    deadline = time.monotonic() + RUN_SECONDS
+    try:
+        with forge_credentials({project.key: project}):
+            forge = Forge(project, deadline=deadline)
+            if args.issue:
+                report = report_issue(project, int(number), forge, deadline)
+                text = render_issue(report, project.provider)
+            else:
+                report = sweep(project, forge, deadline)
+                text = render_sweep(report)
+    except (TriageError, source.ReviewError, OSError, ValueError, KeyError, subprocess.SubprocessError) as exc:
+        print(f"review-triage: {clean(exc, 400)}", file=sys.stderr)
+        return 1
+    print(json.dumps(report, ensure_ascii=True) if args.json else text)
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

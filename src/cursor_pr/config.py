@@ -116,6 +116,10 @@ class Project:
     default_tier: str = "regular"
     security_review: bool = False
     walkthrough: str = "off"
+    # The forge's default branch, for when the checkout cannot tell (a managed checkout is detached with no
+    # origin/HEAD). Empty means not configured. A default-branch read from Assay is requested; once it lands, triage
+    # prefers it and keeps this field as an override.
+    default_branch: str = ""
 
     @property
     def key(self):
@@ -154,6 +158,16 @@ def project_base(row):
     url = https_url(row["url"])
     base = row.get("gitlab_base") or os.getenv("REVIEW_GITLAB_BASE_URL") or os.getenv("GITLAB_API_BASE")
     return gitlab_base(base or ("https://" + urlsplit(url).netloc))
+
+
+def safe_branch(name):
+    """A branch name Git accepts and no command can read as an option or a revision expression: ASCII letters,
+    digits, ".", "_", "-" and "/" separators, at most 200 characters. Not HEAD and not a full ref name: the name as
+    the forge reports it."""
+    return (isinstance(name, str)
+            and re.fullmatch(r"(?!.*\.\.)(?!.*//)(?!.*/[.-])(?!.*\.lock(?:/|$))(?!.*[/.]$)(?!HEAD$)(?!refs/)"
+                             r"[A-Za-z0-9_][A-Za-z0-9._/-]{0,199}",
+                             name) is not None)
 
 
 def project_from(row):
@@ -207,10 +221,13 @@ def project_from(row):
     walkthrough = row.get("walkthrough", "off")
     if not isinstance(walkthrough, str) or walkthrough not in WALKTHROUGH_MODES:
         raise ValueError("walkthrough must be off, auto or always")
+    default_branch = row.get("default_branch", "")
+    if "default_branch" in row and not safe_branch(default_branch):
+        raise ValueError("default_branch must be a plain branch name, such as main")
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
                    monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
                    requester_policy=policy, default_tier=default_tier, security_review=security,
-                   walkthrough=walkthrough)
+                   walkthrough=walkthrough, default_branch=default_branch)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -307,7 +324,7 @@ def load_config(state):
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
                          "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
-                         "default_tier", "auto_review", "security_review", "walkthrough")
+                         "default_tier", "auto_review", "security_review", "walkthrough", "default_branch")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)

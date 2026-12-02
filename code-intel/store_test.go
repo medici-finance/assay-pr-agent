@@ -32,12 +32,13 @@ func TestToolsetIDFollowsVersions(t *testing.T) {
 func TestLoadRepos(t *testing.T) {
 	dir := t.TempDir()
 	p := filepath.Join(dir, "repos.json")
-	os.WriteFile(p, []byte(`{"repos":[{"name":"github.com/o/r","checkout":"/repos/r/current"}]}`), 0o640)
+	os.WriteFile(p, []byte(`{"repos":[{"name":"github.com/o/r","remote":"https://github.com/o/r.git"}]}`), 0o640)
 	repos, err := LoadRepos(p)
-	if err != nil || repos["github.com/o/r"].Checkout != "/repos/r/current" {
+	if err != nil || repos["github.com/o/r"].Remote != "https://github.com/o/r.git" {
 		t.Fatalf("%v %v", repos, err)
 	}
-	for _, bad := range []string{`{"repos":[{"name":"a","checkout":"relative"}]}`, `{"repos":[{"name":"","checkout":"/x"}]}`,
+	for _, bad := range []string{`{"repos":[{"name":"a","checkout":"relative"}]}`, `{"repos":[{"name":"a","checkout":"/repos/r/current"}]}`,
+		`{"repos":[{"name":"a","remote":"https://h/o/r"},{"name":"a","remote":"https://h/o/s"}]}`, `{"repos":[{"name":"","checkout":"/x"}]}`,
 		`{"repos":[{"name":"a","checkout":"/x"},{"name":"a","checkout":"/y"}]}`, `{"repos":[{"name":"` + strings.Repeat("a", 300) + `","checkout":"/x"}]}`} {
 		os.WriteFile(p, []byte(bad), 0o640)
 		if _, err := LoadRepos(p); err == nil {

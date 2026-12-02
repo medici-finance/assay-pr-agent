@@ -5,6 +5,8 @@
 //	code-intel serve    the HTTP API (authenticated through Kubernetes TokenReview and
 //	                    SubjectAccessReview); it reads indexes and queues index requests
 //	code-intel worker   the indexing worker: snapshots a commit and runs the indexers
+//	code-intel fetch    the fetch service, in its own pod: keeps code-intel's own clones and
+//	                    streams the worker a snapshot of the commit it asks for
 //	code-intel index    one local index run, for the comparison script (no HTTP, no auth)
 //	code-intel query    local queries from JSON lines on stdin, for the comparison script
 package main
@@ -17,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -140,7 +143,7 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: code-intel serve|worker|index|query")
+		fmt.Fprintln(os.Stderr, "usage: code-intel serve|worker|fetch|index|query")
 		os.Exit(2)
 	}
 	var err error
@@ -149,6 +152,8 @@ func main() {
 		err = serve()
 	case "worker":
 		err = worker()
+	case "fetch":
+		err = fetcher()
 	case "index":
 		err = indexLocal(os.Args[2:])
 	case "query":
@@ -237,11 +242,74 @@ func worker() error {
 	if err != nil {
 		return err
 	}
+	fetchTimeout, err := envSeconds("CODE_INTEL_FETCH_TIMEOUT_SECONDS", 600)
+	if err != nil {
+		return err
+	}
+	fetchURL, err := fetchServiceURL()
+	if err != nil {
+		return err
+	}
+	// Waiting covers a fetch of the same repository already running, then this one, then
+	// streaming the snapshot (each bounded by the fetch timeout in the fetch service), plus the
+	// checks after each fetch and listing the tree.
+	client := &SnapshotClient{URL: fetchURL, AuthFile: env("CODE_INTEL_FETCH_AUTH", defaultFetchAuth),
+		Wait: 3*fetchTimeout + 2*time.Minute}
+	w.remote = client.Snapshot
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	log.Printf("worker started (toolset %s)", store.toolset.ID())
 	w.Loop(ctx, 2*time.Second)
 	return nil
+}
+
+// defaultFetchAuth is the shared secret the worker and the fetch service hold, and the api
+// container does not.
+const defaultFetchAuth = "/etc/code-intel-fetch-auth/secret"
+
+// fetchServiceURL is CODE_INTEL_FETCH_URL, or else the code-intel-fetch Service's address from
+// the variables Kubernetes sets for it: the worker's pod has no DNS, so it cannot look the
+// name up.
+func fetchServiceURL() (string, error) {
+	if u := os.Getenv("CODE_INTEL_FETCH_URL"); u != "" {
+		return u, nil
+	}
+	host, port := os.Getenv("CODE_INTEL_FETCH_SERVICE_HOST"), os.Getenv("CODE_INTEL_FETCH_SERVICE_PORT")
+	if host == "" || port == "" {
+		return "", errors.New("no address for the fetch service: the code-intel-fetch Service did not exist when this pod " +
+			"started, or service links are off. Apply k8s/code-intel, then restart the code-intel Deployment")
+	}
+	return "http://" + net.JoinHostPort(host, port), nil
+}
+
+// fetcher is `code-intel fetch`, the fetch service in its own pod: it alone writes the clones,
+// reads the forge credentials and reaches the forge.
+func fetcher() error {
+	repos, err := LoadRepos(env("CODE_INTEL_REPOS", "/etc/code-intel/repos.json"))
+	if err != nil {
+		return err
+	}
+	timeout, err := envSeconds("CODE_INTEL_FETCH_TIMEOUT_SECONDS", 600)
+	if err != nil {
+		return err
+	}
+	auth := env("CODE_INTEL_FETCH_AUTH", defaultFetchAuth)
+	if _, err := readSecret(auth); err != nil {
+		return fmt.Errorf("%s: %w", auth, err)
+	}
+	// git's HOME: empty and private to this process. Nothing is read from it.
+	home, err := os.MkdirTemp("", "git-home-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(home)
+	f := NewFetcher(absolute(env("CODE_INTEL_CLONES", "/clones")), os.Getenv("CODE_INTEL_FETCH_CREDENTIALS"), home,
+		timeout, repos)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	// Streaming one snapshot gets as long as one fetch.
+	s := NewFetchServer(f, repos, auth, DefaultSnapshotLimits, timeout)
+	return serveFetch(ctx, env("CODE_INTEL_FETCH_LISTEN", ":8081"), s)
 }
 
 // indexLocal indexes one commit of a local checkout into a data directory and prints the

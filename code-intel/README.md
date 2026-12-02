@@ -25,7 +25,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 
 | Request | Verb checked | Answer |
 |---|---|---|
-| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait and none of them is warm (a review-time request takes a warm one's place; a warm head being indexed is not waiting and is not counted). With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place; a warm run already started finishes first. |
+| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait and none of them is warm (a review-time request takes a warm one's place; a warm head being indexed is not waiting and is not counted). With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and queues a failed head again only when its failure spent no attempt (the fetch service or the forge was unavailable), after the usual ten minutes. A review-time request for a head waiting warm moves it ahead, in its place; a warm run already started finishes first. |
 | `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
 | `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
 | `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
@@ -102,16 +102,99 @@ flush the allows, and a refusal is cached however many allows there are.
 
 ## The sandbox
 
-The pod has two containers, `api` and `worker`, sharing only the index volume. `api` holds the
-ServiceAccount token and never sees a checkout. `worker` mounts the reviewer's repos volume
-read-only and holds no token or credential. Both run as UID 65532 with a read-only root
-filesystem, no capabilities and the RuntimeDefault seccomp profile. Neither has forge or model
-credentials. See [k8s/code-intel](../k8s/code-intel) and the
+Two pods. The `code-intel` pod has two containers sharing only the index volume: `api` holds
+the ServiceAccount token, reads indexes and never sees a snapshot; `worker` runs the indexers
+and holds no token or forge credential. The `code-intel-fetch` pod keeps code-intel's own clones
+on their own volume (`code-intel-clones`), holds the optional forge credentials, and is the only
+code-intel pod that reaches the internet. All run as UID 65532 with a read-only root filesystem,
+no capabilities and the RuntimeDefault seccomp profile. None has model credentials, and none
+mounts a volume of the reviewer's. See [k8s/code-intel](../k8s/code-intel) and the
 [k8s/README.md section](../k8s/README.md#code-intel-service-spike).
+
+### The fetch service (`fetch.go`, `fetchserve.go`)
+
+code-intel does not read the reviewer's checkouts. Each repository in `repos.json` names an
+`https` remote, and the fetch service (`code-intel fetch`) keeps a bare clone of it under
+`/clones`, in a directory named by a hash of the repository's name and remote (no name can reach
+another directory, and a name pointed at another remote gets a new clone). When the worker takes
+a request, it asks the fetch service over HTTP (`POST /v1/snapshot`, port 8081) for that
+repository, by name, and that commit. If the clone lacks it, the service fetches exactly that
+commit, one commit deep (`git fetch --depth=1 -- <remote> +<sha>:refs/code-intel/last`, no tags,
+no submodules). It then streams the commit's tree to the worker as a tar, made by the same code
+as a local snapshot, and the worker unpacks it with the same checks as any snapshot (no links,
+no absolute or climbing paths, the size and file limits). The forge must serve a commit by its
+id: GitHub does for any commit reachable from a branch or a pull request head. A forge that
+serves none by id (`unadvertised object`) fails every head alike, uncharged and retried.
+
+- **Who may ask.** The service takes a repository name and a commit id, never a URL: it fetches
+  only the remotes its own `repos.json` names. The request also carries the remote the worker
+  read, and a service that read another (the ConfigMap changed and only one pod restarted)
+  refuses it. The NetworkPolicy admits the `code-intel` pod only, and the service asks for the
+  shared secret in `code-intel-fetch-auth`, which the `worker` container holds and the `api`
+  container does not. The worker finds the service by the `CODE_INTEL_FETCH_SERVICE_HOST` and
+  `_PORT` variables Kubernetes sets (its pod has no DNS), or `CODE_INTEL_FETCH_URL`.
+- **Bounded.** One fetch per repository at a time and `CODE_INTEL_FETCH_TIMEOUT_SECONDS` (600)
+  per fetch, and as long again to stream the snapshot; a transfer that stays under 1 byte/s for
+  two minutes is dropped sooner. git and its helpers run in their own process group, killed at
+  the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
+  leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
+  reserve, is killed for eating into it, or leaves it there, that repository's clone is removed
+  whole (removing needs no free space) and the head is answered as a full volume, uncharged; the
+  next request clones again. So the volume does not stay full: the cost, once it is near the
+  reserve, is a repository cloned again from scratch. A peer that stops sending its request, or stops
+  reading the snapshot, loses its connection after 30 s, and the service serves at most four
+  requests at once. The locks and partial packs a killed fetch
+  leaves are removed before the next fetch of that repository, and in every clone when the
+  service starts (after an out-of-memory kill, say). The worker waits at most three times the
+  timeout plus two minutes (set the same timeout in both pods), within its per-commit deadline
+  (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`). The fetch stops when the worker hangs up. The worker
+  indexes one head at a time, so a slow fetch holds up the queue for that long.
+- **Fails closed.** A forge that says it has no such commit (`not our ref` and the like), a
+  remote that does not send the commit, a tree the service cannot read (it says so after the
+  last entry it sent), or a tree over the snapshot limits fails the head (`fetch: ...` in its
+  status; queries answer `not_indexed`) and counts as one of its three attempts. A failure that
+  is not the commit's does not: any other failed fetch (DNS, a connection, a forge error, a
+  refused or expired token, the fetch deadline), the service unreachable, busy, restarted or cut
+  off mid-stream, a repository it is not configured for or has another remote for, a wrong or
+  missing shared secret, a missing forge credential, a full clones volume, or a check of the
+  fetched commit or a listing of its tree that could not run. A head that keeps failing this way is retried every ten
+  minutes for as long as the cause lasts. A stream that ends early is caught by the entry count the service sends after the last entry. A
+  commit whose fetch kills the fetch pod (out of memory) looks like a restart, so it is retried
+  every ten minutes without spending attempts; give the pod more memory, or drop the repository.
+  Every pack goes through `index-pack`, which moves it into place whole, so a killed fetch never
+  leaves a commit without its tree. Nothing falls back to another copy of the repository.
+- **Hardened git.** No system or global configuration, no prompt or credential helper, the
+  remote's `https` scheme only (`protocol.allow=never`), no redirects (a renamed repository
+  needs its new remote in `repos.json`), no hooks, no automatic gc. The remote is validated
+  when `repos.json` loads: `https`, a host and a path, and no user, query or fragment. The
+  commit id must be a full hex id, and `--` ends git's options before both. A 64-character id
+  is fetched into a SHA-256 clone of its own.
+- **Credentials.** A public repository needs none, and none is sent. A private one names, in
+  `"token"`, a key of the optional `code-intel-fetch-credentials` Secret, which holds a read-only
+  token and is mounted into the fetch pod only. The token is read on every fetch (a rotated one
+  is used at once) and given to that one git process as an `Authorization` header scoped to the
+  remote's URL, through its environment: never in an argument, the clone's configuration, a
+  status or the log. The user name sent with it is `x-access-token` for github.com and `oauth2`
+  for other hosts (GitLab). A private repository whose key is missing is not fetched.
+- **Space.** Clones are never garbage-collected or repacked, so the volume grows with the
+  commits fetched, and each fetch adds a pack, which slows object lookups once there are
+  thousands. The last commit fetched is kept as a ref, so the next fetch receives only the
+  objects that commit lacks. Each commit fetched also stays in the clone's `shallow` list, which
+  every later fetch sends to the forge. A clone left by a changed remote is not removed.
+  Deleting a clone's directory, or the volume, resets it: the next request clones again.
+- **Large repositories.** The first fetch of a repository brings its whole tree. One of several
+  GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the fetch pod
+  than the shipped 600 s and 1Gi; a killed first fetch starts again from nothing. Keep the
+  per-commit deadline (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`) above three fetch timeouts plus two
+  minutes, the longest the worker waits for a snapshot, plus the indexing itself: the wait counts
+  against the same deadline, and a commit deadline that ends first spends one of the head's
+  attempts. A fetch that cannot finish within its timeout is not
+  the commit's fault, so it is retried every ten minutes without end, holding the worker for
+  the timeout each time.
 
 For each request the worker:
 
-1. Reads the commit's tree from the read-only checkout (`git ls-tree`, then the blobs with
+1. Has the fetch service read the commit's tree from code-intel's own clone (`git ls-tree`, then the blobs with
    `git cat-file --batch`) and writes it into its scratch volume. Not `git archive`: that
    applies the commit's own `.gitattributes`, so `export-ignore` could hide files from the
    index. Only regular files and directories are written: symbolic links are left out, so no
@@ -166,7 +249,17 @@ Eviction fails closed. These heads are always kept:
   from being run again;
 - the tip of any ref in its repository's checkout: the default branch, and the pull request
   heads the checkout has fetched. If the refs cannot be read, or the checkout has none, every
-  head of that repository is kept;
+  head of that repository is kept. A repository fetched from its `"remote"` (every one
+  `repos.json` lists) has no checkout here: its tip is the head its latest warm request named
+  (warm requests name the synced default-branch head), recorded under `tips/` on the index
+  volume once that head is indexed: until then, and if it never is, the old tip stays kept.
+  Only the worker writes it. Each warm request is numbered when it is admitted, the number rides
+  on the head's queue entry (a review that moves the entry ahead keeps it), and a tip is replaced
+  only by one with a higher number, so runs that end out of order cannot move it back. A warm
+  request for a head already indexed queues it only to be recorded; when the
+  queue has no room for that entry, the tip waits for the next warm request.
+  Before the first, no head is kept for this; a tip record that cannot be read keeps every head
+  of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
   head's status. The worker checks that mark just before it renames a head away, and again just
   after, putting the head back if the mark arrived in between, or if it cannot tell. So an index
@@ -205,7 +298,9 @@ split a name into extra javac arguments in the `@argfile`).
 ### Known gaps
 
 - **Indexers are the trust boundary.** Indexer processes run in the worker container, which can
-  read every checkout on the repos volume and write the index volume. Nothing here runs
+  write the index volume and ask the fetch service, with the secret the worker holds, for any
+  commit of a configured repository. The pod reaches nothing but the API server and the fetch
+  service, so what it reads cannot leave the cluster that way. Nothing here runs
   repository code, but a bug in Pyright, TypeScript, javac, `go list` or rust-analyzer that a
   crafted repository could exploit would reach other repositories' code and indexes. A
   repository's own configuration (a tsconfig `include`, a Pyright `extraPaths`, a go.mod
@@ -214,8 +309,13 @@ split a name into extra javac arguments in the `@argfile`).
   defined there still answers with its SCIP symbol string (names and paths, not code). Before production: run each index job in its
   own pod (a Job with only that checkout, no index volume, its output copied back), or at least
   in a user namespace.
-- **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
-  for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
+- **Plain HTTP, an accepted limit.** Both links run over plain HTTP inside the namespace, behind
+  NetworkPolicy: the reviewer to the API, and the worker to the fetch service. The reviewer's
+  tokens are short-lived and valid only for this audience. The worker's shared secret is
+  long-lived, and the fetch service sends repository contents back. Whoever can watch that traffic
+  (a process on either node) or run a pod labelled `code-intel-fetch` in the namespace could learn
+  the secret, or answer in the fetch service's place with another tree. TLS for both links is
+  tracked in #244.
   Admission policies do not change this: a pod that took the `code-intel` Service's labels
   would be sent the reviewer's requests, token included.
 - **Who may run as the reviewer.** By default nothing keeps the `pr-agent` ServiceAccount to the
@@ -236,9 +336,10 @@ split a name into extra javac arguments in the `@argfile`).
   repositories that have requests waiting. Beyond 64 Go modules, or 64 Cargo workspaces, the
   rest are recorded as one failed unit per language.
 - **Shared object stores.** A checkout with `objects/info/alternates` is refused, but the
-  commit need not be on a ref (pull request heads fetched by id are not). A checkout whose
-  object store holds another repository's commits some other way (a worktree of a shared
-  mirror, a fetch from another remote) could be asked to index such a commit under its own name.
+  commit need not be on a ref (code-intel's clones keep none). A clone fetches from its one
+  configured remote only, but a forge that serves another repository's commits through it (a
+  fork network on GitHub shares objects) can be asked for such a commit under this repository's
+  name.
 - **A stray `.js` file** anywhere outside the skipped directories adds a whole-repository
   TypeScript unit (`--infer-tsconfig`), which can spend its 900 s limit on minified bundles.
 - **Memory under churn.** An evicted head stays in memory while a query that already holds it
@@ -251,8 +352,9 @@ split a name into extra javac arguments in the `@argfile`).
 - **Rust.** Only the outermost Cargo.toml of a tree is indexed, so crates below a root crate that
   are not workspace members (`fuzz/`, `benches/`) are not.
 
-The NetworkPolicy allows the pod no egress but the API server's address (for the reviews), and
-ingress only from the reviewer's pods. The image has no Python interpreter, no package manager
+The NetworkPolicy allows the `code-intel` pod egress to the API server's address (for the
+reviews) and the fetch service only, and ingress only from the reviewer's pods. The fetch pod
+alone has DNS and HTTPS to public addresses, for the forge. The image has no Python interpreter, no package manager
 for any language, no `rustc`, and no Gradle or Maven.
 
 ### What runs, per language
@@ -269,6 +371,20 @@ for any language, no `rustc`, and no Gradle or Maven.
 language, indexed with no network in the hardened runtime, must resolve a call site per
 language, and a Cargo build script and `.cargo/config.toml` rustc wrapper that would leave a
 marker must not run.
+
+## Upgrading from the reviewer's repos volume
+
+Earlier manifests mounted the reviewer's `pr-agent-repos` volume read-only into the worker and
+tied the pod to the reviewer's node. A storage driver that allows one mount per volume refuses
+that second mount, and the pod never starts. Now the fetch service keeps code-intel's own clones,
+and no code-intel pod mounts a volume of the reviewer's. The steps are in
+[k8s/README.md](../k8s/README.md#code-intel-service-spike): replace each `"checkout"` in
+`repos.json` with the repository's `"remote"`, create the `code-intel-fetch-auth` Secret, and
+apply `k8s/code-intel` again. Indexes are kept: an index is stored by commit, not by where the
+commit was read. Until a warm request's head is indexed, though, no default-branch head is a
+tip, so with eviction on, the default-branch index lasts only by age and use; trigger a sync
+after upgrading to record one. The first request for each repository clones it; later ones fetch only the
+commit asked for.
 
 ## Warming indexes
 
@@ -288,7 +404,9 @@ warm request waits for every review that is already asking:
   does not take its place, but it is no longer counted against the queue, the repository's share
   or the warm half. Stopping and re-queuing a warm run instead raced with the
   API, which runs in another container without a shared lock;
-- it never queues a failed head again, so it spends none of a head's three attempts;
+- it queues a failed head again only when that failure spent no attempt (the fetch service or
+  the forge was unavailable) and ten minutes have passed, so it spends none of a head's three
+  attempts on a commit that failed on its own account;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot
   be read), and the worker drops a warm head instead of running it when the volume has filled
   since. No warm head starts with less than a quarter free; one run may then write up to one
@@ -314,8 +432,11 @@ Both read `REVIEW_CODE_INTEL_URL` (the service's base URL; a malformed one turns
 of a projected token for the service's audience). A repository is named as `repos.json` lists it,
 the host and path of its URL (`github.com/o/r`), so list each managed project under that name.
 
-Pull request heads are not warmed: the sync service fetches only default branches into the shared
-checkout, and the worker indexes only commits it finds there. The reviewer is meant to query with
+Pull request heads are not warmed: the triggers ask only for synced default-branch heads. A
+review-time request for a pull request head is fetched by its id into code-intel's own clone.
+The nightly CronJob still reads the reviewer's state and repos volumes to find the synced heads,
+so under a storage driver that allows one mount per volume it cannot start; the sync trigger
+needs no volume. The reviewer is meant to query with
 a short deadline and treat `not_indexed` and `timeout` as "no evidence".
 
 Manual trigger, from a workstation with access to the namespace:

@@ -202,14 +202,21 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 definition, references and enclosing queries for one commit of a configured repository. It is a
 spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the reviewer does not call it. Pin
 an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
-digest on both `image:` lines of `deployment.yaml`, and set the API server address in `network.yaml`.
-The apply needs cluster-wide rights for one object, a ClusterRoleBinding. If the `pr-agent`
-namespace does not exist yet, only that object is created: apply `pr-agent.yaml`, then this again.
+digest on both `image:` lines of `deployment.yaml` and the one in `fetch.yaml`, set the API
+server address in `network.yaml`, create the shared secret the worker presents to the fetch
+service, then apply:
 
 ```sh
+kubectl -n pr-agent create secret generic code-intel-fetch-auth \
+  --from-literal=secret="$(openssl rand -hex 32)"
 kubectl apply -k k8s/code-intel
+kubectl -n pr-agent rollout status deploy/code-intel-fetch
 kubectl -n pr-agent rollout status deploy/code-intel
 ```
+
+The `pr-agent` namespace must exist first (apply `pr-agent.yaml`). The apply needs cluster-wide
+rights for one object, a ClusterRoleBinding; without the namespace, that is the only object it
+creates.
 
 - **Pulling the image.** GHCR creates a new package as private, so the
   `assay-pr-agent-code-intel` package is private until its owner changes its visibility
@@ -249,20 +256,59 @@ kubectl -n pr-agent rollout status deploy/code-intel
   Kustomization) asks nightly, as `pr-agent`, for
   each managed project's synced head to be indexed ahead of review. Warm requests wait behind
   review-time ones and hold at most half the queue ([details](../code-intel/README.md#warming-indexes)).
-- **Network.** Ingress only from the `pr-agent` pods and the `code-intel-warm` run, on 8080. Egress only to the API server,
-  for the reviews; the address is cluster-specific and the file ships a documentation address
-  (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a
-  `CiliumNetworkPolicy` with `toEntities: [kube-apiserver]` says the same without an address.
-  `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`, and
-  `code-intel-warm` lets the nightly run reach cluster DNS and code-intel only.
-- **Volumes.** The `worker` container mounts `pr-agent-repos` read-only (so the pod is
-  scheduled on the reviewer's node: the volume is ReadWriteOnce) and writes indexes to its own
-  `code-intel-indexes` volume. `code-intel-repos` lists the repositories callers may name.
+- **Network.** The `code-intel` pod: ingress only from the `pr-agent` pods and the
+  `code-intel-warm` run, on 8080; egress only to the API server, for the reviews, and to the
+  `code-intel-fetch` pods on 8081. No DNS and no internet. The API server's address is
+  cluster-specific and the file ships a documentation address (`192.0.2.1`), so until you
+  replace it every request is refused with 503. On Cilium a `CiliumNetworkPolicy` with
+  `toEntities: [kube-apiserver]` and `toEndpoints` for the `code-intel-fetch` pods says the same
+  without an address. The `code-intel-fetch` pod is the only code-intel pod with internet
+  egress: ingress only from the `code-intel` pod on 8081; egress to DNS and to public addresses
+  on 443 (private ranges excluded). The hosts it needs are the hosts of the `"remote"` URLs in
+  `code-intel-repos` and nothing else (for GitHub, `github.com`); on Cilium write that rule as
+  `toFQDNs` with those names, plus a DNS rule to kube-dns. `pr-agent-to-code-intel` adds the
+  reviewer's one egress rule, like `pr-agent-to-laya`, and `code-intel-warm` lets the nightly
+  run reach cluster DNS and code-intel only. A CNI that applies egress policy before Service
+  DNAT needs an extra rule for the `code-intel-fetch` Service IP, as for laya.
+- **Volumes.** No code-intel pod mounts a volume of the reviewer's, and none follows the
+  reviewer to its node. The `code-intel-fetch` pod keeps code-intel's own bare clones on the
+  `code-intel-clones` volume and streams the worker a snapshot of the commit it asks for; the
+  `code-intel` pod writes indexes to `code-intel-indexes`. `code-intel-repos` lists the
+  repositories callers may name and the `https` remote of each.
+- **Fetch secrets.** `code-intel-fetch-auth` (required) holds the secret the worker presents to
+  the fetch service; the `worker` container and the fetch pod mount it, the `api` container does
+  not. For a private repository, put a read-only token in the optional
+  `code-intel-fetch-credentials` Secret, one key per token, and name the key as `"token"` in
+  `code-intel-repos`. Only the fetch pod mounts it.
+  The worker reaches the fetch service over plain HTTP inside the namespace, behind the
+  NetworkPolicy, as the reviewer reaches code-intel; TLS for both links is tracked in #244.
+- **Upgrading from a deployment that mounted the reviewer's repos volume.** Earlier manifests
+  mounted `pr-agent-repos` read-only into the `worker` container and pinned the pod to the
+  reviewer's node with a `podAffinity` on `app.kubernetes.io/name: pr-agent`. Both are gone from
+  `deployment.yaml`; if you keep your own copy, drop the `repos` volume and its `/repos` mount
+  and the `affinity` block. Then:
+  1. Replace each `"checkout"` in `code-intel-repos` with the repository's `https` `"remote"`
+     (no credentials in the URL), and add `"token"` for a private one. A leftover `"checkout"`
+     stops the service at start, with a message pointing here.
+  2. Create `code-intel-fetch-auth` (above) and, for private repositories,
+     `code-intel-fetch-credentials`.
+  3. Apply `k8s/code-intel` again. It adds the `code-intel-fetch` ServiceAccount, Deployment
+     and Service (`fetch.yaml`), the `code-intel-clones` volume (`storage.yaml`) and the
+     `code-intel-fetch` NetworkPolicy, and puts the `code-intel` pod's egress back to the API
+     server plus the fetch service. Indexes are kept; the default-branch one is a tip for
+     eviction again once a sync after the upgrade has warmed it. If the `code-intel` pod started before the
+     `code-intel-fetch` Service existed, its worker exits asking for a restart:
+     `kubectl -n pr-agent rollout restart deploy/code-intel`. The same restart is needed after the
+     `code-intel-fetch` Service is deleted and created again: the worker keeps the address it
+     started with. Create `code-intel-fetch-auth` before applying: the `code-intel` pod does not
+     start without it.
 - **Limits.** `api`: 1 CPU, 3Gi, heads decoded in memory up to 1024 MiB of estimated heap
   (`CODE_INTEL_MAX_RESIDENT_MB`) plus one load, `GOMEMLIMIT` 2400MiB, at most 160 MiB of index
   loaded at once (a larger head is loaded Go module by Go module). `worker`: 2 CPU, 4Gi, one
-  indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume.
-- Both containers run as UID 65532 with a read-only root filesystem, no capabilities and the
+  indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume. `fetch`:
+  1 CPU, 1Gi, one fetch per repository at a time, 600 s per fetch and as long again to stream
+  its snapshot.
+- All containers, in both pods, run as UID 65532 with a read-only root filesystem, no capabilities and the
   `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod Security level.
 
 **Upgrading an install from before #274.** The `api` container now needs
