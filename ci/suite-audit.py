@@ -58,7 +58,8 @@ def _context(test):
     test_function contexts are named, also for a method a subclass inherits. A test that is no method
     (an import that failed in discovery) keeps its id. A failed subtest counts as its test method, whose
     context it ran in."""
-    test = getattr(test, "test_case", test)  # unittest's _SubTest wraps the test it ran in.
+    if isinstance(test, unittest.case._SubTest):  # It wraps the test it ran in, as test_case.
+        test = test.test_case
     name = getattr(test, "_testMethodName", None)
     for cls in type(test).__mro__ if name else ():
         if name in vars(cls):
@@ -153,7 +154,8 @@ def main(argv=None):
             # Nothing of --source ran in this process (a wrong path, or only subprocesses): still a report.
             totals = {"num_statements": 0, "num_branches": 0, "covered_lines": 0, "covered_branches": 0,
                       "percent_covered": 0.0}
-        failing = frozenset(_context(test) for test, _ in result.failures + result.errors)
+        # Expected failures stop partway too: their coverage is as partial as a failure's.
+        failing = frozenset(_context(test) for test, _ in result.failures + result.errors + result.expectedFailures)
         contexts, found, equal = _subsets(measure.get_data(), failing)
         statements, branches = totals["num_statements"], totals["num_branches"]
         report["coverage"] = {

@@ -121,6 +121,16 @@ class SuiteAuditTests(unittest.TestCase):
         self.assertNotIn("test_sample.SampleTests.test_cases", compared)
 
     @unittest.skipUnless(importlib.util.find_spec("coverage"), "coverage is not a dependency; supply it with --with")
+    def test_a_failing_test_named_test_case_is_not_taken_for_a_subtest(self):
+        # Fails when a subtest is recognised by a `test_case` attribute alone: a failing test of that name
+        # would be unwrapped to its own bound method and the audit would end without a report.
+        named = TESTS + "\n    def test_case(self):\n        self.assertEqual(double(1), 3)\n"
+        report, _ = self.audit("--coverage", tests=named, expect=1)
+        self.assertEqual(report["failed"], ["test_sample.SampleTests.test_case"])
+        compared = [row["test"] for row in report["coverage"]["strict_subsets"]]
+        self.assertNotIn("test_sample.SampleTests.test_case", compared)
+
+    @unittest.skipUnless(importlib.util.find_spec("coverage"), "coverage is not a dependency; supply it with --with")
     def test_which_equal_supersets_are_shown_does_not_depend_on_set_order(self):
         # Fails when ties are left in set order, which changes with the hash seed: four tests cover the same,
         # more than test_positive, and only three are shown.
