@@ -905,12 +905,12 @@ func TestAddedModulesAreSearchedInIndexOrder(t *testing.T) {
 	}
 }
 
-func TestAModuleOfUnknownPathWhoseGoModListsNothingIsNotSearchedForADependency(t *testing.T) {
+func TestAModuleOfUnknownPathWithNoRequiresIsSearchedForADependency(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
-	// c's path is unknown, and its go.mod (1.17 or later) was read and lists no requires: it
-	// uses no dependency. (One that could not be read records "*".)
+	// c's path is unknown and it records no requires, with requires_any false: a status written
+	// before an unreadable go.mod recorded "*" reads that way. It may require anything.
 	addModuleC(t, store, "")
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[3].RequiresAny = boolPtr(false)
@@ -919,7 +919,35 @@ func TestAModuleOfUnknownPathWhoseGoModListsNothingIsNotSearchedForADependency(t
 	if out["status"] != StatusNotFound || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}
-	if got := groups(); strings.Join(got, " ") != "go:b" {
+	if got := groups(); strings.Join(got, " ") != "go:b go:c" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestADefinitionByNameStopsAtTheFirstModuleThatKnowsIt(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, first, is taken to require anything and does not use yaml; b and c both require it,
+	// and b uses it. b answers; c is not loaded, and d, whose path is unknown and whose go.mod
+	// rules yaml out, is listed, not loaded, as for any dependency's definition.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	dir := store.HeadDir(repoName, sha1)
+	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: yaml, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-b.scip"), ib, 0o640)
+	addModuleC(t, store, "example.com/c", "gopkg.in/yaml.v3")
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires = []string{"*"}
+	st.Indexers[2].Bytes = int64(len(ib))
+	d := st.Indexers[3]
+	d.Language, d.Prefix, d.Module, d.Requires, d.RequiresAny = "go:d", "d", "", []string{"example.com/q"}, boolPtr(false)
+	st.Indexers = append(st.Indexers, d)
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
+	if out["status"] != StatusOK || out["symbol"] != yaml || jsonString(out["incomplete"]) != `["go:d"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
 		t.Fatalf("loads %v", got)
 	}
 }

@@ -509,7 +509,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   symbol and none defines it, the answer is `ok` with no results, as when the asking module
   uses a symbol it neither defines nor declares. A dependency's or the standard
   library's definition is answered by the asking module (or, asked by name, as below); a
-  module whose path is unknown is not loaded to look for its definition, but listed;
+  module whose path is unknown is not loaded to look for its definition, but listed (unless,
+  asked by name, its `go.mod` names the symbol's module);
 - a `references` search searches the asking module, then the defining one, then the others
   in the status's order,
   while together they fit half the cache by their estimated heap and by its entries
@@ -526,11 +527,12 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   standard library, or a dependency no `go.mod` names) the first module, as before modules
   metadata was recorded: that metadata only adds modules to search after the starting one,
   and never moves the start. `references` searches the others that may refer to it too. When
-  the starting module does not know the symbol, a `definition` searches the others too, in
-  the status's order and within the same budget, and the first that knows the symbol answers
-  (with its definition, if a module whose path is unknown defines it). The modules not
-  searched are listed in `incomplete` unless the starting module knows the symbol (or one
-  whose path is unknown defines it) and no module that could define it was left unsearched.
+  neither the starting module nor a module searched for its definition knows the symbol, a
+  `definition` then searches the modules whose `go.mod` names the symbol's module, in the
+  status's order and within the same budget, and stops at the first that knows it, which
+  answers. The others are listed in `incomplete` unless the module that answers knows the
+  symbol (or one whose path is unknown defines it) and no module that could define it was
+  left unsearched.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

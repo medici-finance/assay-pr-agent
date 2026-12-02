@@ -269,6 +269,8 @@ func moduleUnit(st Status, module string) string {
 //   - for a symbol of the head's own modules (inRepo) whose path no module has, a module whose
 //     path is unknown (another module declares the same path, or it could not be decoded): it
 //     may be the symbol's module;
+//   - a module whose path is unknown and whose requires are empty: its go.mod could not be read
+//     on a status written before such a go.mod recorded "*" (or it lists none);
 //   - a module whose path is unknown on a status written before RequiresAny was recorded, which
 //     is searched whatever it lists, as it was then.
 //
@@ -291,7 +293,7 @@ func searchSet(st Status, module, home string, inRepo bool) (ids []string, named
 			continue
 		}
 		if names || run.RequiresAny != nil && *run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
-			run.Module == "" && (unowned || run.RequiresAny == nil) {
+			run.Module == "" && (unowned || len(run.Requires) == 0 || run.RequiresAny == nil) {
 			ids = append(ids, run.Language)
 		}
 	}
@@ -424,7 +426,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			ids = slices.Insert(slices.Delete(ids, i, i+1), 1, target)
 		}
 	}
-	locs, truncated, known, rest, err := a.search(ctx, dir, st, home, homeID, ids, key, false, limit)
+	locs, truncated, known, rest, _, err := a.search(ctx, dir, st, home, homeID, ids, key, false, false, limit)
 	if err != nil {
 		return Result{}, home, nil, err
 	}
@@ -439,9 +441,9 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 // module when it defines the symbol; else from the module whose path is the symbol's module
 // when it fits beside the home module; else, when no module has that path and the symbol is
 // of the head's own modules, from the modules whose path is unknown, which may define it, as
-// many as fit (for a dependency's symbol they are listed, not loaded). Asked by name, when the
-// home module does not know the symbol, the other modules in ids are searched too, in order,
-// and the first that knows it answers. When only such a module uses the symbol and none
+// many as fit (for a dependency's symbol they are listed, not loaded). Asked by name, when no
+// module searched so far knows the symbol, the modules whose go.mod names its module are
+// searched too, in order, until one knows it, and that one answers. When only such a module uses the symbol and none
 // searched defines it, the answer is ok with no results. Every module
 // that may define the symbol and was not searched is listed in the answer's incomplete, as are
 // those in unsearched (modules that may mention a symbol no go.mod names) unless the home
@@ -477,12 +479,10 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		}
 		return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, nil, nil
 	}
-	byName := p.Path == "" && !home.known(key)
 	if p.Path == "" {
 		// A symbol asked by name: the answer comes from the module the query started from,
-		// which may not mention it; the others in ids may, and are listed unless they are
-		// searched below, or the home module knows the symbol and every module that could
-		// define it was searched.
+		// which may not mention it; the others in ids may, and are listed unless the module
+		// that answers knows the symbol and every module that could define it was searched.
 		for _, id := range ids {
 			if id != homeID && !slices.Contains(unsearched, id) {
 				unsearched = append(unsearched, id)
@@ -492,62 +492,78 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 	// No module has the symbol's module path. One whose path is unknown may define a symbol of
 	// this head: those are searched, as many as fit beside the home module, and the rest
 	// listed. A dependency's or the standard library's symbol no module of the head defines;
-	// those modules are listed, not loaded, as their path is not known for certain. Asked by
-	// name, when the home module does not know the symbol, the others in ids are searched too,
-	// in the status's order after it: the first that knows it answers, as the home module
-	// would have.
-	inRepo := inRepository(st, sym)
+	// those modules are listed, not loaded, as their path is not known for certain.
 	candidates := []string{homeID}
 	var rest []string
 	for _, run := range st.Indexers {
-		if run.Language == homeID || !isGo(run) || run.State != "ok" {
-			continue
-		}
-		if byName && slices.Contains(ids, run.Language) || unknownModule(run) && inRepo {
+		if unknownModule(run) && run.Language != homeID {
 			candidates = append(candidates, run.Language)
-		} else if unknownModule(run) {
-			rest = append(rest, run.Language)
 		}
 	}
-	othersKnow := false
-	if len(candidates) > 1 {
-		locs, truncated, known, left, err := a.search(ctx, dir, st, home, homeID, candidates, key, true, limit)
+	othersKnow, cut := false, false
+	var searched []string
+	var knower *Head
+	if !inRepository(st, sym) {
+		rest = candidates[1:]
+		candidates = candidates[:1]
+	} else if len(candidates) > 1 {
+		locs, truncated, known, left, k, err := a.search(ctx, dir, st, home, homeID, candidates, key, true, false, limit)
 		if err != nil {
 			return Result{}, home, nil, err
 		}
 		if len(locs) > 0 {
 			// Defined there: only another module whose path is unknown could add a definition.
-			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated},
-				home, append(rest, left...), nil
+			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, left, nil
 		}
-		rest = append(rest, left...)
-		// Searched for a definition, none found: not left out, so not listed.
-		unsearched = slices.DeleteFunc(unsearched, func(id string) bool {
-			return slices.Contains(candidates, id) && !slices.Contains(left, id)
-		})
+		rest, cut, knower = left, len(left) > 0, k
+		for _, id := range candidates[1:] {
+			if !slices.Contains(left, id) {
+				searched = append(searched, id)
+			}
+		}
 		othersKnow = known && !home.known(key)
-		if othersKnow && byName {
-			// Asked by name: the first searched module that knows the symbol answers, external
-			// or not, as the home module would have had it known the symbol.
-			for _, id := range candidates[1:] {
-				if slices.Contains(left, id) || !a.isLoaded(dir, st, id) {
-					continue
-				}
-				if h, _ := a.other(ctx, dir, st, id); h != nil && h.known(key) {
-					res, err := ask(ctx, h, "definition", p, limit)
-					return res, home, unsearched, err
+	}
+	if p.Path == "" && !home.known(key) && knower == nil && !cut {
+		// Asked by name, and neither the home module nor a module searched above knows the
+		// symbol: the modules whose go.mod names its module are searched after it, in the
+		// status's order, beside those searched above and within the same budget, until one
+		// knows it. That one answers, as the home module would have had it known the symbol.
+		// The start does not move: the home module is asked first.
+		more := append([]string{homeID}, searched...)
+		for _, run := range st.Indexers {
+			if isGo(run) && run.State == "ok" && run.Language != homeID && !slices.Contains(candidates, run.Language) &&
+				slices.Contains(run.Requires, module) {
+				more = append(more, run.Language)
+			}
+		}
+		if len(more) > 1+len(searched) {
+			_, _, _, left, k, err := a.search(ctx, dir, st, home, homeID, more, key, true, true, limit)
+			if err != nil {
+				return Result{}, home, nil, err
+			}
+			knower = k
+			for _, id := range more[1:] {
+				if !slices.Contains(left, id) && !slices.Contains(searched, id) {
+					searched = append(searched, id)
 				}
 			}
 		}
 	}
-	if home.known(key) && len(rest) == 0 {
-		// The home module knows the symbol, and every module that could define it was searched.
+	// Searched, and the symbol not defined there: not left out, so not listed.
+	unsearched = slices.DeleteFunc(unsearched, func(id string) bool { return slices.Contains(searched, id) })
+	if (home.known(key) || p.Path == "" && knower != nil) && len(rest) == 0 {
+		// The module that answers knows the symbol, and every module that could define it was
+		// searched.
 		unsearched = nil
 	}
 	for _, id := range rest {
 		if !slices.Contains(unsearched, id) {
 			unsearched = append(unsearched, id)
 		}
+	}
+	if p.Path == "" && knower != nil {
+		res, err := ask(ctx, knower, "definition", p, limit)
+		return res, home, unsearched, err
 	}
 	if othersKnow {
 		// Another module uses the symbol, and none searched defines it: where it is defined is
@@ -576,7 +592,7 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 // so that binds only when it is set lower. A module already loaded is always searched; its
 // heap still counts toward what a later load must fit beside.
 func (a *API) search(ctx context.Context, dir string, st Status, home *Head, homeID string, ids []string, key string,
-	defs bool, limit int) (locs []Location, truncated, known bool, unsearched []string, err error) {
+	defs, stop bool, limit int) (locs []Location, truncated, known bool, unsearched []string, knower *Head, err error) {
 	var used int64
 	loads := 1 // the home module
 	cut := false
@@ -595,7 +611,7 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 		if id != homeID {
 			if h, err = a.other(ctx, dir, st, id); h == nil {
 				if err != nil {
-					return nil, false, false, nil, err
+					return nil, false, false, nil, nil, err
 				}
 				unsearched = append(unsearched, id)
 				continue
@@ -603,11 +619,17 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 		}
 		used += h.Resident()
 		known = known || h.known(key)
+		if id != homeID && knower == nil && h.known(key) {
+			knower = h
+		}
 		found, more, err := h.Locations(ctx, key, defs, limit)
 		if err != nil {
-			return nil, false, false, nil, err
+			return nil, false, false, nil, nil, err
 		}
 		locs, truncated = append(locs, found...), truncated || more
+		if stop && knower != nil {
+			break
+		}
 	}
 	// Each module's locations are in path order; together they are sorted again, so a
 	// truncated answer is still the first `limit` in path order.
@@ -624,7 +646,7 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 	if len(locs) > limit {
 		locs, truncated = locs[:limit], true
 	}
-	return locs, truncated, known, unsearched, nil
+	return locs, truncated, known, unsearched, knower, nil
 }
 
 // queryEntries is how many cache entries one query may load: half of MaxLoaded, so that the
