@@ -1,0 +1,233 @@
+# code-intel (spike)
+
+A prototype code-intelligence service for issue #235. It indexes one commit of a configured
+repository with pinned [SCIP](https://github.com/sourcegraph/scip) indexers and answers
+`definition`, `references` and `enclosing` questions from the stored index. The reviewer does
+not call it; `compare.py` runs it locally against the reviewer's current evidence, and
+[docs/code-intel-comparison.md](../docs/code-intel-comparison.md) has the results.
+
+| Language | Indexer | Version |
+|---|---|---|
+| Python | scip-python (Pyright) | 0.6.8 |
+| TypeScript, JavaScript | scip-typescript | 0.6.2 |
+| Go | scip-go | 0.2.9 |
+| Java | scip-java (javac plugin) | 0.14.1 |
+| Rust | rust-analyzer `scip` | 2026-11-16 |
+
+The service is one Go binary with no dependencies outside the standard library. It reads the
+SCIP protobuf format directly (`scip.go`, the fields of scip.proto v0.10.0 the queries use).
+
+## API
+
+Every `/v1` request needs `Authorization: Bearer <token>`, a projected ServiceAccount token
+issued for the audience `code-intel.assay.medici-finance.dev` (see Authentication). Repositories
+are named as `repos.json` lists them; a caller never passes a path. `sha` is a full commit id.
+
+| Request | Verb checked | Answer |
+|---|---|---|
+| `POST /v1/index {"repo","sha"}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait. |
+| `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
+| `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
+| `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
+| `POST /v1/enclosing {"repo","sha","path","line"[,"column"]}` | `get` | The innermost function, method or class around the position. |
+
+Lines and columns are one-based. Columns are in the index's position encoding (UTF-16 code
+units for scip-typescript and scip-python, UTF-8 bytes for the others); for ASCII lines they agree.
+
+Each query has a deadline (`CODE_INTEL_QUERY_TIMEOUT_MS`, 2 s) that includes loading the head's
+indexes, and a result cap (`CODE_INTEL_MAX_RESULTS`, 100; a request may ask for fewer, and
+`truncated` says when more exist). A query answers `status`:
+
+- `ok`, with results;
+- `not_indexed`: the head is not ready, its index could not be loaded (a failed load is
+  retried after a minute; a head over 4 million occurrences, counted across its units, is
+  refused by the worker), or no unit that
+  indexed successfully covers this file;
+- `timeout`: the deadline passed (authorization has its own 3 s budget before it). No partial result is returned. A load that outlives the
+  request continues, so the next query usually finds the head loaded;
+- `not_found`: no occurrence at that position, or no file of that path in the index;
+- `no_enclosing_ranges`: `enclosing` on a file whose indexer recorded no enclosing ranges, so
+  the service cannot tell a top-level line from one in a function.
+
+When some of a head's units failed (one Go module timed out, say), every answer from that head
+lists them in `incomplete`, so a references answer is never mistaken for the complete list.
+Such an answer never says `external`: the definition may be in the unit that failed. A source file no
+successful unit covers, or for which the indexer emitted nothing (outside `tsconfig.json`'s
+`include`, another platform's build constraint, a skipped file), answers `not_indexed`. A failed head is queued again by a new request
+after 10 minutes, at most three times in all (a run cut short by a shutdown does not count). A
+ready head stays as it is, failed units and all.
+
+The service never falls back to a name search.
+
+## Authentication
+
+`code-intel serve` checks each caller with the Kubernetes API, as an aggregated API server does:
+
+1. **TokenReview** with `spec.audiences: [CODE_INTEL_AUDIENCE]`. The token must be valid for that
+   audience. The pod's ordinary API token, issued for the API server's audience, is refused,
+   and a code-intel token cannot be used against the API server.
+2. **SubjectAccessReview** for the reviewed user: verb `get` or `create` on resource `indexes`
+   of API group `code-intel.assay.medici-finance.dev`, in the service's namespace, with the
+   repository as the resource name. No API server serves that group; RBAC grants it anyway: of the shipped roles
+   only `code-intel-client` does (wildcard subjects such as cluster-admin also pass), bound to the reviewer's `pr-agent` ServiceAccount.
+   Add `resourceNames` to the Role to limit it to some repositories.
+
+The service's own ServiceAccount is bound to `system:auth-delegator` (create TokenReviews and
+SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) and 5 s
+(refusal), keyed by a hash of token, verb and repository, so a revoked token can work for up to
+30 s. An unreachable API server refuses the request (503); outages are not cached. A TokenReview
+that refuses with an error (an expired or wrong-audience token, or a failing authentication
+backend) answers 401 and is not cached either.
+
+## The sandbox
+
+The pod has two containers, `api` and `worker`, sharing only the index volume. `api` holds the
+ServiceAccount token and never sees a checkout. `worker` mounts the reviewer's repos volume
+read-only and holds no token or credential. Both run as UID 65532 with a read-only root
+filesystem, no capabilities and the RuntimeDefault seccomp profile. Neither has forge or model
+credentials. See [k8s/code-intel](../k8s/code-intel) and the
+[k8s/README.md section](../k8s/README.md#code-intel-service-spike).
+
+For each request the worker:
+
+1. Reads the commit's tree from the read-only checkout (`git ls-tree`, then the blobs with
+   `git cat-file --batch`) and writes it into its scratch volume. Not `git archive`: that
+   applies the commit's own `.gitattributes`, so `export-ignore` could hide files from the
+   index. Only regular files and directories are written: symbolic links are left out, so no
+   indexer can be pointed outside the snapshot, and so are names holding a control character.
+   Limits: 100,000 files (the listing stops there), 2 GiB, 32 MiB per file (larger files are
+   skipped unread, and then answer `not_indexed`). A partial clone is refused:
+   the pinned git 2.39 cannot be told not to fetch missing objects. The id must name a commit
+   (not a tree or tag), and a checkout that borrows objects from other repositories
+   (`objects/info/alternates`) is refused, since a commit found there may be another
+   repository's.
+2. Detects the units to index: Python (`.py`, `.pyi`), TypeScript/JavaScript and Java once per repository;
+   each Go module (`go.mod`); each outermost Cargo workspace or crate. `vendor/` and
+   `third_party/` hold dependencies, not units.
+3. Runs one indexer at a time as a child process in its own process group, with an environment
+   built from nothing (no variable is inherited), a deadline per run
+   (`CODE_INTEL_INDEX_TIMEOUT_SECONDS`, 900) and per commit (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`,
+   3600). At the deadline the whole group is killed. Memory is capped by the worker container's
+   limit (4 GiB), with Node and the JVM given half of it (`CODE_INTEL_MEMORY_MB`, 2048).
+   rust-analyzer and scip-go have no heap flag: one that outgrows the limit gets the container
+   killed, and on restart the worker marks that head failed instead of running it again. It
+   also removes job directories a killed worker left in scratch. A head's indexes over
+   160 MiB, or 4 million occurrences, together are refused unit by unit; the api container
+   never loads more for one head. Indexer output goes to the
+   worker's log only: a status shows callers the exit status, never the indexer's messages.
+4. Checks each index decodes and has documents, then publishes it under
+   `indexes/<repo>/<sha>/<toolset>/`, where the toolset id hashes every indexer's name and
+   version, plus the runtimes they run on (Go toolchain, JDK, Node, Cargo) and a revision of the
+   worker's indexing rules: an index is stored by (repository, commit, indexer versions). Queue
+   entries an image with another toolset left are moved to this toolset's queue, unless this
+   toolset already has that head.
+
+Files whose names hold a control character are left out of the snapshot (a newline could
+split a name into extra javac arguments in the `@argfile`).
+
+### Known gaps
+
+- **Indexers are the trust boundary.** Indexer processes run in the worker container, which can
+  read every checkout on the repos volume and write the index volume. Nothing here runs
+  repository code, but a bug in Pyright, TypeScript, javac, `go list` or rust-analyzer that a
+  crafted repository could exploit would reach other repositories' code and indexes. A
+  repository's own configuration (a tsconfig `include`, a Pyright `extraPaths`, a go.mod
+  `replace`) can already point an indexer at another checkout; the API drops documents outside
+  the repository, but the indexer has read them, and an in-repository occurrence of a symbol
+  defined there still answers with its SCIP symbol string (names and paths, not code). Before production: run each index job in its
+  own pod (a Job with only that checkout, no index volume, its output copied back), or at least
+  in a user namespace.
+- **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
+  for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
+- **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
+  GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
+  limit even the reviewer to some repositories.
+- **No eviction.** Old heads are never deleted from the index volume.
+- **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
+  the api container with it. A head is indexed at most three times; a commit that keeps
+  killing the worker then stays failed. Each configured repository may hold its share of the
+  index queue (all of it when only one is configured), and the worker alternates between
+  repositories that have requests waiting. Beyond 64 Go modules, or 64 Cargo workspaces, the
+  rest are recorded as one failed unit per language.
+- **Shared object stores.** A checkout with `objects/info/alternates` is refused, but the
+  commit need not be on a ref (pull request heads fetched by id are not). A checkout whose
+  object store holds another repository's commits some other way (a worktree of a shared
+  mirror, a fetch from another remote) could be asked to index such a commit under its own name.
+- **A stray `.js` file** anywhere outside the skipped directories adds a whole-repository
+  TypeScript unit (`--infer-tsconfig`), which can spend its 900 s limit on minified bundles.
+- **Memory under churn.** An evicted head stays in memory while a query that already holds it
+  finishes (up to the 2 s deadline), on top of `MaxLoaded` heads and one load.
+- **Rust.** Only the outermost Cargo.toml of a tree is indexed, so crates below a root crate that
+  are not workspace members (`fuzz/`, `benches/`) are not.
+
+The NetworkPolicy allows the pod no egress but the API server's address (for the reviews), and
+ingress only from the reviewer's pods. The image has no Python interpreter, no package manager
+for any language, no `rustc`, and no Gradle or Maven.
+
+### What runs, per language
+
+| Language | What executes | What is prevented | Precision cost |
+|---|---|---|---|
+| Python | Node running Pyright. | `--environment` names an empty package list and `--project-version` is given, so scip-python runs neither `pip` nor `git`. No Python interpreter exists for Pyright to run (it would otherwise run one, in the repository's directory, to find search paths). | Third-party imports resolve to a declared external symbol, with no location. |
+| TypeScript/JS | Node running the TypeScript compiler API. | No package manager; `node_modules` is not installed. TypeScript does not load tsconfig language-service plugins when compiling. | Types from dependencies are missing; calls through them may not resolve. |
+| Go | `go list` (through `go/packages`) and the type checker. | `GOTOOLCHAIN=local`, `GOPROXY=off`, `GOFLAGS=-mod=vendor` when the module has `vendor/modules.txt` (else `-mod=mod`), `GOWORK=off`, `GOENV=off`, `CGO_ENABLED=0` (no cgo, so no `pkg-config` or C compiler), an empty module cache. | Dependencies resolve from a checked-in `vendor/` tree; without one their symbols are unresolved. The repository's own packages are indexed. |
+| Java | `javac` with `-proc:none` (no annotation processor runs) and the pinned scip javac plugin, over the source files alone; then `scip-java aggregate`. Code is compiled, never run. javac's exit 1 (compile errors, expected without dependency jars) is tolerated; any other exit fails the unit. | No build tool is run or read (no Gradle or Maven: both execute repository code). No dependency jars. | Members of unresolved dependency types are not indexed; Lombok and other annotation-processor output is absent. |
+| Rust | `rust-analyzer scip` and `cargo metadata`/`cargo locate-project` (manifest reading only). | Build scripts and proc macros disabled; `CARGO_NET_OFFLINE`; an empty `CARGO_HOME`; `.cargo/config*`, `rust-toolchain*`, `rust-analyzer.toml` and `rust-project.json` files are removed from the snapshot first (they can name a `rustc` wrapper, a toolchain to install, build-script commands, or a sysroot whose `rustc` would run). No `rustc` is shipped, so `cargo metadata` falls back to `--no-deps`. | No dependency crates or standard library. Items generated by proc macros (`#[derive(Serialize)]` impls, `#[tokio::main]` bodies) and by `build.rs` (`include!(concat!(env!("OUT_DIR"), ...))`) are missing. |
+
+`ci/smoke-code-intel.sh` checks this in the built image: a repository with one module per
+language, indexed with no network in the hardened runtime, must resolve a call site per
+language, and a Cargo build script and `.cargo/config.toml` rustc wrapper that would leave a
+marker must not run.
+
+## Warming indexes (not implemented)
+
+The spike implements the endpoint and the manual trigger below. Two triggers would keep heads
+indexed before `/review`:
+
+- **Nightly, for default branches**: a step in the repository-index CronJob
+  (`k8s/repository-index.yaml`), or a sibling CronJob running as the `pr-agent`
+  ServiceAccount, that posts `POST /v1/index` for each managed project's synced head.
+- **On push**: the sync service, after it fetches a pull request head, posts the same request
+  asynchronously, so the head is usually indexed by the time `/review` runs. The reviewer then
+  queries with a short deadline and treats `not_indexed` and `timeout` as "no evidence".
+
+Manual trigger, from a workstation with access to the namespace:
+
+```sh
+TOKEN=$(kubectl -n pr-agent create token pr-agent --audience code-intel.assay.medici-finance.dev --duration 10m)
+kubectl -n pr-agent port-forward svc/code-intel 8080:8080 &
+curl -sS -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"repo":"github.com/medici-finance/assay-pr-agent","sha":"<full sha>"}' http://127.0.0.1:8080/v1/index
+```
+
+`kubectl port-forward` reaches the pod from the node's side, so the ingress rule does not stop
+it; the token check still applies.
+
+## Build and test
+
+```sh
+cd code-intel && GOPROXY=off go test ./...          # unit tests, stub indexers
+docker build -f code-intel/Dockerfile -t code-intel code-intel
+ci/smoke-code-intel.sh code-intel                   # the real indexers, no network
+```
+
+The image is about 1.1 GB (a JDK, a Go toolchain and Node). It builds for linux/amd64 and
+linux/arm64. `.github/workflows/code-intel-container.yml` builds and smoke-tests it on both
+platforms for a pull request that touches it, and publishes it to
+`ghcr.io/medici-finance/assay-pr-agent-code-intel` through `ci/publish-image.sh` on every push
+to `main` (`sha-<commit>`, `main`, `latest`) and every tag, for the platforms the
+`IMAGE_PLATFORMS` repository variable lists (linux/amd64 when unset), after the smoke test
+passes on each. A tag is published under its own name, except a reserved or
+registry-incompatible one (`main`, `latest`, `sha-…`, `git-ref-…`, or a name outside the
+registry tag grammar), which becomes `git-ref-<hash>`. The publish log prints each name it
+pushed with its digest (`<name>: digest: sha256:…`); pin that digest. See the repository
+README's Container CI section.
+
+## Local comparison
+
+```sh
+go build -o /tmp/code-intel ./code-intel
+# CODE_INTEL_TOOLSET and the CODE_INTEL_* indexer paths must name locally installed indexers.
+uv run --frozen --python 3.12 python code-intel/compare.py --repo NAME --checkout CLONE \
+    --code-intel /tmp/code-intel --data DIR --scratch DIR --cache-dir DIR --out rows.jsonl MERGE...
+```

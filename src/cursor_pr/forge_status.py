@@ -79,7 +79,7 @@ def annotation_rows(findings, withheld):
     rows = []
     for f in sorted(findings, key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
-        if not (safe_path(f["path"]) and type(line) is int and line > 0
+        if not (f.get("anchored", True) and safe_path(f["path"]) and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
             continue
         label = severity.label(f, withheld=withheld)
@@ -91,8 +91,10 @@ def annotation_rows(findings, withheld):
 
 
 def annotations(value, *, withheld=()):
-    """Model annotations ranked and capped as they always were; policy findings take only the slots left over."""
-    rows = annotation_rows(value["findings"], withheld)[:ANNOTATIONS]
+    """Model annotations ranked and capped as they always were; policy findings take only the slots left over.
+    Only the findings within the cap: the ones past it are in the review comment, the JSON report and SARIF, and
+    as annotations they could take the check run past what the forge helper publishes."""
+    rows = annotation_rows([f for f in value["findings"] if not f.get("beyond_cap")], withheld)[:ANNOTATIONS]
     spare = ANNOTATIONS - len(rows)
     return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 
@@ -116,10 +118,20 @@ def attribution(value):
     return "\n\n" + footer_line(receipt) if isinstance(receipt, dict) and "agent_version" in receipt else ""
 
 
+def limit_note(value):
+    """Fixed text and counts, when model findings past the cap have no annotation."""
+    past = sum(bool(f.get("beyond_cap")) for f in value["findings"])
+    if not past:
+        return ""
+    return (f"\n\nAnnotations mark the model findings within the cap only; the {past} past it have none. "
+            "The JSON report and the SARIF log list every finding.")
+
+
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):
     body = {"name": NAME, "head_sha": head, "status": "completed",
             "conclusion": "success" if value["state"] in COMPLETE else "failure", "details_url": url,
-            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}{attribution(value)}",
+            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}{limit_note(value)}"
+                                                  f"{attribution(value)}",
                        "annotations": annotations(value, withheld=withheld)}}
     if external_id is not None:
         body["external_id"] = external_id  # Lets a failed rerun tell its own check from another review's.

@@ -196,6 +196,58 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
   `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod
   Security level. It needs no writable volume.
 
+## Code-intel service (spike)
+
+`k8s/code-intel/` deploys the [code-intel prototype](../code-intel/README.md) (issue #235): SCIP
+definition, references and enclosing queries for one commit of a configured repository. It is a
+spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the reviewer does not call it. Pin
+an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
+digest on both `image:` lines of `deployment.yaml`, set the API server address in `network.yaml`, then:
+
+```sh
+kubectl apply -k k8s/code-intel
+kubectl -n pr-agent rollout status deploy/code-intel
+```
+
+- **Pulling the image.** GHCR creates a new package as private, so the
+  `assay-pr-agent-code-intel` package is private until its owner changes its visibility
+  (the package's settings on GitHub). For a private package, as for the reviewer image,
+  create a pull secret in the namespace with a token that has `read:packages`, and
+  uncomment `imagePullSecrets` in `deployment.yaml`:
+
+  ```sh
+  kubectl -n pr-agent create secret docker-registry ghcr-pull --docker-server=ghcr.io \
+    --docker-username=<github-user> --docker-password="$GHCR_READ_TOKEN"
+  ```
+
+  If `ghcr-pull` already exists for the reviewer image, reuse it: its token reads both
+  packages when its account can. The Deployment pulls with that secret; the `code-intel`
+  ServiceAccount needs none.
+
+- **Identity.** The pod runs as its own `code-intel` ServiceAccount, bound to
+  `system:auth-delegator` only. Its token is a projected volume mounted into the `api`
+  container only; `automountServiceAccountToken` is off for the pod.
+- **Callers.** A request must carry a projected token with the audience
+  `code-intel.assay.medici-finance.dev`. The service checks it with a TokenReview, then asks a
+  SubjectAccessReview whether the caller may `get` or `create` `indexes` in the
+  `code-intel.assay.medici-finance.dev` group, named after the repository. The
+  `code-intel-client` Role grants that to the `pr-agent` ServiceAccount only.
+  `reviewer-client.yaml`, not applied by the Kustomization, is the patch that runs the
+  reviewer pod as `pr-agent` and mounts such a token into the `reviewer` container.
+- **Network.** Ingress only from the `pr-agent` pods on 8080. Egress only to the API server,
+  for the reviews; the address is cluster-specific and the file ships a documentation address
+  (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a
+  `CiliumNetworkPolicy` with `toEntities: [kube-apiserver]` says the same without an address.
+  `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`.
+- **Volumes.** The `worker` container mounts `pr-agent-repos` read-only (so the pod is
+  scheduled on the reviewer's node: the volume is ReadWriteOnce) and writes indexes to its own
+  `code-intel-indexes` volume. `code-intel-repos` lists the repositories callers may name.
+- **Limits.** `api`: 1 CPU, 3Gi, up to 2 heads decoded in memory plus one load, `GOMEMLIMIT` 2400MiB, at most
+  160 MiB of index per head. `worker`: 2 CPU, 4Gi, one
+  indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume.
+- Both containers run as UID 65532 with a read-only root filesystem, no capabilities and the
+  `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod Security level.
+
 ## Isolated reviewer and shepherd
 
 Use the standalone `k8s/isolated` Kustomization for the separate setup,
