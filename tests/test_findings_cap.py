@@ -369,7 +369,9 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
         self.assertEqual(len(sent), first)
         self.assertEqual(len(set(sent)), len(sent))
-        self.assertEqual(sent, self.posts(report))
+        joined = "".join(sent)
+        for n in range(1, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
 
     def test_a_retry_after_an_upgrade_continues_from_the_rows_the_posted_summary_holds(self):
         report = self.report(6, 80, message="m" * 200)
@@ -406,6 +408,273 @@ class MoreFindingsTests(unittest.TestCase):
         joined = "".join(sent)
         for n in range(7, 87):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def receipted(self, report):
+        report.update(agent_version="0.1.0", models=["m"], max_input_tokens=40000, estimated_input_tokens=100,
+                      model_invocations=1, coverage={})
+        report["receipt"] = cli.receipt.build(report)
+        return report
+
+    def test_a_retry_that_screens_more_rows_never_posts_a_finding_twice(self):
+        # Run 1 clears the first group and gets no answer on the second; run 2 clears them all and rebuilds the
+        # follow-ups, whose bodies then differ from run 1's: each finding still appears once.
+        report = self.receipted(self.report(6, 40, message="m" * 900))
+        sent, answer = [], {"run": 1, "asks": 0}
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication":
+                answer["asks"] += 1
+                if answer["run"] == 1 and answer["asks"] > 1:
+                    raise subprocess.TimeoutExpired("pr-agent-forge", 15)
+            elif not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            first = len(sent)
+            self.assertGreater(first, 1)
+            answer["run"] = 2
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+        self.assertGreater(len(sent), first)
+        self.assertEqual(sum(body.startswith(f"Cursor review of {self.head}\n") for body in sent), 1)
+        joined = "".join(sent)
+        for n in range(7, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_quoted_markup_in_a_finding_past_the_cap_never_reposts_the_summary_rows(self):
+        report = self.receipted(self.report(6, 3))
+        report["findings"][6]["message"] = "It renders </details> from user input."
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+        self.assertEqual(len(sent), 1, "everything fits the summary: the retry posts nothing")
+        for n in range(7, 10):
+            self.assertEqual(sent[0].count(f"` Finding {n} `"), 1, n)
+
+    def test_the_publication_records_hold_finding_identities_not_bodies(self):
+        report = self.receipted(self.report(6, 40, message="m" * 900))
+
+        def forge(verb, project, *, publication, **_):
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            publications = Path(tmp) / "publications"
+            publications.mkdir()
+            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(list(publications.glob("*.body")), [])
+            recorded = list(publications.glob("*.shown"))
+            self.assertEqual(len(recorded), 1)
+            self.assertLess(recorded[0].stat().st_size, 4096)
+
+    def test_a_retry_never_takes_a_summary_past_its_limit_of_follow_ups(self):
+        report = self.receipted(self.report(6, 80, message="m" * 900))
+        sent, failing = [], [False]
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                if failing[0]:
+                    failing[0] = False
+                    raise source.ReviewError("interrupted")
+                sent.append(publication["Body"])
+
+        with patch.object(more_findings, "MAX_FOLLOW_UPS", 2), tempfile.TemporaryDirectory() as tmp, \
+                patch.object(source, "run_forge", side_effect=forge):
+            # Run 1 posts the summary and both follow-ups; the second counts the findings past the limit.
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(len(sent), 3)
+            self.assertIn("not posted: past the limit of 2 follow-up comments", sent[-1])
+            # A retry posts none of the findings held back past the limit.
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(len(sent), 3)
+        sent.clear()
+        with patch.object(more_findings, "MAX_FOLLOW_UPS", 2), tempfile.TemporaryDirectory() as tmp, \
+                patch.object(source, "run_forge", side_effect=forge):
+            # Run 1 posts the summary and one follow-up, then fails; a retry may post only one more.
+            calls = [0]
+            original = forge
+
+            def failing_second(verb, project, *, publication, **options):
+                if verb == "comment" and not publication["AlreadyPosted"]:
+                    calls[0] += 1
+                    if calls[0] == 3:
+                        raise source.ReviewError("interrupted")
+                return original(verb, project, publication=publication, **options)
+
+            with patch.object(source, "run_forge", side_effect=failing_second):
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+        self.assertEqual(len(sent), 3, "the summary and two follow-ups in all")
+
+    def test_security_findings_apart_only_by_rule_or_side_have_their_own_identity(self):
+        finding = {"path": "app.py", "line": 1, "end_line": 1, "title": "T", "message": "M", "rule": "R1"}
+        self.assertNotEqual(cli.finding_id(finding), cli.finding_id(dict(finding, rule="R2")))
+        self.assertNotEqual(cli.finding_id(finding), cli.finding_id(dict(finding, side="base")))
+
+    def test_a_follow_up_is_credited_with_the_findings_it_carried_not_with_rows_that_read_alike(self):
+        # Two findings apart only by their end line render the same row; one per follow-up, the second fails.
+        items = [("first", "- ` a.py `:1 — ` Same `. ` Same. `"), ("second", "- ` a.py `:1 — ` Same `. ` Same. `")]
+        posts = []
+
+        def post(project, number, head, body, state, **options):
+            posts.append(body)
+            if len(posts) == 2:
+                raise source.ReviewError("interrupted")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "post_comment", side_effect=post), \
+                patch.object(more_findings, "COMMENT_BYTES", more_findings.FOLLOW_UP_RESERVE + 40):
+            record = Path(tmp) / "summary.followed"
+            cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
+            self.assertEqual(cli.followed(record), ({"first"}, 1))
+            cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
+            self.assertEqual(cli.followed(record), ({"first", "second"}, 2))
+        self.assertEqual(len(posts), 3)
+
+    def test_a_summary_the_released_build_posted_keeps_its_rows_after_the_upgrade(self):
+        # The released build kept the summary's whole body instead of a record. A replay after the upgrade reads
+        # it once for the rows its section shows, records them, removes the body, and posts none of them again.
+        report = self.receipted(self.report(6, 3, message="It renders </details> from user input."))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            publications = Path(tmp) / "publications"
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            (summary,) = sent
+            (record,) = publications.glob("*.shown")
+            record.unlink()
+            legacy = record.with_suffix(".body")
+            legacy.write_text(summary)
+            # The migrating replay gets no answer from the helper: its own screening clears none of the rows.
+            with patch.object(cli, "check_publication", side_effect=subprocess.TimeoutExpired("forge", 15)):
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+            self.assertEqual(sent, [summary])
+            self.assertFalse(legacy.exists())
+            self.assertEqual(len(json.loads(record.read_text())), 3)
+            # A later replay that clears them all still posts none of the rows the summary shows.
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(sent, [summary])
+
+    def test_findings_a_retry_cannot_post_past_the_follow_up_limit_are_counted(self):
+        report = self.receipted(self.report(6, 80, message="m" * 900))
+        answers = {"run": 1}
+
+        def forge(verb, project, *, publication, **_):
+            # Run 1 gets no answer past the first group, so it posts fewer rows; run 2 clears the rest.
+            if verb == "check-publication" and answers["run"] == 1 and "Finding 40 " in publication["Body"]:
+                raise subprocess.TimeoutExpired("pr-agent-forge", 15)
+
+        with patch.object(more_findings, "MAX_FOLLOW_UPS", 1), tempfile.TemporaryDirectory() as tmp, \
+                patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            answers["run"] = 2
+            retry = copy.deepcopy(report)
+            cli.publish("acme/app#1", self.head, retry, project=self.project(tmp), state=Path(tmp))
+        self.assertEqual(retry["follow_ups"]["state"], "limit-reached")
+        self.assertGreater(retry["follow_ups"]["not_posted"], 0)
+        check = forge_status.github(dict(retry, head=self.head), "https://example.org", "reviewed", "Detail.",
+                                    self.head)
+        self.assertIn(f"{retry['follow_ups']['not_posted']} of them were not posted in any comment",
+                      check["output"]["summary"])
+
+    def test_the_migration_counts_each_line_once_for_findings_whose_rows_read_alike(self):
+        body = "\n".join(["Summary", "", "<details><summary>More findings: 2 past the 6-finding cap</summary>", "",
+                          "- same row", "1 more finding in the follow-up comments below.", "", "</details>"])
+        self.assertEqual(cli.legacy_section_ids(body, [("a", "- same row"), ("b", "- same row")]), {"a"})
+
+    def test_a_follow_up_posted_but_not_recorded_is_not_posted_again_under_another_number(self):
+        report = self.receipted(self.report(6, 40, message="m" * 900))
+        sent, remember, calls = [], cli.remember_followed, []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        def stops_after_the_second_post(record, ids, key):
+            calls.append(key)
+            if len(calls) != 2:  # The run stops between posting follow-up 2 and recording it.
+                remember(record, ids, key)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with patch.object(cli, "remember_followed", side_effect=stops_after_the_second_post):
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+            first = len(sent)
+            self.assertGreater(first, 2)
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+        self.assertEqual(len(sent), first, "the retry renumbers follow-up 2 but carries the same findings")
+        joined = "".join(sent)
+        for n in range(7, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_a_follow_up_the_released_build_posted_is_recognised_by_its_body(self):
+        # The released build keyed a follow-up's receipt by its body and kept no record of it.
+        report = self.receipted(self.report(6, 40, message="m" * 900))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            publications = Path(tmp) / "publications"
+            # As the released build left it: follow-up receipts keyed by body, and no follow-up record.
+            (summary_record,) = publications.glob("*.shown")
+            for marker in publications.glob("*.posted"):
+                if marker.stem != summary_record.stem:
+                    marker.unlink()
+            for record in publications.glob("*.followed"):
+                record.unlink()
+            project = self.project(tmp)
+            for body in sent[1:]:
+                key = source.publication_keys(project, 1, self.head, body)[0]
+                (publications / (key + ".posted")).write_text("posted\n")
+            first = len(sent)
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=project, state=Path(tmp))
+        self.assertEqual(len(sent), first)
+
+    def test_a_last_follow_up_that_now_counts_findings_not_posted_is_not_taken_for_one_that_counted_none(self):
+        # Run 1 posted follow-ups 1 and 2 (the last, counting none) and stopped before recording the second. The
+        # retry clears more findings, so its last follow-up also counts some as not posted: it must be posted.
+        items = [(f"f{n}", f"- ` a.py `:{n} — ` F{n} `. ` M. `") for n in range(1, 4)]
+        posts = []
+
+        def post(project, number, head, body, state, **options):
+            posts.append(options.get("dedupe_body"))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "post_comment", side_effect=post), \
+                patch.object(more_findings, "COMMENT_BYTES", more_findings.FOLLOW_UP_RESERVE + 40), \
+                patch.object(more_findings, "MAX_FOLLOW_UPS", 2):
+            record = Path(tmp) / "summary.followed"
+            remember = cli.remember_followed
+            with patch.object(cli, "remember_followed",
+                              side_effect=lambda r, ids, key: None if len(posts) == 2 else remember(r, ids, key)):
+                cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items[:2], 6, record=record)
+            cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
+        self.assertEqual(len(posts), 3)
+        self.assertNotEqual(posts[1], posts[2], "the retry's last follow-up settles more, so it has its own key")
+
+    def test_a_follow_up_two_runs_post_counts_once(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            record = Path(tmp) / "summary.followed"
+            key = cli.follow_up_key("Review", [("a", "row a"), ("b", "row b")])
+            cli.remember_followed(record, ["a", "b"], key)
+            cli.remember_followed(record, ["a", "b"], key)
+            self.assertEqual(cli.followed(record), ({"a", "b"}, 1))
 
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))
@@ -698,8 +967,8 @@ class MoreFindingsTests(unittest.TestCase):
         report = {"provider": "cursor", "state": "reviewed", "head": self.head, "findings": findings,
                   "dropped": [], "omitted": [], "security": {"answered": True}}
         text = "\n".join(security.comment(report))
-        self.assertIn("**Findings**\n\n1 more finding past the 8-finding cap follows the others, under More "
-                      "findings below, and in follow-up comments when this one cannot hold them.\n\n1 more finding past the cap left out: they "
+        self.assertIn("**Findings**\n\n1 more finding past the 8-finding cap follows the others, in this "
+                      "comment or in follow-up comments.\n\n1 more finding past the cap left out: they "
                       "could not be cleared for publication.\n", text)
 
     def test_a_follow_up_is_the_reviewers_own_comment_not_discussion(self):
@@ -715,8 +984,8 @@ class MoreFindingsTests(unittest.TestCase):
         with patch.object(more_findings, "fitted_section", return_value=[]):
             summary, *follow = self.posts(report)
         self.assertNotIn("<details>", summary)
-        self.assertIn("3 more findings past the 6-finding cap follow the others, under More findings below, and "
-                      "in follow-up comments when this one cannot hold them.", summary)
+        self.assertIn("3 more findings past the 6-finding cap follow the others, in this comment or in "
+                      "follow-up comments.", summary)
         self.assertEqual(len(follow), 1)
 
     def test_findings_past_the_cap_leave_room_to_the_reading_order(self):
