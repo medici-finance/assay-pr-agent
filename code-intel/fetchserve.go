@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -39,6 +40,11 @@ var (
 // snapshotEntriesTrailer carries the number of tar entries sent, after the last one: a stream cut
 // at an entry boundary still reads as a complete tar, so the count is what says it is whole.
 const snapshotEntriesTrailer = "X-Snapshot-Entries"
+
+// snapshotErrorTrailer, sent instead of the count, says the service could not read the tree it
+// had started to send. That is the commit's (or the clone's), not the connection's: the head
+// spends an attempt, as for any snapshot that fails.
+const snapshotErrorTrailer = "X-Snapshot-Error"
 
 // minAuthSecret is the shortest shared secret the service accepts.
 const minAuthSecret = 32
@@ -148,7 +154,8 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	if err := s.ensure(ctx, repo, req.SHA); err != nil {
 		if ctx.Err() != nil {
-			return
+			// The worker hung up, or the service is stopping: nothing to answer.
+			panic(http.ErrAbortHandler)
 		}
 		if errors.Is(err, errVolumeFull) || errors.Is(err, errNoCredential) {
 			refuse(w, http.StatusServiceUnavailable, true, err.Error())
@@ -164,23 +171,34 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Content-Type", "application/x-tar")
-	w.Header().Set("Trailer", snapshotEntriesTrailer)
+	w.Header().Set("Trailer", snapshotEntriesTrailer+", "+snapshotErrorTrailer)
 	w.WriteHeader(http.StatusOK)
 	sctx, cancel := context.WithTimeout(ctx, s.stream)
 	defer cancel()
 	if err := writeTar(sctx, w, dir, s.f.home, entries, s.lim); err != nil {
 		s.logf("%s@%s: streaming the snapshot: %v", req.Repo, req.SHA[:12], err)
-		// Cut the connection: the worker sees a broken stream, never a short one that ends well.
-		panic(http.ErrAbortHandler)
+		if ctx.Err() != nil {
+			panic(http.ErrAbortHandler) // the worker hung up, or the service is stopping
+		}
+		// Ended with the reason and no count: the worker never takes it for a whole snapshot.
+		w.Header().Set(snapshotErrorTrailer, strings.Map(func(r rune) rune {
+			if r < 0x20 || r == 0x7f {
+				return ' '
+			}
+			return r
+		}, err.Error()))
+		return
 	}
 	w.Header().Set(snapshotEntriesTrailer, strconv.Itoa(len(entries)))
 }
 
-// httpServer serves the handler with bounds on reading the request; the response, a snapshot,
-// is bounded by the stream deadline instead.
+// httpServer serves the handler with a bound on reading the request's headers; its body is read
+// through a 4 KiB limit, and the response is bounded by the fetch and stream deadlines. No
+// ReadTimeout: once it passes, net/http ends the request's context, and with it a fetch or
+// stream that legitimately runs longer.
 func (s *FetchServer) httpServer(addr string) *http.Server {
 	return &http.Server{Addr: addr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+		IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
 }
 
 // serveFetch is `code-intel fetch`: the fetch service, until ctx ends.
@@ -192,6 +210,8 @@ func serveFetch(ctx context.Context, addr string, s *FetchServer) error {
 	// any clone goes now, not only when its own repository is next asked for.
 	clearAllLeftovers(s.f.root)
 	srv := s.httpServer(addr)
+	// Stopping ends every request's context, so a running fetch is killed rather than waited for.
+	srv.BaseContext = func(net.Listener) context.Context { return ctx }
 	failed := make(chan error, 1)
 	go func() {
 		s.logf("fetch service listening on %s (%d repositories with a remote)", addr, len(s.f.locks))
@@ -233,8 +253,17 @@ func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir strin
 	if err != nil {
 		return Snapshot{}, unavailable("the shared secret: %v", err)
 	}
+	parent := ctx
 	ctx, cancel := context.WithTimeout(ctx, c.Wait)
 	defer cancel()
+	// The worker stopping is reported as itself; the service taking longer than its own bounds
+	// allow is not the commit's fault.
+	gone := func(err error) error {
+		if parent.Err() != nil {
+			return parent.Err()
+		}
+		return unavailable("%v", err)
+	}
 	body, _ := json.Marshal(fetchRequest{Repo: repo.Name, Remote: repo.Remote, SHA: sha})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(c.URL, "/")+"/v1/snapshot",
 		bytes.NewReader(body))
@@ -249,10 +278,7 @@ func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir strin
 	}
 	resp, err := client.Do(req)
 	if err != nil {
-		if ctx.Err() != nil {
-			return Snapshot{}, ctx.Err()
-		}
-		return Snapshot{}, unavailable("%v", err)
+		return Snapshot{}, gone(err)
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
@@ -272,7 +298,7 @@ func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir strin
 	snap.Seconds = time.Since(start).Seconds()
 	if err != nil {
 		if ctx.Err() != nil {
-			return snap, ctx.Err()
+			return snap, gone(ctx.Err())
 		}
 		if stream.err != nil {
 			// The stream broke (the service restarted, the connection dropped): not the commit's
@@ -284,6 +310,9 @@ func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir strin
 	// Read to the end, so the trailer arrives; anything after the tar is ignored.
 	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20)); err != nil {
 		return snap, unavailable("the snapshot stream broke: %v", err)
+	}
+	if msg := resp.Trailer.Get(snapshotErrorTrailer); msg != "" {
+		return snap, fmt.Errorf("the fetch service could not read the snapshot: %s", msg)
 	}
 	if got := resp.Trailer.Get(snapshotEntriesTrailer); got == "" || got != strconv.Itoa(snap.Files+snap.Skipped) {
 		return snap, unavailable("the snapshot was incomplete")

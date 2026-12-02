@@ -102,8 +102,11 @@ func TestFetchServiceRefusals(t *testing.T) {
 func TestFetchServiceOutlivesItsReadTimeout(t *testing.T) {
 	bare, _, prSHA := remoteRepo(t)
 	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	// Past ReadTimeout, net/http would end the request's context, and the fetch with it.
+	if srv := (&FetchServer{}).httpServer(""); srv.ReadTimeout != 0 || srv.WriteTimeout != 0 {
+		t.Fatalf("read %s, write %s", srv.ReadTimeout, srv.WriteTimeout)
+	}
 	_, client := testFetchService(t, Repos{repoName: repo}, repo, func(s *FetchServer, srv *http.Server) {
-		srv.ReadTimeout = 300 * time.Millisecond
 		// A fetch that takes longer than reading a request may.
 		s.ensure = func(ctx context.Context, r Repo, sha string) error {
 			select {
@@ -165,6 +168,20 @@ func TestSnapshotClientTellsALostServiceFromABadCommit(t *testing.T) {
 			rw.WriteString("0\r\nX-Snapshot-Entries: 3\r\n\r\n")
 			rw.Flush()
 		}, true},
+		// The service could not read the tree it had started to send: the commit's, not the
+		// connection's, whether it stopped at an entry boundary or inside one.
+		"a tree the service could not read": {func(_ net.Conn, rw *bufio.ReadWriter) {
+			rw.WriteString(strings.Replace(head, "X-Snapshot-Entries", "X-Snapshot-Entries, X-Snapshot-Error", 1))
+			chunked(rw, whole[:1024])
+			rw.WriteString("0\r\nX-Snapshot-Error: git cat-file: unexpected\r\n\r\n")
+			rw.Flush()
+		}, false},
+		"a tree the service stopped inside": {func(_ net.Conn, rw *bufio.ReadWriter) {
+			rw.WriteString(strings.Replace(head, "X-Snapshot-Entries", "X-Snapshot-Entries, X-Snapshot-Error", 1))
+			chunked(rw, whole[:700])
+			rw.WriteString("0\r\nX-Snapshot-Error: git cat-file: unexpected\r\n\r\n")
+			rw.Flush()
+		}, false},
 		"whole": {func(_ net.Conn, rw *bufio.ReadWriter) {
 			rw.WriteString(head)
 			chunked(rw, whole)
@@ -328,5 +345,69 @@ func TestFetchServiceURL(t *testing.T) {
 	t.Setenv("CODE_INTEL_FETCH_URL", "http://127.0.0.1:9")
 	if u, _ := fetchServiceURL(); u != "http://127.0.0.1:9" {
 		t.Fatal(u)
+	}
+}
+
+func TestSnapshotClientWaitIsNotTheCommits(t *testing.T) {
+	hold := make(chan struct{})
+	defer close(hold)
+	client := fakeSnapshotServer(t, func(net.Conn, *bufio.ReadWriter) { <-hold })
+	client.Wait = 300 * time.Millisecond
+	repo := Repo{Name: repoName, Remote: "https://h/o/r"}
+	sha := strings.Repeat("8", 40)
+	// The service took longer than its own bounds allow: no attempt is spent.
+	if _, err := client.Snapshot(context.Background(), repo, sha, t.TempDir(), DefaultSnapshotLimits); !errors.Is(err, ErrFetchUnavailable) {
+		t.Fatalf("%v", err)
+	}
+	// The worker stopping is reported as itself.
+	ctx, cancel := context.WithTimeout(context.Background(), 100*time.Millisecond)
+	defer cancel()
+	client.Wait = time.Minute
+	if _, err := client.Snapshot(ctx, repo, sha, t.TempDir(), DefaultSnapshotLimits); !errors.Is(err, context.DeadlineExceeded) || errors.Is(err, ErrFetchUnavailable) {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestStoppingTheServiceStopsItsFetches(t *testing.T) {
+	repo := Repo{Name: repoName, Remote: "https://h/o/r"}
+	f, _ := testFetcher(t, repo)
+	auth := filepath.Join(t.TempDir(), "secret")
+	os.WriteFile(auth, []byte(testFetchSecret), 0o600)
+	s := NewFetchServer(f, Repos{repoName: repo}, auth, DefaultSnapshotLimits, time.Minute)
+	s.logf = func(string, ...any) {}
+	started := make(chan struct{})
+	s.ensure = func(ctx context.Context, _ Repo, _ string) error {
+		close(started)
+		<-ctx.Done() // a fetch that would run for minutes
+		return ctx.Err()
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	addr := l.Addr().String()
+	l.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- serveFetch(ctx, addr, s) }()
+	client := &SnapshotClient{URL: "http://" + addr, AuthFile: auth, Wait: time.Minute}
+	go func() {
+		for i := 0; i < 100; i++ {
+			if _, err := client.Snapshot(context.Background(), repo, strings.Repeat("8", 40), t.TempDir(), DefaultSnapshotLimits); err != nil &&
+				strings.Contains(err.Error(), "refused") {
+				time.Sleep(20 * time.Millisecond)
+				continue
+			}
+			return
+		}
+	}()
+	<-started
+	start := time.Now()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("stopping waited %s for a fetch", took)
 	}
 }
