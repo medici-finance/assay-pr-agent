@@ -204,7 +204,9 @@ spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the revi
 an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
 digest on both `image:` lines of `deployment.yaml` and the one in `fetch.yaml`, set the API
 server address in `network.yaml`, create the shared secret the worker presents to the fetch
-service, then apply:
+service, then apply. The `pr-agent` namespace must exist first (apply `pr-agent.yaml`): the
+secret needs it, and without it the apply creates only its one cluster-wide object, a
+ClusterRoleBinding, for which it needs cluster-wide rights.
 
 ```sh
 kubectl -n pr-agent create secret generic code-intel-fetch-auth \
@@ -213,10 +215,6 @@ kubectl apply -k k8s/code-intel
 kubectl -n pr-agent rollout status deploy/code-intel-fetch
 kubectl -n pr-agent rollout status deploy/code-intel
 ```
-
-The `pr-agent` namespace must exist first (apply `pr-agent.yaml`). The apply needs cluster-wide
-rights for one object, a ClusterRoleBinding; without the namespace, that is the only object it
-creates.
 
 - **Pulling the image.** GHCR creates a new package as private, so the
   `assay-pr-agent-code-intel` package is private until its owner changes its visibility
@@ -315,7 +313,10 @@ creates.
 `CODE_INTEL_CALLER_SERVICEACCOUNT` (`pr-agent` in `deployment.yaml`), and does not start without
 it. Change the manifests before, or together with, the image: applying this directory at the
 commit the image was built from does both. If you keep your own copy of the Deployment, add the
-variable to the `api` container's `env` first, and only then change the two image digests. An
+variable to the `api` container's `env` first, and only then change the image digests (the two
+in `deployment.yaml` and the one in `fetch.yaml`). An install from before the separate fetch pod
+also needs the steps under "Upgrading from a deployment that mounted the reviewer's repos
+volume" above. An
 older image ignores the variable, so adding it early is safe. With a new image and no variable
 the `api` container restarts in a loop (`CrashLoopBackOff`) and the service is down;
 `kubectl -n pr-agent logs deploy/code-intel -c api` ends with
@@ -446,7 +447,9 @@ HTTP (code-intel/README.md, known gaps).
 
 To remove the service, take the client patch off the reviewer first (without the account its
 next pod would not start), then `kubectl delete -k k8s/code-intel`, which also deletes the index
-volume, and `kubectl delete -f k8s/code-intel/opt-in/admission.yaml` if you applied it. Deleting
+and clones volumes, then the Secrets you created by hand
+(`kubectl -n pr-agent delete secret code-intel-fetch-auth code-intel-fetch-credentials
+--ignore-not-found`), and `kubectl delete -f k8s/code-intel/opt-in/admission.yaml` if you applied it. Deleting
 the namespace alone leaves the cluster-wide objects behind, the ClusterRoleBinding and, if you
 applied them, the six admission objects: `kubectl delete -k k8s/code-intel --ignore-not-found`
 and the same `delete -f` clear them.

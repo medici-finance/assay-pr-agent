@@ -540,7 +540,9 @@ README's Container CI section.
 start without it. Take the manifests of `k8s/code-intel/` from the same commit as the image, or
 add the variable to your own Deployment before you change the digest. Applying the directory
 also limits the `code-intel-client` Role to the repositories its `resourceNames` list: list yours
-there first, or they answer 403. `k8s/README.md` has the steps and what the failure looks like.
+there first, or they answer 403. An install from before the separate fetch pod also needs the
+steps under "Upgrading from the reviewer's repos volume" above. `k8s/README.md` has the steps and
+what the failure looks like.
 
 ## Local comparison
 
