@@ -549,10 +549,12 @@ class WorkflowTests(unittest.TestCase):
         script = SCRIPT.read_text()
         archive = script[script.index("tar "):script.index("docker run -i")]
         self.assertRegex(archive, r"\s\.github/workflows\s", "the whole directory, not one file")
-        # tests/test_image_platforms.py, tests/test_trusted.py and the emulation tests read these.
+        # tests/test_image_platforms.py, tests/test_trusted.py, tests/test_suite_audit.py and the emulation
+        # tests read these.
         for path in ("Dockerfile", "laya-service/Dockerfile", "ci/install-emulation.sh", "ci/smoke-laya.sh",
                      "compose.yaml", "compose.shepherd.yaml", "ci/trusted.py", ".gitignore", ".dockerignore",
-                     ".env.example", "AGENTS.md", "README.md", "compose.trusted.yaml", "ci/smoke-code-intel.sh"):
+                     ".env.example", "AGENTS.md", "CONTRIBUTING.md", "README.md", "compose.trusted.yaml",
+                     "ci/smoke-code-intel.sh", "ci/suite-audit.py"):
             self.assertRegex(archive, r"\s%s\s" % re.escape(path))
 
 
@@ -568,6 +570,15 @@ class CheckOnlyTests(unittest.TestCase):
         runs = [c for c in calls if c.startswith("run ")]
         self.assertTrue(runs and all("--network none" in c for c in runs))
         self.assertTrue(any("unittest discover" in c for c in runs))
+
+    def test_the_suite_in_the_image_is_not_verbose(self):
+        # One line per test filled the publish log; a failure still prints in full without -v.
+        calls = []
+        publish("pull_request", "7/merge", calls, cwd=str(ROOT),
+                env_extra={"CHECK_ONLY": "1", "RUN_SUITE": "1", "PLATFORMS": "linux/amd64"})
+        [run] = [c for c in calls if c.startswith("run ")]
+        self.assertIn("python -m unittest discover -s /tmp/reviewer-tests/tests", run)
+        self.assertNotRegex(run, r"unittest discover[^']* -v\b")
 
     def test_a_check_may_build_arm64_alone_but_a_publish_may_not(self):
         calls = []

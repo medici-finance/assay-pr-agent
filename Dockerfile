@@ -46,6 +46,7 @@ FROM registry.k8s.io/git-sync/git-sync:v4.8.1@sha256:6eabb33faf08810811756f364a8
 FROM node:22-bookworm-slim AS models
 RUN npm install --prefix /opt/model-clis @openai/codex@0.171.0 @anthropic-ai/claude-code@2.1.331
 # Build the pinned upstream release with Debian Git's GnuTLS-backed HTTP transport.
+# Built from source on purpose (#56): Debian ships no Git this new, and the upstream tarball is pinned and checksum-verified.
 FROM python:3.12-slim-trixie AS git-build
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG GIT_VERSION
