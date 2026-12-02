@@ -134,8 +134,16 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 			os.Remove(f)
 		}
 	}
-	var total int64
-	occurrences := 0
+	// Budgets. The API loads a head's units together when they fit MaxOutput and MaxOccurrences,
+	// and otherwise each Go module on its own and the other units together (api.go). So each Go
+	// module has a budget of its own and the other units share one; MaxHead bounds the whole head
+	// on the index volume.
+	type budget struct {
+		bytes       int64
+		occurrences int
+	}
+	budgets := map[string]*budget{}
+	var headBytes int64
 	for i, u := range units {
 		if ctx.Err() != nil {
 			// Out of time: the units already indexed stand, the rest are recorded as timed out.
@@ -149,21 +157,39 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		tool, _ := w.store.toolset.Tool(u.Language)
 		work := filepath.Join(job, fmt.Sprintf("unit-%d", i))
 		out := filepath.Join(head, u.OutputName())
-		if total >= w.limits.MaxOutput || occurrences >= MaxOccurrences {
-			// Nothing left of the head's budget: running the indexer could only be thrown away.
+		group := ""
+		if u.Language == "go" {
+			group = u.Label()
+		}
+		b := budgets[group]
+		if b == nil {
+			b = &budget{}
+			budgets[group] = b
+		}
+		left := w.limits.MaxOutput - b.bytes
+		if w.limits.MaxHead > 0 {
+			left = min(left, w.limits.MaxHead-headBytes)
+		}
+		if left <= 0 || b.occurrences >= MaxOccurrences {
+			// Nothing left of the budget: running the indexer could only be thrown away.
 			st.Indexers = append(st.Indexers, IndexerRun{Language: u.Label(), Indexer: tool.Name, Version: tool.Version,
 				State: "failed", Error: "the head's size budget was spent by earlier units"})
 			continue
 		}
-		// The API loads a head's indexes together: each unit gets what the others left.
-		res := w.runUnit(ctx, u, tool, req, src, work, out, w.limits.MaxOutput-total, MaxOccurrences-occurrences)
-		total += res.Bytes
-		occurrences += res.occurrences
+		// Units loaded together share a budget: each gets what the others left.
+		res := w.runUnit(ctx, u, tool, req, src, work, out, left, MaxOccurrences-b.occurrences)
+		b.bytes += res.Bytes
+		b.occurrences += res.Occurrences
+		headBytes += res.Bytes
+		if u.Language == "go" && res.State == "ok" {
+			res.Module, res.Requires = goModFile(filepath.Join(src, filepath.FromSlash(u.Dir), "go.mod"))
+		}
 		st.Indexers = append(st.Indexers, res)
 		os.RemoveAll(work)
 		w.logf("%s@%s %s:%s %s in %.1fs (%d documents, %d bytes, peak %d MiB)%s", req.Repo, req.SHA[:12],
 			u.Language, u.Dir, res.State, res.Seconds, res.Documents, res.Bytes, res.PeakRSS>>20, suffix(res.Error))
 	}
+	forgetSharedModulePaths(st.Indexers)
 	st.State, st.Updated = StateFailed, time.Now().UTC()
 	for _, r := range st.Indexers {
 		if r.State == "ok" {
@@ -231,8 +257,8 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 	}
 	if info.Size() > budget {
 		os.Remove(tmp)
-		res.State, res.Error = "failed", fmt.Sprintf("index of %d bytes is over what is left of the head's %d byte limit",
-			info.Size(), w.limits.MaxOutput)
+		res.State, res.Error = "failed", fmt.Sprintf("index of %d bytes is over the %d bytes left of its budget",
+			info.Size(), budget)
 		return res
 	}
 	occurrences := 0
@@ -265,7 +291,7 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 		return res
 	}
 	// Only a published index counts against the head's budgets.
-	res.State, res.Bytes, res.File, res.occurrences = "ok", info.Size(), filepath.Base(out), occurrences
+	res.State, res.Bytes, res.File, res.Occurrences = "ok", info.Size(), filepath.Base(out), occurrences
 	return res
 }
 

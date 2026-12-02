@@ -51,6 +51,8 @@ type Head struct {
 	// spans lists, per document, the definitions that carry an enclosing range.
 	spans [][]int
 	bytes int64
+	// resident is the estimated heap the head holds (residentBytes).
+	resident int64
 }
 
 // symbolKey scopes a document-local symbol ("local 12") to its document.
@@ -106,6 +108,7 @@ func NewHead(ctx context.Context, indexes []*Index, size int64) (*Head, error) {
 			sort.Slice(refs, func(i, j int) bool { return h.before(refs[i], refs[j]) })
 		}
 	}
+	h.resident = h.residentBytes()
 	return h, nil
 }
 
@@ -268,6 +271,15 @@ func (h *Head) Definition(ctx context.Context, p Position, limit int) (Result, e
 	// no results: where it is defined is unknown.
 	return Result{Status: StatusOK, Symbol: sym, External: len(defs) == 0 && h.external[key], Results: locs,
 		Truncated: truncated}, nil
+}
+
+// Locations lists a symbol key's definitions (defs) or its other occurrences, each of those with
+// its enclosing definition, in path order, at most limit; truncated when there are more.
+func (h *Head) Locations(ctx context.Context, key string, defs bool, limit int) ([]Location, bool, error) {
+	if defs {
+		return h.collect(ctx, h.defs[key], limit, false)
+	}
+	return h.collect(ctx, h.refs[key], limit, true)
 }
 
 // known reports whether the head has any trace of a symbol: a definition, an occurrence, or an
