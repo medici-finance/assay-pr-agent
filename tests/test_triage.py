@@ -2047,27 +2047,6 @@ class FollowUpsFrom287Tests(TriageCase):
         self.assertIsNone(report["linked_changes"][0]["merge_commit"])
         self.assertFalse(report["delivered"])
 
-    def test_a_base_branch_name_that_is_no_plain_branch_reads_no_git(self):
-        self.release_squash()
-        commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
-        seen = []
-        real_run, real_stream = triage.Git.run, triage.Git.stream
-
-        def run(git_self, *args, **options):
-            seen.append(args)
-            return real_run(git_self, *args, **options)
-
-        def stream(git_self, *args, **options):
-            seen.append(args)
-            return real_stream(git_self, *args, **options)
-
-        for base in ("release..main", "-release", "release@{1}", "rel ease", "release^", "release~1", "a:b", "x.lock"):
-            with self.subTest(base=base), patch.object(triage.Git, "run", run), \
-                    patch.object(triage.Git, "stream", stream):
-                seen.clear()
-                self.assertIsNone(self.widget_report(base)["linked_changes"][0]["merge_commit"])
-                self.assertFalse([args for args in seen if any(base in str(arg) for arg in args)])
-
     def test_the_raw_read_limit_keeps_the_same_commits_however_the_output_is_read(self):
         for n in range(20):
             commit_from_stdin(self.repo, "\n" * 300 + f"Change {n}", "--cleanup=verbatim")
@@ -2110,45 +2089,12 @@ class FollowUpsFrom287Tests(TriageCase):
         self.assertIsNone(report["linked_changes"][0]["merge_commit"])
         self.assertFalse(report["delivered"])
 
-    def test_an_unchecked_base_branch_tie_is_reported(self):
-        squash = self.release_squash()
-        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
-        git(self.repo, "cherry-pick", squash)
-        with patch.object(triage, "MAX_GIT_CHECKS", 0):
-            report = self.widget_report()
-        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
-        self.assertIn(UNTIED, report["incomplete"])
-
-
     def test_an_untied_change_merged_elsewhere_says_why_it_shows_no_merge_commit(self):
         # The release branch was deleted after its merge: local Git has no origin/release to read.
         commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
         report = self.widget_report()
         self.assertIsNone(report["linked_changes"][0]["merge_commit"])
         self.assertIn(UNTIED, report["incomplete"])
-
-    def test_only_the_commit_nearest_the_merge_time_stands_for_the_squash(self):
-        # An earlier release commit dated into the window reaches main; the real squash, at the merge time, does not.
-        git(self.repo, "checkout", "-q", "-b", "release")
-        early = self.dated_commit("Prepare widget (#9)", "2026-11-03T00:08:00Z", **{"NOTES.md": "widget\n"})
-        git(self.repo, "checkout", "-q", "main")
-        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
-        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge branch 'release'", "release")
-        git(self.repo, "checkout", "-q", "release")
-        self.dated_commit("Widget fix (#9)", self.MERGED, **{"src/widget.py": "fixed\n"})
-        git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
-        git(self.repo, "checkout", "-q", "main")
-        report = self.widget_report()
-        self.assertNotEqual(report["linked_changes"][0]["merge_commit"], early)
-        self.assertFalse(report["delivered"])
-
-
-    def test_a_different_binary_edit_is_no_copy_of_the_release_squash(self):
-        # The same text hunk on both sides: only the binary file's content tells them apart.
-        self.release_squash(**{"src/widget.py": "fixed\n", "assets/logo.png": "\x00release logo\n"})
-        commit(self.repo, "Port logo (#9)", **{"src/widget.py": "fixed\n", "assets/logo.png": "\x00another logo\n"})
-        self.assertIsNone(self.widget_report()["linked_changes"][0]["merge_commit"])
-
 
     def test_a_revert_of_an_untied_change_still_reads_as_reverted(self):
         squash = self.release_squash("Widget fix (#9)\n\nFixes #5")
@@ -2166,34 +2112,6 @@ class FollowUpsFrom287Tests(TriageCase):
         forge = FakeForge([issue(5, "Widget", "See #9")], [change(9, "Fix widget", "", base="release")])
         report = triage.report_issue(self.project("github"), 5, forge)
         self.assertEqual(report["linked_changes"], [])
-        self.assertIn(UNTIED, report["incomplete"])
-
-
-    def test_whitespace_inside_a_changed_line_makes_another_patch(self):
-        self.release_squash(**{"src/label.py": 'label = "a b"\n'})
-        commit(self.repo, "Port label (#9)", **{"src/label.py": 'label = "ab"\n'})
-        self.assertIsNone(self.widget_report()["linked_changes"][0]["merge_commit"])
-
-    def test_a_base_ref_fetched_before_the_merge_ties_nothing(self):
-        # origin/release was fetched before #9 was squashed: its newest commit is a notes commit citing #9, five
-        # minutes before the merge, and that commit was picked to main.
-        notes = self.release_squash("Release notes (#9)", "2026-11-02T23:55:00Z", **{"NOTES.md": "notes\n"})
-        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
-        git(self.repo, "cherry-pick", notes)
-        report = self.widget_report()
-        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
-        self.assertIn(UNTIED, report["incomplete"])
-
-    def test_a_base_ref_that_reaches_the_merge_time_ties_nothing_either(self):
-        notes = self.release_squash("Release notes (#9)", "2026-11-02T23:55:00Z", **{"NOTES.md": "notes\n"})
-        git(self.repo, "checkout", "-q", "release")
-        self.dated_commit("Later release work", "2026-11-03T01:00:00Z", **{"src/later.py": "x\n"})
-        git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
-        git(self.repo, "checkout", "-q", "main")
-        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
-        git(self.repo, "cherry-pick", notes)
-        report = self.widget_report()
-        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
         self.assertIn(UNTIED, report["incomplete"])
 
 

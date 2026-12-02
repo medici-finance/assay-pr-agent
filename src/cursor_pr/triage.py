@@ -436,9 +436,9 @@ class Git:
 
         That commit stands for delivery (merges) only when the change shows it may: a merge commit, a squash that
         repeats the title, or a change merged into the default branch. A change merged into another branch whose number
-        a default-branch subject only cites, and an unlisted change, are not delivered by it: local Git cannot tell
-        that change's squash, picked or merged in, from a commit that only cites it, so it is recorded in untied and
-        its report says why no merge commit is shown."""
+        a default-branch subject only cites, and an unlisted change, are not delivered by it. Local Git cannot tell
+        the squash of a listed change merged elsewhere, picked or merged in, from a commit that only cites it: that
+        change is recorded in untied, so its report says why no merge commit is shown."""
         for number, found in self.squashed.items():
             if number in self.merges:
                 continue
