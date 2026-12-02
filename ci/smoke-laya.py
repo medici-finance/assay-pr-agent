@@ -8,9 +8,9 @@ import urllib.error
 import urllib.request
 
 BASE = os.environ.get("LAYA_SMOKE_URL", "http://127.0.0.1:8080")
-# The service's deadline for the classification: ci/smoke-laya.sh sets it on both containers.
-# Without it the service keeps its own default of 30 s.
-INFERENCE_SECONDS = int(os.environ.get("LAYA_SMOKE_INFERENCE_SECONDS", "30"))
+# The service's deadline for the classification, when ci/smoke-laya.sh replaced it. Unset or
+# empty, the service keeps its own default of 30 s.
+INFERENCE_SECONDS = int(os.environ.get("LAYA_SMOKE_INFERENCE_SECONDS") or "30")
 OPTIONS = ["nit", "low", "medium", "high"]
 REQUEST = {
     "state": "cleanup() ignores the error from os.Remove, so a failed delete is reported as success.",
@@ -70,6 +70,9 @@ def main(ready_seconds=300):
     except urllib.error.HTTPError as error:
         fail("/v1/classify returned %d after %.1f s: %s"
              % (error.code, time.monotonic() - started, error.read()[:500]))
+    except (urllib.error.URLError, OSError) as error:
+        # The checker's own timeout, or the service gone before it answered.
+        fail("/v1/classify failed after %.1f s: %s" % (time.monotonic() - started, error))
     took = time.monotonic() - started
     answers = body.get("answers")
     if not isinstance(answers, list) or [a.get("id") for a in answers] != ["severity", "real"]:

@@ -398,19 +398,23 @@ class SmokeScriptTests(unittest.TestCase):
         service = self.run_smoke({"SMOKE_PLATFORM": "linux/amd64", "SMOKE_PULL": "never"})
         self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/amd64", "never"))
 
-    def test_the_smoke_run_gives_inference_a_longer_deadline_and_the_checker_the_same_one(self):
-        # A CPU-limited runner took about 30 s for the first classification, the service's
-        # production deadline. The smoke run alone gets a longer one, through the service's own
-        # setting, and the checker waits for that deadline rather than its own.
+    def test_by_default_the_service_keeps_its_production_deadline(self):
+        # The hosted pull-request runs answer in well under a second: they keep the service's own
+        # default (no setting passed), so an image too slow for production fails there.
         service = self.run_smoke({})
+        self.assertNotIn("LAYA_REQUEST_TIMEOUT_SECONDS", service)
+        self.assertEqual(option(self.checker, "-e"), "LAYA_SMOKE_INFERENCE_SECONDS=")
+
+    def test_a_longer_deadline_reaches_the_service_and_the_checker(self):
+        # A CPU-limited runner took about 30 s for the classification, the production deadline.
+        # The publish job sets a longer one through the service's own setting, on the smoke
+        # run's container only, and the checker waits for that deadline rather than its own.
+        service = self.run_smoke({"SMOKE_INFERENCE_SECONDS": "300"})
         self.assertEqual(option(service, "-e"), "LAYA_REQUEST_TIMEOUT_SECONDS=300")
         self.assertEqual(option(self.checker, "-e"), "LAYA_SMOKE_INFERENCE_SECONDS=300")
-        service = self.run_smoke({"SMOKE_INFERENCE_SECONDS": "90"})
-        self.assertEqual(option(service, "-e"), "LAYA_REQUEST_TIMEOUT_SECONDS=90")
-        self.assertEqual(option(self.checker, "-e"), "LAYA_SMOKE_INFERENCE_SECONDS=90")
 
     def test_a_deadline_that_is_not_a_positive_whole_number_is_refused(self):
-        for value in ("0", "-5", "30s", "007x", "1 2"):
+        for value in ("0", "-5", "30s", "007x", "1 2", "100000", "99999999999999999999"):
             with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
                 log = os.path.join(tmp, "docker-calls")
                 stub = os.path.join(tmp, "docker")
@@ -421,8 +425,8 @@ class SmokeScriptTests(unittest.TestCase):
                        "SMOKE_INFERENCE_SECONDS": value}
                 run = subprocess.run(["sh", str(ROOT / "ci" / "smoke-laya.sh"), "laya:local"],
                                      capture_output=True, text=True, env=env)
-                self.assertNotEqual(run.returncode, 0)
-                self.assertIn("SMOKE_INFERENCE_SECONDS", run.stderr)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn("SMOKE_INFERENCE_SECONDS must be", run.stderr)
                 self.assertFalse(os.path.exists(log), "no container may start")
 
 

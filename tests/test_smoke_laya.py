@@ -9,6 +9,7 @@ import re
 import threading
 import types
 import unittest
+import urllib.error
 import urllib.request
 from pathlib import Path
 from unittest import mock
@@ -147,14 +148,35 @@ class DeadlineTests(unittest.TestCase):
         self.assertGreater(self.classify_timeout(LAYA_SMOKE_INFERENCE_SECONDS="300"), 2 * 300)
         self.assertGreater(self.classify_timeout(LAYA_SMOKE_INFERENCE_SECONDS="45"), 2 * 45)
 
-    def test_without_the_setting_it_waits_for_the_service_default(self):
-        # A call that does not go through ci/smoke-laya.sh: the service's own 30 s default applies.
+    def test_without_a_setting_it_waits_for_the_service_default(self):
+        # Unset, or empty as ci/smoke-laya.sh passes it by default: the service's own 30 s applies.
         self.assertGreater(self.classify_timeout(), 2 * 30)
+        self.assertGreater(self.classify_timeout(LAYA_SMOKE_INFERENCE_SECONDS=""), 2 * 30)
+
+    def test_the_pull_request_jobs_keep_the_production_deadline(self):
+        laya = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
+        for job in ("test", "test-arm64"):
+            self.assertNotIn("SMOKE_INFERENCE_SECONDS", yaml.safe_dump(laya["jobs"][job]))
 
     def test_a_gateway_timeout_still_fails_and_says_how_long_it_took(self):
         with service({"error": "inference did not finish in time"}, status=504) as url, \
                 self.assertRaisesRegex(SystemExit, r"/v1/classify returned 504 after \d+\.\d s"):
             load_smoke(url).main(ready_seconds=3)
+
+    def test_a_checker_timeout_or_lost_connection_fails_and_says_how_long_it_took(self):
+        # The checker gave up, or the service died mid-request: a clear failure, not a traceback.
+        for error in (TimeoutError("timed out"), ConnectionResetError("reset"),
+                      urllib.error.URLError("refused")):
+            def urlopen(request, timeout):
+                if isinstance(request, str):
+                    return real(request, timeout=timeout)
+                raise error
+            real = urllib.request.urlopen
+            with self.subTest(error=type(error).__name__), service(GOOD) as url:
+                smoke = load_smoke(url)
+                with mock.patch.object(smoke.urllib.request, "urlopen", urlopen), \
+                        self.assertRaisesRegex(SystemExit, r"/v1/classify failed after \d+\.\d s: "):
+                    smoke.main(ready_seconds=3)
 
     def test_a_pass_reports_how_long_classify_took(self):
         with service(GOOD) as url, contextlib.redirect_stdout(io.StringIO()) as out:
@@ -194,7 +216,9 @@ class PublishOrderTests(unittest.TestCase):
         laya, reviewer = self.workflows()
         step = lambda wf: next(s for s in wf["jobs"]["publish"]["steps"] if "ci/publish-image.sh" in s.get("run", ""))
         laya_step, reviewer_step = step(laya), step(reviewer)
-        extra = {"BUILD_CONTEXT": "laya-service", "RUN_SUITE": "0", "SMOKE_TEST": "ci/smoke-laya.sh"}
+        # The publishing runner is CPU-limited; the pull-request jobs keep the production deadline.
+        extra = {"BUILD_CONTEXT": "laya-service", "RUN_SUITE": "0", "SMOKE_TEST": "ci/smoke-laya.sh",
+                 "SMOKE_INFERENCE_SECONDS": "300"}
         self.assertEqual(laya_step["env"], {**reviewer_step["env"], **extra})
         self.assertEqual(laya_step["run"].replace('${GITHUB_REPOSITORY,,}-laya"', '${GITHUB_REPOSITORY,,}"'),
                          reviewer_step["run"])
