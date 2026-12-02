@@ -68,7 +68,8 @@ func testWorker(t *testing.T, repo string, tools Tools, timeout time.Duration) (
 	store := &Store{root: t.TempDir(), toolset: ts}
 	return &Worker{store: store, repos: Repos{repoName: {Name: repoName, Checkout: repo}}, tools: tools,
 		limits:   Limits{Timeout: timeout, MemoryMB: 256, MaxOutput: 1 << 20, MaxJavaFiles: 10},
-		snapshot: DefaultSnapshotLimits, scratch: t.TempDir(), total: time.Minute, logf: t.Logf}, store
+		snapshot: DefaultSnapshotLimits, scratch: t.TempDir(), total: time.Minute, logf: t.Logf,
+		free: func() (float64, error) { return 1, nil }}, store
 }
 
 func TestWorkerIndexesAHead(t *testing.T) {

@@ -186,14 +186,16 @@ warm request never stands in a review's way:
 
 - it waits behind every review-time request, and makes way for one (its entry is dropped) when
   the queue or the repository's share is full; warm entries hold at most half the queue;
-- a warm run gives the worker up within one poll (2 s) of a review-time request arriving: it goes
-  back to the queue, not counted as an attempt, the indexes it had published are removed, and it
-  starts again after the review;
+- a warm run gives the worker up to a review-time request: within one poll (2 s) the run is
+  stopped, then its indexer killed and its job directory removed, which can take some seconds
+  more. It goes back to the queue, not counted as an attempt, the indexes it had published are
+  removed, and it starts again after the review;
 - it replaces the repository's older warm entry, whose head the new one supersedes;
 - it never queues a failed head again, so it spends none of a head's three attempts;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot
-  be read), so warming never fills the volume review-time indexing needs. Old heads are still
-  never deleted (see Known gaps).
+  be read), and the worker drops a warm head instead of running it when the volume has filled
+  since; warming stops short of the last quarter, which stays for review-time indexing. Old
+  heads are still never deleted (see Known gaps).
 
 Warming loads nothing into the api container: heads are loaded by queries only, within the same
 bounds. Both triggers are off unless configured, and both fail closed: a refused, failed or

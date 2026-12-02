@@ -32,6 +32,8 @@ type Worker struct {
 	// only, when set, restricts indexing to these languages (the local index command).
 	only map[string]bool
 	logf func(string, ...any)
+	// free is the share of the index volume left free (freeShare when nil); tests replace it.
+	free func() (float64, error)
 }
 
 // Index builds the indexes of one head into its head directory and returns its status.
@@ -320,13 +322,18 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			removeOrWait(ctx, path, poll)
 			continue
 		}
+		if req.Warm && !w.roomToWarm() {
+			// The volume filled since the request was accepted: a warm head is dropped, never run.
+			removeOrWait(ctx, path, poll)
+			continue
+		}
 		run, yielded, stop := w.yieldable(ctx, req, path, poll)
 		st := w.Index(run, req)
 		stop()
 		if yielded() && ctx.Err() == nil && !complete(st) {
 			// A warm run gave the worker up to a waiting review: it is queued again, not counted as
 			// an attempt, and its entry stays, behind the review. What it wrote goes: the indexes it
-			// published (no status lists them) and, without holding the review, its job directory.
+			// published (no status lists them) and its job directory.
 			st.State, st.Indexers, st.Error, st.Updated = StateQueued, nil, "", time.Now().UTC()
 			st.Attempts--
 			if err := w.store.WriteStatus(st); err != nil {
@@ -337,12 +344,11 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 					os.Remove(file)
 				}
 			}
+			// Removed before the review starts, so two snapshots never share the scratch volume.
 			if old, err := filepath.Glob(filepath.Join(w.scratch, "job-*")); err == nil {
-				go func() {
-					for _, dir := range old {
-						os.RemoveAll(dir)
-					}
-				}()
+				for _, dir := range old {
+					os.RemoveAll(dir)
+				}
 			}
 			continue
 		}
@@ -369,6 +375,16 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 		removeOrWait(ctx, path, poll)
 	}
+}
+
+// roomToWarm reports at least WarmMinFree of the index volume free; an unreadable volume has none.
+func (w *Worker) roomToWarm() bool {
+	free := w.free
+	if free == nil {
+		free = func() (float64, error) { return freeShare(w.store.root) }
+	}
+	share, err := free()
+	return err == nil && share >= DefaultAPIConfig.WarmMinFree
 }
 
 // yieldable gives a warm request's run a context that ends as soon as a review-time request

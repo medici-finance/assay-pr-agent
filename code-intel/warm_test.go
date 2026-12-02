@@ -273,3 +273,24 @@ func TestAWarmRunAReviewAsksForDoesNotYield(t *testing.T) {
 		t.Fatalf("the run a review asked for gave the worker up: %+v", st)
 	}
 }
+
+// A warm head is dropped, not run, when the index volume filled after it was accepted.
+func TestTheWorkerDropsAWarmHeadWhenTheVolumeIsLow(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "ok")}, time.Minute)
+	w.free = func() (float64, error) { return 0.1, nil }
+	store.EnqueueWarm(repoName, sha, 4, 1, time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	for deadline := time.Now().Add(5 * time.Second); len(store.entries()) > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the warm entry stayed")
+		}
+	}
+	cancel()
+	<-done
+	if st, _ := store.Status(repoName, sha); st.State != StatusNotIndexed {
+		t.Fatalf("a warm head ran on a low volume: %+v", st)
+	}
+}
