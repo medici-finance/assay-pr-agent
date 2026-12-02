@@ -1083,3 +1083,37 @@ func TestTheFirstModuleIsNotLoadedAfterACandidateSearch(t *testing.T) {
 		t.Fatalf("loads %v", got)
 	}
 }
+
+func TestTheFirstModuleIsAskedWhenAModuleOfUnknownPathIsOnlyListed(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups, dep := depHead(t, api, store)
+	// b's path is unknown and its go.mod lists every module it uses: for a dependency's symbol
+	// it is listed, not searched, so nothing was searched before a is asked.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[2].Module, st.Indexers[2].Requires, st.Indexers[2].RequiresAny = "", []string{"example.com/q"}, boolPtr(false)
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+dep+`"`)
+	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:c go:a" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestAFirstModuleOfUnknownPathWhoseGoModRulesTheModuleOutIsNotSearched(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups, dep := depHead(t, api, store)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Module, st.Indexers[1].Requires, st.Indexers[1].RequiresAny = "", []string{"example.com/q"}, boolPtr(false)
+	store.WriteStatus(st)
+	out := query(t, api, "references", `"symbol":"`+dep+`"`)
+	if !strings.Contains(jsonString(out["incomplete"]), `"go:a"`) {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:c" {
+		t.Fatalf("loads %v", got)
+	}
+}
