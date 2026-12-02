@@ -33,8 +33,7 @@ def pointer(count, cap):
     """The line a summary always keeps, even when it has no room for the section: where the findings past the
     cap are."""
     return (f"{plural(count, 'more finding')} past the {cap}-finding cap "
-            f"{'follows' if count == 1 else 'follow'} the others, under {TITLE} below, and in follow-up comments "
-            "when this one cannot hold them.")
+            f"{'follows' if count == 1 else 'follow'} the others, in this comment or in follow-up comments.")
 
 
 def section(rows, cap, shown):
@@ -46,13 +45,16 @@ def section(rows, cap, shown):
     return [*lines, "", "</details>"]
 
 
-def fitted_section(rows, cap, spare):
-    """The section with as many leading rows as fit in `spare` bytes, or no lines when not even its pointer fits."""
-    best = []
+def fitted_section(rows, cap, spare, held=None):
+    """The section with as many leading rows as fit in `spare` bytes, or no lines when not even its pointer fits.
+    `held`, when given, is set to how many rows the section holds."""
+    best, count = [], 0
     for shown in range(len(rows) + 1 if rows else 0):
         # Not a break at the first miss: showing every row drops the pointer line, so it can be the shorter.
         if size_of(text(lines := section(rows, cap, shown))) <= spare:
-            best = lines
+            best, count = lines, shown
+    if held is not None:
+        held["shown"] = count
     return best
 
 

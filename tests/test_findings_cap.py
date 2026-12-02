@@ -369,7 +369,9 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
         self.assertEqual(len(sent), first)
         self.assertEqual(len(set(sent)), len(sent))
-        self.assertEqual(sent, self.posts(report))
+        joined = "".join(sent)
+        for n in range(1, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
 
     def test_a_retry_after_an_upgrade_continues_from_the_rows_the_posted_summary_holds(self):
         report = self.report(6, 80, message="m" * 200)
@@ -406,6 +408,69 @@ class MoreFindingsTests(unittest.TestCase):
         joined = "".join(sent)
         for n in range(7, 87):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def receipted(self, report):
+        report.update(agent_version="0.1.0", models=["m"], max_input_tokens=40000, estimated_input_tokens=100,
+                      model_invocations=1, coverage={})
+        report["receipt"] = cli.receipt.build(report)
+        return report
+
+    def test_a_retry_that_screens_more_rows_never_posts_a_finding_twice(self):
+        # Run 1 clears the first group and gets no answer on the second; run 2 clears them all and rebuilds the
+        # follow-ups, whose bodies then differ from run 1's: each finding still appears once.
+        report = self.receipted(self.report(6, 40, message="m" * 900))
+        sent, answer = [], {"run": 1, "asks": 0}
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication":
+                answer["asks"] += 1
+                if answer["run"] == 1 and answer["asks"] > 1:
+                    raise subprocess.TimeoutExpired("pr-agent-forge", 15)
+            elif not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            first = len(sent)
+            self.assertGreater(first, 1)
+            answer["run"] = 2
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+        self.assertGreater(len(sent), first)
+        self.assertEqual(sum(body.startswith(f"Cursor review of {self.head}\n") for body in sent), 1)
+        joined = "".join(sent)
+        for n in range(7, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_quoted_markup_in_a_finding_past_the_cap_never_reposts_the_summary_rows(self):
+        report = self.receipted(self.report(6, 3))
+        report["findings"][6]["message"] = "It renders </details> from user input."
+        sent, interrupted = [], []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+        self.assertEqual(len(sent), 1, "everything fits the summary: the retry posts nothing")
+        for n in range(7, 10):
+            self.assertEqual(sent[0].count(f"` Finding {n} `"), 1, n)
+
+    def test_the_publication_records_hold_finding_identities_not_bodies(self):
+        report = self.receipted(self.report(6, 40, message="m" * 900))
+
+        def forge(verb, project, *, publication, **_):
+            return None
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            publications = Path(tmp) / "publications"
+            publications.mkdir()
+            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(list(publications.glob("*.body")), [])
+            recorded = list(publications.glob("*.shown"))
+            self.assertEqual(len(recorded), 1)
+            self.assertLess(recorded[0].stat().st_size, 4096)
 
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))
@@ -698,8 +763,8 @@ class MoreFindingsTests(unittest.TestCase):
         report = {"provider": "cursor", "state": "reviewed", "head": self.head, "findings": findings,
                   "dropped": [], "omitted": [], "security": {"answered": True}}
         text = "\n".join(security.comment(report))
-        self.assertIn("**Findings**\n\n1 more finding past the 8-finding cap follows the others, under More "
-                      "findings below, and in follow-up comments when this one cannot hold them.\n\n1 more finding past the cap left out: they "
+        self.assertIn("**Findings**\n\n1 more finding past the 8-finding cap follows the others, in this "
+                      "comment or in follow-up comments.\n\n1 more finding past the cap left out: they "
                       "could not be cleared for publication.\n", text)
 
     def test_a_follow_up_is_the_reviewers_own_comment_not_discussion(self):
@@ -715,8 +780,8 @@ class MoreFindingsTests(unittest.TestCase):
         with patch.object(more_findings, "fitted_section", return_value=[]):
             summary, *follow = self.posts(report)
         self.assertNotIn("<details>", summary)
-        self.assertIn("3 more findings past the 6-finding cap follow the others, under More findings below, and "
-                      "in follow-up comments when this one cannot hold them.", summary)
+        self.assertIn("3 more findings past the 6-finding cap follow the others, in this comment or in "
+                      "follow-up comments.", summary)
         self.assertEqual(len(follow), 1)
 
     def test_findings_past_the_cap_leave_room_to_the_reading_order(self):
