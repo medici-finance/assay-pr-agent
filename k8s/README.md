@@ -277,6 +277,18 @@ admission objects are refused and the rest applies, so the service runs without 
 - Both containers run as UID 65532 with a read-only root filesystem, no capabilities and the
   `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod Security level.
 
+**Upgrading an install from before #274.** The `api` container now needs
+`CODE_INTEL_CALLER_SERVICEACCOUNT` (`pr-agent` in `deployment.yaml`), and does not start without
+it. Change the manifests before, or together with, the image: applying this directory at the
+commit the image was built from does both. If you keep your own copy of the Deployment, add the
+variable to the `api` container's `env` first, and only then change the two image digests. An
+older image ignores the variable, so adding it early is safe. With a new image and no variable
+the pod restarts in a loop and the service is down (the Deployment is `Recreate`);
+`kubectl -n pr-agent logs deploy/code-intel -c api` ends with
+`CODE_INTEL_CALLER_SERVICEACCOUNT is not set: ...`. The same apply adds `resourceNames` to the
+Role and the admission policies above, and from then on `kubectl create token pr-agent` is
+refused.
+
 Nothing can call the service until the reviewer runs as the `pr-agent` ServiceAccount. That is
 `reviewer-client.yaml`, which the Kustomization does not apply:
 

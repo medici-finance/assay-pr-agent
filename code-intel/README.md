@@ -70,7 +70,8 @@ The service never falls back to a name search.
    `CODE_INTEL_CALLER_SERVICEACCOUNT`, in the service's own namespace (`pr-agent` in the shipped
    manifests). Every other subject answers 403 before any access review, so wildcard RBAC rights
    (cluster-admin, some controllers) do not make a caller. The setting takes an account's name
-   only, and the service does not start without it.
+   only, and the service does not start without it: it logs
+   `CODE_INTEL_CALLER_SERVICEACCOUNT is not set: ...` and exits.
 3. **SubjectAccessReview** for that user: verb `get` or `create` on resource `indexes`
    of API group `code-intel.assay.medici-finance.dev`, in the service's namespace, with the
    repository as the resource name. No API server serves that group; RBAC grants it anyway: the
@@ -244,6 +245,12 @@ registry-incompatible one (`main`, `latest`, `sha-…`, `git-ref-…`, or a name
 registry tag grammar), which becomes `git-ref-<hash>`. The publish log prints each name it
 pushed with its digest (`<name>: digest: sha256:…`); pin that digest. See the repository
 README's Container CI section.
+
+**Changing the pinned image.** An image built from #274 or later needs
+`CODE_INTEL_CALLER_SERVICEACCOUNT` on the `api` container (see Authentication) and exits at
+start without it. Take the manifests of `k8s/code-intel/` from the same commit as the image, or
+add the variable to your own Deployment before you change the digest. `k8s/README.md` has the
+steps and what the failure looks like.
 
 ## Local comparison
 

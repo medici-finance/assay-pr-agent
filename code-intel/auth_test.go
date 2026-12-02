@@ -137,6 +137,32 @@ func TestAuthSettings(t *testing.T) {
 	}
 }
 
+// An install from before the caller setting existed has no such variable. With a newer image the
+// service stops at start, and the one line it logs must say which setting is missing, what to
+// put in it and where: an operator who only changed the image digest has nothing else to go on.
+func TestAStartWithoutTheCallerSettingSaysWhatToSet(t *testing.T) {
+	env := map[string]string{"CODE_INTEL_AUDIENCE": "aud", "CODE_INTEL_NAMESPACE": "pr-agent"}
+	get := func(name string) string { return env[name] }
+	_, _, _, err := authSettings(get)
+	const missing = "CODE_INTEL_CALLER_SERVICEACCOUNT is not set: set it on the api container to the name of the one " +
+		"ServiceAccount of this namespace that may call the service (pr-agent in k8s/code-intel/deployment.yaml)"
+	if err == nil || err.Error() != missing {
+		t.Fatalf("got %v\nwant %s", err, missing)
+	}
+	// A value that is not an account's name is another message, which quotes it.
+	env["CODE_INTEL_CALLER_SERVICEACCOUNT"] = "system:serviceaccount:pr-agent:pr-agent"
+	_, _, _, err = authSettings(get)
+	const invalid = `CODE_INTEL_CALLER_SERVICEACCOUNT must be the name of the one ServiceAccount that may call, got "system:serviceaccount:pr-agent:pr-agent"`
+	if err == nil || err.Error() != invalid {
+		t.Fatalf("got %v\nwant %s", err, invalid)
+	}
+	// The older two settings keep their message.
+	delete(env, "CODE_INTEL_AUDIENCE")
+	if _, _, _, err = authSettings(get); err == nil || err.Error() != "CODE_INTEL_AUDIENCE and CODE_INTEL_NAMESPACE are required" {
+		t.Fatalf("got %v", err)
+	}
+}
+
 // Without a caller set nobody is one, the reviewer included.
 func TestAuthorizeWithNoCallerSetRefusesEveryone(t *testing.T) {
 	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}

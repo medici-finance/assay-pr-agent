@@ -213,6 +213,22 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertEqual(token["audience"], AUDIENCE)
         self.assertLessEqual(token["expirationSeconds"], 3600)
 
+    def test_the_readme_tells_an_upgrade_to_add_the_caller_setting_first(self):
+        # An install that only changes its image digest gets a service that does not start. The
+        # page an operator follows names the setting, the order, and the line the service logs.
+        readme = (ROOT / "k8s" / "README.md").read_text()
+        section = readme[readme.index("## Code-intel service (spike)"):]
+        section = section[:section.index("\n## ", 1)]
+        [upgrade] = [paragraph for paragraph in section.split("\n\n") if paragraph.startswith("**Upgrading an install")]
+        upgrade = " ".join(upgrade.split())
+        setting = "CODE_INTEL_CALLER_SERVICEACCOUNT"
+        self.assertIn(f"`{setting}` (`{CALLER}` in `deployment.yaml`)", upgrade)
+        self.assertIn("add the variable to the `api` container's `env` first, and only then change the two image digests", upgrade)
+        self.assertIn(f"`{setting} is not set: ...`", upgrade)
+        # What it names is what the shipped Deployment sets, on the container it names.
+        self.assertIn({"name": setting, "value": CALLER}, self.containers["api"]["env"])
+        self.assertEqual(len([c for c in self.containers.values() if "image" in c]), 2)
+
     def test_the_removal_patch_takes_back_all_the_client_patch_gives(self):
         [given] = documents({"reviewer-client.yaml"})
         [taken] = documents({"reviewer-client-remove.yaml"})

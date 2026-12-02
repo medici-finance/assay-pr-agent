@@ -244,7 +244,13 @@ func authSettings(getenv func(string) string) (audience, namespace, caller strin
 	if audience == "" || namespace == "" {
 		return "", "", "", errors.New("CODE_INTEL_AUDIENCE and CODE_INTEL_NAMESPACE are required")
 	}
-	if caller, err = callerUsername(namespace, getenv("CODE_INTEL_CALLER_SERVICEACCOUNT")); err != nil {
+	account := getenv("CODE_INTEL_CALLER_SERVICEACCOUNT")
+	if account == "" {
+		// What a Deployment from before this setting gives a newer image: say what to add, and where.
+		return "", "", "", errors.New("CODE_INTEL_CALLER_SERVICEACCOUNT is not set: set it on the api container to the name of the one " +
+			"ServiceAccount of this namespace that may call the service (pr-agent in k8s/code-intel/deployment.yaml)")
+	}
+	if caller, err = callerUsername(namespace, account); err != nil {
 		return "", "", "", err
 	}
 	return audience, namespace, caller, nil
