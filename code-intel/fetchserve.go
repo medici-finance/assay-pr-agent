@@ -177,8 +177,10 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 	defer cancel()
 	if err := writeTar(sctx, w, dir, s.f.home, entries, s.lim); err != nil {
 		s.logf("%s@%s: streaming the snapshot: %v", req.Repo, req.SHA[:12], err)
-		if ctx.Err() != nil {
-			panic(http.ErrAbortHandler) // the worker hung up, or the service is stopping
+		if sctx.Err() != nil {
+			// The worker hung up, the service is stopping, or the stream outran its deadline (a
+			// slow network or worker): none of it the commit's.
+			panic(http.ErrAbortHandler)
 		}
 		// Ended with the reason and no count: the worker never takes it for a whole snapshot.
 		w.Header().Set(snapshotErrorTrailer, strings.Map(func(r rune) rune {
@@ -274,7 +276,7 @@ func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir strin
 	req.Header.Set("Authorization", "Bearer "+secret)
 	client := c.Client
 	if client == nil {
-		client = &http.Client{}
+		client = fetchHTTPClient
 	}
 	resp, err := client.Do(req)
 	if err != nil {
@@ -284,7 +286,8 @@ func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir strin
 	if resp.StatusCode != http.StatusOK {
 		var e fetchError
 		if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&e); err != nil || e.Error == "" {
-			e.Error = resp.Status
+			// Not the service's own answer (a route of another version, a proxy): not the commit's.
+			return Snapshot{}, unavailable("%s", resp.Status)
 		}
 		if e.Unavailable || resp.StatusCode >= 500 || resp.StatusCode == http.StatusUnauthorized {
 			return Snapshot{}, unavailable("%s", e.Error)
@@ -304,6 +307,11 @@ func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir strin
 			// The stream broke (the service restarted, the connection dropped): not the commit's
 			// fault. An error writing the snapshot here, or a tree over the limits, is.
 			return snap, unavailable("the snapshot stream broke: %v", stream.err)
+		}
+		// The service may have said why it stopped, after what it sent.
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20))
+		if msg := resp.Trailer.Get(snapshotErrorTrailer); msg != "" {
+			return snap, fmt.Errorf("the fetch service could not read the snapshot: %s", msg)
 		}
 		return snap, err
 	}
@@ -333,4 +341,14 @@ func (s *streamReader) Read(p []byte) (int, error) {
 		s.err = err
 	}
 	return n, err
+}
+
+// fetchHTTPClient talks to the fetch service directly: no proxy from the environment (it would see
+// the shared secret, and the pod has no route to one), and no redirect (which could carry the
+// secret elsewhere).
+var fetchHTTPClient = &http.Client{
+	Transport: &http.Transport{Proxy: nil, MaxIdleConns: 2, IdleConnTimeout: time.Minute},
+	CheckRedirect: func(*http.Request, []*http.Request) error {
+		return errors.New("the fetch service redirected")
+	},
 }

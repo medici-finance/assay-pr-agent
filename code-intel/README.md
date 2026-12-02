@@ -131,13 +131,16 @@ id: GitHub does for any commit reachable from a branch or a pull request head.
   timeout plus 30 s (set the same timeout in both pods), within its per-commit deadline
   (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`). The fetch stops when the worker hangs up. The worker
   indexes one head at a time, so a slow fetch holds up the queue for that long.
-- **Fails closed.** A fetch that fails or times out, a remote that does not send the commit, or
-  a tree over the snapshot limits fails the head (`fetch: ...` in its status; queries answer
+- **Fails closed.** A fetch that fails or times out, a remote that does not send the commit, a
+  tree the service cannot read (it says so after the last entry it sent), or a tree over the
+  snapshot limits fails the head (`fetch: ...` in its status; queries answer
   `not_indexed`) and counts as one of its three attempts. A failure that is not the commit's
   does not: the service unreachable, busy, restarted or cut off mid-stream, a repository it is
   not configured for or has another remote for, a wrong or missing shared secret, a missing
   forge credential, or a full clones volume. Such a head is retried after the usual wait. A
-  stream that ends early is caught by the entry count the service sends after the last entry.
+  stream that ends early is caught by the entry count the service sends after the last entry. A
+  commit whose fetch kills the fetch pod (out of memory) looks like a restart, so it is retried
+  every ten minutes without spending attempts; give the pod more memory, or drop the repository.
   Every pack goes through `index-pack`, which moves it into place whole, so a killed fetch never
   leaves a commit without its tree. Nothing falls back to another copy of the repository.
 - **Hardened git.** No system or global configuration, no prompt or credential helper, the
@@ -272,6 +275,9 @@ split a name into extra javac arguments in the `@argfile`).
   in a user namespace.
 - **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
   for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
+  The same holds between the worker and the fetch service: whoever can watch that traffic (a
+  process on either node) or run a pod labelled `code-intel-fetch` in the namespace could learn
+  the shared secret, or answer in the fetch service's place.
 - **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
   GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
   limit even the reviewer to some repositories.

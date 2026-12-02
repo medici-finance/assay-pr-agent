@@ -116,6 +116,9 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	sha256Objects := len(sha) == 64
 	dir := ClonePath(f.root, repo, sha256Objects)
 	if err := f.initClone(ctx, dir, sha256Objects); err != nil {
+		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
+			return fmt.Errorf("%w: %v", errVolumeFull, err)
+		}
 		return err
 	}
 	if hasCommit(ctx, dir, sha, f.home) {

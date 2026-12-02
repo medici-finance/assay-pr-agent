@@ -182,6 +182,11 @@ func TestSnapshotClientTellsALostServiceFromABadCommit(t *testing.T) {
 			rw.WriteString("0\r\nX-Snapshot-Error: git cat-file: unexpected\r\n\r\n")
 			rw.Flush()
 		}, false},
+		// Not the service's own answer (another version's routes): not the commit's.
+		"a plain 404": {func(_ net.Conn, rw *bufio.ReadWriter) {
+			rw.WriteString("HTTP/1.1 404 Not Found\r\nContent-Type: text/plain\r\nContent-Length: 19\r\n\r\n404 page not found\n")
+			rw.Flush()
+		}, true},
 		"whole": {func(_ net.Conn, rw *bufio.ReadWriter) {
 			rw.WriteString(head)
 			chunked(rw, whole)
@@ -409,5 +414,30 @@ func TestStoppingTheServiceStopsItsFetches(t *testing.T) {
 	}
 	if took := time.Since(start); took > 5*time.Second {
 		t.Fatalf("stopping waited %s for a fetch", took)
+	}
+}
+
+func TestSnapshotClientFollowsNoRedirect(t *testing.T) {
+	var seen atomic.Int32
+	elsewhere := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { seen.Add(1) }))
+	defer elsewhere.Close()
+	client := fakeSnapshotServer(t, func(_ net.Conn, rw *bufio.ReadWriter) {
+		rw.WriteString("HTTP/1.1 307 Temporary Redirect\r\nLocation: " + elsewhere.URL + "/v1/snapshot\r\nContent-Length: 0\r\n\r\n")
+		rw.Flush()
+	})
+	_, err := client.Snapshot(context.Background(), Repo{Name: repoName, Remote: "https://h/o/r"}, strings.Repeat("8", 40), t.TempDir(), DefaultSnapshotLimits)
+	if err == nil || seen.Load() != 0 {
+		t.Fatalf("followed a redirect: %v (%d requests elsewhere)", err, seen.Load())
+	}
+}
+
+func TestAClonesVolumeTooFullToInitIsAFullVolume(t *testing.T) {
+	repo := Repo{Name: repoName, Remote: "file:///nowhere.git"}
+	f, _ := testFetcher(t, repo)
+	f.minFree = 1 << 20
+	f.free = func(string) (uint64, error) { return 0, nil }
+	f.root = filepath.Join(t.TempDir(), "missing", "root") // init fails, as on ENOSPC
+	if err := f.Ensure(context.Background(), repo, strings.Repeat("1", 40)); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
 	}
 }
