@@ -105,12 +105,14 @@ func touchNow(path string) error {
 	return nil
 }
 
-// A head is renamed out of the index tree into the store's root, under a name that says where it
-// came from: evicting-pending-<repository id>-<sha>-<toolset>-<n>, then evicting-delete-<...> once
-// confirmed. A rename into a directory that always exists needs no data block, unlike a record
+// A head is renamed to the top of the index tree, under a name that says where it came from:
+// indexes/evicting-pending-<repository id>-<sha>-<toolset>-<n>, then evicting-delete-<...> once
+// confirmed. A rename within a directory that already exists needs no data block (unless that
+// directory's own blocks are full of names), unlike a record
 // written beside the head or a new trash directory, so a full volume can still be evicted, and a
-// pass that stopped can put the head back without reading its status. An earlier version's
-// recovery never looks at these names.
+// pass that stopped can put the head back without reading its status. The index tree is the
+// worker's own (0750), so no one else can plant or swap these entries, and an earlier version's
+// recovery never looks at them.
 const (
 	pendingPrefix = "evicting-pending-"
 	deletePrefix  = "evicting-delete-"
@@ -146,17 +148,10 @@ func (s *Store) statusPlace(moved string) (string, error) {
 
 // restore puts a head moved out by a pass that stopped before confirming it back at dst. It never
 // replaces a head that is there.
-// ownDir refuses an entry that is not a directory this process owns: a head this worker moved out.
-func ownDir(path string) error {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return err
-	}
+// workerOnly is a directory this process owns that no one else can write.
+func workerOnly(info fs.FileInfo) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
-	if !info.IsDir() || !ok || int(st.Uid) != os.Geteuid() {
-		return errors.New("it is not a directory this worker owns, so it is not put back")
-	}
-	return nil
+	return ok && info.IsDir() && int(st.Uid) == os.Geteuid() && info.Mode().Perm()&0o022 == 0
 }
 
 func (s *Store) restore(moved, dst string) error {
@@ -318,7 +313,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			total += n
 		}
 	}
-	rootEntries, err := os.ReadDir(s.root)
+	indexes := filepath.Join(s.root, "indexes")
+	rootEntries, err := os.ReadDir(indexes)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
 		stuck = true
@@ -328,14 +324,12 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			// What is left stays named and is finished by the next pass.
 			return nil, errors.Join(append(failures, ctx.Err())...)
 		}
-		entry := filepath.Join(s.root, e.Name())
+		entry := filepath.Join(indexes, e.Name())
 		switch {
 		case strings.HasPrefix(e.Name(), pendingPrefix):
 			dst := s.placeOf(e.Name())
 			if dst == "" {
 				err = errors.New("its name does not say where it belongs")
-			} else if err = ownDir(entry); err != nil {
-				// The volume's root may be writable by its group: only what this worker moved goes back.
 			} else if err = s.restore(entry, dst); errors.Is(err, errPlaceTaken) {
 				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
 			}
@@ -351,7 +345,16 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// The trash directory an earlier version used: pending-*/head goes back where its status says,
 	// anything else is deleted, and the directory goes once empty.
 	legacy := filepath.Join(s.root, "evicting")
-	entries, err := os.ReadDir(legacy)
+	var entries []os.DirEntry
+	info, err := os.Lstat(legacy)
+	ownLegacy := err == nil && workerOnly(info)
+	if err == nil && !ownLegacy {
+		// The volume's root may be writable by its group: a trash directory anyone else could have
+		// made or filled is reported and left alone.
+		failures = append(failures, fmt.Errorf("%s is not the worker's own directory, so it is left alone", legacy))
+	} else if err == nil {
+		entries, err = os.ReadDir(legacy)
+	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
 		stuck = true
@@ -380,7 +383,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			left(e.Name(), entry, err)
 		}
 	}
-	os.Remove(legacy)
+	if ownLegacy {
+		os.Remove(legacy)
+	}
 	// Recovery runs even with both rules off: a head a stopped pass left pending is put back.
 	if !p.enabled() {
 		return nil, errors.Join(failures...)
@@ -416,8 +421,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	var heads []*evictable
 	// Only plain directories are walked: a symbolic link on the volume is never followed.
 	for _, rd := range repoDirs {
-		if !rd.IsDir() {
-			continue
+		if !rd.IsDir() || strings.HasPrefix(rd.Name(), "evicting-") {
+			continue // trash is handled and counted above
 		}
 		repo, known := byID[rd.Name()]
 		// A directory that cannot be listed hides heads the pass can neither judge nor count: they
@@ -539,7 +544,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		// existing empty directory would replace it, so the name must be new.
 		var moved string
 		for n := now.UnixNano(); moved == ""; n++ {
-			name := filepath.Join(s.root, fmt.Sprintf("%s%s-%s-%s-%d", pendingPrefix, h.repoKey, h.sha, filepath.Base(h.dir), n))
+			name := filepath.Join(root, fmt.Sprintf("%s%s-%s-%s-%d", pendingPrefix, h.repoKey, h.sha, filepath.Base(h.dir), n))
 			if _, err := os.Lstat(name); errors.Is(err, fs.ErrNotExist) {
 				moved = name
 			} else if err != nil {
@@ -571,7 +576,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		}
 		// Confirmed: from here on a stop leaves an approved deletion, which the next pass finishes. If
 		// it cannot be approved, it stays pending and the next pass puts it back.
-		out := filepath.Join(s.root, deletePrefix+strings.TrimPrefix(filepath.Base(moved), pendingPrefix))
+		out := filepath.Join(root, deletePrefix+strings.TrimPrefix(filepath.Base(moved), pendingPrefix))
 		if err := os.Rename(moved, out); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return

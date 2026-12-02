@@ -65,7 +65,7 @@ func TestOldHeadsAreEvictedAndRecentOnesKept(t *testing.T) {
 		t.Fatalf("old kept=%v recent kept=%v evicted=%v", exists(old), exists(recent), evicted)
 	}
 	// Nothing half-deleted is left in the index tree or the trash.
-	if leftovers, _ := filepath.Glob(filepath.Join(store.root, "evicting", "*")); len(leftovers) != 0 {
+	if leftovers := trashLeft(store); len(leftovers) != 0 {
 		t.Fatalf("leftovers %v", leftovers)
 	}
 }
@@ -947,7 +947,7 @@ func TestAHeadWhoseStatusTurnedUnreadableIsRestoredAfterAStop(t *testing.T) {
 	if !exists(filepath.Join(dir, "python.scip")) {
 		t.Fatal("a pending head whose status cannot be read was not put back where it was")
 	}
-	if left, _ := filepath.Glob(filepath.Join(store.root, "evicting*")); len(left) != 0 {
+	if left := trashLeft(store); len(left) != 0 {
 		t.Fatalf("trash left after recovery: %v", left)
 	}
 }
@@ -1138,7 +1138,7 @@ func TestAFullVolumeIsStillEvictedAndRecovered(t *testing.T) {
 // A pass that is cancelled stops before the trash, and leaves it for the next pass.
 func TestACancelledPassLeavesTheTrashForTheNextOne(t *testing.T) {
 	store := testStore(t)
-	left := filepath.Join(store.root, deletePrefix+"x")
+	left := filepath.Join(store.root, "indexes", deletePrefix+"x")
 	if err := os.MkdirAll(left, 0o750); err != nil {
 		t.Fatal(err)
 	}
@@ -1153,38 +1153,32 @@ func TestACancelledPassLeavesTheTrashForTheNextOne(t *testing.T) {
 	}
 }
 
-// Only a directory the worker owns is put back from the volume's root, which its group may write.
-func TestAPendingEntryTheWorkerDidNotMoveIsNotPutBack(t *testing.T) {
+// trashLeft is every trash entry on the volume: in the index tree, and in an earlier version's trash.
+func trashLeft(store *Store) []string {
+	now, _ := filepath.Glob(filepath.Join(store.root, "indexes", "evicting-*"))
+	old, _ := filepath.Glob(filepath.Join(store.root, "evicting", "*"))
+	return append(now, old...)
+}
+
+// An earlier version's trash that others could write is left alone: what is in it may be planted.
+func TestAnOldTrashOthersCouldWriteIsLeftAlone(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
-	place := head(t, store, sha1, StateReady, 10, now)
-	name := pendingPrefix + filepath.Base(filepath.Dir(filepath.Dir(place))) + "-" + sha1 + "-" + filepath.Base(place) + "-1"
-	if store.placeOf(name) != place {
-		t.Fatalf("test name %s does not name %s", name, place)
-	}
-	os.RemoveAll(place)
-	forged := []string{filepath.Join(store.root, name)}
-	if err := os.WriteFile(forged[0], []byte("x"), 0o640); err != nil {
+	dir := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	legacy := filepath.Join(store.root, "evicting")
+	pending := filepath.Join(legacy, "pending-x")
+	os.MkdirAll(pending, 0o750)
+	if err := os.Rename(dir, filepath.Join(pending, "head")); err != nil {
 		t.Fatal(err)
 	}
-	if os.Geteuid() == 0 {
-		other := filepath.Join(store.root, strings.TrimSuffix(name, "-1")+"-2")
-		os.Mkdir(other, 0o750)
-		if err := os.Chown(other, 61001, 61001); err != nil {
-			t.Fatal(err)
-		}
-		forged = append(forged, other)
+	if err := os.Chmod(legacy, 0o770); err != nil {
+		t.Fatal(err)
 	}
 	_, err := store.Evict(context.Background(), EvictPolicy{}, evictRepos(), noTips, now)
-	if err == nil || !strings.Contains(err.Error(), "not a directory this worker owns") {
-		t.Fatalf("a forged pending entry was not reported: %v", err)
+	if err == nil || !strings.Contains(err.Error(), "not the worker's own directory") {
+		t.Fatalf("a trash others could write was not reported: %v", err)
 	}
-	if exists(place) {
-		t.Fatal("a forged pending entry was put into the index tree")
-	}
-	for _, f := range forged {
-		if !exists(f) {
-			t.Fatalf("%s was not kept", f)
-		}
+	if exists(dir) || !exists(filepath.Join(pending, "head", "python.scip")) {
+		t.Fatal("a head from a trash others could write was put into the index tree")
 	}
 }

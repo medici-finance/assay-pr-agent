@@ -185,14 +185,16 @@ Git prints while listing or peeling the refs (it skips a ref it cannot read), co
 refs. That includes a harmless one: a dangling `origin/HEAD` left after the upstream default branch
 was renamed. Run `git remote set-head origin --auto` in that checkout to clear it.
 
-A head is first renamed out of the index tree as pending, to a name in the volume's root that
-says where it came from, and marked for deletion only after its last check. Nothing is written
-and no directory is made for it, so a full volume can still be evicted. If the worker
-stops in between, the next pass puts the pending head back where it came from, whether or not its
-status can still be read, and finishes only the deletions that were confirmed. This recovery runs
-even while both rules are off. A pending head whose place now holds a ready head of the same
-commit is removed; one whose place holds anything else is kept and reported. Only a directory
-the worker owns is put back, since the volume's root may be writable by its group.
+A head is first renamed as pending to the top of the index tree, under a name that says where it
+came from, and marked for deletion only after its last check. Nothing is written and no directory
+is made for it, so a full volume can still be evicted, and since the index tree is the worker's
+own, no one else can add or swap these entries. If the worker stops in between, the next pass puts
+the pending head back where it came from, whether or not its status can still be read, and
+finishes only the deletions that were confirmed. This recovery runs even while both rules are off.
+A pending head whose place now holds a ready head of the same commit is removed; one whose place
+holds anything else is kept and reported. The trash directory an earlier version used is drained
+the same way, unless someone other than the worker could write to it: then it is reported and
+left alone.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
