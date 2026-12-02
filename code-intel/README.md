@@ -537,12 +537,14 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   definition knows the symbol, and stops at the first that knows it, which answers. For a
   symbol of the head's own modules it does so unless one searched defines it, goes on past any
   that only uses it (the starting module included), and stops only at one that defines it; if
-  none does, the first that uses it answers (`ok` with no results). Either way, the modules
-  after the one that ends the search, and those that did not fit, are listed in `incomplete`
-  whichever module answers: a module may define even a dependency's symbol, through a local
-  replace. The other modules not searched are listed too, unless the module that answers knows
-  a dependency's symbol and every module that could define it was searched; for a symbol of
-  the head's own modules, a module that only uses it does not clear them.
+  none does, the first that uses it answers (`ok` with no results). Either way, once
+  this search runs, the modules it did not search (after the one that ends it, or not fitting)
+  are listed in `incomplete` whichever module answers: a module may define even a dependency's
+  symbol, through a local replace. When the starting module knows a dependency's symbol, it
+  answers as before and this search does not run. The other modules not searched are listed
+  too, unless the module that answers knows a dependency's symbol and every module that could
+  define it was searched; for a symbol of the head's own modules, a module that only uses it
+  does not clear them.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

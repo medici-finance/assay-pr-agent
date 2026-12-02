@@ -1585,7 +1585,8 @@ func TestADependencyDefinitionByNameListsTheNamingModulesAfterTheOneThatAnswers(
 	st.Indexers[3].Bytes, st.Indexers[3].RequiresAny = int64(len(ic)), boolPtr(false)
 	store.WriteStatus(st)
 	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
-	if jsonString(out["incomplete"]) != `["go:c"]` {
+	if out["status"] != StatusOK || out["symbol"] != yaml || out["results"] != nil ||
+		jsonString(out["incomplete"]) != `["go:c"]` {
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:a go:b" {

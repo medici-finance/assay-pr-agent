@@ -530,10 +530,11 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		// search ends at the first that does, which answers as the home module would have had
 		// it known the symbol. For a symbol of the head's own modules it ends only at one that
 		// defines it, past any that only uses it (the home module included); a module that
-		// only uses it answers when none defines it. Either way, those that did not fit, and
-		// those after the one that ends the search, are listed whichever module answers: a
-		// module may define even a dependency's symbol, through a local replace. The start
-		// does not move: the home module is asked first.
+		// only uses it answers when none defines it. Either way, once this search runs, those
+		// that did not fit, and those after the one that ends it, are listed whichever module
+		// answers: a module may define even a dependency's symbol, through a local replace.
+		// When the home module knows a dependency's symbol, it answers as before, and this
+		// search does not run. The start does not move: the home module is asked first.
 		var naming []string
 		for _, run := range st.Indexers {
 			// Not one of the candidates above: those were searched, or did not fit and are listed.
