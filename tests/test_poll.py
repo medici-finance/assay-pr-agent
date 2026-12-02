@@ -170,6 +170,7 @@ class PollTests(unittest.TestCase):
         self.assertIn("was configured at an earlier start and is not now", logs.output[0])
         # A list that is set but unusable counts as configured too, as at startup.
         trusted.note_configuration(self.state)
+        self.assertFalse((self.state / trusted.MARKER).exists())
         with patch.dict(os.environ, {trusted.NAME: "broken"}):
             trusted.automatic_contributors(project)
         self.assertTrue((self.state / trusted.MARKER).exists())

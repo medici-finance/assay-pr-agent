@@ -201,11 +201,15 @@ def _file_text(environ):
 
 
 def loop_accounts(environ=None):
-    """The accounts agent loops run under, from LOOPS in the environment or else in the list's file: an
-    empty set when none are named, TrustError when the setting cannot be used. Read for ci/trusted.py."""
+    """The accounts agent loops run under, from where the list comes from: the environment when the list
+    is there, else the list's file. An empty set when none are named; TrustError when the setting cannot
+    be used, or when the environment sets it beside a list read from a file (one would shadow the other's
+    edits, as for the list itself). Read for ci/trusted.py."""
     environ = os.environ if environ is None else environ
-    if LOOPS in environ:
-        value = environ[LOOPS]
+    if NAME in environ:
+        value = environ.get(LOOPS)
+    elif LOOPS in environ:
+        raise TrustError(f"{LOOPS} is set in the environment but the list is read from a file; set it there")
     else:
         text = _file_text(environ)
         value = None if text is None else dotenv_value(text, LOOPS)

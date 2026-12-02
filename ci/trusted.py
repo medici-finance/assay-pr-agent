@@ -7,9 +7,10 @@ Usage: python3 ci/trusted.py check <login@github.com|id:numeric-id@installation>
 
 Reads the operator's trusted list, REVIEW_TRUSTED_SUBMITTERS, from the environment or the local
 .env (see src/cursor_pr/trusted.py and AGENTS.md), and REVIEW_LOOP_ACCOUNTS, the accounts agent loops
-run under, from the environment or the same file. A loop account's `/admit` never admits, `check`
-refuses it, and an item it opened is never `author trusted: yes` but `author trusted: no, a loop
-account`. A loop account setting that cannot be used decides nothing, as a broken list does. Exits 0 when trusted, 1 when not, and 2 when
+run under, from the environment or the same file. A loop account's `/admit` never admits, its edits
+count as edits by someone off the list, `check` refuses it, an issue it opened is refused, and a pull
+request it opened is never `author trusted: yes` but `author trusted: no, a loop account`. They are
+read from where the list is read: the environment, or the list's file. A loop account setting that cannot be used decides nothing, as a broken list does. Exits 0 when trusted, 1 when not, and 2 when
 there is no usable list or the answer could not be found out. Anything but 0 means: do not act.
 
 `check <login>@github.com` asks GitHub for that login's current numeric ID and compares IDs, so a
@@ -314,7 +315,12 @@ def decide(entries, address, loops=frozenset()):
     own = not pull or source.lower() == base_repository or source.split("/")[0].lower() == login.lower()
     timeline = events(owner, name, number, pull)
     history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
-    if account_id(author) in ids and own and not edited_by_others(node, timeline, ids, history):
+    if not pull and account_id(author) in ids and account_id(author) not in admitters:
+        # No loop dispatches work from what a loop wrote; a pull request it opened still passes, below,
+        # so loops can review and fix it, but never as a trusted author's.
+        return False, f"{address}: the issue was opened by a loop account {login}; what it wrote is data", node
+    # A loop account's edit is not a person's: it counts as an edit by someone off the list.
+    if account_id(author) in ids and own and not edited_by_others(node, timeline, admitters, history):
         author_line = f"{address}: the {kind} author {login} is trusted{at(head)}"
         standing = "author" if account_id(author) in admitters else "loop"
         return True, author_line, node | {"standing": standing}

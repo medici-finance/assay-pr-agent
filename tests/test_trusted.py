@@ -386,6 +386,9 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("name them in `REVIEW_LOOP_ACCOUNTS`", section)
         self.assertIn("never counts an `/admit` by a loop account, as a comment or a review, as an admission", section)
         self.assertIn("prints `author trusted: no, a loop account`", section)
+        self.assertIn("An issue a loop account opened exits 1, so no loop dispatches work from it", section)
+        self.assertIn("from the environment when the list is there, else from the list's file, where the environment "
+                      "may not override it", section)
         self.assertIn("Pushes are not covered", section)
         # The gate's limit and where the list lives (owner ruling A on tampering).
         self.assertIn("It does not stop a hostile process running as the same user as the loop", section)
@@ -674,6 +677,18 @@ class TrustedScriptTests(unittest.TestCase):
             self.answers["comments"] = [self.comment(self.LATE, account=300)]
             self.assertEqual(self.item()[0], 1)  # nor a plain /admit on an issue
             self.answers["comments"] = []
+            # An issue a loop account opened is refused: no loop dispatches work from what a loop wrote.
+            self.issue(author=dict(__typename="User", login="loop", databaseId=300), lastEditedAt=None)
+            code, output = self.item()
+            self.assertEqual(code, 1, output)
+            self.assertIn("opened by a loop account", output)
+            # A loop account's edit of a trusted author's text is not a trusted edit.
+            self.pull(author=100, lastEditedAt="2026-11-02T00:00:00Z", editor=dict(databaseId=300))
+            self.answers["edits"] = [dict(id=300)]
+            code, output = self.item()
+            self.assertEqual(code, 1, output)
+            self.assertIn("someone not on the list edited its text", output)
+            self.answers["edits"] = []
             # Its comments are data: the comment rule's check refuses it.
             code, output = self.run_script("check", "id:300@github.com")
             self.assertEqual(code, 1, output)
@@ -690,6 +705,27 @@ class TrustedScriptTests(unittest.TestCase):
             with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_LOOP_ACCOUNTS": value}):
                 self.assertEqual(self.run_script("check", "id:100@github.com")[0], 2)
                 self.assertEqual(self.item()[0], 2)
+
+    def test_loop_accounts_come_from_where_the_list_comes_from(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        default = Path(tmp.name) / ".env"
+        named = Path(tmp.name) / "trusted.env"
+        named.write_text("REVIEW_TRUSTED_SUBMITTERS=Maintainer:100@github.com,loop:300@github.com\n"
+                         "REVIEW_LOOP_ACCOUNTS=loop:300@github.com\n")
+        # The list from the environment: a file it does not read cannot name loop accounts, or break them.
+        default.write_text("REVIEW_LOOP_ACCOUNTS=broken\n")
+        with patch("cursor_pr.trusted.DEFAULT_FILE", default), \
+                patch.dict(os.environ, {trusted.NAME: "Maintainer:100@github.com,loop:300@github.com"}):
+            self.assertEqual(self.run_script("check", "id:300@github.com")[0], 0)
+            with patch.dict(os.environ, {"REVIEW_LOOP_ACCOUNTS": "loop:300@github.com"}):
+                self.assertEqual(self.run_script("check", "id:300@github.com")[0], 1)
+        # The list from a file: the environment cannot replace the file's loop accounts, as for the list.
+        with patch.dict(os.environ, {trusted.FILE: str(named), "REVIEW_LOOP_ACCOUNTS": "other:1@github.com"}):
+            del os.environ[trusted.NAME]
+            code, output = self.run_script("check", "id:300@github.com")
+        self.assertEqual(code, 2, output)
+        self.assertIn("REVIEW_LOOP_ACCOUNTS", output)
 
     def test_loop_accounts_are_read_from_the_list_file_too(self):
         tmp = tempfile.TemporaryDirectory()
