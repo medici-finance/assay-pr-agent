@@ -63,6 +63,12 @@ spec:
               valueFrom:
                 fieldRef:
                   fieldPath: metadata.namespace
+            # The one ServiceAccount of this namespace that may call (rbac.yaml). Every other
+            # subject is refused, whatever RBAC grants it. Without it the service does not start:
+            # a Deployment written before this setting needs it added before its image is changed
+            # to one that reads it (k8s/README.md).
+            - name: CODE_INTEL_CALLER_SERVICEACCOUNT
+              value: pr-agent
             - name: CODE_INTEL_QUERY_TIMEOUT_MS
               value: "2000"
             - name: CODE_INTEL_MAX_RESULTS
