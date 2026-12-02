@@ -868,8 +868,9 @@ class _Lane:
             refused, self.refused = self.refused, 0
         if refused:
             # Told here, on the reviewer's own thread, as its other notices are, with the lock released, and
-            # however the comparison ended. A recovery that finishes after this is kept: nothing waits.
-            # One that fails is no defect.
+            # however the comparison ended. A refusal after this, possible only when the lane outlives the
+            # wait above, goes untold; its baseline stays unavailable all the same. A notice that fails is
+            # no defect.
             with contextlib.suppress(OSError, ValueError):
                 print(f"cursor-review: {refused} scanner recovery result(s) not kept: too many results "
                       "waited to be compared", file=sys.stderr)
