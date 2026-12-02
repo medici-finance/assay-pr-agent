@@ -478,15 +478,10 @@ func TestAWaiterWithTimeLeftRetriesAReviewThatTimedOut(t *testing.T) {
 	a := newAuth(k)
 	a.ReviewTimeout = 100 * time.Millisecond
 	go func() {
-		// The first review is held past its own limit; the next one is answered.
-		for deadline := time.Now().Add(2 * time.Second); time.Now().Before(deadline); time.Sleep(2 * time.Millisecond) {
-			stubMu.Lock()
-			n := k.cancelled
-			stubMu.Unlock()
-			if n == 1 {
-				break
-			}
-		}
+		// The first review is held past its own limit; the retry's review is let through as
+		// soon as it starts.
+		<-k.entered
+		<-k.entered
 		close(k.gate)
 	}()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
