@@ -82,7 +82,8 @@ The service never falls back to a name search.
 
 Nothing in the default manifests keeps that account to the reviewer's pods.
 `k8s/code-intel/opt-in/admission.yaml` does, when you opt in: admission policies that let only
-the pods of the `pr-agent` Deployment run as it, and only a kubelet take its token for a pod.
+the pods of the `pr-agent` Deployment run as it, and only a kubelet take its token for a pod,
+with the exceptions under Known gaps ("Who may run as the reviewer").
 
 The service's own ServiceAccount is bound to `system:auth-delegator` (create TokenReviews and
 SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) and 5 s
@@ -298,8 +299,9 @@ README's Container CI section.
 **Changing the pinned image.** An image built from #274 or later needs
 `CODE_INTEL_CALLER_SERVICEACCOUNT` on the `api` container (see Authentication) and exits at
 start without it. Take the manifests of `k8s/code-intel/` from the same commit as the image, or
-add the variable to your own Deployment before you change the digest. `k8s/README.md` has the
-steps and what the failure looks like.
+add the variable to your own Deployment before you change the digest. Applying the directory
+also limits the `code-intel-client` Role to the repositories its `resourceNames` list: list yours
+there first, or they answer 403. `k8s/README.md` has the steps and what the failure looks like.
 
 ## Local comparison
 

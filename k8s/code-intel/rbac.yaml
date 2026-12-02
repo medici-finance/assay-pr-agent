@@ -23,7 +23,8 @@ subjects:
 # applied. It is the one account the service accepts (CODE_INTEL_CALLER_SERVICEACCOUNT in
 # deployment.yaml). Nothing here stops another pod in the namespace from running as it, or
 # `kubectl create token` from handing out its token: whoever may create pods or tokens in pr-agent
-# can call the service. opt-in/admission.yaml closes that, for an operator who opts in.
+# can call the service. opt-in/admission.yaml narrows that, for an operator who opts in; it lists
+# what it leaves open.
 apiVersion: v1
 kind: ServiceAccount
 metadata:

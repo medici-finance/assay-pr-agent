@@ -142,8 +142,8 @@ class CodeIntelManifestTests(unittest.TestCase):
         for path in (ROOT / "k8s").rglob("*"):
             if path.name.lower().startswith("kustomization") and path.suffix in (".yaml", ".yml", ""):
                 listed = yaml.safe_load(path.read_text()) or {}
-                for name in listed.get("resources", []) + [p if isinstance(p, str) else p.get("path", "")
-                                                           for p in listed.get("patches", []) + listed.get("components", [])]:
+                for name in (listed.get("resources") or []) + [p if isinstance(p, str) else p.get("path", "")
+                                                               for p in (listed.get("patches") or []) + (listed.get("components") or [])]:
                     self.assertNotIn("admission", name, path)
                     self.assertNotIn("code-intel/opt-in", name, path)
         # The opt-in directory holds that one manifest, and no kustomization that could pull it in.

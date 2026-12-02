@@ -281,7 +281,7 @@ answers 403 for them. If you only add the variable to your own Deployment, your 
 working as it is. The admission policies are not part of the apply: they are opt-in ("Pinning
 the account" below), and until you apply them `kubectl create token pr-agent` works as before.
 
-Nothing can call the service until the reviewer runs as the `pr-agent` ServiceAccount. That is
+The reviewer cannot call the service until it runs as the `pr-agent` ServiceAccount. That is
 `reviewer-client.yaml`, which the Kustomization does not apply:
 
 ```sh
@@ -323,8 +323,9 @@ control plane run with per-controller credentials, as kubeadm's is) and
 kubectl -n kube-system get serviceaccount replicaset-controller deployment-controller
 ```
 
-Both listed means the controllers have accounts of their own, which is the first form. If they
-are not listed, or to be sure, read the name from the API server's audit log, where you have
+Both listed suggests the controllers have accounts of their own, the first form, but the accounts
+stay once created and do not show which name the controllers use today. If they are not listed,
+or to be sure, read the name from the API server's audit log, where you have
 one: the `user.username` of a `create` of `replicasets` and of `pods` made by a controller. A
 name of neither form goes into the two lists in the file before you apply it; if you cannot find
 the name out, leave the component off. The token rule names the kubelet too: it accepts a
@@ -332,7 +333,9 @@ the name out, leave the component off. The token rule names the kubelet too: it 
 the `Node` authorizer (`--authorization-mode` includes `Node`; kubeadm's does). Where kubelets
 act under another name, the reviewer's new pod never gets its token and does not start, and the
 running pod's token is not renewed either: its code-intel calls start failing within the hour. Neither
-check is proof. The reviewer's next rollout is,
+check is proof. Apply `reviewer-client.yaml` (above) first, so that the restart below is a
+rollout the policies judge, and if you applied `warm.yaml`, delete it
+(`kubectl delete -f k8s/code-intel/warm.yaml`): its pods would be refused. The reviewer's next rollout is,
 so make it under watch:
 
 ```sh

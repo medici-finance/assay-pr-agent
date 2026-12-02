@@ -3,8 +3,9 @@
 # then: kubectl apply -f k8s/code-intel/opt-in/admission.yaml
 #
 # Pins the pr-agent ServiceAccount (../rbac.yaml) to the pods of the pr-agent Deployment
-# (../../pr-agent.yaml), so that no other pod in the namespace runs as the reviewer's account and
-# nobody is handed its token. Without these, whoever may create a pod or a token in pr-agent can
+# (../../pr-agent.yaml), so that no pod made from then on, other than the reviewer's, runs as the
+# reviewer's account and no token of it is issued but to a kubelet (with the exceptions under
+# "What they do not cover" below). Without these, whoever may create a pod or a token in pr-agent can
 # call code-intel as the reviewer: a pod of any kind may name the account, and
 # `kubectl create token pr-agent --audience ...` hands out its token.
 #
