@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -28,40 +29,14 @@ type stubKube struct {
 	calls         []string
 	lastSAR       subjectAccessReview
 	lastTR        tokenReview
-	// gate, when set, holds each review until it is closed or the review's context ends;
-	// entered receives one value per review that reaches it.
-	gate      chan struct{}
-	entered   chan struct{}
-	cancelled int  // reviews whose context ended while held
-	panics    bool // a review panics
+	during        func(path string) // runs at the start of each review, standing in for a concurrent request
 }
 
-// stubMu guards every stubKube's fields: requests in the concurrency tests share one stub.
-var stubMu sync.Mutex
-
-func (s *stubKube) Post(ctx context.Context, path string, in, out any) error {
-	stubMu.Lock()
+func (s *stubKube) Post(_ context.Context, path string, in, out any) error {
 	s.calls = append(s.calls, path)
-	gate, entered, panics := s.gate, s.entered, s.panics
-	stubMu.Unlock()
-	if panics {
-		panic("stub review")
+	if s.during != nil {
+		s.during(path)
 	}
-	if gate != nil && strings.HasSuffix(path, "/tokenreviews") {
-		if entered != nil {
-			entered <- struct{}{}
-		}
-		select {
-		case <-gate:
-		case <-ctx.Done():
-			stubMu.Lock()
-			s.cancelled++
-			stubMu.Unlock()
-			return ctx.Err()
-		}
-	}
-	stubMu.Lock()
-	defer stubMu.Unlock()
 	switch v := in.(type) {
 	case *tokenReview:
 		s.lastTR = *v
@@ -85,10 +60,36 @@ func (s *stubKube) Post(ctx context.Context, path string, in, out any) error {
 	return nil
 }
 
-func (s *stubKube) count() int {
-	stubMu.Lock()
-	defer stubMu.Unlock()
-	return len(s.calls)
+// overlapping makes the next review pause at its SubjectAccessReview while fn runs, as requests
+// that miss the cache at the same time would: what fn's requests cache is written first, the
+// paused review's decision last. fn leaves the stub as the paused review is to see it.
+func (s *stubKube) overlapping(fn func()) {
+	s.during = func(path string) {
+		if strings.Contains(path, "subjectaccessreviews") {
+			s.during = nil
+			fn()
+		}
+	}
+}
+
+// kubeFunc is a KubeAPI for the tests that run requests at the same time.
+type kubeFunc func(ctx context.Context, path string, in, out any) error
+
+func (f kubeFunc) Post(ctx context.Context, path string, in, out any) error {
+	return f(ctx, path, in, out)
+}
+
+// answerByToken authenticates every token as the user "user-<token>" and allows the users of
+// tokens that start with "good".
+func answerByToken(in, out any) {
+	switch v := in.(type) {
+	case *tokenReview:
+		o := out.(*tokenReview)
+		o.Status.Authenticated, o.Status.Audiences = true, []string{"code-intel"}
+		o.Status.User.Username = "user-" + v.Spec.Token
+	case *subjectAccessReview:
+		out.(*subjectAccessReview).Status.Allowed = strings.HasPrefix(v.Spec.User, "user-good")
+	}
 }
 
 const reviewer = "system:serviceaccount:pr-agent:pr-agent"
@@ -259,6 +260,33 @@ func TestAnExpiredAllowDoesNotShadowANewerRefusal(t *testing.T) {
 	}
 }
 
+func TestAnExpiredAllowDoesNotFallThroughToAnOlderRefusal(t *testing.T) {
+	// Allows kept for less time than refusals, and two misses around a grant: the request
+	// refused before the grant writes first, the one allowed after it writes last. Once that
+	// allow expires, the answer comes from a fresh review, not from the older refusal.
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	a.Allow, a.Deny = 5*time.Second, 30*time.Second
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	k.during = func(path string) {
+		if strings.Contains(path, "subjectaccessreviews") {
+			k.during, k.allowed = nil, false
+			if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+				t.Errorf("the concurrent request was %v", d)
+			}
+			k.allowed = true
+		}
+	}
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatal(d)
+	}
+	now = now.Add(6 * time.Second)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatalf("answered %v from the older refusal", d)
+	}
+}
+
 func TestRefusedTokensDoNotFlushTheAllows(t *testing.T) {
 	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
 	a := newAuth(k) // MaxCached 8
@@ -308,247 +336,200 @@ func TestARefusalNeverResetsACacheFullOfLiveAllows(t *testing.T) {
 	}
 }
 
-func TestConcurrentMissesShareOneReview(t *testing.T) {
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
-		gate: make(chan struct{}), entered: make(chan struct{}, 16)}
+func TestRefusalsWrittenAfterAnOverlappingAllowDoNotReplaceIt(t *testing.T) {
+	// Three misses around a grant (#250): the request allowed after the grant writes first, the
+	// two refused before it write after. Each answers from its own review; the allow is what
+	// stays cached, whatever the order and however many refusals follow it.
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}
 	a := newAuth(k)
-	var wg sync.WaitGroup
-	results := make(chan Decision, 10)
-	for i := 0; i < 10; i++ {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			d, _ := a.Authorize(context.Background(), "tok", "get", "r")
-			results <- d
-		}()
-	}
-	<-k.entered
-	time.Sleep(20 * time.Millisecond) // let the others arrive while the review is held
-	close(k.gate)
-	wg.Wait()
-	close(results)
-	for d := range results {
-		if d != Allowed {
-			t.Fatal(d)
+	k.overlapping(func() {
+		k.overlapping(func() {
+			k.allowed = true
+			if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+				t.Errorf("the request after the grant was %v", d)
+			}
+			k.allowed = false
+		})
+		if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+			t.Errorf("the second request before the grant was %v", d)
 		}
-	}
-	if n := k.count(); n != 2 {
-		t.Fatalf("%d review calls for one key, want one token review and one access review", n)
-	}
-}
-
-func TestAWaiterWhoseContextEndsReturnsWithoutCancellingTheReview(t *testing.T) {
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
-		gate: make(chan struct{}), entered: make(chan struct{}, 16)}
-	a := newAuth(k)
-	first, cancelFirst := context.WithCancel(context.Background())
-	done := make(chan Decision, 1)
-	go func() {
-		d, _ := a.Authorize(first, "tok", "get", "r")
-		done <- d
-	}()
-	<-k.entered
-	// Another request waits on the same review with no deadline of its own.
-	patient := make(chan Decision, 1)
-	go func() {
-		d, _ := a.Authorize(context.Background(), "tok", "get", "r")
-		patient <- d
-	}()
-	waitFor(t, func() bool { return waiters(a) == 2 })
-	// A third with a short deadline returns when it passes.
-	short, cancelShort := context.WithTimeout(context.Background(), 20*time.Millisecond)
-	defer cancelShort()
-	start := time.Now()
-	if d, _ := a.Authorize(short, "tok", "get", "r"); d != Unavailable || time.Since(start) > time.Second {
-		t.Fatalf("%v after %v", d, time.Since(start))
-	}
-	// The request that started the review is cancelled: it returns at once.
-	cancelFirst()
-	select {
-	case d := <-done:
-		if d != Unavailable {
-			t.Fatal(d)
-		}
-	case <-time.After(time.Second):
-		t.Fatal("a cancelled request waited for the review")
-	}
-	// The review goes on for the one still waiting, and its answer is cached.
-	close(k.gate)
-	if d := <-patient; d != Allowed {
-		t.Fatal(d)
-	}
-	calls := k.count()
-	stubMu.Lock()
-	cancelled := k.cancelled
-	stubMu.Unlock()
-	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed || k.count() != calls || cancelled != 0 {
-		t.Fatalf("%v; calls %d (was %d), cancelled reviews %d", d, k.count(), calls, cancelled)
-	}
-}
-
-func TestAReviewNobodyWaitsForIsCancelled(t *testing.T) {
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
-		gate: make(chan struct{}), entered: make(chan struct{}, 16)}
-	a := newAuth(k)
-	ctx, cancel := context.WithCancel(context.Background())
-	go a.Authorize(ctx, "tok", "get", "r")
-	<-k.entered
-	cancel()
-	waitFor(t, func() bool {
-		stubMu.Lock()
-		defer stubMu.Unlock()
-		return k.cancelled == 1
 	})
-	// A request after that starts a review of its own rather than joining the cancelled one.
-	close(k.gate)
-	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
-		t.Fatal(d)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+		t.Fatalf("the first request before the grant was %v", d)
+	}
+	calls := len(k.calls)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed || len(k.calls) != calls {
+		t.Fatalf("%v; an older refusal replaced the allow (%d calls, was %d)", d, len(k.calls), calls)
 	}
 }
 
-func TestARequestWhoseContextHasEndedStartsNoReview(t *testing.T) {
+func TestAnAllowWrittenAfterAnOverlappingRefusalReplacesIt(t *testing.T) {
+	// The other order: the refusal is cached first, the allow last.
 	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
 	a := newAuth(k)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	if d, _ := a.Authorize(ctx, "tok", "get", "r"); d != Unavailable {
-		t.Fatal(d)
-	}
-	time.Sleep(20 * time.Millisecond)
-	if n := k.count(); n != 0 {
-		t.Fatalf("%d review calls for a request already gone", n)
-	}
-}
-
-func TestAPanickingReviewReleasesItsWaiters(t *testing.T) {
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true, panics: true}
-	a := newAuth(k)
-	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Unavailable {
-		t.Fatal(d)
-	}
-	stubMu.Lock()
-	k.panics = false
-	stubMu.Unlock()
-	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
-		t.Fatal(d)
+	k.overlapping(func() {
+		k.allowed = false
+		a.Authorize(context.Background(), "tok", "get", "r")
+		k.allowed = true
+	})
+	a.Authorize(context.Background(), "tok", "get", "r")
+	calls := len(k.calls)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed || len(k.calls) != calls {
+		t.Fatalf("%v; the refusal stood (%d calls, was %d)", d, len(k.calls), calls)
 	}
 }
 
-func waitFor(t *testing.T, ok func() bool) {
-	t.Helper()
-	for deadline := time.Now().Add(2 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {
-		if time.Now().After(deadline) {
-			t.Fatal("timed out")
-		}
-	}
-}
-
-func waiters(a *KubeAuthorizer) int {
-	a.mu.Lock()
-	defer a.mu.Unlock()
-	n := 0
-	for _, c := range a.inflight {
-		n += c.waiters
-	}
-	return n
-}
-
-func TestRefusalsAreCachedWhenLiveAllowsFillTheirShare(t *testing.T) {
+func TestRefusalsAreCachedWhenLiveAllowsFillTheirCache(t *testing.T) {
 	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
 	a := newAuth(k) // MaxCached 8
 	for i := 0; i < 8; i++ {
 		a.Authorize(context.Background(), "tok"+strconv.Itoa(i), "get", "r")
 	}
+	// As many refusals as allows: the room refusals have does not depend on the allows.
 	k.allowed = false
-	a.Authorize(context.Background(), "denied", "get", "r")
-	calls := k.count()
-	if d, _ := a.Authorize(context.Background(), "denied", "get", "r"); d != Forbidden || k.count() != calls {
-		t.Fatalf("%v; the refusal was not cached (%d calls, was %d)", d, k.count(), calls)
-	}
-	k.allowed = true
-	calls = k.count()
-	if d, _ := a.Authorize(context.Background(), "tok0", "get", "r"); d != Allowed || k.count() != calls {
-		t.Fatalf("%v; an allow was flushed (%d calls, was %d)", d, k.count(), calls)
-	}
-}
-
-func TestAWaiterWithTimeLeftRetriesAReviewThatTimedOut(t *testing.T) {
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
-		gate: make(chan struct{}), entered: make(chan struct{}, 16)}
-	a := newAuth(k)
-	a.ReviewTimeout = 100 * time.Millisecond
-	go func() {
-		// The first review is held past its own limit; the retry's review is let through as
-		// soon as it starts.
-		<-k.entered
-		<-k.entered
-		close(k.gate)
-	}()
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	if d, reason := a.Authorize(ctx, "tok", "get", "r"); d != Allowed {
-		t.Fatalf("%v: %s", d, reason)
-	}
-}
-
-func TestAWaiterPastItsDeadlineGetsNoSharedDecision(t *testing.T) {
-	for i := 0; i < 20; i++ {
-		k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
-			gate: make(chan struct{}), entered: make(chan struct{}, 16)}
-		a := newAuth(k)
-		ctx, cancel := context.WithCancel(context.Background())
-		t.Cleanup(func() { testHookAfterJoin = nil })
-		// Between joining and waiting, the request's deadline passes and the review finishes:
-		// both are ready when it waits.
-		testHookAfterJoin = func() {
-			cancel()
-			close(k.gate)
-			waitFor(t, func() bool {
-				a.mu.Lock()
-				defer a.mu.Unlock()
-				return len(a.inflight) == 0
-			})
-		}
-		d, _ := a.Authorize(ctx, "tok", "get", "r")
-		testHookAfterJoin = nil
-		if d != Unavailable {
-			t.Fatalf("run %d: %v after the request's deadline", i, d)
-		}
-	}
-}
-
-func TestAFullRefusalShareEvictsOnlyEnoughToMakeRoom(t *testing.T) {
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}
-	a := newAuth(k)
-	a.MaxRefused = 8
-	now := time.Unix(1000, 0)
-	a.now = func() time.Time { return now }
-	for i := 0; i < 9; i++ {
+	for i := 0; i < 8; i++ {
 		a.Authorize(context.Background(), "bad"+strconv.Itoa(i), "get", "r")
-		now = now.Add(100 * time.Millisecond)
 	}
-	calls := k.count()
-	for i := 1; i < 9; i++ { // only the oldest made room; the others are still cached
-		if d, _ := a.Authorize(context.Background(), "bad"+strconv.Itoa(i), "get", "r"); d != Forbidden || k.count() != calls {
-			t.Fatalf("bad%d: %v; reviewed again (%d calls, was %d)", i, d, k.count(), calls)
+	calls := len(k.calls)
+	for i := 0; i < 8; i++ {
+		if d, _ := a.Authorize(context.Background(), "bad"+strconv.Itoa(i), "get", "r"); d != Forbidden || len(k.calls) != calls {
+			t.Fatalf("bad%d: %v; the refusal was not cached (%d calls, was %d)", i, d, len(k.calls), calls)
+		}
+		if d, _ := a.Authorize(context.Background(), "tok"+strconv.Itoa(i), "get", "r"); d != Allowed || len(k.calls) != calls {
+			t.Fatalf("tok%d: %v; the allow was flushed (%d calls, was %d)", i, d, len(k.calls), calls)
 		}
 	}
 }
 
-func TestNoRetryWithTooLittleTimeLeft(t *testing.T) {
-	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
-		gate: make(chan struct{}), entered: make(chan struct{}, 16)}
-	a := newAuth(k)
-	a.ReviewTimeout = 100 * time.Millisecond
-	// The shared review times out with 30 ms of the request's own left: less than half of a
-	// review's limit, so no second review is started that it would only abandon.
-	ctx, cancel := context.WithTimeout(context.Background(), 130*time.Millisecond)
-	defer cancel()
-	if d, _ := a.Authorize(ctx, "tok", "get", "r"); d != Unavailable {
-		t.Fatal(d)
+func TestAFullCacheDropsOnlyItsOldestEntry(t *testing.T) {
+	for name, allowed := range map[string]bool{"allows": true, "refusals": false} {
+		k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: allowed}
+		a := newAuth(k) // MaxCached 8
+		now := time.Unix(1000, 0)
+		a.now = func() time.Time { return now }
+		for i := 0; i < 9; i++ { // one more than fits, all still live
+			a.Authorize(context.Background(), "tok"+strconv.Itoa(i), "get", "r")
+			now = now.Add(100 * time.Millisecond)
+		}
+		calls := len(k.calls)
+		for i := 1; i < 9; i++ {
+			a.Authorize(context.Background(), "tok"+strconv.Itoa(i), "get", "r")
+			if len(k.calls) != calls {
+				t.Fatalf("%s: tok%d was reviewed again: more than the oldest entry was dropped", name, i)
+			}
+		}
+		if a.Authorize(context.Background(), "tok0", "get", "r"); len(k.calls) == calls {
+			t.Fatalf("%s: nine entries were kept where eight fit", name)
+		}
 	}
-	close(k.gate)
-	if n := k.count(); n != 1 {
-		t.Fatalf("%d review calls, want only the one that timed out", n)
+}
+
+func TestMaxCachedOfZeroStillCaches(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	a.MaxCached = 0
+	a.Authorize(context.Background(), "tok0", "get", "r")
+	a.Authorize(context.Background(), "tok1", "get", "r")
+	calls := len(k.calls)
+	if a.Authorize(context.Background(), "tok0", "get", "r"); len(k.calls) != calls {
+		t.Fatal("no limit set: the default was not applied")
+	}
+}
+
+func TestARequestNeverWaitsOnAnotherRequestsReview(t *testing.T) {
+	// Two requests miss the same key. Each runs a review of its own, held here until it is
+	// released or its request's context ends. Cancelling the first request ends that request
+	// at once and leaves the second one's review alone; the first one's failure is not cached.
+	var reviews atomic.Int32
+	entered, release := make(chan struct{}, 2), make(chan struct{})
+	a := newAuth(nil)
+	a.API = kubeFunc(func(ctx context.Context, _ string, in, out any) error {
+		if _, ok := in.(*tokenReview); ok {
+			reviews.Add(1)
+			entered <- struct{}{}
+			select {
+			case <-release:
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}
+		answerByToken(in, out)
+		return nil
+	})
+	request := func(ctx context.Context) chan Decision {
+		done := make(chan Decision, 1)
+		go func() {
+			d, _ := a.Authorize(ctx, "good", "get", "r")
+			done <- d
+		}()
+		select {
+		case <-entered:
+		case <-time.After(2 * time.Second):
+			t.Fatal("the request started no review of its own")
+		}
+		return done
+	}
+	answer := func(done chan Decision, want Decision) {
+		t.Helper()
+		select {
+		case d := <-done:
+			if d != want {
+				t.Fatalf("got %v, want %v", d, want)
+			}
+		case <-time.After(2 * time.Second):
+			t.Fatalf("no answer, want %v", want)
+		}
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	first := request(ctx)
+	second := request(context.Background())
+	cancel()
+	answer(first, Unavailable)
+	select {
+	case d := <-second:
+		t.Fatalf("the second request answered %v when the first was cancelled", d)
+	case <-time.After(20 * time.Millisecond):
+	}
+	close(release)
+	answer(second, Allowed)
+	if d, _ := a.Authorize(context.Background(), "good", "get", "r"); d != Allowed || reviews.Load() != 2 {
+		t.Fatalf("%v after %d reviews: the second request's allow did not stay cached", d, reviews.Load())
+	}
+}
+
+func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
+	// Many requests at once over more keys than the caches hold, with the clock moving so that
+	// entries expire meanwhile: every answer is the one for that request's own token.
+	var ticks atomic.Int64
+	a := newAuth(nil)
+	a.MaxCached = 4
+	a.API = kubeFunc(func(_ context.Context, _ string, in, out any) error {
+		answerByToken(in, out)
+		return nil
+	})
+	a.now = func() time.Time { return time.Unix(1000, 0).Add(time.Duration(ticks.Add(1)) * 50 * time.Millisecond) }
+	var wg sync.WaitGroup
+	for g := 0; g < 8; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < 300; i++ {
+				token, want := "good"+strconv.Itoa((g+i)%6), Allowed
+				if i%2 == 1 {
+					token, want = "bad"+strconv.Itoa((g+i)%6), Forbidden
+				}
+				d, reason := a.Authorize(context.Background(), token, "get", "r")
+				if d != want || (d == Allowed && reason != "user-"+token) {
+					t.Errorf("%s: %v %q", token, d, reason)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	for name, c := range map[string]*cache{"allows": &a.allows, "refusals": &a.refusals} {
+		if n := c.order.Len(); n > 4 || n != len(c.byKey) {
+			t.Errorf("%s: %d in order, %d by key, limit 4", name, n, len(c.byKey))
+		}
 	}
 }

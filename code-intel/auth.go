@@ -15,6 +15,7 @@ package main
 
 import (
 	"bytes"
+	"container/list"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -26,7 +27,6 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -104,47 +104,32 @@ type subjectAccessReview struct {
 	} `json:"status"`
 }
 
-type cached struct {
-	decision Decision
-	reason   string
-	expires  time.Time
-}
-
 // KubeAuthorizer caches decisions briefly, keyed by a hash of the token: a review per request
-// would put the API server on every query's path. Concurrent misses for one key share one
-// review, so there is never more than one review of a key in flight and its decision is the
-// only one written: no two reviews can write in either order.
+// would put the API server on every query's path.
+//
+// A request that misses the cache runs its own review under its own context and waits for
+// nobody else's, so one request's deadline, cancellation or stalled review never reaches
+// another. Requests that miss one key at the same time therefore each ask Kubernetes, and
+// their reviews can finish in any order. Whether the key ends up cached as allowed or refused
+// must not depend on that order, and by one rule it does not: an allow stays until it expires,
+// and a refusal is cached only for a key with no live allow. If any of the overlapping reviews
+// allowed, the allow is what is cached. A revocation thus takes effect within Allow of the
+// last review that allowed, as it does for any cached allow.
+//
+// Allows and refusals are kept apart, each up to MaxCached, so no number of refused tokens can
+// push out an allow or leave a refusal uncached.
 type KubeAuthorizer struct {
 	API       KubeAPI
 	Audience  string
 	Namespace string
 	Allow     time.Duration // how long an allow is reused
 	Deny      time.Duration // how long a refusal is reused
-	MaxCached int           // allows kept at most; zero: 1024
-	// Refusals kept at most, apart from the allows, so a stream of bad tokens can neither
-	// flush the allows nor go uncached when live allows fill theirs. Zero: MaxCached/8.
-	MaxRefused    int
-	ReviewTimeout time.Duration // a shared review's own limit; zero: authTimeout
-	now           func() time.Time
+	MaxCached int           // allows kept at most, and refusals kept at most; zero: 1024
+	now       func() time.Time
 
 	mu       sync.Mutex
-	cache    map[[32]byte]cached // one entry per key: the decision of its latest review
-	refusals int                 // entries in cache that are not allows
-	inflight map[[32]byte]*inflight
-}
-
-// testHookAfterJoin, when set by a test, runs between joining a review and waiting on it.
-var testHookAfterJoin func()
-
-// inflight is one review that the requests missing its key wait on. It is cancelled when the
-// last of them stops waiting, so a review never outlives every request that wants it.
-type inflight struct {
-	done     chan struct{} // closed once decision and reason are set
-	decision Decision
-	reason   string
-	timedOut bool // the review stopped at its own time limit; set before done is closed
-	waiters  int  // requests waiting on it; guarded by mu
-	cancel   context.CancelFunc
+	allows   cache
+	refusals cache // never one for a key that has a live allow
 }
 
 func (a *KubeAuthorizer) clock() time.Time {
@@ -154,180 +139,6 @@ func (a *KubeAuthorizer) clock() time.Time {
 	return time.Now()
 }
 
-func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string) (Decision, string) {
-	if token == "" {
-		return Unauthenticated, "no bearer token"
-	}
-	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
-	d, reason, timedOut := a.attempt(ctx, key, token, verb, repo)
-	if timedOut && a.timeLeft(ctx) >= a.reviewLimit()/2 {
-		// The shared review ran out of its own time, which began with whichever request
-		// started it; this request still has a fair share of its own, so it tries once more.
-		d, reason, _ = a.attempt(ctx, key, token, verb, repo)
-	}
-	return d, reason
-}
-
-// attempt answers from the cache or from the key's shared review, starting one if none is in
-// flight. timedOut says the shared review stopped at its own time limit.
-func (a *KubeAuthorizer) attempt(ctx context.Context, key [32]byte, token, verb, repo string) (Decision, string, bool) {
-	a.mu.Lock()
-	if c, ok := a.cache[key]; ok {
-		if a.clock().Before(c.expires) {
-			a.mu.Unlock()
-			return c.decision, c.reason, false
-		}
-		a.remove(key)
-	}
-	if ctx.Err() != nil {
-		a.mu.Unlock()
-		return Unavailable, "waiting for the access review: " + ctx.Err().Error(), false
-	}
-	call, ok := a.inflight[key]
-	if !ok {
-		// The review runs apart from the request that started it, within its own limit: a
-		// request that ends early cancels nothing the others wait on.
-		reviewCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), a.reviewLimit())
-		call = &inflight{done: make(chan struct{}), cancel: cancel}
-		if a.inflight == nil {
-			a.inflight = map[[32]byte]*inflight{}
-		}
-		a.inflight[key] = call
-		go a.run(reviewCtx, key, call, token, verb, repo)
-	}
-	call.waiters++
-	a.mu.Unlock()
-	if testHookAfterJoin != nil {
-		testHookAfterJoin()
-	}
-	select {
-	case <-call.done:
-	case <-ctx.Done():
-	}
-	// Both can be ready at once: a request past its own deadline gets no decision, as it would
-	// not have had one from a review of its own.
-	if ctx.Err() != nil {
-		a.mu.Lock()
-		call.waiters--
-		if call.waiters == 0 && a.inflight[key] == call {
-			// Nobody waits any more: stop the review, and let a later request start its own.
-			delete(a.inflight, key)
-			call.cancel()
-		}
-		a.mu.Unlock()
-		return Unavailable, "waiting for the access review: " + ctx.Err().Error(), false
-	}
-	return call.decision, call.reason, call.timedOut
-}
-
-// run reviews one key, caches the decision and hands it to the waiting requests. A panic in
-// the review answers Unavailable rather than leaving them waiting or ending the process.
-func (a *KubeAuthorizer) run(ctx context.Context, key [32]byte, call *inflight, token, verb, repo string) {
-	d, reason, cacheable := Unavailable, "access review failed", false
-	defer func() {
-		if p := recover(); p != nil {
-			d, reason, cacheable = Unavailable, fmt.Sprintf("access review failed: %v", p), false
-		}
-		call.cancel()
-		ttl := a.Deny
-		if d == Allowed {
-			ttl = a.Allow
-		}
-		a.mu.Lock()
-		// A review whose waiters all left was cancelled and is no longer the key's: its answer
-		// is neither cached nor handed on.
-		if a.inflight[key] == call {
-			if d != Unavailable && cacheable && ttl > 0 {
-				a.store(key, cached{d, reason, a.clock().Add(ttl)})
-			}
-			delete(a.inflight, key)
-		}
-		call.decision, call.reason = d, reason
-		call.timedOut = d == Unavailable && errors.Is(ctx.Err(), context.DeadlineExceeded)
-		close(call.done)
-		a.mu.Unlock()
-	}()
-	d, reason, cacheable = a.review(ctx, token, verb, repo)
-}
-
-// remove drops key's entry. Called with mu held.
-func (a *KubeAuthorizer) remove(key [32]byte) {
-	if c, ok := a.cache[key]; ok {
-		if c.decision != Allowed {
-			a.refusals--
-		}
-		delete(a.cache, key)
-	}
-}
-
-// store writes key's entry within its kind's share: allows up to MaxCached, refusals up to
-// MaxRefused. A full share first drops its expired entries, then starts over. Called with mu held.
-func (a *KubeAuthorizer) store(key [32]byte, c cached) {
-	a.remove(key)
-	refusal := c.decision != Allowed
-	limit, count := a.maxCached(), len(a.cache)-a.refusals
-	if refusal {
-		limit, count = a.maxRefused(), a.refusals
-	}
-	if limit <= 0 {
-		return
-	}
-	if count >= limit {
-		// Expired entries of this kind go first, then the oldest live ones, an eighth of the
-		// share at a time so that the scan is not repeated on every write.
-		now := a.clock()
-		var live []aged
-		for k, e := range a.cache {
-			if (e.decision != Allowed) != refusal {
-				continue
-			}
-			if !now.Before(e.expires) {
-				a.remove(k)
-				count--
-			} else {
-				live = append(live, aged{k, e.expires})
-			}
-		}
-		if count >= limit {
-			sort.Slice(live, func(i, j int) bool { return live[i].expires.Before(live[j].expires) })
-			for _, e := range live[:min(len(live), max(limit/8, count-limit+1))] {
-				a.remove(e.key)
-			}
-		}
-	}
-	if a.cache == nil {
-		a.cache = map[[32]byte]cached{}
-	}
-	a.cache[key] = c
-	if refusal {
-		a.refusals++
-	}
-}
-
-type aged struct {
-	key     [32]byte
-	expires time.Time
-}
-
-func (a *KubeAuthorizer) reviewLimit() time.Duration {
-	if a.ReviewTimeout > 0 {
-		return a.ReviewTimeout
-	}
-	return authTimeout
-}
-
-// timeLeft is how long ctx has before it ends: none once it has, and the review limit when it
-// has no deadline.
-func (a *KubeAuthorizer) timeLeft(ctx context.Context) time.Duration {
-	if ctx.Err() != nil {
-		return 0
-	}
-	if deadline, ok := ctx.Deadline(); ok {
-		return time.Until(deadline)
-	}
-	return a.reviewLimit()
-}
-
 func (a *KubeAuthorizer) maxCached() int {
 	if a.MaxCached > 0 {
 		return a.MaxCached
@@ -335,11 +146,98 @@ func (a *KubeAuthorizer) maxCached() int {
 	return 1024
 }
 
-func (a *KubeAuthorizer) maxRefused() int {
-	if a.MaxRefused > 0 {
-		return a.MaxRefused
+func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string) (Decision, string) {
+	if token == "" {
+		return Unauthenticated, "no bearer token"
 	}
-	return max(a.maxCached()/8, 1)
+	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
+	if c, ok := a.lookup(key); ok {
+		return c.decision, c.reason
+	}
+	d, reason, cacheable := a.review(ctx, token, verb, repo)
+	if d != Unavailable && cacheable {
+		a.store(key, d, reason)
+	}
+	return d, reason
+}
+
+// lookup returns key's live cached decision.
+func (a *KubeAuthorizer) lookup(key [32]byte) (cached, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.clock()
+	if c, ok := a.allows.get(key, now); ok {
+		return c, true
+	}
+	return a.refusals.get(key, now)
+}
+
+// store caches the decision of a finished review. An allow replaces the key's refusal, and a
+// refusal that finds a live allow is dropped, so overlapping reviews of one key can get here in
+// any order.
+func (a *KubeAuthorizer) store(key [32]byte, d Decision, reason string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	now := a.clock()
+	if d == Allowed {
+		a.refusals.remove(key)
+		if a.Allow > 0 {
+			a.allows.put(cached{key, d, reason, now.Add(a.Allow)}, a.maxCached())
+		}
+		return
+	}
+	if _, live := a.allows.get(key, now); !live && a.Deny > 0 {
+		a.refusals.put(cached{key, d, reason, now.Add(a.Deny)}, a.maxCached())
+	}
+}
+
+type cached struct {
+	key      [32]byte
+	decision Decision
+	reason   string
+	expires  time.Time
+}
+
+// cache holds decisions that are all kept for the same time, in the order they were written.
+// The oldest is therefore the first to expire, and it is the one a full cache drops. Every
+// operation takes constant time. A cache is not safe for concurrent use.
+type cache struct {
+	byKey map[[32]byte]*list.Element
+	order list.List // of cached, oldest at the front
+}
+
+// get returns key's decision if it has not expired, and forgets it if it has.
+func (c *cache) get(key [32]byte, now time.Time) (cached, bool) {
+	el, ok := c.byKey[key]
+	if !ok {
+		return cached{}, false
+	}
+	e := el.Value.(cached)
+	if !now.Before(e.expires) {
+		c.remove(key)
+		return cached{}, false
+	}
+	return e, true
+}
+
+// put writes e as the newest decision and drops the oldest ones beyond limit, which is at
+// least one.
+func (c *cache) put(e cached, limit int) {
+	c.remove(e.key)
+	for c.order.Len() >= limit {
+		c.remove(c.order.Front().Value.(cached).key)
+	}
+	if c.byKey == nil {
+		c.byKey = map[[32]byte]*list.Element{}
+	}
+	c.byKey[e.key] = c.order.PushBack(e)
+}
+
+func (c *cache) remove(key [32]byte) {
+	if el, ok := c.byKey[key]; ok {
+		c.order.Remove(el)
+		delete(c.byKey, key)
+	}
 }
 
 // review returns the decision, its reason, and whether it may be cached.

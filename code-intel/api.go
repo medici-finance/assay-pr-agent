@@ -28,8 +28,7 @@ type APIConfig struct {
 // maxAttempts is how many times a head is indexed before a failure stands.
 const maxAttempts = 3
 
-// authTimeout bounds how long a request waits for its authorization, and the shared
-// TokenReview and SubjectAccessReview of one key together.
+// authTimeout bounds the TokenReview and SubjectAccessReview of one request together.
 const authTimeout = 3 * time.Second
 
 // failedRetry is how long a failed head's status stands before a new request queues it again.

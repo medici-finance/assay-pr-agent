@@ -77,11 +77,14 @@ SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) an
 (refusal), keyed by a hash of token, verb and repository, so a revoked token can work for up to
 30 s. An unreachable API server refuses the request (503); outages are not cached. A TokenReview
 that refuses with an error (an expired or wrong-audience token, or a failing authentication
-backend) answers 401 and is not cached either. Concurrent requests that miss the cache for the same key share one
-review, limited to the same 3 s a request waits. A request whose own deadline passes while it
-waits answers 503 without cancelling that review for the others; a review nobody waits for any
-more is cancelled. The cache keeps up to 1024 allows and, apart from them, up to 128 refusals, so
-bad tokens neither flush the allows nor go unanswered from the cache.
+backend) answers 401 and is not cached either.
+
+Each request that misses the cache asks Kubernetes itself, within its own 3 s, and never waits
+for another request's review. Requests that miss the same key at the same time each ask, and
+the cache ends up the same whichever answer arrives first: an allow stays until it expires,
+and a refusal is cached only while the key has no live allow. The service keeps up to 1024
+allows and, apart from them, up to 1024 refusals. When either is full, only its oldest entry
+is dropped, so bad tokens neither flush the allows nor go uncached.
 
 ## The sandbox
 
