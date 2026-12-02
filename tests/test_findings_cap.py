@@ -620,6 +620,33 @@ class MoreFindingsTests(unittest.TestCase):
         for n in range(7, 47):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
 
+    def test_a_follow_up_the_released_build_posted_is_recognised_by_its_body(self):
+        # The released build keyed a follow-up's receipt by its body and kept no record of it.
+        report = self.receipted(self.report(6, 40, message="m" * 900))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            publications = Path(tmp) / "publications"
+            # As the released build left it: follow-up receipts keyed by body, and no follow-up record.
+            (summary_record,) = publications.glob("*.shown")
+            for marker in publications.glob("*.posted"):
+                if marker.stem != summary_record.stem:
+                    marker.unlink()
+            for record in publications.glob("*.followed"):
+                record.unlink()
+            project = self.project(tmp)
+            for body in sent[1:]:
+                key = source.publication_keys(project, 1, self.head, body)[0]
+                (publications / (key + ".posted")).write_text("posted\n")
+            first = len(sent)
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=project, state=Path(tmp))
+        self.assertEqual(len(sent), first)
+
     def test_a_follow_up_two_runs_post_counts_once(self):
         with tempfile.TemporaryDirectory() as tmp:
             record = Path(tmp) / "summary.followed"

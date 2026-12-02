@@ -1607,7 +1607,9 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
             start = sum(count for _, count in chunks[:posted])
             own = left[start:start + chunks[posted][1]]  # The findings this follow-up carries, in order.
             content = follow_up_key(heading, own, record.name if record is not None else None)
-            post_comment(project, number, head, body, state, dedupe_body=content)
+            # The body as well, as the receipt's earlier key: a follow-up the released build posted under it is
+            # recognised too.
+            post_comment(project, number, head, body, state, dedupe_body=content, legacy_dedupe_body=body)
             posted += 1
             # The last one also settles the findings it counts as not posted.
             carried = left[start:] if posted == len(bodies) else own
