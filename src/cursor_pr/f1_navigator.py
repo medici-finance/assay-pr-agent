@@ -201,8 +201,8 @@ class Navigator:
         self.paths = tuple(self.changes)
         self.shapes = {}
         self.shape_failures = set()
-        # Paths over MAX_SHAPE_ROWS, and the added head lines a pass was actually served of each. A
-        # served line can still be cited; the diff itself is never credited as opened.
+        # Paths over MAX_SHAPE_ROWS, and the added head lines passes were actually served. A served line
+        # of a path over the cap can still be cited; that diff itself is never credited as opened.
         self.too_large = set()
         self.served_heads = {}
         self.binary = {}
@@ -647,8 +647,8 @@ def credit(progress, changed, rows, column):
 
 
 def served(nav, path, receipt):
-    """Keep the added head lines a page of a too-large diff delivered, at most 100 a page, so the
-    receipt cap bounds them."""
+    """Keep the added head lines a page delivered, at most 100 a page, so the receipt cap bounds them
+    (four bytes each). Only a diff too large to shape is ever cited from them."""
     added = receipt.get("added")
     if isinstance(added, list):
         nav.served_heads.setdefault(path, array.array("I")).extend(
@@ -669,8 +669,10 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
         column, rows = receipt["column"], [tuple(row) for row in receipt["rows"]]
         if any(nonempty for _, _, nonempty in rows):
             touched.add(path)
+        # Kept for every page, whatever the budget: whether a diff is too large to shape may only be
+        # learned later, when a finding cites it.
+        served(nav, path, receipt)
         if path in nav.too_large:
-            served(nav, path, receipt)
             continue
         remaining = deadline - time.monotonic()
         if path in complete or (path not in nav.shapes and remaining <= 0):
@@ -681,8 +683,6 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
             budget = SHAPE_SECONDS if remaining >= SHAPE_SECONDS - 1 else max(remaining, 0.001)
             changed = nav.patch_shape(path, seconds=budget)[0]
         except (ValueError, OSError, subprocess.SubprocessError):
-            if path in nav.too_large:
-                served(nav, path, receipt)
             continue
         if credit(progress.setdefault(path, {}), changed, rows, column):
             complete.add(path)

@@ -1095,6 +1095,13 @@ class F1Tests(unittest.TestCase):
                 # one it was not served cannot.
                 self.assertEqual((complete, touched), (set(), {"many.txt"}))
                 self.assertEqual((kept(3), kept(19)), (1, 0))
+        # A replay whose budget ran out before the shape still keeps the lines the pass was served.
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 10):
+                receipts = f1_navigator.receipts(log.read_text())
+                self.assertEqual(f1_navigator.coverage(nav, receipts, seconds=-1), (set(), {"many.txt"}))
+                self.assertEqual((kept(3), kept(19)), (1, 0))
 
     def test_a_timed_out_git_call_is_an_input_error(self):
         with contextlib.closing(f1_navigator.Navigator(self.repo, self.base, self.git("rev-parse", "HEAD"),
