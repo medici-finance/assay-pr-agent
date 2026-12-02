@@ -66,8 +66,8 @@ spec:
         - protocol: TCP
           port: 8080
 ---
-# The nightly warming run (warm.yaml) may reach cluster DNS, to find the code-intel Service, and
-# code-intel on its port. Nothing else: no forge, no internet.
+# The nightly warming run (warm.yaml) may reach DNS, to find the code-intel Service, and code-intel
+# on its port: no forge. DNS is allowed on port 53 to any address, as pr-agent-egress allows it.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
