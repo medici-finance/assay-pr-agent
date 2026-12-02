@@ -456,7 +456,9 @@ def joined(first):
 
 
 # A line holding only whitespace ends the first paragraph; each space is tried once after its line break: linear.
-PARAGRAPH_END = re.compile(rb"\n[ \t\r\f\v]*(?:\n|\Z)")
+# Git's own isspace: space, tab, line feed and carriage return (not form feed or vertical tab).
+WHITESPACE = re.compile(rb"[ \t\n\r]*")
+PARAGRAPH_END = re.compile(rb"\n[ \t\r]*(?:\n|\Z)")
 
 
 def split_message(message):
@@ -465,8 +467,7 @@ def split_message(message):
     engine rather than a Python loop per line."""
     def after_blank_lines(position):
         # The start of the first line from position on that holds more than whitespace, or the end of the message.
-        rest = message[position:]
-        text = position + len(rest) - len(rest.lstrip())
+        text = WHITESPACE.match(message, position).end()  # No copy of the rest of the message.
         return text if text == len(message) else max(position, message.rfind(b"\n", position, text) + 1)
 
     start = after_blank_lines(0)
@@ -811,13 +812,12 @@ class Context:
             # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
             if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
-        # A reverted change that is not tied marks every commit whose subject ends in its number: that can only clear
-        # flags, and the squash may be any of them.
+        # A reverted change marks its tied commit and every commit whose subject ends in its number: the squash may be
+        # any of them (a tie by the oldest candidate can pick one that only cites it), and marking can only clear flags.
         for n in self.reverted_changes:
             if n in self.git.merges:
                 self.git.reverted.add(self.git.merges[n])
-            else:
-                self.git.reverted.update(self.git.commits[at][0] for at in self.git.squashed.get(n, ()))
+            self.git.reverted.update(self.git.commits[at][0] for at in self.git.squashed.get(n, ()))
         self.git.revert_merges()
         if self.git.revert_capped:
             self.notes.append("some reverted merges were not followed: no delivered flag is raised")

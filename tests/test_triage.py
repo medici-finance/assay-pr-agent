@@ -1692,6 +1692,8 @@ class FollowUpRoundThreeTests(TriageCase):
         self.assertEqual(triage.split_message(b"\n \nOne\nTwo \n\t\n\nBody\n\nMore"), (b"One\nTwo ", b"Body\n\nMore"))
         self.assertEqual(triage.split_message(b"Only"), (b"Only", b""))
         self.assertEqual(triage.split_message(b"Subject\n  "), (b"Subject", b""))
+        # Git's blank line is spaces, tabs and carriage returns alone: a form feed keeps the paragraph going.
+        self.assertEqual(triage.split_message(b"Fix (#9)\n\f\nmore"), (b"Fix (#9)\n\f\nmore", b""))
 
     def test_squash_candidates_keep_no_second_copy_of_a_subject(self):
         commit(self.repo, "Fix widget (#9)")
@@ -1713,6 +1715,14 @@ class FollowUpRoundThreeTests(TriageCase):
         with patch.object(triage.Git, "run", side_effect=AssertionError("git ran")):
             with self.assertRaises(triage.TriageError):
                 triage.Git(inner).load(self.project("github"))
+
+
+    def test_a_reverted_change_tied_by_the_fallback_marks_every_candidate(self):
+        commit(self.repo, "Prepare widget (#9)")
+        commit(self.repo, "Fix widget handling (#9)\n\nCloses #5")
+        commit(self.repo, 'Revert "Fix widget handling (#9)" (#12)\n\nReverts org/repo#9')
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget")])
+        self.assertFalse(triage.report_issue(self.project("github"), 5, forge)["delivered"])
 
 
 if __name__ == "__main__":
