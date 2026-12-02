@@ -196,8 +196,9 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 		// A ready head stays as it is, failed units and all: re-indexing it would take down
 		// the answers that work, and most unit failures repeat.
 		st.State == StateReady:
-		if st.State == StateQueued && !body.Warm {
-			// A review now waits for a head warming queued: it leaves the warm tier, in its place.
+		if (st.State == StateQueued || st.State == StateRunning) && !body.Warm {
+			// A review now waits for a head warming queued or is running: it leaves the warm tier, in its
+			// place, and a running warm run no longer yields.
 			// Promote only rewrites a waiting entry: one the worker has taken meanwhile stays taken.
 			a.queue.Lock()
 			err = a.store.Promote(body.Repo, body.SHA)

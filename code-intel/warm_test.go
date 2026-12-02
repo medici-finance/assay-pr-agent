@@ -30,7 +30,7 @@ func TestWarmEntriesMakeRoomForReviews(t *testing.T) {
 			t.Fatalf("review request %d behind warming: %d %v", i, w.Code, out)
 		}
 	}
-	if store.ReviewWaiting() == false {
+	if other, _ := store.ReviewWaiting(""); !other {
 		t.Fatal("no review waiting")
 	}
 	for _, e := range store.entries() {
@@ -240,5 +240,36 @@ func TestARefusedWarmRequestKeepsTheOlderEntry(t *testing.T) {
 	}
 	if !found {
 		t.Fatal("the refused request removed the older warm entry")
+	}
+}
+
+// A review asking for the head a warm run is indexing keeps that run going: it does not yield to
+// another review, and the head is a review-time one from then on.
+func TestAWarmRunAReviewAsksForDoesNotYield(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "sleep")}, time.Minute)
+	api := NewAPI(DefaultAPIConfig, store, Repos{repoName: {Name: repoName, Checkout: repo}}, fixedAuth{Allowed})
+	api.logf = func(string, ...any) {}
+	api.free = func() (float64, error) { return 1, nil }
+	store.EnqueueWarm(repoName, sha, 4, 1, time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	defer func() { cancel(); <-done }()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if st, _ := store.Status(repoName, sha); st.State == StateRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("never ran")
+		}
+	}
+	if w, out := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha+`"}`); w.Code != 200 {
+		t.Fatalf("%d %v", w.Code, out)
+	}
+	store.Enqueue(repoName, strings.Repeat("e", 40), 4, 1, time.Now())
+	time.Sleep(200 * time.Millisecond)
+	if st, _ := store.Status(repoName, sha); st.State != StateRunning {
+		t.Fatalf("the run a review asked for gave the worker up: %+v", st)
 	}
 }

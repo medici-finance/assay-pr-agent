@@ -331,14 +331,20 @@ func (s *Store) entries() []queueEntry {
 	return out
 }
 
-// ReviewWaiting reports a review-time request waiting in this toolset's queue.
-func (s *Store) ReviewWaiting() bool {
+// ReviewWaiting reports a review-time request waiting in this toolset's queue besides the entry
+// at own (the run asking), and whether own itself has become a review-time request.
+func (s *Store) ReviewWaiting(own string) (other, promoted bool) {
 	for _, e := range s.entries() {
-		if !e.req.Warm {
-			return true
+		if e.req.Warm {
+			continue
+		}
+		if e.path == own {
+			promoted = true
+		} else {
+			other = true
 		}
 	}
-	return false
+	return other, promoted
 }
 
 func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm bool) error {

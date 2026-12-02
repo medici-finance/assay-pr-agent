@@ -320,7 +320,7 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			removeOrWait(ctx, path, poll)
 			continue
 		}
-		run, yielded, stop := w.yieldable(ctx, req, poll)
+		run, yielded, stop := w.yieldable(ctx, req, path, poll)
 		st := w.Index(run, req)
 		stop()
 		if yielded() && ctx.Err() == nil && !complete(st) {
@@ -373,7 +373,7 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 
 // yieldable gives a warm request's run a context that ends as soon as a review-time request
 // waits, so warming never holds the worker from a review. For a review-time request it is ctx.
-func (w *Worker) yieldable(ctx context.Context, req Request, poll time.Duration) (context.Context, func() bool, func()) {
+func (w *Worker) yieldable(ctx context.Context, req Request, own string, poll time.Duration) (context.Context, func() bool, func()) {
 	if !req.Warm {
 		return ctx, func() bool { return false }, func() {}
 	}
@@ -390,7 +390,11 @@ func (w *Worker) yieldable(ctx context.Context, req Request, poll time.Duration)
 			case <-run.Done():
 				return
 			case <-tick.C:
-				if w.store.ReviewWaiting() {
+				other, promoted := w.store.ReviewWaiting(own)
+				if promoted {
+					return // a review now waits for this very head: it runs to the end
+				}
+				if other {
 					yielded.Store(true)
 					cancel()
 					return
