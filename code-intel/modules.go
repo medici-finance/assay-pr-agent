@@ -205,8 +205,8 @@ func short(sha string) string { return sha[:min(12, len(sha))] }
 // stdlibModule is the module scip-go names the standard library with. Every module may refer
 // to it and none defines it, so a query on it is answered from the asking module rather than
 // loading them all: references, and any query by symbol, list the other modules as not
-// searched (a definition the asking module knows lists only those whose path is unknown); a
-// definition by position lists the modules whose path is unknown.
+// searched (a definition the asking module knows lists none when no module's path is unknown);
+// a definition by position lists the modules whose path is unknown.
 const stdlibModule = "github.com/golang/go/src"
 
 // goModuleOf is the module of a scip-go symbol ("scip-go gomod <module> <version> ..."), or "".

@@ -485,7 +485,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   query started before, is searched too unless its `go.mod` rules the module out, as it may
   use the symbol through a dependency it does not list: `references` searches it with the
   others; a `definition` asks it when the starting module does not know the symbol and it is
-  loaded, or fits and no module of unknown path was searched for it, and otherwise lists it.
+  loaded, or fits and no search of the modules of unknown path ran for it (even one that
+  loaded none), and otherwise lists it.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

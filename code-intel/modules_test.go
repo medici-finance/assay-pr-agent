@@ -812,7 +812,8 @@ func TestASearchGoesOnPastAModuleThatDoesNotFit(t *testing.T) {
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,c/c.go:2" ||
 		jsonString(out["incomplete"]) != `["go:b"]` {
 		t.Fatalf("%v", out)
-	} // c not loaded: after b is cut, nothing more is loaded, though c would fit.
+	}
+	// c not loaded: after b is cut, nothing more is loaded, though c would fit.
 	api.mu.Lock()
 	api.drop(groupKey(store.HeadDir(repoName, sha1), st, "go:c"))
 	api.mu.Unlock()
@@ -1076,7 +1077,7 @@ func TestTheFirstModuleIsNotLoadedAfterACandidateSearch(t *testing.T) {
 	st.Indexers[2].Module, st.Indexers[2].Requires = "", []string{"example.com/q"}
 	store.WriteStatus(st)
 	out := query(t, api, "definition", `"symbol":"scip-go gomod example.com/z `+sha1+" `example.com/z`"+`/X()."`)
-	if out["status"] != StatusNotFound || !strings.Contains(jsonString(out["incomplete"]), `"go:a"`) {
+	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:a"]` {
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:b go:c" {
@@ -1110,7 +1111,7 @@ func TestAFirstModuleOfUnknownPathWhoseGoModRulesTheModuleOutIsNotSearched(t *te
 	st.Indexers[1].Module, st.Indexers[1].Requires, st.Indexers[1].RequiresAny = "", []string{"example.com/q"}, boolPtr(false)
 	store.WriteStatus(st)
 	out := query(t, api, "references", `"symbol":"`+dep+`"`)
-	if !strings.Contains(jsonString(out["incomplete"]), `"go:a"`) {
+	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:a","go:b"]` {
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:c" {
