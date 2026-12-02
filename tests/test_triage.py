@@ -1444,5 +1444,129 @@ class SweepLimitTests(TriageCase):
         self.assertTrue(any("budget" in note for note in report["incomplete"]))
 
 
+
+class FollowUpTests(TriageCase):
+    """Findings left open when #269 merged."""
+
+    def test_a_subject_suffix_alone_does_not_tie_a_change_merged_elsewhere(self):
+        # #9 merged into release only; a later main commit cites it in its subject.
+        commit(self.repo, "Port the release notes (#9)")
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base="release")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertFalse(report["delivered"])
+
+    def test_a_squash_commit_that_repeats_the_title_ties_a_change_merged_elsewhere(self):
+        # The release branch's squash commit reached main (release merged or the commit picked).
+        squash = commit(self.repo, "Fix widget (#9)")
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base="release")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
+        self.assertTrue(report["delivered"])
+
+    def test_a_mention_gets_no_merge_commit_from_a_subject_suffix_alone(self):
+        commit(self.repo, "Port the release notes (#9)")
+        forge = FakeForge([issue(5, "Widget", "See #9")], [change(9, "Fix widget", base="release")])
+        mention = triage.report_issue(self.project("github"), 5, forge)["mentions"][0]
+        self.assertEqual((mention["number"], mention["merge_commit"]), (9, None))
+
+    def test_a_revert_of_an_unlisted_change_still_marks_its_squash_commit(self):
+        # Weaker evidence may still clear a flag: the change listing stopped before #9.
+        commit(self.repo, "Fix widget (#9)\n\nCloses #5")
+        commit(self.repo, 'Revert "Fix widget (#9)" (#12)\n\nReverts org/repo#9')
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertFalse(report["delivered"])
+
+    def test_a_keyword_at_the_end_of_a_subject_line_does_not_reach_the_next_line(self):
+        commit(self.repo, "Rework the parser that Fixes\n#5 mentioned in passing")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Parser")]))
+        self.assertEqual([row["relation"] for row in report["commits"]], ["mentions"])
+        self.assertEqual(report["commits"][0]["subject"], "Rework the parser that Fixes #5 mentioned in passing")
+        self.assertFalse(report["delivered"])
+
+    def test_a_keyword_on_one_subject_line_still_closes(self):
+        commit(self.repo, "Rework the parser\nFixes #5\n\nDetails")
+        self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Parser")]))["delivered"])
+
+    def test_a_fenced_revert_line_after_a_real_revert_marks_nothing(self):
+        fix = commit(self.repo, "Fix gadget\n\nCloses #6")
+        other = commit(self.repo, "Fix widget\n\nCloses #5")
+        commit(self.repo, f"Revert \"Fix gadget\"\n\nThis reverts commit {fix}.\n\nTo undo another, git writes:\n\n"
+                          f"```\nThis reverts commit {other}.\n```\n\n> This reverts commit {other}.")
+        self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+        self.assertFalse(triage.report_issue(self.project("github"), 6, FakeForge([issue(6, "Gadget")]))["delivered"])
+
+    def test_a_bare_revert_line_further_down_marks_nothing(self):
+        fix = commit(self.repo, "Fix gadget\n\nCloses #6")
+        other = commit(self.repo, "Fix widget\n\nCloses #5")
+        commit(self.repo, f"Revert \"Fix gadget\"\n\nThis reverts commit {fix}.\n\nNot this one:\n"
+                          f"This reverts commit {other}.")
+        self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+    def test_an_inline_html_comment_keeps_a_token_boundary(self):
+        github = self.project("github")
+        self.assertEqual(triage.links(github, "Closes #5<!-- note -->0"), {5: "closes"})
+        self.assertEqual(triage.links(github, "Fixes<!-- note -->#5"), {5: "mentions"})
+        self.assertEqual(triage.links(github, "Fixes <!-- note -->#5"), {5: "closes"})
+
+
+
+class FollowUpLowTests(TriageCase):
+    """Low findings #269's last revision left open."""
+
+    def test_a_span_closed_by_an_escaped_looking_backtick_is_masked(self):
+        # A backslash escapes nothing inside a code span: "`Fixes #5\\`" is code after a literal "\\`".
+        self.assertEqual(triage.links(self.project("github"), "\\`x `Fixes #5\\`"), {})
+        self.assertEqual(triage.links(self.project("github"), "\\`x\\` Fixes #5"), {5: "closes"})
+
+    def test_spaces_then_a_tab_indent_a_code_block(self):
+        self.assertEqual(triage.links(self.project("github"), "Example:\n\n  \tFixes #5"), {})
+
+    def test_an_unclosed_inline_comment_opener_is_text(self):
+        self.assertEqual(triage.links(self.project("github"), "Use a <!-- marker\nFixes #5"), {5: "closes"})
+        self.assertEqual(triage.links(self.project("github"), "<!-- never closed\nFixes #5"), {})
+        self.assertEqual(triage.links(self.project("github"), "Use a <!-- marker\n<!-- never closed\nFixes #5"), {})
+
+    def test_a_heading_list_item_or_rule_ends_a_block_quote(self):
+        for text in ("> quoted\n# Fixes #5", "> quoted\n- Fixes #5", "> quoted\n1. Fixes #5",
+                     "> quoted\n---\nFixes #5"):
+            with self.subTest(text=text):
+                self.assertEqual(triage.links(self.project("github"), text), {5: "closes"})
+        self.assertEqual(triage.links(self.project("github"), "> quoted\nFixes #5"), {})
+        self.assertEqual(triage.links(self.project("github"), "> quoted\n2. Fixes #5"), {})
+
+    def test_git_checks_stop_after_one_times_out(self):
+        g = triage.Git(self.repo)
+        calls = []
+
+        def slow():
+            calls.append(1)
+            raise triage.CallTimeout("git grep timed out")
+
+        self.assertIsNone(g.check(("name", "a"), slow))
+        self.assertIsNone(g.check(("name", "b"), lambda: calls.append(2) or True))
+        self.assertEqual(calls, [1])
+
+    def test_a_checkout_path_holding_the_path_separator_never_reads_the_repository_above(self):
+        inner = self.repo / "a:b" / "checkout"
+        inner.mkdir(parents=True)
+        project = Project("github", URLS["github"], "org/repo", inner, frozenset({1}))
+        with self.assertRaises(triage.TriageError):
+            triage.report_issue(project, 5, FakeForge([issue(5, "Widget")]))
+
+    def test_a_checkout_path_holding_the_path_separator_still_works(self):
+        moved = self.repo.parent / "x:y" / "repo"
+        moved.parent.mkdir()
+        self.repo.rename(moved)
+        self.repo = moved
+        commit(self.repo, "Fix\n\nCloses #5")
+        self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+    def test_the_sweep_header_cleans_the_project_slug(self):
+        text = triage.render_sweep({"project": "org/re\x1b[2Jpo", "head": "a" * 40, "open_issues": 0, "reported": 0,
+                                    "skipped_confidential": 0, "unread": 0, "incomplete": [], "issues": []})
+        self.assertNotIn("\x1b", text)
+
+
 if __name__ == "__main__":
     unittest.main()

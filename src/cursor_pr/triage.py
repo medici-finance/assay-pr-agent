@@ -135,8 +135,11 @@ class Forge:
 def git_env(root):
     # No GIT_DIR, GIT_INDEX_FILE, GIT_CONFIG_* or other Git variables from the caller: Git reads only the checkout.
     env = {key: value for key, value in source.child_env().items() if not key.startswith("GIT_")}
-    # A checkout that holds no repository is an error: Git never looks above it for another repository to read.
-    env["GIT_CEILING_DIRECTORIES"] = str(Path(root).resolve().parent)
+    # A checkout that holds no repository is an error: Git never looks above it for another repository to read. The
+    # variable is a list split at the path separator, so a parent holding one cannot be named: Git.load checks instead.
+    parent = str(Path(root).resolve().parent)
+    if os.pathsep not in parent:
+        env["GIT_CEILING_DIRECTORIES"] = parent
     # Never fetch a missing object of a partial clone, prompt, or take an optional lock: local objects only.
     env.update(GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="", GIT_TERMINAL_PROMPT="0", GIT_OPTIONAL_LOCKS="0")
     return env
@@ -148,6 +151,7 @@ class Git:
     def __init__(self, root, deadline=None):
         self.root, self.deadline = root, deadline
         self.checks = 0
+        self.stalled = False  # Whether a check passed its time limit: later ones would likely wait as long.
         self.cache = {}
 
     def run(self, *args, data=None, ok=(0,)):
@@ -205,17 +209,24 @@ class Git:
         lookup passed its own time limit."""
         if key in self.cache:
             return self.cache[key]
-        if self.checks >= MAX_GIT_CHECKS:
+        if self.checks >= MAX_GIT_CHECKS or self.stalled:
             return None
         self.checks += 1
         try:
             value = lookup()
-        except TriageError:  # A call past its limit, or an object a partial clone lacks: not checked.
+        except TriageError as exc:  # A call past its limit, or an object a partial clone lacks: not checked.
+            # After one timeout the rest are left unchecked too, as issue reads are: the run's budget is kept.
+            self.stalled = isinstance(exc, CallTimeout)
             value = None
         self.cache[key] = value
         return value
 
     def load(self, project):
+        if os.pathsep in str(Path(self.root).resolve().parent):
+            # No ceiling could be set: the repository Git found must be the checkout itself, not one above it.
+            top = self.run("rev-parse", "--show-toplevel")[1].decode("utf-8", "replace").strip()
+            if not top or Path(top).resolve() != Path(self.root).resolve():
+                raise TriageError("the checkout holds no repository of its own")
         self.head = self.run("rev-parse", "--verify", "HEAD^{commit}")[1].decode().strip()
         # A managed checkout is detached at the default branch: origin/HEAD then names it, when Git has recorded it.
         # Full ref names, so a tag that shares the branch's name cannot turn "main" into "heads/main".
@@ -238,7 +249,9 @@ class Git:
         self.branch = name.decode("utf-8", "replace").strip() if code == 0 else None
         self.branch_source = None if self.branch is None else "checkout" if name_from_head else "origin/HEAD"
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
-        output, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%s%x1f%b",
+        # The raw message (%B), split here as Git splits %s and %b: %s joins the first paragraph's lines, so a keyword
+        # ending one line would reach a reference opening the next. Directives are read from the lines as written.
+        output, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%B",
                                               self.head)
         # Parsed record by record from the bytes, each field decoded on its own after the cut. Memory stays within a
         # few times the bytes read (a non-ASCII character makes Python store a string at up to 4 bytes per character).
@@ -248,15 +261,17 @@ class Git:
             entries.pop()  # The record the limit cut through.
         self.commits = []
         for entry in entries:
-            parts = entry.strip(b"\n").split(b"\x1f", 2)
-            if len(parts) == 3:
-                subject, body = parts[1], parts[2]
-                if len(subject) > COMMIT_SUBJECT:  # Git joins a whole first paragraph into the subject.
-                    subject = without_cut_word(subject[:COMMIT_SUBJECT], subject, end=True)
+            parts = entry.strip(b"\n").split(b"\x1f", 1)
+            if len(parts) == 2:
+                first, body = split_message(parts[1])
+                if len(first) > COMMIT_SUBJECT:  # A whole first paragraph is the subject.
+                    first = without_cut_word(first[:COMMIT_SUBJECT], first, end=True)
                 if len(body) > COMMIT_BODY:
                     head, tail = body[:COMMIT_BODY - COMMIT_TAIL], body[-COMMIT_TAIL:]
                     body = without_cut_word(head, body, end=True) + b"\n" + without_cut_word(tail, body, end=False)
-                self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], subject, body)))
+                # (sha, subject as Git's %s shows it, body as %b, the first paragraph with its line breaks).
+                sha, first, body = (part.decode("utf-8", "replace") for part in (parts[0], first, body))
+                self.commits.append((sha, " ".join(line.rstrip() for line in first.split("\n")), body, first))
         del entries
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
@@ -295,24 +310,41 @@ class Git:
         self.revert_capped = False
         merged, squashed = {}, {}
         # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
-        for sha, subject, body in self.commits:
+        for sha, subject, body, _ in self.commits:
             # Only git's own revert form: a body that opens with "This reverts commit <sha>", whatever the subject (an
             # author may rewrite git's 'Revert "..."' one). A squashed revert of several commits opens with a
             # '* Revert "..."' bullet instead; a trailer may follow.
-            if re.match(
-                    r'(?:\* Revert "[^\n]*"\n+)?This reverts commit [0-9a-f]{40}(?![0-9a-f])', body.lstrip("\n")):
-                # Every commit a squashed revert of several lists, each on a line of its own.
-                self.reverted.update(re.findall(r"(?m)^This reverts commit ([0-9a-f]{40})(?![0-9a-f])", body))
+            if opened := re.match(
+                    r'(?:\* Revert "[^\n]*"\n+)?This reverts commit ([0-9a-f]{40})(?![0-9a-f])', body.lstrip("\n")):
+                self.reverted.add(opened.group(1))
+                # Every further commit a squashed revert of several lists: only as git's line right under its own
+                # '* Revert "..."' entry, outside code and quotations. Prose or an example naming a commit reverts none.
+                self.reverted.update(re.findall(
+                    r'(?m)^\* Revert "[^\n]*"\n+This reverts commit ([0-9a-f]{40})(?![0-9a-f])', without_code(body)))
             if project.provider == "github":
                 if found := re.match(r"Merge pull request #([1-9][0-9]{0,8}) from ", subject):
                     merged[int(found.group(1))] = sha
                 elif found := re.search(r"\(#([1-9][0-9]{0,8})\)$", subject.strip()):
-                    squashed[int(found.group(1))] = sha
+                    squashed[int(found.group(1))] = (sha, subject.strip()[:found.start()].rstrip())
                 continue
             for group, number in re.findall(r"^See merge request (\S+)!([1-9][0-9]{0,8})$", body, re.MULTILINE):
                 if group.casefold() == project.slug.casefold():
                     merged[int(number)] = sha
-        self.merges = {**squashed, **merged}
+        # A subject that ends in "(#N)" may only cite #N: the context ties it to the change once it can check that.
+        # Until then it is weaker evidence, which may still clear a flag (a revert of #N marks it) but never raise one.
+        self.merges, self.squashed = merged, squashed
+
+    def tie_squashes(self, changes):
+        """Take each "(#N)" subject as change N's squash commit only where the change shows it may be: the change
+        merged into the default branch, or the subject is its title as GitHub writes a squash subject. A change merged
+        into another branch is otherwise only cited, and an unlisted change cannot be checked."""
+        for number, (sha, title) in self.squashed.items():
+            row = changes.get(number)
+            if number in self.merges or row is None or state_of(row) != "merged":
+                continue
+            if ((self.branch is not None and str(row.get("base") or "") == self.branch)
+                    or title == (row.get("title") or "").strip()):
+                self.merges[number] = sha
 
     def revert_merges(self):
         """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
@@ -388,6 +420,24 @@ class Git:
             "grep", "-q", "-I", "-F", "-w", "--no-textconv", "-e", name, self.head, "--", ok=(0, 1))[0] == 0)
 
 
+def split_message(message):
+    """A raw commit message as (first paragraph, body), split as Git splits %s from %b: blank lines (whitespace alone)
+    before and after the first paragraph are dropped. The paragraph keeps its line breaks. Linear: byte searches."""
+    def line_end(position):
+        found = message.find(b"\n", position)
+        return len(message) if found == -1 else found
+
+    def skip_blank(position):
+        while position < len(message) and not message[position:line_end(position)].strip():
+            position = line_end(position) + 1
+        return position
+
+    start = end = skip_blank(0)
+    while end < len(message) and message[end:line_end(end)].strip():
+        end = line_end(end) + 1
+    return message[start:end].rstrip(b"\n"), message[skip_blank(end):]
+
+
 def without_cut_word(part, whole, *, end):
     """A cut piece of whole without the word the cut went through, so a cut "#123" never reads as "#12". The piece is
     whole's start (end=True: the cut is at its end) or its end. Linear: a byte search, never a backtracking match."""
@@ -442,9 +492,10 @@ def references(project, text, limit=500):
 
 def span_intervals(text, escapes):
     """Where the code spans of text are, as (start, end) pairs: a run of backticks pairs with the next run of the same
-    length. With escapes, a run's first backtick after an odd number of backslashes is literal, as outside a span.
+    length. With escapes, a run's first backtick after an odd number of backslashes is literal when the run would
+    open a span, as outside a span; a backslash escapes nothing inside one, so a closing run keeps its whole length.
     Linear: each run's partner is found in one right-to-left pass, so no text can make the match backtrack."""
-    runs = []
+    runs = []  # (where it opens a span, its end, the start of the run as a closer)
     for match in re.finditer(r"`+", text):
         begin = match.start()
         if escapes:
@@ -452,13 +503,12 @@ def span_intervals(text, escapes):
             while slash > 0 and text[slash - 1] == "\\":  # Each backslash run precedes one backtick run: linear.
                 slash -= 1
             begin += (begin - slash) % 2
-        if begin < match.end():
-            runs.append((begin, match.end()))
+        runs.append((begin, match.end(), match.start()))
     partner, last = [None] * len(runs), {}
     for index in range(len(runs) - 1, -1, -1):
-        size = runs[index][1] - runs[index][0]
-        partner[index] = last.get(size)
-        last[size] = index
+        opens, end, closes = runs[index]
+        partner[index] = last.get(end - opens) if opens < end else None
+        last[end - closes] = index
     found, index = [], 0
     while index < len(runs):
         closing = partner[index]
@@ -489,18 +539,38 @@ def without_spans(text, extra=()):
 
 # A fence opens at any indent, after a list marker too ("- ```sh"): treating more as code only removes flags.
 FENCE = r"([ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)?)(?:(`{3,})(?![^`]*`)|(~{3,}))"
-PARAGRAPH_BREAK = re.compile(rf"[ \t]{{0,3}}>|{FENCE}|(?: {{4}}|\t)")
+# Indented code: four columns, a tab after up to three spaces included.
+INDENTED = r"(?: {4}| {0,3}\t)"
+# What ends a block quote instead of continuing its paragraph lazily: a heading, a bullet or "1." list item with text,
+# or a thematic break.
+QUOTE_END = re.compile(r"[ \t]{0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]+\S|1[.)][ \t]+\S"
+                       r"|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
+PARAGRAPH_BREAK = re.compile(rf"[ \t]{{0,3}}>|{FENCE}|(?: {{4}}| {{0,3}}\t)")
 
 
 def without_comments(text):
     """Text with each HTML comment blanked, line breaks kept: a template's example there is never rendered. One left
-    open runs to the end. Linear: each comment is found with one search for its end."""
-    kept, position = [], 0
-    while (start := text.find("<!--", position)) != -1:
-        end = text.find("-->", start + 4)
-        end = len(text) if end == -1 else end + 3
-        kept += [text[position:start], "\n" * text.count("\n", start, end)]
-        position = end
+    open at the start of a line runs to the end, as an HTML block does; one left open inside a line is text. Linear: each
+    comment is found with one search for its end, and once none closes, no further search is made."""
+    kept, position, search, unclosed = [], 0, 0, False
+    while (start := text.find("<!--", search)) != -1:
+        end = -1 if unclosed else text.find("-->", start + 4)
+        if end == -1:
+            unclosed = True
+            before = start
+            while before and text[before - 1] == " ":  # Each run of spaces precedes one opener: linear.
+                before -= 1
+            if before and text[before - 1] != "\n":
+                search = start + 4
+                continue  # Text; a later one that opens a line still runs to the end.
+            end = len(text)
+        else:
+            end += 3
+        # A comment between two words keeps them apart ("#5<!-- -->0" is not "#50"), but as a NUL, not a space: a
+        # keyword must not reach a reference across it either ("Fixes<!-- -->#5").
+        joins = 0 < start and end < len(text) and not text[start - 1].isspace() and not text[end].isspace()
+        kept += [text[position:start], "\x00" * joins, "\n" * text.count("\n", start, end)]
+        position = search = end
     kept.append(text[position:])
     return "".join(kept)
 
@@ -513,7 +583,7 @@ def without_code(text):
     text = (text or "").replace("\r\n", "\n")
     if "<!--" in text:
         text = without_comments(text)
-    if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}|\t|[ \t]{0,3}>)", text):
+    if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}| {0,3}\t|[ \t]{0,3}>)", text):
         return text
     lines, closer, opened_at, paragraph, quoted = [], None, 0, [], False
 
@@ -536,9 +606,11 @@ def without_code(text):
         if closer is None and line.strip():
             breaks = PARAGRAPH_BREAK.match(line)
             if quoted and not breaks:
-                lines.append("")  # A lazy continuation of a block quote's paragraph is quoted too.
-                continue
-            if not breaks or (paragraph and re.match(r"(?: {4}|\t)", line) and not PARAGRAPH_BREAK.match(line.lstrip())):
+                if not QUOTE_END.match(line):
+                    lines.append("")  # A lazy continuation of a block quote's paragraph is quoted too.
+                    continue
+                quoted = False
+            if not breaks or (paragraph and re.match(INDENTED, line) and not PARAGRAPH_BREAK.match(line.lstrip())):
                 # An indented line cannot interrupt a paragraph: its spans pair with the paragraph's. Its own text is
                 # still blanked, as an indented code block would be.
                 paragraph.append((line, bool(breaks)))
@@ -560,7 +632,7 @@ def without_code(text):
                 opened_at = len(opener.group(1).expandtabs(4))
                 lines.append("")
                 continue
-            if line.strip() and re.match(r"(?: {4}|\t)", line):
+            if line.strip() and re.match(INDENTED, line):
                 lines.append("")  # An indented code block.
                 continue
             quoted = False
@@ -657,6 +729,7 @@ class Context:
             self.notes.append("local history is shallow: commit facts may be missing")
         if self.git.scan_capped:
             self.notes.append(f"scanned the latest {COMMIT_SCAN} commits of the default branch")
+        self.git.tie_squashes(self.changes)
         # Indexed once per run, so each issue costs a lookup, not a scan of every change and commit.
         self.change_links, self.commit_links = {}, {}
         reverts = (rf"(?im)^Reverts[ \t]+(?:{re.escape(project.slug)})?#([1-9][0-9]{{0,8}})(?![0-9])" if project.provider == "github"
@@ -681,20 +754,22 @@ class Context:
                 # A blank line between: the title is a paragraph of its own, as on the forge.
                 for number, how in links(project, f"{change.get('title', '')}\n\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
-        for _, subject, body in self.git.commits:
+        for _, subject, body, _ in self.git.commits:
             # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
             if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
-        self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
+        # A subject that only cites a reverted change is marked too: that can only clear a flag.
+        undone_by = {**{n: sha for n, (sha, _) in self.git.squashed.items()}, **self.git.merges}
+        self.git.reverted.update(undone_by[n] for n in self.reverted_changes if n in undone_by)
         self.git.revert_merges()
         if self.git.revert_capped:
             self.notes.append("some reverted merges were not followed: no delivered flag is raised")
-        for index, (sha, subject, body) in enumerate(self.git.commits):
+        for index, (sha, subject, body, first) in enumerate(self.git.commits):
             if index % 50 == 0:
                 remaining(deadline, 1)
             if is_revert(subject, body):
                 continue
-            for number, how in links(project, f"{subject}\n\n{body}").items():
+            for number, how in links(project, f"{first}\n\n{body}").items():
                 self.commit_links.setdefault(number, []).append((sha, subject, how))
         self.titles = [("issue", n, row, tokens(row.get("title"))) for n, row in self.issues.items()]
         self.titles += [("change", n, row, tokens(row.get("title"))) for n, row in self.changes.items()]
@@ -1075,7 +1150,7 @@ def render_issue(report, provider):
 
 
 def render_sweep(report):
-    lines = [f"{report['project']} at {report['head'][:12]}: {report['open_issues']} open issues, "
+    lines = [f"{clean(report['project'])} at {report['head'][:12]}: {report['open_issues']} open issues, "
              f"{report['reported']} reported, {report['skipped_confidential']} confidential skipped, "
              f"{report['unread']} not read"]
     lines += [f"incomplete: {note}" for note in report["incomplete"]]
