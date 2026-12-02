@@ -1031,11 +1031,62 @@ class RevisionThreeCaptureTests(TriageCase):
         class Failing(FakeForge):
             def issues(self, numbers):
                 raise triage.CallTimeout("the forge read issues timed out")
-        with self.assertRaisesRegex(triage.TriageError, "could not be read"):
+        with self.assertRaises(triage.TriageError) as failed:
             triage.report_issue(self.project("gitlab"), 5, Failing([issue(5, "Widget")]))
+        # It says the read may have failed, but in the very words a confidential or missing issue gets: a slow read
+        # (which only an existing issue can be) must not tell the two apart.
+        self.assertIn("could not be read", str(failed.exception))
+        with self.assertRaises(triage.TriageError) as hidden:
+            triage.report_issue(self.project("gitlab"), 5, FakeForge([issue(5, "Secret", confidential=True)]))
+        self.assertEqual(str(failed.exception), str(hidden.exception))
 
     def test_the_help_promises_no_stale_verdict(self):
         self.assertNotIn("or stale", triage.__doc__.splitlines()[0])
+
+
+class DigitBoundTests(TriageCase):
+    def test_a_huge_number_in_a_commit_message_does_not_crash_the_run(self):
+        for provider, text in (("gitlab", "This reverts merge request !" + "9" * 5000),
+                               ("github", "Reverts #" + "9" * 5000)):
+            with self.subTest(forge=provider):
+                commit(self.repo, f'Revert "x"\n\n{text}')
+                commit(self.repo, "Merge pull request #" + "9" * 5000 + " from org/x")
+                commit(self.repo, "Squash (#" + "9" * 5000 + ")")
+                report = triage.report_issue(self.project(provider), 5, FakeForge([issue(5, "Widget")]))
+                self.assertEqual(report["number"], 5)
+
+
+class RevisionThreeFinalTests(TriageCase):
+    def test_a_reverted_closing_change_keeps_delivered_off(self):
+        commit(self.repo, "Fix widget\n\nCloses #5")  # rebase-merged: no merge commit, no "(#9)"
+        commit(self.repo, 'Revert "Fix widget" (#12)\n\nReverts org/repo#9')
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")],
+                                                                         [change(9, "Fix widget", "Closes #5")]))
+        self.assertTrue(report["linked_changes"][0]["reverted"])
+        self.assertFalse(report["delivered"])
+
+    def test_a_squashed_revert_marks_every_commit_it_reverts(self):
+        a = commit(self.repo, "Fix gadget\n\nCloses #6")
+        b = commit(self.repo, "Fix widget\n\nCloses #5")
+        commit(self.repo, f'Revert "Fix widget" and "Fix gadget" (#12)\n\n* Revert "Fix widget"\n\n'
+                          f'This reverts commit {b}.\n\n* Revert "Fix gadget"\n\nThis reverts commit {a}.')
+        self.assertFalse(triage.report_issue(self.project("github"), 6, FakeForge([issue(6, "Gadget")]))["delivered"])
+
+    def test_a_revert_pull_requests_merge_commit_does_not_close(self):
+        commit(self.repo, 'Merge pull request #50 from org/revert-45-fix\n\nRevert "Fixes #7: crash"')
+        self.assertFalse(triage.report_issue(self.project("github"), 7, FakeForge([issue(7, "Crash")]))["delivered"])
+
+    def test_a_failed_path_scan_leaves_history_unknown(self):
+        real = triage.Git.stream
+
+        def stream(self, *args):
+            if "--name-only" in args:
+                raise triage.TriageError("git log exited 128")
+            return real(self, *args)
+
+        with patch.object(triage.Git, "stream", stream):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/never.py`")]))
+        self.assertIsNone(report["paths"][0]["in_history"])
 
 
 class SweepLimitTests(TriageCase):

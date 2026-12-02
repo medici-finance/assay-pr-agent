@@ -251,8 +251,10 @@ class Git:
             listed, self.history_capped = self.stream("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames",
                                                       "--diff-merges=dense-combined", "--name-only", "--format=",
                                                       self.head)
-        except CallTimeout:
-            # The path scan only feeds evidence: past its limit, path history is unknown, and the run goes on.
+        except DeadlineError:
+            raise
+        except TriageError:
+            # The path scan only feeds evidence: past its limit or failing, path history is unknown; the run goes on.
             listed, self.history_capped = b"", True
         names = listed.split(b"\0")
         del listed
@@ -279,16 +281,17 @@ class Git:
         for sha, subject, body in self.commits:
             # Only git's own revert form: a 'Revert "..."' subject whose body opens with "This reverts commit <sha>".
             # A squashed revert of several commits opens with a '* Revert "..."' bullet instead; a trailer may follow.
-            if subject.startswith('Revert "') and (undone := re.match(
-                    r'(?:\* Revert "[^\n]*"\n+)?This reverts commit ([0-9a-f]{40})(?![0-9a-f])', body.lstrip("\n"))):
-                self.reverted.add(undone.group(1))
+            if subject.startswith('Revert "') and re.match(
+                    r'(?:\* Revert "[^\n]*"\n+)?This reverts commit [0-9a-f]{40}(?![0-9a-f])', body.lstrip("\n")):
+                # Every commit a squashed revert of several lists, each on a line of its own.
+                self.reverted.update(re.findall(r"(?m)^This reverts commit ([0-9a-f]{40})(?![0-9a-f])", body))
             if project.provider == "github":
-                if found := re.match(r"Merge pull request #([0-9]+) from ", subject):
+                if found := re.match(r"Merge pull request #([1-9][0-9]{0,8}) from ", subject):
                     merged[int(found.group(1))] = sha
-                elif found := re.search(r"\(#([0-9]+)\)$", subject.strip()):
+                elif found := re.search(r"\(#([1-9][0-9]{0,8})\)$", subject.strip()):
                     squashed[int(found.group(1))] = sha
                 continue
-            for group, number in re.findall(r"^See merge request (\S+)!([0-9]+)$", body, re.MULTILINE):
+            for group, number in re.findall(r"^See merge request (\S+)!([1-9][0-9]{0,8})$", body, re.MULTILINE):
                 if group.casefold() == project.slug.casefold():
                     merged[int(number)] = sha
         self.merges = {**squashed, **merged}
@@ -458,7 +461,9 @@ def links(project, text):
 
 def is_revert(title, body):
     """Whether a change or commit undoes another, as Git's and the forges' revert texts say."""
-    return bool(re.match(r'Revert "', title or "") or re.search(r"This reverts (?:commit|merge request)", body or ""))
+    # A revert pull request merged with a merge commit carries its 'Revert "..."' title as the body's first line.
+    return bool(re.match(r'Revert "', title or "") or re.match(r'\s*Revert "', body or "")
+                or re.search(r"This reverts (?:commit|merge request)", body or ""))
 
 
 def tokens(title):
@@ -500,12 +505,12 @@ class Context:
             self.notes.append(f"scanned the latest {COMMIT_SCAN} commits of the default branch")
         # Indexed once per run, so each issue costs a lookup, not a scan of every change and commit.
         self.change_links, self.commit_links = {}, {}
-        reverts = (rf"(?im)^Reverts[ \t]+(?:{re.escape(project.slug)})?#([0-9]+)" if project.provider == "github"
-                   else r"(?i)\breverts?[ \t]+merge[ \t]+request[ \t]+!([0-9]+)")
+        reverts = (rf"(?im)^Reverts[ \t]+(?:{re.escape(project.slug)})?#([1-9][0-9]{{0,8}})(?![0-9])" if project.provider == "github"
+                   else r"(?i)\breverts?[ \t]+merge[ \t]+request[ \t]+!([1-9][0-9]{0,8})(?![0-9])")
         # The same revert of a change, made as a commit (GitLab's Revert button, or a squashed revert pull request):
         # only a 'Revert "..."' subject whose message opens with it.
-        opening = (rf"(?i)Reverts[ \t]+(?:{re.escape(project.slug)})?#([0-9]+)" if project.provider == "github"
-                   else r"(?i)This reverts merge request !([0-9]+)")
+        opening = (rf"(?i)Reverts[ \t]+(?:{re.escape(project.slug)})?#([1-9][0-9]{{0,8}})(?![0-9])" if project.provider == "github"
+                   else r"(?i)This reverts merge request !([1-9][0-9]{0,8})(?![0-9])")
         self.reverted_changes = set()
         for index, change in enumerate(self.changes.values()):
             if index % 500 == 0:
@@ -749,9 +754,9 @@ def facts(ctx, target, with_identifiers=True):
                       if row["relation"] == "closes" and not row["reverted"]]
     if ctx.git.branch is None or ctx.git.log_capped:
         delivered = []  # The run's notes say why.
-    if any(row["relation"] == "closes" and row["reverted"] for row in commits):
-        # A closing commit that was reverted may be the very change listed as merged (a rebase merge leaves no merge
-        # commit to tie them): with a reverted fix in the evidence, nothing is flagged.
+    if any(row["relation"] == "closes" and row["reverted"] for row in commits + linked):
+        # A closing commit or change that was reverted may be the very fix listed elsewhere (a rebase merge leaves no
+        # merge commit to tie them): with a reverted fix in the evidence, nothing is flagged.
         delivered = []
     # This cut raises no stale flag: removed paths, cited commits off the default branch and how far behind they are
     # are evidence only, since a rename, a rebase merge or an issue that asked for the removal all look the same.
@@ -771,13 +776,12 @@ def report_issue(project, number, forge, deadline=None):
     target = ctx.known.get(number)
     if target is None and project.provider == "github":
         target = ctx.issues.get(number)  # GitHub has no confidential issues: a failed read falls back to the listing
-    if target is None and ctx.read_failed:
-        # A confidential issue reads successfully, so saying the read failed tells nothing about one.
-        raise TriageError(f"#{number} could not be read: the forge read failed or timed out")
-    # One answer for a confidential issue, a pull request and a number that is not an issue, so none is told apart.
+    # One answer for a confidential issue, a pull request, a number that is not an issue and a read that failed: only
+    # an existing issue's read can be slow enough to fail, so a separate answer for that would hint at a hidden one.
     if (target is None or (project.provider == "gitlab" and target.get("confidential"))
             or (project.provider == "github" and number in ctx.changes)):
-        raise TriageError(f"#{number} cannot be reported as an issue of {project.slug}")
+        raise TriageError(f"#{number} cannot be reported as an issue of {project.slug}: it is not one, "
+                          "or it could not be read")
     report = facts(ctx, target)
     report["incomplete"] = ctx.notes + report["incomplete"] + ctx.run_notes()
     report["head"], report["branch"] = ctx.git.head, ctx.git.branch
