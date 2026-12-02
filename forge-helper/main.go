@@ -157,6 +157,8 @@ func execute(verb string, in request) (any, error) {
 		return nil, err
 	case "review-comments":
 		return publishReviewComments(client, in.Repository, in.Review, in.Receipts, file, &audit, stop), nil
+	case "issues", "issues-updated", "changes-updated":
+		return triage(verb, client, in.Numbers)
 	default:
 		return nil, errors.New("unknown forge operation")
 	}
