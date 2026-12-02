@@ -224,9 +224,10 @@ A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the
 can judge hold more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently
 used heads are removed. Setting either to 0 turns that rule off. The budget is checked once an
 hour, not before each request, so a burst of indexing can take the volume past it until the next
-pass. Heads of a repository no longer configured are not counted: remove them by hand. If any
-repository's refs cannot be read, the size rule waits for the next pass and the worker logs why. A head's last use is its latest
-index or status write, or the last time the api container served a query from it or answered
+pass. Heads of a repository no longer configured are not counted: remove them by hand. If the refs
+(or recorded tip) of a repository with heads of the current toolset cannot be read, the size
+rule waits for the next pass and the worker logs why. A head's last use is its latest index or
+status write, or the last time the api container served a query from it or answered
 an index request for it. The api marks a head each time, at most once a minute. The worker makes
 each mark group-writable, and an api that does not own a mark sets it to the current time, which
 needs only write permission: the two containers may run as different users that share the

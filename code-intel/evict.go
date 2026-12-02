@@ -417,6 +417,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		// A link (or anything but a directory) in its place is never followed: what it names is not
 		// trash, so it holds no trash bytes either and does not hold the size rule.
 		failures = append(failures, fmt.Errorf("%s is not a directory, so it is left alone", legacy))
+		err = nil
 	} else {
 		entries, err = os.ReadDir(legacy)
 	}
@@ -691,7 +692,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// bytes it can never give back, and the rule would take them from the others instead.
 	sizeRule := p.MaxBytes > 0 && total > p.MaxBytes && !stuck && !hidden
 	for _, h := range heads {
-		if sizeRule && h.judged && tipsOf(h) == nil {
+		// Tips protect only current-toolset heads, so only theirs make the rule wait.
+		if sizeRule && h.judged && h.current && tipsOf(h) == nil {
 			sizeRule = false
 		}
 	}

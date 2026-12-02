@@ -1360,3 +1360,22 @@ func TestAPausedSizeRuleStillReportsTheBudget(t *testing.T) {
 		t.Fatal("the size rule ran with trash it cannot empty")
 	}
 }
+
+// Unreadable refs make the size rule wait only for heads they would protect: an older toolset's
+// heads are not, so they do not hold it.
+func TestUnreadableRefsDoNotHoldTheSizeRuleForAnOlderToolset(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	current := head(t, store, sha1, StateReady, 10, now.Add(-2*time.Hour))
+	older := filepath.Join(filepath.Dir(current), "00000000000000aa")
+	if err := os.Rename(current, older); err != nil {
+		t.Fatal(err)
+	}
+	unreadable := func(context.Context, string) (map[string]bool, error) { return nil, errors.New("no refs") }
+	policy := testPolicy
+	policy.MaxBytes = 1
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), unreadable, now)
+	if len(evicted) != 1 || exists(older) || errors.Is(err, errRuleWaits) {
+		t.Fatalf("unreadable refs held the size rule for an older toolset's head: %v %v", evicted, err)
+	}
+}
