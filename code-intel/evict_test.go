@@ -877,7 +877,13 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 		t.Fatal(err)
 	}
 	os.Chmod(fixture, 0o755)
-	filepath.WalkDir(shared.root, func(p string, _ fs.DirEntry, _ error) error { return os.Lchown(p, worker, group) })
+	// Searchable by everyone, so only the mark's own mode keeps a user outside the group out.
+	filepath.WalkDir(shared.root, func(p string, d fs.DirEntry, _ error) error {
+		if d != nil && d.IsDir() {
+			os.Chmod(p, 0o755)
+		}
+		return os.Lchown(p, worker, group)
+	})
 	marker := filepath.Join(shared.HeadDir(repoName, sha1), usedMarker)
 	stale := now.Add(-3 * time.Hour)
 	os.Chtimes(marker, stale, stale)
@@ -902,8 +908,8 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 		t.Fatalf("the mark was not refreshed: %v", info.ModTime())
 	}
 	// A user outside the group still cannot.
-	if err := run(group + 1); err == nil {
-		t.Fatal("a user outside the volume's group refreshed the mark")
+	if err := run(group + 1); err == nil || !strings.Contains(err.Error(), marker) {
+		t.Fatalf("a user outside the volume's group was not stopped by the mark itself: %v", err)
 	}
 }
 
@@ -941,8 +947,8 @@ func TestAHeadWhoseStatusTurnedUnreadableIsRestoredAfterAStop(t *testing.T) {
 	if !exists(filepath.Join(dir, "python.scip")) {
 		t.Fatal("a pending head whose status cannot be read was not put back where it was")
 	}
-	if entries, _ := os.ReadDir(filepath.Join(store.root, "evicting")); len(entries) != 0 {
-		t.Fatalf("trash left after recovery: %v", entries)
+	if left, _ := filepath.Glob(filepath.Join(store.root, "evicting*")); len(left) != 0 {
+		t.Fatalf("trash left after recovery: %v", left)
 	}
 }
 
@@ -1060,10 +1066,9 @@ func TestAFullVolumeIsStillEvictedAndRecovered(t *testing.T) {
 	store := &Store{root: filepath.Join(dir, "data"), toolset: testStore(t).toolset}
 	t.Cleanup(func() { os.RemoveAll(store.root) })
 	now := time.Now()
-	old := head(t, store, sha1, StateReady, 4096, now.Add(-30*24*time.Hour))
-	crashed := head(t, store, sha2, StateReady, 4096, now.Add(-30*24*time.Hour))
+	head(t, store, sha1, StateReady, 4096, now.Add(-30*24*time.Hour))
+	head(t, store, sha2, StateReady, 4096, now.Add(-30*24*time.Hour))
 	off := EvictPolicy{}
-	store.Evict(context.Background(), off, evictRepos(), noTips, now) // the trash is made while there is room
 	// Filled to the last block: large writes, then smaller ones, each file flushed.
 	for _, size := range []int{1 << 16, 4096, 512, 1} {
 		for i := 0; i < 1000; i++ {
@@ -1087,29 +1092,45 @@ func TestAFullVolumeIsStillEvictedAndRecovered(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(store.root, "probe"), []byte("x"), 0o640); err == nil {
 		t.Fatal("the volume is not full")
 	}
-	// A stop right after a head moved into the trash, on the full volume.
+	// A stop right after the first head moved out, on the still full volume.
 	type stop struct{}
+	var crashed string
 	store.beforeRename = func(dir, to string) {
-		if dir != crashed {
-			return
+		if err := os.WriteFile(filepath.Join(store.root, "probe"), []byte("x"), 0o640); err == nil {
+			t.Fatal("the volume is not full when the head moves out")
 		}
 		if err := os.Rename(dir, to); err != nil {
 			t.Fatal(err)
 		}
+		crashed = dir
 		panic(stop{})
 	}
 	policy := testPolicy
 	policy.MaxBytes = 0
 	func() {
-		defer func() { recover() }()
+		defer func() {
+			if r := recover(); r != (stop{}) {
+				panic(r)
+			}
+		}()
 		store.Evict(context.Background(), policy, evictRepos(), noTips, now)
 	}()
+	if crashed == "" || exists(crashed) {
+		t.Fatalf("no head moved out before the stop (%q)", crashed)
+	}
 	store.beforeRename = nil
 	store.Evict(context.Background(), off, evictRepos(), noTips, now)
 	if !exists(filepath.Join(crashed, "python.scip")) {
 		t.Fatal("a head moved out on a full volume was not put back")
 	}
-	if evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); len(evicted) == 0 || exists(old) {
+	// The first head goes while the volume is still full.
+	store.beforeRename = func(string, string) {
+		if err := os.WriteFile(filepath.Join(store.root, "probe"), []byte("x"), 0o640); err == nil {
+			t.Fatal("the volume is not full when the head moves out")
+		}
+		store.beforeRename = nil
+	}
+	if evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); len(evicted) != 2 {
 		t.Fatalf("a full volume could not be evicted: %v %v", evicted, err)
 	}
 }

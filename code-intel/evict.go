@@ -105,11 +105,18 @@ func touchNow(path string) error {
 	return nil
 }
 
-// A head is moved into the trash under a name that says where it came from:
-// pending-<repository id>-<sha>-<toolset>-<n>. A rename needs no data block, unlike a record written
-// beside the head, so a full volume can still be evicted, and a pass that stopped can put the head
-// back without reading its status.
-var pendingName = regexp.MustCompile(`^pending-([0-9a-f]{24})-([0-9a-f]{40}|[0-9a-f]{64})-([0-9a-f]{16})-[0-9]+$`)
+// A head is renamed out of the index tree into the store's root, under a name that says where it
+// came from: evicting-pending-<repository id>-<sha>-<toolset>-<n>, then evicting-delete-<...> once
+// confirmed. A rename into a directory that always exists needs no data block, unlike a record
+// written beside the head or a new trash directory, so a full volume can still be evicted, and a
+// pass that stopped can put the head back without reading its status. An earlier version's
+// recovery never looks at these names.
+const (
+	pendingPrefix = "evicting-pending-"
+	deletePrefix  = "evicting-delete-"
+)
+
+var pendingName = regexp.MustCompile(`^evicting-pending-([0-9a-f]{24})-([0-9a-f]{40}|[0-9a-f]{64})-([0-9a-f]{16})-[0-9]+$`)
 
 // placeOf is the place a pending trash entry came from, or "" for an entry whose name does not say.
 func (s *Store) placeOf(name string) string {
@@ -283,31 +290,56 @@ func (s *Store) queuedHead(repoKey, sha string) bool {
 func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	tips func(context.Context, string) (map[string]bool, error), now time.Time) ([]string, error) {
 	var failures []error
-	trash := filepath.Join(s.root, "evicting")
-	// What an interrupted pass left in the trash. A head is moved to pending-* and renamed delete-* only
+	// What an interrupted pass left. A head is renamed evicting-pending-* and evicting-delete-* only
 	// once its last check passed: a pending head was never confirmed, so it goes back to its place; an
 	// approved one is deleted. What can do neither is reported and left; it does not stop the pass.
 	var total int64
 	// Trash that stays still takes room, but no removal can give it back: the size rule waits until
 	// it is gone, as it waits for unreadable refs.
 	stuck := false
-	// The trash is made while there is room and kept: on a full volume, moving a head into it then
-	// needs only a new name in an existing directory.
-	os.MkdirAll(trash, 0o750)
-	entries, err := os.ReadDir(trash)
+	left := func(name, entry string, err error) {
+		failures = append(failures, fmt.Errorf("trash %s: %w", name, err))
+		stuck = true
+		if p.MaxBytes > 0 {
+			n, _ := treeSize(ctx, entry)
+			total += n
+		}
+	}
+	rootEntries, err := os.ReadDir(s.root)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		failures = append(failures, err)
+		stuck = true
+	}
+	for _, e := range rootEntries {
+		entry := filepath.Join(s.root, e.Name())
+		switch {
+		case strings.HasPrefix(e.Name(), pendingPrefix):
+			dst := s.placeOf(e.Name())
+			if dst == "" {
+				err = errors.New("its name does not say where it belongs")
+			} else if err = s.restore(entry, dst); errors.Is(err, errPlaceTaken) {
+				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
+			}
+		case strings.HasPrefix(e.Name(), deletePrefix):
+			err = os.RemoveAll(entry)
+		default:
+			continue
+		}
+		if err != nil {
+			left(e.Name(), entry, err)
+		}
+	}
+	// The trash directory an earlier version used: pending-*/head goes back where its status says,
+	// anything else is deleted, and the directory goes once empty.
+	legacy := filepath.Join(s.root, "evicting")
+	entries, err := os.ReadDir(legacy)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
 		stuck = true
 	}
 	for _, e := range entries {
-		entry := filepath.Join(trash, e.Name())
-		if dst := s.placeOf(e.Name()); dst != "" {
-			// The entry is the head itself, and its name says where it came from.
-			if err = s.restore(entry, dst); errors.Is(err, errPlaceTaken) {
-				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
-			}
-		} else if strings.HasPrefix(e.Name(), "pending-") {
-			// Left by an earlier version as pending-*/head: its status says where it belongs.
+		entry := filepath.Join(legacy, e.Name())
+		if strings.HasPrefix(e.Name(), "pending-") {
 			moved := filepath.Join(entry, "head")
 			var dst string
 			if _, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
@@ -323,14 +355,10 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			err = os.RemoveAll(entry)
 		}
 		if err != nil {
-			failures = append(failures, fmt.Errorf("trash %s: %w", e.Name(), err))
-			stuck = true
-			if p.MaxBytes > 0 {
-				left, _ := treeSize(ctx, entry)
-				total += left
-			}
+			left(e.Name(), entry, err)
 		}
 	}
+	os.Remove(legacy)
 	// Recovery runs even with both rules off: a head a stopped pass left pending is put back.
 	if !p.enabled() {
 		return nil, errors.Join(failures...)
@@ -485,22 +513,20 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			return
 		}
 		h.kept = true // tried once, whatever happens
-		if err := os.MkdirAll(trash, 0o750); err != nil {
-			failures = append(failures, err)
-			return
-		}
 		// The name records where the head came from; nothing is written for it. A rename onto an
 		// existing empty directory would replace it, so the name must be new.
-		tool := filepath.Base(h.dir)
 		var moved string
-		for n := now.UnixNano(); ; n++ {
-			moved = filepath.Join(trash, fmt.Sprintf("pending-%s-%s-%s-%d", h.repoKey, h.sha, tool, n))
-			if _, err := os.Lstat(moved); errors.Is(err, fs.ErrNotExist) {
-				break
+		for n := now.UnixNano(); moved == ""; n++ {
+			name := filepath.Join(s.root, fmt.Sprintf("%s%s-%s-%s-%d", pendingPrefix, h.repoKey, h.sha, filepath.Base(h.dir), n))
+			if _, err := os.Lstat(name); errors.Is(err, fs.ErrNotExist) {
+				moved = name
+			} else if err != nil {
+				failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+				return
 			}
 		}
 		if s.placeOf(filepath.Base(moved)) != h.dir {
-			failures = append(failures, fmt.Errorf("%s: its place cannot be named in the trash", h.name))
+			failures = append(failures, fmt.Errorf("%s: its place cannot be named in a trash entry", h.name))
 			return
 		}
 		if s.beforeRename != nil {
@@ -523,7 +549,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		}
 		// Confirmed: from here on a stop leaves an approved deletion, which the next pass finishes. If
 		// it cannot be approved, it stays pending and the next pass puts it back.
-		out := filepath.Join(trash, "delete-"+strings.TrimPrefix(filepath.Base(moved), "pending-"))
+		out := filepath.Join(s.root, deletePrefix+strings.TrimPrefix(filepath.Base(moved), pendingPrefix))
 		if err := os.Rename(moved, out); err != nil {
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
 			return
