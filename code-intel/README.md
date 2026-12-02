@@ -132,6 +132,59 @@ For each request the worker:
    entries an image with another toolset left are moved to this toolset's queue, unless this
    toolset already has that head.
 
+### Eviction
+
+Between requests, at most once an hour (so under steady load too), the worker removes old
+heads from the index volume.
+A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the heads the worker
+can judge hold more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently
+used heads are removed. Setting either to 0 turns that rule off. The budget is checked once an
+hour, not before each request, so a burst of indexing can take the volume past it until the next
+pass. Heads of a repository no longer configured are not counted: remove them by hand. If any
+repository's refs cannot be read, the size rule waits for the next pass and the worker logs why. A head's last use is its latest
+index or status write, or the last time the api container served a query from it or answered
+an index request for it. The api marks a head each time, at most once a minute.
+
+Eviction fails closed. These heads are always kept:
+
+- a head that is queued (for a review or warm) or running, or that a queue entry names;
+- a failed head: its status holds the attempt count that stops a commit which kills the worker
+  from being run again;
+- the tip of any ref in its repository's checkout: the default branch, and the pull request
+  heads the checkout has fetched. If the refs cannot be read, or the checkout has none, every
+  head of that repository is kept;
+- a head used in the last hour. A query or an index request marks its head before it reads the
+  head's status. The worker checks that mark just before it renames a head away, and again just
+  after, putting the head back if the mark arrived in between, or if it cannot tell. So an index
+  request never answers `ready` for a head that is then removed. A request that reads the status
+  in that moment may find the head missing even though it is put back: a query then answers
+  `not_indexed`, and an index request queues it, which the worker skips once it sees the head
+  ready. A load already under way when a head is removed answers `not_indexed`;
+- a head whose status cannot be read, or whose repository is no longer configured;
+- a head without a use mark. The worker makes the mark when it writes a ready status, so the api
+  only has to change its time. A head that has none is kept, and is given one dated at that pass,
+  so a head from before marks existed gets the full 14 days before it can be removed.
+
+A pull request head fetched by id is on no ref, so it is kept only while it is used. Asking for
+it again (`POST /v1/index`) keeps it. Each head is checked again just before it is removed, then
+renamed out of the index tree in one step and deleted. A query that races the removal answers
+`not_indexed`, never a wrong result. A removed head answers `not_indexed` from then on, even if
+the api still holds it in memory, until a new index request indexes it again. When protected
+heads alone exceed the budget, nothing more is removed and the worker logs it, as it logs a head
+it failed to remove. What a deletion leaves behind still counts toward the budget until a later pass deletes it, and
+while that leftover cannot be deleted the size rule waits, as it does for unreadable refs. Ref tips
+are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
+and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
+Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable
+refs. That includes a harmless one: a dangling `origin/HEAD` left after the upstream default branch
+was renamed. Run `git remote set-head origin --auto` in that checkout to clear it.
+
+A head is first moved into the trash as pending, and marked for deletion only after its last
+check. If the worker stops in between, the next pass puts the pending head back where its status
+says it belongs, and finishes only the deletions that were confirmed. A pending entry with no head
+in it, or whose place now holds a ready head of the same commit, is removed; one whose place holds
+anything else is kept and reported.
+
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
 
@@ -152,7 +205,6 @@ split a name into extra javac arguments in the `@argfile`).
 - **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
   GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
   limit even the reviewer to some repositories.
-- **No eviction.** Old heads are never deleted from the index volume. Warming adds a head each time a default branch moves.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
   killing the worker then stays failed. Each configured repository may hold its share of the

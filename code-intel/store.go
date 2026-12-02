@@ -180,6 +180,8 @@ type Store struct {
 	// lastRepo is the repository Next returned last.
 	mu       sync.Mutex
 	lastRepo string
+	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
+	beforeRename func(dir string)
 }
 
 func repoID(name string) string {
@@ -221,7 +223,23 @@ func (s *Store) WriteStatus(st Status) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(s.HeadDir(st.Repo, st.SHA), "status.json"), b)
+	if err := writeAtomic(filepath.Join(s.HeadDir(st.Repo, st.SHA), "status.json"), b); err != nil {
+		return err
+	}
+	if st.State == StateReady {
+		// The use mark comes with a ready status, so marking the head later needs no new file. If it
+		// cannot be made, eviction keeps the head until it has one.
+		path := filepath.Join(s.HeadDir(st.Repo, st.SHA), "used")
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640); err == nil {
+			f.Close()
+			when := st.Updated
+			if when.IsZero() {
+				when = time.Now()
+			}
+			os.Chtimes(path, when, when)
+		}
+	}
+	return nil
 }
 
 // Status reports a head's state: its status file, else queued if a request waits, else

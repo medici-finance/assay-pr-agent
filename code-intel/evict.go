@@ -1,0 +1,521 @@
+package main
+
+// Eviction of old heads from the index volume. The worker runs it between requests, so the head
+// it is indexing is never a candidate. It fails closed: a head it cannot judge is kept, and each
+// candidate is checked again just before it is removed.
+//
+// A head is kept when
+//   - it is queued, running or failed, or a queue entry names it (under any toolset);
+//   - it is the tip of a ref in its repository's checkout (the default branch, and pull request
+//     heads the checkout has fetched), or those refs cannot be read or there are none;
+//   - it was used within Recent: the API marks a head when it serves a query from it or answers
+//     an index request for it, so a head a query holds was marked moments before;
+//   - its status cannot be read, or its repository is no longer configured.
+//
+// Any other head unused for MaxAge is evicted; then, while the volume holds more than MaxBytes,
+// the least recently used. A head is renamed out of the index tree in one step before it is
+// removed, so no reader ever sees half of one: a load that races the eviction fails and answers
+// not_indexed, never a wrong result. The api reads a head's status before its memory, so a removed
+// head answers not_indexed even while it is still loaded.
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+type EvictPolicy struct {
+	MaxAge   time.Duration // a head unused this long is evicted; 0 turns age eviction off
+	MaxBytes int64         // the index tree's budget; 0 turns size eviction off
+	Recent   time.Duration // a head used within this is never evicted
+}
+
+func (p EvictPolicy) enabled() bool { return p.MaxAge > 0 || p.MaxBytes > 0 }
+
+// evictEvery is how often the idle worker runs an eviction pass.
+const evictEvery = time.Hour
+
+// usedMarker is the file the API touches when it uses a head; its time is the head's last use.
+const usedMarker = "used"
+
+// MarkUsed records that a head was used at t. A ready head already has its mark, made with its
+// status, so this only changes a time and needs no new file. It never creates a head directory.
+func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
+	dir := s.HeadDir(repo, sha)
+	if _, err := os.Stat(dir); err != nil {
+		return err
+	}
+	path := filepath.Join(dir, usedMarker)
+	if err := os.Chtimes(path, t, t); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o640)
+	if err != nil {
+		return err
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return os.Chtimes(path, t, t)
+}
+
+// restore puts a head moved out by a pass that stopped before confirming it back where its status
+// says it belongs. It never replaces a head that is there.
+func (s *Store) restore(moved string) error {
+	b, err := os.ReadFile(filepath.Join(moved, "status.json"))
+	if err != nil {
+		return err
+	}
+	var st Status
+	if err := json.Unmarshal(b, &st); err != nil {
+		return err
+	}
+	if st.Repo == "" || !fullSHA.MatchString(st.SHA) || !toolsetID.MatchString(st.Toolset) {
+		return errors.New("the status does not say where the head belongs")
+	}
+	dst := filepath.Join(s.root, "indexes", repoID(st.Repo), st.SHA, st.Toolset)
+	if _, err := os.Lstat(dst); err == nil {
+		// Only a ready head of the same commit makes this copy redundant; anything else in its place
+		// (a failed or partial run) leaves the copy kept and reported.
+		if b, err := os.ReadFile(filepath.Join(dst, "status.json")); err == nil {
+			var there Status
+			if json.Unmarshal(b, &there) == nil && there.State == StateReady && there.Repo == st.Repo && there.SHA == st.SHA {
+				return errPlaceTaken
+			}
+		}
+		return errors.New("its place holds no ready head")
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return err
+	}
+	return os.Rename(moved, dst)
+}
+
+var toolsetID = regexp.MustCompile(`^[0-9a-f]{16}$`)
+
+// errPlaceTaken is a pending head whose place holds the same head, indexed again since it moved.
+var errPlaceTaken = errors.New("the head was indexed again in its place")
+
+// RefTips lists the commits the checkout's refs and HEAD point at, every tag peeled however deeply
+// tags nest. A tag of a tree or a blob names no commit, so no head, and is skipped. A checkout with no
+// ref at all is an error: its default branch is unknown, not absent. So is a ref whose object is
+// missing.
+func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	// Git must not find a repository above the checkout and read that one's refs.
+	env := append(gitEnv(home), "GIT_CEILING_DIRECTORIES="+filepath.Dir(filepath.Clean(checkout)))
+	tips := map[string]bool{}
+	// Git skips a ref it cannot read with a warning and lists the rest: any message makes the refs
+	// unreadable, so a head named only by the skipped ref is not taken for unprotected.
+	var warnings bytes.Buffer
+	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "for-each-ref",
+		"--format=%(objectname)")
+	// WaitDelay bounds the wait for anything git leaves holding its output after the deadline.
+	cmd.Env, cmd.Stderr, cmd.WaitDelay = env, &warnings, 5*time.Second
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, err
+	}
+	if warnings.Len() > 0 {
+		return nil, fmt.Errorf("git warned while listing the refs: %q", strings.TrimSpace(warnings.String()))
+	}
+	objects := strings.Fields(string(out))
+	if len(objects) == 0 {
+		return nil, errors.New("the checkout has no refs")
+	}
+	// One batch peels every ref: <object>^{} follows any chain of tags to the object at its end.
+	var in bytes.Buffer
+	for _, oid := range objects {
+		in.WriteString(oid + "^{}\n")
+	}
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "--batch-check")
+	cmd.Env, cmd.Stdin, cmd.Stderr, cmd.WaitDelay = env, &in, &warnings, 5*time.Second
+	if out, err = cmd.Output(); err != nil {
+		return nil, err
+	}
+	if warnings.Len() > 0 {
+		return nil, fmt.Errorf("git warned while peeling the refs: %q", strings.TrimSpace(warnings.String()))
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != len(objects) {
+		return nil, errors.New("the refs could not all be peeled")
+	}
+	for _, line := range lines {
+		f := strings.Fields(line)
+		if len(f) != 3 || !fullSHA.MatchString(f[0]) {
+			return nil, fmt.Errorf("a ref could not be peeled: %q", line)
+		}
+		switch f[1] {
+		case "commit":
+			tips[f[0]] = true
+		case "tree", "blob":
+		default:
+			return nil, fmt.Errorf("a ref peels to a %s", f[1])
+		}
+	}
+	// A detached HEAD is on no ref. Only an unborn branch names nothing; a HEAD that cannot be read
+	// otherwise makes the refs unreadable.
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "rev-parse", "-q", "--verify",
+		"HEAD^{commit}")
+	cmd.Env, cmd.WaitDelay = env, 5*time.Second
+	if out, err := cmd.Output(); err == nil {
+		tips[string(bytes.TrimSpace(out))] = true
+		return tips, nil
+	} else if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "symbolic-ref", "-q", "HEAD")
+	cmd.Env, cmd.WaitDelay = env, 5*time.Second
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("HEAD cannot be read: %w", err)
+	}
+	return tips, nil // on a branch with no commit yet
+}
+
+type evictable struct {
+	dir, repoKey, sha, checkout, name string
+	size                              int64
+	lastUse                           time.Time
+	kept, judged                      bool
+}
+
+// errOverBudget reports a pass that kept more than the budget: every head left was protected.
+var errOverBudget = errors.New("the index tree is over its budget; every head left is kept")
+
+// busy covers a failed head too: its status holds the attempt count that stops a commit which kills
+// the worker from being run again, and it is only a small file.
+func busy(st Status) bool {
+	return st.State == StateQueued || st.State == StateRunning || st.State == StateFailed
+}
+
+// queuedHead reports whether a queue entry, under any toolset, names the head. An unreadable queue
+// counts as naming it.
+func (s *Store) queuedHead(repoKey, sha string) bool {
+	entries, err := os.ReadDir(filepath.Join(s.root, "queue"))
+	if errors.Is(err, fs.ErrNotExist) {
+		return false
+	} else if err != nil {
+		return true
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), repoKey+"-"+sha+"-") {
+			return true
+		}
+	}
+	return false
+}
+
+// Evict runs one pass and returns the heads it removed, as repo@sha.
+func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
+	tips func(context.Context, string) (map[string]bool, error), now time.Time) ([]string, error) {
+	if !p.enabled() {
+		return nil, nil
+	}
+	var failures []error
+	trash := filepath.Join(s.root, "evicting")
+	// What an interrupted pass left in the trash. A head is moved to pending-* and renamed delete-* only
+	// once its last check passed: a pending head was never confirmed, so it goes back to its place; an
+	// approved one is deleted. What can do neither is reported and left; it does not stop the pass.
+	var total int64
+	// Trash that stays still takes room, but no removal can give it back: the size rule waits until
+	// it is gone, as it waits for unreadable refs.
+	stuck := false
+	entries, err := os.ReadDir(trash)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		failures = append(failures, err)
+		stuck = true
+	}
+	for _, e := range entries {
+		entry := filepath.Join(trash, e.Name())
+		if strings.HasPrefix(e.Name(), "pending-") {
+			moved := filepath.Join(entry, "head")
+			if _, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
+				err = os.RemoveAll(entry) // stopped before the head moved in, or after it went back
+			} else if err = s.restore(moved); err == nil {
+				os.Remove(entry)
+			} else if errors.Is(err, errPlaceTaken) {
+				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
+			}
+		} else {
+			err = os.RemoveAll(entry)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("trash %s: %w", e.Name(), err))
+			stuck = true
+			if p.MaxBytes > 0 {
+				left, _ := treeSize(ctx, entry)
+				total += left
+			}
+		}
+	}
+	byID := map[string]Repo{}
+	for _, r := range repos {
+		byID[repoID(r.Name)] = r
+	}
+	// The queue is read once for the scan; each candidate reads it again before it is removed.
+	queued := map[string]bool{}
+	if entries, err := os.ReadDir(filepath.Join(s.root, "queue")); err == nil {
+		for _, e := range entries {
+			queued[e.Name()] = true
+		}
+	} else if !errors.Is(err, fs.ErrNotExist) {
+		return nil, errors.Join(append(failures, err)...)
+	}
+	inQueue := func(repoKey, sha string) bool {
+		for name := range queued {
+			if strings.HasPrefix(name, repoKey+"-"+sha+"-") {
+				return true
+			}
+		}
+		return false
+	}
+	root := filepath.Join(s.root, "indexes")
+	repoDirs, err := os.ReadDir(root)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, errors.Join(failures...)
+	} else if err != nil {
+		return nil, errors.Join(append(failures, err)...)
+	}
+	var heads []*evictable
+	// Only plain directories are walked: a symbolic link on the volume is never followed.
+	for _, rd := range repoDirs {
+		if !rd.IsDir() {
+			continue
+		}
+		repo, known := byID[rd.Name()]
+		shaDirs, _ := os.ReadDir(filepath.Join(root, rd.Name()))
+		for _, sd := range shaDirs {
+			if !sd.IsDir() {
+				continue
+			}
+			toolDirs, _ := os.ReadDir(filepath.Join(root, rd.Name(), sd.Name()))
+			for _, td := range toolDirs {
+				if ctx.Err() != nil {
+					return nil, errors.Join(append(failures, ctx.Err())...)
+				}
+				if !td.IsDir() {
+					continue
+				}
+				h := &evictable{dir: filepath.Join(root, rd.Name(), sd.Name(), td.Name()), repoKey: rd.Name(),
+					sha: sd.Name(), checkout: repo.Checkout, name: repo.Name + "@" + sd.Name()}
+				var sizeErr error
+				if p.MaxBytes > 0 {
+					h.size, sizeErr = treeSize(ctx, h.dir)
+				}
+				st, use, statusErr := lastUse(h.dir)
+				if errors.Is(statusErr, errNoMark) && known && fullSHA.MatchString(sd.Name()) {
+					// Written before heads were marked, or the mark could not be made: kept this pass, and
+					// given a mark dated now, so it has a full MaxAge before a later pass can remove it
+					// (its earlier use was never recorded). Only heads this pass judges are touched.
+					// Dated first under another name, then linked into place: a link never replaces a mark
+					// the api made meanwhile.
+					if f, err := os.CreateTemp(h.dir, ".used-*"); err == nil {
+						f.Close()
+						if os.Chtimes(f.Name(), now, now) == nil {
+							os.Link(f.Name(), filepath.Join(h.dir, usedMarker))
+						}
+						os.Remove(f.Name())
+					}
+				}
+				h.lastUse = use
+				// Only heads this pass could ever remove count toward the budget: a head it can never
+				// judge (another repository's, an unreadable one) must not push out the rest.
+				judged := known && sizeErr == nil && statusErr == nil && fullSHA.MatchString(sd.Name())
+				if judged {
+					total += h.size
+				}
+				h.judged = judged
+				h.kept = !judged || busy(st) || now.Sub(use) < p.Recent || inQueue(rd.Name(), sd.Name())
+				heads = append(heads, h)
+			}
+		}
+	}
+	refTips := map[string]map[string]bool{} // nil when a repository's refs cannot be read
+	// tipsOf reads a repository's refs once per pass, and reports a failure once.
+	tipsOf := func(h *evictable) map[string]bool {
+		t, read := refTips[h.repoKey]
+		if !read {
+			err := errors.New("no ref reader")
+			if tips != nil {
+				t, err = tips(ctx, h.checkout)
+			}
+			if err != nil {
+				t = nil
+				failures = append(failures, fmt.Errorf("refs of %s, whose heads are all kept: %w",
+					strings.TrimSuffix(h.name, "@"+h.sha), err))
+			}
+			refTips[h.repoKey] = t
+		}
+		return t
+	}
+	// idle checks a candidate again just before it is removed: the scan may be minutes old.
+	idle := func(h *evictable) bool {
+		t := tipsOf(h)
+		if t == nil || t[h.sha] || ctx.Err() != nil {
+			return false
+		}
+		st, use, err := lastUse(h.dir)
+		return err == nil && !busy(st) && now.Sub(use) >= p.Recent && !s.queuedHead(h.repoKey, h.sha)
+	}
+	var evicted []string
+	remove := func(h *evictable) {
+		if !idle(h) {
+			h.kept = true
+			return
+		}
+		h.kept = true // tried once, whatever happens
+		if err := os.MkdirAll(trash, 0o750); err != nil {
+			failures = append(failures, err)
+			return
+		}
+		out, err := os.MkdirTemp(trash, "pending-")
+		if err != nil {
+			failures = append(failures, err)
+			return
+		}
+		if s.beforeRename != nil {
+			s.beforeRename(h.dir)
+		}
+		moved := filepath.Join(out, "head")
+		if err := os.Rename(h.dir, moved); err != nil {
+			os.Remove(out)
+			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+			return
+		}
+		// The api marks a head before it reads the head's status. A mark made between the last check
+		// and the rename is seen here, and the head goes back, so a request that read it as ready was
+		// right; one that reads the status after the rename finds it gone and queues it again.
+		// A head that cannot be judged here goes back too. If it cannot go back, it is left in the trash
+		// and reported, not deleted in this pass.
+		if _, use, err := lastUse(moved); err != nil || now.Sub(use) < p.Recent {
+			if err := os.Rename(moved, h.dir); err != nil {
+				failures = append(failures, fmt.Errorf("%s was marked used while it was removed: %w", h.name, err))
+			} else {
+				os.Remove(out)
+			}
+			return
+		}
+		// Confirmed: from here on a stop leaves an approved deletion, which the next pass finishes. If
+		// it cannot be approved, it stays pending and the next pass puts it back.
+		approved := filepath.Join(trash, "delete-"+strings.TrimPrefix(filepath.Base(out), "pending-"))
+		if err := os.Rename(out, approved); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+			return
+		}
+		out = approved
+		if err := os.RemoveAll(out); err != nil {
+			// Out of the tree, so no longer served. What could not be deleted stays in the budget, and
+			// the next pass tries again.
+			left, _ := treeSize(ctx, out)
+			total -= max(h.size-left, 0)
+			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+			return
+		}
+		os.Remove(filepath.Dir(h.dir))               // the commit's directory, once empty
+		os.Remove(filepath.Dir(filepath.Dir(h.dir))) // the repository's, once empty
+		total -= h.size
+		evicted = append(evicted, h.name)
+	}
+	if p.MaxAge > 0 {
+		for _, h := range heads {
+			if ctx.Err() != nil {
+				break
+			}
+			if !h.kept && now.Sub(h.lastUse) >= p.MaxAge {
+				remove(h)
+			}
+		}
+	}
+	// The size rule needs every counted repository's refs: a repository it cannot judge would hold
+	// bytes it can never give back, and the rule would take them from the others instead.
+	sizeRule := p.MaxBytes > 0 && total > p.MaxBytes && !stuck
+	for _, h := range heads {
+		if sizeRule && h.judged && tipsOf(h) == nil {
+			sizeRule = false
+		}
+	}
+	if sizeRule {
+		sort.SliceStable(heads, func(i, j int) bool { return heads[i].lastUse.Before(heads[j].lastUse) })
+		for _, h := range heads {
+			if total <= p.MaxBytes || ctx.Err() != nil {
+				break
+			}
+			if !h.kept {
+				remove(h)
+			}
+		}
+	}
+	os.Remove(trash)
+	if sizeRule && total > p.MaxBytes && ctx.Err() == nil {
+		failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", errOverBudget, total-p.MaxBytes, p.MaxBytes))
+	}
+	return evicted, errors.Join(append(failures, ctx.Err())...)
+}
+
+// treeSize adds up the regular files under dir.
+func treeSize(ctx context.Context, dir string) (int64, error) {
+	var total int64
+	err := filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if d.Type().IsRegular() {
+			info, err := d.Info()
+			if err != nil {
+				return err
+			}
+			total += info.Size()
+		}
+		return nil
+	})
+	return total, err
+}
+
+// errNoMark is a head without a use mark: whether it was used cannot be told, so it is kept.
+var errNoMark = errors.New("the head has no use mark")
+
+// lastUse reads a head's status and the latest of its update time, its status file's time and
+// its use marker's time. A head without a use mark is an error, with the status and time read so far.
+func lastUse(dir string) (Status, time.Time, error) {
+	path := filepath.Join(dir, "status.json")
+	info, err := os.Stat(path)
+	if err != nil {
+		return Status{}, time.Time{}, err
+	}
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return Status{}, time.Time{}, err
+	}
+	var st Status
+	if err := json.Unmarshal(b, &st); err != nil {
+		return Status{}, time.Time{}, err
+	}
+	use := info.ModTime()
+	if st.Updated.After(use) {
+		use = st.Updated
+	}
+	marker, err := os.Stat(filepath.Join(dir, usedMarker))
+	if errors.Is(err, fs.ErrNotExist) {
+		return st, use, errNoMark
+	} else if err != nil {
+		return st, use, err
+	}
+	if marker.ModTime().After(use) {
+		use = marker.ModTime()
+	}
+	return st, use, nil
+}

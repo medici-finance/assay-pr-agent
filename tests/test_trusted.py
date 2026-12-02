@@ -470,8 +470,13 @@ class RecipeTests(unittest.TestCase):
         self.assertIn(rule, " ".join(section.split()))
         self.assertNotIn('A "yes" to any question', " ".join(people.split()))
         # The prescribed commit check must show whole messages, bodies included, not only subjects.
-        self.assertIn("%B' <what you push> --not --remotes=<remote>", section)
-        self.assertIn("run `git fetch --prune <remote>` first", section)
+        # It fetches and prunes into a namespace of the run's own and lists against that: a bare
+        # `git fetch --prune <remote>` deletes the custom tracking refs other workers keep in a shared clone.
+        self.assertIn("git fetch --prune <remote> '+refs/heads/*:refs/assay-publish/<run>/*'", section)
+        self.assertIn("%B' <what you push> --not --glob='refs/assay-publish/<run>/*'", section)
+        self.assertIn("--format='delete %(refname)' refs/assay-publish/<run>/ | git update-ref --stdin", section)
+        self.assertNotRegex(section, r"git fetch --prune <remote>`")
+        self.assertNotIn("--not --remotes=<remote>", section)
         self.assertIn("must be the remote you push to and fetch from", " ".join(section.split()))
         self.assertNotIn("| %s' <remote branch>..HEAD", section)
         # A range ending at HEAD misses a new branch's or a tag's own commits.
