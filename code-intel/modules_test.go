@@ -388,7 +388,7 @@ func TestASearchOverTheLoadedCountIsCutToo(t *testing.T) {
 	}
 }
 
-func TestADefinitionIsCompleteOnlyWhenEveryModulePathIsKnown(t *testing.T) {
+func TestADefinitionListsAModuleWhosePathIsUnknownItDidNotSearch(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	modularHead(t, api, store)
@@ -1028,7 +1028,7 @@ func TestAQueryByNameStartsFromTheFirstModuleWhenNoGoModNamesItsModule(t *testin
 	// a, first and not loaded, uses dep; c, later, is taken to require anything. Metadata adds
 	// c after a, never in its place.
 	out := query(t, api, "definition", `"symbol":"`+dep+`"`)
-	if out["status"] != StatusOK || out["symbol"] != dep {
+	if out["status"] != StatusOK || out["symbol"] != dep || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}
 	if got := groups(); strings.Join(got, " ") != "go:a" {
