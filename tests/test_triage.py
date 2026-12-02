@@ -1978,5 +1978,99 @@ class RevisionTwoTests(TriageCase):
         self.assertLessEqual(max(waits), deadline + 0.05)
 
 
+
+class FollowUpsFrom287Tests(TriageCase):
+    def release_squash(self, subject="Widget fix (#9)", **files):
+        """A squash commit on a release branch that local Git has as origin/release; main is checked out again."""
+        git(self.repo, "checkout", "-q", "-b", "release")
+        squash = commit(self.repo, subject, **(files or {"src/widget.py": "fixed\n"}))
+        git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        return squash
+
+    def widget_report(self, base="release"):
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base=base)])
+        return triage.report_issue(self.project("github"), 5, forge)
+
+    def test_a_backported_squash_with_an_edited_subject_ties_its_change(self):
+        squash = self.release_squash()
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})  # The pick then gets a parent of its own.
+        git(self.repo, "cherry-pick", squash)
+        pick = git(self.repo, "rev-parse", "HEAD")
+        report = self.widget_report()
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], pick)
+        self.assertTrue(report["delivered"])
+
+    def test_a_release_squash_merged_into_main_ties_its_change(self):
+        squash = self.release_squash()
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge branch 'release'", "release")
+        report = self.widget_report()
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
+        self.assertTrue(report["delivered"])
+
+    def test_a_citing_commit_is_no_copy_of_the_release_squash(self):
+        self.release_squash()
+        commit(self.repo, "Port the release notes (#9)", **{"NOTES.md": "notes\n"})
+        report = self.widget_report()
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertFalse(report["delivered"])
+
+    def test_a_citing_main_commit_merged_into_release_is_not_its_squash(self):
+        self.release_squash()
+        commit(self.repo, "Port the release notes (#9)", **{"NOTES.md": "notes\n"})
+        git(self.repo, "checkout", "-q", "release")
+        git(self.repo, "merge", "-q", "--no-ff", "-m", "Merge branch 'main' into release", "main")
+        git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        report = self.widget_report()
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertFalse(report["delivered"])
+
+    def test_a_base_branch_name_that_is_no_plain_branch_reads_no_git(self):
+        self.release_squash()
+        commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
+        for base in ("release..main", "-release", "release@{1}", "rel ease"):
+            with self.subTest(base=base):
+                self.assertIsNone(self.widget_report(base)["linked_changes"][0]["merge_commit"])
+
+    def test_an_unknown_default_branch_still_ties_a_squash_on_the_changes_base(self):
+        squash = commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "checkout", "-q", "--detach")
+        report = self.widget_report("main")
+        self.assertIsNone(report["branch"])
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
+        self.assertFalse(report["delivered"])  # Withheld while the default branch is unknown, as before.
+
+    def test_the_raw_read_limit_keeps_the_same_commits_however_the_output_is_read(self):
+        for n in range(20):
+            commit_from_stdin(self.repo, "\n" * 300 + f"Change {n}", "--cleanup=verbatim")
+        real = os.read
+        counts = set()
+        for size in (64, 700, 1 << 20):
+            with patch.object(triage, "MAX_LOG_BYTES", 1000), \
+                    patch.object(triage.os, "read", lambda fd, n, size=size: real(fd, min(n, size))):
+                scan = triage.Git(self.repo)
+                scan.load(self.project("github"))
+            self.assertTrue(scan.log_capped)
+            counts.add(len(scan.commits))
+        self.assertEqual(len(counts), 1, counts)
+
+    def test_newlines_ending_a_message_count_towards_the_scan_limit_as_base_counted(self):
+        commit_from_stdin(self.repo, "Fix widget\n\nCloses #5" + "\n" * 3000, "--cleanup=verbatim")
+        with patch.object(triage, "MAX_LOG_BYTES", 2000):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertIn("the commit scan stopped at its byte limit: no delivered flag is raised", report["incomplete"])
+
+    def test_a_work_trees_git_directory_under_a_path_holding_the_separator_works(self):
+        moved = self.repo.parent / "x:y" / "repo"
+        moved.parent.mkdir()
+        self.repo.rename(moved)
+        commit(moved, "Fix\n\nCloses #5")
+        self.repo = moved / ".git"
+        self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+
 if __name__ == "__main__":
     unittest.main()
