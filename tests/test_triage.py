@@ -3,6 +3,7 @@ import io
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -956,6 +957,85 @@ class RevisionThreeTests(TriageCase):
         self.assertTrue(report["delivered"])
         commit(self.repo, f'Revert "Fix widget"\n\nThis reverts commit {fix}.')
         self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+
+class RevisionThreeRoundOneTests(TriageCase):
+    def test_a_gitlab_revert_committed_to_the_default_branch_clears_the_change(self):
+        commit(self.repo, "Merge branch 'fix' into 'main'\n\nCloses #5\n\nSee merge request org/repo!2")
+        commit(self.repo, "Revert \"Merge branch 'fix' into 'main'\"\n\nThis reverts merge request !2")
+        report = triage.report_issue(self.project("gitlab"), 5, FakeForge([issue(5, "Widget")], [change(2, "Fix", "Closes #5")]))
+        self.assertFalse(report["delivered"])
+
+    def test_a_squashed_github_revert_pull_request_clears_the_change(self):
+        commit(self.repo, "Fix widget (#9)\n\nCloses #5")
+        commit(self.repo, 'Revert "Fix widget" (#12)\n\nReverts org/repo#9')
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")],
+                                                                         [change(9, "Fix widget", "Closes #5")]))
+        self.assertTrue(report["linked_changes"][0]["reverted"])
+        self.assertFalse(report["delivered"])
+
+    def test_a_revert_text_that_is_not_the_message_opening_clears_nothing(self):
+        commit(self.repo, "Fix widget (#9)\n\nCloses #5")
+        commit(self.repo, "Docs (#13)\n\nTo undo a pull request, write:\n\nReverts org/repo#9")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")],
+                                                                         [change(9, "Fix widget", "Closes #5")]))
+        self.assertTrue(report["delivered"])
+
+    def test_a_squashed_revert_with_several_commits_and_a_trailer_is_a_revert(self):
+        fix = commit(self.repo, "Fix widget\n\nCloses #5")
+        commit(self.repo, f'Revert "Fix widget" (#12)\n\n* Revert "Fix widget"\n\nThis reverts commit {fix}.\n\n* Tidy')
+        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+        other = commit(self.repo, "Fix gadget\n\nCloses #6")
+        commit(self.repo, f'Revert "Fix gadget"\n\nThis reverts commit {other}\nSigned-off-by: someone')
+        self.assertFalse(triage.report_issue(self.project("github"), 6, FakeForge([issue(6, "Gadget")]))["delivered"])
+
+    def test_a_git_that_exits_after_closing_its_output_is_not_killed(self):
+        script = Path(self.repo).parent / "slowgit.py"
+        script.write_text("import os, sys, time\nsys.stdout.write('ok')\nsys.stdout.flush()\nos.close(1)\ntime.sleep(0.3)\n")
+        g = triage.Git(self.repo)
+        real = subprocess.Popen
+
+        def popen(command, *rest, **options):
+            return real([sys.executable, str(script)], *rest, **options)
+
+        with patch("subprocess.Popen", side_effect=popen):
+            self.assertEqual(g.stream("log"), (b"ok", False))
+
+
+class RevisionThreeCaptureTests(TriageCase):
+    def test_a_detached_head_off_the_default_branch_does_not_borrow_its_name(self):
+        git(self.repo, "update-ref", "refs/remotes/origin/main", "HEAD")
+        git(self.repo, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        git(self.repo, "checkout", "-q", "-b", "feature")
+        commit(self.repo, "Feature work\n\nFixes #5")
+        git(self.repo, "checkout", "-q", "--detach")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertIsNone(report["branch"])
+        self.assertFalse(report["delivered"])
+
+    def test_a_slow_path_scan_leaves_history_unknown(self):
+        real = triage.Git.stream
+
+        def stream(self, *args):
+            if "--name-only" in args:
+                raise triage.CallTimeout("git log timed out")
+            return real(self, *args)
+
+        commit(self.repo, "Drop", **{"src/old.py": None})
+        with patch.object(triage.Git, "stream", stream):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/old.py`")]))
+        self.assertIsNone(report["paths"][0]["in_history"])
+        self.assertIn("the history of some missing paths is beyond the scanned commits", report["incomplete"])
+
+    def test_a_failed_gitlab_target_read_says_so(self):
+        class Failing(FakeForge):
+            def issues(self, numbers):
+                raise triage.CallTimeout("the forge read issues timed out")
+        with self.assertRaisesRegex(triage.TriageError, "could not be read"):
+            triage.report_issue(self.project("gitlab"), 5, Failing([issue(5, "Widget")]))
+
+    def test_the_help_promises_no_stale_verdict(self):
+        self.assertNotIn("or stale", triage.__doc__.splitlines()[0])
 
 
 class SweepLimitTests(TriageCase):

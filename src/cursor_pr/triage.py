@@ -1,4 +1,4 @@
-"""Report whether issues look delivered or stale, from forge reads and local Git only.
+"""Report whether issues look delivered, with the evidence on staleness, from forge reads and local Git only.
 
 review-triage is advisory and read only: it makes no model call and no forge write, and never labels, closes or
 assigns anything. Every forge read goes through the pr-agent-forge helper's read operations.
@@ -182,13 +182,18 @@ class Git:
                         del output[MAX_LOG_BYTES:]
                         capped = True
                         break
+                if not capped:
+                    # Git may close its output a moment before it exits: wait for it rather than kill it.
+                    proc.wait(timeout=max(0, ends - time.monotonic()))
+            except subprocess.TimeoutExpired:
+                raise CallTimeout(f"git {args[0]} timed out") from None
             finally:
                 if capped or proc.poll() is None:
                     proc.kill()
                 proc.wait()
             if not capped and proc.returncode:
                 raise TriageError(f"git {args[0]} exited {proc.returncode}")
-        return bytes(output), capped
+        return output, capped
 
     def check(self, key, lookup):
         """One budgeted lookup, cached for the run. None when the run's budget of Git checks is spent, or when the
@@ -214,36 +219,48 @@ class Git:
         if code:
             code, name = self.run("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
             name = name.strip().removeprefix(b"refs/remotes/origin/")
+            # Detached: the name holds only if origin/HEAD contains this commit, not for a feature or bisect commit.
+            if code == 0 and self.run("merge-base", "--is-ancestor", self.head, "refs/remotes/origin/HEAD",
+                                      ok=(0, 1, 128))[0]:
+                code = 1
         self.branch = clean(name.decode("utf-8", "replace").strip(), 200) if code == 0 else None
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
         output, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%s%x1f%b",
                                               self.head)
-        entries = output.decode("utf-8", "replace").split("\0")
+        # Parsed record by record from the bytes, each field decoded on its own after the cut, so memory stays near
+        # the bytes read.
+        entries = output.split(b"\0")
         del output
         if self.log_capped:
             entries.pop()  # The record the limit cut through.
         self.commits = []
         for entry in entries:
-            parts = entry.strip("\n").split("\x1f", 2)
+            parts = entry.strip(b"\n").split(b"\x1f", 2)
             if len(parts) == 3:
                 body = parts[2]
                 if len(body) > COMMIT_BODY:
-                    body = body[:COMMIT_BODY - COMMIT_TAIL] + "\n" + body[-COMMIT_TAIL:]
-                self.commits.append((parts[0], parts[1], body))
+                    body = body[:COMMIT_BODY - COMMIT_TAIL] + b"\n" + body[-COMMIT_TAIL:]
+                self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], parts[1], body)))
+        del entries
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
         # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
         # A merge lists only what its result changed against every parent: the paths a conflict resolution added or
         # removed. Its branches' own changes come from their commits, which the walk visits anyway.
-        listed, self.history_capped = self.stream("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames",
-                                                  "--diff-merges=dense-combined", "--name-only", "--format=", self.head)
-        names = listed.decode("utf-8", "replace").split("\0")
+        try:
+            listed, self.history_capped = self.stream("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames",
+                                                      "--diff-merges=dense-combined", "--name-only", "--format=",
+                                                      self.head)
+        except CallTimeout:
+            # The path scan only feeds evidence: past its limit, path history is unknown, and the run goes on.
+            listed, self.history_capped = b"", True
+        names = listed.split(b"\0")
         del listed
         if self.history_capped:
             names.pop()
         self.touched, self.touched_dirs = set(), set()
         for name in names:
-            name = name.strip("\n")
+            name = name.strip(b"\n").decode("utf-8", "replace")
             if not name or name in self.touched:
                 continue
             if len(self.touched) + len(self.touched_dirs) >= MAX_TOUCHED:
@@ -261,8 +278,9 @@ class Git:
         # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
         for sha, subject, body in self.commits:
             # Only git's own revert form: a 'Revert "..."' subject whose body opens with "This reverts commit <sha>".
-            if subject.startswith('Revert "') and (
-                    undone := re.match(r"This reverts commit ([0-9a-f]{40})(?:[.,]|$)", body.lstrip("\n"))):
+            # A squashed revert of several commits opens with a '* Revert "..."' bullet instead; a trailer may follow.
+            if subject.startswith('Revert "') and (undone := re.match(
+                    r'(?:\* Revert "[^\n]*"\n+)?This reverts commit ([0-9a-f]{40})(?![0-9a-f])', body.lstrip("\n"))):
                 self.reverted.add(undone.group(1))
             if project.provider == "github":
                 if found := re.match(r"Merge pull request #([0-9]+) from ", subject):
@@ -484,6 +502,10 @@ class Context:
         self.change_links, self.commit_links = {}, {}
         reverts = (rf"(?im)^Reverts[ \t]+(?:{re.escape(project.slug)})?#([0-9]+)" if project.provider == "github"
                    else r"(?i)\breverts?[ \t]+merge[ \t]+request[ \t]+!([0-9]+)")
+        # The same revert of a change, made as a commit (GitLab's Revert button, or a squashed revert pull request):
+        # only a 'Revert "..."' subject whose message opens with it.
+        opening = (rf"(?i)Reverts[ \t]+(?:{re.escape(project.slug)})?#([0-9]+)" if project.provider == "github"
+                   else r"(?i)This reverts merge request !([0-9]+)")
         self.reverted_changes = set()
         for index, change in enumerate(self.changes.values()):
             if index % 500 == 0:
@@ -497,6 +519,9 @@ class Context:
                     continue  # A revert quotes the title it undoes: its keywords deliver nothing.
                 for number, how in links(project, f"{change.get('title', '')}\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
+        for _, subject, body in self.git.commits:
+            if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
+                self.reverted_changes.add(int(undone.group(1)))
         self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
         self.git.revert_merges()
         if self.git.revert_capped:
@@ -746,6 +771,9 @@ def report_issue(project, number, forge, deadline=None):
     target = ctx.known.get(number)
     if target is None and project.provider == "github":
         target = ctx.issues.get(number)  # GitHub has no confidential issues: a failed read falls back to the listing
+    if target is None and ctx.read_failed:
+        # A confidential issue reads successfully, so saying the read failed tells nothing about one.
+        raise TriageError(f"#{number} could not be read: the forge read failed or timed out")
     # One answer for a confidential issue, a pull request and a number that is not an issue, so none is told apart.
     if (target is None or (project.provider == "gitlab" and target.get("confidential"))
             or (project.provider == "github" and number in ctx.changes)):
