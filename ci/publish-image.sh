@@ -2,7 +2,8 @@
 set -eu
 : "${IMAGE_REPOSITORY:?}" "${SOURCE_URL:?}" "${COMMIT_SHA:?}" "${REF_KIND:?}" "${REF_NAME:?}"
 # The Laya service image (laya-service/) reuses this script with BUILD_CONTEXT=laya-service,
-# RUN_SUITE=0 (its Go tests run inside its own Dockerfile) and SMOKE_TEST=ci/smoke-laya.sh.
+# RUN_SUITE=0 (its Go tests run inside its own Dockerfile) and SMOKE_TEST=ci/smoke-laya.sh; the
+# code-intel image (code-intel/) the same way, with SMOKE_TEST=ci/smoke-code-intel.sh.
 build_context=${BUILD_CONTEXT:-.}
 run_suite=${RUN_SUITE:-1}
 # PLATFORMS: the platforms to publish, comma- or space-separated. The GitHub workflows pass the
@@ -43,9 +44,12 @@ case "$build_platforms" in
         fi ;;
 esac
 
-case "$REF_KIND:$REF_NAME" in
-    branch:main) aliases="main latest" ;;
-    tag:*)
+# CHECK_ONLY=1 (a pull request): build, run the suite and the smoke test, push nothing.
+check_only=${CHECK_ONLY:-0}
+case "$check_only:$REF_KIND:$REF_NAME" in
+    1:*) aliases= ;;
+    0:branch:main) aliases="main latest" ;;
+    0:tag:*)
         alias=$REF_NAME
         # Git permits characters and lengths outside the registry tag grammar.
         # Keep main, latest and the SHA tag namespace owned by the branch/commit paths.
@@ -63,7 +67,9 @@ built_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
 # on a shared Docker daemon a main build and a tag build of one commit can run side by side,
 # and a shared local name would let one push the other's image.
 image="$IMAGE_REPOSITORY:sha-$COMMIT_SHA"
-if [ "$REF_KIND" = tag ]; then
+if [ "$check_only" = 1 ]; then
+    image="$IMAGE_REPOSITORY:check-$COMMIT_SHA"
+elif [ "$REF_KIND" = tag ]; then
     image="$IMAGE_REPOSITORY:$aliases"
 fi
 docker build --platform "$build_platforms" \
@@ -80,7 +86,7 @@ if [ "$run_suite" = 1 ]; then
     test_archive=$(mktemp)
     trap 'rm -f "$test_archive"' EXIT
     tar --exclude='__pycache__' -cf "$test_archive" tests bench k8s ci/capture-prompt.py ci/trusted.py \
-        ci/smoke-laya.py ci/smoke-laya.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
+        ci/smoke-laya.py ci/smoke-laya.sh ci/smoke-code-intel.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
         Dockerfile laya-service/Dockerfile code-intel/Dockerfile code-intel/indexers/package.json code-intel/compare.py \
         compose.yaml compose.shepherd.yaml compose.trusted.yaml \
         laya-service/cmd/laya-calibrate/questions.json .gitignore .dockerignore .env.example AGENTS.md README.md
@@ -103,6 +109,10 @@ for platform in $platforms; do
         SMOKE_PLATFORM=$platform SMOKE_PULL=never "$SMOKE_TEST" "$image"
     fi
 done
+if [ "$check_only" = 1 ]; then
+    echo "Checked $image; nothing pushed"
+    exit 0
+fi
 # shellcheck disable=SC2086  # aliases are space-separated registry tags
 for alias in $aliases; do
     docker tag "$image" "$IMAGE_REPOSITORY:$alias"

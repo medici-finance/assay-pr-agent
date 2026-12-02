@@ -200,14 +200,29 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
 `k8s/code-intel/` deploys the [code-intel prototype](../code-intel/README.md) (issue #235): SCIP
 definition, references and enclosing queries for one commit of a configured repository. It is a
-spike for evaluation. It is not listed in `k8s/kustomization.yaml`, its image is not published,
-and the reviewer does not call it. Build the image, pin it by digest on both `image:` lines of
-`deployment.yaml`, set the API server address in `network.yaml`, then:
+spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the reviewer does not call it. Pin
+an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
+digest on both `image:` lines of `deployment.yaml`, set the API server address in `network.yaml`, then:
 
 ```sh
 kubectl apply -k k8s/code-intel
 kubectl -n pr-agent rollout status deploy/code-intel
 ```
+
+- **Pulling the image.** GHCR creates a new package as private, so the
+  `assay-pr-agent-code-intel` package is private until its owner changes its visibility
+  (the package's settings on GitHub). For a private package, as for the reviewer image,
+  create a pull secret in the namespace with a token that has `read:packages`, and
+  uncomment `imagePullSecrets` in `deployment.yaml`:
+
+  ```sh
+  kubectl -n pr-agent create secret docker-registry ghcr-pull --docker-server=ghcr.io \
+    --docker-username=<github-user> --docker-password="$GHCR_READ_TOKEN"
+  ```
+
+  If `ghcr-pull` already exists for the reviewer image, reuse it: its token reads both
+  packages when its account can. The Deployment pulls with that secret; the `code-intel`
+  ServiceAccount needs none.
 
 - **Identity.** The pod runs as its own `code-intel` ServiceAccount, bound to
   `system:auth-delegator` only. Its token is a projected volume mounted into the `api`
