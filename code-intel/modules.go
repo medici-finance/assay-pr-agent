@@ -575,11 +575,11 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 	// Searched, and the symbol not defined there: not left out, so not listed.
 	unsearched = slices.DeleteFunc(unsearched, func(id string) bool { return slices.Contains(searched, id) })
 	rest = slices.DeleteFunc(rest, func(id string) bool { return slices.Contains(searched, id) })
-	if (home.known(key) || knower != nil && !inRepository(st, sym)) && len(rest) == 0 {
-		// The module that answers knows the symbol, and every module that could define it was
-		// searched. A module that names a symbol of the head's own modules and only uses it
-		// does not make it so: another module not searched (taken to require anything) may
-		// define it.
+	if (home.known(key) || knower != nil) && !inRepository(st, sym) && len(rest) == 0 {
+		// The module that answers knows the dependency's symbol, which no module of the head
+		// defines, and every module that could was searched. For a symbol of the head's own
+		// modules a module that only uses it (the home module included) does not make it so:
+		// another module not searched (taken to require anything) may define it.
 		unsearched = nil
 	}
 	for _, id := range rest {

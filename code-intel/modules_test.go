@@ -1488,27 +1488,42 @@ func TestADefinitionByNameDoesNotListANamingModuleItSearched(t *testing.T) {
 }
 
 func TestADefinitionByNameAnsweredByAModuleThatOnlyUsesAHeadSymbolListsThoseNotSearched(t *testing.T) {
-	api, store := testAPI(t, Allowed)
-	api.cfg.MaxLoadBytes = 0
-	groups := modularHead(t, api, store)
-	// X is of example.com/z, a module of the head that no module has as its path. a, first, is
-	// taken to require anything and does not know X; b requires z and calls X; c, taken to
-	// require anything too, is not searched, and may define X: it is listed.
-	x := "scip-go gomod example.com/z " + sha1 + " `example.com/z`/X()."
-	dir := store.HeadDir(repoName, sha1)
-	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: x, typed: true}}})
-	os.WriteFile(filepath.Join(dir, "go-b.scip"), ib, 0o640)
-	addModuleC(t, store, "example.com/c", "*")
-	st, _ := store.Status(repoName, sha1)
-	st.Indexers[1].Requires = []string{"*"}
-	st.Indexers[2].Requires, st.Indexers[2].Bytes = []string{"example.com/z"}, int64(len(ib))
-	st.Indexers[3].RequiresAny = boolPtr(false)
-	store.WriteStatus(st)
-	out := query(t, api, "definition", `"symbol":"`+x+`"`)
-	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:c"]` {
-		t.Fatalf("%v", out)
-	}
-	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
-		t.Fatalf("loads %v", got)
+	for _, user := range []string{"home", "naming"} {
+		t.Run(user, func(t *testing.T) {
+			api, store := testAPI(t, Allowed)
+			api.cfg.MaxLoadBytes = 0
+			groups := modularHead(t, api, store)
+			// X is of example.com/z, a module of the head that no module has as its path. a,
+			// first, is taken to require anything; b requires z. a or b calls X, and the other
+			// does not know it; c, taken to require anything too, is not searched, and may
+			// define X: it is listed.
+			x := "scip-go gomod example.com/z " + sha1 + " `example.com/z`/X()."
+			dir := store.HeadDir(repoName, sha1)
+			use := []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: x, typed: true}}
+			st, _ := store.Status(repoName, sha1)
+			if user == "home" {
+				ia := encodeIndex("file:///src/a", fixtureDoc{"f.go", use})
+				os.WriteFile(filepath.Join(dir, "go-a.scip"), ia, 0o640)
+				st.Indexers[1].Bytes = int64(len(ia))
+			} else {
+				ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", use})
+				os.WriteFile(filepath.Join(dir, "go-b.scip"), ib, 0o640)
+				st.Indexers[2].Bytes = int64(len(ib))
+			}
+			st.Indexers[1].Requires = []string{"*"}
+			st.Indexers[2].Requires = []string{"example.com/z"}
+			store.WriteStatus(st)
+			addModuleC(t, store, "example.com/c", "*")
+			st, _ = store.Status(repoName, sha1)
+			st.Indexers[3].RequiresAny = boolPtr(false)
+			store.WriteStatus(st)
+			out := query(t, api, "definition", `"symbol":"`+x+`"`)
+			if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:c"]` {
+				t.Fatalf("%v", out)
+			}
+			if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+				t.Fatalf("loads %v", got)
+			}
+		})
 	}
 }
