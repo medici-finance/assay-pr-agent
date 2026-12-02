@@ -368,12 +368,12 @@ def item(entries, address, expect_head=None, expect_digest=None):
     head = node.get("headRefOid") if node.get("__typename") == "PullRequest" else None
     text = digest(node.get("title"), node.get("body"))
     if expect_head is not None and expect_head != head:
-        return False, (f"{address}: the head is {head}, not {expect_head}, which you expected. Only if this check "
-                       "follows your own push, GitHub may not show it yet: retry at most three times. Otherwise "
-                       "someone else moved it: stop, and do not adopt the new head")
+        seen = f"the head is {head}, not" if head is not None else "it has no head, so not"
+        return False, (f"{address}: {seen} {expect_head}, which you expected; read the item again, or, right "
+                       "after your own push, follow AGENTS.md step 4")
     if expect_digest is not None and expect_digest != text:
-        return False, (f"{address}: the title or body is not what you expected; someone else changed it: "
-                       "stop, and do not adopt the new text")
+        return False, (f"{address}: the title or body is not what you expected; read the item again, or, right "
+                       "after your own push, follow AGENTS.md step 4")
     base = f"; base {node.get('baseRefName')}" if head is not None else ""
     # Whether the author is on the list, not merely admitted: an admission grants automation, never a
     # merge, so a loop merges only an item whose author is trusted (AGENTS.md).
