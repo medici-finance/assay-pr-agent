@@ -78,8 +78,9 @@ SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) an
 30 s. An unreachable API server refuses the request (503); outages are not cached. A TokenReview
 that refuses with an error (an expired or wrong-audience token, or a failing authentication
 backend) answers 401 and is not cached either. Concurrent requests that miss the cache for the same key share one
-review, and a request whose own deadline passes while it waits answers 503 without cancelling
-that review. The cache keeps up to 1024 allows and, apart from them, up to 128 refusals, so
+review, limited to the same 3 s a request waits. A request whose own deadline passes while it
+waits answers 503 without cancelling that review for the others; a review nobody waits for any
+more is cancelled. The cache keeps up to 1024 allows and, apart from them, up to 128 refusals, so
 bad tokens neither flush the allows nor go unanswered from the cache.
 
 ## The sandbox

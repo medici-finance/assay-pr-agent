@@ -32,7 +32,8 @@ type stubKube struct {
 	// entered receives one value per review that reaches it.
 	gate      chan struct{}
 	entered   chan struct{}
-	cancelled int // reviews whose context ended while held
+	cancelled int  // reviews whose context ended while held
+	panics    bool // a review panics
 }
 
 // stubMu guards every stubKube's fields: requests in the concurrency tests share one stub.
@@ -41,8 +42,11 @@ var stubMu sync.Mutex
 func (s *stubKube) Post(ctx context.Context, path string, in, out any) error {
 	stubMu.Lock()
 	s.calls = append(s.calls, path)
-	gate, entered := s.gate, s.entered
+	gate, entered, panics := s.gate, s.entered, s.panics
 	stubMu.Unlock()
+	if panics {
+		panic("stub review")
+	}
 	if gate != nil && strings.HasSuffix(path, "/tokenreviews") {
 		if entered != nil {
 			entered <- struct{}{}
@@ -344,7 +348,14 @@ func TestAWaiterWhoseContextEndsReturnsWithoutCancellingTheReview(t *testing.T) 
 		done <- d
 	}()
 	<-k.entered
-	// A second request for the key with a short deadline waits on the same review.
+	// Another request waits on the same review with no deadline of its own.
+	patient := make(chan Decision, 1)
+	go func() {
+		d, _ := a.Authorize(context.Background(), "tok", "get", "r")
+		patient <- d
+	}()
+	waitFor(t, func() bool { return waiters(a) == 2 })
+	// A third with a short deadline returns when it passes.
 	short, cancelShort := context.WithTimeout(context.Background(), 20*time.Millisecond)
 	defer cancelShort()
 	start := time.Now()
@@ -361,13 +372,11 @@ func TestAWaiterWhoseContextEndsReturnsWithoutCancellingTheReview(t *testing.T) 
 	case <-time.After(time.Second):
 		t.Fatal("a cancelled request waited for the review")
 	}
-	// The review itself goes on, and its answer is cached for the next request.
+	// The review goes on for the one still waiting, and its answer is cached.
 	close(k.gate)
-	deadline := time.Now().Add(2 * time.Second)
-	for k.count() < 2 && time.Now().Before(deadline) {
-		time.Sleep(5 * time.Millisecond)
+	if d := <-patient; d != Allowed {
+		t.Fatal(d)
 	}
-	time.Sleep(20 * time.Millisecond)
 	calls := k.count()
 	stubMu.Lock()
 	cancelled := k.cancelled
@@ -375,6 +384,73 @@ func TestAWaiterWhoseContextEndsReturnsWithoutCancellingTheReview(t *testing.T) 
 	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed || k.count() != calls || cancelled != 0 {
 		t.Fatalf("%v; calls %d (was %d), cancelled reviews %d", d, k.count(), calls, cancelled)
 	}
+}
+
+func TestAReviewNobodyWaitsForIsCancelled(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true,
+		gate: make(chan struct{}), entered: make(chan struct{}, 16)}
+	a := newAuth(k)
+	ctx, cancel := context.WithCancel(context.Background())
+	go a.Authorize(ctx, "tok", "get", "r")
+	<-k.entered
+	cancel()
+	waitFor(t, func() bool {
+		stubMu.Lock()
+		defer stubMu.Unlock()
+		return k.cancelled == 1
+	})
+	// A request after that starts a review of its own rather than joining the cancelled one.
+	close(k.gate)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatal(d)
+	}
+}
+
+func TestARequestWhoseContextHasEndedStartsNoReview(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if d, _ := a.Authorize(ctx, "tok", "get", "r"); d != Unavailable {
+		t.Fatal(d)
+	}
+	time.Sleep(20 * time.Millisecond)
+	if n := k.count(); n != 0 {
+		t.Fatalf("%d review calls for a request already gone", n)
+	}
+}
+
+func TestAPanickingReviewReleasesItsWaiters(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true, panics: true}
+	a := newAuth(k)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Unavailable {
+		t.Fatal(d)
+	}
+	stubMu.Lock()
+	k.panics = false
+	stubMu.Unlock()
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatal(d)
+	}
+}
+
+func waitFor(t *testing.T, ok func() bool) {
+	t.Helper()
+	for deadline := time.Now().Add(2 * time.Second); !ok(); time.Sleep(2 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("timed out")
+		}
+	}
+}
+
+func waiters(a *KubeAuthorizer) int {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n := 0
+	for _, c := range a.inflight {
+		n += c.waiters
+	}
+	return n
 }
 
 func TestRefusalsAreCachedWhenLiveAllowsFillTheirShare(t *testing.T) {
