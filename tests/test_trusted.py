@@ -428,6 +428,29 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
 
+    def test_agents_check_what_they_publish_before_posting_it(self):
+        # The repository is public: every post by an agent or loop is checked, as the final text, first.
+        section = self.section("AGENTS.md", "## Before you publish")
+        self.assertIn("This rule binds every agent and every agent loop that posts to it", section)
+        for kind in ("an issue", "commit messages", "a comment", "a review", "a release note"):
+            self.assertIn(kind, section)
+        self.assertIn("**Re-read all of it just before posting,**", section)
+        self.assertIn("post that file as it is", section)
+        for removed in ("personal data:", "internal configuration:", "self-hosted runner names and labels",
+                        "cluster, namespace and pod names", "internal hostnames and URLs", "variable values",
+                        "secret names other than those this repository already documents", "token scopes",
+                        "internal team or vendor details", "private repository names", "internal ticket links",
+                        "credentials, or anything that looks like one", "raw logs"):
+            self.assertIn(removed, section)
+        self.assertIn("**When in doubt, leave it out,**", section)
+        self.assertIn("stop and ask the owner. Do not post a guess.", section)
+        self.assertIn("(CONTRIBUTING.md#before-you-publish)", section)
+        # Bound into the loop rules and the list of things never to do, not only stated once.
+        self.assertIn("runs the check in [Before you publish](#before-you-publish) on the final text",
+                      self.section("AGENTS.md", "## Trusted submitters"))
+        self.assertIn("Post anything to this repository without the check in [Before you publish]",
+                      self.section("AGENTS.md", "## Do not"))
+
     def test_the_setup_fetches_main_even_where_the_clone_refspec_leaves_it_out(self):
         # A clone whose fetch refspec omits main keeps a stale origin/main after a plain `git fetch origin`.
         # AGENTS.md's own setup block, run there, must build the copy from the current tip, through a ref of
