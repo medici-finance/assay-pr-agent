@@ -6,9 +6,11 @@ import hashlib
 import json
 from pathlib import Path
 
+from secprbench.config import BackendSpec
+from secprbench.harnesses.contract import HarnessSpec
 from secprbench.report.runs import read_run
 from ledger import summarize
-from rig import PILOT_SHA
+from rig import BACKEND, PILOT_SHA, PROFILES, harness_spec
 
 TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 
@@ -37,6 +39,25 @@ def validate_judge(verdict, matched, reports):
         raise ValueError("missing completed Sol judge receipt")
     if not reports and (matched or verdict.get("verification_method") != "empty-output"):
         raise ValueError("invalid empty judgment")
+
+
+def bind_configuration(meta, check):
+    """Require the run to use the frozen harness and backend, and the sandbox check to match the run.
+
+    SecPRBench's check report names the backend and harness and records the image ID, but not their
+    full specifications, so the check is bound by those three and the run by its full specifications."""
+    command = meta["harness_spec"].get("command") or []
+    profile = command[command.index("--profile") + 1] if "--profile" in command[:-1] else None
+    if profile not in PROFILES:
+        raise ValueError("run uses an unknown harness profile")
+    harness = dict(vars(HarnessSpec(**harness_spec(profile))), image=meta["harness_image_id"])
+    backend = BackendSpec.model_validate(BACKEND).model_dump()
+    if (meta["harness_spec"] != harness or meta["backend_spec"] != backend
+            or meta["harness"] != harness["name"] or meta["backend"] != backend["name"]
+            or meta["model"] != backend["model"] or check.get("harness") != meta["harness"]
+            or check.get("backend") != meta["backend"]
+            or check["execution"]["image_id"] != meta["harness_image_id"]):
+        raise ValueError("run or sandbox check does not use the frozen harness and backend configuration")
 
 
 def assignment_usage(receipts, key):
@@ -77,6 +98,7 @@ def main():
     summary = summarize(run)
     official = read_run(run)
     judge = read(run / "judge_summary.json")
+    bind_configuration(meta, check)
     if not (check["passed"] and check["execution"]["image_id"] == meta["harness_image_id"]
             and meta["roster_sha256"] == PILOT_SHA and meta["model"] == "gpt-6.2-sol"
             and summary["assigned"] == len(meta["tasks"]) == 28 and summary["pending"] == 0

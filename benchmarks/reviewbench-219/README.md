@@ -21,7 +21,7 @@ python3 "$run/judge.py" "$run"
 python3 "$run/status.py"
 ```
 
-For a two-tier smoke, pass `0` to `run.py` and `--first` to judge.py. Run `status.py` to see the paired denominator. Successful cases and matching judgments are checkpointed. Within a PR the historical matcher retains earlier batches in the conversation, so its input can grow with the number of comparisons. The judge runs sequentially and records each returned turn’s usage under `judge-attempts/` before validating the mapping. Use a new run directory for an independent replicate. Differences in model outputs and CLI versions can change live results.
+For a two-tier smoke, pass `0` to `run.py` and `--first` to judge.py. Run `status.py` to see the paired denominator. Successful cases and matching judgments are checkpointed. Within a PR the historical matcher retains earlier batches in the conversation, so its input can grow with the number of comparisons. The judge runs sequentially and records each returned turn’s usage under `judge-attempts/` before validating the mapping. `judge.py` runs the matcher and its judge calls in one process group and stops the whole group when the matcher exits or is stopped, so no judge call outlives it. A call stopped that way returns no usage report, so its usage is not recorded. Use a new run directory for an independent replicate. Differences in model outputs and CLI versions can change live results.
 
 ## Recorded results
 

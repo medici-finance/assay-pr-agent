@@ -13,7 +13,7 @@ import uuid
 from secprbench.judge.runner import SYSTEM_PROMPT, judge_run
 from secprbench.harnesses.codex.__main__ import startup_options
 
-from rig import PILOT_SHA
+from rig import PILOT_SHA, bind_manifest
 
 MODEL = "gpt-6.2-sol"
 
@@ -30,6 +30,10 @@ def main(login_dir):
     if (hashlib.sha256(roster).hexdigest() != PILOT_SHA or manifest["roster_sha256"] != PILOT_SHA
             or manifest["model"] != MODEL or len(manifest["assignments"]) != 28):
         parser.error("expected the paired 14-case development pilot and matching roster hash")
+    try:
+        bind_manifest(manifest, json.loads(roster))
+    except ValueError as exc:
+        parser.error(str(exc))
     receipts = run / "sol-judge-usage"
     receipts.mkdir(exist_ok=True)
     env = {k: os.environ[k] for k in ("HOME", "CODEX_HOME", "PATH", "LANG", "LC_ALL", "TMPDIR",
