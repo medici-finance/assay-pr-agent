@@ -1980,10 +1980,23 @@ class RevisionTwoTests(TriageCase):
 
 
 class FollowUpsFrom287Tests(TriageCase):
-    def release_squash(self, subject="Widget fix (#9)", **files):
+    MERGED = "2026-11-03T00:00:00Z"  # change()'s default merge time
+
+    def dated_commit(self, message, when, **files):
+        """A commit whose committer time is when, as the forge's squash commit has the merge time."""
+        for name, text in files.items():
+            path = self.repo / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(text)
+            git(self.repo, "add", name)
+        subprocess.run(["git", "-C", str(self.repo), "commit", "-q", "--allow-empty", "-m", message], check=True,
+                       capture_output=True, env={**os.environ, **GIT_ENV, "GIT_COMMITTER_DATE": when})
+        return git(self.repo, "rev-parse", "HEAD")
+
+    def release_squash(self, subject="Widget fix (#9)", when=MERGED, **files):
         """A squash commit on a release branch that local Git has as origin/release; main is checked out again."""
         git(self.repo, "checkout", "-q", "-b", "release")
-        squash = commit(self.repo, subject, **(files or {"src/widget.py": "fixed\n"}))
+        squash = self.dated_commit(subject, when, **(files or {"src/widget.py": "fixed\n"}))
         git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
         git(self.repo, "checkout", "-q", "main")
         return squash
@@ -2030,9 +2043,24 @@ class FollowUpsFrom287Tests(TriageCase):
     def test_a_base_branch_name_that_is_no_plain_branch_reads_no_git(self):
         self.release_squash()
         commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
-        for base in ("release..main", "-release", "release@{1}", "rel ease"):
-            with self.subTest(base=base):
+        seen = []
+        real_run, real_stream = triage.Git.run, triage.Git.stream
+
+        def run(git_self, *args, **options):
+            seen.append(args)
+            return real_run(git_self, *args, **options)
+
+        def stream(git_self, *args, **options):
+            seen.append(args)
+            return real_stream(git_self, *args, **options)
+
+        for base in ("release..main", "-release", "release@{1}", "rel ease", "release^", "release~1", "a:b", "x.lock"):
+            with self.subTest(base=base), patch.object(triage.Git, "run", run), \
+                    patch.object(triage.Git, "stream", stream):
+                seen.clear()
                 self.assertIsNone(self.widget_report(base)["linked_changes"][0]["merge_commit"])
+                self.assertFalse([args for args in seen if any(base in str(arg) for arg in args)])
+        self.assertTrue(triage.branch_name("release+hotfix/über"))
 
     def test_an_unknown_default_branch_still_ties_a_squash_on_the_changes_base(self):
         squash = commit(self.repo, "Widget fix (#9)", **{"src/widget.py": "fixed\n"})
@@ -2070,6 +2098,40 @@ class FollowUpsFrom287Tests(TriageCase):
         commit(moved, "Fix\n\nCloses #5")
         self.repo = moved / ".git"
         self.assertTrue(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+
+    def test_a_citing_release_commit_picked_to_main_is_not_the_squash(self):
+        # The release branch holds the squash, then a later changelog commit that cites #9; only that one is picked.
+        self.release_squash()
+        git(self.repo, "checkout", "-q", "release")
+        notes = self.dated_commit("Changelog for widget (#9)", "2026-11-04T00:00:00Z", **{"NOTES.md": "widget\n"})
+        git(self.repo, "update-ref", "refs/remotes/origin/release", "HEAD")
+        git(self.repo, "checkout", "-q", "main")
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "cherry-pick", notes)
+        report = self.widget_report()
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertFalse(report["delivered"])
+
+    def test_a_path_named_like_the_base_ref_does_not_stop_the_lookup(self):
+        squash = self.release_squash()
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "cherry-pick", squash)
+        pick = git(self.repo, "rev-parse", "HEAD")
+        (self.repo / "refs/remotes/origin").mkdir(parents=True)
+        (self.repo / "refs/remotes/origin/release").write_text("x\n")
+        (self.repo / pick).write_text("x\n")
+        self.assertEqual(self.widget_report()["linked_changes"][0]["merge_commit"], pick)
+
+    def test_an_unchecked_base_branch_tie_is_reported(self):
+        squash = self.release_squash()
+        commit(self.repo, "Other work", **{"src/other.py": "x\n"})
+        git(self.repo, "cherry-pick", squash)
+        with patch.object(triage, "MAX_GIT_CHECKS", 0):
+            report = self.widget_report()
+        self.assertIsNone(report["linked_changes"][0]["merge_commit"])
+        self.assertIn("a change merged into another branch was not checked against that branch's history: "
+                      "its merge commit may be missing", report["incomplete"])
 
 
 if __name__ == "__main__":

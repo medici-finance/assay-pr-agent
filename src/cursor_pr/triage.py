@@ -4,6 +4,7 @@ review-triage is advisory and read only: it makes no model call and no forge wri
 assigns anything. Every forge read goes through the pr-agent-forge helper's read operations.
 """
 import argparse
+import datetime
 import difflib
 import json
 import os
@@ -48,9 +49,11 @@ MAX_LOG_BYTES = 32 << 20
 RAW_LOG_FACTOR = 4
 # One commit message as written, padding included: a longer one stops the commit scan, however Git's output arrives.
 MAX_RECORD_BYTES = 32 << 20
-# A base branch name as a forge gives it: checked further in Git.base_line before it reaches a ref name.
-BRANCH_NAME = re.compile(r"[A-Za-z0-9._/-]{1,255}")
 BASE_PICKS = 8  # commits on each side compared by patch for one change
+MAX_PATCH_COMPARISONS = 40  # changes compared by patch in one run, within the Git check budget
+# How far a squash commit's committer time may lie from the change's merge time: the forge writes both at the merge.
+SQUASH_WINDOW = 600
+SQUASH_SUFFIX = re.compile(r"\(#([1-9][0-9]{0,8})\)$")
 MAX_REVERTED_MERGES = 20
 MAX_REVERT_FOLLOW = 1000  # commits followed into one reverted merge
 MAX_MENTIONS = 40
@@ -138,6 +141,23 @@ class Forge:
 
     def changes_updated(self):
         return self.call("changes-updated", (), LISTING_SECONDS)
+
+
+def branch_name(name):
+    """Whether a forge's base branch name is one Git accepts (git check-ref-format --branch), so that
+    refs/remotes/origin/<name> names that branch and nothing else: no range, reflog or revision syntax."""
+    return (0 < len(name) <= 255 and not name.startswith(("-", "/", ".")) and not name.endswith(("/", ".", ".lock"))
+            and ".." not in name and "//" not in name and "@{" not in name and "/." not in name and name != "@"
+            and ".lock/" not in name and not any(ch in name for ch in " ~^:?*[\\\x7f")
+            and all(ord(ch) >= 32 for ch in name))
+
+
+def epoch(stamp):
+    """Seconds since the epoch of a forge's ISO 8601 time, or None."""
+    try:
+        return datetime.datetime.fromisoformat(str(stamp).replace("Z", "+00:00")).timestamp() if stamp else None
+    except ValueError:
+        return None
 
 
 def git_env(root):
@@ -355,7 +375,7 @@ class Git:
             return True
 
         _, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%B",
-                                         self.head, record=parse)
+                                         self.head, "--", record=parse)  # "--": no path is taken for HEAD
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
         # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
@@ -364,7 +384,7 @@ class Git:
         try:
             listed, self.history_capped = self.stream("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames",
                                                       "--diff-merges=dense-combined", "--name-only", "--format=",
-                                                      self.head)
+                                                      self.head, "--")
         except DeadlineError:
             raise
         except TriageError:
@@ -429,6 +449,8 @@ class Git:
         self.merges, self.squashed = merged, squashed
         # Each change's one commit, which a revert of the change marks: filled in by tie_squashes.
         self.own = dict(merged)
+        # Changes merged into another branch whose squash could not be checked against that branch.
+        self.unchecked_ties, self.base_lines, self.compared = set(), {}, 0
 
     def tie_squashes(self, changes):
         """Tie each change to exactly one commit: its merge commit, else the oldest commit whose subject repeats its
@@ -452,75 +474,105 @@ class Git:
             if tied is None and self.branch is not None and base == self.branch:
                 tied = self.own[number]
             if tied is None and base:
-                tied = self.from_base_branch(number, base, [self.commits[at][0] for at in found])
+                tied, checked = self.from_base_branch(number, base, row.get("mergedAt"),
+                                                      [self.commits[at][0] for at in found])
                 if tied is not None:
                     self.own[number] = tied
+                if not checked:
+                    self.unchecked_ties.add(number)
             if tied is not None:
                 self.merges[number] = tied
 
     def base_line(self, base):
-        """{sha: subject} of the commits on the first-parent line of base as local Git has it (origin/<base>), within
-        the commit scan bound. None when base is no plain branch name, local Git lacks it, or the scan was cut."""
-        if (not BRANCH_NAME.fullmatch(base) or ".." in base or "//" in base or base.startswith(("-", "/", "."))
-                or base.endswith(("/", ".", ".lock"))):
-            return None
+        """[(sha, committer time, subject)] on the first-parent line of base as local Git has it (origin/<base>),
+        newest first, within the commit scan bound: [] when local Git lacks that branch or base is no branch name
+        Git accepts, None when the scan was cut."""
+        if not branch_name(base):
+            return []
         ref = f"refs/remotes/origin/{base}"
         if self.run("rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}", ok=(0, 1, 128))[0]:
-            return None
-        out, capped = self.stream("log", "--first-parent", f"--max-count={COMMIT_SCAN}", "-z", "--format=%H%x1f%s",
-                                  ref)
+            return []
+        # "--" ends the revisions: no path in the work tree can be taken for one.
+        out, capped = self.stream("log", "--first-parent", f"--max-count={COMMIT_SCAN}", "-z",
+                                  "--format=%H%x1f%ct%x1f%s", ref, "--")
         if capped:
             return None
-        line = {}
+        line = []
         for entry in out.split(b"\0"):
-            sha, _, subject = entry.strip(b"\n").partition(b"\x1f")
-            if sha:
-                line[sha.decode()] = subject.decode("utf-8", "replace")
+            fields = entry.strip(b"\n").split(b"\x1f", 2)
+            if len(fields) == 3 and fields[1].isdigit():
+                line.append((fields[0].decode(), int(fields[1]), fields[2].decode("utf-8", "replace")))
         return line
+
+    def base_squashes(self, base):
+        """{N: [(sha, committer time)]} for the commits ending in "(#N)" on base's first-parent line before it meets
+        the default branch's first-parent line, newest first; {} when there is no such evidence. None when it could not
+        be checked: the run's Git budget or a timeout stopped a lookup, a scan was cut, or the line never met the
+        default branch's within the scanned window. Built once per branch."""
+        if base not in self.base_lines:
+            line = self.check(("base-line", base), lambda: self.base_line(base))
+            own = self.check(("first-parents",), lambda: set(self.run(
+                "rev-list", "--first-parent", f"--max-count={COMMIT_SCAN}", self.head, "--")[1].decode().split()))
+            index = None
+            if line is not None and own is not None:
+                index, met = {}, False
+                for sha, when, subject in line:
+                    if sha in own:
+                        met = True  # From here on the line is the default branch's own history.
+                        break
+                    if found := SQUASH_SUFFIX.search(subject.strip(" \t\r")):
+                        index.setdefault(int(found.group(1)), []).append((sha, when))
+                if not met and line and (len(line) >= COMMIT_SCAN or len(own) >= COMMIT_SCAN):
+                    index = None  # The shared history may lie past a window: what is the branch's own is unknown.
+            self.base_lines[base] = (line, index)
+        return self.base_lines[base]
 
     def patch_ids(self, shas):
         """{sha: patch id} for commits whose diff Git can show within the scan's byte limit, else None."""
         out, capped = self.stream("log", "--no-walk=unsorted", "-p", "--no-renames", "--no-ext-diff", "--no-textconv",
-                                  "--no-color", "--format=commit %H", *shas)
+                                  "--no-color", "--format=commit %H", *shas, "--")
         if capped:
             return None
         ids = {}
-        for line in self.run("patch-id", "--stable", data=bytes(out))[1].decode().splitlines():
+        for line in self.run("patch-id", "--stable", data=out)[1].decode().splitlines():
             patch, _, sha = line.partition(" ")
             ids[sha] = patch
         return ids
 
-    def from_base_branch(self, number, base, candidates):
-        """The default-branch commit ending in "(#N)" that local Git shows to be the change's own squash on its base
-        branch, else None. candidates are those commits, newest first.
+    def from_base_branch(self, number, base, merged_at, candidates):
+        """(the default-branch commit ending in "(#N)" that local Git shows to be the change's own squash on its base
+        branch, or None; whether that could be checked). candidates are those commits, newest first.
 
-        A squash merged into another branch is taken only on evidence of that branch: the base branch's own
-        first-parent line holds a commit ending in "(#N)" that the default branch's first-parent line does not, and
-        that commit is a candidate itself (the branch was merged in) or has the same patch as one (it was picked). A
-        commit that only cites the change is neither. With the default branch unknown, a candidate on the change's
-        base line stands, as one on the default branch does."""
-        line = self.check(("base-line", base), lambda: self.base_line(base))
-        if not line:
-            return None
+        A squash merged into another branch is taken only on evidence of that branch. Its first-parent line, before it
+        meets the default branch's, holds a commit ending in "(#N)" committed within SQUASH_WINDOW of the change's
+        merge, as the forge's squash is; the default-branch candidate is that very commit (the branch was merged in)
+        or has the same patch (it was picked). A commit that only cites the change has neither its own place on the
+        base branch's line at the merge time nor, on the default branch, a copy of one. With the default branch
+        unknown, a candidate on the change's base line stands, as one on the default branch does."""
+        line, index = self.base_squashes(base)
         if self.branch is None:
-            return next((sha for sha in reversed(candidates) if sha in line), None)
-        suffix = f"(#{number})"
-        own = self.check(("first-parents",), lambda: set(self.run(
-            "rev-list", "--first-parent", f"--max-count={COMMIT_SCAN}", self.head)[1].decode().split()))
-        if own is None:
-            return None
-        picks = [sha for sha, subject in line.items() if sha not in own and subject.strip(" \t\r").endswith(suffix)]
+            if line is None:
+                return None, False
+            on_line = {sha for sha, _, _ in line}
+            return next((sha for sha in reversed(candidates) if sha in on_line), None), True
+        if index is None:
+            return None, False
+        when = epoch(merged_at)
+        picks = [sha for sha, at in index.get(number, []) if when is not None and abs(at - when) <= SQUASH_WINDOW]
         if not picks:
-            return None
+            return None, True
         merged = next((sha for sha in reversed(candidates) if sha in picks), None)
         if merged is not None:
-            return merged
-        tried = list(reversed(candidates))[:BASE_PICKS] + picks[:BASE_PICKS]
-        ids = self.check(("patch-ids", number), lambda: self.patch_ids(tried))
-        if not ids:
-            return None
-        theirs = {ids[sha] for sha in picks[:BASE_PICKS] if sha in ids}
-        return next((sha for sha in tried[:-len(picks[:BASE_PICKS])] if ids.get(sha) in theirs), None)
+            return merged, True
+        if self.compared >= MAX_PATCH_COMPARISONS:
+            return None, False
+        self.compared += 1
+        ours, theirs = list(reversed(candidates))[:BASE_PICKS], picks[:BASE_PICKS]
+        ids = self.check(("patch-ids", number), lambda: self.patch_ids(ours + theirs))
+        if ids is None:
+            return None, False
+        wanted = {ids[sha] for sha in theirs if sha in ids}
+        return next((sha for sha in ours if ids.get(sha) in wanted), None), True
 
     def revert_merges(self):
         """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
@@ -573,7 +625,7 @@ class Git:
                 return ("unknown",)
             if self.run("merge-base", "--is-ancestor", sha, self.head, ok=(0, 1))[0]:
                 return (sha, False, None)
-            return (sha, True, int(self.run("rev-list", "--count", f"{sha}..{self.head}")[1]))
+            return (sha, True, int(self.run("rev-list", "--count", f"{sha}..{self.head}", "--")[1]))
         return self.check(("commit", prefix), lookup)
 
     def exists(self, paths):
@@ -1259,6 +1311,9 @@ def facts(ctx, target, with_identifiers=True):
     similar = candidates(ctx, target, notes)
     cited = cited_commits(ctx, body, notes)
     paths, identifiers = check_names(ctx, body, notes, with_identifiers)
+    if any(row["number"] in ctx.git.unchecked_ties for row in linked):
+        notes.append("a change merged into another branch was not checked against that branch's history: "
+                     "its merge commit may be missing")
     delivered = []
     for row in linked if not ctx.git.revert_capped else []:
         if row["relation"] == "closes" and not row["reverted"] and (
