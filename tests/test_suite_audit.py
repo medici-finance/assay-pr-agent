@@ -1,11 +1,13 @@
 """ci/suite-audit.py: the per-test times, and with coverage the per-test subsets, on a small suite."""
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 SCRIPT = Path(__file__).resolve().parent.parent / "ci" / "suite-audit.py"
 
@@ -48,7 +50,10 @@ class SuiteAuditTests(unittest.TestCase):
             out = root / "audit.json"
             run = subprocess.run([sys.executable, str(SCRIPT), "--out", str(out), *flags], cwd=root,
                                  capture_output=True, text=True, timeout=120,
-                                 env={"PYTHONPATH": str(root / "src"), "PATH": "/usr/bin:/bin"})
+                                 # The sample's source first, in front of whatever path this run has, which may be
+                                 # how coverage was supplied.
+                                 env={"PATH": "/usr/bin:/bin", "PYTHONPATH": os.pathsep.join(
+                                     [str(root / "src")] + [p for p in [os.environ.get("PYTHONPATH")] if p])})
             self.assertEqual(run.returncode, expect, run.stdout + run.stderr)
             return json.loads(out.read_text()), run.stdout
 
@@ -66,6 +71,16 @@ class SuiteAuditTests(unittest.TestCase):
         importing = TESTS + "\n    def test_beside(self):\n        import beside\n        self.assertTrue(beside.NAME)\n"
         report, _ = self.audit(tests=importing)
         self.assertEqual((report["tests"], report["failed"]), (5, []))
+
+    def test_the_runs_own_import_path_is_kept(self):
+        # Fails when the child's PYTHONPATH replaces this run's: a package supplied through it (coverage,
+        # for one) would be missing from the audit.
+        with tempfile.TemporaryDirectory() as extra:
+            Path(extra, "supplied.py").write_text("VALUE = 1\n")
+            importing = TESTS + "\n    def test_supplied(self):\n        import supplied\n        self.assertEqual(supplied.VALUE, 1)\n"
+            with patch.dict(os.environ, {"PYTHONPATH": extra}):
+                report, _ = self.audit(tests=importing)
+        self.assertEqual(report["failed"], [])
 
     def test_a_failing_test_is_named(self):
         failing = TESTS + "\n    def test_broken(self):\n        self.assertEqual(double(1), 3)\n"
@@ -89,6 +104,21 @@ class SuiteAuditTests(unittest.TestCase):
                            "within": ["test_sample.SampleTests.test_both_branches"]}])
         self.assertEqual(coverage["equal_coverage"],
                          [["test_sample.SampleTests.test_positive", "test_sample.SampleTests.test_positive_again"]])
+
+    @unittest.skipUnless(importlib.util.find_spec("coverage"), "coverage is not a dependency; supply it with --with")
+    def test_an_inherited_test_that_fails_in_a_subclass_is_left_out(self):
+        # Fails when a failed test is matched by its id alone: the id names the subclass, while coverage
+        # names the context after the class that defines the method, so the failed run would stay compared.
+        inherited = TESTS + (
+            "\n\nclass Shared:\n    expected = 4\n\n    def test_inherited(self):\n"
+            "        self.assertEqual(double(2), self.expected)\n\n"
+            "class Broken(Shared, unittest.TestCase):\n    expected = 5\n")
+        report, _ = self.audit("--coverage", tests=inherited, expect=1)
+        self.assertEqual(report["failed"], ["test_sample.Broken.test_inherited"])
+        compared = [row["test"] for row in report["coverage"]["strict_subsets"]]
+        compared += [test for row in report["coverage"]["strict_subsets"] for test in row["within"]]
+        compared += [test for group in report["coverage"]["equal_coverage"] for test in group]
+        self.assertNotIn("test_sample.Shared.test_inherited", compared)
 
 
 if __name__ == "__main__":

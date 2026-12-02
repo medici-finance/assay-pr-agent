@@ -53,15 +53,26 @@ def _run(start):
     return result, list(_Timed.times)
 
 
-def _subsets(data, failed=()):
+def _context(test):
+    """The coverage context of a test: its method under the class that defines it, which is how coverage's
+    test_function contexts are named, also for a method a subclass inherits. A test that is no method
+    (an import that failed in discovery) keeps its id."""
+    name = getattr(test, "_testMethodName", None)
+    for cls in type(test).__mro__ if name else ():
+        if name in vars(cls):
+            return f"{cls.__module__}.{cls.__qualname__}.{name}"
+    return test.id()
+
+
+def _subsets(data, failed=frozenset()):
     """Each context (test) whose covered lines and arcs are a strict subset of another context's, and the
-    groups of contexts that cover exactly the same. Contexts of failed tests are left out."""
+    groups of contexts that cover exactly the same. The contexts in failed are left out."""
     cover = defaultdict(set)
     files = data.measured_files()
     for name in files:
         for line, contexts in data.contexts_by_lineno(name).items():
             for context in contexts:
-                if context and not any(context == test or test.startswith(context + " ") for test in failed):
+                if context and context not in failed:
                     cover[context].add((name, line))
     if data.has_arcs():
         for context in list(cover):
@@ -139,7 +150,8 @@ def main(argv=None):
             # Nothing of --source ran in this process (a wrong path, or only subprocesses): still a report.
             totals = {"num_statements": 0, "num_branches": 0, "covered_lines": 0, "covered_branches": 0,
                       "percent_covered": 0.0}
-        contexts, found, equal = _subsets(measure.get_data(), failed)
+        failing = frozenset(_context(test) for test, _ in result.failures + result.errors)
+        contexts, found, equal = _subsets(measure.get_data(), failing)
         statements, branches = totals["num_statements"], totals["num_branches"]
         report["coverage"] = {
             "combined_percent": round(totals["percent_covered"], 2),
