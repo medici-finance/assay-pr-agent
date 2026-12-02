@@ -1,10 +1,15 @@
-# Two containers in one pod, sharing only the index volume:
+# Three containers in one pod:
 #   api     answers the HTTP API. It holds the pod's ServiceAccount token (for TokenReview and
-#           SubjectAccessReview) and reads indexes; it never sees a checkout.
-#   worker  runs the indexers on snapshots of the read-only checkouts. It holds no token or
-#           credential of any kind, and its memory limit caps the one indexer it runs at a time.
-# Neither has forge or model credentials. The pod has no process namespace sharing, so the
-# worker's children cannot read the api container's files through /proc.
+#           SubjectAccessReview) and reads indexes; it never sees a clone or a fetch credential.
+#   worker  runs the indexers on snapshots taken from code-intel's own clones, mounted
+#           read-only. It holds no token or credential of any kind, and its memory limit caps the
+#           one indexer it runs at a time.
+#   fetch   keeps those clones on the code-intel-clones volume and fetches the commits the worker
+#           asks for, over a Unix socket on a volume only the two of them mount. It alone mounts
+#           the optional code-intel-fetch-credentials Secret (read-only forge tokens for private
+#           repositories).
+# None has model credentials. The pod has no process namespace sharing, so the worker's children
+# cannot read another container's files through /proc.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -30,14 +35,6 @@ spec:
       enableServiceLinks: false
       shareProcessNamespace: false
       terminationGracePeriodSeconds: 30
-      # The reviewer's repos volume is ReadWriteOnce: run on its node.
-      affinity:
-        podAffinity:
-          requiredDuringSchedulingIgnoredDuringExecution:
-            - labelSelector:
-                matchLabels:
-                  app.kubernetes.io/name: pr-agent
-              topologyKey: kubernetes.io/hostname
       # Pin a published ghcr.io/medici-finance/assay-pr-agent-code-intel digest (or your own
       # build) here. The GHCR package is private until made public: see k8s/README.md.
       # imagePullSecrets:
@@ -117,6 +114,11 @@ spec:
             # The worker's own heap: it decodes each index once (up to 160 MiB) to check it.
             - name: GOMEMLIMIT
               value: 1GiB
+            # How long the fetch container may take for one commit (keep it equal to fetch's).
+            # The worker waits up to twice this, plus 30 s, for a fetch of the same repository
+            # already running and then its own.
+            - name: CODE_INTEL_FETCH_TIMEOUT_SECONDS
+              value: "600"
           resources:
             requests: {cpu: "1", memory: 2Gi}
             limits: {cpu: "2", memory: 4Gi}
@@ -128,21 +130,61 @@ spec:
           volumeMounts:
             - {name: indexes, mountPath: /data}
             - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
-            - {name: repos, mountPath: /repos, readOnly: true}
+            - {name: clones, mountPath: /clones, readOnly: true}
+            - {name: fetch-socket, mountPath: /run/code-intel-fetch}
             - {name: scratch, mountPath: /scratch}
             # The JVM and Node write small files under /tmp regardless of TMPDIR.
             - {name: tmp, mountPath: /tmp}
+        - name: fetch
+          image: ghcr.io/medici-finance/assay-pr-agent-code-intel:spike
+          imagePullPolicy: IfNotPresent
+          args: ["fetch"]
+          env:
+            # One fetch of one commit, one commit deep, from start to finish. A fetch that
+            # moves under 1 KiB/s for a minute is dropped sooner.
+            - name: CODE_INTEL_FETCH_TIMEOUT_SECONDS
+              value: "600"
+            # The keys repos.json names in "token". Absent for public repositories only.
+            - name: CODE_INTEL_FETCH_CREDENTIALS
+              value: /etc/code-intel-fetch
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
+            - {name: clones, mountPath: /clones}
+            - {name: fetch-socket, mountPath: /run/code-intel-fetch}
+            - {name: fetch-credentials, mountPath: /etc/code-intel-fetch, readOnly: true}
+            - {name: fetch-tmp, mountPath: /tmp}
       volumes:
         - name: indexes
           persistentVolumeClaim: {claimName: code-intel-indexes}
-        - name: repos
-          persistentVolumeClaim: {claimName: pr-agent-repos, readOnly: true}
+        # code-intel's own clones: written by fetch, read by worker. Not the reviewer's volume.
+        - name: clones
+          persistentVolumeClaim: {claimName: code-intel-clones}
         - name: repos-config
           configMap: {name: code-intel-repos}
         - name: scratch
           emptyDir: {sizeLimit: 8Gi}
         - name: tmp
           emptyDir: {sizeLimit: 512Mi}
+        # The worker's requests to fetch, as a Unix socket. The api container does not mount it.
+        - name: fetch-socket
+          emptyDir: {sizeLimit: 1Mi}
+        - name: fetch-tmp
+          emptyDir: {sizeLimit: 64Mi}
+        # Read-only forge tokens for private repositories, one key per token, named by "token"
+        # in repos.json. Optional: public repositories need none, and the pod starts without it.
+        - name: fetch-credentials
+          secret:
+            secretName: code-intel-fetch-credentials
+            optional: true
+            defaultMode: 0440
         # The service's own token, for the API server's default audience, in the api container only.
         - name: api-token
           projected:

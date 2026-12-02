@@ -69,16 +69,44 @@ class CodeIntelManifestTests(unittest.TestCase):
         token = volumes["api-token"]["projected"]["sources"][0]["serviceAccountToken"]
         self.assertNotIn("audience", token)  # the API server's own: it calls TokenReview with it
         mounts = {name: {m["name"]: m for m in c["volumeMounts"]} for name, c in self.containers.items()}
+        self.assertEqual(sorted(self.containers), ["api", "fetch", "worker"])
         self.assertIn("api-token", mounts["api"])
         self.assertNotIn("api-token", mounts["worker"])
-        self.assertNotIn("repos", mounts["api"])
-        self.assertTrue(mounts["worker"]["repos"]["readOnly"])
-        self.assertTrue(volumes["repos"]["persistentVolumeClaim"]["readOnly"])
+        self.assertNotIn("api-token", mounts["fetch"])
         self.assertEqual(volumes["indexes"]["persistentVolumeClaim"]["claimName"], "code-intel-indexes")
-        # No Secret is mounted anywhere: neither forge nor model credentials.
-        self.assertFalse([v for v in self.pod["volumes"] if "secret" in v])
+        # The clones: written by fetch only, read by the worker, never seen by the api container.
+        self.assertEqual(volumes["clones"]["persistentVolumeClaim"]["claimName"], "code-intel-clones")
+        self.assertNotIn("clones", mounts["api"])
+        self.assertTrue(mounts["worker"]["clones"]["readOnly"])
+        self.assertFalse(mounts["fetch"]["clones"].get("readOnly", False))
+        self.assertNotIn("indexes", mounts["fetch"])
+        # The worker asks fetch for commits over a socket the api container does not mount.
+        self.assertIn("fetch-socket", mounts["worker"])
+        self.assertIn("fetch-socket", mounts["fetch"])
+        self.assertNotIn("fetch-socket", mounts["api"])
+        self.assertIn("emptyDir", volumes["fetch-socket"])
+        # One Secret: the optional fetch credentials, in the fetch container only, read-only.
+        secrets = [v for v in self.pod["volumes"] if "secret" in v]
+        self.assertEqual([v["name"] for v in secrets], ["fetch-credentials"])
+        self.assertEqual(secrets[0]["secret"]["secretName"], "code-intel-fetch-credentials")
+        self.assertIs(secrets[0]["secret"]["optional"], True)
+        self.assertTrue(mounts["fetch"]["fetch-credentials"]["readOnly"])
+        for name in ("api", "worker"):
+            self.assertNotIn("fetch-credentials", mounts[name])
         for container in self.containers.values():
             self.assertFalse(container.get("envFrom"))
+
+    def test_the_reviewer_volume_and_its_node_coupling_are_gone(self):
+        # A storage driver that allows one mount per volume refuses a second mount of the
+        # reviewer's ReadWriteOnce volume, so the pod must not mount it or follow it to its node.
+        claims = [v["persistentVolumeClaim"]["claimName"] for v in self.pod["volumes"] if "persistentVolumeClaim" in v]
+        self.assertEqual(sorted(claims), ["code-intel-clones", "code-intel-indexes"])
+        self.assertNotIn("affinity", self.pod)
+        for claim in claims:
+            pvc = self.by[("PersistentVolumeClaim", claim)]
+            self.assertEqual(pvc["spec"]["accessModes"], ["ReadWriteOnce"])
+        for container in self.containers.values():
+            self.assertNotIn("/repos", [m["mountPath"] for m in container["volumeMounts"]])
 
     def test_service_identity_can_only_review(self):
         binding = self.by[("ClusterRoleBinding", "code-intel-auth-delegator")]
@@ -114,12 +142,19 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertEqual(sorted(policy["policyTypes"]), ["Egress", "Ingress"])
         self.assertEqual(policy["ingress"], [{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}}}],
                                               "ports": [{"protocol": "TCP", "port": 8080}]}])
-        # One egress rule: a single address (the API server's), on the API server's ports. No DNS.
-        [rule] = policy["egress"]
-        [destination] = rule["to"]
+        # The API server: a single address, on the API server's ports.
+        api, dns, dns_any, forge = policy["egress"]
+        [destination] = api["to"]
         self.assertTrue(destination["ipBlock"]["cidr"].endswith("/32"))
         self.assertNotIn("except", destination["ipBlock"])
-        self.assertEqual(sorted(p["port"] for p in rule["ports"]), [443, 6443])
+        self.assertEqual(sorted(p["port"] for p in api["ports"]), [443, 6443])
+        # DNS, then the forge over HTTPS on public addresses only, for the fetch container.
+        for rule in (dns, dns_any):
+            self.assertEqual(sorted(p["port"] for p in rule["ports"]), [53, 53])
+        self.assertEqual(forge["ports"], [{"protocol": "TCP", "port": 443}])
+        blocked = {cidr for block in forge["to"] for cidr in block["ipBlock"]["except"]}
+        self.assertLessEqual({"10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16",
+                              "fc00::/7", "fe80::/10"}, blocked)
         client = self.by[("NetworkPolicy", "pr-agent-to-code-intel")]["spec"]
         self.assertEqual(client["egress"], [{"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel"}}}],
                                              "ports": [{"protocol": "TCP", "port": 8080}]}])
@@ -127,7 +162,9 @@ class CodeIntelManifestTests(unittest.TestCase):
     def test_repos_config_is_valid(self):
         config = json.loads(self.by[("ConfigMap", "code-intel-repos")]["data"]["repos.json"])
         for repo in config["repos"]:
-            self.assertTrue(repo["checkout"].startswith("/repos/"))
+            # Fetched into code-intel's own clone, from an https remote with no credential in it.
+            self.assertNotIn("checkout", repo)
+            self.assertRegex(repo["remote"], r"^https://[^/@?#]+/[^@?#]+$")
 
 
 class CodeIntelImageTests(unittest.TestCase):

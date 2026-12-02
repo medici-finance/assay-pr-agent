@@ -1,16 +1,20 @@
 # Ingress: only the reviewer's pods, on the API port. NetworkPolicy cannot filter traffic from
 # the node itself (kubelet probes), which keeps the probes working.
 #
-# Egress: none, except the Kubernetes API server, which the api container needs for
-# TokenReview and SubjectAccessReview. The address is cluster-specific: replace the
-# documentation address below with your API server's endpoint
-# (kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes). Until then
-# every authenticated request is refused with 503, never allowed. No DNS: the service reaches
-# the API server by the KUBERNETES_SERVICE_HOST address. On Cilium, a CiliumNetworkPolicy with
-# toEntities: [kube-apiserver] expresses the same rule without an address.
+# Egress:
+#   - the Kubernetes API server, which the api container needs for TokenReview and
+#     SubjectAccessReview. The address is cluster-specific: replace the documentation address
+#     below with your API server's endpoint
+#     (kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes). Until
+#     then every authenticated request is refused with 503, never allowed. The api container
+#     reaches it by the KUBERNETES_SERVICE_HOST address. On Cilium, a CiliumNetworkPolicy with
+#     toEntities: [kube-apiserver] expresses the same rule without an address.
+#   - DNS and HTTPS to public addresses, for the fetch container to reach the forge. Private
+#     ranges are excluded, as in pr-agent-egress. Narrow the HTTPS rule to your forge's
+#     addresses if your CNI can (a CiliumNetworkPolicy with toFQDNs, say).
 #
-# The rule is per pod, so the worker container could reach the API server too. It holds no
-# token; the API server sees it as anonymous.
+# The rules are per pod, so every container could use them: the worker's indexers too. They
+# hold no token or credential; the API server sees them as anonymous.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -39,6 +43,48 @@ spec:
           port: 443
         - protocol: TCP
           port: 6443
+    # Cluster DNS by selector (identity-based CNIs never match it by address), then port 53 to
+    # any address, for NodeLocal DNSCache and CNIs that evaluate egress before Service DNAT.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: ::/0
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The forge, over HTTPS only.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+      ports:
+        - protocol: TCP
+          port: 443
 ---
 # pr-agent-egress (../pr-agent.yaml) blocks private ranges, which include the pod and Service
 # CIDRs. This adds the one in-cluster destination: code-intel on its port. See the note on

@@ -234,18 +234,34 @@ kubectl -n pr-agent rollout status deploy/code-intel
   `code-intel-client` Role grants that to the `pr-agent` ServiceAccount only.
   `reviewer-client.yaml`, not applied by the Kustomization, is the patch that runs the
   reviewer pod as `pr-agent` and mounts such a token into the `reviewer` container.
-- **Network.** Ingress only from the `pr-agent` pods on 8080. Egress only to the API server,
-  for the reviews; the address is cluster-specific and the file ships a documentation address
+- **Network.** Ingress only from the `pr-agent` pods on 8080. Egress to the API server, for the
+  reviews; the address is cluster-specific and the file ships a documentation address
   (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a
   `CiliumNetworkPolicy` with `toEntities: [kube-apiserver]` says the same without an address.
-  `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`.
-- **Volumes.** The `worker` container mounts `pr-agent-repos` read-only (so the pod is
-  scheduled on the reviewer's node: the volume is ReadWriteOnce) and writes indexes to its own
-  `code-intel-indexes` volume. `code-intel-repos` lists the repositories callers may name.
+  Egress also to DNS and to public addresses on 443, for the `fetch` container to reach the
+  forge (private ranges excluded, as in `pr-agent-egress`); narrow it to your forge if your CNI
+  can. `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`.
+- **Volumes.** code-intel keeps its own clones and does not mount the reviewer's
+  `pr-agent-repos` volume, so it runs on any node and under a storage driver that allows one
+  mount per volume. The `fetch` container clones and fetches into the `code-intel-clones`
+  volume, the `worker` container reads it read-only and writes indexes to the
+  `code-intel-indexes` volume. The clones have a volume of their own, not a directory of the
+  index volume, so the `api` container never mounts a clone and a large fetch cannot fill the
+  index volume. `code-intel-repos` lists the repositories callers may name and the `https`
+  remote of each.
+- **Fetch credentials.** Public repositories need none. For a private repository, put a
+  read-only token in the optional `code-intel-fetch-credentials` Secret, one key per token, and
+  name the key as `"token"` in `code-intel-repos`. Only the `fetch` container mounts it.
+- **Upgrading from a release that mounted `pr-agent-repos`.** Replace each `"checkout"` in
+  `code-intel-repos` with the repository's `"remote"` (and `"token"` for a private one), create
+  the Secret if you need it, and apply `k8s/code-intel` again: it adds `code-intel-clones` and
+  the `fetch` container and drops the reviewer's volume and the node affinity. Indexes are kept.
+  See [code-intel/README.md](../code-intel/README.md#upgrading-from-the-reviewers-repos-volume).
 - **Limits.** `api`: 1 CPU, 3Gi, up to 2 heads decoded in memory plus one load, `GOMEMLIMIT` 2400MiB, at most
   160 MiB of index per head. `worker`: 2 CPU, 4Gi, one
-  indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume.
-- Both containers run as UID 65532 with a read-only root filesystem, no capabilities and the
+  indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume. `fetch`:
+  1 CPU, 1Gi, one fetch per repository at a time, 600 s per fetch.
+- All three containers run as UID 65532 with a read-only root filesystem, no capabilities and the
   `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod Security level.
 
 ## Isolated reviewer and shepherd

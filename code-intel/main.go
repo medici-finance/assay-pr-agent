@@ -5,6 +5,7 @@
 //	code-intel serve    the HTTP API (authenticated through Kubernetes TokenReview and
 //	                    SubjectAccessReview); it reads indexes and queues index requests
 //	code-intel worker   the indexing worker: snapshots a commit and runs the indexers
+//	code-intel fetch    keeps code-intel's own clones and fetches the commits the worker asks for
 //	code-intel index    one local index run, for the comparison script (no HTTP, no auth)
 //	code-intel query    local queries from JSON lines on stdin, for the comparison script
 package main
@@ -115,7 +116,7 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: code-intel serve|worker|index|query")
+		fmt.Fprintln(os.Stderr, "usage: code-intel serve|worker|fetch|index|query")
 		os.Exit(2)
 	}
 	var err error
@@ -124,6 +125,8 @@ func main() {
 		err = serve()
 	case "worker":
 		err = worker()
+	case "fetch":
+		err = fetcher()
 	case "index":
 		err = indexLocal(os.Args[2:])
 	case "query":
@@ -207,11 +210,43 @@ func worker() error {
 	if err != nil {
 		return err
 	}
+	fetchTimeout, err := envSeconds("CODE_INTEL_FETCH_TIMEOUT_SECONDS", 600)
+	if err != nil {
+		return err
+	}
+	w.clones = absolute(env("CODE_INTEL_CLONES", "/clones"))
+	// Waiting covers a fetch of the same repository already running, then this one.
+	w.fetch = FetchClient(env("CODE_INTEL_FETCH_SOCKET", defaultFetchSocket), 2*fetchTimeout+30*time.Second)
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	log.Printf("worker started (toolset %s)", store.toolset.ID())
 	w.Loop(ctx, 2*time.Second)
 	return nil
+}
+
+const defaultFetchSocket = "/run/code-intel-fetch/fetch.sock"
+
+// fetcher is the fetch container: it alone writes the clones and reads the fetch credentials.
+func fetcher() error {
+	repos, err := LoadRepos(env("CODE_INTEL_REPOS", "/etc/code-intel/repos.json"))
+	if err != nil {
+		return err
+	}
+	timeout, err := envSeconds("CODE_INTEL_FETCH_TIMEOUT_SECONDS", 600)
+	if err != nil {
+		return err
+	}
+	// git's HOME: empty and private to this process. Nothing is read from it.
+	home, err := os.MkdirTemp("", "git-home-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(home)
+	f := NewFetcher(absolute(env("CODE_INTEL_CLONES", "/clones")), os.Getenv("CODE_INTEL_FETCH_CREDENTIALS"), home,
+		timeout, repos)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	return serveFetch(ctx, env("CODE_INTEL_FETCH_SOCKET", defaultFetchSocket), f, repos)
 }
 
 // indexLocal indexes one commit of a local checkout into a data directory and prints the

@@ -90,16 +90,22 @@ var (
 	fullSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 )
 
-// Repo is one repository the service may index, by the name callers use.
+// Repo is one repository the service may index, by the name callers use. Its commits come
+// either from code-intel's own clone of Remote (fetch.go) or from a local Checkout (the
+// comparison script's index command).
 type Repo struct {
 	Name     string `json:"name"`
-	Checkout string `json:"checkout"`
+	Checkout string `json:"checkout,omitempty"`
+	Remote   string `json:"remote,omitempty"`
+	// Token names the key of the fetch credentials Secret that holds a read-only token for a
+	// private repository. A public one has none.
+	Token string `json:"token,omitempty"`
 }
 
 type Repos map[string]Repo
 
-// LoadRepos reads {"repos": [{"name": ..., "checkout": ...}]}. Callers can only name a
-// repository listed here; they never pass a path.
+// LoadRepos reads {"repos": [{"name": ..., "remote": ..., "token": ...}]} (or "checkout" in
+// place of "remote"). Callers can only name a repository listed here; they never pass a path.
 func LoadRepos(path string) (Repos, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -113,8 +119,17 @@ func LoadRepos(path string) (Repos, error) {
 	}
 	out := Repos{}
 	for _, r := range raw.Repos {
-		if r.Name == "" || len(r.Name) > 256 || !filepath.IsAbs(r.Checkout) {
-			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and an absolute checkout", path)
+		if r.Name == "" || len(r.Name) > 256 || (r.Checkout == "") == (r.Remote == "") ||
+			(r.Checkout != "" && !filepath.IsAbs(r.Checkout)) {
+			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and either a remote or an absolute checkout", path)
+		}
+		if r.Remote != "" {
+			if err := validRemote(r.Remote); err != nil {
+				return nil, fmt.Errorf("repos %s: %q: %w", path, r.Name, err)
+			}
+		}
+		if r.Token != "" && (r.Remote == "" || !credentialName.MatchString(r.Token)) {
+			return nil, fmt.Errorf("repos %s: %q: a token names a key of the fetch credentials, for a remote", path, r.Name)
 		}
 		if _, dup := out[r.Name]; dup {
 			return nil, fmt.Errorf("repos %s: %q is listed twice", path, r.Name)
