@@ -7,12 +7,12 @@ import os
 from pathlib import Path
 import sys
 import time
+import tempfile
 import uuid
 from unittest.mock import patch
 
-from assay_pin import load_pin, verify_package
+from assay_pin import load_pin, verify_package, verify_tree
 # A restored source tree can share mtimes with stale bytecode from a different revision.
-import tempfile
 _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
 sys.dont_write_bytecode = True
@@ -20,6 +20,7 @@ sys.dont_write_bytecode = True
 
 root = Path(__file__).resolve().parent
 pin = load_pin(root / "assay-pin.json")
+verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
 commit = verify_package(pin)
 from cursor_pr import bench, cli, engine
 index, tier, repo = sys.argv[1:]
@@ -39,9 +40,11 @@ def subscription_env(_provider, _directory):
 
 def save(path, data):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".pending")
-    temp.write_text(json.dumps(data, ensure_ascii=False) + "\n")
-    temp.replace(path)
+    raw = (json.dumps(data, ensure_ascii=False) + "\n").encode()
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        stream.write(raw)
+    os.replace(stream.name, path)
+    return hashlib.sha256(raw).hexdigest()
 
 state = Path(repo).parent / ("state-" + tier)
 os.environ.update(REVIEW_PROVIDER="codex", REVIEW_AUTH_MODE="login", REVIEW_MODEL=model, REVIEW_STATE_DIR=str(state))
@@ -56,7 +59,7 @@ report.update(benchmark={"model": model, "provider": "Codex CLI", "authenticatio
                          "requested_tier": tier, "assay_commit": commit, "assay_tag": pin["tag"], "elapsed_seconds": round(time.monotonic()-started, 2)})
 # Preserve each provider attempt, including a returned failure before a later retry.
 save(root / tier / "attempts" / key / (uuid.uuid4().hex + ".json"), report)
-save(root / tier / "receipts" / (key + ".json"), report)
+receipt_hash = save(root / tier / "receipts" / (key + ".json"), report)
 status = report.get("state")
 # A deterministic budget abstention is a real reviewer outcome on this PR.
 budget_abstention = status == "over-budget" and not report["findings"] and report.get("model_invocations") == 0
@@ -65,6 +68,5 @@ if not budget_abstention and status not in {"reviewed", "partial", "degraded", "
     sys.exit(2)
 findings = [{"file": r["path"], "start_line": r["line"], "end_line": r.get("end_line") or r["line"],
              "message": r["title"] + ". " + r["message"], "producer": agent} for r in report["findings"]]
-receipt_hash = hashlib.sha256((root / tier / "receipts" / (key + ".json")).read_bytes()).hexdigest()
 save(root / tier / "findings" / (key + ".json"), {"receipt_sha256": receipt_hash, "pr": {k:case[k] for k in ("repo","base","head")} | {"pr_number":int(case["pr_number"])}, "agent":agent, "findings":findings})
 print(f"{key} {tier}: {status}, {len(findings)} findings", flush=True)

@@ -40,6 +40,11 @@ def load_pin(path):
     return pin
 
 
+def verify_tree(repo, pin):
+    if dict(pin, tag=None) != make_pin(repo, pin["commit"], None):
+        raise ValueError("saved pin differs from its Git tree")
+
+
 def verify_package(pin):
     spec = importlib.util.find_spec("cursor_pr")
     if spec is None or not spec.origin:
@@ -68,9 +73,9 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.from_pin:
         result = load_pin(args.from_pin)
-        expected = make_pin(args.repo, result["commit"], None)
-        if (result["tag"] is None and result["commit"] != args.default_commit) or dict(result, tag=None) != expected:
-            parser.error("saved pin differs from its Git tree")
+        verify_tree(args.repo, result)
+        if result["tag"] is None and result["commit"] != args.default_commit:
+            parser.error("unexpected untagged historical commit")
     else:
         result = make_pin(args.repo, args.default_commit, args.tag)
     with args.output.open("x") as stream:

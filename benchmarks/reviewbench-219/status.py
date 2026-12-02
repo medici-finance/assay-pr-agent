@@ -33,7 +33,7 @@ def file_hash(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 for tier in tiers:
-    if pin["tag"] is not None:
+    if pin_path.exists():
         for key, score in scores[tier].items():
             candidate = root / tier / "findings" / (key + ".json")
             receipt_path = root / tier / "receipts" / (key + ".json")

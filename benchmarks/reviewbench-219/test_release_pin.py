@@ -32,6 +32,8 @@ class TestReleasePin(unittest.TestCase):
             init.write_text("replacement = True")
             git("add", "src")
             git("-c", "user.name=Fixture", "-c", "user.email=test@example.org", "commit", "-qm", "replacement")
+            with self.assertRaisesRegex(ValueError, "differs from its Git tree"):
+                assay_pin.verify_tree(repo, dict(pin, commit=git("rev-parse", "HEAD")))
             git("replace", pin["commit"], git("rev-parse", "HEAD"))
             self.assertEqual(assay_pin.make_pin(repo, "", "v1"), pin)
             init.write_bytes(b"")

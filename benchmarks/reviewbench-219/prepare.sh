@@ -7,6 +7,7 @@ mkdir "${1:?supply a new run-directory path}"
 work=$(CDPATH='' cd -- "$1" && pwd)
 shift
 commit=$(python3 "$rig/../assay_pin.py" "$repo" 14d0db62bfb9a418f8ce411446f2f3b769ff63ac "$work/assay-pin.json" "$@")
+printf '%s\n' "$repo" > "$work/assay-source-repo"
 mkdir "$work/reviewer"
 git --no-replace-objects -C "$repo" archive "$commit" -- src LICENSE README.md pyproject.toml uv.lock > "$work/assay.tar"
 tar xf "$work/assay.tar" -C "$work/reviewer"
