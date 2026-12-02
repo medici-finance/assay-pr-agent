@@ -520,6 +520,45 @@ class FallbackTests(unittest.TestCase):
         self.assertIn(cli.LEFT_OUT_ROW, sent[0])
         self.assertTrue(value["findings"][1].get("refused"))
 
+    def test_a_body_the_forge_only_checked_is_never_confirmed(self):
+        # The summary without finding 2 was posted, but its confirmation was lost. The helper then accepts the
+        # whole summary, which the forge only checks against the one posted: confirming it would stop counting
+        # the entry of the body the forge shows, and a replay would send finding 2 to the check run.
+        refusing, posts = [True], []
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if refusing[0] and "HELPER-ONLY" in body:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                posts.append(body)
+
+        def value():
+            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with patch.object(cli, "confirm_posted"):  # Lost: a stop, or a write that failed.
+                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            refusing[0] = False
+            # Without the summary's own record the run takes the plain path, as when that record is missing.
+            own = [path for path in Path(tmp).glob("publications/*.left-out.d")
+                   if not cli.left_out_record(project(tmp), 1, HEAD, Path(tmp), value()["findings"]) == path]
+            self.assertEqual(len(own), 1)
+            shutil.rmtree(own[0])
+            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            replay = value()
+            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(posts), 1)
+        self.assertNotIn("HELPER-ONLY", posts[0])
+        self.assertTrue(replay["findings"][1].get("refused"))
+
+    def test_post_comment_tells_whether_it_created_the_comment(self):
+        created = []
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge"):
+            for _ in range(2):
+                source.post_comment(project(tmp), 1, HEAD, "Body.\n", Path(tmp), created=created)
+        self.assertEqual(created, [True, False])
+
     def test_a_record_naming_a_finding_not_rendered_still_leaves_out_the_others(self):
         capped = report(finding(1), finding(2), finding(3))["findings"]
         with tempfile.TemporaryDirectory() as tmp:

@@ -1415,22 +1415,25 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                     issue.pop("refused", None)
                 raise ReviewError("The findings left out of the summary could not be recorded "
                                   f"({type(error).__name__})") from error
+        created = []
         try:
-            recorded = post_comment(project, int(number), head, text, state, **options)
+            recorded = post_comment(project, int(number), head, text, state, created=created, **options)
         except BaseException:
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
                 issue.pop("refused", None)
             raise
-        confirm(text)
+        confirm(text, created)
         return recorded, text, options, mine
 
     def record_paths():
         """This summary's own left-out record and the one by its findings."""
         return summary_paths()[0], left_out_record(project, int(number), head, state, capped)
 
-    def confirm(text):
-        """Record that the forge has taken `text` as this summary, in each left-out record that exists."""
-        if project is not None and state is not None:
+    def confirm(text, created):
+        """Record that the forge has taken `text` as this summary, in each left-out record that exists, when the
+        post created the comment. A body the forge only checked against one posted earlier is not the one it
+        shows: confirming it would stop counting the entry of the body that was posted."""
+        if created == [True] and project is not None and state is not None:
             for path in record_paths():
                 confirm_posted(path, summary_paths()[1][0], body_digest(text))
 
@@ -1460,8 +1463,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             recorded, text, options, mine = post_without(None, known, screened=False)
         else:
             text, options, mine = attempted["text"], attempted["options"], attempted["mine"]
-            recorded = post_comment(project, int(number), head, text, state, **options)
-            confirm(text)  # An entry of a body without some findings that never posted counts no more.
+            created = []
+            recorded = post_comment(project, int(number), head, text, state, created=created, **options)
+            confirm(text, created)  # An entry of a body without some findings that never posted counts no more.
     except ForgeCommentError as err:
         # Refused, even without the findings an earlier run left out (the helper's rules can change): every row
         # is asked about again, as with no record. The summary posted earlier is kept by its keys either way.
@@ -1778,7 +1782,15 @@ def add_left_out(path, left_out, summary, body):
     record at `path`. It is named by all three, and never read first. Raises OSError."""
     item = {"ids": sorted({finding_id(issue) for issue in left_out}), "summary": summary, "body": body}
     name = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:32] + ".json"
-    path.mkdir(mode=0o700, exist_ok=True)
+    if (path / name).is_file():
+        return  # Written whole before (a rename puts it there), as an earlier attempt at this body did.
+    if not path.is_dir():
+        path.mkdir(mode=0o700, exist_ok=True)
+        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)  # The new directory survives a crash too.
+        try:
+            os.fsync(descriptor)
+        finally:
+            os.close(descriptor)
     durable_private_file(path / name, json.dumps(item, sort_keys=True))
 
 
