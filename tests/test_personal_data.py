@@ -135,7 +135,7 @@ class FallbackTests(unittest.TestCase):
         self.assertNotIn("HELPER-ONLY", str(forge_status.annotations(value)))
 
     def test_a_retry_refused_again_leaves_no_finding_marked(self):
-        # Finding 2 is refused on its own, and a header line the screening cannot explain is refused too.
+        # Finding 2 is refused on its own, and an outside-coverage line the screening cannot explain is refused too.
         value = report(finding(1), finding(2, "It names HELPER-ONLY."))
         value["omitted"] = ["HEADER-ONLY"]
 
@@ -290,6 +290,29 @@ class FallbackTests(unittest.TestCase):
         self.assertEqual(len(posts), 1)
         self.assertTrue(value["findings"][1].get("refused"))
         self.assertNotIn("refused", value["findings"][0])
+
+    def test_a_replay_refused_even_without_the_recorded_findings_asks_about_every_row_again(self):
+        # The helper's rules changed between runs: finding 3 is refused now as well. The replay leaves out both
+        # and finds the summary posted, rather than failing at that head for good.
+        posts, refused = [], {"HELPER-ONLY"}
+
+        def forge(verb, project, *, publication, **_):
+            if any(text in publication["Body"] for text in refused):
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                posts.append(publication["Body"])
+
+        def run():
+            value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3, "It names LATER-ONLY."))
+            cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+            return [bool(issue.get("refused")) for issue in value["findings"]]
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            self.assertEqual(run(), [False, True, False])
+            refused.add("LATER-ONLY")
+            self.assertEqual(run(), [False, True, True])
+            self.assertEqual(run(), [False, True, True])
+        self.assertEqual(len(posts), 1)
 
     def test_a_policy_row_like_a_finding_row_is_never_taken_for_it(self):
         # The policy row, ahead of the model's, renders the same path, line, severity and title. Only its message

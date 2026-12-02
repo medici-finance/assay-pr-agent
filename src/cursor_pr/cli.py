@@ -1428,7 +1428,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         if not isinstance(ids, list) or not ids or not all(isinstance(value, str) for value in ids):
             return None
         found = [issue for issue in capped if finding_id(issue) in ids]
-        return found if len(found) == len(set(ids)) else None
+        return found if len(found) == len(ids) else None
 
     render_summary()
     try:
@@ -1439,8 +1439,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             text, options, mine = attempted["text"], attempted["options"], attempted["mine"]
             recorded = post_comment(project, int(number), head, text, state, **options)
     except ForgeCommentError as err:
-        if known:
-            raise
+        # Refused, even without the findings an earlier run left out (the helper's rules can change): every row
+        # is asked about again, as with no record. The summary posted earlier is kept by its keys either way.
         # Redaction mirrors only part of the helper's rules. When it refuses the summary for its content anyway,
         # the findings within the cap it refuses are left out and counted, and the rest is posted.
         lines = attempted.get("text", "").split("\n")
