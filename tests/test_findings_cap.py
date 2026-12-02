@@ -444,7 +444,7 @@ class MoreFindingsTests(unittest.TestCase):
     def test_quoted_markup_in_a_finding_past_the_cap_never_reposts_the_summary_rows(self):
         report = self.receipted(self.report(6, 3))
         report["findings"][6]["message"] = "It renders </details> from user input."
-        sent, interrupted = [], []
+        sent = []
 
         def forge(verb, project, *, publication, **_):
             if verb == "comment" and not publication["AlreadyPosted"]:
@@ -471,7 +471,6 @@ class MoreFindingsTests(unittest.TestCase):
             recorded = list(publications.glob("*.shown"))
             self.assertEqual(len(recorded), 1)
             self.assertLess(recorded[0].stat().st_size, 4096)
-            # A body an earlier build kept beside a summary already posted is removed on the next run.
             # The whole bodies an earlier build kept, for this summary or any other, are removed once.
             (publications / "kept-bodies.pruned").unlink()
             stale = [recorded[0].with_suffix(".body"), publications / ("0" * 64 + ".body")]
