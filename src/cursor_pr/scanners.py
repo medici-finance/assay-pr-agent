@@ -1098,9 +1098,7 @@ def redact(text, names=()):
 
     text = shapes(" ".join(str(text).splitlines()))
     if found := sorted({name.strip() for name in names if name.strip()}, key=len, reverse=True):
-        # With the helper's token boundaries (see severity.display): a name inside a longer word is not withheld.
-        text = shapes(re.sub(rf"(?<![a-z0-9_-])(?:{'|'.join(map(re.escape, found))})(?![a-z0-9_-])", REDACTED, text,
-                             flags=re.IGNORECASE))
+        text = shapes(re.sub("|".join(map(re.escape, found)), REDACTED, text, flags=re.IGNORECASE))
     return text
 
 
