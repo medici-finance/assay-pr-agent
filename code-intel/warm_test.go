@@ -391,31 +391,58 @@ func TestARunningWarmHeadHoldsNoPlace(t *testing.T) {
 	}
 }
 
-// A warm request names the default branch's synced head: it is recorded as the repository's tip
-// once it is queued or indexed. One refused, or one whose head has failed, leaves the old tip in
-// place, so the repository keeps its last default-branch index. A review-time request records
-// nothing.
+// A warm request names the default branch's synced head. It becomes the repository's tip only
+// once it is indexed: a queued, refused or failed head leaves the old tip, and its index, kept.
+// A review-time request records nothing.
 func TestWarmRequestsRecordTheTip(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	h := api.Handler()
+	tipIs := func(want string, why string) {
+		t.Helper()
+		tip, err := store.recordedTip(repoID(repoName))
+		if err != nil || len(tip) != len(want)/40 || (want != "" && !tip[want]) {
+			t.Fatalf("%s: %v %v", why, tip, err)
+		}
+	}
 	call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`)
-	if tip, err := store.recordedTip(repoID(repoName)); err != nil || len(tip) != 0 {
-		t.Fatalf("a review request recorded %v %v", tip, err)
-	}
+	tipIs("", "a review request recorded a tip")
 	call(t, h, "POST", "/v1/index", "good", warmBody(sha2))
-	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha2] || len(tip) != 1 {
-		t.Fatalf("%v %v", tip, err)
-	}
+	tipIs("", "a queued warm head became the tip")
+	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: time.Now()})
+	call(t, h, "POST", "/v1/index", "good", warmBody(sha2))
+	tipIs(sha2, "an indexed warm head")
 	api.free = func() (float64, error) { return 0, nil }
 	call(t, h, "POST", "/v1/index", "good", warmBody(sha3))
-	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha2] || len(tip) != 1 {
-		t.Fatalf("a refused warm request moved the tip: %v %v", tip, err)
-	}
+	tipIs(sha2, "a refused warm request moved the tip")
 	api.free = func() (float64, error) { return 1, nil }
 	failed := strings.Repeat("f", 40)
 	store.WriteStatus(Status{Repo: repoName, SHA: failed, State: StateFailed, Updated: time.Now()})
 	call(t, h, "POST", "/v1/index", "good", warmBody(failed))
-	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha2] || len(tip) != 1 {
-		t.Fatalf("a failed head became the tip: %v %v", tip, err)
+	tipIs(sha2, "a failed head became the tip")
+	call(t, h, "POST", "/v1/index", "good", warmBody(sha3))
+	tipIs(sha2, "a queued warm head became the tip")
+}
+
+// The worker moves the tip to a warm head when it has indexed it, and not before.
+func TestAnIndexedWarmHeadBecomesTheTip(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "ok")}, time.Minute)
+	w.free = func() (float64, error) { return 1, nil }
+	store.EnqueueWarm(repoName, sha, 4, 1, time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	for deadline := time.Now().Add(10 * time.Second); len(store.entries()) > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the warm head never ran")
+		}
+	}
+	cancel()
+	<-done
+	if st, _ := store.Status(repoName, sha); st.State != StateReady {
+		t.Fatalf("not indexed: %+v", st)
+	}
+	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha] || len(tip) != 1 {
+		t.Fatalf("the indexed warm head is not the tip: %v %v", tip, err)
 	}
 }

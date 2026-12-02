@@ -630,3 +630,50 @@ func TestARefusedPeerThatStopsSendingIsDropped(t *testing.T) {
 		t.Fatalf("the service kept a refused peer's connection: %v", err)
 	}
 }
+
+// slowWriter is a response whose writes take longer than the stall bound, and which records the
+// write deadlines the handler sets.
+type slowWriter struct {
+	header   http.Header
+	deadline time.Time
+	wrote    time.Time // when the last write ended
+	body     []byte
+}
+
+func (s *slowWriter) Header() http.Header { return s.header }
+func (s *slowWriter) WriteHeader(int)     {}
+func (s *slowWriter) Write(p []byte) (int, error) {
+	time.Sleep(20 * time.Millisecond)
+	s.wrote = time.Now()
+	s.body = append(s.body, p...)
+	return len(p), nil
+}
+func (s *slowWriter) SetReadDeadline(time.Time) error    { return nil }
+func (s *slowWriter) SetWriteDeadline(t time.Time) error { s.deadline = t; return nil }
+
+// The trailer goes out in net/http's flush after the handler returns, under the write deadline
+// in force then: a deadline set for the last write, and already past, would cut the trailer off.
+func TestTheTrailerIsWrittenUnderAFreshDeadline(t *testing.T) {
+	bare, _, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	auth := filepath.Join(t.TempDir(), "secret")
+	if err := os.WriteFile(auth, []byte(testFetchSecret+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	s := NewFetchServer(f, Repos{repoName: repo}, auth, DefaultSnapshotLimits, 30*time.Second)
+	s.logf = func(string, ...any) {}
+	s.stall = 5 * time.Millisecond
+	req := httptest.NewRequest("POST", "/v1/snapshot",
+		strings.NewReader(`{"repo":"`+repoName+`","remote":"file://`+bare+`","sha":"`+prSHA+`"}`))
+	req.Header.Set("Authorization", "Bearer "+testFetchSecret)
+	w := &slowWriter{header: http.Header{}}
+	s.Handler().ServeHTTP(w, req)
+	if w.header.Get(snapshotEntriesTrailer) == "" {
+		t.Fatalf("no snapshot was streamed: %v %.300s", w.header, w.body)
+	}
+	if !w.deadline.After(w.wrote) {
+		t.Fatalf("the trailer would be flushed under a deadline already past (%v before %v)",
+			w.deadline, w.wrote)
+	}
+}

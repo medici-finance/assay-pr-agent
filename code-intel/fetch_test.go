@@ -383,3 +383,21 @@ func TestCommitPresentTellsMissingFromUnknown(t *testing.T) {
 		t.Fatal("a check git could not run reported an answer")
 	}
 }
+
+// Only a remote that says it has no such commit charges the head. One that will not serve
+// commits by id at all (protocol v0 without allowReachableSHA1InWant) refuses every head alike:
+// that is its configuration, retried uncharged, not the commit's fault.
+func TestOnlyAMissingCommitIsTheCommitsFault(t *testing.T) {
+	for out, absent := range map[string]bool{
+		"fatal: remote error: upload-pack: not our ref 1234":                      true,
+		"fatal: couldn't find remote ref 1234":                                    true,
+		"fatal: mismatched algorithms: client sha256; server sha1":                true,
+		"error: Server does not allow request for unadvertised object 1234":       false,
+		"fatal: unable to access 'https://h/o/r/': Could not resolve host: h":     false,
+		"remote: Invalid username or token. fatal: Authentication failed for 'x'": false,
+	} {
+		if commitAbsent.MatchString(out) != absent {
+			t.Errorf("%q: absent=%v", out, !absent)
+		}
+	}
+}

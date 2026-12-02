@@ -199,7 +199,11 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 	// Each write must finish within the stall bound and before the stream's deadline: a worker
 	// that stops reading cannot hold the slot by blocking a write, which no context interrupts.
 	out := &deadlineWriter{w: w, rc: rc, stall: s.stall, end: time.Now().Add(s.stream)}
-	if err := writeTar(sctx, out, dir, s.f.home, entries, s.lim); err != nil {
+	err = writeTar(sctx, out, dir, s.f.home, entries, s.lim)
+	// net/http flushes the rest, the last chunk and the trailer after the handler returns, under
+	// the write deadline in force then: one fresh stall bound, not what was left of the last write's.
+	rc.SetWriteDeadline(time.Now().Add(s.stall))
+	if err != nil {
 		s.logf("%s@%s: streaming the snapshot: %v", req.Repo, req.SHA[:12], err)
 		if sctx.Err() != nil || out.failed {
 			// The worker hung up, the service is stopping, or the stream outran its deadline (a

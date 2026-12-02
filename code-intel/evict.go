@@ -9,7 +9,7 @@ package main
 //   - it is the tip of a ref in its repository's checkout (the default branch, and pull request
 //     heads the checkout has fetched), or those refs cannot be read or there are none. A
 //     repository fetched from its remote has no checkout here: its tip is the default-branch
-//     head its last warm request named;
+//     head of its latest warm request to be indexed;
 //   - it was used within Recent: the API marks a head when it serves a query from it or answers
 //     an index request for it, so a head a query holds was marked moments before;
 //   - its status cannot be read, or its repository is no longer configured.
@@ -75,7 +75,7 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 // request named: what a checkout's refs would say for a repository with one.
 func (s *Store) tipsDir() string { return filepath.Join(s.root, "tips") }
 
-// RecordTip records sha as the default-branch head of repo: warm requests name the synced head.
+// RecordTip records sha as the default-branch head of repo: an indexed head a warm request named.
 func (s *Store) RecordTip(repo, sha string) error {
 	if !fullSHA.MatchString(sha) {
 		return errors.New("not a full commit id")
@@ -385,7 +385,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			err := errors.New("no ref reader")
 			if h.checkout == "" {
 				// Fetched from a remote: code-intel has no checkout of the repository's branches.
-				// Its tip is the default-branch head the last warm request named (RecordTip).
+				// Its tip is the indexed default-branch head a warm request named (RecordTip).
 				t, err = s.recordedTip(h.repoKey)
 			} else if tips != nil {
 				t, err = tips(ctx, h.checkout)

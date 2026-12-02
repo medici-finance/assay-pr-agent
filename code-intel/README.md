@@ -112,7 +112,8 @@ commit, one commit deep (`git fetch --depth=1 -- <remote> +<sha>:refs/code-intel
 no submodules). It then streams the commit's tree to the worker as a tar, made by the same code
 as a local snapshot, and the worker unpacks it with the same checks as any snapshot (no links,
 no absolute or climbing paths, the size and file limits). The forge must serve a commit by its
-id: GitHub does for any commit reachable from a branch or a pull request head.
+id: GitHub does for any commit reachable from a branch or a pull request head. A forge that
+serves none by id (`unadvertised object`) fails every head alike, uncharged and retried.
 
 - **Who may ask.** The service takes a repository name and a commit id, never a URL: it fetches
   only the remotes its own `repos.json` names. The request also carries the remote the worker
@@ -169,9 +170,13 @@ id: GitHub does for any commit reachable from a branch or a pull request head.
   every later fetch sends to the forge. A clone left by a changed remote is not removed.
   Deleting a clone's directory, or the volume, resets it: the next request clones again.
 - **Large repositories.** The first fetch of a repository brings its whole tree. One of several
-  GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` (and a longer per-commit deadline) and
-  more memory for the fetch pod than the shipped 600 s and 1Gi; a killed first fetch starts
-  again from nothing.
+  GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the fetch pod
+  than the shipped 600 s and 1Gi; a killed first fetch starts again from nothing. Keep the
+  per-commit deadline (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`) above three fetch timeouts plus two
+  minutes, the longest the worker waits for a snapshot: a commit deadline that ends the wait
+  first spends one of the head's attempts. A fetch that cannot finish within its timeout is not
+  the commit's fault, so it is retried every ten minutes without end, holding the worker for
+  the timeout each time.
 
 For each request the worker:
 
@@ -230,9 +235,9 @@ Eviction fails closed. These heads are always kept:
   head of that repository is kept. A repository fetched from its `"remote"` (every one
   `repos.json` lists) has no checkout here: its tip is the head its latest warm request named
   (warm requests name the synced default-branch head), recorded under `tips/` on the index
-  volume once that head is queued or indexed: a refused warm request, or one for a failed head,
-  leaves the old tip kept. Until one arrives no head is kept for this; a tip record that cannot be read keeps every
-  head of the repository;
+  volume once that head is indexed: until then, and if it never is, the old tip stays kept.
+  Before the first, no head is kept for this; a tip record that cannot be read keeps every head
+  of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
   head's status. The worker checks that mark just before it renames a head away, and again just
   after, putting the head back if the mark arrived in between, or if it cannot tell. So an index

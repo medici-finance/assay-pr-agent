@@ -442,9 +442,10 @@ var (
 	errNoSuchCommit = errors.New("the remote has no such commit")
 	// errForgeUnavailable is any other failed fetch.
 	errForgeUnavailable = errors.New("the forge did not serve the fetch")
-	// What git prints when the remote does not have, or will not serve, the commit asked for,
-	// or has objects of the other format than the id's length says.
-	commitAbsent = regexp.MustCompile(`not our ref|couldn't find remote ref|no such remote ref|unadvertised object|mismatched algorithms`)
+	// What git prints when the remote does not have the commit asked for, or has objects of the
+	// other format than the id's length says. Not "unadvertised object": that is a remote that
+	// serves no commit by id at all, a configuration refused alike for every head.
+	commitAbsent = regexp.MustCompile(`not our ref|couldn't find remote ref|no such remote ref|mismatched algorithms`)
 )
 
 // freeBytes is the space an unprivileged writer has left on the volume holding dir.
