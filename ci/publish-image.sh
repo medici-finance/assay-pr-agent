@@ -72,29 +72,14 @@ if [ "$check_only" = 1 ]; then
 elif [ "$REF_KIND" = tag ]; then
     image="$IMAGE_REPOSITORY:$aliases"
 fi
-# The build's output (thousands of lines of downloads and compilation) is kept in a file. It is shown
-# in full when the build fails or is interrupted (a cancelled or timed-out job), so neither is hidden;
-# a build that succeeds shows only its warnings.
-build_log=$(mktemp)
-trap 'rm -f "$build_log"' EXIT
-trap 'cat "$build_log" >&2; echo "The image build was interrupted; its output so far is above." >&2; exit 130' INT TERM HUP
-if ! docker build --platform "$build_platforms" \
+docker build --platform "$build_platforms" \
     --label "org.opencontainers.image.source=$SOURCE_URL" \
     --label "org.opencontainers.image.revision=$COMMIT_SHA" \
     --label "org.opencontainers.image.created=$built_at" \
     --build-arg "REVIEW_BUILD_SHA=$COMMIT_SHA" \
     --build-arg "REVIEW_BUILD_TAGS=$aliases" \
     --build-arg "REVIEW_BUILD_TIMESTAMP=$built_at" \
-    -t "$image" "$build_context" > "$build_log" 2>&1; then
-    cat "$build_log" >&2
-    rm -f "$build_log"
-    echo "The image build failed; its full output is above." >&2
-    exit 1
-fi
-trap - INT TERM HUP
-grep -i 'warn' "$build_log" >&2 || true
-rm -f "$build_log"
-echo "Built $image for $build_platforms"
+    -t "$image" "$build_context"
 if [ "$run_suite" = 1 ]; then
     # Stream the tests, the bench suite, the k8s manifest and the CI files they exercise into the
     # running image so this also works with a remote Docker daemon.
