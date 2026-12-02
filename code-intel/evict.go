@@ -407,9 +407,13 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 				if statusErr == nil {
 					// A mark made before marks were group-writable is widened, so an api running as
 					// another user can refresh it. Only the mark's owner can; others are left as they are.
-					if info, err := os.Lstat(filepath.Join(h.dir, usedMarker)); err == nil && info.Mode().IsRegular() &&
-						info.Mode().Perm()&0o020 == 0 {
-						os.Chmod(filepath.Join(h.dir, usedMarker), markerMode)
+					// Opened without following a link, and changed through that descriptor, so nothing a link
+					// points at is widened.
+					if f, err := os.OpenFile(filepath.Join(h.dir, usedMarker), os.O_RDONLY|syscall.O_NOFOLLOW, 0); err == nil {
+						if info, err := f.Stat(); err == nil && info.Mode().IsRegular() && info.Mode().Perm()&0o020 == 0 {
+							f.Chmod(markerMode)
+						}
+						f.Close()
 					}
 				}
 				h.lastUse = use
@@ -630,8 +634,8 @@ func lastUse(dir string) (Status, time.Time, error) {
 	return st, use, nil
 }
 
-// writeSynced writes a new file and flushes it to disk, so a rename that follows it never outlives it
-// in a crash of the node.
+// writeSynced writes a new file and flushes it and its directory entry to disk, so a rename that
+// follows it never outlives it in a crash of the node.
 func writeSynced(path string, data []byte) error {
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
 	if err != nil {
@@ -645,5 +649,13 @@ func writeSynced(path string, data []byte) error {
 		f.Close()
 		return err
 	}
-	return f.Close()
+	if err := f.Close(); err != nil {
+		return err
+	}
+	d, err := os.Open(filepath.Dir(path))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
 }

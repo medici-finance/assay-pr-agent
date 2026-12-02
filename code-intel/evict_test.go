@@ -798,6 +798,15 @@ func markAsAnotherUser(root string) int {
 	return 0
 }
 
+func mustStat(t *testing.T, path string) os.FileInfo {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return info
+}
+
 func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
@@ -808,21 +817,23 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 	if err := store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: now}); err != nil {
 		t.Fatal(err)
 	}
+	if info := mustStat(t, filepath.Join(store.HeadDir(repoName, sha1), usedMarker)); info.Mode().Perm()&0o020 == 0 {
+		t.Fatalf("the mark made with a ready status is not group-writable: %v", info.Mode())
+	}
 	backfilled := head(t, store, sha2, StateReady, 10, now.Add(-2*24*time.Hour))
 	os.Remove(filepath.Join(backfilled, usedMarker))
 	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
 	for _, dir := range []string{store.HeadDir(repoName, sha1), backfilled} {
-		info, err := os.Stat(filepath.Join(dir, usedMarker))
-		if err != nil || info.Mode().Perm()&0o020 == 0 {
-			t.Fatalf("a worker's use mark is not group-writable: %v %v", info.Mode(), err)
+		if info := mustStat(t, filepath.Join(dir, usedMarker)); info.Mode().Perm()&0o020 == 0 {
+			t.Fatalf("a worker's use mark is not group-writable: %v", info.Mode())
 		}
 	}
 	// A mark made before marks were group-writable is widened by the next pass.
 	earlier := head(t, store, sha3, StateReady, 10, now.Add(-2*24*time.Hour))
 	os.Chmod(filepath.Join(earlier, usedMarker), 0o640)
 	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
-	if info, err := os.Stat(filepath.Join(earlier, usedMarker)); err != nil || info.Mode().Perm()&0o020 == 0 {
-		t.Fatalf("an existing mark was not made group-writable: %v %v", info.Mode(), err)
+	if info := mustStat(t, filepath.Join(earlier, usedMarker)); info.Mode().Perm()&0o020 == 0 {
+		t.Fatalf("an existing mark was not made group-writable: %v", info.Mode())
 	}
 	marker := filepath.Join(store.HeadDir(repoName, sha1), usedMarker)
 	stale := now.Add(-3 * time.Hour)
@@ -842,8 +853,8 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 		if err := store.MarkUsed(repoName, sha1, time.Now()); err != nil {
 			t.Fatalf("a mark this user may write but does not own was not refreshed: %v", err)
 		}
-		if info, err := os.Stat(marker); err != nil || info.ModTime().Before(before) {
-			t.Fatalf("the mark's time did not move: %v %v", info.ModTime(), err)
+		if info := mustStat(t, marker); info.ModTime().Before(before) {
+			t.Fatalf("the mark's time did not move: %v", info.ModTime())
 		}
 		return
 	}
@@ -880,7 +891,7 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 	if err := run(group); err != nil {
 		t.Fatalf("the api could not refresh the worker's mark: %v", err)
 	}
-	if info, _ := os.Stat(marker); !info.ModTime().After(stale) {
+	if info := mustStat(t, marker); !info.ModTime().After(stale) {
 		t.Fatalf("the mark was not refreshed: %v", info.ModTime())
 	}
 	// A user outside the group still cannot.
