@@ -2,9 +2,11 @@ FROM python:3.12-slim-bookworm AS assay
 COPY assay /build/assay
 RUN pip install --no-cache-dir /build/assay
 FROM secprbench-harness:0.1.0
-USER root
+SHELL ["/bin/bash", "-o", "pipefail", "-c"]
+# root, then the base image's reviewer account (uid and gid 1000)
+USER 0
 RUN npm install -g @openai/codex@0.172.0 && codex exec --help | grep -q -- '--ignore-rules'
-USER reviewer
+USER 1000:1000
 COPY --from=assay /usr/local /opt/assay-python
 ENV LD_LIBRARY_PATH=/opt/assay-python/lib
 COPY adapter.py /opt/assay/adapter.py

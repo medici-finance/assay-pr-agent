@@ -1,6 +1,6 @@
 #!/bin/sh
 set -eu
-rig=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+rig=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$rig" rev-parse --show-toplevel)
 ctx=$(mktemp -d)
 trap 'rm -rf "$ctx"' EXIT

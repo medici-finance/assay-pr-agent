@@ -1,9 +1,9 @@
 #!/bin/sh
 set -eu
-rig=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+rig=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$rig" rev-parse --show-toplevel)
 mkdir "${1:?supply a new run-directory path}"
-work=$(CDPATH= cd -- "$1" && pwd)
+work=$(CDPATH='' cd -- "$1" && pwd)
 host="$work/secprbench"
 mkdir "$work/assay"
 git -C "$repo" archive 6b932215542b38d846b1fccaff5280f8f1fe375b src pyproject.toml LICENSE bench/development tests/fixtures/security_cases.json uv.lock > "$work/assay.tar"

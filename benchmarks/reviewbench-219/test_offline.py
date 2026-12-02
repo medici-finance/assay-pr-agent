@@ -273,6 +273,34 @@ time.sleep(60)
             with patch.object(verify_results, "ROOT", root):
                 verify_results.security()
 
+    def test_blank_cells_on_zero_call_assignments_do_not_loosen_the_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = "security-pr/runs/2026-12-01-basic-sol62"
+            shutil.copytree(verify_results.ROOT / directory, root / directory)
+            summary = root / directory / "summary.json"
+            body = json.loads(summary.read_bytes())
+            # The published OpenSSL repair made no calls and has blank token cells.
+            body["reviewer"]["input_tokens"] += 1000
+            summary.write_text(json.dumps(body))
+            with patch.object(verify_results, "ROOT", root), self.assertRaises(ValueError):
+                verify_results.security()
+
+    def test_mirror_timeout_falls_back_to_the_original_repository(self):
+        import run
+        urls = []
+
+        def git(*args, check=True):
+            if args[:2] == ("remote", "add"):
+                urls.append(args[3])
+            if args[0] == "fetch":
+                if "review-bench" in urls[-1]:
+                    raise subprocess.TimeoutExpired(["git", *args], 420)
+                return subprocess.CompletedProcess(args, 0)
+            return subprocess.CompletedProcess(args, 0)
+        run.fetch(git, "octo/repo", "a" * 40, "b" * 40)
+        self.assertEqual(urls, ["https://github.com/review-bench/octo_repo.git", "https://github.com/octo/repo.git"])
+
     def test_missing_published_token_field(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

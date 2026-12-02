@@ -27,16 +27,37 @@ def run_group(cmd, input, timeout, **kwargs):
     leave that binary running and spending usage that no receipt records."""
     process = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.PIPE, text=True, **kwargs)
-    try:
-        stdout, stderr = process.communicate(input, timeout=timeout)
-    finally:
+    def kill_group():
         try:
             os.killpg(process.pid, signal.SIGKILL)
         except (ProcessLookupError, PermissionError):
             pass  # Already empty, or only an unreaped leader is left.
+
+    try:
+        stdout, stderr = process.communicate(input, timeout=timeout)
+    except subprocess.TimeoutExpired as exc:
+        # Keep what the CLI printed before the deadline: it can include the turn's usage.
+        kill_group()
+        exc.stdout, exc.stderr = process.communicate()
+        raise
+    finally:
+        kill_group()
         process.kill()
         process.wait()
     return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
+
+
+def turn_usage(stdout):
+    """The usage of the one completed turn in Codex JSON output, or None."""
+    turns = []
+    for line in (stdout or "").splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue  # CLI warnings or progress text; usage comes from the turn event.
+        if isinstance(event, dict) and event.get("type") == "turn.completed":
+            turns.append(event.get("usage"))
+    return turns[0] if len(turns) == 1 else None
 
 
 
@@ -85,17 +106,14 @@ def main(login_dir):
             receipt = dict(model=MODEL, role="judge", effort="high", prompt_sha256=digest,
                            timestamp=start, usage=None, completed=False)
             try:
-                process = run_group(cmd, message, JUDGE_TIMEOUT, env=env, cwd=directory)
-                turns = []
-                for line in process.stdout.splitlines():
-                    try:
-                        event = json.loads(line)
-                    except ValueError:
-                        continue  # CLI warnings or progress text; usage comes from the turn event.
-                    if isinstance(event, dict) and event.get("type") == "turn.completed":
-                        turns.append(event.get("usage"))
-                if len(turns) == 1:
-                    receipt["usage"] = turns[0]
+                try:
+                    process = run_group(cmd, message, JUDGE_TIMEOUT, env=env, cwd=directory)
+                except subprocess.TimeoutExpired as exc:
+                    # A turn that completed before the CLI stalled was still billed: record it,
+                    # and keep the attempt failed.
+                    receipt["usage"] = turn_usage(exc.stdout)
+                    raise
+                receipt["usage"] = turn_usage(process.stdout)
                 if process.returncode or not receipt["usage"] or not answer.is_file():
                     raise ValueError("Sol subscription judge did not return a metered result")
                 receipt["completed"] = True

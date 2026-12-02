@@ -1,10 +1,10 @@
 #!/bin/sh
 # Stage the original code, judge and public corpus in a new disposable directory.
 set -eu
-rig=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+rig=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
 repo=$(git -C "$rig" rev-parse --show-toplevel)
 mkdir "${1:?supply a new run-directory path}"
-work=$(CDPATH= cd -- "$1" && pwd)
+work=$(CDPATH='' cd -- "$1" && pwd)
 mkdir "$work/reviewer"
 git -C "$repo" archive 14d0db62bfb9a418f8ce411446f2f3b769ff63ac -- src LICENSE README.md pyproject.toml uv.lock > "$work/assay.tar"
 tar xf "$work/assay.tar" -C "$work/reviewer"

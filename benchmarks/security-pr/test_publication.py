@@ -153,6 +153,36 @@ class FrozenRosterJudge(unittest.TestCase):
         self.assertTrue(receipt["completed"])
         self.assertEqual(receipt["usage"]["output_tokens"], 3)
 
+    def test_timed_out_judge_turn_keeps_its_usage(self):
+        roster, manifest = pilot()
+        turn = json.dumps(dict(type="turn.completed", usage=dict(input_tokens=7, output_tokens=3)))
+        login = subprocess.CompletedProcess([], 0, b"Logged in using ChatGPT", b"")
+
+        def judge_run(run, complete, **options):
+            complete("prompt", model="gpt-6.2-sol", paper_tools=False, no_web=True)
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            # A CLI that reports its completed turn and then stalls past the deadline.
+            codex = run / "bin" / "codex"
+            codex.parent.mkdir()
+            codex.write_text(f"#!{sys.executable}\nimport sys, time\nsys.stdin.read()\n"
+                             f"print({turn!r}, flush=True)\ntime.sleep(30)\n")
+            codex.chmod(0o755)
+            raw = json.dumps(roster).encode()
+            (run / "roster.json").write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            (run / "manifest.json").write_text(json.dumps(dict(manifest, roster_sha256=digest)))
+            env = {"SECPRBENCH_CODEX_AUTH_FILE": "", "PATH": str(codex.parent) + os.pathsep + os.environ["PATH"]}
+            with patch.object(sol_judge, "PILOT_SHA", digest), patch.object(sol_judge, "JUDGE_TIMEOUT", 2), \
+                    patch.object(sol_judge.subprocess, "run", return_value=login), \
+                    patch.object(sol_judge, "judge_run", judge_run), patch.dict(os.environ, env), \
+                    patch.object(sys, "argv", ["sol_judge.py", directory, "--roster", str(run / "roster.json")]), \
+                    self.assertRaises(subprocess.TimeoutExpired):
+                sol_judge.main(directory)
+            receipt, = [json.loads(p.read_text()) for p in (run / "sol-judge-usage").glob("*.json")]
+        self.assertFalse(receipt["completed"])
+        self.assertEqual(receipt["usage"], {"input_tokens": 7, "output_tokens": 3})
+
     def test_judge_timeout_stops_the_cli_helpers(self):
         with tempfile.TemporaryDirectory() as directory:
             marker = Path(directory, "helper.pid")

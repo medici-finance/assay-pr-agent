@@ -18,15 +18,18 @@ def total(records, field):
     return sum(int(row[field] or 0) for row in records)
 
 
-def verify_partial(records, field, expected):
-    """Check a token column. A blank cell is an assignment with an unmetered call: the summary
-    still counts every metered call, so the known cells give a lower bound."""
-    cells = [row[field] for row in records]
-    known = sum(int(cell) for cell in cells if cell)
+def verify_partial(records, field, expected, calls):
+    """Check a token column against its published total.
+
+    A blank cell on an assignment that made no calls is zero. A blank cell on an assignment that
+    made calls is an unmetered call: the published total still counts every metered call, so the
+    known cells give only a lower bound. Without such a cell the total must match exactly."""
+    known = sum(int(row[field]) for row in records if row[field])
+    unmetered = any(not row[field] and int(row[calls] or 0) > 0 for row in records)
     if expected is None:
         if known:
             raise ValueError(f"{field}: calculated {known}, expected no metered usage")
-    elif all(cells):
+    elif not unmetered:
         verify(known, expected, field)
     elif known > expected:
         raise ValueError(f"{field}: known assignments exceed the total {expected}")
@@ -94,10 +97,10 @@ def security():
         verify(value, float(ledger[field]), field)
     verify(total(records, "calls"), summary["reviewer"]["calls"], "calls")
     for key in ("input_tokens", "cached_input_tokens", "output_tokens"):
-        verify_partial(records, key, summary["reviewer"][key])
+        verify_partial(records, key, summary["reviewer"][key], "calls")
     verify(total(records, "judge_calls"), summary["judge"]["calls"], "judge_calls")
     for col, key in (("judge_input", "input_tokens"), ("judge_output", "output_tokens")):
-        verify_partial(records, col, summary["judge"][key])
+        verify_partial(records, col, summary["judge"][key], "judge_calls")
     print(f"security: {hits}/14 target hits, {summary['target_match_f1']:.2%} target-match F1")
 
 

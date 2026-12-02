@@ -1,7 +1,7 @@
 #!/bin/sh
 # Build the two upstream Dockerfiles with the pinned Linux binary on a Mac or Linux host.
 set -eu
-release=$(CDPATH= cd -- "${1:?supply pinned SecPRBench checkout}" && pwd)
+release=$(CDPATH='' cd -- "${1:?supply pinned SecPRBench checkout}" && pwd)
 rev=b05050d1a67d2f45bf9a6a649432ef8d34d7b8d7
 test "$(git -C "$release" rev-parse HEAD)" = "$rev"
 ctx=$(mktemp -d)
