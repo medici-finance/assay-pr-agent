@@ -23,12 +23,17 @@ for platform in $platforms; do
         *) echo "Unsupported platform: $platform (linux/amd64 and linux/arm64 only)" >&2; exit 1 ;;
     esac
 done
+# CHECK_ONLY=1 (a pull request): build, run the suite and the smoke test, push nothing.
+check_only=${CHECK_ONLY:-0}
 # Every published name has always carried amd64; a list without it would replace main and
-# latest with images amd64 hosts cannot run.
-case " $platforms " in
-    *" linux/amd64 "*) ;;
-    *) echo "PLATFORMS must include linux/amd64 (got: $platforms)" >&2; exit 1 ;;
-esac
+# latest with images amd64 hosts cannot run. A check pushes nothing, so it may test one
+# platform alone (the native arm64 pull request job).
+if [ "$check_only" != 1 ]; then
+    case " $platforms " in
+        *" linux/amd64 "*) ;;
+        *) echo "PLATFORMS must include linux/amd64 (got: $platforms)" >&2; exit 1 ;;
+    esac
+fi
 build_platforms=$(printf '%s' "$platforms" | tr ' ' ',')
 # Say why up front rather than leave it to the build's own refusal.
 case "$build_platforms" in
@@ -43,8 +48,6 @@ case "$build_platforms" in
         fi ;;
 esac
 
-# CHECK_ONLY=1 (a pull request): build, run the suite and the smoke test, push nothing.
-check_only=${CHECK_ONLY:-0}
 case "$check_only:$REF_KIND:$REF_NAME" in
     1:*) aliases= ;;
     0:branch:main) aliases="main latest" ;;

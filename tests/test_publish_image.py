@@ -381,6 +381,17 @@ class CheckOnlyTests(unittest.TestCase):
         self.assertTrue(runs and all("--network none" in c for c in runs))
         self.assertTrue(any("unittest discover" in c for c in runs))
 
+    def test_a_check_may_build_arm64_alone_but_a_publish_may_not(self):
+        calls = []
+        self.assertEqual(publish("pull_request", "7/merge", calls,
+                                 env_extra={"CHECK_ONLY": "1", "PLATFORMS": "linux/arm64"}), [])
+        [build] = [c for c in calls if c.startswith("build ")]
+        self.assertEqual(option(build, "--platform"), "linux/arm64")
+        run, calls = publish("branch", "main", env_extra={"PLATFORMS": "linux/arm64"}, check=False)
+        self.assertNotEqual(run.returncode, 0)
+        self.assertIn("must include linux/amd64", run.stderr)
+        self.assertEqual([c for c in calls if c.split()[0] in ("build", "push")], [])
+
     def test_without_check_only_a_pull_request_ref_builds_nothing(self):
         calls = []
         self.assertEqual(publish("pull_request", "7/merge", calls), [])
