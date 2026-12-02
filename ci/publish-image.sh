@@ -92,7 +92,7 @@ if [ "$run_suite" = 1 ]; then
         ci/smoke-laya.py ci/smoke-laya.sh ci/smoke-code-intel.sh ci/publish-image.sh ci/install-emulation.sh .github/workflows \
         Dockerfile laya-service/Dockerfile code-intel/Dockerfile code-intel/indexers/package.json code-intel/compare.py \
         compose.yaml compose.shepherd.yaml compose.trusted.yaml \
-        laya-service/cmd/laya-calibrate/questions.json .gitignore .dockerignore .env.example AGENTS.md README.md
+        laya-service/cmd/laya-calibrate/questions.json .gitignore .dockerignore .env.example AGENTS.md CONTRIBUTING.md README.md
 fi
 # Every check runs on every platform the push will publish, before any push. --pull never: the
 # platform's image must be the one just built, never a copy the registry already holds under

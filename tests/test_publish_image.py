@@ -553,8 +553,8 @@ class WorkflowTests(unittest.TestCase):
         # tests read these.
         for path in ("Dockerfile", "laya-service/Dockerfile", "ci/install-emulation.sh", "ci/smoke-laya.sh",
                      "compose.yaml", "compose.shepherd.yaml", "ci/trusted.py", ".gitignore", ".dockerignore",
-                     ".env.example", "AGENTS.md", "README.md", "compose.trusted.yaml", "ci/smoke-code-intel.sh",
-                     "ci/suite-audit.py"):
+                     ".env.example", "AGENTS.md", "CONTRIBUTING.md", "README.md", "compose.trusted.yaml",
+                     "ci/smoke-code-intel.sh", "ci/suite-audit.py"):
             self.assertRegex(archive, r"\s%s\s" % re.escape(path))
 
 
