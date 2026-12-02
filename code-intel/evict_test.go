@@ -780,9 +780,10 @@ func TestAQueryRefreshesTheUseMarkWholeOrByModule(t *testing.T) {
 	for _, byModule := range []bool{false, true} {
 		api, store := testAPI(t, Allowed)
 		body := `"path":"pkg/a.py","line":1,"column":5`
+		groups := func() []string { return nil }
 		if byModule {
 			api.cfg.MaxLoadBytes = 0
-			modularHead(t, api, store)
+			groups = modularHead(t, api, store)
 			body = `"path":"b/main.go","line":3,"column":4`
 		} else {
 			ready(t, store)
@@ -793,6 +794,9 @@ func TestAQueryRefreshesTheUseMarkWholeOrByModule(t *testing.T) {
 			t.Fatal(err)
 		}
 		query(t, api, "definition", body)
+		if got := strings.Join(groups(), " "); byModule && got != "go:b go:a" {
+			t.Fatalf("not loaded module by module: %q", got)
+		}
 		if info, err := os.Stat(marker); err != nil || !info.ModTime().After(old) {
 			t.Fatalf("byModule=%v: the query did not refresh the mark", byModule)
 		}
