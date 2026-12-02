@@ -450,6 +450,9 @@ def main(argv):
             print(f"valid: {len(entries)} entries, {len(loops)} loop account{'' if len(loops) == 1 else 's'}")
             return 0
         entries, loops = trusted_list(), trusted.loop_accounts()
+        if any(e.installation != HOST for e in loops):
+            # The checker judges github.com only: a loop account named elsewhere would silently do nothing.
+            raise trusted.TrustError(f"{trusted.LOOPS} names an account off {HOST}, which this check never applies")
         allowed, why = check(entries, argv[2], loops) if argv[1] == "check" else item(entries, *parsed, loops=loops)
     except (trusted.TrustError, Undecided, ValueError) as err:
         print(f"trusted: {err}", file=sys.stderr)

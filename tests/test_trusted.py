@@ -438,6 +438,8 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("the coordinator never copies or restates text from an untrusted account or another loop's item",
                       section)
         self.assertIn("none of the checker's loop-account refusals apply", section)
+        self.assertIn("the brief the coordinator dispatches says that the coordinator opened the issue", section)
+        self.assertIn("only when a person admitted it, as in step 3, or under the exception above", section)
         self.assertIn("With the list in the environment, `REVIEW_LOOP_ACCOUNTS` must be in the environment too", section)
         self.assertIn("**Owner-sanctioned work: an issue the coordinator opened**", section)
         self.assertIn("It does not cover a pull request the coordinator opened, an issue merely named in a worker's "
@@ -735,7 +737,8 @@ class TrustedScriptTests(unittest.TestCase):
             self.assertTrue(output.strip().endswith("author trusted: no, a loop account"), output)
             self.answers["comments"] = []
         # Read the same fail-closed way as the list: a setting that cannot be used decides nothing.
-        for value in ("loop", "", "loop:300@github", "loop:300@github.com,loop:300@github.com"):
+        for value in ("loop", "", "loop:300@github", "loop:300@github.com,loop:300@github.com",
+                      "loop:300@api.github.com"):  # a host the checker never judges would silently do nothing
             with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_LOOP_ACCOUNTS": value}):
                 self.assertEqual(self.run_script("check", "id:100@github.com")[0], 2)
                 self.assertEqual(self.item()[0], 2)
