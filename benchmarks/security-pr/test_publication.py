@@ -2,10 +2,13 @@ import contextlib
 import hashlib
 import io
 import json
+import os
+import signal
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -101,6 +104,7 @@ class FrozenRosterJudge(unittest.TestCase):
                     patch.object(sol_judge.subprocess, "run", return_value=login), \
                     patch.object(sol_judge, "judge_run", side_effect=lambda *a, **k: judged.append(a) or
                                  {"evals": {}, "errors": []}), \
+                    patch.dict(os.environ, {"SECPRBENCH_CODEX_AUTH_FILE": ""}), \
                     patch.object(sys, "argv", ["sol_judge.py", str(run), "--roster", str(run / "roster.json")]), \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                 try:
@@ -139,13 +143,39 @@ class FrozenRosterJudge(unittest.TestCase):
             digest = hashlib.sha256(raw).hexdigest()
             (run / "manifest.json").write_text(json.dumps(dict(manifest, roster_sha256=digest)))
             with patch.object(sol_judge, "PILOT_SHA", digest), patch.object(sol_judge.subprocess, "run", codex), \
+                    patch.object(sol_judge, "run_group", lambda cmd, message, timeout, **kw: codex(cmd)), \
                     patch.object(sol_judge, "judge_run", judge_run), \
+                    patch.dict(os.environ, {"SECPRBENCH_CODEX_AUTH_FILE": ""}), \
                     patch.object(sys, "argv", ["sol_judge.py", directory, "--roster", str(run / "roster.json")]), \
                     contextlib.redirect_stdout(io.StringIO()):
                 sol_judge.main(directory)
             receipt, = [json.loads(p.read_text()) for p in (run / "sol-judge-usage").glob("*.json")]
         self.assertTrue(receipt["completed"])
         self.assertEqual(receipt["usage"]["output_tokens"], 3)
+
+    def test_judge_timeout_stops_the_cli_helpers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            marker = Path(directory, "helper.pid")
+            # A launcher whose native helper would keep running after the launcher is killed.
+            script = ("import subprocess, sys, time\n"
+                      "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'], "
+                      "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                      f"open({str(marker)!r}, 'w').write(str(c.pid))\n"
+                      "time.sleep(30)\n")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                sol_judge.run_group([sys.executable, "-c", script], "", 2)
+            pid = int(marker.read_text())
+            deadline = time.monotonic() + 2
+            alive = True
+            while alive and time.monotonic() < deadline:
+                try:
+                    os.kill(pid, 0)
+                    time.sleep(0.05)
+                except ProcessLookupError:
+                    alive = False
+            if alive:
+                os.kill(pid, signal.SIGKILL)
+            self.assertFalse(alive, "the judge CLI's helper outlived the timeout")
 
     def test_off_roster_task_is_refused_before_judging(self):
         roster, manifest = pilot()

@@ -6,7 +6,12 @@ import subprocess
 import sys
 import tempfile
 import time
+import procgroup
 from quota import read_quota
+
+# A stop of the matcher's group reaches this process first: exit through cleanup so the quota
+# reader's own group is stopped too.
+procgroup.exit_on_signals()
 
 query=sys.stdin.read()
 env={k:os.environ[k] for k in ("HOME","CODEX_HOME","LANG","LC_ALL","PATH","TMPDIR","HTTPS_PROXY","NO_PROXY","SSL_CERT_FILE") if k in os.environ}

@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
@@ -16,6 +17,26 @@ from secprbench.harnesses.codex.__main__ import startup_options
 from rig import PILOT_SHA, bind_manifest
 
 MODEL = "gpt-6.2-sol"
+JUDGE_TIMEOUT = 360
+
+
+def run_group(cmd, input, timeout, **kwargs):
+    """Run cmd in its own process group and stop the whole group afterwards.
+
+    The npm codex launcher starts a native binary; on a timeout, killing only the launcher would
+    leave that binary running and spending usage that no receipt records."""
+    process = subprocess.Popen(cmd, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, text=True, **kwargs)
+    try:
+        stdout, stderr = process.communicate(input, timeout=timeout)
+    finally:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass  # Already empty, or only an unreaped leader is left.
+        process.kill()
+        process.wait()
+    return subprocess.CompletedProcess(cmd, process.returncode, stdout, stderr)
 
 
 
@@ -64,8 +85,7 @@ def main(login_dir):
             receipt = dict(model=MODEL, role="judge", effort="high", prompt_sha256=digest,
                            timestamp=start, usage=None, completed=False)
             try:
-                process = subprocess.run(cmd, env=env, cwd=directory, input=message, text=True,
-                                         capture_output=True, timeout=360)
+                process = run_group(cmd, message, JUDGE_TIMEOUT, env=env, cwd=directory)
                 turns = []
                 for line in process.stdout.splitlines():
                     try:

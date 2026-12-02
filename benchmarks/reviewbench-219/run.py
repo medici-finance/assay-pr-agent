@@ -90,7 +90,12 @@ try:
     futures = [pool.submit(review, i) for i in indices]
     for future in as_completed(futures):
         future.result()
-finally:
+except (SystemExit, KeyboardInterrupt):
+    # Interrupted: stop the reviews in flight. After an ordinary case failure they finish
+    # instead, so their receipts record the usage they already spent.
     stop.set()
     procgroup.stop_all()
+    raise
+finally:
+    stop.set()
     pool.shutdown(wait=True, cancel_futures=True)

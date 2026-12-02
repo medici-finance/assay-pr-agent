@@ -27,21 +27,36 @@ def _signal(group, sig):
 
 
 def stop(child, grace=10.0):
-    """Stop the child's process group, SIGTERM then SIGKILL, and reap the child."""
-    group = child.pid
-    for sig in (signal.SIGTERM, signal.SIGKILL):
-        if not _signal(group, sig):
+    """Stop the child's process group, SIGTERM then SIGKILL, and reap the child.
+
+    Once the group has been seen empty the child is marked stopped and never signalled again,
+    so a repeated stop cannot reach a process that has since reused the ID."""
+    with _lock:
+        if getattr(child, "_group_stopped", False):
             child.wait()
             return
+    group = child.pid
+    for sig in (signal.SIGTERM, signal.SIGKILL):
+        with _lock:
+            gone = getattr(child, "_group_stopped", False) or not _signal(group, sig)
+        if gone:
+            break
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
             child.poll()  # Reap the leader so only live members keep the group in existence.
-            if not _signal(group, 0):
-                child.wait()
-                return
+            with _lock:
+                gone = getattr(child, "_group_stopped", False) or not _signal(group, 0)
+            if gone:
+                break
             time.sleep(0.05)
+        if gone:
+            break
+    else:
+        child.wait()
+        raise RuntimeError(f"process group {group} did not exit")
+    with _lock:
+        child._group_stopped = True
     child.wait()
-    raise RuntimeError(f"process group {group} did not exit")
 
 
 def start(command, **kwargs):
@@ -79,7 +94,10 @@ def stop_all(grace=10.0):
         _closed = True
         children = list(_live)
     for child in children:
-        stop(child, grace)
+        try:
+            stop(child, grace)
+        finally:
+            forget(child)
 
 
 def exit_on_signals(signals=(signal.SIGTERM, signal.SIGHUP, signal.SIGINT)):

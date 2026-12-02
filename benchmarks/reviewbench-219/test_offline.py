@@ -125,6 +125,14 @@ time.sleep(60)
             with self.assertRaises(RuntimeError):
                 procgroup.start([sys.executable, "-c", "pass"])
 
+    def test_repeated_stop_sends_no_further_signals(self):
+        child = procgroup.start([sys.executable, "-c", "import time; time.sleep(30)"])
+        procgroup.stop(child, grace=2)
+        procgroup.forget(child)
+        with patch.object(procgroup.os, "killpg") as killpg:
+            procgroup.stop(child, grace=2)
+        killpg.assert_not_called()
+
     @staticmethod
     def _alive(pid, wait=2.0):
         deadline = time.monotonic() + wait
