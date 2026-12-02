@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -81,9 +84,8 @@ func (f kubeFunc) Post(ctx context.Context, path string, in, out any) error {
 }
 
 // answerByToken authenticates a token that starts with "good" as the reviewer, the one caller
-// the service accepts; its UID is the token, so the access review can tell the tokens apart. The
-// access review allows it, unless it starts with "goodno": that is the reviewer asking for what
-// its Role does not name. Every other token is the user "user-<token>", who is not the caller.
+// the service accepts, and allows it; its UID is the token, so the access review can tell the
+// tokens apart. Every other token is the user "user-<token>", who is not the caller.
 func answerByToken(in, out any) {
 	switch v := in.(type) {
 	case *tokenReview:
@@ -94,8 +96,7 @@ func answerByToken(in, out any) {
 			o.Status.User.Username = reviewer
 		}
 	case *subjectAccessReview:
-		out.(*subjectAccessReview).Status.Allowed = v.Spec.User == reviewer && strings.HasPrefix(v.Spec.UID, "good") &&
-			!strings.HasPrefix(v.Spec.UID, "goodno")
+		out.(*subjectAccessReview).Status.Allowed = v.Spec.User == reviewer && strings.HasPrefix(v.Spec.UID, "good")
 	}
 }
 
@@ -823,13 +824,70 @@ func TestARequestNeverWaitsOnAnotherRequestsReview(t *testing.T) {
 
 func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 	// Many requests at once over more keys than the caches hold, with the clock moving so that
-	// entries expire meanwhile: every answer is the one for that request's own token.
+	// entries expire meanwhile: every answer is the one for that request's own token and
+	// repository.
+	//
+	// Every allowed token is the one caller, so an allow's reason does not say whose it is. What
+	// tells the allowed tokens apart here is what each may ask about: token good<n> may ask about
+	// repository r<n> and no other. An allow for one token and its repository that is served to
+	// another token, or for another repository, is then the wrong answer.
+	//
+	// Two requests that are both allowed get the same answer, so one served the other's cached
+	// allow shows in neither. Two checks look for that. An allow must have had an access review
+	// of that token and repository at some time before: that catches it the first time only.
+	// And the caches themselves are read: whatever they hold must sit under the key of one of
+	// the requests made here and be that request's own answer. The table below works the key
+	// out as Authorize does, the hash of verb, repository and token, on purpose: change one
+	// and the other must follow. An entry that sits under a key of the table and came from
+	// another allowed request looks like that key's own, so the one-at-a-time test below
+	// (TestAnAllowedTokenIsReviewedForItself) counts the reviews instead.
 	var ticks atomic.Int64
+	var reviewed sync.Map // "<token> <repository>" of every access review asked
 	a := newAuth(nil)
 	a.MaxCached = 4
+	type answer struct {
+		request  string // "<token> asking about <repository>"
+		decision Decision
+		who      string // an allow's reason, and what a refusal's starts with
+	}
+	requests := map[[32]byte]answer{}
+	for n := 0; n < 6; n++ {
+		good, bad, own, next := "good"+strconv.Itoa(n), "bad"+strconv.Itoa(n), "r"+strconv.Itoa(n), "r"+strconv.Itoa((n+1)%6)
+		requests[sha256.Sum256([]byte("get\x00"+own+"\x00"+good))] = answer{good + " asking about " + own, Allowed, reviewer}
+		requests[sha256.Sum256([]byte("get\x00"+next+"\x00"+good))] = answer{good + " asking about " + next, Forbidden, reviewer}
+		requests[sha256.Sum256([]byte("get\x00"+own+"\x00"+bad))] = answer{bad + " asking about " + own, Forbidden, "user-" + bad}
+	}
+	word := map[Decision]string{Allowed: "an allow", Forbidden: "a refusal", Unauthenticated: "a 401", Unavailable: "an outage"}
+	misplaced := func() string {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for name, c := range map[string]*cache{"allows": &a.allows, "refusals": &a.refusals} {
+			for key, element := range c.byKey {
+				held := element.Value.(cached)
+				what := fmt.Sprintf("the cache of %s holds %s (%q)", name, word[held.decision], held.reason)
+				want, known := requests[key]
+				switch {
+				case !known:
+					return what + " under a key that is the key of no request made here"
+				case held.key != key:
+					return what + " whose own key is not the key it is stored under, which is the key of " + want.request
+				case held.decision != want.decision || (held.decision == Allowed && held.reason != want.who) ||
+					(held.decision == Forbidden && !strings.HasPrefix(held.reason, want.who+" ")):
+					return fmt.Sprintf("%s under the key of %s, whose answer is %s for %s", what, want.request, word[want.decision], want.who)
+				}
+			}
+		}
+		return ""
+	}
 	a.API = kubeFunc(func(_ context.Context, _ string, in, out any) error {
 		runtime.Gosched() // so that reviews overlap, on one processor too
 		answerByToken(in, out)
+		if asked, ok := in.(*subjectAccessReview); ok {
+			token, repo := asked.Spec.UID, asked.Spec.ResourceAttributes.Name
+			reviewed.Store(token+" "+repo, true)
+			answer := out.(*subjectAccessReview)
+			answer.Status.Allowed = answer.Status.Allowed && repo == "r"+strings.TrimPrefix(token, "good")
+		}
 		return nil
 	})
 	a.now = func() time.Time { return time.Unix(1000, 0).Add(time.Duration(ticks.Add(1)) * 50 * time.Millisecond) }
@@ -839,26 +897,43 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 300; i++ {
-				// Three kinds of token: the reviewer allowed, the reviewer refused by the access
-				// review, and another user refused before it. An allow carries the caller's name,
-				// one name for every allowed token; a refusal starts with the refused user's.
-				token, want, who := "good"+strconv.Itoa((g+i)%6), Allowed, reviewer
+				// Three kinds of request: a token asking about its own repository, allowed; the
+				// same token asking about the next token's repository, refused by the access
+				// review; and another user, refused before it. An allow carries the caller's name
+				// and a refusal starts with the refused user's.
+				n := (g + i) % 6
+				token, repo, want, who := "good"+strconv.Itoa(n), "r"+strconv.Itoa(n), Allowed, reviewer
 				switch i % 3 {
 				case 1:
-					token, want = "goodno"+strconv.Itoa((g+i)%6), Forbidden
+					repo, want = "r"+strconv.Itoa((n+1)%6), Forbidden
 				case 2:
-					token, want = "bad"+strconv.Itoa((g+i)%6), Forbidden
+					token, want = "bad"+strconv.Itoa(n), Forbidden
 					who = "user-" + token
 				}
-				d, reason := a.Authorize(context.Background(), token, "get", "r")
+				d, reason := a.Authorize(context.Background(), token, "get", repo)
 				if d != want || (d == Allowed && reason != who) || (d == Forbidden && !strings.HasPrefix(reason, who+" ")) {
-					t.Errorf("%s: %v %q", token, d, reason)
+					t.Errorf("%s asking about %s: %v %q", token, repo, d, reason)
+					return
+				}
+				if _, asked := reviewed.Load(token + " " + repo); d == Allowed && !asked {
+					t.Errorf("%s asking about %s: allowed, and no access review was asked about it", token, repo)
+					return
+				}
+				if wrong := misplaced(); wrong != "" {
+					t.Errorf("after %s asked about %s: %s", token, repo, wrong)
 					return
 				}
 			}
 		}()
 	}
 	wg.Wait()
+	// Another user is refused before the access review: none was asked about a bad token.
+	reviewed.Range(func(key, _ any) bool {
+		if strings.HasPrefix(key.(string), "bad") {
+			t.Errorf("an access review was asked about %s", key)
+		}
+		return true
+	})
 	for name, c := range map[string]*cache{"allows": &a.allows, "refusals": &a.refusals} {
 		if n := c.order.Len(); n > 4 || n != len(c.byKey) {
 			t.Errorf("%s: %d in order, %d by key, limit 4", name, n, len(c.byKey))
@@ -866,6 +941,59 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 	}
 	if a.flights != nil {
 		t.Errorf("%d flights kept with no review under way", len(a.flights))
+	}
+}
+
+// Every allowed token is the one caller and gets the same answer, so a request that is served
+// another token's cached allow looks right. The reviews show it: a token's first request must
+// ask Kubernetes about that very token, however many other tokens' allows for the same
+// repository are cached, and its second must ask nothing. One request at a time, on a clock
+// that stands still.
+//
+// The tokens are long and alike, as real ones are: they share all but their last byte, and two
+// of them differ only in the case of that letter. They all ask about one repository, as the
+// reviewer's tokens do from one hour to the next.
+func TestAnAllowedTokenIsReviewedForItself(t *testing.T) {
+	const alike = "good-Made-Up-Token-of-One-ServiceAccount-in-Mixed-Case-number-"
+	tokens := []string{alike + "0", alike + "1", alike + "2", alike + "3", alike + "q", alike + "Q"}
+	var asked []string // "<token> <repository>" of each access review, in the order asked
+	a := newAuth(nil)
+	a.MaxCached = 16 // every allow below stays cached
+	a.now = func() time.Time { return time.Unix(1000, 0) }
+	a.API = kubeFunc(func(_ context.Context, _ string, in, out any) error {
+		answerByToken(in, out)
+		if review, ok := in.(*subjectAccessReview); ok {
+			asked = append(asked, review.Spec.UID+" "+review.Spec.ResourceAttributes.Name)
+		}
+		return nil
+	})
+	var want []string
+	for n, token := range tokens {
+		if d, reason := a.Authorize(context.Background(), token, "get", "r"); d != Allowed || reason != reviewer {
+			t.Fatalf("token %d: %v %q", n, d, reason)
+		}
+		if want = append(want, token+" r"); !slices.Equal(asked, want) {
+			t.Fatalf("token %d asking for the first time: %d access reviews, the last about %q; want %d, the last about itself",
+				n, len(asked), asked[max(len(asked)-1, 0):], len(want))
+		}
+	}
+	// Asked again, each is answered from its own entry.
+	for n, token := range tokens {
+		if d, _ := a.Authorize(context.Background(), token, "get", "r"); d != Allowed || len(asked) != len(tokens) {
+			t.Fatalf("token %d asked again: %v after %d access reviews, want an allow and still %d", n, d, len(asked), len(tokens))
+		}
+	}
+	// A token asking about another repository is another question, and no other token's allow
+	// for its own repository answers it.
+	for n, token := range tokens {
+		repo := "r" + strconv.Itoa(n)
+		if d, _ := a.Authorize(context.Background(), token, "get", repo); d != Allowed {
+			t.Fatalf("token %d asking about %s: %v", n, repo, d)
+		}
+		if want = append(want, token+" "+repo); !slices.Equal(asked, want) {
+			t.Fatalf("token %d asking about %s for the first time: %d access reviews, the last about %q; want %d, the last about itself",
+				n, repo, len(asked), asked[max(len(asked)-1, 0):], len(want))
+		}
 	}
 }
 
