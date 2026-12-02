@@ -35,7 +35,7 @@ class TestReleasePin(unittest.TestCase):
             git("replace", pin["commit"], git("rev-parse", "HEAD"))
             self.assertEqual(assay_pin.make_pin(repo, "", "v1"), pin)
             init.write_bytes(b"")
-            with patch.dict(sys.modules, {"cursor_pr": types.SimpleNamespace(__file__=str(init))}):
+            with patch.object(assay_pin.importlib.util, "find_spec", return_value=types.SimpleNamespace(origin=str(init))):
                 self.assertEqual(assay_pin.verify_package(pin), pin["commit"])
                 init.write_text("different = True")
                 with self.assertRaisesRegex(ValueError, "differs"):

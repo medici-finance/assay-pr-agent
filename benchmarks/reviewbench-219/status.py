@@ -1,6 +1,7 @@
 """Write the paired ReviewBench comparison using only PRs scored in both arms."""
 from collections import Counter
 from datetime import datetime
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -28,7 +29,17 @@ assert len(expected)==219 and set(paired)<=expected
 legacy = "14d0db62bfb9"
 pin_path = root / "assay-pin.json"
 pin = json.loads(pin_path.read_bytes()) if pin_path.exists() else {"commit": legacy, "tag": None}
+def file_hash(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
 for tier in tiers:
+    if pin["tag"] is not None:
+        for key, score in scores[tier].items():
+            candidate = root / tier / "findings" / (key + ".json")
+            receipt_path = root / tier / "receipts" / (key + ".json")
+            if (score.get("candidate_sha256") != file_hash(candidate)
+                    or json.loads(candidate.read_bytes()).get("receipt_sha256") != file_hash(receipt_path)):
+                raise ValueError("score, candidate, and reviewer receipt do not match")
     for receipt in receipts[tier].values():
         meta = receipt["benchmark"]
         if meta["assay_commit"] != pin["commit"] or meta.get("assay_tag") != pin["tag"]:

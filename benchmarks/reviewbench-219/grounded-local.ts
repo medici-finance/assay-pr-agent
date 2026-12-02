@@ -39,7 +39,9 @@ async function ask(prompt:string):Promise<any> {
 }
 async function grade(tier:string,key:string) {
   const dir=path.join(root,tier);
-  const candidate=read(path.join(dir,"findings",key+".json"));
+  const raw = fs.readFileSync(path.join(dir,"findings",key+".json"));
+  const candidate = JSON.parse(raw.toString("utf8"));
+  const candidate_sha256 = crypto.createHash("sha256").update(raw).digest("hex");
   const golden=read(path.join("golden",key+".json"));
   if(candidateIdentityProblem(candidate.pr,golden.pr)||prKey(candidate.pr)!==key) throw Error("PR identity mismatch");
   const cf=candidate.findings, gf=golden.findings;
@@ -68,7 +70,7 @@ async function grade(tier:string,key:string) {
     const refs=[...resolved.matchedToGolden.values()].filter(isIn);
     strata[severity]={goldenTP:gold.length,coveredTP:gold.filter((i:number)=>resolved.coveredGolden.has(i)).length,matched:refs.length,matchedTP:refs.filter(i=>gf[i].tp_fp==="tp").length};
   }
-  save(path.join(dir,"grounded",key+".json"),{key,tier,model:"gpt-6.2-sol",judge:"Codex GPT-6.2 Sol (ChatGPT subscription)",scope:"grounded",findings:cf.length,unmatched:resolved.unmatched.size,strata,mapping});
+  save(path.join(dir,"grounded",key+".json"),{key,tier,candidate_sha256,model:"gpt-6.2-sol",judge:"Codex GPT-6.2 Sol (ChatGPT subscription)",scope:"grounded",findings:cf.length,unmatched:resolved.unmatched.size,strata,mapping});
 }
 const tasks=manifest.flatMap((p:any)=>["regular","max"].map(tier=>({key:prKey(p),tier}))).slice(0,sanity?2:438);
 if (process.argv.includes("--check")) {

@@ -50,7 +50,11 @@ tag=
 rig="$PWD/benchmarks/security-pr"
 work="$PWD/.benchmark-runs/secprbench"
 mkdir -p "$(dirname "$work")"
-"$rig/prepare.sh" "$work" ${tag:+--tag "$tag"}
+if [ -n "$tag" ]; then
+  "$rig/prepare.sh" "$work" --tag "$tag"
+else
+  "$rig/prepare.sh" "$work"
+fi
 host="$work/secprbench"
 envdir="$work/env"
 frozen="$work/cohorts"

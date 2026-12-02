@@ -1,6 +1,7 @@
 """Resolve a local release tag once and verify the Assay package used by a benchmark."""
 import argparse
 import hashlib
+import importlib.util
 import json
 from pathlib import Path
 import re
@@ -40,8 +41,10 @@ def load_pin(path):
 
 
 def verify_package(pin):
-    import cursor_pr
-    package = Path(cursor_pr.__file__).resolve().parent
+    spec = importlib.util.find_spec("cursor_pr")
+    if spec is None or not spec.origin:
+        raise ValueError("Assay package unavailable")
+    package = Path(spec.origin).resolve().parent
     actual = {}
     for path in package.rglob("*"):
         relative = path.relative_to(package)
@@ -66,7 +69,7 @@ if __name__ == "__main__":
     if args.from_pin:
         result = load_pin(args.from_pin)
         expected = make_pin(args.repo, result["commit"], None)
-        if dict(result, tag=None) != expected:
+        if (result["tag"] is None and result["commit"] != args.default_commit) or dict(result, tag=None) != expected:
             parser.error("saved pin differs from its Git tree")
     else:
         result = make_pin(args.repo, args.default_commit, args.tag)

@@ -1,6 +1,7 @@
 """Run the pinned Assay reviewer and write one normalized ReviewBench result."""
 import contextlib
 import io
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -16,11 +17,11 @@ _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
 sys.dont_write_bytecode = True
 
-from cursor_pr import bench, cli, engine
 
 root = Path(__file__).resolve().parent
 pin = load_pin(root / "assay-pin.json")
 commit = verify_package(pin)
+from cursor_pr import bench, cli, engine
 index, tier, repo = sys.argv[1:]
 assert tier in ("regular", "max")
 case = json.loads((root / "manifest.json").read_text())[int(index)]
@@ -64,5 +65,6 @@ if not budget_abstention and status not in {"reviewed", "partial", "degraded", "
     sys.exit(2)
 findings = [{"file": r["path"], "start_line": r["line"], "end_line": r.get("end_line") or r["line"],
              "message": r["title"] + ". " + r["message"], "producer": agent} for r in report["findings"]]
-save(root / tier / "findings" / (key + ".json"), {"pr": {k:case[k] for k in ("repo","base","head")} | {"pr_number":int(case["pr_number"])}, "agent":agent, "findings":findings})
+receipt_hash = hashlib.sha256((root / tier / "receipts" / (key + ".json")).read_bytes()).hexdigest()
+save(root / tier / "findings" / (key + ".json"), {"receipt_sha256": receipt_hash, "pr": {k:case[k] for k in ("repo","base","head")} | {"pr_number":int(case["pr_number"])}, "agent":agent, "findings":findings})
 print(f"{key} {tier}: {status}, {len(findings)} findings", flush=True)

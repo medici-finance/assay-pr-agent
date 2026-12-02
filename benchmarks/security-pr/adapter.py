@@ -16,11 +16,17 @@ _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
 sys.dont_write_bytecode = True
 
+pin_file = Path(__file__).with_name("assay-pin.json")
+if pin_file.exists():
+    from assay_pin import load_pin, verify_package
+    REVISION = verify_package(load_pin(pin_file))
+else:
+    REVISION = "6b932215542b38d846b1fccaff5280f8f1fe375b"
+
 from cursor_pr import engine, login, security, severity
 from cursor_pr.source import File
 
 MODEL = "gpt-6.2-sol"
-REVISION = "6b932215542b38d846b1fccaff5280f8f1fe375b"
 CAPS = {"basic": 6000, "native-width": 12000, "max-width": 60000}
 
 
@@ -106,7 +112,6 @@ def review(data, profile, meter, estimate):
 
 
 def main():
-    global REVISION
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--input", required=True, type=Path)
     ap.add_argument("--output", required=True, type=Path)
@@ -115,12 +120,8 @@ def main():
     ap.add_argument("--estimate", action="store_true")
     ap.add_argument("--expected-revision")
     args = ap.parse_args()
-    pin_file = Path(__file__).with_name("assay-pin.json")
-    if args.expected_revision or pin_file.exists():
-        from assay_pin import load_pin, verify_package
-        REVISION = verify_package(load_pin(pin_file))
-        if args.expected_revision and args.expected_revision != REVISION:
-            ap.error("security reviewer image differs from requested commit")
+    if args.expected_revision and (not pin_file.is_file() or args.expected_revision != REVISION):
+        ap.error("security reviewer image differs from requested commit")
     assignment = os.environ.get("SECPRBENCH_RUN_ID", "")
     if not re.fullmatch("[a-f0-9]{12}", assignment):
         ap.error("expected an opaque SECPRBENCH_RUN_ID")
