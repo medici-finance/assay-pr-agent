@@ -1963,6 +1963,9 @@ class EditEvidenceTest(unittest.TestCase):
         # An absolute import there goes by the search path, where pkg/sub/pkg/config.py may be what is found.
         again = self.commit({"pkg/sub/run.py": "pass\n", "pkg/sub/job.py": "from pkg.config import load\ncfg = load(name)\n"})
         self.assertEqual(self.evidence(base, again, shown="pkg/config.py"), [])
+        through = self.commit({"pkg/sub/job.py": "pass\n", "pkg/sub/run.py": "from .. import config\ncfg = config.load(name)\n",
+                               "pkg/__init__.py": "from .settings import config\n"})
+        self.assertEqual(self.evidence(base, through, shown="pkg/config.py"), [])
         # A relative import names one file. It is no caller of another whose path ends in the same names.
         for text in ("from .config import load\nload(1)\n", "from . import config\nconfig.load(1)\n"):
             self.assertEqual(edit_evidence.call_lines(edit_evidence.parse("app/tasks.py", text), "load", "backend/app/config.py"), set())
@@ -1971,7 +1974,8 @@ class EditEvidenceTest(unittest.TestCase):
             return edit_evidence.call_sites(edit_evidence.parse(path, text), "load", "pkg/config.py")
         # True: bound to the source whatever the search path is. False: by a name another module may answer to.
         self.assertEqual(sites("from ..config import load\nload(1)\n"), {2: True})
-        self.assertEqual(sites("from .. import config\nconfig.load(1)\n"), {2: True})
+        # A module taken from its package may be what the package's __init__ binds under that name.
+        self.assertEqual(sites("from .. import config\nconfig.load(1)\n"), {2: False})
         self.assertEqual(sites("from pkg.config import load\nload(1)\nimport pkg.config\npkg.config.load()\n"), {2: False, 4: False})
         self.assertEqual(sites("try:\n    from ..config import load\nexcept ImportError:\n    from pkg.config import load\nload(1)\n"),
                          {5: False})
@@ -2028,18 +2032,24 @@ class EditEvidenceTest(unittest.TestCase):
                          [("route", "web/d.js", "/by-name", ""), ("route", "web/d.js", "/app", "")])
         self.assertEqual({path for path, _ in blobs.parsed_files}, {"web/a.js", "web/b.js", "web/c.js", "web/d.js"})
 
-    def test_a_name_a_function_declares_for_itself_is_not_an_outer_router(self):
-        # However it declares it: a destructured or defaulted parameter, a destructuring, a bare let.
-        text = ('const api = express.Router();\napi.get("/a", h);\nfunction f({ api }) { api.get("/b"); }\n'
-                'function g(api = client) { api.get("/c"); }\nfunction h({ app }: Deps) { app.get("/d", h); }\n'
-                'function i() { let api; api = make(); api.get("/e"); }\n'
-                'function j() { const { api } = useServices(); api.get("/f"); }\n'
-                'function k({ v1: api }) { api.get("/g"); }\nfunction l([api]) { api.get("/h"); }\n'
-                'function m(...api) { api.get("/i"); }\nfunction n(other = api) { api.get("/n", h); }\n')
-        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.ts", text)), [(2, "/a"), (5, "/d"), (11, "/n")])
-        # A constructor named create is no call of axios.create, and nothing to fail on.
-        self.assertEqual(edit_evidence.routes(edit_evidence.parse("web.js", 'const c = new create();\nc.get("/x");\n'
-                                                                            'const d = new Pool.create();\nd.get("/y");\n')), [])
+    def test_what_a_javascript_name_was_declared_as_stands(self):
+        # Where a name is declared again without a value, destructured, or assigned by a loop, the
+        # receiver is what it was declared as: a literal or a client is no router by its name.
+        def routes(text, path="web.js"):
+            return edit_evidence.routes(edit_evidence.parse(path, text))
+        for first, expected in (("var app = {};", []), ("var app = axios.create();", []), ("var app = express();", [(3, "/x")])):
+            for again in ("var app;", "var { app } = other;", "var [app] = others;"):
+                with self.subTest(first=first, again=again):
+                    self.assertEqual(routes(f'{first}\n{again}\napp.get("/x", h);\n'), expected)
+        loops = 'let api = express.Router();\nfor (%s of list) { api.get("/orders", h); }\n'
+        self.assertEqual(routes(loops % "{ api }"), [(2, "/orders")])
+        self.assertEqual(routes(loops % "[api]"), [(2, "/orders")])
+        self.assertEqual(routes(loops % "const api"), [])  # A loop variable of that name is its own, as before.
+        for inner in ("function f({ app }) { app.get(\"/x\", h); }", "function f() { let app; app.get(\"/x\", h); }",
+                      "function f() { const { app } = deps; app.get(\"/x\", h); }", "function f(...app) { app.get(\"/x\", h); }"):
+            for outer in ("const app = {};", "const app = axios.create();"):
+                with self.subTest(outer=outer, inner=inner):
+                    self.assertEqual(routes(f"{outer}\n{inner}\n"), [])
 
     def test_an_import_a_scope_holds_more_of_than_the_base_did_is_new(self):
         first = 'describe("a", () => {\n  const db = require("./db");\n  it("x", () => { db.x(); });\n});\n'
@@ -2065,12 +2075,30 @@ class EditEvidenceTest(unittest.TestCase):
                                              'f(() => { require("./c"); });\nfunction named() { h(() => { require("./d"); }); }\n')
         self.assertEqual([(module, scope) for _, _, module, _, scope, _ in edit_evidence.imports(nested)],
                          [("./a", ("", "")), ("./b", ("", "")), ("./c", ("",)), ("./d", ("named", ""))])
-        # Python scopes all have names; the count is the same rule there.
-        body = "def run(fast):\n    from lib import helper\n    helper()\n" + "    x = 1\n" * 8 + "{}    return 1\n"
-        base = self.commit({"lib.py": "def helper(): pass\n", "app.py": body.format("")})
-        head = self.commit({"app.py": body.format("    if fast:\n        from lib import helper\n")})
-        self.assertEqual(self.evidence(base, head), ["Import target lib.py:1: def helper(): pass"])
-        self.assertEqual(self.evidence(head, self.commit({"app.py": body.format("    from lib import helper  # again\n")})), [])
+        # A line that keeps its import and gains a name gives the name it gained first, whichever of
+        # the two statements the patch shows as the added one: here it is the first, and the names a
+        # statement may give are not used up by those the base had one of.
+        names = "".join(f"export const {name} = 1;\n" for name in "abcd")
+        kept = 'describe("a", () => {\n  const { a, b, c%s } = require("./lib");\n});\n'
+        added = 'describe("b", () => {\n  const { a, b, c } = require("./lib");\n});\n'
+        base = self.commit({"lib.js": names, "t.js": kept % ""})
+        head = self.commit({"t.js": kept % ", d" + added})
+        self.assertEqual(self.git("diff", base, head, "--", "t.js").count("\n+  const"), 1)
+        self.assertEqual(self.evidence(base, head), ["Import target lib.js:4: export const d = 1;"]
+                         + [f"Import target lib.js:{line}: export const {name} = 1;" for line, name in enumerate("ab", 1)])
+        # And where the changed line comes first and the added statement second, each gives its own.
+        head = self.commit({"t.js": kept % ", d" + added.replace(";\n", "; // b\n", 1)})
+        self.assertEqual(self.git("diff", base, head, "--", "t.js").count("\n+  const"), 2)
+        self.assertEqual(self.evidence(base, head), ["Import target lib.js:4: export const d = 1;"]
+                         + [f"Import target lib.js:{line}: export const {name} = 1;" for line, name in enumerate("abc", 1)])
+        # A scope with a name is one scope in the base and in the head. What it imported, it imports:
+        # a second import of the name in it is not new, and no changed line that keeps its import is.
+        body = "def run(fast):\n    from lib import a, b, c{}\n    a()\n" + "    x = 1\n" * 8 + "{}    return 1\n"
+        base = self.commit({"lib.py": "".join(f"def {name}(): pass\n" for name in "abcd"), "app.py": body.format("", "")})
+        head = self.commit({"app.py": body.format(", d", "    if fast:\n        from lib import a, b, c\n")})
+        self.assertEqual(self.evidence(base, head), ["Import target lib.py:4: def d(): pass"])
+        again = self.commit({"app.py": body.format(", d  # kept", "    if fast:\n        from lib import a, b, c\n    from lib import d\n")})
+        self.assertEqual(self.evidence(head, again), [])
 
     def test_a_symbolic_link_is_not_taken_for_a_module_by_its_name(self):
         # What a link is depends on its target, which is not read: a link to the package looked for, and

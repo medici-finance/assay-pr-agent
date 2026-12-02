@@ -723,10 +723,11 @@ def call_sites(parsed, name, source):
     the chain starts at a parameter such as self or cls, at a local, or at an import of another module
     (import json; json.load()). Comments, strings and docstrings hold no calls.
 
-    A relative import names one file, so it counts only when that file is the source, and then no
-    module elsewhere can be what the caller means (True). So it is for the source's own calls of its
-    def. An absolute import, or a name nothing binds, is the source's by a name another module nearer
-    the caller may answer to (False)."""
+    A relative import names one file, so it counts only when that file is the source. A name taken
+    from it (from ..config import load) is then the source's whatever module elsewhere answers to the
+    same name (True), and so is the source's own call of its def. An absolute import, a name nothing
+    binds, or a call through the module itself (config.load()), which a package may bind to something
+    else, is the source's by a name another module nearer the caller may answer to (False)."""
     if parsed is None or not parsed.python:
         return {}
     stem = module_stem(source)
@@ -773,9 +774,10 @@ def call_sites(parsed, name, source):
         if rest is None:
             return bare, fixed
         # Every module the root may be, followed by the rest of the chain, must be a name of the source.
-        found = (absolute <= {module.removesuffix(rest) for module in own if module.endswith(rest)}
-                 and relative <= ({whole.removesuffix(rest)} if whole.endswith(rest) else set()))
-        return found, found and not absolute
+        # A module taken from its package (from .. import config) may be what the package's __init__
+        # binds under that name: never ours whatever the search path is.
+        return (absolute <= {module.removesuffix(rest) for module in own if module.endswith(rest)}
+                and relative <= ({whole.removesuffix(rest)} if whole.endswith(rest) else set())), False
     found = {}
     for node, envs in sites:
         function = node.func
@@ -804,64 +806,25 @@ def call_sites(parsed, name, source):
 
 # Routes -------------------------------------------------------------------------------------------
 
-def js_callee(value):
-    """What a call or a `new` makes its value with, or None for any other value."""
-    return (value.child_by_field_name("function") if value.type == "call_expression"
-            else value.child_by_field_name("constructor") if value.type == "new_expression" else None)
-
-
-def js_made(parsed, value):
-    """The last name of that: Router for express.Router()."""
-    callee = js_callee(value)
-    return js_receiver(parsed, callee) if callee is not None else ""
-
-
-def js_pattern_names(parsed, pattern):
-    """The names a declaration or a parameter binds: api for api, { api }, { v1: api }, [api], ...api
-    and api = fallback. The fallback of a default is not one of them."""
-    names, stack = [], [pattern]
-    while stack:
-        node = stack.pop()
-        if node.type in ("identifier", "shorthand_property_identifier_pattern"):
-            names.append(parsed.node_text(node))
-        elif node.type.endswith("assignment_pattern"):  # api = fallback, and { api = fallback }
-            stack.append(node.child_by_field_name("left"))
-        elif node.type.endswith("parameter"):  # TypeScript: (app: App), (app?: App); the type binds nothing.
-            stack.append(node.child_by_field_name("pattern"))
-        elif node.type == "pair_pattern":
-            stack.append(node.child_by_field_name("value"))
-        elif node.type in ("object_pattern", "array_pattern", "rest_pattern"):
-            stack.extend(node.named_children)
-    return names
-
-
 def js_bindings(parsed):
     """JS/TS: id of each holder (a block, a function, a catch clause, a for-in loop) -> name -> whether
     it declares the name as an app or router (express(), express.Router()), as a client or a literal
-    (False), or as something else (None: judged by its name). An imported name is something else:
-    what its module exports is not read."""
+    (False), or as something else (None: judged by its name)."""
     found = {}
-
-    def bind(names, name, verdict):
-        names[name] = True if True in (names.get(name), verdict) else verdict
     for node, parent, _, holders in js_nodes(parsed):
         kind = node.type
         if kind == "variable_declarator":
             name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
-            if name is None:
+            if name is None or value is None or name.type != "identifier":
                 continue
-            names = found.setdefault(holders[0], {})
-            if name.type != "identifier":
-                # A destructuring binds each of its names, which then is no outer name: judged by its own name.
-                for local in js_pattern_names(parsed, name):
-                    bind(names, local, None)
-                continue
-            made = js_made(parsed, value) if value is not None else ""
-            bind(names, parsed.node_text(name), (
-                None if value is None  # let api; declares it all the same.
-                else True if made in ROUTER_FACTORIES
-                else False if value.type in ("object", "array") or CLIENT.search(made)
-                or (made == "create" and parsed.node_text(js_callee(value)).startswith("axios.")) else None))
+            callee = (value.child_by_field_name("function") if value.type == "call_expression"
+                      else value.child_by_field_name("constructor") if value.type == "new_expression" else None)
+            made = js_receiver(parsed, callee) if callee is not None else ""
+            verdict = (True if made in ROUTER_FACTORIES
+                       else False if value.type in ("object", "array") or CLIENT.search(made)
+                       or (made == "create" and parsed.node_text(callee).startswith("axios.")) else None)
+            names, name = found.setdefault(holders[0], {}), parsed.node_text(name)
+            names[name] = True if True in (names.get(name), verdict) else verdict
             continue
         # A parameter, a catch name or a loop variable shadows outer names: judged by its own name.
         if kind == "formal_parameters":  # Kept under the function; a function type holds no call to look it up.
@@ -873,8 +836,10 @@ def js_bindings(parsed):
         else:
             continue
         for item in items:
-            for local in js_pattern_names(parsed, item) if item is not None else ():  # ({ api }), ([api]), (api = fallback)
-                found.setdefault(holder, {})[local] = None
+            if item is not None and item.type.endswith("parameter"):  # TypeScript: (app: App), (app?: App)
+                item = item.child_by_field_name("pattern") or item
+            if item is not None and item.type == "identifier":
+                found.setdefault(holder, {})[parsed.node_text(item)] = None
     return found
 
 
@@ -1122,27 +1087,36 @@ def signals_of(file, parsed, shown, blobs, deadline):
     if deadline is not None and time.monotonic() >= deadline:
         yield None  # The parses above may have used the share.
         return
-    # A name is new where the head imports it more times in a scope than the base did, wherever they
-    # were: a moved import is not looked up, but the same import added to another function is. So is
-    # one added to a second callback of two side by side, which share a scope as they have no names.
+    # Names the base already imported in the same scope are not new, wherever they were: a moved
+    # import is not looked up, but the same import added to another function is.
+    # Callbacks side by side have no names and share a scope. There the base's imports are counted, and
+    # matched to the head's: first to those on lines the patch leaves alone, then to those on changed
+    # lines in the order they are written. Only what is left over is new.
     known = Counter((scope, module, name) for _, _, module, name, scope, _ in imports(base)) if base else Counter()
-    imported_now = imports(head)
-    now = Counter((scope, module, name) for _, _, module, name, scope, _ in imported_now)
-    # Each new import statement, keyed by its first added line: one bisect per statement, so a hunk of
-    # thousands of imports is read in n log n, and the deadline is checked as it goes.
+    # Each import statement on a changed line, keyed by its first added line: one bisect per statement,
+    # so a hunk of thousands of imports is read in n log n, and the deadline is checked as it goes.
     added = sorted(line.target_line_no for hunk in parsed for line in hunk if line.is_added)
-    pending = {}
-    for count, (first, last, module, name, scope, line) in enumerate(imported_now):
+    changed, matched = [], Counter()
+    for count, (first, last, module, name, scope, line) in enumerate(imports(head)):
         if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
             yield None
             return
-        # A name written on a line the prompt does not show (beyond the hunk's context) is not used.
-        if now[scope, module, name] <= known[scope, module, name] or line not in shown:
-            continue
         index = bisect_left(added, first)
         if index < len(added) and added[index] <= last:
-            names = pending.setdefault(added[index], {}).setdefault((first, last), [])
-            names.append((module, name))
+            changed.append((added[index], first, last, module, name, scope, line))
+        elif "" in scope:
+            matched[scope, module, name] += 1
+    pending = {}
+    for at, first, last, module, name, scope, line in changed:
+        key = (scope, module, name)
+        if "" in scope and matched[key] < known[key]:
+            matched[key] += 1
+        # A name written on a line the prompt does not show (beyond the hunk's context) is not used.
+        elif ("" in scope or key not in known) and line in shown:
+            # A name the base's scope did not import at all comes before one it has one more of, so
+            # the names one statement may give go to those first.
+            names = pending.setdefault(at, {}).setdefault((first, last), ([], []))
+            names[key in known].append((module, name))
     head_routes, base_routes = {}, {}
     for side, found in ((head, head_routes), (base, base_routes)):
         if deadline is not None and time.monotonic() >= deadline:
@@ -1174,8 +1148,8 @@ def signals_of(file, parsed, shown, blobs, deadline):
                 for route in base_routes.get(line.source_line_no, ()):
                     yield ("route", path, route, "")
             elif line.is_added:
-                for names in pending.get(line.target_line_no, {}).values():
-                    for module, name in names[:NAMES_PER_IMPORT]:
+                for unknown, more in pending.get(line.target_line_no, {}).values():
+                    for module, name in (unknown + more)[:NAMES_PER_IMPORT]:
                         yield ("import", path, module, name)
                 for route in head_routes.get(line.target_line_no, ()):
                     yield ("route", path, route, "")
