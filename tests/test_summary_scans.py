@@ -1370,13 +1370,22 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
                   "class Send:\n"
                   "    fileno = staticmethod(lambda: write)\n"
                   "    close = staticmethod(lambda: os.close(write))\n"
+                  "real_watch = scanners._watch\n"
+                  "def watch(parent, scratch, group, held=()):\n"
+                  "    started = real_watch(parent, scratch, group, held)\n"
+                  "    if parent != group:  # The supervisor's, called once its handlers are in place.\n"
+                  "        open(marker + '.ready', 'w').close()\n"
+                  "    return started\n"
+                  "scanners._watch = watch\n"
                   "limit = time.monotonic() + 3\n"
                   "open(marker + '.limit', 'w').write(repr(limit))\n"
                   "scanners._bounded_child(Send(), time.sleep, (30,), limit, marker + '.scratch', os.getppid())\n")
         process = subprocess.Popen([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
                                     str(marker)], stderr=subprocess.PIPE, text=True)
         self.addCleanup(lambda: (process.poll() is None and process.kill(), process.wait(), process.stderr.close()))
-        # The worker is in its sleep once the scratch directory exists; told to end before the limit.
+        # The supervisor has its handlers once it says so, and the worker is in its sleep once the scratch
+        # directory exists; told to end before the limit.
+        self.assertTrue(eventually(Path(str(marker) + ".ready").exists, 60), "the supervisor never got ready")
         self.assertTrue(eventually(Path(str(marker) + ".scratch").exists, 60), "the worker never started")
         # The monotonic clock is the system's: compared with the child's own limit.
         if time.monotonic() > float(Path(str(marker) + ".limit").read_text()) - 0.5:
@@ -2002,6 +2011,63 @@ print(json.dumps({"results":[{"source":{"path":lock},"packages":[{"package":{"na
         actual = sum(sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
                      for row in result["findings"] + result["baseline"])
         self.assertGreaterEqual(estimate, actual * 0.8)
+
+    def test_a_refused_result_writes_nothing_to_stderr(self):
+        # Fails when a refusal writes a notice on any thread: a write to a full stderr has no bound, on the
+        # lane's daemon thread (an abort at shutdown) or the reviewer's (a hang). The refusal shows as the
+        # baseline left unavailable.
+        row = dict(rule="PYSEC-1", line=None, message="x" * 400)
+        writers = []
+
+        class Recording:
+            def write(self, text):
+                writers.append((threading.current_thread(), text))
+
+            def flush(self):
+                pass
+
+        with patch.object(scanners, "bounded", return_value={"findings": [row], "profile": "p", "baseline": []}), \
+                patch.object(scanners, "RESULT_BACKLOG", 1000), patch.object(scanners.sys, "stderr", Recording()):
+            lane = scanners._Lane(time.monotonic() + 30)
+            for n in range(3):
+                lane.add(n, (n,))
+            self.assertTrue(eventually(lambda: len(lane.done) == 3, 10))
+            taken = list(lane.results())
+            lane.stop()
+        self.assertEqual([result is not None for _, result in taken], [True, False, False])
+        # Neither the reviewer's thread nor the lane's wrote anything (other threads of the test run may).
+        self.assertEqual([text for thread, text in writers if thread in (threading.current_thread(), lane.thread)], [])
+
+    def test_a_result_of_wide_characters_is_counted_at_what_it_costs(self):
+        # Fails when a string is counted by its characters: one character beyond the basic plane makes
+        # every character of the string take four bytes.
+        rows = [dict(rule="R%d" % n, line=n, message="\U0001F600" + "x" * 2000) for n in range(20)]
+        result = scanners._result(json.dumps({"findings": rows, "profile": "p", "baseline": []}).encode())
+        actual = sum(sys.getsizeof(row) + sum(sys.getsizeof(value) for value in row.values())
+                     for row in result["findings"])
+        self.assertGreaterEqual(scanners._size(result), actual * 0.8)
+
+    def test_the_removal_helper_keeps_none_of_the_reviewers_output(self):
+        # Fails when the helper keeps the standard descriptors: a supervisor reading the reviewer's
+        # output to its end would wait for the helper, up to 10 s.
+        group = subprocess.Popen(["sleep", "30"], start_new_session=True)
+        self.addCleanup(lambda: (group.poll() is None and group.kill(), group.wait()))
+        script = ("import sys; sys.path.insert(0, sys.argv[1])\n"
+                  "from cursor_pr import scanners\n"
+                  "scanners._hand_over(sys.argv[2], int(sys.argv[3]))\n")
+        scratch = self.root / "quiet.scratch"
+        scratch.mkdir()
+        began = time.monotonic()
+        done = subprocess.run([sys.executable, "-c", script, str(Path(__file__).resolve().parent.parent / "src"),
+                               str(scratch), str(group.pid)], capture_output=True, timeout=60)
+        # The helper waits up to 10 s for the group: anything near that means it held the output.
+        self.assertLess(time.monotonic() - began, 8)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        # The helper did run: it removes the directory once the group is gone.
+        self.assertTrue(scratch.exists())
+        group.kill()
+        group.wait()
+        self.assertTrue(eventually(lambda: not scratch.exists(), 10), "no helper removed the directory")
 
     def test_a_single_result_over_the_backlog_is_still_kept(self):
         row = dict(rule="PYSEC-1", line=None, message="x" * 4000)
