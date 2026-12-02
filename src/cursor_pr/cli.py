@@ -1114,9 +1114,11 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             options["keep"] = json.dumps(mine)
         recorded = post_comment(project, int(number), head, text, state, **options)
         label = providers.LABELS[report.get("provider", "cursor")]
-        record = follow_up_record(project, int(number), head, state, text, options) if items else None
+        record = follow_up_record(project, int(number), head, state, text, options) if past else None
+        # A released-build body is matched against every finding past the cap, whatever this run's screening.
+        every = [(finding_id(issue), row) for issue in past if (row := security.finding_row(issue)) is not None]
         post_follow_ups(project, int(number), head, state, f"{label} security review of {head}",
-                        published_ids(recorded, mine, items, record), items, security.MAX_FINDINGS,
+                        published_ids(recorded, mine, every, record), items, security.MAX_FINDINGS,
                         record=record, report=report, before_post=before_post)
         return
     label = providers.LABELS[report.get("provider", "cursor")]
@@ -1355,9 +1357,12 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     if past_cap:
         options["keep"] = json.dumps(mine)
     recorded = post_comment(project, int(number), head, text, state, **options)
-    record = follow_up_record(project, int(number), head, state, text, options) if items else None
+    record = follow_up_record(project, int(number), head, state, text, options) if past_cap else None
+    # A released-build body is matched against every finding past the cap, whatever this run's screening.
+    every = [(finding_id(issue), row) for issue in past_cap
+             if (row := more_row(dict(issue, refused=False), withheld)) is not None]
     post_follow_ups(project, int(number), head, state, f"{label} review of {head}",
-                    published_ids(recorded, mine, items, record), items, cap,
+                    published_ids(recorded, mine, every, record), items, cap,
                     record=record, report=report, before_post=before_post)
 
 

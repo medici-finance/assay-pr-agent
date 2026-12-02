@@ -471,8 +471,6 @@ class MoreFindingsTests(unittest.TestCase):
             recorded = list(publications.glob("*.shown"))
             self.assertEqual(len(recorded), 1)
             self.assertLess(recorded[0].stat().st_size, 4096)
-            # A body an earlier attempt kept for this summary, and no longer describing it, is removed.
-            self.assertEqual(list(publications.glob("*.body")), [])
 
     def test_a_retry_never_takes_a_summary_past_its_limit_of_follow_ups(self):
         report = self.receipted(self.report(6, 80, message="m" * 900))
@@ -559,10 +557,16 @@ class MoreFindingsTests(unittest.TestCase):
             record.unlink()
             legacy = record.with_suffix(".body")
             legacy.write_text(summary)
-            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            # The migrating replay gets no answer from the helper: its own screening clears none of the rows.
+            with patch.object(cli, "check_publication", side_effect=subprocess.TimeoutExpired("forge", 15)):
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
             self.assertEqual(sent, [summary])
             self.assertFalse(legacy.exists())
             self.assertEqual(len(json.loads(record.read_text())), 3)
+            # A later replay that clears them all still posts none of the rows the summary shows.
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(sent, [summary])
 
     def test_findings_a_retry_cannot_post_past_the_follow_up_limit_are_counted(self):
         report = self.receipted(self.report(6, 80, message="m" * 900))
