@@ -387,10 +387,18 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("skip the comments of every such account in the comment rule above", section)
         self.assertIn("and name in `REVIEW_LOOP_ACCOUNTS` each of them that no person also uses", section)
         self.assertNotIn("name them in `REVIEW_LOOP_ACCOUNTS`", section)
-        self.assertIn("never counts an `/admit` by a loop account, as a comment or a review, as an admission", section)
+        # What the checker enforces is said of the named accounts only: the shared account is a loop account
+        # by record, and none of these refusals apply to it.
+        self.assertIn("never counts an `/admit` by a named loop account, as a comment or a review, as an admission", section)
+        self.assertIn("`check` exits 1 for a named loop account", section)
         self.assertIn("prints `author trusted: no, a loop account`", section)
-        self.assertIn("An issue a loop account opened exits 1, listed or not, so no loop dispatches work from it, "
-                      "until a person on the list who is not a loop account admits it", section)
+        self.assertIn("An issue a named loop account opened exits 1, listed or not, so no loop dispatches work from "
+                      "it, until a person on the list who is not a loop account admits it", section)
+        # Which pair the checker refuses, and what a stray environment value does beside a list file.
+        self.assertIn("the checker refuses a list file with either of them in the environment: every check exits 2",
+                      section)
+        self.assertNotIn("(the checker also refuses when both are set)", section)
+        self.assertIn("a value in the environment beside a list file makes every check exit 2", section)
 
         self.assertIn("never from the pull request's text, since several loops may share one account", section)
         self.assertIn('GIT_SSH_COMMAND="ssh -o BatchMode=yes"', section)
@@ -443,13 +451,17 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("the coordinator never copies or restates text from an untrusted account or another loop's item",
                       section)
         self.assertIn("none of the checker's loop-account refusals apply", section)
-        self.assertIn("the brief the coordinator dispatches says that the coordinator opened the issue", section)
+        self.assertIn("the brief says that the coordinator opened the issue", section)
         # The brief binds the issue's text: a digest the coordinator took of its own issue, which the worker
         # checks against its read and passes to the checker, so an edit since the coordinator opened it is refused.
         self.assertIn("and gives the digest of the issue's title and body as the coordinator opened it", section)
         self.assertIn('`python3 "$TRUSTED" item <owner/repo#N> --expect-digest <the digest in the brief>`', section)
         self.assertIn('only when `python3 "$TRUSTED" digest "$item"` prints the digest in the brief', section)
         self.assertIn("A brief without a digest does not carry the exception", section)
+        self.assertIn("Without a digest it recorded at opening, the coordinator briefs nothing from the issue", section)
+        self.assertIn("only from a brief it received directly from the coordinator, never from a committed file, a "
+                      "forge item or another loop's relay", section)
+        self.assertIn("and does not brief the issue again until a person has admitted it", section)
         # A changed item is retried as step 6 says; only a refusal or a mismatch goes back to the coordinator.
         self.assertIn("An exit 2 is retried as step 6 says", section)
         # A new brief never re-signs edited text: only the digest taken when the issue was opened is reused.
