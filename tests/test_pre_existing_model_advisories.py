@@ -245,11 +245,12 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
                       self.body(dict(report, pre_existing_model_advisories=planned)))
         self.assertEqual([(item["path"], item["line"]) for item in report["findings"]], [("stats.py", 8)])
 
-    def test_a_finding_the_cap_left_out_still_blocks_an_advisory_on_its_lines(self):
+    def test_a_finding_past_the_cap_still_blocks_an_advisory_on_its_lines(self):
         low = dict(PRE_EXISTING, severity="low", issue_header="Regression on an unchanged line")
         self.answer(pre_existing=[PRE_EXISTING], issues=(REGRESSION, low))
         _, report = self.check("--pre-existing-advisories", "--max-findings", "1")
-        self.assertEqual([item["line"] for item in report["findings"]], [8])
+        self.assertEqual([(item["line"], item.get("beyond_cap", False)) for item in report["findings"]],
+                         [(8, False), (PRE_EXISTING["start_line"], True)])
         lane = report["pre_existing_model_advisories"]
         self.assertEqual((lane["items"], lane["omitted"]), ([], {"overlaps a patch finding": 1}))
 

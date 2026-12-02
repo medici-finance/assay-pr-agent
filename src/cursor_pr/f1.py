@@ -1,4 +1,5 @@
 """Assay F1: independent, tool-assisted General and Contracts reviews of frozen Git objects."""
+import contextlib
 from contextlib import closing
 import json
 import os
@@ -134,8 +135,14 @@ def in_change(navigator, path, start, end, budget=None):
         return False
     if navigator.changes[path] == "D":
         return False  # A deleted file has no head lines; it is named as a cause with line 0.
-    heads = shape(navigator, path, budget)[1]
-    return any(start <= line <= end for line in heads)
+    try:
+        if path not in navigator.too_large:
+            return shape(navigator, path, budget)[1].between(start, end)
+    except f1_navigator.InputError:
+        if path not in navigator.too_large:  # Only the cap, learned just now, has an answer here.
+            raise
+    # A diff too large to shape: only an added line a pass was served is known to have changed.
+    return any(start <= line <= end for line in navigator.served_heads.get(path, ()))
 
 
 def validated(items, navigator, budget=None):
@@ -233,23 +240,44 @@ def invoke(work, argv, prompt, env, row, navigator, opened=None, replay=None):
     # Each pass gets an empty working directory and a distinct transcript. Long navigator
     # responses go to a temporary file rather than accumulating in the poller's memory.
     (work / "schema.json").write_text(json.dumps(SCHEMA))
+    replay = {"seconds": REPLAY_SECONDS} if replay is None else replay
+
+    def replayed():
+        # The log is read one receipt at a time, and reading it draws on the shared replay budget.
+        audit = work / "served.jsonl"
+        started = time.monotonic()
+        try:
+            with open(audit, encoding="utf-8", errors="replace") if audit.exists() else contextlib.nullcontext([]) as log:
+                return f1_navigator.coverage(navigator, f1_navigator.receipts(log),
+                                             seconds=min(replay["seconds"], REPLAY_SECONDS))
+        finally:
+            replay["seconds"] -= time.monotonic() - started
+
     with tempfile.TemporaryFile(dir=work) as events:
         try:
             status = run_provider(work, argv, prompt, env, events)
-        except subprocess.TimeoutExpired:
-            row["model_invocations"] = 1
-            raise ReviewError("The F1 pass timed out.") from None
-        finally:
-            audit = work / "served.jsonl"
-            entries = f1_navigator.receipts(audit.read_text()) if audit.exists() else []
-            replay = {"seconds": REPLAY_SECONDS} if replay is None else replay
-            started = time.monotonic()
-            complete, touched = f1_navigator.coverage(navigator, entries, seconds=min(replay["seconds"], REPLAY_SECONDS))
-            replay["seconds"] -= time.monotonic() - started
-            # Report lists use the navigator's reversible spelling, so no two files print the same.
-            row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
-            if opened is not None:
-                opened.update(complete)
+        except BaseException as error:
+            # A failed pass may still have read diffs. An interrupt or exit is not a pass result:
+            # it stops here, without the replay. A replay that fails here leaves the pass's own error.
+            if isinstance(error, subprocess.TimeoutExpired):
+                row["model_invocations"] = 1
+            if isinstance(error, Exception):
+                row["diff_paths"] = []
+                try:
+                    complete, _ = replayed()
+                except Exception:
+                    complete = set()  # The replay only adds to the report here; the pass's error stands.
+                row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
+                if opened is not None:
+                    opened.update(complete)
+            if isinstance(error, subprocess.TimeoutExpired):
+                raise ReviewError("The F1 pass timed out.") from None
+            raise
+        complete, touched = replayed()
+        # Report lists use the navigator's reversible spelling, so no two files print the same.
+        row["diff_paths"] = sorted(navigator.shown(path) for path in complete)
+        if opened is not None:
+            opened.update(complete)
         row["model_invocations"] = 1
         inspect_events(events, row)
         # A pass that read part of a diff keeps its answer; its unopened count marks the review partial.
