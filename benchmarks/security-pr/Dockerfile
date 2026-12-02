@@ -9,6 +9,8 @@ RUN npm install -g @openai/codex@0.172.0 && codex exec --help | grep -- '--ignor
 USER 1000:1000
 COPY --from=assay /usr/local /opt/assay-python
 ENV LD_LIBRARY_PATH=/opt/assay-python/lib
+COPY assay_pin.py /opt/assay-python/lib/python3.12/site-packages/assay_pin.py
+COPY assay-pin.json /opt/assay/assay-pin.json
 COPY adapter.py /opt/assay/adapter.py
 COPY codex-bench.sh /opt/assay-cli/codex
 ENV PATH=/opt/assay-cli:$PATH

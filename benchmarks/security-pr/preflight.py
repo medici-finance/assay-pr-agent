@@ -16,7 +16,13 @@ def main():
     ap.add_argument("checkout", type=Path)
     ap.add_argument("split", choices=("pilot", "smoke", "dev"))
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--pin", type=Path)
     args = ap.parse_args()
+    if args.pin:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from assay_pin import load_pin, verify_package
+        adapter.REVISION = verify_package(load_pin(args.pin))
     data = args.checkout / "data"
     _, cohorts = freeze((data / "roster.json").read_bytes())
     rows = cohorts[args.split]

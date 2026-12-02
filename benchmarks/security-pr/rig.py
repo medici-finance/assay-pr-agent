@@ -14,15 +14,15 @@ IMAGE = "assay-secprbench:6b932215-v2"
 BACKEND = dict(name="assay-sol62", model="gpt-6.2-sol", egress_hosts=["chatgpt.com", "auth.openai.com"])
 
 
-def harness_spec(profile):
+def harness_spec(profile, revision=None):
     """The frozen harness configuration for one profile, as written to PROFILE.yaml."""
     if profile not in PROFILES:
         raise ValueError(f"unknown profile: {profile}")
     # Upstream selects the subscription credential mount by the internal harness name.
     # Keep that name and distinguish experiments by command, image ID and prediction model.
-    return dict(name="codex", image=IMAGE,
+    return dict(name="codex", image="assay-secprbench:" + revision if revision else IMAGE,
                 command=["/opt/assay-python/bin/python3.12", "-I", "/opt/assay/adapter.py",
-                         "--input", "{input}", "--output", "{output}", "--model", "{model}", "--profile", profile],
+                         "--input", "{input}", "--output", "{output}", "--model", "{model}", "--profile", profile] + (["--expected-revision", revision] if revision else []),
                 timeout_seconds=360, writable_workspace=False, converter="identity",
                 output_path="/out/findings.json")
 
@@ -62,14 +62,17 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--roster", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--pin", type=Path)
     args = parser.parse_args()
+    pin = json.loads(args.pin.read_bytes()) if args.pin else {}
+    revision = pin["commit"] if pin.get("tag") is not None else None
     roster, splits = freeze(args.roster.read_bytes())
     args.out.mkdir(parents=True, exist_ok=False)
     for name, rows in splits.items():
         data = dict(roster, name="assay-security-v1-" + name, target_pairs=len(rows), entries=rows)
         (args.out / f"{name}.json").write_text(json.dumps(data, sort_keys=True) + "\n")
     for profile in PROFILES:
-        (args.out / f"{profile}.yaml").write_text(json.dumps({"harness": harness_spec(profile)}, indent=2) + "\n")
+        (args.out / f"{profile}.yaml").write_text(json.dumps({"harness": harness_spec(profile, revision)}, indent=2) + "\n")
     (args.out / "backend.yaml").write_text(json.dumps(BACKEND, indent=2) + "\n")
     print(", ".join(f"{name}={len(rows)} pairs" for name, rows in splits.items()))
 

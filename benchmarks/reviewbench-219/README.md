@@ -13,6 +13,8 @@ mkdir -p "$(dirname "$run")"
 "$rig/prepare.sh" "$run"
 ```
 
+To test a release, fetch its tag and use `"$rig/prepare.sh" "$run" --tag v0.12.0` in a fresh directory. Preparation peels the tag to its full commit SHA in `assay-pin.json`. Each review verifies its imported package against the Git blobs before inference and records the tag and SHA in its receipt. The summary rejects receipts from another revision. Omitting the tag selects the historical reviewer.
+
 The following commands consume subscription usage. Both roles require the model ID `gpt-6.2-sol`. Keep the run directory to resume after interruptions. The review phase fetches the public benchmark mirrors or original PR repositories at the pinned base and head, makes a disposable checkout for each case, and writes per-tier receipts and findings. The matcher requires both PR identity and same-file anchors, and records the provider-reported usage for each uncached judgment.
 
 ```sh

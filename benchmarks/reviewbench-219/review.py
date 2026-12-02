@@ -9,9 +9,12 @@ import time
 import uuid
 from unittest.mock import patch
 
+from assay_pin import load_pin, verify_package
 from cursor_pr import bench, cli, engine
 
 root = Path(__file__).resolve().parent
+pin = load_pin(root / "assay-pin.json")
+commit = verify_package(pin)
 index, tier, repo = sys.argv[1:]
 assert tier in ("regular", "max")
 case = json.loads((root / "manifest.json").read_text())[int(index)]
@@ -43,7 +46,7 @@ with patch.object(sys, "argv", args), patch.object(engine, "login_env", subscrip
     code = cli.main()
 report = json.loads(output.getvalue())
 report.update(benchmark={"model": model, "provider": "Codex CLI", "authentication": "ChatGPT subscription",
-                         "requested_tier": tier, "assay_commit": "14d0db62bfb9", "elapsed_seconds": round(time.monotonic()-started, 2)})
+                         "requested_tier": tier, "assay_commit": commit, "assay_tag": pin["tag"], "elapsed_seconds": round(time.monotonic()-started, 2)})
 # Preserve each provider attempt, including a returned failure before a later retry.
 save(root / tier / "attempts" / key / (uuid.uuid4().hex + ".json"), report)
 save(root / tier / "receipts" / (key + ".json"), report)
