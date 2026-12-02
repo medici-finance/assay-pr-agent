@@ -421,12 +421,8 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		return a.definitionByModule(ctx, dir, st, home, homeID, p, key, sym, module, ids, unsearched, limit)
 	}
 	// The defining module is searched right after the asking one.
-	if target := moduleUnit(st, module); target != "" && target != homeID {
-		if i := slices.Index(ids, target); i > 1 {
-			ids = slices.Insert(slices.Delete(ids, i, i+1), 1, target)
-		}
-	}
-	locs, truncated, known, rest, _, err := a.search(ctx, dir, st, home, homeID, ids, key, false, stopNever, nil, limit)
+	locs, truncated, known, rest, _, err := a.search(ctx, dir, st, home, homeID, ids, key, moduleUnit(st, module), false,
+		stopNever, nil, limit)
 	if err != nil {
 		return Result{}, home, nil, err
 	}
@@ -509,7 +505,7 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		rest = candidates[1:]
 		candidates = candidates[:1]
 	} else if len(candidates) > 1 {
-		locs, truncated, known, left, _, err := a.search(ctx, dir, st, home, homeID, candidates[1:], key, true, stopNever, b, limit)
+		locs, truncated, known, left, _, err := a.search(ctx, dir, st, home, homeID, candidates[1:], key, "", true, stopNever, b, limit)
 		if err != nil {
 			return Result{}, home, nil, err
 		}
@@ -536,7 +532,8 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		// that did not fit are listed. The start does not move: the home module is asked first.
 		var naming []string
 		for _, run := range st.Indexers {
-			if isGo(run) && run.State == "ok" && run.Language != homeID && !slices.Contains(searched, run.Language) &&
+			// Not one of the candidates above: those were searched, or did not fit and are listed.
+			if isGo(run) && run.State == "ok" && !slices.Contains(candidates, run.Language) &&
 				slices.Contains(run.Requires, module) {
 				naming = append(naming, run.Language)
 			}
@@ -546,13 +543,17 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			if inRepository(st, sym) {
 				stop = stopDefined
 			}
-			locs, truncated, _, left, k, err := a.search(ctx, dir, st, home, homeID, naming, key, true, stop, b, limit)
+			locs, truncated, _, left, k, err := a.search(ctx, dir, st, home, homeID, naming, key, "", true, stop, b, limit)
 			if err != nil {
 				return Result{}, home, nil, err
 			}
 			if stop == stopDefined {
 				// Not searched, so it may define the symbol too: listed whatever answers.
-				rest = append(rest, left...)
+				for _, id := range left {
+					if !slices.Contains(rest, id) {
+						rest = append(rest, id)
+					}
+				}
 			}
 			if len(locs) > 0 {
 				return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, rest, nil
@@ -624,30 +625,44 @@ const (
 // entries too (queryEntries): the default (128) leaves 64, the Go modules a head may have,
 // so that binds only when it is set lower.
 //
-// The modules already loaded are searched first: they cost no load, their heap counts toward
-// what a later load must fit beside, and using them makes them the most recently used, so a
-// load this search makes evicts none of them. The others are then loaded in ids' order, each
-// that still fits; one that does not is skipped and named as not searched, and the search goes
-// on with the next, so which modules are searched does not depend on their order.
+// A module not loaded when its turn comes is loaded only if it still fits; one that does not
+// is skipped and named as not searched, and the search goes on with the next, so a module
+// too large to load never keeps a later one that fits from being searched. The budget is
+// still spent in turn: a module that fits can leave too little for a later one.
+//
+// Without a stop, the turns are: the home module, then first (the defining module, so that
+// it is weighed beside the home module alone), then every module already loaded (they cost
+// no load, their heap counts toward what a later load must fit beside, and using them makes
+// them the most recently used, so a load this search makes does not evict them), then the
+// others in ids' order. With a stop, ids' order alone, so which module ends the search does
+// not depend on what the cache holds.
 func (a *API) search(ctx context.Context, dir string, st Status, home *Head, homeID string, ids []string, key string,
-	defs bool, stop stopAt, b *budget, limit int) (locs []Location, truncated, known bool, unsearched []string, found *Head, err error) {
+	first string, defs bool, stop stopAt, b *budget, limit int) (locs []Location, truncated, known bool, unsearched []string, found *Head, err error) {
 	if b == nil {
 		b = &budget{loads: 1} // the home module
 	}
-	var warm, cold []string
-	var knower *Head
-	for _, id := range ids {
-		if id == homeID || a.isLoaded(dir, st, id) {
-			warm = append(warm, id)
-		} else {
-			cold = append(cold, id)
+	order := ids
+	if stop == stopNever {
+		var lead, warm, cold []string
+		for _, id := range ids {
+			switch {
+			case id == homeID:
+				lead = append([]string{id}, lead...)
+			case id == first:
+				lead = append(lead, id)
+			case a.isLoaded(dir, st, id):
+				warm = append(warm, id)
+			default:
+				cold = append(cold, id)
+			}
 		}
+		order = slices.Concat(lead, warm, cold)
 	}
-	order := append(warm, cold...)
+	var knower *Head
 	for i, id := range order {
 		h := home
 		if id != homeID {
-			if i >= len(warm) {
+			if !a.isLoaded(dir, st, id) {
 				if b.loads >= a.queryEntries() || !a.fits(dir, st, id, b.used) {
 					unsearched = append(unsearched, id)
 					continue

@@ -515,13 +515,14 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - a search fits half the cache by its modules' estimated heap and by its entries
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the head's other queries (a module loaded
   before counts at its measured estimate, one never loaded at 1.5 times its index size, so the
-  first search that loads it may overshoot once). It searches the asking module and every
-  module already loaded first: using them loads nothing, makes them the most recently used, so
-  that no load this search makes evicts them, and their heap counts toward what a load must
-  fit beside. It then loads the others, the defining module first and the rest in the status's
-  order, each that still fits; one that does not is skipped and listed in `incomplete`, and the
-  search goes on with the next. So a module too large to load never keeps a later one that fits
-  from being searched, whatever their order;
+  first search that loads it may overshoot once). A module not loaded when its turn comes is
+  loaded only if it still fits; one that does not is skipped and listed in `incomplete`, and
+  the search goes on with the next, so a module too large to load never keeps a later one that
+  fits from being searched (the budget is still spent in turn). A `references` search takes
+  the asking module, then the defining one (weighed beside the asking module alone), then
+  every module already loaded (using them loads nothing and makes them the most recently used,
+  so no load this search makes evicts them; their heap counts toward what a load must fit
+  beside), then the others in the status's order;
 - a query by symbol starts from the module that defines it, or else the first one that may
   require it (it names it, is taken to require anything, or its path is unknown), or else (the
   standard library, or a dependency no `go.mod` names) the first module, as before modules
@@ -529,8 +530,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   and never moves the start. `references` searches the others that may refer to it too. When
   neither the starting module nor a module searched for its definition knows the symbol, a
   `definition` then searches the modules whose `go.mod` names the symbol's module, within the
-  same budget. For a dependency's symbol, which no module of the head defines, it stops at the
-  first that knows it, which answers. For a symbol of the head's own modules it stops only at
+  same budget, in the status's order whatever the cache holds. For a dependency's symbol,
+  which no module of the head defines, it stops at the first that knows it, which answers. For a symbol of the head's own modules it stops only at
   one that defines it; if none does, the first that uses it answers (`ok` with no results), and
   those that did not fit are listed. The others are listed in `incomplete` unless the module
   that answers knows the symbol (or one whose path is unknown defines it) and no module that

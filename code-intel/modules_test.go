@@ -876,31 +876,111 @@ func TestADependencyAskedByNameIsAnsweredByALaterModuleThatKnowsIt(t *testing.T)
 	}
 }
 
+// measured loads each module (asking about one of its files), returns the heap the cache
+// measured for it, and drops it again unless keep: the next load is cold, and costed at that.
+func measured(t *testing.T, api *API, store *Store, keep bool, files map[string]string) map[string]int64 {
+	t.Helper()
+	dir := store.HeadDir(repoName, sha1)
+	st, _ := store.Status(repoName, sha1)
+	out := map[string]int64{}
+	for id, file := range files {
+		query(t, api, "enclosing", `"path":"`+file+`","line":1`)
+		n, ok := api.knownResident(dir, st, id)
+		if !ok || n <= 0 {
+			t.Fatalf("%s: no measured heap", id)
+		}
+		out[id] = n
+		if !keep {
+			api.mu.Lock()
+			api.drop(groupKey(dir, st, id))
+			api.mu.Unlock()
+		}
+	}
+	return out
+}
+
 func TestAddedModulesAreSearchedInIndexOrder(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
-	// c asks; a, first, is taken to require anything and uses yaml; b requires yaml but is far
-	// over the cache. a is searched before b, as it comes first: b's cut does not stop it.
+	// c asks about yaml; a, first, is taken to require anything, and b names yaml; both use it.
+	// Each fits beside c, but not both: a, first in the status, is searched, and b is listed.
 	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
 	dir := store.HeadDir(repoName, sha1)
 	ia := encodeIndex("file:///src/a", fixtureDoc{"f.go", []fixtureOcc{{rng: []int32{0, 1, 2}, symbol: yaml, typed: true}}})
+	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: yaml, typed: true}}})
 	ic := encodeIndex("file:///src/c", fixtureDoc{"c.go", []fixtureOcc{{rng: []int32{1, 3, 4}, symbol: yaml, typed: true}}})
 	os.WriteFile(filepath.Join(dir, "go-a.scip"), ia, 0o640)
+	os.WriteFile(filepath.Join(dir, "go-b.scip"), ib, 0o640)
 	os.WriteFile(filepath.Join(dir, "go-c.scip"), ic, 0o640)
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Requires, st.Indexers[1].Bytes = []string{"*"}, int64(len(ia))
-	st.Indexers[2].Bytes = 1 << 40
+	st.Indexers[2].Bytes = int64(len(ib))
 	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:c", State: "ok", File: "go-c.scip", Prefix: "c",
 		Bytes: int64(len(ic)), Occurrences: 1, Module: "example.com/c", Requires: []string{"gopkg.in/yaml.v3"},
 		RequiresAny: boolPtr(false)})
 	store.WriteStatus(st)
+	n := measured(t, api, store, false, map[string]string{"go:a": "a/f.go", "go:b": "b/main.go", "go:c": "c/c.go"})
+	api.cfg.MaxResident = 2*n["go:c"] + 2*max(n["go:a"], n["go:b"]) + min(n["go:a"], n["go:b"]) - 1
+	before := len(groups())
 	out := query(t, api, "references", `"path":"c/c.go","line":2,"column":4`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:1,c/c.go:2" ||
 		jsonString(out["incomplete"]) != `["go:b"]` {
 		t.Fatalf("%v", out)
 	}
-	if got := groups(); strings.Join(got, " ") != "go:c go:a" {
+	if got := groups()[before:]; strings.Join(got, " ") != "go:c go:a" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestTheDefiningModuleIsWeighedBesideTheAskingOneAlone(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// b asks about a.F, which a defines; c, loaded already, uses it too. a fits beside b, but
+	// not beside b and c: a is loaded and searched first, and c, loaded, is searched as well.
+	addModuleC(t, store, "example.com/c", "example.com/a")
+	n := measured(t, api, store, false, map[string]string{"go:a": "a/f.go"})
+	m := measured(t, api, store, true, map[string]string{"go:b": "b/main.go", "go:c": "c/c.go"})
+	api.mu.Lock()
+	api.cfg.MaxResident = 2*(m["go:b"]+n["go:a"]) + m["go:c"]
+	api.mu.Unlock()
+	before := len(groups())
+	out := query(t, api, "references", `"path":"b/main.go","line":3,"column":4`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3,c/c.go:2" ||
+		out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups()[before:]; strings.Join(got, " ") != "go:a" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestWhichModuleEndsADefinitionByNameDoesNotDependOnTheCache(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, first, is taken to require anything and does not use yaml; b and c both require and
+	// use it, and c is loaded already. b, first in the status, answers.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	dir := store.HeadDir(repoName, sha1)
+	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: yaml, typed: true}}})
+	ic := encodeIndex("file:///src/c", fixtureDoc{"c.go", []fixtureOcc{{rng: []int32{1, 3, 4}, symbol: yaml, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-b.scip"), ib, 0o640)
+	os.WriteFile(filepath.Join(dir, "go-c.scip"), ic, 0o640)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires = []string{"*"}
+	st.Indexers[2].Bytes = int64(len(ib))
+	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:c", State: "ok", File: "go-c.scip", Prefix: "c",
+		Bytes: int64(len(ic)), Occurrences: 1, Module: "example.com/c", Requires: []string{"gopkg.in/yaml.v3"},
+		RequiresAny: boolPtr(false)})
+	store.WriteStatus(st)
+	query(t, api, "enclosing", `"path":"c/c.go","line":2`)
+	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
+	if out["status"] != StatusOK || out["symbol"] != yaml || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:c go:a go:b" {
 		t.Fatalf("loads %v", got)
 	}
 }
@@ -982,6 +1062,15 @@ func TestADependencyDefinitionLoadsNoModuleWhosePathIsUnknown(t *testing.T) {
 	}
 	if got := groups(); strings.Join(got, " ") != "go:b" {
 		t.Fatalf("no requires: loads %v", got)
+	} // The same on a status written before requires_any existed.
+	st.Indexers[3].RequiresAny = nil
+	store.WriteStatus(st)
+	out = query(t, api, "definition", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:c"]` {
+		t.Fatalf("legacy: %v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b" {
+		t.Fatalf("legacy: loads %v", got)
 	}
 }
 
