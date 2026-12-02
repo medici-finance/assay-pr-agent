@@ -125,19 +125,25 @@ id: GitHub does for any commit reachable from a branch or a pull request head.
   per fetch, and as long again to stream the snapshot; a transfer that stays under 1 byte/s for
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
-  leave less than 1 GiB free on the clones volume. The locks and partial packs a killed fetch
+  leave less than 1 GiB free on the clones volume, and one that crossed into that reserve
+  between two checks is taken back (its packs removed, the clone's shallow list and ref put back),
+  so it does not leave every other fetch refused. A peer that stops sending its request, or stops
+  reading the snapshot, loses its connection after 30 s, and the service serves at most four
+  requests at once. The locks and partial packs a killed fetch
   leaves are removed before the next fetch of that repository, and in every clone when the
   service starts (after an out-of-memory kill, say). The worker waits at most three times the
   timeout plus two minutes (set the same timeout in both pods), within its per-commit deadline
   (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`). The fetch stops when the worker hangs up. The worker
   indexes one head at a time, so a slow fetch holds up the queue for that long.
-- **Fails closed.** A fetch that fails or times out, a remote that does not send the commit, a
-  tree the service cannot read (it says so after the last entry it sent), or a tree over the
-  snapshot limits fails the head (`fetch: ...` in its status; queries answer
-  `not_indexed`) and counts as one of its three attempts. A failure that is not the commit's
-  does not: the service unreachable, busy, restarted or cut off mid-stream, a repository it is
-  not configured for or has another remote for, a wrong or missing shared secret, a missing
-  forge credential, or a full clones volume. Such a head is retried after the usual wait. A
+- **Fails closed.** A forge that says it has no such commit (`not our ref` and the like), a
+  remote that does not send the commit, a tree the service cannot read (it says so after the
+  last entry it sent), or a tree over the snapshot limits fails the head (`fetch: ...` in its
+  status; queries answer `not_indexed`) and counts as one of its three attempts. A failure that
+  is not the commit's does not: any other failed fetch (DNS, a connection, a forge error, a
+  refused or expired token, the fetch deadline), the service unreachable, busy, restarted or cut
+  off mid-stream, a repository it is not configured for or has another remote for, a wrong or
+  missing shared secret, a missing forge credential, or a full clones volume. A head that keeps
+  failing this way is retried every ten minutes for as long as the cause lasts. Such a head is retried after the usual wait. A
   stream that ends early is caught by the entry count the service sends after the last entry. A
   commit whose fetch kills the fetch pod (out of memory) looks like a restart, so it is retried
   every ten minutes without spending attempts; give the pod more memory, or drop the repository.
@@ -222,8 +228,10 @@ Eviction fails closed. These heads are always kept:
 - the tip of any ref in its repository's checkout: the default branch, and the pull request
   heads the checkout has fetched. If the refs cannot be read, or the checkout has none, every
   head of that repository is kept. A repository fetched from its `"remote"` (every one
-  `repos.json` lists) has no checkout here, so this rule keeps none of its heads: its default
-  branch head stays by its use marks, since each sync and warm request marks it;
+  `repos.json` lists) has no checkout here: its tip is the head its latest warm request named
+  (warm requests name the synced default-branch head), recorded under `tips/` on the index
+  volume. Until one arrives no head is kept for this; a tip record that cannot be read keeps every
+  head of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
   head's status. The worker checks that mark just before it renames a head away, and again just
   after, putting the head back if the mark arrived in between, or if it cannot tell. So an index
@@ -273,11 +281,13 @@ split a name into extra javac arguments in the `@argfile`).
   defined there still answers with its SCIP symbol string (names and paths, not code). Before production: run each index job in its
   own pod (a Job with only that checkout, no index volume, its output copied back), or at least
   in a user namespace.
-- **Plain HTTP.** Tokens cross the pod network unencrypted. They are short-lived and valid only
-  for this audience, but a mesh with mTLS or TLS on the service would be needed in production.
-  The same holds between the worker and the fetch service: whoever can watch that traffic (a
-  process on either node) or run a pod labelled `code-intel-fetch` in the namespace could learn
-  the shared secret, or answer in the fetch service's place.
+- **Plain HTTP, an accepted limit.** Both links run over plain HTTP inside the namespace, behind
+  NetworkPolicy: the reviewer to the API, and the worker to the fetch service. The reviewer's
+  tokens are short-lived and valid only for this audience. The worker's shared secret is
+  long-lived, and the fetch service sends repository contents back. Whoever can watch that traffic
+  (a process on either node) or run a pod labelled `code-intel-fetch` in the namespace could learn
+  the secret, or answer in the fetch service's place with another tree. TLS for both links is
+  tracked in #244.
 - **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
   GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
   limit even the reviewer to some repositories.

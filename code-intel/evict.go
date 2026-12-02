@@ -8,7 +8,8 @@ package main
 //   - it is queued, running or failed, or a queue entry names it (under any toolset);
 //   - it is the tip of a ref in its repository's checkout (the default branch, and pull request
 //     heads the checkout has fetched), or those refs cannot be read or there are none. A
-//     repository fetched from its remote has no checkout here, and no head is kept for this;
+//     repository fetched from its remote has no checkout here: its tip is the default-branch
+//     head its last warm request named;
 //   - it was used within Recent: the API marks a head when it serves a query from it or answers
 //     an index request for it, so a head a query holds was marked moments before;
 //   - its status cannot be read, or its repository is no longer configured.
@@ -68,6 +69,36 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 		return err
 	}
 	return os.Chtimes(path, t, t)
+}
+
+// tipsDir holds, per repository fetched from its remote, the default-branch head its last warm
+// request named: what a checkout's refs would say for a repository with one.
+func (s *Store) tipsDir() string { return filepath.Join(s.root, "tips") }
+
+// RecordTip records sha as the default-branch head of repo: warm requests name the synced head.
+func (s *Store) RecordTip(repo, sha string) error {
+	if !fullSHA.MatchString(sha) {
+		return errors.New("not a full commit id")
+	}
+	return writeAtomic(filepath.Join(s.tipsDir(), repoID(repo)), []byte(sha+"\n"))
+}
+
+// recordedTip is the head RecordTip last recorded for a repository's index directory, as a ref
+// tip set: none recorded is an empty set (nothing warmed yet), and one that cannot be read keeps
+// every head of the repository, as unreadable refs do.
+func (s *Store) recordedTip(repoKey string) (map[string]bool, error) {
+	b, err := os.ReadFile(filepath.Join(s.tipsDir(), repoKey))
+	if errors.Is(err, fs.ErrNotExist) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	sha := strings.TrimSpace(string(b))
+	if !fullSHA.MatchString(sha) {
+		return nil, fmt.Errorf("recorded tip %q is not a commit id", sha)
+	}
+	return map[string]bool{sha: true}, nil
 }
 
 // restore puts a head moved out by a pass that stopped before confirming it back where its status
@@ -349,10 +380,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		if !read {
 			err := errors.New("no ref reader")
 			if h.checkout == "" {
-				// Fetched from a remote: code-intel has no checkout of the repository's branches,
-				// so no head is kept as a ref tip. The default branch is kept by its use marks
-				// (every sync and warm request marks it).
-				t, err = map[string]bool{}, nil
+				// Fetched from a remote: code-intel has no checkout of the repository's branches.
+				// Its tip is the default-branch head the last warm request named (RecordTip).
+				t, err = s.recordedTip(h.repoKey)
 			} else if tips != nil {
 				t, err = tips(ctx, h.checkout)
 			}

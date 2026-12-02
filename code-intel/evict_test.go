@@ -776,15 +776,32 @@ func TestAWarmQueuedHeadIsKept(t *testing.T) {
 	}
 }
 
-func TestRepositoriesFetchedFromARemoteHaveNoRefTips(t *testing.T) {
+func TestAFetchedRepositorysWarmedHeadIsItsTip(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
-	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
-	// No checkout to read: the ref reader is never asked, and the old head goes by its age.
+	warmed := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	old := head(t, store, sha2, StateReady, 10, now.Add(-30*24*time.Hour))
+	// No checkout to read: the ref reader is never asked.
 	tips := func(context.Context, string) (map[string]bool, error) { return nil, errors.New("no checkout") }
 	repos := Repos{repoName: {Name: repoName, Remote: "https://h/o/r"}}
+	if err := store.RecordTip(repoName, sha1); err != nil {
+		t.Fatal(err)
+	}
 	evicted, err := store.Evict(context.Background(), testPolicy, repos, tips, now)
-	if err != nil || exists(old) || len(evicted) != 1 {
-		t.Fatalf("kept=%v evicted=%v %v", exists(old), evicted, err)
+	if err != nil || !exists(warmed) || exists(old) || len(evicted) != 1 {
+		t.Fatalf("warmed kept=%v old kept=%v evicted=%v %v", exists(warmed), exists(old), evicted, err)
+	}
+	// A newer warm head takes its place, as a moved branch would.
+	if err := store.RecordTip(repoName, sha3); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Evict(context.Background(), testPolicy, repos, tips, now); err != nil || exists(warmed) {
+		t.Fatalf("the old tip was kept: %v", err)
+	}
+	// A tip that cannot be read keeps every head, as unreadable refs do.
+	kept := head(t, store, sha2, StateReady, 10, now.Add(-30*24*time.Hour))
+	os.WriteFile(filepath.Join(store.tipsDir(), repoID(repoName)), []byte("junk"), 0o640)
+	if _, err := store.Evict(context.Background(), testPolicy, repos, tips, now); err == nil || !exists(kept) {
+		t.Fatalf("an unreadable tip removed a head: %v", err)
 	}
 }

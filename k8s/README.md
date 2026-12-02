@@ -268,6 +268,8 @@ kubectl -n pr-agent rollout status deploy/code-intel
   not. For a private repository, put a read-only token in the optional
   `code-intel-fetch-credentials` Secret, one key per token, and name the key as `"token"` in
   `code-intel-repos`. Only the fetch pod mounts it.
+  The worker reaches the fetch service over plain HTTP inside the namespace, behind the
+  NetworkPolicy, as the reviewer reaches code-intel; TLS for both links is tracked in #244.
 - **Upgrading from a deployment that mounted the reviewer's repos volume.** Earlier manifests
   mounted `pr-agent-repos` read-only into the `worker` container and pinned the pod to the
   reviewer's node with a `podAffinity` on `app.kubernetes.io/name: pr-agent`. Both are gone from

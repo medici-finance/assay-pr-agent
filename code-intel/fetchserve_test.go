@@ -441,3 +441,144 @@ func TestAClonesVolumeTooFullToInitIsAFullVolume(t *testing.T) {
 		t.Fatalf("%v", err)
 	}
 }
+
+func TestOnlyAMissingCommitIsTheCommits(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	if err := f.Ensure(context.Background(), repo, strings.Repeat("1", 40)); !errors.Is(err, errNoSuchCommit) || errors.Is(err, errForgeUnavailable) {
+		t.Fatalf("a missing commit: %v", err)
+	}
+	// The forge down, refusing the token, or not there at all: not the commit's.
+	down := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "unavailable", http.StatusServiceUnavailable)
+	}))
+	defer down.Close()
+	refused := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "no", http.StatusUnauthorized)
+	}))
+	defer refused.Close()
+	for _, remote := range []string{down.URL + "/o/r.git", refused.URL + "/o/r.git", "file://" + filepath.Join(t.TempDir(), "gone.git")} {
+		r := Repo{Name: repoName, Remote: remote}
+		if err := f.Ensure(context.Background(), r, strings.Repeat("1", 40)); !errors.Is(err, errForgeUnavailable) {
+			t.Errorf("%s: %v", remote, err)
+		}
+	}
+	// Through the service, a forge outage spends no attempt.
+	outage := Repo{Name: repoName, Remote: down.URL + "/o/r.git"}
+	_, client := testFetchService(t, Repos{repoName: outage}, outage)
+	if _, err := client.Snapshot(context.Background(), outage, strings.Repeat("1", 40), t.TempDir(), DefaultSnapshotLimits); !errors.Is(err, ErrFetchUnavailable) {
+		t.Fatalf("%v", err)
+	}
+}
+
+func TestAFetchThatEndsInsideTheReserveIsTakenBack(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatal(err)
+	}
+	dir := ClonePath(f.root, repo, false)
+	before := takeState(dir)
+	// The pack lands between two checks of the watcher: free before, short after.
+	f.minFree = 1 << 20
+	var calls atomic.Int32
+	f.free = func(string) (uint64, error) {
+		if calls.Add(1) > 1 { // every check after the one before the fetch
+			return 0, nil
+		}
+		return 1 << 30, nil
+	}
+	f.logf = func(string, ...any) {}
+	if err := f.Ensure(context.Background(), repo, prSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if hasCommit(context.Background(), dir, prSHA, t.TempDir()) {
+		t.Fatal("the fetch was kept")
+	}
+	after := takeState(dir)
+	if len(after.packs) != len(before.packs) || string(after.shallow) != string(before.shallow) || string(after.last) != string(before.last) {
+		t.Fatalf("not put back: %v %q %q", after.packs, after.shallow, after.last)
+	}
+	// The clone still serves what it had, and fetches again once there is room.
+	f.free = func(string) (uint64, error) { return 1 << 30, nil }
+	for _, sha := range []string{mainSHA, prSHA} {
+		if err := f.Ensure(context.Background(), repo, sha); err != nil {
+			t.Fatalf("%s: %v", sha, err)
+		}
+	}
+	if _, err := snapshotEntries(context.Background(), dir, mainSHA, t.TempDir(), DefaultSnapshotLimits); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// rawSnapshotRequest opens a connection to the service and sends a request's headers, and its
+// body when withBody, then leaves the connection as it is.
+func rawSnapshotRequest(t *testing.T, url string, repo Repo, sha string, withBody bool) net.Conn {
+	t.Helper()
+	c, err := net.Dial("tcp", strings.TrimPrefix(url, "http://"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { c.Close() })
+	body := fmt.Sprintf(`{"repo":%q,"remote":%q,"sha":%q}`, repo.Name, repo.Remote, sha)
+	fmt.Fprintf(c, "POST /v1/snapshot HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer %s\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n",
+		testFetchSecret, len(body))
+	if withBody {
+		c.Write([]byte(body))
+	}
+	return c
+}
+
+func TestStalledPeersDoNotHoldTheService(t *testing.T) {
+	// A commit large enough that its stream fills the socket buffers of a peer that never reads.
+	work := t.TempDir()
+	run := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = work
+		cmd.Env = append(gitEnv(t.TempDir()), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	run("init", "-q", ".")
+	big := make([]byte, 24<<20)
+	for i := range big {
+		big[i] = byte(i*7919 + i>>8)
+	}
+	os.WriteFile(filepath.Join(work, "big.txt"), big, 0o640)
+	run("add", "-A")
+	run("commit", "-q", "-m", "big")
+	sha := run("rev-parse", "HEAD")
+	repo := Repo{Name: repoName, Remote: "file://" + work}
+	lim := SnapshotLimits{MaxFiles: 10, MaxBytes: 64 << 20, MaxFile: 32 << 20}
+	_, client := testFetchService(t, Repos{repoName: repo}, repo, func(s *FetchServer, _ *http.Server) {
+		s.slots = make(chan struct{}, 1)
+		s.stall = 500 * time.Millisecond
+		s.lim = lim
+	})
+	// Peers that send their headers and never their body hold no slot.
+	for i := 0; i < 3; i++ {
+		rawSnapshotRequest(t, client.URL, repo, sha, false)
+	}
+	if _, err := client.Snapshot(context.Background(), repo, sha, t.TempDir(), lim); err != nil {
+		t.Fatalf("behind peers that never sent a body: %v", err)
+	}
+	// A peer that stops reading the stream loses its slot after the stall bound.
+	rawSnapshotRequest(t, client.URL, repo, sha, true)
+	time.Sleep(200 * time.Millisecond) // it has the slot
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		_, err := client.Snapshot(context.Background(), repo, sha, t.TempDir(), lim)
+		if err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("a peer that stopped reading still holds the service: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}

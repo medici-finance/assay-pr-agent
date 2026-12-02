@@ -390,3 +390,19 @@ func TestARunningWarmHeadHoldsNoPlace(t *testing.T) {
 		t.Fatal("the running head lost its entry")
 	}
 }
+
+// A warm request names the default branch's synced head: it is recorded as the repository's tip,
+// even when the volume is too low to queue it, and a review-time request records nothing.
+func TestWarmRequestsRecordTheTip(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	h := api.Handler()
+	call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`)
+	if tip, err := store.recordedTip(repoID(repoName)); err != nil || len(tip) != 0 {
+		t.Fatalf("a review request recorded %v %v", tip, err)
+	}
+	api.free = func() (float64, error) { return 0, nil }
+	call(t, h, "POST", "/v1/index", "good", warmBody(sha2))
+	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha2] || len(tip) != 1 {
+		t.Fatalf("%v %v", tip, err)
+	}
+}

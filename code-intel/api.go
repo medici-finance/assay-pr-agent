@@ -220,6 +220,13 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	// again just after, so either it keeps the head or the status read below finds it gone and queues
 	// it again. Asked for again, warm or not, means still wanted.
 	a.markUsed(body.Repo, body.SHA)
+	if body.Warm {
+		// Warm requests name the default branch's synced head: for a repository code-intel
+		// fetches, eviction keeps it as a checkout's ref tip would be kept.
+		if err := a.store.RecordTip(body.Repo, body.SHA); err != nil {
+			a.logf("recording the tip of %s: %v", body.Repo, err)
+		}
+	}
 	// The status is read and acted on under one lock, so no other request of this API (a newer
 	// warm head superseding this one, say) changes the queue between the two.
 	a.queue.Lock()

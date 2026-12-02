@@ -70,7 +70,10 @@ type FetchServer struct {
 	lim      SnapshotLimits // the same limits the worker applies
 	stream   time.Duration  // streaming one snapshot, after the fetch
 	slots    chan struct{}
-	logf     func(string, ...any)
+	// stall bounds each read of the request and each write of the answer: a peer that stops
+	// sending or reading loses its connection, and its slot, after this long.
+	stall time.Duration
+	logf  func(string, ...any)
 	// ensure brings the commit into the clone: the Fetcher's Ensure; tests replace it.
 	ensure func(context.Context, Repo, string) error
 }
@@ -80,7 +83,7 @@ const maxFetchClients = 4
 
 func NewFetchServer(f *Fetcher, repos Repos, authFile string, lim SnapshotLimits, stream time.Duration) *FetchServer {
 	return &FetchServer{f: f, repos: repos, authFile: authFile, lim: lim, stream: stream,
-		slots: make(chan struct{}, maxFetchClients), logf: log.Printf, ensure: f.Ensure}
+		slots: make(chan struct{}, maxFetchClients), stall: 30 * time.Second, logf: log.Printf, ensure: f.Ensure}
 }
 
 func (s *FetchServer) Handler() http.Handler {
@@ -123,19 +126,31 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusUnauthorized, true, "unauthorized")
 		return
 	}
+	rc := http.NewResponseController(w)
+	// The request is read whole, within the stall bound, before it may take a slot: a peer that
+	// stops sending holds no slot, only its own connection, and that not for long.
+	rc.SetReadDeadline(time.Now().Add(s.stall))
+	body, err := io.ReadAll(io.LimitReader(r.Body, 4097))
+	if err != nil || len(body) > 4096 {
+		refuse(w, http.StatusBadRequest, true, "bad request")
+		return
+	}
+	// Cleared once the body is in: a read deadline that passes later ends the request's context,
+	// and the fetch with it.
+	rc.SetReadDeadline(time.Time{})
+	var req fetchRequest
+	dec := json.NewDecoder(bytes.NewReader(body))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		// Not the commit's fault: a worker and a fetch service of different versions, say.
+		refuse(w, http.StatusBadRequest, true, "bad request")
+		return
+	}
 	select {
 	case s.slots <- struct{}{}:
 		defer func() { <-s.slots }()
 	default:
 		refuse(w, http.StatusServiceUnavailable, true, "busy")
-		return
-	}
-	var req fetchRequest
-	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(&req); err != nil {
-		// Not the commit's fault: a worker and a fetch service of different versions, say.
-		refuse(w, http.StatusBadRequest, true, "bad request")
 		return
 	}
 	repo, ok := s.repos[req.Repo]
@@ -157,7 +172,7 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 			// The worker hung up, or the service is stopping: nothing to answer.
 			panic(http.ErrAbortHandler)
 		}
-		if errors.Is(err, errVolumeFull) || errors.Is(err, errNoCredential) {
+		if errors.Is(err, errVolumeFull) || errors.Is(err, errNoCredential) || errors.Is(err, errForgeUnavailable) {
 			refuse(w, http.StatusServiceUnavailable, true, err.Error())
 			return
 		}
@@ -178,9 +193,12 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	sctx, cancel := context.WithTimeout(ctx, s.stream)
 	defer cancel()
-	if err := writeTar(sctx, w, dir, s.f.home, entries, s.lim); err != nil {
+	// Each write must finish within the stall bound and before the stream's deadline: a worker
+	// that stops reading cannot hold the slot by blocking a write, which no context interrupts.
+	out := &deadlineWriter{w: w, rc: rc, stall: s.stall, end: time.Now().Add(s.stream)}
+	if err := writeTar(sctx, out, dir, s.f.home, entries, s.lim); err != nil {
 		s.logf("%s@%s: streaming the snapshot: %v", req.Repo, req.SHA[:12], err)
-		if sctx.Err() != nil {
+		if sctx.Err() != nil || out.failed {
 			// The worker hung up, the service is stopping, or the stream outran its deadline (a
 			// slow network or worker): none of it the commit's.
 			panic(http.ErrAbortHandler)
@@ -357,4 +375,27 @@ var fetchHTTPClient = &http.Client{
 	CheckRedirect: func(*http.Request, []*http.Request) error {
 		return errors.New("the fetch service redirected")
 	},
+}
+
+// deadlineWriter sets the connection's write deadline before every write: stall from now, and
+// never past end.
+type deadlineWriter struct {
+	w      io.Writer
+	rc     *http.ResponseController
+	stall  time.Duration
+	end    time.Time
+	failed bool // a write failed: the connection is gone or stalled, not the tree
+}
+
+func (d *deadlineWriter) Write(p []byte) (int, error) {
+	dl := time.Now().Add(d.stall)
+	if dl.After(d.end) {
+		dl = d.end
+	}
+	d.rc.SetWriteDeadline(dl)
+	n, err := d.w.Write(p)
+	if err != nil {
+		d.failed = true
+	}
+	return n, err
 }
