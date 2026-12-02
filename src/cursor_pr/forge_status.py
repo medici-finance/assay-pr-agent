@@ -123,8 +123,8 @@ def limit_note(value):
     past = sum(bool(f.get("beyond_cap")) for f in value["findings"])
     if not past:
         return ""
-    return (f"\n\nAnnotations mark the model findings within the cap only; the {past} past it are in the "
-            "review comment, the JSON report and the SARIF log.")
+    return (f"\n\nAnnotations mark the model findings within the cap only; the {past} past it have none. "
+            "The JSON report and the SARIF log list every finding.")
 
 
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):

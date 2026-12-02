@@ -508,7 +508,7 @@ def comment(report, *, receipt_lines=(), attribution=True, past_cap=True):
     # In the section's heading, which is always kept: the follow-up comments could not carry them either.
     refused = sum(row is None for row in more)
     refusal = ([f"{refused} more finding{'s' if refused > 1 else ''} past the cap left out: "
-                "the forge did not accept them for publication.", ""] if refused else [])
+                "they could not be cleared for publication.", ""] if refused else [])
     if shown := sum(row is not None for row in more):
         refusal = [more_findings.pointer(shown, MAX_FINDINGS), "", *refusal]
     if not past_cap:

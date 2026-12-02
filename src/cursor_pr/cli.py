@@ -1092,7 +1092,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         return
     if "security" in report:
         # An advisory security review is a comment of its own shape, laid out and bounded by its module.
-        screen_past_cap(project, int(number), head, report)
+        if screen_past_cap(project, int(number), head, report) and before_post is not None:
+            before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
         rows = [row for row in security.more_rows(report) if row is not None]
 
         def format_security(lines, attribution):
@@ -1178,7 +1179,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     header, body = body, []
     top = header  # The header without the lines on findings past the cap, which format_comment adds.
     withheld = withheld_identifiers(project.visibility) if project else ()
-    screen_past_cap(project, int(number), head, report, withheld)
+    if screen_past_cap(project, int(number), head, report, withheld) and before_post is not None:
+        before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
     if severity_summary := severity.summary(report, withheld=withheld):
         header.append(severity_summary)
     header.extend(policy_rows(report, withheld=withheld))
@@ -1196,7 +1198,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     past_header = [more_findings.pointer(len(more_rows), cap)] if more_rows else []
     if refused_more := len(all_more_rows) - len(more_rows):
         past_header.append(f"{refused_more} more finding{'s' if refused_more > 1 else ''} past the cap left out: "
-                           "the forge did not accept them for publication.")
+                           "they could not be cleared for publication.")
     # Only the findings within the cap: the section is the one place a finding past the cap appears in the
     # summary, and only with the rows the forge helper accepted (see screen_past_cap).
     verification = [verification_line(issue, position) for position, issue in enumerate(capped, 1)
@@ -1363,9 +1365,8 @@ def deep_ranks(deep_findings):
 
 
 # A finding past the cap reaches a forge only once the forge helper has accepted its row. The screening asks the
-# helper about rows together and splits a refused group in halves, within this many asks of at most this long,
-# and stops asking once the screening as a whole has taken this long.
-SCREEN_ASKS = 16
+# helper about rows together and splits a refused group in halves, each ask at most this long and all of them
+# within this many seconds.
 SCREEN_SECONDS = 15
 SCREEN_BUDGET_SECONDS = 60
 
@@ -1378,7 +1379,7 @@ def screen_past_cap(project, number, head, report, withheld=()):
     be asked about (no answer in time, or past the bound on asks) is left out the same way: no finding past the
     cap can sink a whole publication."""
     if project is None or report.get("past_cap_screened"):
-        return
+        return 0
     report["past_cap_screened"] = True
     security_review = "security" in report
     pending = []
@@ -1398,12 +1399,14 @@ def screen_past_cap(project, number, head, report, withheld=()):
               file=sys.stderr)
 
     def screen(group):
-        if state["stopped"] or state["asks"] >= SCREEN_ASKS or time.monotonic() >= state["until"]:
+        left = state["until"] - time.monotonic()
+        if state["stopped"] or left < 1:
             refuse(group, "the forge helper could not be asked")
             return
         state["asks"] += 1
         try:
-            check_publication(project, number, head, "".join(row + "\n" for _, row in group), timeout=SCREEN_SECONDS)
+            check_publication(project, number, head, "".join(row + "\n" for _, row in group),
+                              timeout=min(SCREEN_SECONDS, left))
             return
         except (subprocess.TimeoutExpired, OSError):
             state["stopped"] = True  # No answer: asking again would only spend the review's time.
@@ -1429,6 +1432,7 @@ def screen_past_cap(project, number, head, report, withheld=()):
         size += row_size
     if group:
         screen(group)
+    return state["asks"]
 
 
 def past_cap_digest(report):

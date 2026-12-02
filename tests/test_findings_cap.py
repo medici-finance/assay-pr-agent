@@ -428,7 +428,7 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual(len(sent), 1)
         summary = sent[0]
         self.assertNotIn("ghp_", summary)
-        self.assertIn("1 more finding past the cap left out: the forge did not accept them for publication.", summary)
+        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", summary)
         for n in (7, 9):
             self.assertEqual(summary.count(f"` Finding {n} `"), 1, n)
         # Asked once together, then in halves (all; [7]; [8, 9]; [8]; [9]): never once per publication point.
@@ -454,6 +454,23 @@ class MoreFindingsTests(unittest.TestCase):
         joined = "".join(sent)
         for n in range(7, 47):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_an_automatic_review_rechecks_eligibility_after_screening_and_before_its_summary(self):
+        report = self.report(6, 3)
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment":
+                sent.append(publication["Body"])
+
+        def before_post():
+            raise source.AutomaticIneligible("automatic review was turned off while the rows were screened")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge), \
+                self.assertRaises(source.AutomaticIneligible):
+            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp),
+                        before_post=before_post)
+        self.assertEqual(sent, [])
 
     def test_a_refused_finding_past_the_cap_never_stops_the_follow_ups(self):
         report = self.report(6, 40, message="m" * 900)
@@ -531,7 +548,7 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
         joined = "".join(call.args[3] for call in post.call_args_list)
         self.assertNotIn("Acme-Internal", joined)
-        self.assertIn("1 more finding past the cap left out: the forge did not accept them for publication.", joined)
+        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", joined)
 
     def test_a_security_review_shows_findings_past_its_cap(self):
         rows = [{"file": "app.py", "line": n, "end_line": n, "relevant_code": f"line {n}", "severity": "high",
@@ -574,7 +591,7 @@ class MoreFindingsTests(unittest.TestCase):
                 body = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
                 # Annotations past the cap could take the check run past what the forge helper publishes.
                 self.assertEqual(len(body["output"]["annotations"]), 6)
-                self.assertEqual(f"the {past} past it are in the review comment" in body["output"]["summary"], noted)
+                self.assertEqual(f"the {past} past it have none" in body["output"]["summary"], noted)
 
     def test_an_overflowing_summary_with_a_file_without_text_still_posts(self):
         report = self.report(6, 3, message="m" * 4000)
@@ -591,7 +608,7 @@ class MoreFindingsTests(unittest.TestCase):
         bodies = self.posts(report)
         joined = "".join(bodies)
         self.assertNotIn("admin@example.com", joined)
-        self.assertIn("1 more finding past the cap left out: the forge did not accept them for publication.", bodies[0])
+        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", bodies[0])
         self.assertIn("<details><summary>More findings: 2 past the 6-finding cap</summary>", bodies[0])
         for n in (7, 9):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
@@ -641,8 +658,8 @@ class MoreFindingsTests(unittest.TestCase):
                   "dropped": [], "omitted": [], "security": {"answered": True}}
         text = "\n".join(security.comment(report))
         self.assertIn("**Findings**\n\n1 more finding past the 8-finding cap follows the others, under More "
-                      "findings below, and in follow-up comments when this one cannot hold them.\n\n1 more finding past the cap left out: the "
-                      "forge did not accept them for publication.\n", text)
+                      "findings below, and in follow-up comments when this one cannot hold them.\n\n1 more finding past the cap left out: they "
+                      "could not be cleared for publication.\n", text)
 
     def test_a_follow_up_is_the_reviewers_own_comment_not_discussion(self):
         from cursor_pr import context
