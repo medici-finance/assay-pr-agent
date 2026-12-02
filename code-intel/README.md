@@ -175,7 +175,8 @@ renamed out of the index tree in one step and deleted. A query that races the re
 `not_indexed`, never a wrong result. A removed head answers `not_indexed` from then on, even if
 the api still holds it in memory, until a new index request indexes it again. When protected
 heads alone exceed the budget, nothing more is removed and the worker logs it, as it logs a head
-it failed to remove, a directory it cannot list and a use mark it cannot make. What a deletion
+it failed to remove, a directory it cannot list and a use mark it cannot make. A directory it
+cannot list also makes the size rule wait, since the bytes under it cannot be counted. What a deletion
 leaves behind still counts toward the budget until a later pass deletes it, and while that
 leftover cannot be deleted the size rule waits, from the failed deletion on, as it does for
 unreadable refs, and the worker logs that the trash holds it over budget. Ref tips
@@ -187,14 +188,12 @@ was renamed. Run `git remote set-head origin --auto` in that checkout to clear i
 
 A head is first renamed as pending to the top of the index tree, under a name that says where it
 came from, and marked for deletion only after its last check. Nothing is written and no directory
-is made for it, so a full volume can still be evicted, and since the index tree is the worker's
-own, no one else can add or swap these entries. If the worker stops in between, the next pass puts
+is made for it, so a full volume can still be evicted. If the worker stops in between, the next pass puts
 the pending head back where it came from, whether or not its status can still be read, and
 finishes only the deletions that were confirmed. This recovery runs even while both rules are off.
 A pending head whose place now holds a ready head of the same commit is removed; one whose place
 holds anything else is kept and reported. The trash directory an earlier version used is drained
-the same way, unless someone other than the worker could write to it: then it is reported and
-left alone.
+the same way.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).

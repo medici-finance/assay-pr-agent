@@ -878,12 +878,19 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 	}
 	os.Chmod(fixture, 0o755)
 	// Searchable by everyone, so only the mark's own mode keeps a user outside the group out.
-	filepath.WalkDir(shared.root, func(p string, d fs.DirEntry, _ error) error {
-		if d != nil && d.IsDir() {
-			os.Chmod(p, 0o755)
+	if err := filepath.WalkDir(shared.root, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			if err := os.Chmod(p, 0o755); err != nil {
+				return err
+			}
 		}
 		return os.Lchown(p, worker, group)
-	})
+	}); err != nil {
+		t.Skipf("the fixture cannot be given to the test users: %v", err)
+	}
 	marker := filepath.Join(shared.HeadDir(repoName, sha1), usedMarker)
 	stale := now.Add(-3 * time.Hour)
 	os.Chtimes(marker, stale, stale)
@@ -1015,11 +1022,19 @@ func TestDirectoriesAndMarksThePassCannotHandleAreReported(t *testing.T) {
 	}
 	os.Chmod(dir, 0o750)
 	shaDir := filepath.Dir(dir)
+	// Over budget, with another head the size rule could take.
+	other := head(t, store, sha2, StateReady, 10, now.Add(-2*time.Hour))
 	os.Chmod(shaDir, 0o000) // its heads cannot be listed
 	t.Cleanup(func() { os.Chmod(shaDir, 0o750) })
-	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now); err == nil ||
+	policy := testPolicy
+	policy.MaxBytes = 1
+	if _, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); err == nil ||
 		!strings.Contains(err.Error(), shaDir) {
 		t.Fatalf("a directory the pass could not list was not reported: %v", err)
+	}
+	// The bytes it hides cannot be counted, so the size rule waits.
+	if !exists(other) {
+		t.Fatal("the size rule went on without the bytes of a directory it could not list")
 	}
 }
 
@@ -1062,6 +1077,9 @@ func TestAFullVolumeIsStillEvictedAndRecovered(t *testing.T) {
 	var parent syscall.Statfs_t
 	if err := syscall.Statfs(filepath.Dir(filepath.Clean(dir)), &parent); err != nil || parent.Fsid == st.Fsid {
 		t.Fatal("CODE_INTEL_TEST_FULL_DIR must be a mount of its own")
+	}
+	if _, err := os.Lstat(filepath.Join(dir, "data")); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("CODE_INTEL_TEST_FULL_DIR already holds data, which this test would fill and remove (%v)", err)
 	}
 	store := &Store{root: filepath.Join(dir, "data"), toolset: testStore(t).toolset}
 	t.Cleanup(func() { os.RemoveAll(store.root) })
@@ -1158,27 +1176,4 @@ func trashLeft(store *Store) []string {
 	now, _ := filepath.Glob(filepath.Join(store.root, "indexes", "evicting-*"))
 	old, _ := filepath.Glob(filepath.Join(store.root, "evicting", "*"))
 	return append(now, old...)
-}
-
-// An earlier version's trash that others could write is left alone: what is in it may be planted.
-func TestAnOldTrashOthersCouldWriteIsLeftAlone(t *testing.T) {
-	store := testStore(t)
-	now := time.Now()
-	dir := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
-	legacy := filepath.Join(store.root, "evicting")
-	pending := filepath.Join(legacy, "pending-x")
-	os.MkdirAll(pending, 0o750)
-	if err := os.Rename(dir, filepath.Join(pending, "head")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chmod(legacy, 0o770); err != nil {
-		t.Fatal(err)
-	}
-	_, err := store.Evict(context.Background(), EvictPolicy{}, evictRepos(), noTips, now)
-	if err == nil || !strings.Contains(err.Error(), "not the worker's own directory") {
-		t.Fatalf("a trash others could write was not reported: %v", err)
-	}
-	if exists(dir) || !exists(filepath.Join(pending, "head", "python.scip")) {
-		t.Fatal("a head from a trash others could write was put into the index tree")
-	}
 }

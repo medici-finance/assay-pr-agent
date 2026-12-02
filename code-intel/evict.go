@@ -110,9 +110,9 @@ func touchNow(path string) error {
 // confirmed. A rename within a directory that already exists needs no data block (unless that
 // directory's own blocks are full of names), unlike a record
 // written beside the head or a new trash directory, so a full volume can still be evicted, and a
-// pass that stopped can put the head back without reading its status. The index tree is the
-// worker's own (0750), so no one else can plant or swap these entries, and an earlier version's
-// recovery never looks at them.
+// pass that stopped can put the head back without reading its status. An earlier version's
+// recovery never looks at them. Whoever can write the index tree (the worker, and the volume's
+// group when the volume is shared that way) is trusted with what it serves.
 const (
 	pendingPrefix = "evicting-pending-"
 	deletePrefix  = "evicting-delete-"
@@ -148,12 +148,6 @@ func (s *Store) statusPlace(moved string) (string, error) {
 
 // restore puts a head moved out by a pass that stopped before confirming it back at dst. It never
 // replaces a head that is there.
-// workerOnly is a directory this process owns that no one else can write.
-func workerOnly(info fs.FileInfo) bool {
-	st, ok := info.Sys().(*syscall.Stat_t)
-	return ok && info.IsDir() && int(st.Uid) == os.Geteuid() && info.Mode().Perm()&0o022 == 0
-}
-
 func (s *Store) restore(moved, dst string) error {
 	if _, err := os.Lstat(dst); err == nil {
 		// Only a ready head of the same commit makes this copy redundant; anything else in its place
@@ -305,6 +299,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// Trash that stays still takes room, but no removal can give it back: the size rule waits until
 	// it is gone, as it waits for unreadable refs.
 	stuck := false
+	// A directory the scan cannot list hides bytes it cannot count: the size rule waits for it too.
+	hidden := false
 	left := func(name, entry string, err error) {
 		failures = append(failures, fmt.Errorf("trash %s: %w", name, err))
 		stuck = true
@@ -345,16 +341,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// The trash directory an earlier version used: pending-*/head goes back where its status says,
 	// anything else is deleted, and the directory goes once empty.
 	legacy := filepath.Join(s.root, "evicting")
-	var entries []os.DirEntry
-	info, err := os.Lstat(legacy)
-	ownLegacy := err == nil && workerOnly(info)
-	if err == nil && !ownLegacy {
-		// The volume's root may be writable by its group: a trash directory anyone else could have
-		// made or filled is reported and left alone.
-		failures = append(failures, fmt.Errorf("%s is not the worker's own directory, so it is left alone", legacy))
-	} else if err == nil {
-		entries, err = os.ReadDir(legacy)
-	}
+	entries, err := os.ReadDir(legacy)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
 		stuck = true
@@ -383,9 +370,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			left(e.Name(), entry, err)
 		}
 	}
-	if ownLegacy {
-		os.Remove(legacy)
-	}
+	os.Remove(legacy)
 	// Recovery runs even with both rules off: a head a stopped pass left pending is put back.
 	if !p.enabled() {
 		return nil, errors.Join(failures...)
@@ -430,6 +415,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		shaDirs, err := os.ReadDir(filepath.Join(root, rd.Name()))
 		if err != nil {
 			failures = append(failures, err)
+			hidden = true
 		}
 		for _, sd := range shaDirs {
 			if !sd.IsDir() {
@@ -438,6 +424,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			toolDirs, err := os.ReadDir(filepath.Join(root, rd.Name(), sd.Name()))
 			if err != nil {
 				failures = append(failures, err)
+				hidden = true
 			}
 			for _, td := range toolDirs {
 				if ctx.Err() != nil {
@@ -609,7 +596,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	// The size rule needs every counted repository's refs: a repository it cannot judge would hold
 	// bytes it can never give back, and the rule would take them from the others instead.
-	sizeRule := p.MaxBytes > 0 && total > p.MaxBytes && !stuck
+	sizeRule := p.MaxBytes > 0 && total > p.MaxBytes && !stuck && !hidden
 	for _, h := range heads {
 		if sizeRule && h.judged && tipsOf(h) == nil {
 			sizeRule = false
