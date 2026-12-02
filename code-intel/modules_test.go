@@ -316,6 +316,9 @@ func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 		"go 1.20.1.1\n":       true,
 		"go 1.21-foo\n":       true,
 		"go 1.21beta1\n":      false,
+		"go 1.17rc1\n":        true,
+		"go 1.17beta1\n":      true,
+		"go 1.17.1\n":         false,
 	} {
 		os.WriteFile(f, []byte("module m\n"+version+"require example.com/a v1\n"), 0o640)
 		if m, r, a := goModFile(f); m != "m" || strings.Join(r, ",") != "example.com/a" || a != anyOther {
@@ -819,12 +822,14 @@ func TestASearchGoesOnPastAModuleThatDoesNotFit(t *testing.T) {
 	}
 }
 
-func TestADependencyAskedByNameStartsFromAModuleThatRequiresIt(t *testing.T) {
+func TestASymbolAskedByNameStartsFromAModuleThatNamesItsModule(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
 	// symB's module, example.com/b, is no module's path here: b requires it, and a's go.mod is
-	// taken to require anything. a comes first in the status but cannot know more than b does.
+	// taken to require anything. a comes first in the status, but the search starts from b,
+	// which names the module. (symB carries the commit: the order is the same for a
+	// dependency's symbol, as homeGroup takes it from searchSet either way.)
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Requires = []string{"*"}
 	st.Indexers[2].Module, st.Indexers[2].Requires = "example.com/b2", []string{"example.com/b"}

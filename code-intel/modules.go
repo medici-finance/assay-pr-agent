@@ -111,18 +111,19 @@ func goModFile(file string) (module string, requires []string, requiresAny bool)
 
 // goVersion is the grammar of a go directive's version: 1.N, 1.N.P, or a pre-release 1.NrcM or
 // 1.NbetaM.
-var goVersion = regexp.MustCompile(`^1\.([0-9]+)(?:\.[0-9]+|(?:rc|beta)[0-9]+)?$`)
+var goVersion = regexp.MustCompile(`^1\.([0-9]+)(?:\.[0-9]+|((?:rc|beta)[0-9]+))?$`)
 
 // listsEveryImport reports whether a go.mod's go version ("1.17", "1.21.0", "1.22rc1") is 1.17
 // or later, from which go.mod lists every module that provides a package the module imports.
-// A version that does not parse is taken as earlier.
+// A version that does not parse is taken as earlier, as is a pre-release of 1.17, which Go
+// orders before 1.17.
 func listsEveryImport(version string) bool {
 	m := goVersion.FindStringSubmatch(version)
 	if m == nil {
 		return false
 	}
 	v, err := strconv.Atoi(m[1])
-	return err == nil && v >= 17
+	return err == nil && (v > 17 || v == 17 && m[2] == "")
 }
 
 // unquote decodes a go.mod token as Go's own parser does: a quoted string is unquoted, and one
@@ -260,10 +261,10 @@ func moduleUnit(st Status, module string) string {
 // whose path is unknown (its
 // go.mod could not be read, or another module declares the same path): it may be the symbol's
 // module. A module whose path is unknown but whose requires were read lists every dependency
-// it imports from, as any other module does. named is
-// false when no go.mod names the module (the standard library, or a dependency only modules of
-// the last kind may require): any module may then refer to it, and the caller lists those not
-// in ids as not searched.
+// it imports from, as any other module does. named is false when no go.mod names the module
+// (the standard library, or a module that only modules metadata cannot rule out may require):
+// any module may then refer to it, and for references, or a query by symbol, the caller lists
+// those not in ids as not searched.
 func searchSet(st Status, module, home string, inRepo bool) (ids []string, named bool) {
 	if home != "" {
 		ids = append(ids, home)
@@ -456,8 +457,9 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, nil, nil
 	}
 	if p.Path == "" {
-		// A dependency's symbol, asked by name: the answer comes from the first module that
-		// requires it, which may not mention it; the others that require it may.
+		// A symbol asked by name: the answer comes from the first module that names its module
+		// (or may), which may not mention it; the others in ids may, and are listed unless the
+		// home module knows the symbol and every module that could define it was searched.
 		for _, id := range ids {
 			if id != homeID && !slices.Contains(unsearched, id) {
 				unsearched = append(unsearched, id)
