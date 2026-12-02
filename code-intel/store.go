@@ -172,7 +172,8 @@ type IndexerRun struct {
 	// the go directive is missing, does not parse, or is before 1.17: such a go.mod need not
 	// list every module it imports from, so the module may require others beside those listed
 	// in Requires. It is false when Requires is ["*"], which is also what a go.mod that could
-	// not be read records (both already taken to require anything). The worker records it for every indexed Go
+	// not be read records (both already taken to require anything); a status written before
+	// that recorded no requires for it, which the API still reads as requiring anything. The worker records it for every indexed Go
 	// module; nil is a status written before it existed, which says nothing either way.
 	Module      string   `json:"module,omitempty"`
 	Requires    []string `json:"requires,omitempty"`

@@ -929,8 +929,10 @@ func TestADefinitionByNameStopsAtTheFirstModuleThatKnowsIt(t *testing.T) {
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
 	// a, first, is taken to require anything and does not use yaml; b and c both require it,
-	// and b uses it. b answers; c is not loaded, and is listed as not searched, as is d, whose
-	// path is unknown and whose go.mod rules yaml out, as for any dependency's definition.
+	// and b uses it. b answers, and c is not loaded. d's path is unknown (its go.mod rules yaml
+	// out): it is listed, not loaded, as for any dependency's definition, so the answer is not
+	// complete, and c, not searched, is listed too. (Without d, b knowing the symbol would make
+	// it complete, as when the starting module knows it.)
 	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
 	dir := store.HeadDir(repoName, sha1)
 	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: yaml, typed: true}}})
@@ -969,6 +971,17 @@ func TestADependencyDefinitionLoadsNoModuleWhosePathIsUnknown(t *testing.T) {
 	}
 	if got := groups(); strings.Join(got, " ") != "go:b" {
 		t.Fatalf("loads %v", got)
+	}
+	// Recorded with no requires (as a status written before an unreadable go.mod recorded "*"
+	// has it), c may require anything, but names nothing: still listed, not loaded.
+	st.Indexers[3].Requires = nil
+	store.WriteStatus(st)
+	out = query(t, api, "definition", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:c"]` {
+		t.Fatalf("no requires: %v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b" {
+		t.Fatalf("no requires: loads %v", got)
 	}
 }
 

@@ -494,7 +494,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   decode, or one two modules declare, is treated as unknown, so the module may define
   anything). A module taken to require anything is searched too, and so is one whose path is
   unknown when the symbol is of the head's own modules (scip-go gives them the commit as their
-  version) and no module has the symbol's module path. All of these are searched in the
+  version) and no module has the symbol's module path, or when it records no requires (a head
+  indexed before an unreadable `go.mod` was recorded as requiring anything records it so). All
+  of these are searched in the
   status's order: metadata decides which modules are searched, never in what order, so a
   module too large to load does not take the place of an earlier one that fits. References to a dependency no `go.mod` names
   (one that only such modules may require) search the asking module and those, and list the other
