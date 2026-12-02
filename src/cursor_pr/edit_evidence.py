@@ -317,6 +317,12 @@ def defining_line(parsed, hint):
     if parsed.python:
         if "bound" not in parsed.__dict__:
             parsed.bound = scope_bindings(parsed.tree)
+            # A deletion binds nothing, and what it deleted may or may not be bound again: no line is
+            # such a name's. Read once for the module, not for each name asked.
+            parsed.deleted = {name for name, nodes in parsed.bound.items()
+                              if any(isinstance(node, ast.Name) and isinstance(node.ctx, ast.Del) for node in nodes)}
+        if hint in parsed.deleted:
+            return None
         # A bare annotation (helper: Callable) binds nothing at runtime, and an overload only declares.
         found = [node for node in parsed.bound.get(hint, ())
                  if not (isinstance(node, ast.AnnAssign) and node.value is None)
@@ -464,11 +470,62 @@ def find_scope(chain, head):
     return node
 
 
+def guard_lines(parsed, block):
+    """The lines of the guards in one statement list, sorted, and read once per list however many
+    hunks ask."""
+    cache = parsed.__dict__.setdefault("guard_lines", {})
+    if id(block) not in cache:  # The list belongs to the parsed tree, so its id names it throughout.
+        cache[id(block)] = sorted({item.lineno for item in block if isinstance(item, GUARDS)})
+    return cache[id(block)]
+
+
+def blocks_by_line(parsed, scope, column):
+    """(lines, blocks, firsts, spans) for the statement lists of `scope` that have a statement at `column`.
+
+    blocks[i] is the innermost of them that holds the lines from lines[i] up to lines[i + 1], as
+    (order, list), or None where none does. spans are all of them as (first line, -last line, -order,
+    list), sorted, and firsts their first lines. order is the place a scan of the scope meets the list in.
+    The scope is walked once, whatever columns are asked for, and each column's lists are put in
+    order once, so each hunk finds its block by bisection instead of a scan of every block.
+    Statement lists hold one another or share no line, so one pass over them sorted by first line,
+    with the open ones on a stack, gives the innermost at every line. Of two over the very same
+    lines (a one-line statement's body that goes on below at the statement's column), it is the one
+    met first, the outer."""
+    cache = parsed.__dict__.setdefault("blocks", {})
+    if id(scope) not in cache:
+        columns = {}
+        for item, inner, holder in statements(scope):
+            if not inner:
+                columns.setdefault(item.col_offset, {}).setdefault(id(holder), holder)
+        cache[id(scope)] = columns, {}
+    columns, built = cache[id(scope)]
+    if column not in built:
+        spans = sorted((holder[0].lineno, -holder[-1].end_lineno, -order, holder)
+                       for order, holder in enumerate(columns.get(column, {}).values()))
+        lines, blocks, opened = [], [], []
+
+        def close():
+            lines.append(opened.pop()[0] + 1)  # From the line after its last, the one around it is innermost.
+            blocks.append(opened[-1][1:] if opened else None)
+        for first, last, order, holder in spans:
+            while opened and opened[-1][0] < first:
+                close()
+            lines.append(first)
+            blocks.append((-order, holder))
+            opened.append((-last, -order, holder))
+        while opened:
+            close()
+        built[column] = lines, blocks, [span[0] for span in spans], spans
+    return built[column]
+
+
 def nearby_guard(guard, chain, block, base, head, start, end, at, shown):
     """The head guard nearest the hunk in the block the removed guard was in, or None.
 
     The block is the same def/class body found by name in the head, or for a guard inside an inner
-    block (an if or a loop), the head block at the guard's column around where it was removed."""
+    block (an if or a loop), the head block at the guard's column around where it was removed.
+    Each hunk costs a few bisects and the guards within NEARBY lines of it, whatever the function's
+    size and whatever column its guard was at."""
     scope = head_scope(chain, head)
     # The base's own chain must be found by its names as well: of a getter and a setter of one name,
     # the one the head keeps is not known to be the one that held the guard.
@@ -477,25 +534,26 @@ def nearby_guard(guard, chain, block, base, head, start, end, at, shown):
     if block is (chain[-1].body if chain else base.tree.body):
         target = scope.body
     else:
-        cache = head.__dict__.setdefault("blocks", {})
-        if (id(scope), guard.col_offset) not in cache:
-            cache[id(scope), guard.col_offset] = list({id(holder): holder for item, inner, holder in statements(scope)
-                                                       if not inner and item.col_offset == guard.col_offset}.values())
-        blocks = cache[id(scope), guard.col_offset]
+        lines, blocks, firsts, spans = blocks_by_line(head, scope, guard.col_offset)
         if "code" not in head.__dict__:  # The lines that are neither blank nor a comment.
             head.code = [number for number, line in enumerate(head.lines, 1)
                          if line.strip() and not line.lstrip().startswith("#")]
         # The guard stood between two lines of code. Its block starts no later than the second and
         # ends no earlier than the first: blank and comment lines between do not end a block.
+        # Of the blocks that hold the first of the two, the innermost is the smallest. Any other
+        # starts after it and no later than the second, and there are few of those.
         spot = bisect_right(head.code, at)
         before, after = head.code[spot - 1] if spot else 0, head.code[spot] if spot < len(head.code) else at + 1
-        around = [holder for holder in blocks if holder[0].lineno <= after and before <= holder[-1].end_lineno]
+        index = bisect_right(lines, before) - 1
+        around = [blocks[index]] if index >= 0 and blocks[index] is not None else []
+        around.extend((-order, holder) for _, _, order, holder in spans[bisect_right(firsts, before):bisect_right(firsts, after)])
         if not around:
             return None
-        target = min(around, key=lambda holder: holder[-1].end_lineno - holder[0].lineno)
-    candidates = [item.lineno for item in target if isinstance(item, GUARDS)
-                  and start - NEARBY <= item.lineno <= end + NEARBY and item.lineno not in shown]
-    return min(candidates, key=lambda line: (max(start - line, line - end, 0), line), default=None)
+        target = min(around, key=lambda found: (found[1][-1].end_lineno - found[1][0].lineno, found[0]))[1]
+    guarded = guard_lines(head, target)
+    near = guarded[bisect_left(guarded, start - NEARBY):bisect_right(guarded, end + NEARBY)]
+    return min((line for line in near if line not in shown), key=lambda line: (max(start - line, line - end, 0), line),
+               default=None)
 
 
 def dotted_tail(node):
@@ -518,7 +576,9 @@ def scope_bindings(scope):
     """Name -> the nodes that bind it in this module or function, not in nested scopes.
 
     A node is the Assign or AnnAssign for `name = value`, the alias for an import, the def or class,
-    or the name itself for any other binding (a parameter, a loop or with target, an except name)."""
+    or the name itself for any other binding (a parameter, a loop or with target, an except name).
+    `del name` is listed too, as its Name with a Del context: it makes the name this scope's own, as
+    Python has it, and it is never a definition."""
     found = {}
     if isinstance(scope, (*FUNCTIONS, ast.Lambda)):
         arguments = scope.args

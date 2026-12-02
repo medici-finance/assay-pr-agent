@@ -25,8 +25,9 @@ def text(lines):
     return "".join(line + "\n" for line in lines)
 
 
-def plural(count, noun):
-    return f"{count} {noun}" + ("" if count == 1 else "s")
+def plural(count, noun, many=None):
+    """The count with its noun, singular for one: many is the plural when it is not noun + "s"."""
+    return f"{count} {noun if count == 1 else many or noun + 's'}"
 
 
 def pointer(count, cap):

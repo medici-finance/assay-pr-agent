@@ -1,6 +1,8 @@
+from bisect import bisect_right
 import io
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -1870,6 +1872,321 @@ class EditEvidenceTest(unittest.TestCase):
                 + "    for item in items:\n{}        push(item)\n" + "        b = 2\n" * 6)
         base = self.commit({"app.py": body.format(removed)})
         head = self.commit({"app.py": body.format("")})
+        self.assertEqual(self.evidence(base, head), [])
+
+
+    # Follow-ups from #209.
+
+    def nearby_guard_work(self, base_text, head_text):
+        """(the bytecode instructions run under each call of nearby_guard, signals) for one changed file.
+        The instructions are the work itself, which neither a clock nor a helper's name decides."""
+        base = self.commit({"gen.py": base_text})
+        head = self.commit({"gen.py": head_text})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        real, steps = edit_evidence.nearby_guard, []
+        monitoring = sys.monitoring
+        tool = next(number for number in range(6) if monitoring.get_tool(number) is None)
+
+        def step(code, offset):
+            steps[-1] += 1
+
+        def counted(*args):
+            steps.append(0)
+            monitoring.set_events(tool, monitoring.events.INSTRUCTION)  # In every frame, so whatever the lookup calls counts.
+            try:
+                return real(*args)
+            finally:
+                monitoring.set_events(tool, 0)
+        monitoring.use_tool_id(tool, "nearby_guard_work")
+        monitoring.register_callback(tool, monitoring.events.INSTRUCTION, step)
+        try:
+            with patch.object(edit_evidence, "nearby_guard", counted), patch.object(edit_evidence, "MAX_SIGNALS", 10**6):
+                found = edit_evidence.signals(files, anchors, self.blobs(base, head))
+        finally:
+            monitoring.set_events(tool, 0)
+            monitoring.register_callback(tool, monitoring.events.INSTRUCTION, None)
+            monitoring.free_tool_id(tool)
+        return steps, found
+
+    def test_each_guard_removing_hunk_of_a_large_function_looks_only_near_itself(self):
+        def filler(indent):  # One statement, long enough to keep two removed guards in two hunks.
+            return indent + "y = [\n" + (indent + "    0,\n") * 8 + indent + "]\n"
+
+        def flat(count, guard):  # Every guard directly in the function's body.
+            return "def f(x):\n" + "".join((f"    if x == {i}:\n        return {i}\n" if guard else "") + filler("    ")
+                                          for i in range(count)) + "    return x\n"
+
+        def loops(count, guard):  # Every guard in a loop of its own: as many blocks at its column as hunks.
+            return "def f(items):\n" + "".join(f"    for a{i} in items:\n" + ("        if a == 0:\n            continue\n" if guard else "")
+                                              + filler("        ") for i in range(count))
+
+        def kept(count, guard):  # A guard stays beside every removed one: as many guards in the body as hunks.
+            return "def f(x):\n" + "".join((f"    if x == {i}:\n        return {i}\n" if guard else "") + filler("    ")
+                                          + f"    if x == -{i}:\n        return -{i}\n" + filler("    ") for i in range(count))
+
+        def columns(count, guard):  # Every guard in an if of its own width: as many columns as hunks.
+            return "def f(x):\n" + "".join(f"    if x > {i}:\n" + (" " * (i + 5) + "assert x\n" if guard else "")
+                                          + " " * (i + 5) + "y = [\n" + "0,\n" * 8 + "]\n" for i in range(count))
+        for shape in (flat, loops, kept, columns):
+            with self.subTest(shape=shape.__name__):
+                work = {}
+                for size in (100, 400):
+                    work[size], found = self.nearby_guard_work(shape(size, True), shape(size, False))
+                    self.assertEqual(len(work[size]), size)  # One lookup per hunk: the one caller signal stops none of them.
+                    self.assertEqual(found[0], ("guard", "gen.py", "f", ""))
+                    # With no guard left there is nothing near; with one left beside each hunk, each hunk has its own.
+                    self.assertEqual([signal[0] for signal in found[1:]], ["nearby guard"] * (size if shape is kept else 0))
+                # The first lookup reads the function once, in proportion to its size. Every later one
+                # costs the same in a function four times the size: scanning the function's statements,
+                # or its blocks, for each hunk makes it four times the work.
+                self.assertLess(work[400][0], 5 * work[100][0])
+                self.assertLess(max(work[400][1:]), 1.5 * max(work[100][1:]))
+
+    def test_a_deleted_name_is_not_its_definition(self):
+        def line(text):
+            return edit_evidence.defining_line(edit_evidence.parse("lib.py", text), "helper")
+        self.assertIsNone(line("del helper\n"))
+        self.assertIsNone(line("helper = make()\ndel helper\n"))
+        self.assertEqual(line("def helper(): pass\ndef clean():\n    del helper\n"), 1)  # That one is clean()'s own name.
+        # A deletion still makes the name its scope's own: what f() calls is not the imported function.
+        calls = edit_evidence.call_lines(edit_evidence.parse("x.py", "from config import load\ndef f():\n    del load\n    load(1)\n"),
+                                         "load", "config.py")
+        self.assertEqual(calls, set())
+        base = self.commit({"app.py": "pass\n", "lib.py": "import os\ndel helper\n"})
+        head = self.commit({"app.py": "from lib import helper\n"})
+        self.assertEqual(self.evidence(base, head), [])
+        # Read once for a module, however many of its names are asked for.
+        parsed = edit_evidence.parse("lib.py", "del helper\n" + "other = 1\n" * 50)
+        with patch.object(edit_evidence, "scope_bindings", wraps=edit_evidence.scope_bindings) as read:
+            self.assertEqual([edit_evidence.defining_line(parsed, name) for name in ("helper", "other", "helper")], [None, None, None])
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(parsed.deleted, {"helper"})
+
+    def test_a_nearer_module_of_the_same_name_hides_a_caller_however_it_imports(self):
+        # A relative import does not go by the search path, but what it binds can still be something
+        # else: a package's own attribute, a later star import, a global another function rebinds, a
+        # package beside the module. None of that is worked out, so the nearer module hides the caller.
+        guarded = "def load(path):\n    if not path:\n        return\n    return read(path)\n"
+        base = self.commit({"pkg/config.py": guarded, "pkg/sub/pkg/config.py": "def load(path): pass\n",
+                            "pkg/__init__.py": "from .settings import config\n", "pkg/sub/run.py": "pass\n"})
+        callers = ("from .. import config\ncfg = config.load(name)\n",
+                   "from ..config import load\ncfg = load(name)\n",
+                   "from ..config import load\nfrom .helpers import *\ncfg = load(name)\n",
+                   "from ..config import load\ndef patch():\n    global load\n    load = fake\ncfg = load(name)\n",
+                   "from pkg.config import load\ncfg = load(name)\n")
+        for number, caller in enumerate(callers):
+            with self.subTest(caller=caller):
+                before = self.commit({"pkg/config.py": guarded, "pkg/sub/run.py": f"pass  # {number}\n"})
+                head = self.commit({"pkg/config.py": "def load(path):\n    return read(path)\n", "pkg/sub/run.py": caller})
+                self.assertEqual(self.evidence(before, head, shown="pkg/config.py"), [])
+        # With no nearer module it is a possible caller, as before.
+        before = self.commit({"pkg/config.py": guarded, "pkg/sub/run.py": "pass\n", "pkg/sub/pkg/config.py": "pass\n"})
+        self.git("rm", "-q", "pkg/sub/pkg/config.py")
+        head = self.commit({"pkg/config.py": "def load(path):\n    return read(path)\n", "pkg/sub/run.py": callers[1]})
+        self.assertEqual(self.evidence(before, head, shown="pkg/config.py"), ["Possible caller pkg/sub/run.py:2: cfg = load(name)"])
+
+    def test_a_receiver_imported_from_another_module_is_judged_by_its_name_and_its_module_is_not_read(self):
+        # Whether an imported name is a router is in a module the patch does not show. It is not read:
+        # no file is, on the say of a changed line, beyond the changed files themselves.
+        names = [f"n{i}" for i in range(40)]
+        importers = {"web/a.js": 'const api = require("../routes/cjs");\n',
+                     "web/b.js": 'import { api } from "../routes/esm";\nimport v2 from "../routes/esm";\n',
+                     "web/c.js": f'import {{ {", ".join(names)} }} from "../routes/esm";\n',
+                     "web/d.js": 'import router from "../routes/esm";\nconst { app } = require("../routes/cjs");\n'}
+        base = self.commit({"routes/cjs.js": "const api = express.Router();\nmodule.exports = api;\n",
+                            "routes/esm.js": "export const api = express.Router();\nexport default api;\n"
+                                             + "".join(f"export const {name} = express.Router();\n" for name in names),
+                            **importers})
+        head = self.commit({"web/a.js": 'const api = require("../routes/cjs");\napi.get("/orders", h);\n',
+                            "web/b.js": 'import { api } from "../routes/esm";\nimport v2 from "../routes/esm";\n'
+                                        'api.post("/items", h);\nv2.get("/v2/items", h);\n',
+                            "web/c.js": f'import {{ {", ".join(names)} }} from "../routes/esm";\n'
+                                        + "".join(f'{name}.get("/{name}", h);\n' for name in names),
+                            # A name like a router's is taken for one, as it always was.
+                            "web/d.js": 'import router from "../routes/esm";\nconst { app } = require("../routes/cjs");\n'
+                                        'router.get("/by-name", h);\napp.get("/app", h);\n'})
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        blobs = self.blobs(base, head)
+        self.assertEqual(edit_evidence.signals(files, anchors, blobs),
+                         [("route", "web/d.js", "/by-name", ""), ("route", "web/d.js", "/app", "")])
+        self.assertEqual({path for path, _ in blobs.parsed_files}, {"web/a.js", "web/b.js", "web/c.js", "web/d.js"})
+        # Removed calls are read the same way.
+        without = self.commit(importers)
+        blobs = self.blobs(head, without)
+        files = local_change(self.repo, head, without).files
+        _, anchors, _, _ = engine.pack(files, [])
+        self.assertEqual(edit_evidence.signals(files, anchors, blobs),
+                         [("route", "web/d.js", "/by-name", ""), ("route", "web/d.js", "/app", "")])
+        self.assertEqual({path for path, _ in blobs.parsed_files}, {"web/a.js", "web/b.js", "web/c.js", "web/d.js"})
+
+    def test_what_a_javascript_name_was_declared_as_stands(self):
+        # Where a name is declared again without a value, destructured, or assigned by a loop, the
+        # receiver is what it was declared as: a literal or a client is no router by its name.
+        def routes(text, path="web.js"):
+            return edit_evidence.routes(edit_evidence.parse(path, text))
+        for first, expected in (("var app = {};", []), ("var app = axios.create();", []), ("var app = express();", [(3, "/x")])):
+            for again in ("var app;", "var { app } = other;", "var [app] = others;"):
+                with self.subTest(first=first, again=again):
+                    self.assertEqual(routes(f'{first}\n{again}\napp.get("/x", h);\n'), expected)
+        loops = 'let api = express.Router();\nfor (%s of list) { api.get("/orders", h); }\n'
+        self.assertEqual(routes(loops % "{ api }"), [(2, "/orders")])
+        self.assertEqual(routes(loops % "[api]"), [(2, "/orders")])
+        self.assertEqual(routes(loops % "const api"), [])  # A loop variable of that name is its own, as before.
+        for inner in ("function f({ app }) { app.get(\"/x\", h); }", "function f() { let app; app.get(\"/x\", h); }",
+                      "function f() { const { app } = deps; app.get(\"/x\", h); }", "function f(...app) { app.get(\"/x\", h); }"):
+            for outer in ("const app = {};", "const app = axios.create();"):
+                with self.subTest(outer=outer, inner=inner):
+                    self.assertEqual(routes(f"{outer}\n{inner}\n"), [])
+
+    def test_an_import_its_scope_already_had_is_not_new_however_often_it_is_written(self):
+        # A line that keeps its imports and gains a name gives the name it gained, though the same
+        # patch writes the old names once more in that scope: those are not new, and do not use up
+        # the names one statement may give.
+        body = "def run(fast):\n    from lib import a, b, c{}\n    a()\n" + "    x = 1\n" * 8 + "{}    return 1\n"
+        base = self.commit({"lib.py": "".join(f"def {name}(): pass\n" for name in "abcd"), "app.py": body.format("", "")})
+        head = self.commit({"app.py": body.format(", d", "    if fast:\n        from lib import a, b, c\n")})
+        self.assertEqual(self.evidence(base, head), ["Import target lib.py:4: def d(): pass"])
+        # Nor is a changed line that keeps its import new because the import is written again elsewhere.
+        again = self.commit({"app.py": body.format(", d  # kept", "    if fast:\n        from lib import a, b, c\n    from lib import d\n")})
+        self.assertEqual(self.evidence(head, again), [])
+        # Callbacks have no names and share a scope, as before: what one of them imported is not new in another.
+        first = 'describe("a", () => {\n  const db = require("./db");\n  it("x", () => { db.x(); });\n});\n'
+        second = 'describe("b", () => {\n%s  it("y", () => {});\n});\n'
+        base = self.commit({"db.js": "export const db = 1;\n", "t.js": first + second % ""})
+        head = self.commit({"t.js": first + second % '  const db = require("./db");\n'})
+        self.assertEqual(self.evidence(base, head), [])
+        later = self.commit({"t.js": 'describe("z", () => {});\n' + first + second % '  const db = require("./db"); // same\n'})
+        self.assertEqual(self.evidence(head, later), [])
+        # Imports written on one line come in the order they are written.
+        base = self.commit({"a.js": "export const p = 1;\nexport const q = 2;\n", "b.js": "export const b = 1;\n", "u.js": "x();\n"})
+        head = self.commit({"u.js": 'x();\ncb(() => { const { p, q } = require("./a"); }); const { b } = require("./b");\n'})
+        self.assertEqual([signal[2:] for signal in edit_evidence.signals(*self.changed(base, head))],
+                         [("./a", "p"), ("./a", "q"), ("./b", "b")])
+
+    def changed(self, base, head):
+        files = local_change(self.repo, base, head).files
+        _, anchors, _, _ = engine.pack(files, [])
+        return files, anchors, self.blobs(base, head)
+
+    def test_a_symbolic_link_is_not_taken_for_a_module_by_its_name(self):
+        # What a link is depends on its target, which is not read: a link to the package looked for, and
+        # one to a shell script, hide nothing.
+        base = self.commit({"main.py": "pass\n", "src/utils/__init__.py": "", "src/utils/money.py": "def charge(): pass\n",
+                            "bin/job.py": "pass\n", "scripts/tools.sh": "#!/bin/sh\n", "tools.py": "def run(): pass\n"})
+        (self.repo/"utils").symlink_to("src/utils")
+        (self.repo/"bin/tools").symlink_to("../scripts/tools.sh")
+        head = self.commit({"main.py": "from utils.money import charge\n", "bin/job.py": "from tools import run\n"})
+        self.assertEqual([self.git("ls-files", "-s", name).split()[0] for name in ("utils", "bin/tools")], ["120000"] * 2)
+        self.assertEqual(self.evidence(base, head), ["Import target tools.py:1: def run(): pass",
+                                                     "Import target src/utils/money.py:1: def charge(): pass"])
+        guarded = "def load(path):\n    if not path:\n        return\n    return read(path)\n"
+        base = self.commit({"app/config.py": guarded, "docs/notes.md": "notes\n", "jobs/run.py": "pass\n"})
+        (self.repo/"jobs/app").symlink_to("../docs")
+        head = self.commit({"app/config.py": "def load(path):\n    return read(path)\n",
+                            "jobs/run.py": "from app.config import load\ncfg = load(name)\n"})
+        self.assertEqual(self.evidence(base, head, shown="app/config.py"), ["Possible caller jobs/run.py:2: cfg = load(name)"])
+
+    def test_the_block_index_gives_what_a_scan_of_the_blocks_gives(self):
+        nearby = edit_evidence.NEARBY
+
+        def scanned(guard, chain, block, base, head, start, end, at, shown):
+            """nearby_guard as a scan of every block of the scope for every hunk, which the index replaced."""
+            scope = edit_evidence.head_scope(chain, head)
+            if scope is None or edit_evidence.head_scope(chain, base) is not (chain[-1] if chain else base.tree):
+                return None
+            if block is (chain[-1].body if chain else base.tree.body):
+                target = scope.body
+            else:
+                blocks = list({id(holder): holder for item, inner, holder in edit_evidence.statements(scope)
+                               if not inner and item.col_offset == guard.col_offset}.values())
+                code = [number for number, line in enumerate(head.lines, 1) if line.strip() and not line.lstrip().startswith("#")]
+                spot = bisect_right(code, at)
+                before, after = code[spot - 1] if spot else 0, code[spot] if spot < len(code) else at + 1
+                around = [holder for holder in blocks if holder[0].lineno <= after and before <= holder[-1].end_lineno]
+                if not around:
+                    return None
+                target = min(around, key=lambda holder: holder[-1].end_lineno - holder[0].lineno)
+            candidates = [item.lineno for item in target if isinstance(item, edit_evidence.GUARDS)
+                          and start - nearby <= item.lineno <= end + nearby and item.lineno not in shown]
+            return min(candidates, key=lambda line: (max(start - line, line - end, 0), line), default=None)
+        sources = [
+            # Loops side by side, one ending on the line before the next starts; a def between them
+            # whose body stands at the loops' column; a block inside a block at one column.
+            "def f(xs):\n    for a in xs:\n        if a:\n            continue\n        b = 1\n    for c in xs:\n        if c:\n"
+            "            break\n        d = 2\n    def inner(y):\n        if y:\n            return 1\n        for e in y:\n"
+            "            assert e\n            g = 3\n        return 2\n    while xs:\n        assert xs\n        h = 4\n"
+            "        if h:\n            raise ValueError(h)\n        for i in xs:\n            if i:\n                continue\n"
+            "        j = 5\n        if j:\n            return j\n",
+            # Two guards as far from a line between them, and guards farther from each other than NEARBY.
+            "def f(x):\n    for i in x:\n        if i:\n            continue\n" + "        a = 1\n" * 3 + "        assert i\n"
+            + "        b = 2\n" * (nearby + 2) + "        if i > 1:\n            break\n" + "        c = 3\n" * (2 * nearby + 3)
+            + "        assert x\n",
+            # Statement lists over the very same lines, a body that starts on a line that begins like
+            # a comment, and blank and comment lines at the edges of blocks.
+            'def f(x):\n    for i in x:\n        if x: y = """a\nb\n""";    w = 2\n        assert i\n\n        # note\n'
+            '    for j in x:\n        for k in """a\n#bc""": pass\n        assert j\n        # end\n\n    while x:\n'
+            '        for m in x: assert m; n = """a\nb\n""";    o = 2\n        assert x\n',
+        ]
+        calls = answers = 0
+        for source in sources:
+            base, head = edit_evidence.parse("m.py", source), edit_evidence.parse("m.py", source)
+            total = len(head.lines)
+            for line, (guard, chain, block) in edit_evidence.guards(base).items():
+                for at in range(total + 2):
+                    for start, end in ((max(1, at), max(1, at)), (max(1, at - 3), at + 3), (max(1, at - nearby), at + 1)):
+                        for shown in (set(), set(range(start, end + 1))):
+                            found = edit_evidence.nearby_guard(guard, chain, block, base, head, start, end, at, shown)
+                            self.assertEqual(found, scanned(guard, chain, block, base, head, start, end, at, shown),
+                                             (source, line, at, start, end))
+                            calls, answers = calls + 1, answers + (found is not None)
+        self.assertGreater(calls, 3000)
+        self.assertGreater(answers, 500)
+
+    def test_two_blocks_at_one_column_over_the_same_lines_give_the_outer_one(self):
+        # A one-line compound statement whose body goes on, after a string of several lines and a
+        # semicolon, at the statement's own column: its body and the list it is in are two statement
+        # lists at one column over the same lines. The guard removed below them stood in the outer one.
+        tail = ' y = """a\nb\nc\nd\n""";    w = 2\n{}    return x\n'
+        outer = "def f(x):\n    for i in x:\n        if x:" + tail
+        base = self.commit({"m.py": outer.format("        assert i\n")})
+        head = self.commit({"m.py": outer.format("")})
+        self.assertEqual(self.evidence(base, head), ['Nearby guard m.py:3: if x: y = """a'])
+        # And the inner one's guard is not near it.
+        inner = "def f(x):\n    while x:\n        for i in x: assert i;" + tail
+        base = self.commit({"m.py": inner.format("        assert x\n")})
+        head = self.commit({"m.py": inner.format("")})
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_the_guards_near_a_hunk_are_those_a_scan_of_the_block_found(self):
+        # A guard exactly NEARBY lines above the hunk is near it; one line farther is not.
+        def body(filler, removed):
+            return ("def f(x):\n    if x.keep:\n        return 0\n" + "    a = 1\n" * filler
+                    + ("    if x.gone:\n        return 1\n" if removed else "") + "    b = 2\n" * 6)
+        shown = []
+        for filler in (edit_evidence.NEARBY + 1, edit_evidence.NEARBY + 2):
+            base = self.commit({"app.py": body(filler, True)})
+            head = self.commit({"app.py": body(filler, False)})
+            start = local_change(self.repo, base, head).files[0]
+            shown.append((edit_evidence.hunks(start)[0].target_start - 2, self.evidence(base, head)))
+        self.assertEqual(shown, [(edit_evidence.NEARBY, ["Nearby guard app.py:2: if x.keep:"]), (edit_evidence.NEARBY + 1, [])])
+        # An elif is no guard of the block its if is in, and the else part that holds it is a block, as before:
+        # a removed elif, and a guard removed below a chain, show nothing of the chain or of the block around it.
+        chain = "def kind(x):\n    if x.a:\n" + "        a = 1\n" * 5 + "{}    elif x.c:\n        return 3\n"
+        base = self.commit({"app.py": chain.format("    elif x.b:\n        return 2\n")})
+        head = self.commit({"app.py": chain.format("")})
+        self.assertEqual(self.evidence(base, head), [])
+        loop = ("def sync(items):\n    for item in items:\n        assert item.ready\n" + "        a = 1\n" * 5
+                + "        if item.a:\n            p()\n        elif item.b:\n            q()\n{}" + "        b = 2\n" * 6)
+        base = self.commit({"app.py": loop.format("        if item.gone:\n            continue\n")})
+        head = self.commit({"app.py": loop.format("")})
+        self.assertEqual(self.evidence(base, head), [])
+        # A block whose first statement stands on a line that begins like a comment (the end of a
+        # string of several lines) is a block all the same, and the smallest around the hunk.
+        text = ('def f(x):\n    for i in x:\n        for j in """a\n#bc""": pass\n{}' + "        a = 1\n" * 4 + "        assert x\n")
+        base = self.commit({"m.py": text.format("        if i:\n            continue\n")})
+        head = self.commit({"m.py": text.format("")})
         self.assertEqual(self.evidence(base, head), [])
 
 
