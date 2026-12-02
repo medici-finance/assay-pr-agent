@@ -10,6 +10,7 @@ import sys
 from tempfile import TemporaryDirectory
 import threading
 import time
+import procgroup
 from quota import read_quota
 
 root = Path(__file__).resolve().parent
@@ -18,7 +19,7 @@ assert len(cases) == 219
 env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY") if k in os.environ}
 env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_LFS_SKIP_SMUDGE="1",
            PYTHONPATH=str(root / "reviewer/src"), PYTHONNOUSERSITE="1")
-login = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, env=env)
+login = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, env=env, timeout=60)
 if login.returncode or "logged in using chatgpt" not in (login.stdout+login.stderr).lower():
     sys.exit("Codex ChatGPT subscription login required.")
 stop = threading.Event()
@@ -67,8 +68,9 @@ def review(index):
             if stop.is_set():
                 return
             print(f"[{index + 1}/219] {key} {tier} Codex GPT-6.2 Sol",flush=True)
-            run = subprocess.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=env, cwd=root, timeout=2000)
-            if run.returncode:
+            # Its own process group: a timeout or shutdown also stops the CLI processes it started.
+            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=env, cwd=root, timeout=2000)
+            if code:
                 stop.set()
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
 
@@ -82,6 +84,7 @@ try:
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
 except BlockingIOError:
     sys.exit("a reviewer is already using this run directory")
+procgroup.exit_on_signals()
 pool = ThreadPoolExecutor(max_workers=3)
 try:
     futures = [pool.submit(review, i) for i in indices]
@@ -89,4 +92,5 @@ try:
         future.result()
 finally:
     stop.set()
+    procgroup.stop_all()
     pool.shutdown(wait=True, cancel_futures=True)

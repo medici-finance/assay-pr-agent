@@ -10,7 +10,7 @@ from secprbench.config import BackendSpec
 from secprbench.harnesses.contract import HarnessSpec
 from secprbench.report.runs import read_run
 from ledger import summarize
-from rig import BACKEND, PILOT_SHA, PROFILES, harness_spec
+from rig import BACKEND, PILOT_SHA, PROFILES, bind_manifest, harness_spec
 
 TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 
@@ -90,6 +90,7 @@ def main():
     ap.add_argument("run", type=Path)
     ap.add_argument("check", type=Path)
     ap.add_argument("out", type=Path)
+    ap.add_argument("--roster", type=Path, required=True, help="the frozen pilot.json from rig.py")
     ap.add_argument("--prior-run", type=Path)
     args = ap.parse_args()
     run = args.run.resolve()
@@ -98,6 +99,10 @@ def main():
     summary = summarize(run)
     official = read_run(run)
     judge = read(run / "judge_summary.json")
+    roster = args.roster.read_bytes()
+    if hashlib.sha256(roster).hexdigest() != PILOT_SHA:
+        raise ValueError("expected the frozen 14-pair pilot roster")
+    bind_manifest(meta, json.loads(roster))
     bind_configuration(meta, check)
     if not (check["passed"] and check["execution"]["image_id"] == meta["harness_image_id"]
             and meta["roster_sha256"] == PILOT_SHA and meta["model"] == "gpt-6.2-sol"

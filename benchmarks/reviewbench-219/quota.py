@@ -3,9 +3,13 @@ import json
 import subprocess
 import threading
 
+import procgroup
+
 def read_quota(timeout=30):
-    proc = subprocess.Popen(["codex", "app-server", "--listen", "stdio://"], text=True,
-                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    # The npm launcher runs a native app-server that inherits stdout; stopping only the launcher
+    # would leave the pipe open and the read below blocked past the deadline.
+    proc = procgroup.start(["codex", "app-server", "--listen", "stdio://"], text=True,
+                           stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     def send(message):
         proc.stdin.write(json.dumps(message)+"\n")
         proc.stdin.flush()
@@ -18,7 +22,7 @@ def read_quota(timeout=30):
                     raise RuntimeError("Codex could not read subscription limits")
                 return message["result"]
         raise RuntimeError("Codex closed before reporting limits")
-    deadline = threading.Timer(timeout, proc.kill)
+    deadline = threading.Timer(timeout, procgroup.stop, (proc, 1.0))
     deadline.start()
     try:
         request(1,"initialize",{"clientInfo":{"name":"assay_reviewbench","version":"1"},"capabilities":{}})
@@ -27,8 +31,10 @@ def read_quota(timeout=30):
         return result["rateLimits"]
     finally:
         deadline.cancel()
-        proc.kill()
-        proc.wait()
+        try:
+            procgroup.stop(proc, 1.0)
+        finally:
+            procgroup.forget(proc)
         proc.stdin.close()
         proc.stdout.close()
 

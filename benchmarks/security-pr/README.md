@@ -104,9 +104,9 @@ if len({task["task_id"] for task in tasks}) != 28 or len(tasks) != 28 or any(
 PYTHON
 fi
 "$envdir/bin/python" "$rig/sol_judge.py" "$work/basic-pilot" --roster "$frozen/pilot.json"
-"$envdir/bin/python" "$rig/pilot_log.py" "$work/basic-pilot" "$work/check.json" "$work/published"
+"$envdir/bin/python" "$rig/pilot_log.py" "$work/basic-pilot" "$work/check.json" "$work/published" --roster "$frozen/pilot.json"
 ```
 
-`sol_judge.py` refuses a manifest unless each assignment and task record is its own frozen roster entry, with the same task ID, family, bug, arm and task hash. `pilot_log.py` refuses a run whose recorded harness or backend specification differs from the frozen files `rig.py` writes, and a sandbox check whose backend name, harness name or image ID differs from the run. SecPRBench’s check report does not record the full harness and backend specifications, so run the check with the same frozen files as the run.
+`sol_judge.py` refuses a manifest unless each assignment and task record is its own frozen roster entry, with the same task ID, family, bug, arm and task hash; `pilot_log.py` repeats that check before publishing. It also refuses a run whose recorded harness or backend specification differs from the frozen files `rig.py` writes, and a sandbox check whose backend name, harness name or image ID differs from the run. SecPRBench’s check report does not record the full harness and backend specifications, so run the check with the same frozen files as the run.
 
 For the target-match proxy, give at most one credit per known defect. Divide credited introducing changes by all published findings for target-match precision, and by all 14 introducing assignments for recall. The resulting F1 is twice the credits divided by the sum of findings and introducing assignments. Finding-level validated precision and F1 remain empty until separate adjudication. [December 1 pilot ledger](runs/2026-12-01-basic-sol62/ledger.csv)

@@ -34,7 +34,8 @@ def bind_manifest(manifest, roster):
             for row in roster["entries"] for arm in ("buggy", "benign")}
     assigned = [record.get("task_id") for record in manifest["assignments"]]
     recorded = [record.get("task_id") for record in manifest["tasks"]]
-    if sorted(assigned) != sorted(arms) or len(set(recorded)) != len(recorded):
+    if (not all(isinstance(task, str) for task in (*assigned, *recorded))
+            or sorted(assigned) != sorted(arms) or len(set(recorded)) != len(recorded)):
         raise ValueError("manifest assignments are not the frozen roster")
     for record in (*manifest["assignments"], *manifest["tasks"]):
         expected = arms.get(record.get("task_id"))

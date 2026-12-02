@@ -113,6 +113,40 @@ class FrozenRosterJudge(unittest.TestCase):
         code, judged = self.judge(*pilot())
         self.assertEqual((code, len(judged)), (0, 1))
 
+    def test_record_without_task_id_is_refused_cleanly(self):
+        roster, manifest = pilot()
+        del manifest["assignments"][0]["task_id"]
+        code, judged = self.judge(roster, manifest)
+        self.assertEqual((code, judged), (2, []))
+
+    def test_cli_noise_keeps_the_judge_receipt(self):
+        roster, manifest = pilot()
+        turn = json.dumps(dict(type="turn.completed", usage=dict(input_tokens=7, output_tokens=3)))
+
+        def codex(cmd, **kwargs):
+            if cmd[1] == "login":
+                return subprocess.CompletedProcess(cmd, 0, b"Logged in using ChatGPT", b"")
+            Path(cmd[cmd.index("--output-last-message") + 1]).write_text("{}")
+            return subprocess.CompletedProcess(cmd, 0, "warning: plain text\n\n" + turn + "\n", "")
+
+        def judge_run(run, complete, **options):
+            complete("prompt", model="gpt-6.2-sol", paper_tools=False, no_web=True)
+            return {"evals": {}, "errors": []}
+        with tempfile.TemporaryDirectory() as directory:
+            run = Path(directory)
+            raw = json.dumps(roster).encode()
+            (run / "roster.json").write_bytes(raw)
+            digest = hashlib.sha256(raw).hexdigest()
+            (run / "manifest.json").write_text(json.dumps(dict(manifest, roster_sha256=digest)))
+            with patch.object(sol_judge, "PILOT_SHA", digest), patch.object(sol_judge.subprocess, "run", codex), \
+                    patch.object(sol_judge, "judge_run", judge_run), \
+                    patch.object(sys, "argv", ["sol_judge.py", directory, "--roster", str(run / "roster.json")]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                sol_judge.main(directory)
+            receipt, = [json.loads(p.read_text()) for p in (run / "sol-judge-usage").glob("*.json")]
+        self.assertTrue(receipt["completed"])
+        self.assertEqual(receipt["usage"]["output_tokens"], 3)
+
     def test_off_roster_task_is_refused_before_judging(self):
         roster, manifest = pilot()
         # Same count and roster hash, but one assignment swapped for a task outside the frozen pilot.
@@ -135,8 +169,10 @@ class FrozenRosterJudge(unittest.TestCase):
 class SandboxCheckBinding(unittest.TestCase):
     def publish(self, manifest=None, check=None):
         """Run pilot_log's publication gate on a completed pilot with no assignments to export."""
-        _, base = pilot()
-        manifest = dict(base, roster_sha256=pilot_log.PILOT_SHA, **(manifest or {}))
+        roster, base = pilot()
+        raw = json.dumps(roster).encode()
+        digest = hashlib.sha256(raw).hexdigest()
+        manifest = dict(base, roster_sha256=digest, **(manifest or {}))
         check = dict(dict(backend="assay-sol62", harness="codex", passed=True, checks={},
                           execution={"image_id": IMAGE_ID}), **(check or {}))
         summary = dict(assigned=28, pending=0, judged=28, failed=0, target_hits=0, findings=0, pairs=14)
@@ -145,14 +181,24 @@ class SandboxCheckBinding(unittest.TestCase):
             (run / "manifest.json").write_text(json.dumps(manifest))
             (run / "judge_summary.json").write_text(json.dumps(dict(errors=[], evals={}, prompt_version="v")))
             (run / "check.json").write_text(json.dumps(check))
-            argv = ["pilot_log.py", str(run), str(run / "check.json"), str(run / "published")]
+            (run / "roster.json").write_bytes(raw)
+            argv = ["pilot_log.py", str(run), str(run / "check.json"), str(run / "published"),
+                    "--roster", str(run / "roster.json")]
             with patch.object(pilot_log, "summarize", return_value=summary), \
+                    patch.object(pilot_log, "PILOT_SHA", digest), \
                     patch.object(pilot_log, "read_run", return_value=[]), \
                     patch.object(pilot_log, "write_csv"), patch.object(sys, "argv", argv):
                 pilot_log.main()
 
     def test_matching_configuration_publishes(self):
         self.publish()
+
+    def test_off_roster_task_is_refused_at_publication(self):
+        _, base = pilot()
+        tasks = [dict(task) for task in base["tasks"]]
+        tasks[5]["task_sha256"] = "e" * 64
+        with self.assertRaises(ValueError):
+            self.publish(manifest=dict(tasks=tasks))
 
     def test_check_from_another_backend_is_refused(self):
         with self.assertRaises(ValueError):

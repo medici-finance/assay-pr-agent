@@ -68,8 +68,11 @@ def main(login_dir):
                                          capture_output=True, timeout=360)
                 turns = []
                 for line in process.stdout.splitlines():
-                    event = json.loads(line)
-                    if event.get("type") == "turn.completed":
+                    try:
+                        event = json.loads(line)
+                    except ValueError:
+                        continue  # CLI warnings or progress text; usage comes from the turn event.
+                    if isinstance(event, dict) and event.get("type") == "turn.completed":
                         turns.append(event.get("usage"))
                 if len(turns) == 1:
                     receipt["usage"] = turns[0]

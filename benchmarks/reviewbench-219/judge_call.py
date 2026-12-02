@@ -10,7 +10,7 @@ from quota import read_quota
 
 query=sys.stdin.read()
 env={k:os.environ[k] for k in ("HOME","CODEX_HOME","LANG","LC_ALL","PATH","TMPDIR","HTTPS_PROXY","NO_PROXY","SSL_CERT_FILE") if k in os.environ}
-identity=subprocess.run(["codex","login","status"],env=env,capture_output=True,text=True)
+identity=subprocess.run(["codex","login","status"],env=env,capture_output=True,text=True,timeout=60)
 if identity.returncode or "logged in using chatgpt" not in (identity.stdout+identity.stderr).lower():
     sys.exit("Subscription login unavailable")
 while True:

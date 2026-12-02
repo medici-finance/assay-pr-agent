@@ -11,6 +11,7 @@ import time
 import unittest
 from unittest.mock import patch
 
+import procgroup
 from quota import read_quota
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import verify_results
@@ -43,6 +44,86 @@ os.kill(os.getpid(), signal.SIGKILL)
                 self._reap(pid)
             self.assertFalse(alive, "a judge child outlived the killed matcher")
             self.assertNotEqual(result.returncode, 0)
+
+    def test_signalled_judge_stops_children_that_ignore_sigterm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "judge-source").mkdir()
+            child_pid = run / "child.pid"
+            node = run / "bin" / "node"
+            node.parent.mkdir()
+            node.write_text(f"""#!{sys.executable}
+import subprocess, sys, time
+from pathlib import Path
+code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+child = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+Path({str(child_pid)!r}).write_text(str(child.pid))
+time.sleep(60)
+""")
+            node.chmod(0o755)
+            env = dict(os.environ, PATH=str(node.parent) + os.pathsep + os.environ["PATH"])
+            judge = subprocess.Popen([sys.executable, str(Path(__file__).with_name("judge.py")), str(run)], env=env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            deadline = time.monotonic() + 20
+            while not child_pid.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.2)
+            judge.send_signal(signal.SIGTERM)
+            try:
+                _, stderr = judge.communicate(timeout=30)
+            finally:
+                if judge.poll() is None:
+                    judge.kill()
+            pid = int(child_pid.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "a judge child that ignores SIGTERM outlived the interrupted matcher")
+            self.assertEqual(judge.returncode, 128 + signal.SIGTERM, stderr.decode()[-500:])
+
+    def test_quota_deadline_reaches_the_cli_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A launcher whose helper keeps stdout open, as the npm codex wrapper does.
+            executable = Path(tmp, "codex")
+            executable.write_text(f"#!{sys.executable}\nimport subprocess, sys, time\n"
+                                  f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                                  f"time.sleep(30)\n")
+            executable.chmod(0o755)
+            start = time.monotonic()
+            with patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]), self.assertRaises(RuntimeError):
+                read_quota(timeout=0.25)
+            self.assertLess(time.monotonic() - start, 10)
+
+    def test_process_group_run_and_shutdown(self):
+        self.addCleanup(setattr, procgroup, "_closed", False)
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp, "grandchild.pid")
+            script = ("import subprocess, sys, time\n"
+                      "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                      f"open({str(marker)!r}, 'w').write(str(c.pid))\n"
+                      "time.sleep(30)\n")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                procgroup.run([sys.executable, "-c", script], timeout=1, grace=2)
+            pid = int(marker.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "a timed-out command left its helper running")
+            marker.unlink()
+            child = procgroup.start([sys.executable, "-c", script])
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            procgroup.stop_all(grace=2)
+            self.assertIsNotNone(child.poll())
+            pid = int(marker.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "shutdown left a running group behind")
+            with self.assertRaises(RuntimeError):
+                procgroup.start([sys.executable, "-c", "pass"])
 
     @staticmethod
     def _alive(pid, wait=2.0):
@@ -90,6 +171,31 @@ os.kill(os.getpid(), signal.SIGKILL)
             with patch.object(verify_results, "ROOT", root):
                 with self.assertRaises(ValueError):
                     verify_results.regular()
+                with self.assertRaises(ValueError):
+                    verify_results.security()
+
+    def test_unmetered_judge_call_is_not_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = "security-pr/runs/2026-12-01-basic-sol62"
+            shutil.copytree(verify_results.ROOT / directory, root / directory)
+            cases = root / directory / "assignments.csv"
+            with cases.open() as stream:
+                rows = list(csv.DictReader(stream))
+            # One assignment had a timed-out judge call beside a metered one: its cell is blank,
+            # while the summary still counts the metered call.
+            next(row for row in rows if row["judge_input"])["judge_input"] = ""
+            with cases.open("w") as stream:
+                writer = csv.DictWriter(stream, fieldnames=rows[0])
+                writer.writeheader()
+                writer.writerows(rows)
+            with patch.object(verify_results, "ROOT", root):
+                verify_results.security()
+                rows[0]["judge_output"] = str(10 ** 9)
+                with cases.open("w") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=rows[0])
+                    writer.writeheader()
+                    writer.writerows(rows)
                 with self.assertRaises(ValueError):
                     verify_results.security()
 
