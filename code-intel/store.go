@@ -209,8 +209,10 @@ type Store struct {
 	// lastRepo is the repository Next returned last.
 	mu       sync.Mutex
 	lastRepo string
-	// tipMu orders the worker's tip writes (RecordTip).
+	// tipMu orders the worker's tip writes (RecordTip), and guards tipLogged.
 	tipMu sync.Mutex
+	// tipLogged holds the notes whose failure to record is already logged.
+	tipLogged map[string]bool
 	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
 	beforeRename func(dir string)
 }

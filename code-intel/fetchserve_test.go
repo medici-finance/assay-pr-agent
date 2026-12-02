@@ -932,8 +932,13 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 		}
 		return 0, errors.New("statfs")
 	}
-	if f.reclaim(ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false), false) {
-		t.Fatal("reported out of the reserve")
+	if r := f.reclaim(ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false), false); r != reclaimUnsure {
+		t.Fatalf("reported %v", r)
+	}
+	// Nor after a killed fetch.
+	f.free = func(string) (uint64, error) { return 0, errors.New("statfs") }
+	if r := f.reclaim("", true); r != reclaimUnsure {
+		t.Fatalf("after a kill: reported %v", r)
 	}
 	for _, dir := range retired {
 		if _, err := os.Stat(dir); err != nil {
@@ -943,10 +948,13 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 	// While another reclaim runs, one does not wait for it.
 	f.free = func(string) (uint64, error) { return 0, nil }
 	f.reclaimMu.Lock()
-	done := make(chan bool)
+	done := make(chan reclaimResult)
 	go func() { done <- f.reclaim("", false) }()
 	select {
-	case <-done:
+	case r := <-done:
+		if r != reclaimUnsure {
+			t.Fatalf("reported %v while another reclaim ran", r)
+		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("a reclaim waited for another")
 	}
@@ -996,5 +1004,28 @@ func TestAKilledFetchFreesRoomForItsRetry(t *testing.T) {
 		if _, err := os.Stat(dir); (err == nil) != want {
 			t.Errorf("%s: kept %v, want %v", dir, err == nil, want)
 		}
+	}
+}
+
+// A fetch that finds the volume inside its reserve while another repository's reclaim runs keeps
+// its own clone: that reclaim may yet make the room. It is answered as a full volume, uncharged.
+func TestAFetchKeepsItsCloneWhileAnotherReclaimRuns(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatal(err)
+	}
+	dir := ClonePath(f.root, repo, false)
+	f.minFree = 1 << 20
+	f.free = func(string) (uint64, error) { return 0, nil }
+	f.reclaimMu.Lock()
+	err := f.Ensure(context.Background(), repo, prSHA)
+	f.reclaimMu.Unlock()
+	if !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(dir); err != nil {
+		t.Fatalf("the clone was removed while another reclaim ran: %v", err)
 	}
 }

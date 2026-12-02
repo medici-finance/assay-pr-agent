@@ -159,6 +159,21 @@ func (s *Store) NoteTip(repo, sha string, seq int64) error {
 	return nil
 }
 
+// NotedSeq is the highest sequence number of repo's pending notes, 0 for none: the API numbers
+// a new warm request above it, so an API restarted with its clock behind does not leave an older
+// note to decide the tip.
+func (s *Store) NotedSeq(repo string) int64 {
+	paths, _ := filepath.Glob(filepath.Join(s.tipIntentsDir(), repoID(repo)+"-*.json"))
+	var top int64
+	for _, p := range paths {
+		f := strings.SplitN(strings.TrimPrefix(filepath.Base(p), repoID(repo)+"-"), "-", 2)
+		if n, err := strconv.ParseInt(f[0], 10, 64); err == nil && n > top {
+			top = n
+		}
+	}
+	return top
+}
+
 // ApplyTipIntents is the worker's side, between requests: each noted head now indexed is
 // recorded as its repository's tip (RecordTip, so the sequence decides, not the order) and its
 // record removed. A record whose head is still queued or running waits for it, however long
@@ -192,10 +207,22 @@ func (s *Store) ApplyTipIntents(now time.Time) {
 		switch {
 		case err == nil && st.State == StateReady:
 			if err := s.RecordTip(in.Repo, in.SHA, in.Tip); err != nil && !old {
-				log.Printf("recording the tip of %s: %v", in.Repo, err)
+				// Once per note: it is retried on every pass.
+				s.tipMu.Lock()
+				if !s.tipLogged[p] {
+					if s.tipLogged == nil {
+						s.tipLogged = map[string]bool{}
+					}
+					s.tipLogged[p] = true
+					log.Printf("recording the tip of %s: %v (retried until it works or for a day)", in.Repo, err)
+				}
+				s.tipMu.Unlock()
 				continue
 			}
 			os.Remove(p)
+			s.tipMu.Lock()
+			delete(s.tipLogged, p)
+			s.tipMu.Unlock()
 		case err == nil && (st.State == StateQueued || st.State == StateRunning):
 		case old:
 			os.Remove(p)

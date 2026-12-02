@@ -129,10 +129,12 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   still names (a repository dropped from it, or one whose remote changed), oldest first, then
   other repositories' clones, least recently used first. A clone is never removed while its
   repository's fetch runs or a snapshot is being streamed from it, and none once the volume's
-  free space cannot be read. If that is not enough, or the fetch was killed for eating into the
-  reserve (then every clone of no configured repository goes, and the least recently used idle
-  clone of one other repository, so each retry has more room), that repository's own clone is
-  removed whole (removing needs no free space) and the
+  free space cannot be read. While another request's reclaim is running, a request does not wait
+  for it: it is answered as a full volume, uncharged, and keeps its clone. If the reclaim is not
+  enough, or the fetch was killed for eating into the reserve (then every clone of no configured
+  repository goes, and the least recently used idle clone of one other repository, so a retry
+  usually has more room, though not when another reclaim was running at the kill), that
+  repository's own clone is removed whole (removing needs no free space) and the
   head is answered as a full volume, uncharged; the next request clones again. So the volume
   does not stay full: the cost, once it is near the reserve, is a repository cloned again from
   scratch. A peer that stops sending its request, or stops

@@ -218,7 +218,13 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	if ferr != nil {
 		return errVolumeFull // cannot tell: fetch nothing, remove nothing
 	}
-	inReserve := free < f.minFree && !f.reclaim(dir, false)
+	// unsure: another reclaim is running, or the free space could not be read during this one.
+	// The head is a full volume then, and this clone is kept.
+	inReserve, unsure := false, false
+	if free < f.minFree {
+		r := f.reclaim(dir, false)
+		inReserve, unsure = r == reclaimInside, r == reclaimUnsure
+	}
 	killed := false
 	defer func() {
 		switch {
@@ -228,10 +234,14 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			// this one.
 			f.reclaim(dir, true)
 			inReserve = true
-		case !inReserve:
+		case !inReserve && !unsure:
 			if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
-				inReserve = !f.reclaim(dir, false)
+				r := f.reclaim(dir, false)
+				inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 			}
+		}
+		if unsure && !inReserve {
+			err = fmt.Errorf("%w: the clones volume is inside its reserve and is being reclaimed", errVolumeFull)
 		}
 		if inReserve {
 			msg := "this repository's clone was removed"
@@ -241,7 +251,7 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			err = fmt.Errorf("%w: the clones volume is inside its reserve; %s", errVolumeFull, msg)
 		}
 	}()
-	if inReserve {
+	if inReserve || unsure {
 		return errVolumeFull
 	}
 	// Watch the volume while the fetch runs: one that eats into the reserve is killed.
@@ -325,25 +335,28 @@ func (f *Fetcher) dropClone(dir string) {
 // goes, and the least recently used idle clone of another repository: each such kill frees
 // more, so a fetch that fits the volume gets room within a few retries. It never waits: when
 // another reclaim is running, it leaves the room to that one. It reports whether the volume is
-// out of the reserve.
-func (f *Fetcher) reclaim(keep string, killed bool) bool {
-	// state is 1 out of the reserve, 0 inside it, -1 cannot tell.
-	state := func() int {
+// out of the reserve, still inside it, or unsure: another reclaim is running (it may yet make
+// the room), or the free space could not be read.
+func (f *Fetcher) reclaim(keep string, killed bool) reclaimResult {
+	state := func() reclaimResult {
 		free, err := f.free(f.root)
 		switch {
 		case err != nil:
-			return -1
+			return reclaimUnsure
 		case free >= f.minFree:
-			return 1
+			return reclaimOut
 		}
-		return 0
+		return reclaimInside
 	}
 	if !f.reclaimMu.TryLock() {
-		return state() == 1
+		if s := state(); s == reclaimOut {
+			return s
+		}
+		return reclaimUnsure
 	}
 	defer f.reclaimMu.Unlock()
-	if s := state(); s != 0 && !killed {
-		return s == 1
+	if s := state(); s == reclaimUnsure || s == reclaimOut && !killed {
+		return s
 	}
 	// What an earlier removal could not finish.
 	if left, err := filepath.Glob(filepath.Join(f.root, ".drop-*")); err == nil {
@@ -380,15 +393,15 @@ func (f *Fetcher) reclaim(keep string, killed bool) bool {
 		sort.Slice(list, func(i, j int) bool { return list[i].used.Before(list[j].used) })
 	}
 	for _, c := range retired {
-		if s := state(); s != 0 && !killed {
-			return s == 1
+		if s := state(); s == reclaimUnsure || s == reclaimOut && !killed {
+			return s
 		}
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
 	for _, c := range others {
-		if s := state(); s != 0 && !killed {
-			return s == 1
+		if s := state(); s == reclaimUnsure || s == reclaimOut && !killed {
+			return s
 		}
 		if f.dropIdle(c.repo, c.dir) {
 			f.logf("removed the least recently used clone of %s, for the clones volume's reserve", c.repo)
@@ -397,8 +410,16 @@ func (f *Fetcher) reclaim(keep string, killed bool) bool {
 			}
 		}
 	}
-	return state() == 1
+	return state()
 }
+
+type reclaimResult int
+
+const (
+	reclaimOut reclaimResult = iota
+	reclaimInside
+	reclaimUnsure
+)
 
 // dropIdle removes another repository's clone if no fetch of that repository runs (its lock is
 // free) and no snapshot is read from the clone; it never waits for either.

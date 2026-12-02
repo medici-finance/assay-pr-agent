@@ -671,3 +671,19 @@ func TestANoteWaitsForItsQueuedHead(t *testing.T) {
 		t.Fatalf("an old note of a failed head stayed: %+v", n)
 	}
 }
+
+// A pending note numbered ahead of the clock (an API restarted with its clock behind) does not
+// outrank the next warm request: that one is numbered above it and replaces it.
+func TestATipSequenceStaysAboveAPendingNote(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ahead := time.Now().Add(time.Hour).UnixNano()
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now()})
+	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: time.Now()})
+	if err := store.NoteTip(repoName, sha1, ahead); err != nil {
+		t.Fatal(err)
+	}
+	call(t, api.Handler(), "POST", "/v1/index", "good", warmBody(sha2))
+	if n := noted(t, store); len(n) != 1 || n[0].SHA != sha2 || n[0].Tip <= ahead {
+		t.Fatalf("noted: %+v", n)
+	}
+}
