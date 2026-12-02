@@ -73,6 +73,10 @@ class RedactionTests(unittest.TestCase):
             with self.subTest(text):
                 self.assertFalse(scanners.withheld(scanners.redact(text)))
 
+    def test_an_address_whose_domain_is_withheld_is_redacted_whole(self):
+        text = scanners.redact("Mail jane.doe@acme-corp.com now.", ["acme-corp.com"])
+        self.assertEqual(text, "Mail [withheld] now.")
+
     def test_a_finding_past_the_cap_keeps_its_row_with_the_span_redacted(self):
         row = cli.more_row(finding(8, "Mail admin@corp.dev for access.", beyond_cap=True), ())
         self.assertIsNotNone(row)
@@ -133,6 +137,39 @@ class FallbackTests(unittest.TestCase):
         def forge(verb, project, *, publication, **_):
             if verb == "check-publication":
                 raise subprocess.TimeoutExpired(["pr-agent-forge", verb], 15)
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL)
+            sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(sent, [])
+
+    def test_a_helper_error_that_is_no_refusal_never_leaves_a_finding_out(self):
+        value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication":
+                raise ReviewError("pr-agent-forge check-publication exited 1: GET https://api.github.com/x: 502 Bad Gateway")
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL)
+            sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(sent, [])
+
+    def test_a_row_refused_for_another_rule_fails_the_publication(self):
+        # The summary is refused for personal data, but one finding's row is refused under another rule.
+        value = report(finding(1, "It names HELPER-ONLY."), finding(2, "It names SECRET-ONLY."))
+        sent = []
+
+        def forge(verb, project, *, publication, **_):
+            if "SECRET-ONLY" in publication["Body"] and verb == "check-publication":
+                raise ReviewError(REFUSAL.replace("pii.email", "secret.github-token"))
             if "HELPER-ONLY" in publication["Body"]:
                 raise ReviewError(REFUSAL)
             sent.append(publication["Body"])

@@ -1088,13 +1088,17 @@ def redact(text, names=()):
     """`text` on one line, as `fence` shows it, with each personal-data shape the forge helper refuses, and
     each of `names` (the identifiers the project's visibility withholds), replaced by `[withheld]`.
 
-    The address shape admits `]` in its local part, so a replacement can end one: it is replaced again until
-    none is left. Each pass takes an `@` or a `+` away, so it ends."""
-    text = " ".join(str(text).splitlines())
+    Shapes go first, so a name inside an address (its domain) takes the whole address with it. The address shape
+    admits `]` in its local part, so a replacement can end one: shapes are replaced again until none is left,
+    also after the names. Each pass takes an `@` or a `+` away, so it ends."""
+    def shapes(value):
+        while REFUSED_SHAPES.search(value):
+            value = REFUSED_SHAPES.sub(REDACTED, value)
+        return value
+
+    text = shapes(" ".join(str(text).splitlines()))
     if found := sorted({name.strip() for name in names if name.strip()}, key=len, reverse=True):
-        text = re.sub("|".join(map(re.escape, found)), REDACTED, text, flags=re.IGNORECASE)
-    while REFUSED_SHAPES.search(text):
-        text = REFUSED_SHAPES.sub(REDACTED, text)
+        text = shapes(re.sub("|".join(map(re.escape, found)), REDACTED, text, flags=re.IGNORECASE))
     return text
 
 

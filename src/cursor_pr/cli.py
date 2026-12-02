@@ -1447,9 +1447,10 @@ def screen_past_cap(project, number, head, report, withheld=()):
 REFUSED_BY_HELPER = "the forge helper refused it"
 
 
-def screen_rows(project, number, head, pending, refuse):
+def screen_rows(project, number, head, pending, refuse, refusal=None):
     """Ask the forge helper about the (finding, row) pairs of `pending`, and call `refuse(group, why)` with those
-    it refuses or could not be asked about. Returns how many asks were made."""
+    it refuses or could not be asked about. Returns how many asks were made. Any error from an ask counts as a
+    refusal, unless `refusal(error)` is given and says it is not one: the rows are then not asked about."""
     state = {"asks": 0, "stopped": False, "until": time.monotonic() + SCREEN_BUDGET_SECONDS}
 
     def screen(group):
@@ -1466,8 +1467,11 @@ def screen_rows(project, number, head, pending, refuse):
             state["stopped"] = True  # No answer: asking again would only spend the review's time.
             refuse(group, "the forge helper did not answer")
             return
-        except Exception:  # noqa: BLE001  A refusal, or an error the helper reported: the rows must not go out.
-            pass
+        except Exception as error:  # noqa: BLE001  A refusal, or an error the helper reported: the rows must not go out.
+            if refusal is not None and not refusal(error):
+                state["stopped"] = True
+                refuse(group, "the forge helper could not be asked")
+                return
         if len(group) == 1:
             refuse(group, REFUSED_BY_HELPER)
             return
@@ -1501,8 +1505,11 @@ def refused_within_cap(err, project, number, head, capped, withheld):
     def refuse(group, why):
         (refused if why == REFUSED_BY_HELPER else unasked).extend(issue for issue, _ in group)
 
+    # Only a personal-data refusal names a row: any other error of an ask, another content rule included, leaves
+    # its rows not asked about, and the publication fails as before.
     screen_rows(project, number, head, [(issue, comment_text([finding_line(issue, withheld=withheld)]).removesuffix("\n"))
-                                        for issue in capped], refuse)
+                                        for issue in capped], refuse,
+                refusal=lambda error: bool(failures.PERSONAL_DATA_REFUSAL.search(str(error))))
     if unasked:
         print(f"cursor-review: the summary was refused and {len(unasked)} of its findings could not be screened",
               file=sys.stderr)
