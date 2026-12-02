@@ -1,0 +1,32 @@
+{
+  "cohort": "pilot",
+  "pairs": 14,
+  "model": "gpt-6.2-sol",
+  "assay_revision": "6b932215542b38d846b1fccaff5280f8f1fe375b",
+  "caps": {
+    "basic": 6000,
+    "native-width": 12000,
+    "max-width": 60000
+  },
+  "actual_model_calls": 0,
+  "coverage": {
+    "basic": {
+      "assignments": 28,
+      "with_reviewable_text": 27,
+      "all_files_fit": 18,
+      "sum_estimated_input_if_sent": 98500
+    },
+    "native-width": {
+      "assignments": 28,
+      "with_reviewable_text": 28,
+      "all_files_fit": 20,
+      "sum_estimated_input_if_sent": 146232
+    },
+    "max-width": {
+      "assignments": 28,
+      "with_reviewable_text": 28,
+      "all_files_fit": 28,
+      "sum_estimated_input_if_sent": 235240
+    }
+  }
+}
