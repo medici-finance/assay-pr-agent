@@ -122,6 +122,31 @@ For each request the worker:
    entries an image with another toolset left are moved to this toolset's queue, unless this
    toolset already has that head.
 
+### Eviction
+
+Between requests, at most once an hour, the worker removes old heads from the index volume.
+A head unused for `CODE_INTEL_EVICT_AFTER_DAYS` (14) is removed. Then, while the index tree
+holds more than `CODE_INTEL_MAX_INDEX_GIB` (16, of the 20Gi volume), the least recently used
+heads are removed. Setting either to 0 turns that rule off. A head's last use is its latest
+index or status write, or the last time the api container served a query from it or answered
+an index request for it. The api marks a head each time, at most once a minute.
+
+Eviction fails closed. These heads are always kept:
+
+- a head that is queued or running, or that a queue entry names;
+- the tip of any ref in its repository's checkout: the default branch, and the pull request
+  heads the checkout has fetched. If the refs cannot be read, every head of that repository
+  is kept;
+- a head used in the last hour. A query marks its head before loading it, so the worker never
+  removes a head a query holds;
+- a head whose status cannot be read, or whose repository is no longer configured.
+
+A pull request head fetched by id is on no ref, so it is kept only while it is used. Asking for
+it again (`POST /v1/index`) keeps it. A removed head is renamed out of the index tree in one
+step before it is deleted. A load that races the removal answers `not_indexed`, never a wrong
+result. A head the api has already loaded keeps answering from memory. Asking for a removed
+head again indexes it again.
+
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
 
@@ -142,7 +167,6 @@ split a name into extra javac arguments in the `@argfile`).
 - **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
   GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
   limit even the reviewer to some repositories.
-- **No eviction.** Old heads are never deleted from the index volume.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
   killing the worker then stays failed. Each configured repository may hold its share of the

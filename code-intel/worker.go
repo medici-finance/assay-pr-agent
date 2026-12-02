@@ -31,6 +31,25 @@ type Worker struct {
 	// only, when set, restricts indexing to these languages (the local index command).
 	only map[string]bool
 	logf func(string, ...any)
+	// evict is the index volume's eviction policy; tips reads a checkout's ref tips for it.
+	evict     EvictPolicy
+	tips      func(context.Context, string) (map[string]bool, error)
+	lastEvict time.Time
+}
+
+// maybeEvict runs an eviction pass when one is due. Called only between requests.
+func (w *Worker) maybeEvict(ctx context.Context, now time.Time) {
+	if !w.evict.enabled() || !w.lastEvict.IsZero() && now.Sub(w.lastEvict) < evictEvery {
+		return
+	}
+	w.lastEvict = now
+	evicted, err := w.store.Evict(ctx, w.evict, w.repos, w.tips, now)
+	if err != nil {
+		w.logf("eviction: %v", err)
+	}
+	if len(evicted) > 0 {
+		w.logf("evicted %d heads: %s", len(evicted), strings.Join(evicted, ", "))
+	}
 }
 
 // Index builds the indexes of one head into its head directory and returns its status.
@@ -292,6 +311,7 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 	for ctx.Err() == nil {
 		req, path, ok := w.store.Next()
 		if !ok {
+			w.maybeEvict(ctx, time.Now()) // idle: no head is being indexed
 			select {
 			case <-ctx.Done():
 			case <-time.After(poll):

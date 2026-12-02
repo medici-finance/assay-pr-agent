@@ -62,6 +62,31 @@ type API struct {
 	// failures remembers heads whose load failed, for failedLoad.
 	failures map[string]failure
 	order    []string // least recently used first
+
+	usedMu sync.Mutex
+	used   map[string]time.Time // when each head was last marked used, by repo and sha
+}
+
+// markEvery is how often one head's use marker is refreshed; the worker keeps any head used within
+// an hour, so a minute's staleness never exposes a head a query holds.
+const markEvery = time.Minute
+
+// markUsed refreshes a ready head's use marker, which keeps the worker from evicting it.
+func (a *API) markUsed(repo, sha string) {
+	key, now := repo+"\x00"+sha, time.Now()
+	a.usedMu.Lock()
+	if now.Sub(a.used[key]) < markEvery {
+		a.usedMu.Unlock()
+		return
+	}
+	if len(a.used) >= 4096 {
+		a.used = map[string]time.Time{}
+	}
+	a.used[key] = now
+	a.usedMu.Unlock()
+	if err := a.store.MarkUsed(repo, sha, now); err != nil {
+		a.logf("marking %s@%s used: %v", repo, sha, err)
+	}
 }
 
 type failure struct {
@@ -79,7 +104,7 @@ type loading struct {
 
 func NewAPI(cfg APIConfig, store *Store, repos Repos, auth Authorizer) *API {
 	a := &API{cfg: cfg, store: store, repos: repos, auth: auth, logf: log.Printf, loaded: map[string]*loading{},
-		failures: map[string]failure{}, slots: make(chan struct{}, 1)}
+		failures: map[string]failure{}, slots: make(chan struct{}, 1), used: map[string]time.Time{}}
 	a.loader = a.load
 	return a
 }
@@ -186,6 +211,9 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 		// A ready head stays as it is, failed units and all: re-indexing it would take down
 		// the answers that work, and most unit failures repeat.
 		st.State == StateReady:
+		if st.State == StateReady {
+			a.markUsed(body.Repo, body.SHA) // asked for again: still wanted
+		}
 		writeJSON(w, http.StatusOK, st)
 		return
 	}
@@ -352,6 +380,8 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string
 	if err != nil || st.State != StateReady {
 		return nil, st, StatusNotIndexed, nil
 	}
+	// Marked before it is loaded or read, so the worker does not evict a head a query holds.
+	a.markUsed(repo, sha)
 	dir := a.store.HeadDir(repo, sha)
 	key := dir + "\x00" + st.Updated.String()
 	a.mu.Lock()
