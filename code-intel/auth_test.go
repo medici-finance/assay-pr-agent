@@ -80,16 +80,20 @@ func (f kubeFunc) Post(ctx context.Context, path string, in, out any) error {
 	return f(ctx, path, in, out)
 }
 
-// answerByToken authenticates every token as the user "user-<token>" and allows the users of
-// tokens that start with "good".
+// answerByToken authenticates a token that starts with "good" as the reviewer, the one caller
+// the service accepts, and allows it; its UID is the token, so the access review can tell the
+// tokens apart. Every other token is the user "user-<token>", who is not the caller.
 func answerByToken(in, out any) {
 	switch v := in.(type) {
 	case *tokenReview:
 		o := out.(*tokenReview)
 		o.Status.Authenticated, o.Status.Audiences = true, []string{"code-intel"}
-		o.Status.User.Username = "user-" + v.Spec.Token
+		o.Status.User.Username, o.Status.User.UID = "user-"+v.Spec.Token, v.Spec.Token
+		if strings.HasPrefix(v.Spec.Token, "good") {
+			o.Status.User.Username = reviewer
+		}
 	case *subjectAccessReview:
-		out.(*subjectAccessReview).Status.Allowed = strings.HasPrefix(v.Spec.User, "user-good")
+		out.(*subjectAccessReview).Status.Allowed = v.Spec.User == reviewer && strings.HasPrefix(v.Spec.UID, "good")
 	}
 }
 
@@ -838,7 +842,9 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 					token, want = "bad"+strconv.Itoa((g+i)%6), Forbidden
 				}
 				d, reason := a.Authorize(context.Background(), token, "get", "r")
-				if d != want || (d == Allowed && reason != "user-"+token) {
+				// An allow carries the caller's name, which is one name for every token that is
+				// allowed. A refusal carries the refused user's, which is this token's own.
+				if d != want || (d == Allowed && reason != reviewer) || (d == Forbidden && !strings.HasPrefix(reason, "user-"+token+" ")) {
 					t.Errorf("%s: %v %q", token, d, reason)
 					return
 				}
@@ -894,7 +900,7 @@ func TestAPermissionChangeUnderRequestsAtTheSameTimeLeavesNoOlderAnswerCached(t 
 					}
 					var reviewed atomic.Bool
 					wasGiven := given.Load()
-					d, _ := a.Authorize(context.WithValue(context.Background(), reviewedKey{}, &reviewed), "tok", "get", "r")
+					d, _ := a.Authorize(context.WithValue(context.Background(), reviewedKey{}, &reviewed), "good", "get", "r")
 					switch {
 					case reviewed.Load() && d == after:
 						given.Store(true)
@@ -906,6 +912,9 @@ func TestAPermissionChangeUnderRequestsAtTheSameTimeLeavesNoOlderAnswerCached(t 
 			}()
 		}
 		wg.Wait()
+		if !given.Load() {
+			t.Fatalf("round %d: no access review answered %v, so nothing was tested", round, after)
+		}
 		if a.flights != nil {
 			t.Fatalf("%d flights kept with no review under way", len(a.flights))
 		}
