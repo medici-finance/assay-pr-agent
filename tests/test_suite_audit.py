@@ -60,6 +60,7 @@ class SuiteAuditTests(unittest.TestCase):
     @unittest.skipUnless(importlib.util.find_spec("coverage"), "coverage is not a dependency; supply it with --with")
     def test_a_test_covering_less_of_the_same_code_is_listed_as_a_subset(self):
         report, _ = self.audit("--coverage")
+        self.assertNotIn("times", report)  # Timed under the tracer they would mislead.
         coverage = report["coverage"]
         self.assertEqual(coverage["line_percent"], 100.0)
         self.assertEqual(coverage["branch_percent"], 100.0)

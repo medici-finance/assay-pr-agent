@@ -6,14 +6,16 @@ Run from the repository root:
     uv run --frozen --python 3.12 --with coverage==7.6.10 python ci/suite-audit.py --coverage --out audit.json
 
 It runs the suite in this process as `python -m unittest discover -s tests` does and writes a JSON
-report: the time of every test, the slowest 5%, and with --coverage the line and branch coverage of
-src/ and the tests whose covered lines and branches of src/ are a strict subset of another test's.
-Coverage runs inside this process only, so a test that exercises src/ through a subprocess counts as
-covering nothing and is left out of the subset list.
+report. Without --coverage: the time of every test and the slowest 5%. With --coverage: the line and
+branch coverage of src/ and the tests whose covered lines and branches of src/ are a strict subset of
+another test's, and no times, which the tracer would skew; run it twice for both.
 
 A strict subset is a candidate to look at, not a test to remove: a test can cover fewer lines than
-another and still assert something the other does not. Coverage is not a dependency of the project;
---coverage needs it supplied, as above.
+another and still assert something the other does not. The list is also only approximate. Coverage
+is per test function, so what a test covers through a subprocess, another thread, setUp or tearDown
+is not counted for it, and a test method inherited by several classes is counted once, under the
+class that defines it. A test's time likewise leaves out setUpClass and setUpModule. Coverage is not
+a dependency of the project; --coverage needs it supplied, as above.
 """
 import argparse
 import json
@@ -82,6 +84,7 @@ def main(argv=None):
     parser.add_argument("--coverage", action="store_true", help="also measure per-test coverage (needs coverage)")
     parser.add_argument("--out", required=True, help="where to write the JSON report")
     args = parser.parse_args(argv)
+    out_path = os.path.abspath(args.out)  # Before the suite runs: a test may change directory.
 
     measure = None
     if args.coverage:
@@ -97,22 +100,31 @@ def main(argv=None):
             measure.stop()
     wall = time.perf_counter() - began
 
-    times.sort(key=lambda row: -row[1])
-    slowest = times[:max(1, len(times) // 20)] if times else []
     report = {
         "tests": result.testsRun, "failures": len(result.failures), "errors": len(result.errors),
         "skipped": len(result.skipped), "wall_seconds": round(wall, 1),
-        "slowest_5_percent": [{"test": test, "seconds": round(seconds, 3)} for test, seconds in slowest],
-        "slowest_5_percent_seconds": round(sum(seconds for _, seconds in slowest), 1),
-        "times": {test: round(seconds, 4) for test, seconds in times},
     }
-    if measure is not None:
+    if measure is None:
+        times.sort(key=lambda row: -row[1])
+        slowest = times[:max(1, len(times) // 20)] if times else []
+        report.update({
+            "slowest_5_percent": [{"test": test, "seconds": round(seconds, 3)} for test, seconds in slowest],
+            "slowest_5_percent_seconds": round(sum(seconds for _, seconds in slowest), 1),
+            "times": {test: round(seconds, 4) for test, seconds in times},
+        })
+    else:
         import tempfile
-        with tempfile.TemporaryDirectory() as scratch:
-            summary = os.path.join(scratch, "coverage.json")
-            measure.json_report(outfile=summary)
-            with open(summary) as read:
-                totals = json.load(read)["totals"]
+        from coverage.exceptions import NoDataError
+        try:
+            with tempfile.TemporaryDirectory() as scratch:
+                summary = os.path.join(scratch, "coverage.json")
+                measure.json_report(outfile=summary)
+                with open(summary) as read:
+                    totals = json.load(read)["totals"]
+        except NoDataError:
+            # Nothing of --source ran in this process (a wrong path, or only subprocesses): still a report.
+            totals = {"num_statements": 0, "num_branches": 0, "covered_lines": 0, "covered_branches": 0,
+                      "percent_covered": 0.0}
         contexts, found = _subsets(measure.get_data())
         statements, branches = totals["num_statements"], totals["num_branches"]
         report["coverage"] = {
@@ -122,12 +134,15 @@ def main(argv=None):
             "tests_with_coverage": contexts,
             "strict_subsets": [{"test": test, "within": larger} for test, larger in sorted(found.items())],
         }
-    with open(args.out, "w") as out:
+    with open(out_path, "w") as out:
         json.dump(report, out, indent=1)
-    print(f"Ran {report['tests']} tests in {report['wall_seconds']}s; slowest 5%: "
-          f"{report['slowest_5_percent_seconds']}s" + (
-              f"; lines {report['coverage']['line_percent']}%, branches {report['coverage']['branch_percent']}%, "
-              f"{len(report['coverage']['strict_subsets'])} strict subsets" if measure is not None else ""))
+    if measure is None:
+        detail = f"slowest 5%: {report['slowest_5_percent_seconds']}s"
+    else:
+        cover = report["coverage"]
+        detail = (f"lines {cover['line_percent']}%, branches {cover['branch_percent']}%, "
+                  f"{len(cover['strict_subsets'])} strict subsets")
+    print(f"Ran {report['tests']} tests in {report['wall_seconds']}s; {detail}")
     return 0 if result.wasSuccessful() else 1
 
 
