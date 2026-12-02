@@ -263,7 +263,8 @@ func moduleUnit(st Status, module string) string {
 // whose path is unknown (its
 // go.mod could not be read, or another module declares the same path): it may be the symbol's
 // module. A module whose path is unknown but whose requires were read lists every dependency
-// it imports from, as any other module does. named is false when no go.mod names the module
+// it imports from, as any other module does; one from a status written before RequiresAny was
+// recorded is searched whatever it lists, as it was then. named is false when no go.mod names the module
 // (the standard library, or a module that only modules metadata cannot rule out may require):
 // any module may then refer to it, and for references, or a query by symbol, the caller lists
 // those not in ids as not searched.
@@ -285,8 +286,8 @@ func searchSet(st Status, module, home string, inRepo bool) (ids []string, named
 		}
 		if names {
 			ids = append(ids, run.Language)
-		} else if run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
-			run.Module == "" && (unowned || len(run.Requires) == 0) {
+		} else if run.RequiresAny != nil && *run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
+			run.Module == "" && (unowned || len(run.Requires) == 0 || run.RequiresAny == nil) {
 			possible = append(possible, run.Language)
 		}
 	}
@@ -399,7 +400,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		unsearched = otherModules(st, ids...)
 	}
 	if kind == "definition" {
-		return a.definitionByModule(ctx, dir, st, home, homeID, p, key, sym, module, ids, unsearched, limit)
+		return a.definitionByModule(ctx, dir, st, home, homeID, p, key, sym, module, ids, named, unsearched, limit)
 	}
 	// The defining module is searched right after the asking one.
 	if target := moduleUnit(st, module); target != "" && target != homeID {
@@ -428,7 +429,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 // those in unsearched (modules that may mention a symbol no go.mod names) unless the home
 // module knows the symbol and no module that may define it is left.
 func (a *API) definitionByModule(ctx context.Context, dir string, st Status, home *Head, homeID string, p Position,
-	key, sym, module string, ids, unsearched []string, limit int) (Result, *Head, []string, error) {
+	key, sym, module string, ids []string, named bool, unsearched []string, limit int) (Result, *Head, []string, error) {
 	if len(home.defs[key]) > 0 {
 		res, err := ask(ctx, home, "definition", p, limit)
 		return res, home, nil, err
@@ -478,7 +479,7 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			candidates = append(candidates, run.Language)
 		}
 	}
-	var rest []string
+	var rest, searched []string
 	othersKnow := false
 	if !inRepository(st, sym) {
 		rest = candidates[1:]
@@ -492,6 +493,11 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, left, nil
 		}
 		rest = left
+		for _, id := range candidates[1:] {
+			if !slices.Contains(left, id) {
+				searched = append(searched, id)
+			}
+		}
 		// Searched for a definition, none found: not left out, so not listed.
 		unsearched = slices.DeleteFunc(unsearched, func(id string) bool {
 			return slices.Contains(candidates, id) && !slices.Contains(left, id)
@@ -512,8 +518,42 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		// unknown, as a module that uses a symbol it neither defines nor declares answers.
 		return Result{Status: StatusOK, Symbol: sym}, home, unsearched, nil
 	}
+	if first := firstModule(st); p.Path == "" && !named && !home.known(key) && first != "" && first != homeID &&
+		!slices.Contains(searched, first) {
+		// Asked by name, no go.mod names the module, and the module the query started from does
+		// not know the symbol: the first module, where such a query started before searchSet
+		// ordered the modules, may (through a dependency its go.mod does not list). It is asked
+		// when it fits beside the home module, else listed.
+		if a.isLoaded(dir, st, first) || a.queryEntries() >= 2 && a.fits(dir, st, first, home.Resident()) {
+			fh, err := a.other(ctx, dir, st, first)
+			if fh == nil && err != nil {
+				return Result{}, home, nil, err
+			}
+			if fh != nil {
+				unsearched = slices.DeleteFunc(unsearched, func(id string) bool { return id == first })
+				if fh.known(key) {
+					res, err := ask(ctx, fh, "definition", p, limit)
+					return res, home, unsearched, err
+				}
+			} else if !slices.Contains(unsearched, first) {
+				unsearched = append(unsearched, first)
+			}
+		} else if !slices.Contains(unsearched, first) {
+			unsearched = append(unsearched, first)
+		}
+	}
 	res, err := ask(ctx, home, "definition", p, limit)
 	return res, home, unsearched, err
+}
+
+// firstModule is the first indexed Go module of the head, or "".
+func firstModule(st Status) string {
+	for _, run := range st.Indexers {
+		if isGo(run) && run.State == "ok" {
+			return run.Language
+		}
+	}
+	return ""
 }
 
 // search looks a symbol key up in modules ids, the home module (already loaded) among them: its

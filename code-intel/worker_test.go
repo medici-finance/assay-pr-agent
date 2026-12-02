@@ -339,6 +339,13 @@ func TestEachGoModuleHasABudgetOfItsOwn(t *testing.T) {
 			t.Fatalf("%s: %+v", label, runs[label])
 		}
 	}
+	// requires_any is recorded for every module, false included: a status without it is one
+	// written before it existed.
+	for _, label := range []string{"go:a", "go:b"} {
+		if r := runs[label].RequiresAny; r == nil || *r {
+			t.Fatalf("%s requires_any: %v", label, r)
+		}
+	}
 	if runs["go:a"].Module != "example.com/a" || len(runs["go:a"].Requires) != 0 {
 		t.Fatalf("go:a: %+v", runs["go:a"])
 	}

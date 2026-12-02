@@ -888,6 +888,7 @@ func TestAModuleWhosePathIsUnknownIsSearchedForWhatItMayRequire(t *testing.T) {
 	// so it cannot refer to it. b, which requires it, is searched alone.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Module, st.Indexers[1].Requires = "", []string{"example.com/q"}
+	st.Indexers[1].RequiresAny = boolPtr(false)
 	store.WriteStatus(st)
 	out := query(t, api, "references", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
 	if out["status"] != StatusNotFound || out["incomplete"] != nil {
@@ -928,7 +929,7 @@ func TestAnOldGoModIsSearchedForADependencyOnly(t *testing.T) {
 	// not name, but not a module of the head: it would have to replace that module by name.
 	addModuleC(t, store, "example.com/c")
 	st, _ := store.Status(repoName, sha1)
-	st.Indexers[3].RequiresAny = true
+	st.Indexers[3].RequiresAny = boolPtr(true)
 	store.WriteStatus(st)
 	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
@@ -955,6 +956,9 @@ func TestAModuleWhosePathIsUnknownIsNotSearchedForAModuleWithAnOwner(t *testing.
 	// c's path is unknown (another module declares it too, say) and its go.mod names only
 	// example.com/q. a owns example.com/a, so c is not a.F's module, and does not require it.
 	addModuleC(t, store, "", "example.com/q")
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[3].RequiresAny = boolPtr(false)
+	store.WriteStatus(st)
 	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
@@ -963,3 +967,51 @@ func TestAModuleWhosePathIsUnknownIsNotSearchedForAModuleWithAnOwner(t *testing.
 		t.Fatalf("loads %v", got)
 	}
 }
+
+func TestAModuleIndexedBeforeRequiresAnyIsSearchedAsBefore(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// A status written before requires_any existed: a's path is unknown and its go.mod listed
+	// example.com/q, but whether that go.mod was before Go 1.17 (and so may use a dependency it
+	// does not list) was not recorded. It is searched, as it was before.
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Module, st.Indexers[1].Requires = "", []string{"example.com/q"}
+	store.WriteStatus(st)
+	b, err := os.ReadFile(filepath.Join(store.HeadDir(repoName, sha1), "status.json"))
+	if err != nil || strings.Contains(string(b), "requires_any") {
+		t.Fatalf("legacy status: %v %s", err, b)
+	}
+	out := query(t, api, "references", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	if out["status"] != StatusNotFound || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b go:a" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestADefinitionByNameFallsBackToTheFirstModule(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, the first module, uses example.com/dep through a dependency it does not list; c's
+	// go.mod is over the requires limit, and c does not use it. No go.mod names the module.
+	dep := "scip-go gomod example.com/dep v1.0.0 `example.com/dep`/G()."
+	dir := store.HeadDir(repoName, sha1)
+	ia := encodeIndex("file:///src/a", fixtureDoc{"f.go", []fixtureOcc{{rng: []int32{0, 1, 2}, symbol: dep, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-a.scip"), ia, 0o640)
+	addModuleC(t, store, "example.com/c", "*")
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Bytes = int64(len(ia))
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+dep+`"`)
+	if out["status"] != StatusOK || out["symbol"] != dep || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:c go:a" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }

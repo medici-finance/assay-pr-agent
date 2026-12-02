@@ -447,7 +447,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   anything; a `go.mod` whose `go` directive is missing or before 1.17, which need not list
   every module it imports from, is taken to require what it lists and any dependency
   (recorded beside the modules it names, which stay named; a module of the head it must
-  still name with a `replace`); a module path over 512 bytes, one that does not
+  still name with a `replace`; a head indexed before this was recorded searches a module
+  whose path is unknown whatever it lists, as it did then); a module path over 512 bytes, one that does not
   decode, or one two modules declare, is treated as unknown, so the module may define
   anything). A module taken to require anything is searched too, after those that name the
   module, and so is one whose path is unknown when the symbol is of the head's own modules
@@ -478,7 +479,10 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   or else one whose metadata cannot rule it out, or else (the standard library) the first
   module. `references` searches the others that may refer to it too. A `definition` lists
   them in `incomplete` unless the starting module knows the symbol (or one whose path is
-  unknown defines it) and no module that could define it was left unsearched.
+  unknown defines it) and no module that could define it was left unsearched. When no
+  `go.mod` names the module and the starting module does not know the symbol, the first
+  module is asked too (when it fits), as it may use the symbol through a dependency its
+  `go.mod` does not list.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

@@ -192,7 +192,9 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		b.occurrences += res.Occurrences
 		headBytes += res.Bytes
 		if u.Language == "go" && res.State == "ok" {
-			res.Module, res.Requires, res.RequiresAny = goModFile(filepath.Join(src, filepath.FromSlash(u.Dir), "go.mod"))
+			var anyOther bool
+			res.Module, res.Requires, anyOther = goModFile(filepath.Join(src, filepath.FromSlash(u.Dir), "go.mod"))
+			res.RequiresAny = &anyOther
 		}
 		st.Indexers = append(st.Indexers, res)
 		os.RemoveAll(work)
