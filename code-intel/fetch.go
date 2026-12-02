@@ -175,24 +175,33 @@ func (f *Fetcher) lease(dir string) func() {
 
 // dropUnread removes the clone at dir unless a snapshot is being streamed from it, and reports
 // whether it did. The caller holds the clone's repository's lock, so no new lease is taken
-// between the check and the removal. With noFetch it also keeps the clone while any fetch runs,
-// and reports that: the checks and the rename that takes the clone away are made together under
-// f.mu, which a fetch takes to count itself as running, so no fetch begins between them.
-func (f *Fetcher) dropUnread(dir string, noFetch bool) (dropped, fetching bool) {
-	gone, dropped, fetching := f.detachUnread(dir, noFetch)
+// between the check and the removal. With forRoom (a clone taken to make room) it also keeps the
+// clone unless the volume is still inside its reserve and no fetch runs, and reports unsure when
+// a fetch runs or the free space cannot be read. These checks and the rename that takes the clone
+// away are made together under f.mu, which a fetch takes to count itself as running and to stop
+// counting once its leftovers are cleared, so no fetch begins or ends between them.
+func (f *Fetcher) dropUnread(dir string, forRoom bool) (dropped, unsure bool) {
+	gone, dropped, unsure := f.detachUnread(dir, forRoom)
 	if dropped {
 		f.removeDetached(gone)
 	}
-	return dropped, fetching
+	return dropped, unsure
 }
 
 // detachUnread is dropUnread up to the removal: it returns where the clone was renamed to (or dir
 // itself, to be removed in place), for the caller to remove once it has released its locks.
-func (f *Fetcher) detachUnread(dir string, noFetch bool) (gone string, dropped, fetching bool) {
+func (f *Fetcher) detachUnread(dir string, forRoom bool) (gone string, dropped, unsure bool) {
 	f.mu.Lock()
 	read := f.readers[dir] > 0
-	fetching = noFetch && f.fetching > 0
-	if !read && !fetching {
+	out := false
+	if forRoom && !read {
+		unsure = f.fetching > 0
+		if !unsure {
+			free, err := f.free(f.root)
+			unsure, out = err != nil, err == nil && free >= f.minFree
+		}
+	}
+	if !read && !unsure && !out {
 		gone = f.detach(dir)
 	}
 	f.mu.Unlock()
@@ -200,10 +209,10 @@ func (f *Fetcher) detachUnread(dir string, noFetch bool) (gone string, dropped, 
 	case read:
 		f.logf("keeping a clone a snapshot is being read from, inside the clones volume's reserve")
 		return "", false, false
-	case fetching:
-		return "", false, true
-	case gone == "" && noFetch:
-		return "", false, false // removed in place, it could outlast the check
+	case unsure, out:
+		return "", false, unsure
+	case gone == "" && forRoom:
+		return "", false, false // removed in place, it could outlast the checks
 	case gone == "":
 		gone = dir
 	}
@@ -371,10 +380,14 @@ func (f *Fetcher) dropClone(dir string) {
 	f.removeDetached(gone)
 }
 
-// detach renames the clone at dir to a name dropName matches, and returns that name, or "" when
+// detach renames the clone at dir into the work directory, and returns its new path, or "" when
 // it could not.
 func (f *Fetcher) detach(dir string) string {
-	gone := filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+	work := workDir(f.root)
+	if err := os.MkdirAll(work, 0o750); err != nil {
+		return ""
+	}
+	gone := filepath.Join(work, dropPrefix+strconv.FormatInt(time.Now().UnixNano(), 36))
 	if err := os.Rename(dir, gone); err != nil {
 		return ""
 	}
@@ -390,13 +403,25 @@ func (f *Fetcher) removeDetached(gone string) {
 	}
 }
 
-// dropName and initName are the names of what the service leaves on the clones volume: a clone
-// detach renamed out of the way, and one initClone began (os.MkdirTemp's random decimal suffix).
-// Only those are swept: other entries with the same prefix are not the service's.
-var (
-	dropName = regexp.MustCompile(`^\.drop-[0-9a-z]{12,13}$`)
-	initName = regexp.MustCompile(`^\.init-[0-9]+$`)
+// The service's own work on the clones volume: clones being made (initPrefix) and being removed
+// (dropPrefix) live in one directory it owns, workDir. Nothing outside it is ever swept: a
+// name is no proof of ownership. Each clone the service makes carries cloneMarker, and a clone
+// of no configured repository is removed only if it does: a directory someone else put on the
+// volume, or a clone made before the marker, never is.
+const (
+	workDirName = ".code-intel"
+	initPrefix  = "init-"
+	dropPrefix  = "drop-"
+	cloneMarker = "code-intel-clone"
 )
+
+func workDir(root string) string { return filepath.Join(root, workDirName) }
+
+// marked reports whether the clone at dir carries the service's marker.
+func marked(dir string) bool {
+	info, err := os.Lstat(filepath.Join(dir, cloneMarker))
+	return err == nil && info.Mode().IsRegular()
+}
 
 // cloneDirs lists the entries of root named as ClonePath names clones. Listed, not globbed: the
 // root's own name is never read as a pattern.
@@ -414,15 +439,16 @@ func cloneDirs(root string) []string {
 	return dirs
 }
 
-// sweep removes the entries under root that name matches.
-func sweep(root string, name *regexp.Regexp) {
-	entries, err := os.ReadDir(root)
+// sweep removes the entries of the work directory whose names start with prefix ("" for all).
+func sweep(root, prefix string) {
+	work := workDir(root)
+	entries, err := os.ReadDir(work)
 	if err != nil {
 		return
 	}
 	for _, e := range entries {
-		if name.MatchString(e.Name()) {
-			os.RemoveAll(filepath.Join(root, e.Name()))
+		if strings.HasPrefix(e.Name(), prefix) {
+			os.RemoveAll(filepath.Join(work, e.Name()))
 		}
 	}
 }
@@ -463,7 +489,7 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 		return s
 	}
 	// What an earlier removal could not finish.
-	sweep(f.root, dropName)
+	sweep(f.root, dropPrefix)
 	owner := f.cloneOwners()
 	retired, inUse := f.otherClones(keep, owner)
 	for _, c := range retired {
@@ -480,13 +506,13 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 		if f.beforeTake != nil {
 			f.beforeTake()
 		}
-		var dropped, fetching bool
+		var dropped, unsure bool
 		if c.repo == owner[keep] {
-			dropped, fetching = f.dropUnread(c.dir, true) // the requester's lock, held already
+			dropped, unsure = f.dropUnread(c.dir, true) // the requester's lock, held already
 		} else {
-			dropped, fetching = f.dropIdle(c.repo, c.dir)
+			dropped, unsure = f.dropIdle(c.repo, c.dir)
 		}
-		if fetching {
+		if unsure {
 			return reclaimUnsure
 		}
 		if dropped {
@@ -551,7 +577,9 @@ func (f *Fetcher) otherClones(keep string, owner map[string]string) (retired, in
 		}
 		c := cloneDir{dir, owner[dir], info.ModTime()}
 		if c.repo == "" {
-			retired = append(retired, c)
+			if marked(dir) {
+				retired = append(retired, c)
+			}
 		} else {
 			inUse = append(inUse, c)
 		}
@@ -579,7 +607,7 @@ func (f *Fetcher) fetchesRunning() int {
 
 // dropIdle removes another repository's clone if no fetch of that repository runs (its lock is
 // free) and no snapshot is read from the clone; it never waits for either.
-func (f *Fetcher) dropIdle(repo, dir string) (dropped, fetching bool) {
+func (f *Fetcher) dropIdle(repo, dir string) (dropped, unsure bool) {
 	lock, ok := f.locks[repo]
 	if !ok {
 		return false, false
@@ -589,12 +617,12 @@ func (f *Fetcher) dropIdle(repo, dir string) (dropped, fetching bool) {
 	default:
 		return false, false
 	}
-	gone, dropped, fetching := f.detachUnread(dir, true)
+	gone, dropped, unsure := f.detachUnread(dir, true)
 	<-lock // the clone is renamed away: its repository need not wait for the removal
 	if dropped {
 		f.removeDetached(gone)
 	}
-	return dropped, fetching
+	return dropped, unsure
 }
 
 // initClone creates an empty bare repository at dir if none is there, atomically: a clone half
@@ -603,7 +631,10 @@ func (f *Fetcher) initClone(ctx context.Context, dir string, sha256Objects bool)
 	if _, err := os.Stat(filepath.Join(dir, "objects")); err == nil {
 		return nil
 	}
-	tmp, err := os.MkdirTemp(f.root, ".init-")
+	if err := os.MkdirAll(workDir(f.root), 0o750); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(workDir(f.root), initPrefix)
 	if err != nil {
 		return err
 	}
@@ -619,6 +650,9 @@ func (f *Fetcher) initClone(ctx context.Context, dir string, sha256Objects bool)
 		format = "--object-format=sha256"
 	}
 	if err := f.git(ctx, "", "", nil, "init", "--quiet", "--bare", "--template=", format, tmp); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(tmp, cloneMarker), []byte("made by the code-intel fetch service\n"), 0o640); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, dir); err != nil {
@@ -769,13 +803,16 @@ func clearLeftovers(dir string) {
 	}
 }
 
-// clearAllLeftovers runs clearLeftovers on every clone, and removes clones half made by an init
-// that was killed. For the start of the fetch service, before any fetch runs.
+// clearAllLeftovers empties the work directory (clones half made by an init that was killed, or
+// half removed) and runs clearLeftovers on every clone the service marked. For the start of the
+// fetch service, before any fetch runs. An unmarked clone of a configured repository is cleared
+// before its next fetch instead (ensureLocked).
 func clearAllLeftovers(root string) {
-	sweep(root, initName)
-	sweep(root, dropName)
+	sweep(root, "")
 	for _, dir := range cloneDirs(root) {
-		clearLeftovers(dir)
+		if marked(dir) {
+			clearLeftovers(dir)
+		}
 	}
 }
 

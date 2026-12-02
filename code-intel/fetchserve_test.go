@@ -307,8 +307,8 @@ func TestStartClearsWhatAKilledFetchLeftInEveryClone(t *testing.T) {
 	// a stale lock, and a clone half made.
 	packs := filepath.Join(ClonePath(f.root, b, false), "objects", "pack")
 	left := []string{filepath.Join(packs, "tmp_pack_x"), filepath.Join(packs, "pack-dead.pack"),
-		filepath.Join(ClonePath(f.root, b, false), "shallow.lock"), filepath.Join(f.root, ".init-1234567", "objects"),
-		filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36), "objects", "pack", "pack-a.pack")}
+		filepath.Join(ClonePath(f.root, b, false), "shallow.lock"), filepath.Join(workDir(f.root), "init-1234567", "objects"),
+		filepath.Join(workDir(f.root), "drop-"+strconv.FormatInt(time.Now().UnixNano(), 36), "objects", "pack", "pack-a.pack")}
 	for _, p := range left {
 		os.MkdirAll(filepath.Dir(p), 0o750)
 		os.WriteFile(p, []byte("partial"), 0o640)
@@ -564,7 +564,7 @@ func TestAFetchThatEndsInsideTheReserveDropsItsClone(t *testing.T) {
 		if _, err := os.Stat(dir); !errors.Is(err, fs.ErrNotExist) {
 			t.Fatalf("%s: the clone was kept: %v", tc.name, err)
 		}
-		if left, _ := filepath.Glob(filepath.Join(f.root, ".drop-*")); len(left) != 0 {
+		if left, _ := filepath.Glob(filepath.Join(workDir(f.root), dropPrefix+"*")); len(left) != 0 {
 			t.Fatalf("%s: %v left", tc.name, left)
 		}
 		// Once there is room, the next request clones again.
@@ -769,6 +769,16 @@ func TestAListingThatCouldNotRunIsNotCharged(t *testing.T) {
 }
 
 // fullWhile reports the clones volume inside the reserve while any of dirs is there.
+// madeClone makes a directory that stands for a clone the service made: marked as its own.
+func madeClone(t *testing.T, dir string) string {
+	t.Helper()
+	os.MkdirAll(filepath.Join(dir, "objects", "pack"), 0o750)
+	if err := os.WriteFile(filepath.Join(dir, cloneMarker), nil, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
 func fullWhile(dirs ...string) func(string) (uint64, error) {
 	return func(string) (uint64, error) {
 		for _, d := range dirs {
@@ -788,9 +798,9 @@ func TestAFullVolumeGivesUpRetiredClonesFirst(t *testing.T) {
 	repo := Repo{Name: repoName, Remote: "file://" + bare}
 	f, _ := testFetcher(t, repo)
 	retired := filepath.Join(f.root, strings.Repeat("ab", 16)+".git")
-	os.MkdirAll(filepath.Join(retired, "objects", "pack"), 0o750)
+	madeClone(t, retired)
 	// What an earlier removal could not finish goes too, not only at the next start.
-	dropped := filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+	dropped := filepath.Join(workDir(f.root), dropPrefix+strconv.FormatInt(time.Now().UnixNano(), 36))
 	os.MkdirAll(filepath.Join(dropped, "objects"), 0o750)
 	f.minFree = 1 << 20
 	f.free = fullWhile(retired, dropped)
@@ -814,7 +824,7 @@ func TestAFullVolumeTakesOnlyItsOwnClones(t *testing.T) {
 	repo := Repo{Name: repoName, Remote: "file://" + bare}
 	f, _ := testFetcher(t, repo)
 	retired := filepath.Join(f.root, strings.Repeat("ab", 16)+".git")
-	os.MkdirAll(filepath.Join(retired, "objects"), 0o750)
+	madeClone(t, retired)
 	mirror := filepath.Join(f.root, "mirror.git")
 	os.MkdirAll(filepath.Join(mirror, "objects"), 0o750)
 	long := time.Now().Add(-time.Hour)
@@ -829,8 +839,8 @@ func TestAFullVolumeTakesOnlyItsOwnClones(t *testing.T) {
 	}
 }
 
-// What the service sweeps as its own leftovers is only what it names so: a removal renamed out
-// of the way, an init a kill cut short. Other entries that share a prefix stay.
+// What the service sweeps as its own leftovers is only what is in its work directory: a removal
+// renamed out of the way, an init a kill cut short. Entries at the root that share a name stay.
 func TestOnlyThisServicesLeftoversAreSwept(t *testing.T) {
 	bare, mainSHA, _ := remoteRepo(t)
 	repo := Repo{Name: repoName, Remote: "file://" + bare}
@@ -840,9 +850,9 @@ func TestOnlyThisServicesLeftoversAreSwept(t *testing.T) {
 		os.MkdirAll(dir, 0o750)
 	}
 	ours := func() (string, string) {
-		drop := filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36))
+		drop := filepath.Join(workDir(f.root), dropPrefix+strconv.FormatInt(time.Now().UnixNano(), 36))
 		os.MkdirAll(filepath.Join(drop, "objects"), 0o750)
-		init, err := os.MkdirTemp(f.root, ".init-")
+		init, err := os.MkdirTemp(workDir(f.root), initPrefix)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -968,9 +978,9 @@ func TestAClonesRootIsListedNotMatched(t *testing.T) {
 	f.root = filepath.Join(parent, "clones[1]")
 	os.MkdirAll(f.root, 0o750)
 	beside := filepath.Join(parent, "clones1", strings.Repeat("ab", 16)+".git")
-	os.MkdirAll(filepath.Join(beside, "objects"), 0o750)
+	madeClone(t, beside)
 	retired := filepath.Join(f.root, strings.Repeat("cd", 16)+".git")
-	os.MkdirAll(filepath.Join(retired, "objects"), 0o750)
+	madeClone(t, retired)
 	f.minFree = 1 << 20
 	f.free = fullWhile(retired, beside)
 	f.Ensure(context.Background(), repo, mainSHA)
@@ -1024,6 +1034,61 @@ func TestAFetchEndingAsTheVolumeIsReadIsSeen(t *testing.T) {
 	took := false
 	if r := f.reclaim(ClonePath(f.root, repo, false), &took); r != reclaimUnsure {
 		t.Fatalf("reclaim answered %v from a reading a fetch ended during", r)
+	}
+}
+
+// A directory on the clones volume that looks like a clone but that the service did not make is
+// never removed or cleaned, at start or by a reclaim, nor are leftovers-shaped names at the root.
+func TestALookAlikeCloneTheServiceDidNotMakeStays(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	lookAlike := filepath.Join(f.root, strings.Repeat("ef", 16)+".git")
+	partial := filepath.Join(lookAlike, "objects", "pack", "tmp_pack_x")
+	os.MkdirAll(filepath.Dir(partial), 0o750)
+	os.WriteFile(partial, []byte("operator data"), 0o640)
+	named := []string{filepath.Join(f.root, ".drop-"+strconv.FormatInt(time.Now().UnixNano(), 36)),
+		filepath.Join(f.root, ".init-1234567")}
+	for _, dir := range named {
+		os.MkdirAll(dir, 0o750)
+	}
+	clearAllLeftovers(f.root)
+	f.minFree = 1 << 20
+	f.free = fullWhile(lookAlike)
+	f.Ensure(context.Background(), repo, mainSHA)
+	for _, p := range append(named, partial) {
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("%s, not the service's, was removed: %v", p, err)
+		}
+	}
+}
+
+// A fetch that clears its pack between reclaim's reading and its take is seen: the free space is
+// read again with the take, and a volume out of the reserve gives up no clone in use.
+func TestAReclaimReadsTheVolumeAgainAsItTakes(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, c.Name: c}
+	for _, r := range []Repo{a, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.minFree = 1 << 20
+	var cleared atomic.Bool
+	f.free = func(string) (uint64, error) {
+		if cleared.Load() {
+			return 1 << 30, nil
+		}
+		return 0, nil
+	}
+	f.beforeTake = func() { cleared.Store(true) } // another fetch clears its pack and ends
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(ClonePath(f.root, c, false)); err != nil {
+		t.Fatalf("a clone in use was taken though the volume was out of the reserve: %v", err)
 	}
 }
 
@@ -1348,7 +1413,7 @@ func TestAKilledFetchTakesOnlyRetiredClones(t *testing.T) {
 		t.Fatal(err)
 	}
 	retired := filepath.Join(f.root, strings.Repeat("ab", 16)+".git")
-	os.MkdirAll(filepath.Join(retired, "objects"), 0o750)
+	madeClone(t, retired)
 	f.minFree = 1 << 20
 	var calls atomic.Int32
 	f.free = func(string) (uint64, error) {

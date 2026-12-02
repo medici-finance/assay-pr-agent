@@ -138,15 +138,20 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
   leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
-  reserve, or leaves it there, other clones make room first (only what this service named:
-  its clones, and the clones it was removing or making when a pod stopped; nothing else on the
-  volume is removed). Clones of no repository
+  reserve, or leaves it there, other clones make room first. A name is no proof of ownership: each
+  clone the service makes carries a `code-intel-clone` marker file, and its work in progress
+  (clones being made or removed) lives in the volume's `.code-intel/` directory, which is the
+  service's alone. Nothing else on the volume is removed or swept; a clone made before the marker
+  existed is removed only while its repository is configured, under the rules below, and one left
+  by a repository since dropped stays until removed by hand, as do the `.drop-*` and `.init-*`
+  directories an earlier version left at the volume's top when a pod stopped mid-way. Marked clones of no repository
   `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
   first, until the volume is out of the reserve. If it is still inside, one request takes at
   most one clone in use: the least recently used idle clone of another repository, or the
   requester's own clone of the other object format. It takes none while another fetch is
   writing its pack or has yet to clear a failed one's (which may be all that holds the volume
-  in the reserve; a fetch that begins as a clone is taken is seen, never missed), none whose
+  in the reserve; a fetch that begins or ends as a clone is taken is seen, and the free space
+  is read again with the take), none whose
   repository's fetch runs or that a snapshot is being streamed from, and nothing once the
   volume's free space cannot be read. A request does not wait for another request's reclaim:
   if it cannot tell, or another fetch is writing its pack, it keeps its clone, and is answered as a full volume, uncharged (a fetch
