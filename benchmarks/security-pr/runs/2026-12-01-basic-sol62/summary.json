@@ -1,0 +1,100 @@
+{
+  "run": "basic-v2",
+  "first_receipt_utc": "2026-12-01T20:03:43.468267+00:00",
+  "model": "gpt-6.2-sol",
+  "experiment": "diff-only/basic",
+  "budget_per_call": 6000,
+  "roster_sha256": "1261702185d7a1a197f1ea82856fc6c9db575b4f73f38018ba5940faec8a1db4",
+  "image": "sha256:5e6ccdd1c58e253198d11c97f57204e16340827248426a92304a61e1b7b16796",
+  "assigned": 28,
+  "receipts": 28,
+  "metered": 27,
+  "recorded_calls": 27,
+  "recorded_input": 424851,
+  "recorded_cached_input": 135424,
+  "recorded_output": 12836,
+  "pairs": 14,
+  "judged": 27,
+  "pending": 0,
+  "failed": 1,
+  "target_hits": 9,
+  "target_recall": 0.6428571428571429,
+  "repaired_target_hits": 0,
+  "findings": 34,
+  "precision": null,
+  "f1": null,
+  "judge_model": "gpt-6.2-sol",
+  "judge_effort": "high",
+  "judge_rubric": "criteria-first-v1",
+  "sandbox_passed": true,
+  "sandbox_checks": {
+    "git_history_blocked": true,
+    "task_files_exact": true,
+    "host_canary_unreadable": true,
+    "nonroot": true,
+    "credentials_not_host_directory": true,
+    "outside_https_blocked": true,
+    "direct_ip_blocked": true,
+    "private_proxy_blocked": true,
+    "host_gateway_blocked": true,
+    "sibling_service_blocked": true,
+    "public_dns_blocked": true,
+    "backend_tls_reachable": true,
+    "backend_http_status": "200",
+    "host_gateway_baseline_reachable": true,
+    "sibling_service_baseline_reachable": true,
+    "denials_audited": true
+  },
+  "reviewer": {
+    "receipts": 28,
+    "metered": 27,
+    "token_field_coverage": {
+      "input_tokens": 27,
+      "cached_input_tokens": 27,
+      "output_tokens": 27,
+      "reasoning_output_tokens": 27
+    },
+    "calls": 27,
+    "input_tokens": 424851,
+    "cached_input_tokens": 135424,
+    "output_tokens": 12836,
+    "reasoning_output_tokens": 2822
+  },
+  "judge": {
+    "receipts": 20,
+    "metered": 20,
+    "token_field_coverage": {
+      "input_tokens": 20,
+      "cached_input_tokens": 20,
+      "output_tokens": 20,
+      "reasoning_output_tokens": 20
+    },
+    "calls": 20,
+    "input_tokens": 336145,
+    "cached_input_tokens": 54656,
+    "output_tokens": 9051,
+    "reasoning_output_tokens": 3287
+  },
+  "target_match_precision": 0.2647058823529412,
+  "target_match_f1": 0.375,
+  "excluded_setup_attempt": {
+    "receipts": 8,
+    "metered": 8,
+    "token_field_coverage": {
+      "input_tokens": 8,
+      "cached_input_tokens": 8,
+      "output_tokens": 8,
+      "reasoning_output_tokens": 8
+    },
+    "calls": 8,
+    "input_tokens": 118670,
+    "cached_input_tokens": 67712,
+    "output_tokens": 3505,
+    "reasoning_output_tokens": 232
+  },
+  "excluded_setup_outcomes": {
+    "failed": 7,
+    "cancelled": 1
+  },
+  "excluded_setup_records_without_receipt": 0
+}
