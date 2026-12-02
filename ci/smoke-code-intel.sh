@@ -63,9 +63,13 @@ out=$(COPYFILE_DISABLE=1 tar -C "$fixture" -cf - . | docker run -i --rm --pull "
 printf '%s\n' "$out"
 fail=0
 # Each answer is checked on its own, in query order: the status line, the load line, then one
-# line per query. The program is single-quoted on purpose: the shell must not expand it.
+# line per query. The program is single-quoted on purpose: the shell must not expand it. It runs
+# in a Python container, as ci/smoke-laya.sh's checker does, so the host needs only Docker.
+# SMOKE_CHECKER_IMAGE picks that image (by hand the default is pulled when not local).
+checker_image=${SMOKE_CHECKER_IMAGE:-python:3.12-slim-trixie}
 # shellcheck disable=SC2016
-if ! printf '%s\n' "$out" | python3 -c '
+if ! printf '%s\n' "$out" | docker run -i --rm --network none --read-only --cap-drop ALL \
+        --security-opt no-new-privileges:true "$checker_image" python -I -c '
 import json, sys
 lines = [l for l in sys.stdin.read().splitlines() if l.startswith("{")]
 status, answers = json.loads(lines[0]), [json.loads(l)["result"] for l in lines[2:]]

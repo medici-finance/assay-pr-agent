@@ -224,28 +224,35 @@ class EmulationTests(unittest.TestCase):
 
 
 class CodeIntelSmokeScriptTests(unittest.TestCase):
-    """ci/smoke-code-intel.sh streams its fixture on stdin, so a remote Docker daemon works."""
+    """ci/smoke-code-intel.sh needs only Docker on the host, local or remote: the fixture is
+    streamed on stdin and the answers are checked in a container."""
 
     def run_smoke(self, env_extra):
+        """The script's docker calls, each as (arguments, stdin bytes), and the fixture's paths."""
         with tempfile.TemporaryDirectory() as tmp:
-            log, stdin = os.path.join(tmp, "docker-calls"), os.path.join(tmp, "docker-stdin")
+            calls = os.path.join(tmp, "calls")
+            os.mkdir(calls)
             stub = os.path.join(tmp, "docker")
             with open(stub, "w") as f:
-                # One docker call, its arguments NUL-separated: the in-container script spans lines.
-                f.write('#!/bin/sh\nprintf "%s\\0" "$@" > "$DOCKER_STUB_LOG"\ncat > "$DOCKER_STUB_STDIN"\n')
+                # Each call's arguments NUL-separated (the in-container script spans lines) and its stdin.
+                f.write('#!/bin/sh\nn=$(( $(ls "$DOCKER_STUB_CALLS" | wc -l) / 2 ))\n'
+                        'printf "%s\\0" "$@" > "$DOCKER_STUB_CALLS/$n.args"\ncat > "$DOCKER_STUB_CALLS/$n.stdin"\n')
             os.chmod(stub, 0o755)
-            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log,
-                   "DOCKER_STUB_STDIN": stdin, **env_extra}
-            # The stub answers nothing, so the script reports failed queries; only the call is checked.
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_CALLS": calls, **env_extra}
+            # The stub answers nothing, so the script reports failed queries; only the calls are checked.
             subprocess.run(["sh", str(ROOT / "ci" / "smoke-code-intel.sh"), "code-intel:local"],
                            capture_output=True, text=True, env=env)
-            args = Path(log).read_text().split("\0")[:-1]
-            with tarfile.open(stdin) as archive:
-                names = {n.lstrip("./") for n in archive.getnames()} - {""}
-        return args, names
+            result = []
+            for n in range(len(os.listdir(calls)) // 2):
+                result.append((Path(calls, "%d.args" % n).read_text().split("\0")[:-1],
+                               Path(calls, "%d.stdin" % n).read_bytes()))
+            with tarfile.open(os.path.join(calls, "0.stdin")) as archive:
+                names = {n.removeprefix("./") for n in archive.getnames()} - {"", "."}
+        return result, names
 
     def test_the_fixture_is_streamed_not_mounted(self):
-        words, names = self.run_smoke({"SMOKE_PLATFORM": "linux/arm64", "SMOKE_PULL": "never"})
+        calls, names = self.run_smoke({"SMOKE_PLATFORM": "linux/arm64", "SMOKE_PULL": "never"})
+        words = calls[0][0]
         call = " ".join(words[:words.index("code-intel:local")])
         self.assertEqual(words[:2], ["run", "-i"])
         self.assertNotIn("-v", words)
@@ -260,10 +267,24 @@ class CodeIntelSmokeScriptTests(unittest.TestCase):
             self.assertIn(path, names)
         self.assertFalse([n for n in names if os.path.basename(n).startswith("._")], names)
 
+    def test_the_answers_are_checked_in_a_container_not_with_the_host_python(self):
+        calls, _ = self.run_smoke({"SMOKE_CHECKER_IMAGE": "checker:local"})
+        self.assertEqual(len(calls), 2)
+        words, stdin = calls[1]
+        self.assertEqual(words[:2], ["run", "-i"])
+        self.assertEqual(words[words.index("--network") + 1], "none")
+        self.assertIn("--read-only", words)
+        image = words.index("checker:local")
+        self.assertEqual(words[image + 1:image + 4], ["python", "-I", "-c"])
+        self.assertIn("json.loads", words[image + 4])
+        self.assertEqual(stdin, b"\n")  # the index run's output, empty from the stub
+
     def test_by_hand_it_uses_the_daemon_platform_and_a_local_image(self):
-        words, _ = self.run_smoke({})
+        calls, _ = self.run_smoke({})
+        words = calls[0][0]
         self.assertNotIn("--platform", words)
         self.assertEqual(words[words.index("--pull") + 1], "never")
+        self.assertIn("python:3.12-slim-trixie", calls[1][0])
 
 
 class SmokeScriptTests(unittest.TestCase):
@@ -405,7 +426,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(code_intel_step["env"], {**reviewer_step["env"], **extra})
         self.assertEqual(code_intel_step["run"].replace('${GITHUB_REPOSITORY,,}-code-intel"', '${GITHUB_REPOSITORY,,}"'),
                          reviewer_step["run"])
-        # Its own queue: a code-intel build never waits behind, or holds up, the other images.
+        # Its own concurrency group: queued code-intel runs never replace a pending reviewer or
+        # Laya run. (On one shared runner the jobs still wait for each other.)
         groups = {self.load(name)["concurrency"]["group"] for name in IMAGE_WORKFLOWS}
         self.assertEqual(len(groups), len(IMAGE_WORKFLOWS))
 
