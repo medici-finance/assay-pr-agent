@@ -9,9 +9,11 @@ import subprocess
 import threading
 import time
 
-_lock = threading.Lock()
+# Reentrant: the signal handler below runs in the main thread, possibly while it holds the lock.
+_lock = threading.RLock()
 _live = set()
 _closed = False
+_exiting = False
 
 
 def _signal(group, sig):
@@ -93,18 +95,38 @@ def stop_all(grace=10.0):
     with _lock:
         _closed = True
         children = list(_live)
+    failures = []
     for child in children:
         try:
             stop(child, grace)
+        except RuntimeError as exc:
+            failures.append(exc)  # Keep stopping the other groups.
         finally:
             forget(child)
+    if failures:
+        raise failures[0]
 
 
-def exit_on_signals(signals=(signal.SIGTERM, signal.SIGHUP, signal.SIGINT)):
-    """Turn the first of these signals into SystemExit and ignore the rest, so cleanup can finish."""
+def kill_all():
+    """SIGKILL every running group at once, without waiting. Safe inside a signal handler."""
+    global _closed
+    with _lock:
+        _closed = True
+        for child in list(_live):
+            if not getattr(child, "_group_stopped", False):
+                _signal(child.pid, signal.SIGKILL)
+
+
+def exit_on_signals(signals=(signal.SIGTERM, signal.SIGHUP, signal.SIGINT, signal.SIGQUIT)):
+    """On each of these signals, kill every running group; the first also raises SystemExit.
+
+    Killing in the handler itself means a signal stops the groups wherever it lands, including
+    in the middle of another cleanup, and later signals repeat the kill instead of being lost."""
     def interrupted(signum, _frame):
-        for sig in signals:
-            signal.signal(sig, signal.SIG_IGN)
-        raise SystemExit(128 + signum)
+        global _exiting
+        kill_all()
+        if not _exiting:
+            _exiting = True
+            raise SystemExit(128 + signum)
     for sig in signals:
         signal.signal(sig, interrupted)

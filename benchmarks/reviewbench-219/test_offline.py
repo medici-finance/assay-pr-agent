@@ -133,6 +133,51 @@ time.sleep(60)
             procgroup.stop(child, grace=2)
         killpg.assert_not_called()
 
+    def _interrupt(self, body):
+        """Run a wrapper using procgroup, SIGTERM it once its helper is up, and check the helper died."""
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp, "helper.pid")
+            # The helper ignores SIGTERM before it reports its PID; the command waits for that.
+            code = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"open({str(marker)!r} + '.tmp', 'w').write(str(os.getpid())); "
+                    f"os.rename({str(marker)!r} + '.tmp', {str(marker)!r}); time.sleep(30)")
+            helper = ("import os, subprocess, sys, time\n"
+                      f"subprocess.Popen([sys.executable, '-c', {code!r}], stdin=subprocess.DEVNULL, "
+                      "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                      f"while not os.path.exists({str(marker)!r}): time.sleep(0.02)\n")
+            wrapper = Path(tmp, "wrapper.py")
+            wrapper.write_text(f"import sys, threading\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+                               f"import procgroup\nprocgroup.exit_on_signals()\nHELPER = {helper!r}\n" + body)
+            process = subprocess.Popen([sys.executable, str(wrapper)], stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE)
+            deadline = time.monotonic() + 20
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)
+            process.send_signal(signal.SIGTERM)
+            try:
+                _, stderr = process.communicate(timeout=20)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            pid = int(marker.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "an interrupted wrapper left a helper running")
+            self.assertEqual(process.returncode, 128 + signal.SIGTERM, stderr.decode()[-500:])
+
+    def test_signal_during_group_stop_kills_the_group(self):
+        # The command exits at once; its helper ignores SIGTERM, so run() is in stop()'s grace
+        # period when the signal arrives.
+        self._interrupt("procgroup.run([sys.executable, '-c', HELPER], grace=30)\n")
+
+    def test_signal_while_waiting_for_workers_kills_their_groups(self):
+        # As run.py after a case failure: the main thread waits for a worker's review to finish.
+        self._interrupt("t = threading.Thread(target=procgroup.run, args=([sys.executable, '-c', HELPER + "
+                        "'time.sleep(30)'],))\nt.start()\ntry:\n    raise RuntimeError('case failed')\n"
+                        "except RuntimeError:\n    t.join()\n")
+
     @staticmethod
     def _alive(pid, wait=2.0):
         deadline = time.monotonic() + wait

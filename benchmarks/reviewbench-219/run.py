@@ -91,8 +91,9 @@ try:
     for future in as_completed(futures):
         future.result()
 except (SystemExit, KeyboardInterrupt):
-    # Interrupted: stop the reviews in flight. After an ordinary case failure they finish
-    # instead, so their receipts record the usage they already spent.
+    # Interrupted: stop the reviews in flight (a signal during the shutdown below kills them from
+    # the handler). After an ordinary case failure they finish instead, so their receipts record
+    # the usage they already spent.
     stop.set()
     procgroup.stop_all()
     raise

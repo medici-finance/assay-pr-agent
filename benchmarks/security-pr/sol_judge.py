@@ -111,6 +111,13 @@ def main(login_dir):
         raise SystemExit(1)
 
 
+def interrupted(signum, _frame):
+    # Exit through the finally blocks, so a judge CLI in its own group is stopped on hangup too.
+    raise SystemExit(128 + signum)
+
+
 if __name__ == "__main__":
+    for sig in (signal.SIGTERM, signal.SIGHUP, signal.SIGQUIT):
+        signal.signal(sig, interrupted)
     with tempfile.TemporaryDirectory(prefix="assay-judge-login-") as login_dir:
         main(login_dir)
