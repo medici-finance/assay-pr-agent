@@ -929,7 +929,7 @@ func TestAHeadWhoseStatusTurnedUnreadableIsRestoredAfterAStop(t *testing.T) {
 	}
 	func() {
 		defer func() {
-			if r := recover(); r != (stop{}) {
+			if r := recover(); r != nil && r != (stop{}) {
 				panic(r)
 			}
 		}()
@@ -1109,7 +1109,7 @@ func TestAFullVolumeIsStillEvictedAndRecovered(t *testing.T) {
 	policy.MaxBytes = 0
 	func() {
 		defer func() {
-			if r := recover(); r != (stop{}) {
+			if r := recover(); r != nil && r != (stop{}) {
 				panic(r)
 			}
 		}()
@@ -1132,5 +1132,59 @@ func TestAFullVolumeIsStillEvictedAndRecovered(t *testing.T) {
 	}
 	if evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); len(evicted) != 2 {
 		t.Fatalf("a full volume could not be evicted: %v %v", evicted, err)
+	}
+}
+
+// A pass that is cancelled stops before the trash, and leaves it for the next pass.
+func TestACancelledPassLeavesTheTrashForTheNextOne(t *testing.T) {
+	store := testStore(t)
+	left := filepath.Join(store.root, deletePrefix+"x")
+	if err := os.MkdirAll(left, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := store.Evict(ctx, testPolicy, evictRepos(), noTips, time.Now()); !errors.Is(err, context.Canceled) || !exists(left) {
+		t.Fatalf("a cancelled pass went on with the trash: %v", err)
+	}
+	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, time.Now())
+	if exists(left) {
+		t.Fatal("the next pass did not finish the trash")
+	}
+}
+
+// Only a directory the worker owns is put back from the volume's root, which its group may write.
+func TestAPendingEntryTheWorkerDidNotMoveIsNotPutBack(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	place := head(t, store, sha1, StateReady, 10, now)
+	name := pendingPrefix + filepath.Base(filepath.Dir(filepath.Dir(place))) + "-" + sha1 + "-" + filepath.Base(place) + "-1"
+	if store.placeOf(name) != place {
+		t.Fatalf("test name %s does not name %s", name, place)
+	}
+	os.RemoveAll(place)
+	forged := []string{filepath.Join(store.root, name)}
+	if err := os.WriteFile(forged[0], []byte("x"), 0o640); err != nil {
+		t.Fatal(err)
+	}
+	if os.Geteuid() == 0 {
+		other := filepath.Join(store.root, strings.TrimSuffix(name, "-1")+"-2")
+		os.Mkdir(other, 0o750)
+		if err := os.Chown(other, 61001, 61001); err != nil {
+			t.Fatal(err)
+		}
+		forged = append(forged, other)
+	}
+	_, err := store.Evict(context.Background(), EvictPolicy{}, evictRepos(), noTips, now)
+	if err == nil || !strings.Contains(err.Error(), "not a directory this worker owns") {
+		t.Fatalf("a forged pending entry was not reported: %v", err)
+	}
+	if exists(place) {
+		t.Fatal("a forged pending entry was put into the index tree")
+	}
+	for _, f := range forged {
+		if !exists(f) {
+			t.Fatalf("%s was not kept", f)
+		}
 	}
 }

@@ -191,7 +191,8 @@ and no directory is made for it, so a full volume can still be evicted. If the w
 stops in between, the next pass puts the pending head back where it came from, whether or not its
 status can still be read, and finishes only the deletions that were confirmed. This recovery runs
 even while both rules are off. A pending head whose place now holds a ready head of the same
-commit is removed; one whose place holds anything else is kept and reported.
+commit is removed; one whose place holds anything else is kept and reported. Only a directory
+the worker owns is put back, since the volume's root may be writable by its group.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).

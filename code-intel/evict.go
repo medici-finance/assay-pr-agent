@@ -146,6 +146,19 @@ func (s *Store) statusPlace(moved string) (string, error) {
 
 // restore puts a head moved out by a pass that stopped before confirming it back at dst. It never
 // replaces a head that is there.
+// ownDir refuses an entry that is not a directory this process owns: a head this worker moved out.
+func ownDir(path string) error {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	st, ok := info.Sys().(*syscall.Stat_t)
+	if !info.IsDir() || !ok || int(st.Uid) != os.Geteuid() {
+		return errors.New("it is not a directory this worker owns, so it is not put back")
+	}
+	return nil
+}
+
 func (s *Store) restore(moved, dst string) error {
 	if _, err := os.Lstat(dst); err == nil {
 		// Only a ready head of the same commit makes this copy redundant; anything else in its place
@@ -311,12 +324,18 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		stuck = true
 	}
 	for _, e := range rootEntries {
+		if ctx.Err() != nil {
+			// What is left stays named and is finished by the next pass.
+			return nil, errors.Join(append(failures, ctx.Err())...)
+		}
 		entry := filepath.Join(s.root, e.Name())
 		switch {
 		case strings.HasPrefix(e.Name(), pendingPrefix):
 			dst := s.placeOf(e.Name())
 			if dst == "" {
 				err = errors.New("its name does not say where it belongs")
+			} else if err = ownDir(entry); err != nil {
+				// The volume's root may be writable by its group: only what this worker moved goes back.
 			} else if err = s.restore(entry, dst); errors.Is(err, errPlaceTaken) {
 				err = os.RemoveAll(entry) // indexed again since: this copy is no longer needed
 			}
@@ -338,6 +357,9 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		stuck = true
 	}
 	for _, e := range entries {
+		if ctx.Err() != nil {
+			return nil, errors.Join(append(failures, ctx.Err())...)
+		}
 		entry := filepath.Join(legacy, e.Name())
 		if strings.HasPrefix(e.Name(), "pending-") {
 			moved := filepath.Join(entry, "head")
