@@ -422,6 +422,11 @@ const workMarker = "code-intel-work"
 
 var workDirMu sync.Mutex
 
+// writeWorkMarker writes the work directory's marker; tests replace it.
+var writeWorkMarker = defaultWriteWorkMarker
+
+func defaultWriteWorkMarker(path string) error { return os.WriteFile(path, nil, 0o640) }
+
 // ownWorkDir returns the work directory, made with its marker if nothing of that name is there,
 // or "" when what is there is not the service's (no marker, not a plain directory) or cannot be
 // made: then nothing is made, renamed or swept through it.
@@ -429,12 +434,23 @@ func ownWorkDir(root string) string {
 	workDirMu.Lock()
 	defer workDirMu.Unlock()
 	work := workDir(root)
-	if err := os.Mkdir(work, 0o750); err == nil {
-		if os.WriteFile(filepath.Join(work, workMarker), nil, 0o640) != nil {
+	if _, err := os.Lstat(work); errors.Is(err, fs.ErrNotExist) {
+		// Made beside it with its marker and renamed into place, so a half-made one (a full
+		// volume, a kill) never stands at its name and locks the service out.
+		tmp, err := os.MkdirTemp(root, workDirName+"-new-")
+		if err != nil {
+			return ""
+		}
+		if err := writeWorkMarker(filepath.Join(tmp, workMarker)); err != nil {
+			os.RemoveAll(tmp)
+			return ""
+		}
+		if err := os.Chmod(tmp, 0o750); err != nil || os.Rename(tmp, work) != nil {
+			os.RemoveAll(tmp)
 			return ""
 		}
 		return work
-	} else if !errors.Is(err, fs.ErrExist) {
+	} else if err != nil {
 		return ""
 	}
 	if info, err := os.Lstat(work); err != nil || !info.IsDir() {
@@ -857,7 +873,8 @@ func (f *Fetcher) clearAllLeftovers() {
 	}
 	if entries, err := os.ReadDir(root); err == nil {
 		for _, e := range entries {
-			if strings.HasPrefix(e.Name(), ".drop-") || strings.HasPrefix(e.Name(), ".init-") {
+			if strings.HasPrefix(e.Name(), ".drop-") || strings.HasPrefix(e.Name(), ".init-") ||
+				strings.HasPrefix(e.Name(), workDirName+"-new-") {
 				f.logf("left alone on the clones volume (an earlier version's leftover, or not this service's): %s", e.Name())
 			}
 		}

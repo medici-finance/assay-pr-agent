@@ -1131,6 +1131,27 @@ func TestAWorkDirectoryTheServiceDidNotMakeIsLeftAlone(t *testing.T) {
 	}
 }
 
+// A work directory the service could not finish making is not left behind to lock it out: once
+// the volume lets it, the next call makes it.
+func TestAWorkDirectoryNotFinishedIsMadeAgain(t *testing.T) {
+	root := t.TempDir()
+	fail := true
+	writeWorkMarker = func(path string) error {
+		if fail {
+			return errors.New("no space left on device")
+		}
+		return os.WriteFile(path, nil, 0o640)
+	}
+	defer func() { writeWorkMarker = defaultWriteWorkMarker }()
+	if work := ownWorkDir(root); work != "" {
+		t.Fatalf("made without its marker: %s", work)
+	}
+	fail = false
+	if work := ownWorkDir(root); work != workDir(root) {
+		t.Fatalf("the work directory was not made once it could be: %q", work)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
