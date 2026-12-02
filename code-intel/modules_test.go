@@ -572,15 +572,15 @@ func TestAQueryTakesAtMostHalfTheLoadedEntries(t *testing.T) {
 	groups := modularHead(t, api, store)
 	// Three entries: a query of two would leave one to every other query, which evicts its home.
 	api.cfg.MaxLoaded = 3
-	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
-	if strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
-		t.Fatalf("%v", out)
-	}
-	out = query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
+	out := query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
 	if jsonString(out["incomplete"]) != `["go:a"]` {
 		t.Fatalf("%v", out)
 	}
-	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+	out = query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b go:a" {
 		t.Fatalf("loads %v", got)
 	}
 }
@@ -603,6 +603,22 @@ func TestAModuleAlreadyLoadedIsSearchedWithoutRoomForALoad(t *testing.T) {
 		t.Fatalf("%v", out)
 	}
 	out = query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
+	if strings.Join(paths(out), ",") != "a/f.go:1" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestADefinitionUsesALoadedTargetUnderTheEntryCap(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	api.cfg.MaxLoaded = 3 // one query may load one entry
+	query(t, api, "enclosing", `"path":"a/f.go","line":1`)
+	query(t, api, "enclosing", `"path":"b/main.go","line":1`)
+	out := query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
 	if strings.Join(paths(out), ",") != "a/f.go:1" || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}

@@ -370,7 +370,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 			res, err := ask(ctx, home, kind, p, limit)
 			return res, home, unsearched, err
 		}
-		if a.queryEntries() < 2 || !a.fits(dir, st, target, home.Resident()) {
+		if a.queryEntries() < 2 && !a.isLoaded(dir, st, target) || !a.fits(dir, st, target, home.Resident()) {
 			// Loading the target would evict the asking module, so each retry would load both
 			// again: the home module answers, and names the target as not searched.
 			res, err := ask(ctx, home, kind, p, limit)

@@ -269,7 +269,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - `references` searches the defining module and every module whose `go.mod` requires it, and
   merges their answers in path order. The worker records each module's path and the modules
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
-  512 bytes; past that a module is taken to require anything). References to a symbol of a
+  512 bytes; past that, or for a require that does not decode, a module is taken to require
+  anything; a module path over 512 bytes, or one that does not decode, is treated as
+  unknown, so the module may define anything and is always searched). References to a symbol of a
   module no `go.mod` names (the standard library) search the asking module only, and list the
   other modules in `incomplete`. Its definition asked by position comes from the asking module
   alone: no module of the head defines it, unless one whose `go.mod` could not be read does,
@@ -279,6 +281,7 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
   head's other queries (a module loaded before counts at its measured estimate, one never
   loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
+  A module already loaded always fits: using it loads and evicts nothing.
   The first that would not fit ends the search, and the rest are listed in
   `incomplete`: otherwise each retry would evict what the last one loaded, and time out;
 - a query by symbol starts from the module that defines it, or else one that requires it (with
