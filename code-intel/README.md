@@ -221,7 +221,8 @@ split a name into extra javac arguments in the `@argfile`).
 - **Memory under churn.** An evicted head stays in memory while a query that already holds it
   finishes (up to the 2 s deadline), on top of the heads kept and one load.
 - **References to the standard library** in a head loaded module by module search only the
-  module asked about: the others are listed in `incomplete` (see Large heads).
+  module asked about, and the modules whose metadata cannot rule a module out: the others
+  are listed in `incomplete` (see Large heads).
 - **A cold search across many modules** loads them one at a time and queues only the load in
   progress: when they take longer than the 2 s deadline together, the first queries answer
   `timeout`, each leaving one more module loaded, before one answers.
@@ -322,13 +323,17 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - `references` searches the defining module and every module whose `go.mod` requires it, and
   merges their answers in path order. The worker records each module's path and the modules
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
-  512 bytes; past that, or for a require that does not decode, a module is taken to require
-  anything; a module path over 512 bytes, or one that does not decode, is treated as
-  unknown, so the module may define anything and is always searched). References to a symbol of a
-  module no `go.mod` names (the standard library) search the asking module only, and list the
-  other modules in `incomplete`. Its definition asked by position comes from the asking module
-  alone: no module of the head defines it, unless one whose `go.mod` could not be read does,
-  and those are listed;
+  512 bytes; past that, for a require that does not decode, or for a `go.mod` whose `go`
+  directive is missing or before 1.17, which need not list every module it imports from, a
+  module is taken to require anything; a module path over 512 bytes, one that does not
+  decode, or one two modules declare, is treated as unknown, so the module may define
+  anything). A module taken to require anything, or whose path is unknown, is searched too,
+  after those that name the module. References to a symbol of a module no `go.mod` names
+  (the standard library, or a dependency only such modules may require) search the asking
+  module and those, and list the other modules in `incomplete`;
+- `definition` of a symbol whose module is no module's path, and which the asking module does
+  not define, searches the modules whose path is unknown, as many as fit (the same rule as a
+  `references` search), and lists the rest in `incomplete`;
 - a `references` search searches the asking module, then the defining one, then the others,
   while together they fit half the cache by their estimated heap and by its entries
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
@@ -336,11 +341,13 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
   A module already loaded is always searched, as using it loads and evicts nothing; its heap
   and its entry still count toward what a later load must fit beside.
-  The first that would not fit ends the search, and the rest are listed in
-  `incomplete`: otherwise each retry would evict what the last one loaded, and time out;
-- a query by symbol starts from the module that defines it, or else one that requires it (a
-  `definition` lists the others that do in `incomplete`; `references` searches them too), or else (the standard library) the first module, with
-  the others in `incomplete`.
+  A module that would not fit is skipped and listed in `incomplete` (otherwise each retry
+  would evict what the last one loaded, and time out); the search goes on to the next, so a
+  module loaded already, or a smaller one, after it is still searched;
+- a query by symbol starts from the module that defines it, or else one whose `go.mod` names it
+  (a `definition` lists the others that may in `incomplete`; `references` searches them
+  too), or else one whose metadata cannot rule it out, or else (the standard library) the
+  first module, with the others in `incomplete`.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`
