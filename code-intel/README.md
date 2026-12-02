@@ -77,7 +77,10 @@ SubjectAccessReviews) and nothing else. Decisions are cached for 30 s (allow) an
 (refusal), keyed by a hash of token, verb and repository, so a revoked token can work for up to
 30 s. An unreachable API server refuses the request (503); outages are not cached. A TokenReview
 that refuses with an error (an expired or wrong-audience token, or a failing authentication
-backend) answers 401 and is not cached either.
+backend) answers 401 and is not cached either. Concurrent requests that miss the cache for the same key share one
+review, and a request whose own deadline passes while it waits answers 503 without cancelling
+that review. The cache keeps up to 1024 allows and, apart from them, up to 128 refusals, so
+bad tokens neither flush the allows nor go unanswered from the cache.
 
 ## The sandbox
 
