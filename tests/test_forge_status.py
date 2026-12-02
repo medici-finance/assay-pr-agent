@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
@@ -34,7 +35,7 @@ def outside_code_spans(text):
 def pauses():
     """Stand in for forge_status's own time module only. Patching time.sleep itself would also record the
     pauses the subprocess module takes while it waits for the review's git commands, and those depend on load."""
-    return patch.object(forge_status, "time", SimpleNamespace(sleep=Mock()))
+    return patch.object(forge_status, "time", SimpleNamespace(**vars(time) | {"sleep": Mock()}))
 
 
 def finding(**changes):
@@ -411,6 +412,7 @@ class ForgeStatusRequestTests(unittest.TestCase):
         with pauses() as fake, self.assertLogs("cursor_pr.forge_status", level="WARNING"):
             report, *_ = self.exercise("github", "--forge-status")
         self.assertEqual((report["forge_status"], fake.sleep.call_count), ("failed", 0))
+        self.assertEqual([request.method for request in self.requests].count("POST"), 1)
 
     def test_a_failed_summary_publication_leaves_the_status_unattempted(self):
         report, code, *_ = self.exercise("github", "--forge-status", desk_error=source.ReviewError("pr-agent-forge comment exited 1"))
