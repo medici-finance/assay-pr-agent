@@ -1014,15 +1014,17 @@ func TestDirectoriesAndMarksThePassCannotHandleAreReported(t *testing.T) {
 	os.Remove(filepath.Join(dir, usedMarker))
 	os.Chmod(dir, 0o500) // no mark can be made in it
 	t.Cleanup(func() { os.Chmod(dir, 0o750) })
-	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now); err == nil {
-		t.Fatal("a mark the pass could not make was not reported")
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now); err == nil ||
+		!strings.Contains(err.Error(), "kept until it has a mark") {
+		t.Fatalf("a mark the pass could not make was not reported: %v", err)
 	}
 	os.Chmod(dir, 0o750)
 	shaDir := filepath.Dir(dir)
 	os.Chmod(shaDir, 0o000) // its heads cannot be listed
 	t.Cleanup(func() { os.Chmod(shaDir, 0o750) })
-	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now); err == nil {
-		t.Fatal("a directory the pass could not list was not reported")
+	if _, err := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now); err == nil ||
+		!strings.Contains(err.Error(), shaDir) {
+		t.Fatalf("a directory the pass could not list was not reported: %v", err)
 	}
 }
 
