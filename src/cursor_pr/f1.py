@@ -124,7 +124,8 @@ def file_level(navigator, path, budget=None):
     content binary, or no head line to cite at all (an added empty file)."""
     return (isinstance(path, str) and path in navigator.changes and
             # Facts that need no shape first, so a spent shape budget cannot hide them.
-            (navigator.changes[path] == "D" or navigator.has_binary_side(path) or shape(navigator, path, budget)[2]
+            (navigator.changes[path] == "D" or navigator.has_binary_side(path) or path in navigator.mode_changes
+             or shape(navigator, path, budget)[2]
              or not shape(navigator, path, budget)[1]))
 
 
@@ -142,7 +143,8 @@ def in_change(navigator, path, start, end, budget=None):
         if path not in navigator.too_large:  # Only the cap, learned just now, has an answer here.
             raise
     # A diff too large to shape: only an added line a pass was served is known to have changed.
-    return any(start <= line <= end for line in navigator.served_heads.get(path, ()))
+    served = navigator.served_lines(path)
+    return served is not None and served.between(start, end)
 
 
 def validated(items, navigator, budget=None):

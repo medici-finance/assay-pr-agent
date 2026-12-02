@@ -205,6 +205,8 @@ class Navigator:
         # of a path over the cap can still be cited; that diff itself is never credited as opened.
         self.too_large = set()
         self.served_heads = {}
+        # A mode or type change of a path over the cap, parsed before the cap was reached.
+        self.mode_changes = set()
         self.binary = {}
 
     @staticmethod
@@ -310,17 +312,21 @@ class Navigator:
             metadata, _, name = record.partition(b"\t")
             if record and name == os.fsencode(path) and metadata.split()[1] == b"blob":
                 size = int(metadata.split()[3])
-                seconds = self.left(deadline)  # Before the process starts, so nothing is left unkilled.
+                # Before the process starts, so nothing is left unkilled. Without a deadline, as for a
+                # page, the read is not timed: the tree lookup before it already is.
+                seconds = None if deadline is None else self.left(deadline)
                 with subprocess.Popen(self.command + ["cat-file", "blob", metadata.split()[2].decode("ascii")],
                                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=self.env,
                                       cwd=self.cwd) as proc:
-                    timer = threading.Timer(seconds, proc.kill)
-                    timer.daemon = True
-                    timer.start()
+                    timer = None if seconds is None else threading.Timer(seconds, proc.kill)
+                    if timer is not None:
+                        timer.daemon = True
+                        timer.start()
                     try:
                         window = proc.stdout.read(BINARY_WINDOW)
                     finally:
-                        timer.cancel()
+                        if timer is not None:
+                            timer.cancel()
                         proc.kill()
                     # A read cut short by the deadline answers nothing and is not cached. The blob's size
                     # says whether the read is whole, whenever the deadline passed.
@@ -333,6 +339,13 @@ class Navigator:
     def has_binary_side(self, path, deadline=None):
         """Whether either side of path's diff holds binary content."""
         return any(self.blob_binary(self.trees[side], path, deadline) for side in ("diff_base", "head"))
+
+    def served_lines(self, path):
+        """The added head lines this pass was served of path, sorted once on first use."""
+        lines = self.served_heads.get(path)
+        if lines is not None and not isinstance(lines, Lines):
+            lines = self.served_heads[path] = Lines(lines.tolist())
+        return lines
 
     def close(self):
         if self.cursor is not None:
@@ -480,6 +493,9 @@ class Navigator:
                 rows = heads = None  # Released before the error, never cached.
                 self.shape_failures.add(path)
                 self.too_large.add(path)
+                if mode:
+                    # The patch headers come before its rows, so the mode is known whatever the cap.
+                    self.mode_changes.add(path)
                 raise InputError("This frozen diff changes too many lines to be checked.")
             if status or os.fstat(diagnostics.fileno()).st_size:
                 # A Git error, or a diff that outran the full shape limit, is not tried again: each later
@@ -658,17 +674,15 @@ def served(nav, path, receipt):
 def coverage(nav, receipts, seconds=SHAPE_SECONDS):
     """Replay a pass's diff receipts: the paths whose every changed row arrived whole, and the paths
     of which any non-empty row arrived. Patch shapes not already known are computed only within
-    seconds; a path left without one counts as not opened. Once the deadline has passed the log is read
-    no further, except to find the pass's first non-empty page, so a pass that read diffs never looks
-    as if it read none. The pages left unread stay uncredited.
+    seconds; a path left without one counts as not opened. Once the deadline has passed nothing more is
+    credited, but the log is still read within the reader's caps, to keep the lines each page served
+    and to record which paths the pass read at all.
 
     Served lines are kept for this pass alone: a finding may cite only what its own pass received."""
     complete, touched, progress = set(), set(), {}
     nav.served_heads = {}
     deadline = time.monotonic() + seconds
     for receipt in receipts:
-        if touched and time.monotonic() >= deadline:
-            break
         try:
             path = nav.real(receipt["path"])
         except (ValueError, OSError, subprocess.SubprocessError):
@@ -679,10 +693,10 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
         # Kept for every page, whatever the budget: whether a diff is too large to shape may only be
         # learned later, when a finding cites it.
         served(nav, path, receipt)
-        if path in nav.too_large:
-            continue
         remaining = deadline - time.monotonic()
-        if path in complete or (path not in nav.shapes and remaining <= 0):
+        if path in nav.too_large or remaining <= 0:
+            continue  # Past the deadline nothing more is credited, not even from known shapes.
+        if path in complete:
             continue
         try:
             # A shape started near the deadline gets only the time left, so the replay stays bounded.
