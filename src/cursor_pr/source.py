@@ -240,12 +240,18 @@ def prune_kept_bodies(directory):
     done = directory / "kept-bodies.pruned"
     if done.exists():
         return
+    left = 0
     try:
         for kept in directory.glob("*.body"):
-            kept.unlink(missing_ok=True)
-        private_file(done, "")
+            try:
+                kept.unlink(missing_ok=True)
+            except OSError:
+                left += 1
+        private_file(done, "")  # Tried once: a body that could not be removed is not tried on every post.
     except OSError as err:
         log.warning("Could not remove the kept summary bodies (%s)", type(err).__name__)
+    if left:
+        log.warning("Could not remove %d kept summary bodies", left)
 
 
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None,
