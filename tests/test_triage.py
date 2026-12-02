@@ -1827,9 +1827,15 @@ class RevisionTwoTests(TriageCase):
     def test_removing_trailing_whitespace_is_linear_inside_a_line(self):
         # Through standard input: one argument this long passes Linux's per-argument limit.
         commit_from_stdin(self.repo, "a" + " " * 200000 + "b\nFixes #5")
+        git = triage.Git(self.repo)
+        git.load(self.project("github"))
+        self.assertTrue(git.commits[0][1].startswith("a "))
+        # Timed in process alone, so a slow Git start on a busy runner never fails it.
+        first = b"a" + b" " * 200000 + b"b\nFixes #5"
         started = time.monotonic()
-        triage.Git(self.repo).load(self.project("github"))
-        self.assertLess(time.monotonic() - started, 5.0)
+        stripped, length = triage.without_trailing_space(first, triage.COMMIT_SUBJECT)
+        self.assertLess(time.monotonic() - started, 2.0)
+        self.assertEqual((stripped, length), (first, len(first)))
 
 
     def test_a_subject_ending_in_a_non_git_space_is_no_squash_candidate(self):
@@ -1925,6 +1931,12 @@ class RevisionTwoTests(TriageCase):
         self.assertIs(subject, ctx.git.commits[0][1])
         report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
         self.assertEqual(report["commits"][0]["subject"], "Fix widget across two lines #5")
+
+
+    def test_a_tab_indented_list_item_is_lazy_text_not_an_interruption(self):
+        project = self.project("github")
+        self.assertEqual(triage.links(project, "> quoted\n\t-     y\nFixes #5"), {})
+        self.assertEqual(triage.links(project, "Intro `x\n\t-     y\nFixes #5 `"), {})
 
 
 if __name__ == "__main__":

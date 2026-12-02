@@ -663,8 +663,9 @@ INDENTED = r"(?: {4}| {0,3}\t)"
 QUOTE_END = re.compile(r"[ \t]{0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]+\S|0{0,8}1[.)][ \t]+\S"
                        r"|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 # A list item: its marker and the whitespace after it. Five columns or more of it open the item with indented code.
-INTERRUPTING_ITEM = re.compile(r"[ \t]{0,3}(?:[-*+]|0{0,8}1[.)])[ \t]")
-LIST_ITEM = re.compile(r"[ \t]{0,3}(?:[-*+]|[0-9]{1,9}[.)])([ \t]+)\S")
+# Up to three spaces before the marker, as for INDENTED: a tab there makes the line indented code, not an item.
+INTERRUPTING_ITEM = re.compile(r" {0,3}(?:[-*+]|0{0,8}1[.)])[ \t]")
+LIST_ITEM = re.compile(r" {0,3}(?:[-*+]|[0-9]{1,9}[.)])([ \t]+)\S")
 PARAGRAPH_BREAK = re.compile(rf"[ \t]{{0,3}}>|{FENCE}|(?: {{4}}| {{0,3}}\t)")
 
 
