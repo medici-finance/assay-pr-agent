@@ -356,6 +356,10 @@ const trashSlackEntries = 16
 // errTrashWaits reports a pass over budget whose size rule waits for trash earlier passes left.
 var errTrashWaits = errors.New("the index tree is over its budget, and the size rule waits for trash the pass could not empty")
 
+// errBudgetUnknown reports a pass whose counted bytes fit the budget while some could not be
+// counted, so whether the tree fits cannot be told.
+var errBudgetUnknown = errors.New("the index tree may be over its budget: some bytes could not be counted")
+
 // errTrashHolds reports a pass whose live heads fit the budget but whose trash, which it could not
 // delete, takes the volume over it. No head is taken for those bytes.
 var errTrashHolds = errors.New("the index tree is over its budget because of trash the pass could not delete or leaves in place")
@@ -432,6 +436,12 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			n, err := treeSize(ctx, entry)
 			trash += n
 			trashEntries++
+			// A root gone mid-walk was removed by someone else: nothing to wait for.
+			if errors.Is(err, fs.ErrNotExist) {
+				if _, lerr := os.Lstat(entry); errors.Is(lerr, fs.ErrNotExist) {
+					err = nil
+				}
+			}
 			trashUnread = trashUnread || (err != nil && ctx.Err() == nil)
 		}
 	}
@@ -799,14 +809,17 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		case live > p.MaxBytes:
 			why = errOverBudget
 		}
-		if unwalked || trashUnread {
-			// What a failed walk could not count is guessed: the whole head for a remnant, nothing for
-			// trash found unreadable at the start. The rule acts on the guess; the report says so.
-			failures = append(failures, fmt.Errorf("%w (an estimated %d bytes over %d: a walk of the trash failed)",
+		if unwalked || trashUnread || hidden {
+			// What a failed listing or walk could not count is guessed: the whole head for a remnant,
+			// nothing for anything else. The rule acts on the guess; the report says so.
+			failures = append(failures, fmt.Errorf("%w (an estimated %d bytes over %d: some bytes could not be counted)",
 				why, total-p.MaxBytes, p.MaxBytes))
 		} else {
 			failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", why, total-p.MaxBytes, p.MaxBytes))
 		}
+	} else if p.MaxBytes > 0 && (trashUnread || hidden) && ctx.Err() == nil {
+		// Under budget only by what it could count: whether the tree fits cannot be told.
+		failures = append(failures, fmt.Errorf("%w (%d bytes counted of %d)", errBudgetUnknown, total, p.MaxBytes))
 	}
 	return evicted, errors.Join(append(failures, ctx.Err())...)
 }

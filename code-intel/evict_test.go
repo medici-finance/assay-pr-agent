@@ -1741,3 +1741,25 @@ func TestManyRemnantsPauseTheSizeRule(t *testing.T) {
 		t.Fatalf("the size rule ran past remnants piling up (evicted=%v err=%v)", evicted, err)
 	}
 }
+
+// Trash the pass cannot list while what it can count fits: it says it cannot tell whether the tree
+// fits, rather than nothing.
+func TestAnUncountedTrashIsReportedEvenUnderBudget(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	legacy := filepath.Join(store.root, "evicting")
+	os.MkdirAll(filepath.Join(legacy, "head-x"), 0o750)
+	os.Chmod(legacy, 0o000)
+	t.Cleanup(func() { os.Chmod(legacy, 0o750) })
+	kept := head(t, store, sha1, StateReady, 100, now.Add(-2*time.Hour))
+	sk, _ := treeSize(context.Background(), kept)
+	policy := testPolicy
+	policy.MaxBytes = sk + 1000
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !errors.Is(err, errBudgetUnknown) {
+		t.Fatalf("an uncounted trash under budget was not reported: %v", err)
+	}
+}

@@ -297,7 +297,8 @@ failing therefore take at most one head a pass out of service through the size r
 about 16 before the rule waits, fewer when what they leave holds 1% of the budget. When the trash
 takes the volume over the budget, the worker logs that. Whenever the tree is over budget, because
 of trash, protected heads, or unreadable refs or a directory the size rule waits for, the worker
-logs it and why. Ref tips
+logs it and why, and says when the figure is an estimate because some bytes could not be counted.
+When what it could count fits but some could not be counted, it logs that it cannot tell. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
 and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
 Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable
@@ -310,7 +311,8 @@ is made for it, so a full volume can still be evicted. If the worker stops in be
 the pending head back where it came from, whether or not its status can still be read, and
 finishes only the deletions that were confirmed. This recovery runs even while both rules are off.
 A pending head whose place now holds a ready head of the same commit is removed; one whose place
-holds anything else is kept and reported. A pass only ever moves a directory, so a link or a file
+holds anything else is kept and reported, and as trash past its share of the budget it holds the
+size rule until an operator removes it. A pass only ever moves a directory, so a link or a file
 under a pending name is never put back: it stays in the trash and is reported, and it never makes
 the size rule wait (a file's bytes still show when the worker logs the tree over budget). The trash
 directory an earlier version used is drained the same way, except
