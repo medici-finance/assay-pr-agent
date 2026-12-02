@@ -859,9 +859,11 @@ class RepositoryIndexTest(unittest.TestCase):
             index.reconcile(self.cache, [], now + 3000)
         waits = [int(s.split("=")[1]) for s in statements if s.startswith("PRAGMA busy_timeout")]
         # Each batch waits for the lock only as long as the run has left: 3000 s, then 2000 s, ...
-        self.assertIn(2_000_000, waits)
+        # The clock is a float near the real monotonic value, so a remaining time can round down
+        # by a millisecond (1999999 for 2000000): compare to the millisecond.
+        self.assertTrue(any(abs(w - 2_000_000) <= 1 for w in waits), waits)
         self.assertEqual(waits, sorted(waits, reverse=True))
-        self.assertEqual(waits[0], 3_000_000)
+        self.assertLessEqual(abs(waits[0] - 3_000_000), 1, waits)
 
     def test_cleanup_leaves_a_path_a_build_has_repointed(self):
         old = self.second_repository()
