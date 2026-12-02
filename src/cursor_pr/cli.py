@@ -1463,7 +1463,10 @@ def past_cap_digest(report):
     """The line that stands for the findings past the cap in a summary's retry keys: every one of them, whatever
     the forge accepted, so a summary is recognised as posted however the screening went, and one with other
     findings past the cap is not."""
-    rows = [finding_id(issue) for issue in report["findings"] if issue.get("beyond_cap")]
+    # The fields the released build digested, so its summaries keep their keys. Findings apart only by side or
+    # rule share a digest line here; the publication records still tell them apart.
+    rows = [json.dumps([issue.get(key) for key in ("path", "line", "end_line", "title", "message")])
+            for issue in report["findings"] if issue.get("beyond_cap")]
     if not rows:
         return ""
     return f"{more_findings.TITLE}: {hashlib.sha256(chr(10).join(rows).encode('utf-8')).hexdigest()}\n"
