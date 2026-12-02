@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/http"
 	"os"
@@ -65,6 +66,8 @@ type API struct {
 
 	usedMu sync.Mutex
 	used   map[string]time.Time // when each head was last marked used, by repo and sha
+	// afterStatus, when set, runs right after an index request reads the head's status (tests).
+	afterStatus func()
 }
 
 // markEvery is how often one head's use marker is refreshed; the worker keeps any head used within
@@ -81,8 +84,10 @@ func (a *API) markUsed(repo, sha string) {
 	}
 	a.usedMu.Unlock()
 	if err := a.store.MarkUsed(repo, sha, now); err != nil {
-		a.logf("marking %s@%s used: %v", repo, sha, err) // not remembered: the next use tries again
-		return
+		if !errors.Is(err, fs.ErrNotExist) { // a head never indexed, or removed, has nothing to mark
+			a.logf("marking %s@%s used: %v", repo, sha, err)
+		}
+		return // not remembered: the next use tries again
 	}
 	a.usedMu.Lock()
 	if len(a.used) >= 4096 {
@@ -201,10 +206,17 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) || !a.known(w, body.Repo, body.SHA) || !a.authorize(w, r, "create", body.Repo) {
 		return
 	}
+	// Marked before the status is read: the worker checks the mark just before it removes a head, so
+	// either it sees this mark and keeps the head, or it removed the head first and the status read
+	// below finds it gone and queues it again. Asked for again means still wanted.
+	a.markUsed(body.Repo, body.SHA)
 	st, err := a.store.Status(body.Repo, body.SHA)
 	if err != nil {
 		errorJSON(w, http.StatusInternalServerError, "status unreadable")
 		return
+	}
+	if a.afterStatus != nil {
+		a.afterStatus()
 	}
 	switch {
 	case st.State == StateRunning || st.State == StateQueued,
@@ -214,9 +226,6 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 		// A ready head stays as it is, failed units and all: re-indexing it would take down
 		// the answers that work, and most unit failures repeat.
 		st.State == StateReady:
-		if st.State == StateReady {
-			a.markUsed(body.Repo, body.SHA) // asked for again: still wanted
-		}
 		writeJSON(w, http.StatusOK, st)
 		return
 	}
@@ -379,12 +388,13 @@ const failedLoad = time.Minute
 // the request goes on in the background, so the next query finds it. Loads run one at a time,
 // a head still loading is never evicted, and no load starts while MaxLoaded+1 entries are held.
 func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string, error) {
+	// Marked before the status is read, as for an index request: the worker either sees the mark and
+	// keeps the head, or removed it first and the status below says so.
+	a.markUsed(repo, sha)
 	st, err := a.store.Status(repo, sha)
 	if err != nil || st.State != StateReady {
 		return nil, st, StatusNotIndexed, nil
 	}
-	// Marked before it is loaded or read, so the worker does not evict a head a query holds.
-	a.markUsed(repo, sha)
 	dir := a.store.HeadDir(repo, sha)
 	key := dir + "\x00" + st.Updated.String()
 	a.mu.Lock()

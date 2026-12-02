@@ -449,3 +449,89 @@ func TestATrashThatCannotBeEmptiedDoesNotStopEviction(t *testing.T) {
 		t.Fatalf("old kept=%v err=%v", exists(old), err)
 	}
 }
+
+func TestAnIndexRequestNeverAnswersReadyForARemovedHead(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store)
+	dir := store.HeadDir(repoName, sha1)
+	long := time.Now().Add(-60 * 24 * time.Hour)
+	os.Chtimes(filepath.Join(dir, "status.json"), long, long)
+	b, _ := json.Marshal(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: long,
+		Indexers: []IndexerRun{{Language: "python", State: "ok", File: "python.scip"}}})
+	store.WriteStatus(Status{})
+	os.WriteFile(filepath.Join(dir, "status.json"), b, 0o640)
+	os.Chtimes(filepath.Join(dir, "status.json"), long, long)
+	// The worker's pass runs at the worst moment: after the request read the status.
+	api.afterStatus = func() {
+		store.Evict(context.Background(), testPolicy, evictRepos(), noTips, time.Now())
+	}
+	w, out := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`)
+	if out["state"] == StateReady && !exists(dir) {
+		t.Fatalf("answered %d ready for a head that is gone", w.Code)
+	}
+}
+
+func TestNestedTagsArePeeledToTheirCommit(t *testing.T) {
+	repo, first := gitRepo(t)
+	run := func(args ...string) string {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(gitEnv(t.TempDir()), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t",
+			"GIT_COMMITTER_EMAIL=t@e")
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	os.WriteFile(filepath.Join(repo, "pkg", "b.py"), []byte("x = 1\n"), 0o640)
+	run("add", "-A")
+	run("commit", "-q", "-m", "two")
+	second := run("rev-parse", "HEAD")
+	// The second commit is reachable only through a tag of a tag.
+	run("tag", "-a", "inner", "-m", "inner", second)
+	run("tag", "-a", "outer", "-m", "outer", "inner")
+	run("tag", "-d", "inner")
+	run("reset", "-q", "--hard", first)
+	tips, err := RefTips(context.Background(), repo, t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !tips[second] || !tips[first] {
+		t.Fatalf("tips %v lack %s or %s", tips, second, first)
+	}
+}
+
+func TestBytesLeftInTheTrashStillCount(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	a := head(t, store, sha1, StateReady, 400, now.Add(-5*24*time.Hour))
+	b := head(t, store, sha2, StateReady, 400, now.Add(-4*24*time.Hour))
+	// a can be renamed away but not deleted: a directory inside it is not writable.
+	locked := filepath.Join(a, "locked")
+	os.MkdirAll(locked, 0o750)
+	os.WriteFile(filepath.Join(locked, "f"), make([]byte, 400), 0o640)
+	os.Chmod(locked, 0o500)
+	t.Cleanup(func() {
+		filepath.WalkDir(store.root, func(p string, d os.DirEntry, _ error) error {
+			if d != nil && d.IsDir() {
+				os.Chmod(p, 0o750)
+			}
+			return nil
+		})
+	})
+	sb, _ := treeSize(context.Background(), b)
+	policy := testPolicy
+	policy.MaxAge = 0
+	policy.MaxBytes = sb + 1 // b alone fits; a's bytes stay on the volume in the trash
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if err == nil {
+		t.Fatal("the failed deletion was not reported")
+	}
+	if exists(b) {
+		t.Fatalf("the pass stopped as if a's bytes were reclaimed (evicted %v)", evicted)
+	}
+}

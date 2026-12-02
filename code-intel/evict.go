@@ -64,8 +64,9 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 	return os.Chtimes(path, t, t)
 }
 
-// RefTips lists the commits the checkout's refs and HEAD point at, tags peeled. A checkout with no
-// ref at all is an error: its default branch is unknown, not absent.
+// RefTips lists the commits the checkout's refs and HEAD point at, every tag peeled to its commit
+// however deeply tags nest. A checkout with no ref at all is an error: its default branch is unknown,
+// not absent. So is a ref that cannot be peeled to a commit.
 func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error) {
 	ctx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
@@ -73,17 +74,36 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 	env := append(gitEnv(home), "GIT_CEILING_DIRECTORIES="+filepath.Dir(filepath.Clean(checkout)))
 	tips := map[string]bool{}
 	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "for-each-ref",
-		"--format=%(objectname) %(*objectname)")
+		"--format=%(objectname)")
 	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
 	}
-	if len(bytes.TrimSpace(out)) == 0 {
+	objects := strings.Fields(string(out))
+	if len(objects) == 0 {
 		return nil, errors.New("the checkout has no refs")
 	}
-	for _, field := range strings.Fields(string(out)) {
-		tips[field] = true
+	// One batch peels every ref: <object>^{commit} follows any chain of tags to the commit.
+	var in bytes.Buffer
+	for _, oid := range objects {
+		in.WriteString(oid + "^{commit}\n")
+	}
+	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "--batch-check")
+	cmd.Env, cmd.Stdin = env, &in
+	if out, err = cmd.Output(); err != nil {
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
+	if len(lines) != len(objects) {
+		return nil, errors.New("the refs could not all be peeled")
+	}
+	for _, line := range lines {
+		f := strings.Fields(line)
+		if len(f) != 3 || f[1] != "commit" || !fullSHA.MatchString(f[0]) {
+			return nil, fmt.Errorf("a ref does not peel to a commit: %q", line)
+		}
+		tips[f[0]] = true
 	}
 	// A detached HEAD is on no ref; an unborn one names nothing.
 	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "rev-parse", "-q", "--verify",
@@ -140,8 +160,13 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	trash := filepath.Join(s.root, "evicting")
 	// What an interrupted pass had already taken out of the tree. What cannot be removed is reported
 	// and left; it does not stop the pass.
+	var total int64
 	if err := os.RemoveAll(trash); err != nil {
 		failures = append(failures, err)
+		if p.MaxBytes > 0 {
+			left, _ := treeSize(ctx, trash) // bytes still on the volume count toward the budget
+			total += left
+		}
 	}
 	byID := map[string]Repo{}
 	for _, r := range repos {
@@ -172,7 +197,6 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		return nil, err
 	}
 	var heads []*evictable
-	var total int64
 	// Only plain directories are walked: a symbolic link on the volume is never followed.
 	for _, rd := range repoDirs {
 		if !rd.IsDir() {
@@ -261,7 +285,10 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			return
 		}
 		if err := os.RemoveAll(out); err != nil {
-			failures = append(failures, err) // out of the tree already; the next pass finishes it
+			// Out of the tree, so no longer served, but its bytes are still on the volume: they stay in
+			// the budget, and the next pass tries again to delete them.
+			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+			return
 		}
 		os.Remove(filepath.Dir(h.dir))               // the commit's directory, once empty
 		os.Remove(filepath.Dir(filepath.Dir(h.dir))) // the repository's, once empty

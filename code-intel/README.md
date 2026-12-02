@@ -143,9 +143,11 @@ Eviction fails closed. These heads are always kept:
 - the tip of any ref in its repository's checkout: the default branch, and the pull request
   heads the checkout has fetched. If the refs cannot be read, or the checkout has none, every
   head of that repository is kept;
-- a head used in the last hour. A query marks its head before loading it, so only a query that
-  starts in the instant between the worker's last check and the removal can find it gone, and
-  that query answers `not_indexed`;
+- a head used in the last hour. A query or an index request marks its head before it reads the
+  head's status, and the worker checks that mark just before removing a head. So either the head
+  is kept, or the request finds it gone: a query then answers `not_indexed`, and an index request
+  queues it again rather than answering `ready`. A load already under way when the head is
+  removed answers `not_indexed`;
 - a head whose status cannot be read, or whose repository is no longer configured.
 
 A pull request head fetched by id is on no ref, so it is kept only while it is used. Asking for
@@ -154,7 +156,9 @@ renamed out of the index tree in one step and deleted. A query that races the re
 `not_indexed`, never a wrong result. A removed head answers `not_indexed` from then on, even if
 the api still holds it in memory, until a new index request indexes it again. When protected
 heads alone exceed the budget, nothing more is removed and the worker logs it, as it logs a head
-it failed to remove.
+it failed to remove. A head renamed away but not yet deleted still counts toward the budget until
+a later pass deletes it. Ref tips are found by peeling every ref to its commit, however deeply
+tags nest; a ref that does not peel to a commit counts as unreadable refs.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
