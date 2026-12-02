@@ -343,7 +343,8 @@ class Git:
                 # an unbalanced fence or comment in one entry's text must not hide the entries after it.
                 if body.count("This reverts commit ", opened.end()):
                     self.reverted.update(re.findall(
-                        r'(?m)^(?:\* )?Revert "[^\n]*"\n+This reverts commit ([0-9a-f]{40})(?![0-9a-f])', body))
+                        r'(?m)^(?:\* )?Revert "[^\n]*"[ \t\r]*\n(?:[ \t\r]*\n)*This reverts commit ([0-9a-f]{40})(?![0-9a-f])',
+                        body))
             if project.provider == "github":
                 if found := re.match(r"Merge pull request #([1-9][0-9]{0,8}) from ", subject):
                     merged[int(found.group(1))] = sha
@@ -592,7 +593,7 @@ FENCE = r"([ \t]*(?:(?:[-*+]|[0-9]{1,9}[.)])[ \t]+)?)(?:(`{3,})(?![^`]*`)|(~{3,}
 INDENTED = r"(?: {4}| {0,3}\t)"
 # What ends a block quote instead of continuing its paragraph lazily: a heading, a bullet or "1." list item with text,
 # or a thematic break.
-QUOTE_END = re.compile(r"[ \t]{0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]+\S|1[.)][ \t]+\S"
+QUOTE_END = re.compile(r"[ \t]{0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]+\S|0{0,8}1[.)][ \t]+\S"
                        r"|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
 PARAGRAPH_BREAK = re.compile(rf"[ \t]{{0,3}}>|{FENCE}|(?: {{4}}| {{0,3}}\t)")
 

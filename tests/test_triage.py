@@ -1769,5 +1769,20 @@ class RevisionOneTests(TriageCase):
         self.assertTrue(all(row["incomplete"] for row in sweep["issues"]))
 
 
+    def test_a_later_revert_entry_after_a_blank_line_holding_spaces_counts(self):
+        a = commit(self.repo, "Fix gadget\n\nCloses #6")
+        b = commit(self.repo, "Fix widget\n\nCloses #5")
+        # Verbatim, as a tool or editor may leave it: Git's default cleanup would strip the blank line's spaces.
+        git(self.repo, "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m",
+            f'Revert two (#12)\n\n* Revert "Fix gadget"\n\nThis reverts commit {a}.\n\n'
+            f'* Revert "Fix widget"\r\n \t\nThis reverts commit {b}.')
+        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+
+    def test_a_zero_padded_first_item_ends_a_block_quote(self):
+        self.assertEqual(triage.links(self.project("github"), "> quoted\n01. Fixes #5"), {5: "closes"})
+        self.assertEqual(triage.links(self.project("github"), "> quoted\n02. Fixes #5"), {})
+
+
 if __name__ == "__main__":
     unittest.main()
