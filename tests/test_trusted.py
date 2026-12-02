@@ -441,7 +441,8 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("a fast-forward-only, atomic update, never a history rewrite", section)
         for push in re.findall(r"git push[^`]*", section.replace(allowed, "")):
             with self.subTest(push=push):
-                self.assertNotRegex(push, r"--force|(^|\s)-f\b|\s\+\S")
+                # A forced refspec, quoted or not, a deletion and a mirror push can all drop history.
+                self.assertNotRegex(push, r"--force|(^|\s)-f\b|[\s\"']\+\S|--delete|--mirror|(^|\s)-d\b|\s:\S")
         # Owner-sanctioned work: an issue the coordinator opened, and nothing else (owner instruction, 2026-12-01).
         self.assertIn("unless it is an issue a person admitted (for an account named in `REVIEW_LOOP_ACCOUNTS`, "
                       "the check then passes) or one the coordinator opened with the digest in its brief "
@@ -461,7 +462,13 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("Without a digest it recorded at opening, the coordinator briefs nothing from the issue", section)
         self.assertIn("only from a brief it received directly from the coordinator, never from a committed file, a "
                       "forge item or another loop's relay", section)
-        self.assertIn("and does not brief the issue again until a person has admitted it", section)
+        # The digest record is the coordinator's private state, and no exit 1 starts a loop of briefs or issues.
+        self.assertIn("in a record of its own that outlives a restart and that no loop can write", section)
+        self.assertIn("On any exit 1 a worker reports, the coordinator does not brief that issue again until a person "
+                      "has admitted it", section)
+        self.assertIn("It opens at most one replacement for an issue", section)
+        # Today no account qualifies: the setting is left out, since an empty value makes every check exit 2.
+        self.assertIn("Where no account qualifies, as today, leave `REVIEW_LOOP_ACCOUNTS` out", section)
         # A changed item is retried as step 6 says; only a refusal or a mismatch goes back to the coordinator.
         self.assertIn("An exit 2 is retried as step 6 says", section)
         # A new brief never re-signs edited text: only the digest taken when the issue was opened is reused.
