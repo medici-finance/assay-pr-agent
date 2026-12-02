@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -25,6 +26,9 @@ type APIConfig struct {
 	MaxLoadBytes int64 // total .scip bytes loaded at once: a whole head, or one module
 	// MaxResident bounds the estimated heap (Head.Resident) of the heads kept decoded; 0: no bound.
 	MaxResident int64
+	// WarmMinFree is the share of the index volume that must be free for a warm request to be
+	// queued: warming never fills the volume that review-time indexing needs.
+	WarmMinFree float64
 }
 
 // maxAttempts is how many times a head is indexed before a failure stands.
@@ -37,7 +41,7 @@ const authTimeout = 3 * time.Second
 const failedRetry = 10 * time.Minute
 
 var DefaultAPIConfig = APIConfig{QueryTimeout: 2 * time.Second, LoadTimeout: 60 * time.Second, MaxResults: 100,
-	MaxQueue: 64, MaxLoaded: 128, MaxLoadBytes: MaxIndexBytes, MaxResident: DefaultMaxResident}
+	MaxQueue: 64, MaxLoaded: 128, MaxLoadBytes: MaxIndexBytes, MaxResident: DefaultMaxResident, WarmMinFree: 0.25}
 
 // MaxIndexBytes bounds the .scip bytes the API loads at once: a whole head, or, for a head over
 // it, one Go module or the head's other units together (modules.go). The worker refuses a
@@ -62,6 +66,8 @@ type API struct {
 	logf     func(string, ...any)
 	// loader decodes a head's indexes; tests replace it.
 	loader func(ctx context.Context, dir string, st Status) (*Head, error)
+	// free is the share of the index volume left free; tests replace it.
+	free func() (float64, error)
 
 	slots chan struct{} // one load at a time
 	queue sync.Mutex    // serializes the queue's count and write
@@ -93,6 +99,7 @@ func NewAPI(cfg APIConfig, store *Store, repos Repos, auth Authorizer) *API {
 	a := &API{cfg: cfg, store: store, repos: repos, auth: auth, logf: log.Printf, loaded: map[string]*loading{},
 		failures: map[string]failure{}, resident: map[string]int64{}, slots: make(chan struct{}, 1)}
 	a.loader = a.load
+	a.free = func() (float64, error) { return freeShare(store.root) }
 	return a
 }
 
@@ -181,40 +188,66 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Repo string `json:"repo"`
 		SHA  string `json:"sha"`
+		// Warm: asked ahead of a review (on push, nightly). It waits behind review-time requests,
+		// holds at most half the queue, and never retries a failed head.
+		Warm bool `json:"warm"`
 	}
 	if !decode(w, r, &body) || !a.known(w, body.Repo, body.SHA) || !a.authorize(w, r, "create", body.Repo) {
 		return
 	}
-	st, err := a.store.Status(body.Repo, body.SHA)
-	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, "status unreadable")
+	// The status is read and acted on under one lock, so no other request of this API (a newer
+	// warm head superseding this one, say) changes the queue between the two.
+	a.queue.Lock()
+	st, code, msg := a.admit(body.Repo, body.SHA, body.Warm)
+	a.queue.Unlock()
+	if msg != "" {
+		errorJSON(w, code, msg)
 		return
+	}
+	writeJSON(w, code, st)
+}
+
+// admit decides a POST /v1/index under the queue lock: the head's status as it stands, or the
+// head queued, and the HTTP code; msg is set for an error.
+func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg string) {
+	st, err := a.store.Status(repo, sha)
+	if err != nil {
+		return st, http.StatusInternalServerError, "status unreadable"
 	}
 	switch {
 	case st.State == StateRunning || st.State == StateQueued,
 		// A failed head is retried, but not more often than failedRetry, and not after
 		// maxAttempts: a commit that kills the worker would otherwise stall the queue for good.
-		st.State == StateFailed && (time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
+		st.State == StateFailed && (warm || time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
 		// A ready head stays as it is, failed units and all: re-indexing it would take down
 		// the answers that work, and most unit failures repeat.
 		st.State == StateReady:
-		writeJSON(w, http.StatusOK, st)
-		return
+		if st.State == StateQueued && !warm {
+			// A review now waits for a head queued warm: it leaves the warm tier, in its place.
+			// A running head is left to finish: a warm run is never preempted.
+			if err := a.store.Promote(repo, sha); err != nil {
+				return st, http.StatusInternalServerError, "could not queue"
+			}
+		}
+		return st, http.StatusOK, ""
 	}
 	// not indexed, or failed long enough ago: (re)queue.
-	a.queue.Lock()
-	err = a.store.Enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
-	a.queue.Unlock()
-	if err != nil {
-		if errors.Is(err, errQueueFull) || errors.Is(err, errRepoQueueFull) {
-			errorJSON(w, http.StatusTooManyRequests, err.Error())
-			return
+	enqueue := a.store.Enqueue
+	if warm {
+		// Fail closed: a volume that is short of room, or that cannot be measured, takes no warm head.
+		if free, err := a.free(); err != nil || free < a.cfg.WarmMinFree {
+			return st, http.StatusTooManyRequests, "the index volume has too little room to warm"
 		}
-		errorJSON(w, http.StatusInternalServerError, "could not queue")
-		return
+		enqueue = a.store.EnqueueWarm
+	}
+	if err := enqueue(repo, sha, a.cfg.MaxQueue, len(a.repos), time.Now()); err != nil {
+		if errors.Is(err, errQueueFull) || errors.Is(err, errRepoQueueFull) {
+			return st, http.StatusTooManyRequests, err.Error()
+		}
+		return st, http.StatusInternalServerError, "could not queue"
 	}
 	st.State = StateQueued
-	writeJSON(w, http.StatusAccepted, st)
+	return st, http.StatusAccepted, ""
 }
 
 func (a *API) getIndex(w http.ResponseWriter, r *http.Request) {
@@ -587,4 +620,16 @@ func inside(docs []Document, prefix string) []Document {
 		kept = append(kept, d)
 	}
 	return kept
+}
+
+// freeShare is the share of the file system holding dir that an unprivileged writer may still use.
+func freeShare(dir string) (float64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	if st.Blocks == 0 {
+		return 0, errors.New("file system reports no blocks")
+	}
+	return float64(st.Bavail) / float64(st.Blocks), nil
 }

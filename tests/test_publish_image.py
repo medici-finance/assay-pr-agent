@@ -384,6 +384,8 @@ class SmokeScriptTests(unittest.TestCase):
             calls = Path(log).read_text().splitlines()
         self.assertEqual(run.returncode, 0, run.stderr)
         [service] = [c for c in calls if c.startswith("run -d ")]
+        [checker] = [c for c in calls if c.startswith("run -i ")]
+        self.checker = checker
         return service
 
     def test_by_hand_it_keeps_the_amd64_default_and_may_pull(self):
@@ -395,6 +397,37 @@ class SmokeScriptTests(unittest.TestCase):
     def test_the_publish_script_settings_win(self):
         service = self.run_smoke({"SMOKE_PLATFORM": "linux/amd64", "SMOKE_PULL": "never"})
         self.assertEqual((option(service, "--platform"), option(service, "--pull")), ("linux/amd64", "never"))
+
+    def test_by_default_the_service_keeps_its_production_deadline(self):
+        # The hosted pull-request runs answer in well under a second: they keep the service's own
+        # default (no setting passed), so an image too slow for production fails there.
+        service = self.run_smoke({})
+        self.assertNotIn("LAYA_REQUEST_TIMEOUT_SECONDS", service)
+        self.assertEqual(option(self.checker, "-e"), "LAYA_SMOKE_INFERENCE_SECONDS=")
+
+    def test_a_longer_deadline_reaches_the_service_and_the_checker(self):
+        # A CPU-limited runner took about 30 s for the classification, the production deadline.
+        # The publish job sets a longer one through the service's own setting, on the smoke
+        # run's container only, and the checker waits for that deadline rather than its own.
+        service = self.run_smoke({"SMOKE_INFERENCE_SECONDS": "300"})
+        self.assertEqual(option(service, "-e"), "LAYA_REQUEST_TIMEOUT_SECONDS=300")
+        self.assertEqual(option(self.checker, "-e"), "LAYA_SMOKE_INFERENCE_SECONDS=300")
+
+    def test_a_deadline_that_is_not_a_positive_whole_number_is_refused(self):
+        for value in ("0", "-5", "30s", "007x", "1 2", "100000", "99999999999999999999"):
+            with self.subTest(value=value), tempfile.TemporaryDirectory() as tmp:
+                log = os.path.join(tmp, "docker-calls")
+                stub = os.path.join(tmp, "docker")
+                with open(stub, "w") as f:
+                    f.write('#!/bin/sh\necho "$*" >> "$DOCKER_STUB_LOG"\n')
+                os.chmod(stub, 0o755)
+                env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log,
+                       "SMOKE_INFERENCE_SECONDS": value}
+                run = subprocess.run(["sh", str(ROOT / "ci" / "smoke-laya.sh"), "laya:local"],
+                                     capture_output=True, text=True, env=env)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertIn("SMOKE_INFERENCE_SECONDS must be", run.stderr)
+                self.assertFalse(os.path.exists(log), "no container may start")
 
 
 class WorkflowTests(unittest.TestCase):
@@ -549,10 +582,12 @@ class WorkflowTests(unittest.TestCase):
         script = SCRIPT.read_text()
         archive = script[script.index("tar "):script.index("docker run -i")]
         self.assertRegex(archive, r"\s\.github/workflows\s", "the whole directory, not one file")
-        # tests/test_image_platforms.py, tests/test_trusted.py and the emulation tests read these.
+        # tests/test_image_platforms.py, tests/test_trusted.py, tests/test_suite_audit.py and the emulation
+        # tests read these.
         for path in ("Dockerfile", "laya-service/Dockerfile", "ci/install-emulation.sh", "ci/smoke-laya.sh",
                      "compose.yaml", "compose.shepherd.yaml", "ci/trusted.py", ".gitignore", ".dockerignore",
-                     ".env.example", "AGENTS.md", "README.md", "compose.trusted.yaml", "ci/smoke-code-intel.sh"):
+                     ".env.example", "AGENTS.md", "CONTRIBUTING.md", "README.md", "compose.trusted.yaml",
+                     "ci/smoke-code-intel.sh", "ci/suite-audit.py"):
             self.assertRegex(archive, r"\s%s\s" % re.escape(path))
 
 
@@ -568,6 +603,15 @@ class CheckOnlyTests(unittest.TestCase):
         runs = [c for c in calls if c.startswith("run ")]
         self.assertTrue(runs and all("--network none" in c for c in runs))
         self.assertTrue(any("unittest discover" in c for c in runs))
+
+    def test_the_suite_in_the_image_is_not_verbose(self):
+        # One line per test filled the publish log; a failure still prints in full without -v.
+        calls = []
+        publish("pull_request", "7/merge", calls, cwd=str(ROOT),
+                env_extra={"CHECK_ONLY": "1", "RUN_SUITE": "1", "PLATFORMS": "linux/amd64"})
+        [run] = [c for c in calls if c.startswith("run ")]
+        self.assertIn("python -m unittest discover -s /tmp/reviewer-tests/tests", run)
+        self.assertNotRegex(run, r"unittest discover[^']* -v\b")
 
     def test_a_check_may_build_arm64_alone_but_a_publish_may_not(self):
         calls = []

@@ -1,0 +1,1085 @@
+{
+  "updated": "2026-12-01 15:04 CST",
+  "target_prs": 219,
+  "judge": "Codex GPT-6.2 Sol (ChatGPT subscription, low effort)",
+  "scorer": "e50bc529bfc081d84fac0bfc13dcdb41a0a5fd44ac9c7a3cf25c34eb0b5d51a5",
+  "receipt_configurations": {
+    "general": {
+      "gpt-6.2-sol / xhigh": 120
+    },
+    "contracts": {
+      "gpt-6.2-sol / xhigh": 120
+    },
+    "verified": {
+      "gpt-6.2-sol / xhigh": 120
+    }
+  },
+  "progress": {
+    "regular": {
+      "completed": 219,
+      "scored": 219
+    },
+    "max": {
+      "completed": 219,
+      "scored": 219
+    },
+    "general": {
+      "completed": 120,
+      "scored": 120
+    },
+    "contracts": {
+      "completed": 120,
+      "scored": 120
+    },
+    "union": {
+      "completed": 120,
+      "scored": 120
+    },
+    "verified": {
+      "completed": 120,
+      "scored": 120
+    }
+  },
+  "cohorts": {
+    "standalone": {
+      "prs": 120,
+      "keys": [
+        "AA-Factory_aafactory-prototype_17-a1978cb7",
+        "AY2526S2-CS2103T-W14-3_tp_152-e0a9ce03",
+        "AgentParadise_agent-paradise-standards-system_61-fbdecd6b",
+        "Alan-Jowett_sonde_148-c58a06a5",
+        "AntManThePro_TwistedsCommandCenter_13-78f6157e",
+        "Asjas_course-platform_946-ef3adc91",
+        "CLJunge_REFW.Umbra_88-600fa7cb",
+        "CommunityToolkit_Maui_3181-1e8d2e2f",
+        "ComposioHQ_agent-orchestrator_1277-76652c7c",
+        "DisciplinedSoftware_Codebase-Conversion_1-4b46d68c",
+        "EdV4H_usketch_534-719aa834",
+        "EtienneLescot_n8n-as-code_295-c85d30b5",
+        "FreeRTOS_FreeRTOS-Kernel_1379-c926adcf",
+        "Gibbs-Morris_mississippi_471-fdc4ff8d",
+        "Hermione-Granger-1176_artifacts_24-5d880a71",
+        "Imageomics_catalog_75-a8a7cdc7",
+        "JacobPEvans_ansible-splunk_120-252ddc57",
+        "LegionIO_legion-interlink_16-c3dafce0",
+        "LittleAndi_FileHorizon_19-958f48b3",
+        "Martian-Engineering_lossless-claw_307-9b9a04b6",
+        "Marvell-Consulting_statswales-frontend_626-30ba27a5",
+        "MatthewPeterKelly_fractal-renderer_163-0d3f5f18",
+        "Mirkiux_featkit_17-de0187b0",
+        "NCATSTranslator_translator-ingests_336-efb31e9c",
+        "NKUST-ITC_NKUST-AP-Flutter_349-9586cd0a",
+        "NestDevLab_nestjs-yalc_123-3ce6ba57",
+        "NightHawkATL_ntp-dashboard_84-2f4b8699",
+        "NightHawkATL_ntp-dashboard_96-23782271",
+        "Nixbug_entebus-android-operator_67-21b50bbb",
+        "Nixbug_entebus-web-executive_120-630b29d5",
+        "OpenDevicePartnership_embedded-services_793-f63a0246",
+        "PaulStSmith_PostmanOpenAPIConverter_7-41a95f20",
+        "PaulStSmith_figlet-comment-generator_32-1d0b6642",
+        "PierreJanineh_TechDebtMCP_135-16a54f0f",
+        "Pushedskydiver_chief-clancy_216-6baec2ab",
+        "ROCm_TransferBench_256-1cfd8bd9",
+        "RobertAgterhuis_myAgentic-IT-Project-team-V2_331-980b84fa",
+        "Serapieum-of-alex_statista_130-31bd61f4",
+        "SiaFoundation_indexd_939-933dc46d",
+        "SpanPanel_span_207-212c534d",
+        "T-K-233_Actuator-Control_7-87a346b7",
+        "TrossenRobotics_trumi_7-65b522c8",
+        "Tzeusy_butlers_1021-403e15fe",
+        "Tzeusy_butlers_990-d66a3fe8",
+        "Tzeusy_butlers_997-6890b2bc",
+        "UniverseCitiz3n_msgraph-kb-mcp_2-3e0bfe72",
+        "VeyronSakai_UniCortex_162-e74a1d69",
+        "Waferguard_waferguard-ml_17-62d4f66f",
+        "WhatIfWeDigDeeper_application-tracker_261-c1bdc879",
+        "YasserShkeir_django-smart-ratelimit_25-d7c5c7c2",
+        "ZhuoZhuoCrayon_throttled-py_135-94c7df60",
+        "agent-sh_agentsys_298-a5224fae",
+        "alexbol99_flatten-js_244-2f55807e",
+        "allan-mobley-jr_gimmes_468-e1477f8b",
+        "andresharpe_dotbot_131-cf5016a1",
+        "anokye-labs_kbexplorer_38-cf24fe27",
+        "ardevd_jadx-collaboration_3-853179dc",
+        "arolariu_arolariu.ro_615-ef4814f4",
+        "auspatious_ldn-lulc_44-bc5877c7",
+        "basecamp_basecamp-cli_415-f78f6fb8",
+        "basecamp_omarchy_5203-617eca58",
+        "biralavor_42_transcendence_115-928703e9",
+        "bitmovin_bitmovin-player-ui_848-9d3d63c3",
+        "blamechris_chroxy_2266-7febfc48",
+        "bndF1_wavely_133-70f0d898",
+        "bndF1_wavely_198-38986612",
+        "brendanjerwin_simple_wiki_766-dc1bd9ae",
+        "brianc_node-postgres_3650-b922f0dd",
+        "burglekitt_worktree_17-276940da",
+        "caasi_town-zero_6-f6ef91ce",
+        "calkit_calkit_757-872db6c9",
+        "capawesome-team_cli_126-2d997db6",
+        "capawesome-team_cli_127-5c1cc1c9",
+        "cardstack_boxel_4369-e9a6ef34",
+        "cds-snc_notification-terraform_2458-f3a830d5",
+        "chrisdevchroma_gsd-ng_16-3a6681c0",
+        "cjolivier01_hm-cupano_14-03aa0246",
+        "cli_cli_13175-75909ed2",
+        "cmik_apilix_12-0c34439a",
+        "concord-consortium_collaborative-learning_2816-16329ddc",
+        "confluentinc_mcp-confluent_143-abcb5d9f",
+        "cybershoe_PingBar_4-e40744b3",
+        "davidortinau_SentenceStudio_68-ac86e5c3",
+        "davidortinau_SentenceStudio_72-8941b5da",
+        "demaconsulting_BuildMark_137-74a4b88d",
+        "demaconsulting_TemplateDotNetLibrary_84-917f008d",
+        "dotnet_android_11084-ac02d09a",
+        "dotnet_efcore_38115-009f4190",
+        "dotnet_sdk_53693-e993b64d",
+        "dotnet_sdk_53906-a2a01660",
+        "dougborg_katana-openapi-client_309-dfc5d17b",
+        "edercnj_ia-dev-environment_134-986305ff",
+        "edercnj_ia-dev-environment_198-76a99258",
+        "edercnj_ia-dev-environment_202-7e51d062",
+        "evdboom_Bindery_63-3dd03d66",
+        "everruns_bashkit_1314-9afc1db1",
+        "fentas_b_136-6423e610",
+        "fernando-msa_bacula-log-archiver_1-bc9e7308",
+        "fivetran_fivetran-csdk-connectors_6-7449da11",
+        "franklesniak_PSStyleGuide_47-3dfce1e3",
+        "fredericboyer_dev-team_797-3bc9ea25",
+        "gagneurlab_PROTRIDER_10-b462b109",
+        "github_copilot-sdk_1049-4f18d31b",
+        "github_gh-aw_26515-b028adc4",
+        "godaddy_antares_142-12f376d0",
+        "godotengine_godot-angle-static_18-71c01496",
+        "gtronset_tablo-legacy-m3u_30-051c9cf3",
+        "hackforla_devops-security_154-dabde0cb",
+        "handlebars-lang_handlebars.js_2132-dcaafb42",
+        "haoling_diary-notebook-blog-transformer_24-876934a6",
+        "heyitsaamir_teamscli_31-ec0e9d9a",
+        "hoangsonww_Claude-Code-Agent-Monitor_58-cd6b385a",
+        "hughdidit_DAISy-Agency_274-1c88a238",
+        "hughdidit_DAISy-Agency_294-690f26b6",
+        "hughdidit_DAISy-Agency_309-ac6e2196",
+        "iTwin_presentation_1288-31c0f13a",
+        "indice-co_Indice.Cryptography_18-5c0b52a3",
+        "jannekbuengener_Claire_de_Binare_1550-67c39c63",
+        "jeduden_mdsmith_112-ac0127ef",
+        "jeduden_mdsmith_125-06f9d050"
+      ],
+      "scored_prs_waiting_for_receipts": [],
+      "tiers": {
+        "general": {
+          "findings": 1032,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 52,
+              "matched": 47,
+              "matchedTP": 45,
+              "micro": {
+                "precision": 0.9574468085106383,
+                "recall": 0.49056603773584906,
+                "f1": 0.6487385639035209
+              },
+              "macro": {
+                "precision": 0.9777777777777777,
+                "recall": 0.6084684684684685,
+                "f1": 0.7501318894904901
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 441,
+              "matched": 436,
+              "matchedTP": 385,
+              "micro": {
+                "precision": 0.8830275229357798,
+                "recall": 0.3041379310344828,
+                "f1": 0.4524426868622806
+              },
+              "macro": {
+                "precision": 0.8583550451606007,
+                "recall": 0.30088880735613865,
+                "f1": 0.445582567060054
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 132658954,
+            "cached_input_tokens": 120994048,
+            "output_tokens": 1207737,
+            "total_tokens": 133866691,
+            "model_calls": 120,
+            "tool_calls": 21672,
+            "elapsed_seconds": 31173.55,
+            "per_pr_total_tokens": 1115555.7583333333,
+            "median_sequential_seconds": 250.1495,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        },
+        "contracts": {
+          "findings": 1147,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 54,
+              "matched": 47,
+              "matchedTP": 46,
+              "micro": {
+                "precision": 0.9787234042553191,
+                "recall": 0.5094339622641509,
+                "f1": 0.6700836255732399
+              },
+              "macro": {
+                "precision": 0.9827586206896551,
+                "recall": 0.604954954954955,
+                "f1": 0.7489067376268136
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 455,
+              "matched": 459,
+              "matchedTP": 392,
+              "micro": {
+                "precision": 0.8540305010893247,
+                "recall": 0.3137931034482759,
+                "f1": 0.45895438375287073
+              },
+              "macro": {
+                "precision": 0.8068453768453768,
+                "recall": 0.3126350071550713,
+                "f1": 0.4506521306995757
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 150346604,
+            "cached_input_tokens": 138587776,
+            "output_tokens": 1311784,
+            "total_tokens": 151658388,
+            "model_calls": 120,
+            "tool_calls": 23277,
+            "elapsed_seconds": 34169.833,
+            "per_pr_total_tokens": 1263819.9,
+            "median_sequential_seconds": 267.946,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        }
+      }
+    },
+    "frontier": {
+      "prs": 120,
+      "keys": [
+        "AA-Factory_aafactory-prototype_17-a1978cb7",
+        "AY2526S2-CS2103T-W14-3_tp_152-e0a9ce03",
+        "AgentParadise_agent-paradise-standards-system_61-fbdecd6b",
+        "Alan-Jowett_sonde_148-c58a06a5",
+        "AntManThePro_TwistedsCommandCenter_13-78f6157e",
+        "Asjas_course-platform_946-ef3adc91",
+        "CLJunge_REFW.Umbra_88-600fa7cb",
+        "CommunityToolkit_Maui_3181-1e8d2e2f",
+        "ComposioHQ_agent-orchestrator_1277-76652c7c",
+        "DisciplinedSoftware_Codebase-Conversion_1-4b46d68c",
+        "EdV4H_usketch_534-719aa834",
+        "EtienneLescot_n8n-as-code_295-c85d30b5",
+        "FreeRTOS_FreeRTOS-Kernel_1379-c926adcf",
+        "Gibbs-Morris_mississippi_471-fdc4ff8d",
+        "Hermione-Granger-1176_artifacts_24-5d880a71",
+        "Imageomics_catalog_75-a8a7cdc7",
+        "JacobPEvans_ansible-splunk_120-252ddc57",
+        "LegionIO_legion-interlink_16-c3dafce0",
+        "LittleAndi_FileHorizon_19-958f48b3",
+        "Martian-Engineering_lossless-claw_307-9b9a04b6",
+        "Marvell-Consulting_statswales-frontend_626-30ba27a5",
+        "MatthewPeterKelly_fractal-renderer_163-0d3f5f18",
+        "Mirkiux_featkit_17-de0187b0",
+        "NCATSTranslator_translator-ingests_336-efb31e9c",
+        "NKUST-ITC_NKUST-AP-Flutter_349-9586cd0a",
+        "NestDevLab_nestjs-yalc_123-3ce6ba57",
+        "NightHawkATL_ntp-dashboard_84-2f4b8699",
+        "NightHawkATL_ntp-dashboard_96-23782271",
+        "Nixbug_entebus-android-operator_67-21b50bbb",
+        "Nixbug_entebus-web-executive_120-630b29d5",
+        "OpenDevicePartnership_embedded-services_793-f63a0246",
+        "PaulStSmith_PostmanOpenAPIConverter_7-41a95f20",
+        "PaulStSmith_figlet-comment-generator_32-1d0b6642",
+        "PierreJanineh_TechDebtMCP_135-16a54f0f",
+        "Pushedskydiver_chief-clancy_216-6baec2ab",
+        "ROCm_TransferBench_256-1cfd8bd9",
+        "RobertAgterhuis_myAgentic-IT-Project-team-V2_331-980b84fa",
+        "Serapieum-of-alex_statista_130-31bd61f4",
+        "SiaFoundation_indexd_939-933dc46d",
+        "SpanPanel_span_207-212c534d",
+        "T-K-233_Actuator-Control_7-87a346b7",
+        "TrossenRobotics_trumi_7-65b522c8",
+        "Tzeusy_butlers_1021-403e15fe",
+        "Tzeusy_butlers_990-d66a3fe8",
+        "Tzeusy_butlers_997-6890b2bc",
+        "UniverseCitiz3n_msgraph-kb-mcp_2-3e0bfe72",
+        "VeyronSakai_UniCortex_162-e74a1d69",
+        "Waferguard_waferguard-ml_17-62d4f66f",
+        "WhatIfWeDigDeeper_application-tracker_261-c1bdc879",
+        "YasserShkeir_django-smart-ratelimit_25-d7c5c7c2",
+        "ZhuoZhuoCrayon_throttled-py_135-94c7df60",
+        "agent-sh_agentsys_298-a5224fae",
+        "alexbol99_flatten-js_244-2f55807e",
+        "allan-mobley-jr_gimmes_468-e1477f8b",
+        "andresharpe_dotbot_131-cf5016a1",
+        "anokye-labs_kbexplorer_38-cf24fe27",
+        "ardevd_jadx-collaboration_3-853179dc",
+        "arolariu_arolariu.ro_615-ef4814f4",
+        "auspatious_ldn-lulc_44-bc5877c7",
+        "basecamp_basecamp-cli_415-f78f6fb8",
+        "basecamp_omarchy_5203-617eca58",
+        "biralavor_42_transcendence_115-928703e9",
+        "bitmovin_bitmovin-player-ui_848-9d3d63c3",
+        "blamechris_chroxy_2266-7febfc48",
+        "bndF1_wavely_133-70f0d898",
+        "bndF1_wavely_198-38986612",
+        "brendanjerwin_simple_wiki_766-dc1bd9ae",
+        "brianc_node-postgres_3650-b922f0dd",
+        "burglekitt_worktree_17-276940da",
+        "caasi_town-zero_6-f6ef91ce",
+        "calkit_calkit_757-872db6c9",
+        "capawesome-team_cli_126-2d997db6",
+        "capawesome-team_cli_127-5c1cc1c9",
+        "cardstack_boxel_4369-e9a6ef34",
+        "cds-snc_notification-terraform_2458-f3a830d5",
+        "chrisdevchroma_gsd-ng_16-3a6681c0",
+        "cjolivier01_hm-cupano_14-03aa0246",
+        "cli_cli_13175-75909ed2",
+        "cmik_apilix_12-0c34439a",
+        "concord-consortium_collaborative-learning_2816-16329ddc",
+        "confluentinc_mcp-confluent_143-abcb5d9f",
+        "cybershoe_PingBar_4-e40744b3",
+        "davidortinau_SentenceStudio_68-ac86e5c3",
+        "davidortinau_SentenceStudio_72-8941b5da",
+        "demaconsulting_BuildMark_137-74a4b88d",
+        "demaconsulting_TemplateDotNetLibrary_84-917f008d",
+        "dotnet_android_11084-ac02d09a",
+        "dotnet_efcore_38115-009f4190",
+        "dotnet_sdk_53693-e993b64d",
+        "dotnet_sdk_53906-a2a01660",
+        "dougborg_katana-openapi-client_309-dfc5d17b",
+        "edercnj_ia-dev-environment_134-986305ff",
+        "edercnj_ia-dev-environment_198-76a99258",
+        "edercnj_ia-dev-environment_202-7e51d062",
+        "evdboom_Bindery_63-3dd03d66",
+        "everruns_bashkit_1314-9afc1db1",
+        "fentas_b_136-6423e610",
+        "fernando-msa_bacula-log-archiver_1-bc9e7308",
+        "fivetran_fivetran-csdk-connectors_6-7449da11",
+        "franklesniak_PSStyleGuide_47-3dfce1e3",
+        "fredericboyer_dev-team_797-3bc9ea25",
+        "gagneurlab_PROTRIDER_10-b462b109",
+        "github_copilot-sdk_1049-4f18d31b",
+        "github_gh-aw_26515-b028adc4",
+        "godaddy_antares_142-12f376d0",
+        "godotengine_godot-angle-static_18-71c01496",
+        "gtronset_tablo-legacy-m3u_30-051c9cf3",
+        "hackforla_devops-security_154-dabde0cb",
+        "handlebars-lang_handlebars.js_2132-dcaafb42",
+        "haoling_diary-notebook-blog-transformer_24-876934a6",
+        "heyitsaamir_teamscli_31-ec0e9d9a",
+        "hoangsonww_Claude-Code-Agent-Monitor_58-cd6b385a",
+        "hughdidit_DAISy-Agency_274-1c88a238",
+        "hughdidit_DAISy-Agency_294-690f26b6",
+        "hughdidit_DAISy-Agency_309-ac6e2196",
+        "iTwin_presentation_1288-31c0f13a",
+        "indice-co_Indice.Cryptography_18-5c0b52a3",
+        "jannekbuengener_Claire_de_Binare_1550-67c39c63",
+        "jeduden_mdsmith_112-ac0127ef",
+        "jeduden_mdsmith_125-06f9d050"
+      ],
+      "scored_prs_waiting_for_receipts": [],
+      "tiers": {
+        "general": {
+          "findings": 1032,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 52,
+              "matched": 47,
+              "matchedTP": 45,
+              "micro": {
+                "precision": 0.9574468085106383,
+                "recall": 0.49056603773584906,
+                "f1": 0.6487385639035209
+              },
+              "macro": {
+                "precision": 0.9777777777777777,
+                "recall": 0.6084684684684685,
+                "f1": 0.7501318894904901
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 441,
+              "matched": 436,
+              "matchedTP": 385,
+              "micro": {
+                "precision": 0.8830275229357798,
+                "recall": 0.3041379310344828,
+                "f1": 0.4524426868622806
+              },
+              "macro": {
+                "precision": 0.8583550451606007,
+                "recall": 0.30088880735613865,
+                "f1": 0.445582567060054
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 132658954,
+            "cached_input_tokens": 120994048,
+            "output_tokens": 1207737,
+            "total_tokens": 133866691,
+            "model_calls": 120,
+            "tool_calls": 21672,
+            "elapsed_seconds": 31173.55,
+            "per_pr_total_tokens": 1115555.7583333333,
+            "median_sequential_seconds": 250.1495,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        },
+        "contracts": {
+          "findings": 1147,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 54,
+              "matched": 47,
+              "matchedTP": 46,
+              "micro": {
+                "precision": 0.9787234042553191,
+                "recall": 0.5094339622641509,
+                "f1": 0.6700836255732399
+              },
+              "macro": {
+                "precision": 0.9827586206896551,
+                "recall": 0.604954954954955,
+                "f1": 0.7489067376268136
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 455,
+              "matched": 459,
+              "matchedTP": 392,
+              "micro": {
+                "precision": 0.8540305010893247,
+                "recall": 0.3137931034482759,
+                "f1": 0.45895438375287073
+              },
+              "macro": {
+                "precision": 0.8068453768453768,
+                "recall": 0.3126350071550713,
+                "f1": 0.4506521306995757
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 150346604,
+            "cached_input_tokens": 138587776,
+            "output_tokens": 1311784,
+            "total_tokens": 151658388,
+            "model_calls": 120,
+            "tool_calls": 23277,
+            "elapsed_seconds": 34169.833,
+            "per_pr_total_tokens": 1263819.9,
+            "median_sequential_seconds": 267.946,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        },
+        "union": {
+          "findings": 2179,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 57,
+              "matched": 58,
+              "matchedTP": 55,
+              "micro": {
+                "precision": 0.9482758620689655,
+                "recall": 0.5377358490566038,
+                "f1": 0.6862959719789843
+              },
+              "macro": {
+                "precision": 0.975,
+                "recall": 0.6263063063063063,
+                "f1": 0.7626881206222398
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 515,
+              "matched": 570,
+              "matchedTP": 496,
+              "micro": {
+                "precision": 0.8701754385964913,
+                "recall": 0.35517241379310344,
+                "f1": 0.5044482843742286
+              },
+              "macro": {
+                "precision": 0.8383243376401944,
+                "recall": 0.3460614908721858,
+                "f1": 0.48989402462302567
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 283005558,
+            "cached_input_tokens": 259581824,
+            "output_tokens": 2519521,
+            "total_tokens": 285525079,
+            "model_calls": 240,
+            "tool_calls": 44949,
+            "elapsed_seconds": 65343.383,
+            "per_pr_total_tokens": 2379375.658333333,
+            "median_sequential_seconds": 513.1465000000001,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        },
+        "verified": {
+          "findings": 1249,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 55,
+              "matched": 49,
+              "matchedTP": 47,
+              "micro": {
+                "precision": 0.9591836734693877,
+                "recall": 0.5188679245283019,
+                "f1": 0.6734401458903218
+              },
+              "macro": {
+                "precision": 0.9761904761904762,
+                "recall": 0.5857657657657658,
+                "f1": 0.7321830746075167
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 486,
+              "matched": 488,
+              "matchedTP": 426,
+              "micro": {
+                "precision": 0.8729508196721312,
+                "recall": 0.3351724137931035,
+                "f1": 0.48436951669731465
+              },
+              "macro": {
+                "precision": 0.8379366978051188,
+                "recall": 0.3260765817453159,
+                "f1": 0.46946463401994587
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 358634496,
+            "cached_input_tokens": 326034816,
+            "output_tokens": 3423201,
+            "total_tokens": 362057697,
+            "model_calls": 360,
+            "tool_calls": 59961,
+            "elapsed_seconds": 88268.712,
+            "per_pr_total_tokens": 3017147.475,
+            "median_sequential_seconds": 698.607,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [
+              "union"
+            ],
+            "all": [
+              "union"
+            ]
+          }
+        }
+      }
+    },
+    "six_way": {
+      "prs": 120,
+      "keys": [
+        "AA-Factory_aafactory-prototype_17-a1978cb7",
+        "AY2526S2-CS2103T-W14-3_tp_152-e0a9ce03",
+        "AgentParadise_agent-paradise-standards-system_61-fbdecd6b",
+        "Alan-Jowett_sonde_148-c58a06a5",
+        "AntManThePro_TwistedsCommandCenter_13-78f6157e",
+        "Asjas_course-platform_946-ef3adc91",
+        "CLJunge_REFW.Umbra_88-600fa7cb",
+        "CommunityToolkit_Maui_3181-1e8d2e2f",
+        "ComposioHQ_agent-orchestrator_1277-76652c7c",
+        "DisciplinedSoftware_Codebase-Conversion_1-4b46d68c",
+        "EdV4H_usketch_534-719aa834",
+        "EtienneLescot_n8n-as-code_295-c85d30b5",
+        "FreeRTOS_FreeRTOS-Kernel_1379-c926adcf",
+        "Gibbs-Morris_mississippi_471-fdc4ff8d",
+        "Hermione-Granger-1176_artifacts_24-5d880a71",
+        "Imageomics_catalog_75-a8a7cdc7",
+        "JacobPEvans_ansible-splunk_120-252ddc57",
+        "LegionIO_legion-interlink_16-c3dafce0",
+        "LittleAndi_FileHorizon_19-958f48b3",
+        "Martian-Engineering_lossless-claw_307-9b9a04b6",
+        "Marvell-Consulting_statswales-frontend_626-30ba27a5",
+        "MatthewPeterKelly_fractal-renderer_163-0d3f5f18",
+        "Mirkiux_featkit_17-de0187b0",
+        "NCATSTranslator_translator-ingests_336-efb31e9c",
+        "NKUST-ITC_NKUST-AP-Flutter_349-9586cd0a",
+        "NestDevLab_nestjs-yalc_123-3ce6ba57",
+        "NightHawkATL_ntp-dashboard_84-2f4b8699",
+        "NightHawkATL_ntp-dashboard_96-23782271",
+        "Nixbug_entebus-android-operator_67-21b50bbb",
+        "Nixbug_entebus-web-executive_120-630b29d5",
+        "OpenDevicePartnership_embedded-services_793-f63a0246",
+        "PaulStSmith_PostmanOpenAPIConverter_7-41a95f20",
+        "PaulStSmith_figlet-comment-generator_32-1d0b6642",
+        "PierreJanineh_TechDebtMCP_135-16a54f0f",
+        "Pushedskydiver_chief-clancy_216-6baec2ab",
+        "ROCm_TransferBench_256-1cfd8bd9",
+        "RobertAgterhuis_myAgentic-IT-Project-team-V2_331-980b84fa",
+        "Serapieum-of-alex_statista_130-31bd61f4",
+        "SiaFoundation_indexd_939-933dc46d",
+        "SpanPanel_span_207-212c534d",
+        "T-K-233_Actuator-Control_7-87a346b7",
+        "TrossenRobotics_trumi_7-65b522c8",
+        "Tzeusy_butlers_1021-403e15fe",
+        "Tzeusy_butlers_990-d66a3fe8",
+        "Tzeusy_butlers_997-6890b2bc",
+        "UniverseCitiz3n_msgraph-kb-mcp_2-3e0bfe72",
+        "VeyronSakai_UniCortex_162-e74a1d69",
+        "Waferguard_waferguard-ml_17-62d4f66f",
+        "WhatIfWeDigDeeper_application-tracker_261-c1bdc879",
+        "YasserShkeir_django-smart-ratelimit_25-d7c5c7c2",
+        "ZhuoZhuoCrayon_throttled-py_135-94c7df60",
+        "agent-sh_agentsys_298-a5224fae",
+        "alexbol99_flatten-js_244-2f55807e",
+        "allan-mobley-jr_gimmes_468-e1477f8b",
+        "andresharpe_dotbot_131-cf5016a1",
+        "anokye-labs_kbexplorer_38-cf24fe27",
+        "ardevd_jadx-collaboration_3-853179dc",
+        "arolariu_arolariu.ro_615-ef4814f4",
+        "auspatious_ldn-lulc_44-bc5877c7",
+        "basecamp_basecamp-cli_415-f78f6fb8",
+        "basecamp_omarchy_5203-617eca58",
+        "biralavor_42_transcendence_115-928703e9",
+        "bitmovin_bitmovin-player-ui_848-9d3d63c3",
+        "blamechris_chroxy_2266-7febfc48",
+        "bndF1_wavely_133-70f0d898",
+        "bndF1_wavely_198-38986612",
+        "brendanjerwin_simple_wiki_766-dc1bd9ae",
+        "brianc_node-postgres_3650-b922f0dd",
+        "burglekitt_worktree_17-276940da",
+        "caasi_town-zero_6-f6ef91ce",
+        "calkit_calkit_757-872db6c9",
+        "capawesome-team_cli_126-2d997db6",
+        "capawesome-team_cli_127-5c1cc1c9",
+        "cardstack_boxel_4369-e9a6ef34",
+        "cds-snc_notification-terraform_2458-f3a830d5",
+        "chrisdevchroma_gsd-ng_16-3a6681c0",
+        "cjolivier01_hm-cupano_14-03aa0246",
+        "cli_cli_13175-75909ed2",
+        "cmik_apilix_12-0c34439a",
+        "concord-consortium_collaborative-learning_2816-16329ddc",
+        "confluentinc_mcp-confluent_143-abcb5d9f",
+        "cybershoe_PingBar_4-e40744b3",
+        "davidortinau_SentenceStudio_68-ac86e5c3",
+        "davidortinau_SentenceStudio_72-8941b5da",
+        "demaconsulting_BuildMark_137-74a4b88d",
+        "demaconsulting_TemplateDotNetLibrary_84-917f008d",
+        "dotnet_android_11084-ac02d09a",
+        "dotnet_efcore_38115-009f4190",
+        "dotnet_sdk_53693-e993b64d",
+        "dotnet_sdk_53906-a2a01660",
+        "dougborg_katana-openapi-client_309-dfc5d17b",
+        "edercnj_ia-dev-environment_134-986305ff",
+        "edercnj_ia-dev-environment_198-76a99258",
+        "edercnj_ia-dev-environment_202-7e51d062",
+        "evdboom_Bindery_63-3dd03d66",
+        "everruns_bashkit_1314-9afc1db1",
+        "fentas_b_136-6423e610",
+        "fernando-msa_bacula-log-archiver_1-bc9e7308",
+        "fivetran_fivetran-csdk-connectors_6-7449da11",
+        "franklesniak_PSStyleGuide_47-3dfce1e3",
+        "fredericboyer_dev-team_797-3bc9ea25",
+        "gagneurlab_PROTRIDER_10-b462b109",
+        "github_copilot-sdk_1049-4f18d31b",
+        "github_gh-aw_26515-b028adc4",
+        "godaddy_antares_142-12f376d0",
+        "godotengine_godot-angle-static_18-71c01496",
+        "gtronset_tablo-legacy-m3u_30-051c9cf3",
+        "hackforla_devops-security_154-dabde0cb",
+        "handlebars-lang_handlebars.js_2132-dcaafb42",
+        "haoling_diary-notebook-blog-transformer_24-876934a6",
+        "heyitsaamir_teamscli_31-ec0e9d9a",
+        "hoangsonww_Claude-Code-Agent-Monitor_58-cd6b385a",
+        "hughdidit_DAISy-Agency_274-1c88a238",
+        "hughdidit_DAISy-Agency_294-690f26b6",
+        "hughdidit_DAISy-Agency_309-ac6e2196",
+        "iTwin_presentation_1288-31c0f13a",
+        "indice-co_Indice.Cryptography_18-5c0b52a3",
+        "jannekbuengener_Claire_de_Binare_1550-67c39c63",
+        "jeduden_mdsmith_112-ac0127ef",
+        "jeduden_mdsmith_125-06f9d050"
+      ],
+      "scored_prs_waiting_for_receipts": [],
+      "tiers": {
+        "regular": {
+          "findings": 217,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 10,
+              "matched": 8,
+              "matchedTP": 8,
+              "micro": {
+                "precision": 1.0,
+                "recall": 0.09433962264150944,
+                "f1": 0.1724137931034483
+              },
+              "macro": {
+                "precision": 1.0,
+                "recall": 0.1463963963963964,
+                "f1": 0.2554027504911592
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 92,
+              "matched": 104,
+              "matchedTP": 79,
+              "micro": {
+                "precision": 0.7596153846153846,
+                "recall": 0.06344827586206897,
+                "f1": 0.11711435891651494
+              },
+              "macro": {
+                "precision": 0.7323232323232324,
+                "recall": 0.09067889192908925,
+                "f1": 0.16137566911222312
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": null,
+            "cached_input_tokens": null,
+            "output_tokens": null,
+            "total_tokens": null,
+            "model_calls": 119,
+            "tool_calls": null,
+            "elapsed_seconds": 3015.87,
+            "per_pr_total_tokens": null,
+            "median_sequential_seconds": 20.305,
+            "metered_prs": 119,
+            "missing_usage_prs": 1
+          },
+          "dominated_by": {
+            "high": null,
+            "all": null
+          }
+        },
+        "max": {
+          "findings": 540,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 23,
+              "matched": 21,
+              "matchedTP": 20,
+              "micro": {
+                "precision": 0.9523809523809523,
+                "recall": 0.2169811320754717,
+                "f1": 0.35343834037648864
+              },
+              "macro": {
+                "precision": 0.96875,
+                "recall": 0.2799099099099099,
+                "f1": 0.43432598912347475
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 218,
+              "matched": 241,
+              "matchedTP": 196,
+              "micro": {
+                "precision": 0.8132780082987552,
+                "recall": 0.1503448275862069,
+                "f1": 0.25377593262417664
+              },
+              "macro": {
+                "precision": 0.7831683168316832,
+                "recall": 0.1762599475929372,
+                "f1": 0.2877572229206446
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 10678238,
+            "cached_input_tokens": 4526080,
+            "output_tokens": 292669,
+            "total_tokens": 10970907,
+            "model_calls": 352,
+            "tool_calls": null,
+            "elapsed_seconds": 8788.19,
+            "per_pr_total_tokens": 91424.225,
+            "median_sequential_seconds": 76.16499999999999,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        },
+        "general": {
+          "findings": 1032,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 52,
+              "matched": 47,
+              "matchedTP": 45,
+              "micro": {
+                "precision": 0.9574468085106383,
+                "recall": 0.49056603773584906,
+                "f1": 0.6487385639035209
+              },
+              "macro": {
+                "precision": 0.9777777777777777,
+                "recall": 0.6084684684684685,
+                "f1": 0.7501318894904901
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 441,
+              "matched": 436,
+              "matchedTP": 385,
+              "micro": {
+                "precision": 0.8830275229357798,
+                "recall": 0.3041379310344828,
+                "f1": 0.4524426868622806
+              },
+              "macro": {
+                "precision": 0.8583550451606007,
+                "recall": 0.30088880735613865,
+                "f1": 0.445582567060054
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 132658954,
+            "cached_input_tokens": 120994048,
+            "output_tokens": 1207737,
+            "total_tokens": 133866691,
+            "model_calls": 120,
+            "tool_calls": 21672,
+            "elapsed_seconds": 31173.55,
+            "per_pr_total_tokens": 1115555.7583333333,
+            "median_sequential_seconds": 250.1495,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        },
+        "contracts": {
+          "findings": 1147,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 54,
+              "matched": 47,
+              "matchedTP": 46,
+              "micro": {
+                "precision": 0.9787234042553191,
+                "recall": 0.5094339622641509,
+                "f1": 0.6700836255732399
+              },
+              "macro": {
+                "precision": 0.9827586206896551,
+                "recall": 0.604954954954955,
+                "f1": 0.7489067376268136
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 455,
+              "matched": 459,
+              "matchedTP": 392,
+              "micro": {
+                "precision": 0.8540305010893247,
+                "recall": 0.3137931034482759,
+                "f1": 0.45895438375287073
+              },
+              "macro": {
+                "precision": 0.8068453768453768,
+                "recall": 0.3126350071550713,
+                "f1": 0.4506521306995757
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 150346604,
+            "cached_input_tokens": 138587776,
+            "output_tokens": 1311784,
+            "total_tokens": 151658388,
+            "model_calls": 120,
+            "tool_calls": 23277,
+            "elapsed_seconds": 34169.833,
+            "per_pr_total_tokens": 1263819.9,
+            "median_sequential_seconds": 267.946,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        },
+        "union": {
+          "findings": 2179,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 57,
+              "matched": 58,
+              "matchedTP": 55,
+              "micro": {
+                "precision": 0.9482758620689655,
+                "recall": 0.5377358490566038,
+                "f1": 0.6862959719789843
+              },
+              "macro": {
+                "precision": 0.975,
+                "recall": 0.6263063063063063,
+                "f1": 0.7626881206222398
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 515,
+              "matched": 570,
+              "matchedTP": 496,
+              "micro": {
+                "precision": 0.8701754385964913,
+                "recall": 0.35517241379310344,
+                "f1": 0.5044482843742286
+              },
+              "macro": {
+                "precision": 0.8383243376401944,
+                "recall": 0.3460614908721858,
+                "f1": 0.48989402462302567
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 283005558,
+            "cached_input_tokens": 259581824,
+            "output_tokens": 2519521,
+            "total_tokens": 285525079,
+            "model_calls": 240,
+            "tool_calls": 44949,
+            "elapsed_seconds": 65343.383,
+            "per_pr_total_tokens": 2379375.658333333,
+            "median_sequential_seconds": 513.1465000000001,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [],
+            "all": []
+          }
+        },
+        "verified": {
+          "findings": 1249,
+          "grounded": {
+            "high": {
+              "goldenTP": 106,
+              "coveredTP": 55,
+              "matched": 49,
+              "matchedTP": 47,
+              "micro": {
+                "precision": 0.9591836734693877,
+                "recall": 0.5188679245283019,
+                "f1": 0.6734401458903218
+              },
+              "macro": {
+                "precision": 0.9761904761904762,
+                "recall": 0.5857657657657658,
+                "f1": 0.7321830746075167
+              }
+            },
+            "all": {
+              "goldenTP": 1450,
+              "coveredTP": 486,
+              "matched": 488,
+              "matchedTP": 426,
+              "micro": {
+                "precision": 0.8729508196721312,
+                "recall": 0.3351724137931035,
+                "f1": 0.48436951669731465
+              },
+              "macro": {
+                "precision": 0.8379366978051188,
+                "recall": 0.3260765817453159,
+                "f1": 0.46946463401994587
+              }
+            }
+          },
+          "cost": {
+            "input_tokens": 358634496,
+            "cached_input_tokens": 326034816,
+            "output_tokens": 3423201,
+            "total_tokens": 362057697,
+            "model_calls": 360,
+            "tool_calls": 59961,
+            "elapsed_seconds": 88268.712,
+            "per_pr_total_tokens": 3017147.475,
+            "median_sequential_seconds": 698.607,
+            "metered_prs": 120,
+            "missing_usage_prs": 0
+          },
+          "dominated_by": {
+            "high": [
+              "union"
+            ],
+            "all": [
+              "union"
+            ]
+          }
+        }
+      }
+    }
+  }
+}

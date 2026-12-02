@@ -5,3 +5,5 @@ build/
 dist/
 .env
 trusted/
+
+/.benchmark-runs/

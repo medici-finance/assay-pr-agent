@@ -83,6 +83,10 @@ jobs:
           BUILD_CONTEXT: laya-service
           RUN_SUITE: '0'
           SMOKE_TEST: ci/smoke-laya.sh
+          # The publishing runner is CPU-limited: one short classification can take about the
+          # service's 30 s production deadline there. The smoke run alone gets a longer one; the
+          # pull-request jobs above keep 30 s, so an image too slow for production fails there.
+          SMOKE_INFERENCE_SECONDS: '300'
         run: |
           export DOCKER_CONFIG="$RUNNER_TEMP/docker-publish-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
           mkdir -m 700 "$DOCKER_CONFIG"
