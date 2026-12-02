@@ -18,7 +18,7 @@ NPM = ROOT / "code-intel" / "indexers" / "package.json"
 GROUP = "code-intel.assay.medici-finance.dev"
 AUDIENCE = "code-intel.assay.medici-finance.dev"
 # Not applied with the rest: the patch that lets the reviewer call the service.
-OPTIONAL = {"reviewer-client.yaml"}
+OPTIONAL = {"reviewer-client.yaml", "warm.yaml"}
 
 
 def documents(names=None):
@@ -129,11 +129,14 @@ class CodeIntelManifestTests(unittest.TestCase):
                 for rule in document["rules"]:
                     self.assertNotIn("*", rule["verbs"] + rule.get("resources", []) + rule.get("apiGroups", []))
 
-    def test_client_patch_mounts_an_audience_token_into_the_reviewer_only(self):
+    def test_client_patch_mounts_an_audience_token_into_the_reviewer_and_sync_only(self):
         patch = next(documents({"reviewer-client.yaml"}))
         spec = patch["spec"]["template"]["spec"]
         self.assertEqual(spec["serviceAccountName"], "pr-agent")
-        self.assertEqual([c["name"] for c in spec["containers"]], ["reviewer"])
+        self.assertEqual([c["name"] for c in spec["containers"]], ["reviewer", "sync"])
+        sync = {e["name"]: e["value"] for e in spec["containers"][1]["env"]}
+        self.assertEqual(sync["REVIEW_CODE_INTEL_TOKEN"], "/var/run/code-intel/token")
+        self.assertTrue(sync["REVIEW_CODE_INTEL_URL"].startswith("http://code-intel:"))
         token = spec["volumes"][0]["projected"]["sources"][0]["serviceAccountToken"]
         self.assertEqual(token["audience"], AUDIENCE)
         self.assertLessEqual(token["expirationSeconds"], 3600)
@@ -141,8 +144,18 @@ class CodeIntelManifestTests(unittest.TestCase):
     def test_network_policy(self):
         policy = self.by[("NetworkPolicy", "code-intel")]["spec"]
         self.assertEqual(sorted(policy["policyTypes"]), ["Egress", "Ingress"])
-        self.assertEqual(policy["ingress"], [{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}}}],
+        self.assertEqual(policy["ingress"], [{"from": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "pr-agent"}}},
+                                                       {"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel-warm"}}}],
                                               "ports": [{"protocol": "TCP", "port": 8080}]}])
+        warm = self.by[("NetworkPolicy", "code-intel-warm")]["spec"]
+        self.assertEqual(sorted(warm["policyTypes"]), ["Egress", "Ingress"])
+        self.assertNotIn("ingress", warm)
+        self.assertEqual(warm["egress"][-1], {"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel"}}}],
+                                              "ports": [{"protocol": "TCP", "port": 8080}]})
+        # Otherwise DNS only.
+        for rule in warm["egress"][:-1]:
+            self.assertEqual(sorted(p["port"] for p in rule["ports"]), [53, 53])
+        self.assertEqual(len(warm["egress"]), 3)
         # The API server: a single address, on the API server's ports.
         api, dns, dns_any, forge = policy["egress"]
         [destination] = api["to"]
@@ -159,6 +172,31 @@ class CodeIntelManifestTests(unittest.TestCase):
         client = self.by[("NetworkPolicy", "pr-agent-to-code-intel")]["spec"]
         self.assertEqual(client["egress"], [{"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel"}}}],
                                              "ports": [{"protocol": "TCP", "port": 8080}]}])
+
+    def test_the_nightly_warming_run_is_restricted(self):
+        job = next(documents({"warm.yaml"}))["spec"]
+        self.assertEqual(job["concurrencyPolicy"], "Forbid")
+        template = job["jobTemplate"]["spec"]["template"]
+        # Its own label: the reviewer's Service and policies, which select pr-agent, never reach it.
+        self.assertEqual(template["metadata"]["labels"], {"app.kubernetes.io/name": "code-intel-warm"})
+        pod = template["spec"]
+        self.assertEqual(pod["serviceAccountName"], "pr-agent")
+        self.assertIs(pod["automountServiceAccountToken"], False)
+        self.assertTrue(pod["securityContext"]["runAsNonRoot"])
+        [container] = pod["containers"]
+        self.assertEqual(container["command"], ["cursor-review-code-intel-warm"])
+        context = container["securityContext"]
+        self.assertIs(context["allowPrivilegeEscalation"], False)
+        self.assertIs(context["readOnlyRootFilesystem"], True)
+        self.assertEqual(context["capabilities"], {"drop": ["ALL"]})
+        self.assertTrue(all(m["readOnly"] for m in container["volumeMounts"]))
+        volumes = {v["name"]: v for v in pod["volumes"]}
+        self.assertFalse([v for v in pod["volumes"] if "secret" in v])
+        self.assertTrue(volumes["state"]["persistentVolumeClaim"]["readOnly"])
+        self.assertTrue(volumes["repos"]["persistentVolumeClaim"]["readOnly"])
+        token = volumes["code-intel-token"]["projected"]["sources"][0]["serviceAccountToken"]
+        self.assertEqual(token["audience"], AUDIENCE)
+        self.assertLessEqual(token["expirationSeconds"], 3600)
 
     def test_repos_config_is_valid(self):
         config = json.loads(self.by[("ConfigMap", "code-intel-repos")]["data"]["repos.json"])

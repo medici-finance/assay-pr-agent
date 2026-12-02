@@ -35,6 +35,8 @@ type Worker struct {
 	// container to bring a commit into a repository's clone (fetch.go).
 	clones string
 	fetch  func(ctx context.Context, repo Repo, sha string) error
+	// free is the share of the index volume left free (freeShare when nil); tests replace it.
+	free func() (float64, error)
 }
 
 // Index builds the indexes of one head into its head directory and returns its status.
@@ -330,8 +332,12 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 		// A head still marked running was being indexed when the worker died, most likely
 		// killed for memory. Running it again would kill it again and block the queue.
-		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && st.State == StateReady {
-			removeOrWait(ctx, path, poll) // already indexed: a leftover entry must not rebuild it
+		if st, err := w.store.recorded(req.Repo, req.SHA); err == nil && (st.State == StateReady ||
+			st.State == StateFailed && req.Requested.Before(st.Updated)) {
+			// Already indexed, or failed since it was asked for: a leftover entry (one a promotion
+			// rewrote just as the run ended, say) must not rebuild it. A failed head is asked for
+			// again only by a new request, which the API admits after failedRetry.
+			removeOrWait(ctx, path, poll)
 			continue
 		}
 		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && (st.State == StateRunning ||
@@ -346,6 +352,11 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 				}
 				continue
 			}
+			removeOrWait(ctx, path, poll)
+			continue
+		}
+		if req.Warm && !w.roomToWarm() {
+			// The volume filled since the request was accepted: a warm head is dropped, never run.
 			removeOrWait(ctx, path, poll)
 			continue
 		}
@@ -373,6 +384,16 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 		removeOrWait(ctx, path, poll)
 	}
+}
+
+// roomToWarm reports at least WarmMinFree of the index volume free; an unreadable volume has none.
+func (w *Worker) roomToWarm() bool {
+	free := w.free
+	if free == nil {
+		free = func() (float64, error) { return freeShare(w.store.root) }
+	}
+	share, err := free()
+	return err == nil && share >= DefaultAPIConfig.WarmMinFree
 }
 
 // documentPrefix is where an index's document paths start, relative to the snapshot root:
