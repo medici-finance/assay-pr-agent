@@ -1547,6 +1547,7 @@ class FollowUpLowTests(TriageCase):
         self.assertIsNone(g.check(("name", "b"), lambda: calls.append(2) or True))
         self.assertEqual(calls, [1])
 
+    @unittest.skipUnless(os.pathsep == ":", "a file name cannot hold the path separator here")
     def test_a_checkout_path_holding_the_path_separator_never_reads_the_repository_above(self):
         inner = self.repo / "a:b" / "checkout"
         inner.mkdir(parents=True)
@@ -1554,6 +1555,7 @@ class FollowUpLowTests(TriageCase):
         with self.assertRaises(triage.TriageError):
             triage.report_issue(project, 5, FakeForge([issue(5, "Widget")]))
 
+    @unittest.skipUnless(os.pathsep == ":", "a file name cannot hold the path separator here")
     def test_a_checkout_path_holding_the_path_separator_still_works(self):
         moved = self.repo.parent / "x:y" / "repo"
         moved.parent.mkdir()
@@ -1566,6 +1568,45 @@ class FollowUpLowTests(TriageCase):
         text = triage.render_sweep({"project": "org/re\x1b[2Jpo", "head": "a" * 40, "open_issues": 0, "reported": 0,
                                     "skipped_confidential": 0, "unread": 0, "incomplete": [], "issues": []})
         self.assertNotIn("\x1b", text)
+
+
+
+class FollowUpRoundOneTests(TriageCase):
+    def test_a_citing_commit_older_than_the_squash_does_not_hide_it(self):
+        commit(self.repo, "Prepare widget backport (#9)")
+        squash = commit(self.repo, "Fix widget (#9)")
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base="release")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
+        self.assertTrue(report["delivered"])
+
+    @unittest.skipUnless(os.pathsep == ":", "a file name cannot hold the path separator here")
+    def test_a_bare_checkout_under_a_path_holding_the_separator_works(self):
+        commit(self.repo, "Fix\n\nCloses #5")
+        bare = self.repo.parent / "x:y" / "bare.git"
+        bare.parent.mkdir()
+        git(self.repo.parent, "clone", "-q", "--bare", str(self.repo), str(bare))
+        project = Project("github", URLS["github"], "org/repo", bare, frozenset({1}))
+        self.assertTrue(triage.report_issue(project, 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+    def test_only_a_body_naming_a_second_revert_is_masked(self):
+        fix = commit(self.repo, "Fix gadget\n\nCloses #6")
+        commit(self.repo, f"Revert \"Fix gadget\"\n\nThis reverts commit {fix}.")
+        with patch.object(triage, "without_code", wraps=triage.without_code) as masked:
+            triage.Git(self.repo).load(self.project("github"))
+        self.assertEqual(masked.call_count, 0)
+
+
+    def test_an_unclosed_comment_after_a_list_marker_or_quote_marker_hides_the_rest(self):
+        for text in ("- <!-- note never closed\n  Fixes #5", "1. <!-- x\nFixes #5", "* <!--\nFixes #5"):
+            with self.subTest(text=text):
+                self.assertEqual(triage.links(self.project("github"), text), {})
+
+    def test_adjacent_comments_keep_the_space_before_them(self):
+        github = self.project("github")
+        self.assertEqual(triage.links(github, "Fixes <!--a--><!--b-->#5"), {5: "closes"})
+        self.assertEqual(triage.links(github, "Closes #5<!--a--><!--b-->0"), {5: "closes"})
+        self.assertEqual(triage.links(github, "Fixes<!--a--><!--b-->#5"), {5: "mentions"})
 
 
 if __name__ == "__main__":

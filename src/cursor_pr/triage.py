@@ -224,8 +224,11 @@ class Git:
     def load(self, project):
         if os.pathsep in str(Path(self.root).resolve().parent):
             # No ceiling could be set: the repository Git found must be the checkout itself, not one above it.
-            top = self.run("rev-parse", "--show-toplevel")[1].decode("utf-8", "replace").strip()
-            if not top or Path(top).resolve() != Path(self.root).resolve():
+            # A bare checkout has no work tree: its own directory is the repository.
+            bare = self.run("rev-parse", "--is-bare-repository")[1].strip() == b"true"
+            top = self.run("rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")[1]
+            top = top.decode("utf-8", "replace").strip()
+            if not top or not os.path.samefile(top, self.root):
                 raise TriageError("the checkout holds no repository of its own")
         self.head = self.run("rev-parse", "--verify", "HEAD^{commit}")[1].decode().strip()
         # A managed checkout is detached at the default branch: origin/HEAD then names it, when Git has recorded it.
@@ -269,9 +272,9 @@ class Git:
                 if len(body) > COMMIT_BODY:
                     head, tail = body[:COMMIT_BODY - COMMIT_TAIL], body[-COMMIT_TAIL:]
                     body = without_cut_word(head, body, end=True) + b"\n" + without_cut_word(tail, body, end=False)
-                # (sha, subject as Git's %s shows it, body as %b, the first paragraph with its line breaks).
-                sha, first, body = (part.decode("utf-8", "replace") for part in (parts[0], first, body))
-                self.commits.append((sha, " ".join(line.rstrip() for line in first.split("\n")), body, first))
+                # (sha, the first paragraph with its line breaks, body as %b). The subject as %s shows it is joined
+                # from the paragraph when needed, so no second copy is kept.
+                self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], first, body)))
         del entries
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
@@ -310,7 +313,8 @@ class Git:
         self.revert_capped = False
         merged, squashed = {}, {}
         # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
-        for sha, subject, body, _ in self.commits:
+        for sha, first, body in self.commits:
+            subject = joined(first)
             # Only git's own revert form: a body that opens with "This reverts commit <sha>", whatever the subject (an
             # author may rewrite git's 'Revert "..."' one). A squashed revert of several commits opens with a
             # '* Revert "..."' bullet instead; a trailer may follow.
@@ -319,13 +323,18 @@ class Git:
                 self.reverted.add(opened.group(1))
                 # Every further commit a squashed revert of several lists: only as git's line right under its own
                 # '* Revert "..."' entry, outside code and quotations. Prose or an example naming a commit reverts none.
-                self.reverted.update(re.findall(
-                    r'(?m)^\* Revert "[^\n]*"\n+This reverts commit ([0-9a-f]{40})(?![0-9a-f])', without_code(body)))
+                # Masked only when a second revert line is there to find.
+                if body.count("This reverts commit ", opened.end()) and (
+                        found := re.findall(
+                        r'(?m)^\* Revert "[^\n]*"\n+This reverts commit ([0-9a-f]{40})(?![0-9a-f])', without_code(body))):
+                    self.reverted.update(found)
             if project.provider == "github":
                 if found := re.match(r"Merge pull request #([1-9][0-9]{0,8}) from ", subject):
                     merged[int(found.group(1))] = sha
                 elif found := re.search(r"\(#([1-9][0-9]{0,8})\)$", subject.strip()):
-                    squashed[int(found.group(1))] = (sha, subject.strip()[:found.start()].rstrip())
+                    # Every candidate, newest first: the oldest is the squash a merge into the default branch made,
+                    # but a commit that only cites the change can be older than the squash that came in later.
+                    squashed.setdefault(int(found.group(1)), []).append((sha, subject.strip()[:found.start()].rstrip()))
                 continue
             for group, number in re.findall(r"^See merge request (\S+)!([1-9][0-9]{0,8})$", body, re.MULTILINE):
                 if group.casefold() == project.slug.casefold():
@@ -338,13 +347,18 @@ class Git:
         """Take each "(#N)" subject as change N's squash commit only where the change shows it may be: the change
         merged into the default branch, or the subject is its title as GitHub writes a squash subject. A change merged
         into another branch is otherwise only cited, and an unlisted change cannot be checked."""
-        for number, (sha, title) in self.squashed.items():
+        for number, found in self.squashed.items():
             row = changes.get(number)
             if number in self.merges or row is None or state_of(row) != "merged":
                 continue
-            if ((self.branch is not None and str(row.get("base") or "") == self.branch)
-                    or title == (row.get("title") or "").strip()):
-                self.merges[number] = sha
+            if self.branch is not None and str(row.get("base") or "") == self.branch:
+                self.merges[number] = found[-1][0]
+                continue
+            title = (row.get("title") or "").strip()
+            for sha, subject in reversed(found):
+                if subject == title:
+                    self.merges[number] = sha
+                    break
 
     def revert_merges(self):
         """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
@@ -418,6 +432,11 @@ class Git:
     def has_identifier(self, name):
         return self.check(("name", name), lambda: self.run(
             "grep", "-q", "-I", "-F", "-w", "--no-textconv", "-e", name, self.head, "--", ok=(0, 1))[0] == 0)
+
+
+def joined(first):
+    """A commit's first paragraph as Git's %s shows it: its lines joined by spaces."""
+    return " ".join(line.rstrip() for line in first.split("\n")) if "\n" in first else first.rstrip()
 
 
 def split_message(message):
@@ -552,15 +571,19 @@ def without_comments(text):
     """Text with each HTML comment blanked, line breaks kept: a template's example there is never rendered. One left
     open at the start of a line runs to the end, as an HTML block does; one left open inside a line is text. Linear: each
     comment is found with one search for its end, and once none closes, no further search is made."""
-    kept, position, search, unclosed = [], 0, 0, False
+    kept, position, search, unclosed, tail = [], 0, 0, False, ""
     while (start := text.find("<!--", search)) != -1:
         end = -1 if unclosed else text.find("-->", start + 4)
         if end == -1:
             unclosed = True
+            # Only spaces, list markers or quote markers before it on its line: it opens an HTML block, which runs to
+            # the end. Each run of those characters precedes one opener, so the walk back stays linear.
             before = start
-            while before and text[before - 1] == " ":  # Each run of spaces precedes one opener: linear.
+            while before and text[before - 1] in " \t-*+>.)0123456789":
                 before -= 1
-            if before and text[before - 1] != "\n":
+            prefix = text[before:start]
+            if (before and text[before - 1] != "\n") or not re.fullmatch(
+                    r"[ \t]*(?:(?:[-*+>]|[0-9]{1,9}[.)])[ \t]*)*", prefix):
                 search = start + 4
                 continue  # Text; a later one that opens a line still runs to the end.
             end = len(text)
@@ -568,8 +591,12 @@ def without_comments(text):
             end += 3
         # A comment between two words keeps them apart ("#5<!-- -->0" is not "#50"), but as a NUL, not a space: a
         # keyword must not reach a reference across it either ("Fixes<!-- -->#5").
-        joins = 0 < start and end < len(text) and not text[start - 1].isspace() and not text[end].isspace()
-        kept += [text[position:start], "\x00" * joins, "\n" * text.count("\n", start, end)]
+        # The left neighbour is what the output ends with, so a comment right after another sees what came before both.
+        left = text[start - 1] if start > position else tail
+        joins = bool(left) and not left.isspace() and end < len(text) and not text[end].isspace()
+        lines = "\n" * text.count("\n", start, end)
+        kept += [text[position:start], "\x00" * joins, lines]
+        tail = lines[-1:] or ("\x00" if joins else left)
         position = search = end
     kept.append(text[position:])
     return "".join(kept)
@@ -754,17 +781,19 @@ class Context:
                 # A blank line between: the title is a paragraph of its own, as on the forge.
                 for number, how in links(project, f"{change.get('title', '')}\n\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
-        for _, subject, body, _ in self.git.commits:
+        for _, first, body in self.git.commits:
+            subject = joined(first)
             # Anchored at the message's first line as written: a quoted, fenced or indented opening is no revert line.
             if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
         # A subject that only cites a reverted change is marked too: that can only clear a flag.
-        undone_by = {**{n: sha for n, (sha, _) in self.git.squashed.items()}, **self.git.merges}
+        undone_by = {**{n: found[-1][0] for n, found in self.git.squashed.items()}, **self.git.merges}
         self.git.reverted.update(undone_by[n] for n in self.reverted_changes if n in undone_by)
         self.git.revert_merges()
         if self.git.revert_capped:
             self.notes.append("some reverted merges were not followed: no delivered flag is raised")
-        for index, (sha, subject, body, first) in enumerate(self.git.commits):
+        for index, (sha, first, body) in enumerate(self.git.commits):
+            subject = joined(first)
             if index % 50 == 0:
                 remaining(deadline, 1)
             if is_revert(subject, body):
