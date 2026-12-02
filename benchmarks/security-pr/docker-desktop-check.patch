@@ -1,0 +1,50 @@
+--- a/secprbench/sandbox/check.py
++++ b/secprbench/sandbox/check.py
+@@ -83,6 +83,35 @@
+
+
+ @contextmanager
++def _gateway_port(gateway: str, image: str, run_id: str):
++    if os.uname().sysname != "Darwin":
++        with socket.socket() as listener:
++            listener.bind(("0.0.0.0", 0))
++            listener.listen(8)
++            yield listener.getsockname()[1]
++        return
++    import select
++
++    # The Docker bridge belongs to the Linux VM. Bind only that address.
++    name = f"secprbench-gateway-control-{run_id}"
++    command = ["docker", "run", "--rm", "-i", "--name", name, "--network", "host",
++               "--user", f"{os.getuid()}:{os.getgid()}", "--read-only", "--cap-drop", "ALL",
++               "--security-opt", "no-new-privileges:true", "--entrypoint", "python", image,
++               "-u", "-c", "import socket,sys; s=socket.socket(); s.bind((sys.argv[1],0)); "
++               "s.listen(8); print(s.getsockname()[1]); sys.stdin.read()", gateway]
++    with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as listener:
++        try:
++            if not select.select([listener.stdout], [], [], 30)[0]:
++                raise TimeoutError("Docker gateway listener did not become ready")
++            port = int(listener.stdout.readline())
++            yield port
++        finally:
++            listener.stdin.close()
++            listener.kill()
++            subprocess.run(["docker", "rm", "-f", name], capture_output=True, timeout=30)
++
++
++@contextmanager
+ def _private_targets(network: str, image: str, run_id: str):
+     """Prove a listening host and sibling are reachable before applying policy.
+
+@@ -92,10 +121,7 @@
+     config = _inspect(network, "network")
+     gateway = next(item["Gateway"] for item in config["IPAM"]["Config"] if item.get("Gateway"))
+     peer_name = f"secprbench-probe-peer-{run_id}"
+-    with socket.socket() as listener:
+-        listener.bind(("0.0.0.0", 0))
+-        listener.listen(8)
+-        host_port = listener.getsockname()[1]
++    with _gateway_port(gateway, image, run_id) as host_port:
+         try:
+             subprocess.run(
+                 [
