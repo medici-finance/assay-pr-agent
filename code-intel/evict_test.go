@@ -537,10 +537,10 @@ func TestBytesLeftInTheTrashStillCount(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "permission denied") {
 		t.Fatalf("the failed deletion was not reported: %v", err)
 	}
-	// a's bytes still count, so the pass reports the volume over its budget, as if they were not
-	// reclaimed. No removal can give them back, so the size rule holds rather than take b for them,
-	// as it does for such trash found at the start of a pass.
-	if !errors.Is(err, errOverBudget) {
+	// a's bytes still count, so the pass reports the volume over its budget because of them. No
+	// removal can give them back, so the size rule holds rather than take b for them, as it does for
+	// such trash found at the start of a pass.
+	if !errors.Is(err, errTrashHolds) || errors.Is(err, errOverBudget) {
 		t.Fatalf("the pass counted a's bytes as reclaimed (evicted %v, err %v)", evicted, err)
 	}
 	if !exists(b) {
@@ -854,8 +854,9 @@ func TestTheApiRefreshesAMarkItDoesNotOwn(t *testing.T) {
 			continue
 		}
 		if info, err := os.Stat(dir); err == nil && info.Mode().Perm()&0o005 != 0o005 {
-			os.Chmod(dir, info.Mode().Perm()|0o055) // the api's user must reach the head
-			t.Cleanup(func() { os.Chmod(dir, info.Mode().Perm()) })
+			dir, mode := dir, info.Mode()
+			os.Chmod(dir, mode|0o055) // the api's user must reach the head
+			t.Cleanup(func() { os.Chmod(dir, mode) })
 		}
 	}
 	if err := os.Chown(marker, worker, group); err != nil {

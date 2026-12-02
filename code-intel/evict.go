@@ -247,6 +247,9 @@ type evictable struct {
 // errOverBudget reports a pass that kept more than the budget: every head left was protected.
 var errOverBudget = errors.New("the index tree is over its budget; every head left is kept")
 
+// errTrashHolds reports a pass that stopped the size rule because a deletion left bytes behind.
+var errTrashHolds = errors.New("the index tree is over its budget, and the size rule waits until the trash can be emptied")
+
 // busy covers a failed head too: its status holds the attempt count that stops a commit which kills
 // the worker from being run again, and it is only a small file.
 func busy(st Status) bool {
@@ -473,7 +476,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		// it back without reading its status.
 		rel, err := filepath.Rel(s.root, h.dir)
 		if err == nil {
-			err = os.WriteFile(filepath.Join(out, fromFile), []byte(filepath.ToSlash(rel)), 0o640)
+			err = writeSynced(filepath.Join(out, fromFile), []byte(filepath.ToSlash(rel)))
 		}
 		if err != nil {
 			os.RemoveAll(out) // the head is not in it
@@ -561,7 +564,11 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	os.Remove(trash)
 	if sizeRule && total > p.MaxBytes && ctx.Err() == nil {
-		failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", errOverBudget, total-p.MaxBytes, p.MaxBytes))
+		why := errOverBudget
+		if stuck {
+			why = errTrashHolds
+		}
+		failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", why, total-p.MaxBytes, p.MaxBytes))
 	}
 	return evicted, errors.Join(append(failures, ctx.Err())...)
 }
@@ -621,4 +628,22 @@ func lastUse(dir string) (Status, time.Time, error) {
 		use = marker.ModTime()
 	}
 	return st, use, nil
+}
+
+// writeSynced writes a new file and flushes it to disk, so a rename that follows it never outlives it
+// in a crash of the node.
+func writeSynced(path string, data []byte) error {
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o640)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(data); err != nil {
+		f.Close()
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		f.Close()
+		return err
+	}
+	return f.Close()
 }

@@ -178,7 +178,7 @@ heads alone exceed the budget, nothing more is removed and the worker logs it, a
 it failed to remove, a directory it cannot list and a use mark it cannot make. What a deletion
 leaves behind still counts toward the budget until a later pass deletes it, and while that
 leftover cannot be deleted the size rule waits, from the failed deletion on, as it does for
-unreadable refs. Ref tips
+unreadable refs, and the worker logs that the trash holds it over budget. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
 and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
 Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable
