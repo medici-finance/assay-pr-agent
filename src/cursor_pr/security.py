@@ -595,4 +595,5 @@ def comment(report, *, receipt_lines=(), attribution=True, past_cap=True):
 
 def more_rows(report):
     """The rows of the findings past the cap, None for one holding text the forge does not publish."""
-    return [finding_row(issue) for issue in report.get("findings", []) if issue.get("beyond_cap")]
+    return [None if issue.get("refused") else finding_row(issue)
+            for issue in report.get("findings", []) if issue.get("beyond_cap")]

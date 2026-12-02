@@ -1,6 +1,8 @@
+import copy
 import json
 import os
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -347,7 +349,7 @@ class MoreFindingsTests(unittest.TestCase):
         report = self.report(6, 40, message="m" * 900)
         sent, interrupted = [], []
 
-        def forge(verb, project, *, publication):
+        def forge(verb, project, *, publication, **_):
             if verb == "comment" and not publication["AlreadyPosted"]:
                 if len(sent) == 2 and not interrupted:
                     interrupted.append(publication["Body"])  # The second follow-up fails once.
@@ -386,7 +388,7 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertLess(*held)
         sent, interrupted = [], []
 
-        def forge(verb, project, *, publication):
+        def forge(verb, project, *, publication, **_):
             if verb == "comment" and not publication["AlreadyPosted"]:
                 if len(sent) == 1 and not interrupted:
                     interrupted.append(True)  # The first follow-up fails once: only the summary is up.
@@ -408,12 +410,14 @@ class MoreFindingsTests(unittest.TestCase):
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))
 
-    def test_a_summary_the_helper_refuses_for_a_row_past_the_cap_is_posted_without_it(self):
-        report = self.report(6, 3)
+    def test_a_finding_past_the_cap_the_helper_refuses_is_left_out_everywhere_and_counted(self):
+        report = dict(self.report(6, 3), head=self.head)
         report["findings"][7]["message"] = "It hard-codes ghp_token123."
-        sent = []
+        sent, asked = [], []
 
-        def forge(verb, project, *, publication):
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication":
+                asked.append(publication["Body"])
             if "ghp_" in publication["Body"]:
                 raise source.ReviewError("refused: credential")  # A rule only the helper applies.
             if verb == "comment" and not publication["AlreadyPosted"]:
@@ -423,31 +427,55 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
         self.assertEqual(len(sent), 1)
         summary = sent[0]
-        self.assertTrue(summary.startswith(f"Cursor review of {self.head}\n"))
-        self.assertNotIn("<details><summary>More findings", summary)
-        self.assertIn("3 more findings past the 6-finding cap follow the others", summary)
-        # The follow-up holding the refused row is refused in turn: recorded, the summary stays published.
-        self.assertEqual(report["follow_ups"]["state"], "failed")
+        self.assertNotIn("ghp_", summary)
+        self.assertIn("1 more finding past the cap left out: they held text the forge does not publish.", summary)
+        for n in (7, 9):
+            self.assertEqual(summary.count(f"` Finding {n} `"), 1, n)
+        # Asked once together, then in halves: never once per publication point.
+        self.assertLessEqual(len(asked), 4)
+        self.assertTrue(report["findings"][7]["refused"])
+        annotations = forge_status.github(report, "https://example.org", "reviewed", "Detail.", self.head)
+        self.assertNotIn("ghp_", json.dumps(annotations))
+        self.assertEqual(len(annotations["output"]["annotations"]), 8)
 
-    def test_a_summary_posted_without_its_section_is_not_posted_again_with_it(self):
-        report = self.report(6, 3)
-        report.update(agent_version="0.1.0", models=["m"], max_input_tokens=40000, estimated_input_tokens=100,
-                      model_invocations=1, coverage={})
-        report["receipt"] = cli.receipt.build(report)
-        sent, calls = [], []
+    def test_a_refused_finding_past_the_cap_never_stops_the_follow_ups(self):
+        report = self.report(6, 40, message="m" * 900)
+        report["findings"][30]["message"] = "ghp_token123 " + "m" * 900
+        sent = []
 
-        def forge(verb, project, *, publication):
-            calls.append(verb)
-            if verb == "check-publication" and calls.count(verb) == 1:
-                raise source.ReviewError("forge unavailable")  # Only the first check fails.
+        def forge(verb, project, *, publication, **_):
+            if "ghp_" in publication["Body"]:
+                raise source.ReviewError("refused: credential")
             if verb == "comment" and not publication["AlreadyPosted"]:
                 sent.append(publication["Body"])
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
             cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
-            first = list(sent)
-            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
-        self.assertEqual(sent, first)
+        self.assertEqual(report["follow_ups"]["state"], "posted-or-already-present")
+        joined = "".join(sent)
+        self.assertNotIn("ghp_", joined)
+        for n in range(7, 47):
+            self.assertEqual(joined.count(f"` Finding {n} `"), 0 if n == 31 else 1, n)
+
+    def test_a_summary_posted_while_the_helper_did_not_answer_is_not_posted_again(self):
+        report = self.report(6, 3)
+        report.update(agent_version="0.1.0", models=["m"], max_input_tokens=40000, estimated_input_tokens=100,
+                      model_invocations=1, coverage={})
+        report["receipt"] = cli.receipt.build(report)
+        sent, answering = [], [False]
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "check-publication" and not answering[0]:
+                raise subprocess.TimeoutExpired("pr-agent-forge", 15)
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(len(sent), 1)
+            self.assertIn("3 more findings past the cap left out", sent[0])
+            answering[0] = True
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
         self.assertEqual(sum(body.startswith(f"Cursor review of {self.head}\n") for body in sent), 1)
         joined = "".join(sent)
         for n in range(7, 10):
@@ -465,7 +493,7 @@ class MoreFindingsTests(unittest.TestCase):
 
         sent = []
 
-        def forge(verb, project, *, publication):
+        def forge(verb, project, *, publication, **_):
             if verb == "comment" and not publication["AlreadyPosted"]:
                 sent.append(publication["Body"])
 
@@ -480,7 +508,7 @@ class MoreFindingsTests(unittest.TestCase):
         report["findings"][7]["message"] = "The Acme-Internal token leaks."
         self.assertIsNone(cli.more_row(report["findings"][7], ["acme-internal"]))
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "acme-internal"}), \
-                patch.object(cli, "post_comment") as post:
+                patch.object(cli, "post_comment") as post, patch.object(cli, "check_publication"):
             project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
                                         checkout=tmp, visibility="public"))
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))

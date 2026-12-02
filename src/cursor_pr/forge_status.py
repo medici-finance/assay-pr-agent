@@ -91,13 +91,16 @@ def annotation_rows(findings, withheld):
 
 
 def annotated(findings):
-    """The model findings an annotation may carry. One past the cap whose text the forge helper refuses is left
-    out, as the comment leaves it out: the helper refuses the whole check for one such annotation. The text is
-    tested as the annotation quotes it, cut and with its line breaks joined, as the helper reads it: the cut also
-    keeps the refusal test linear in what is sent, however long the model's message."""
-    return [f for f in findings if not (f.get("beyond_cap") and any(
-        isinstance(f.get(key), str) and refused(fence(f[key], limit))
-        for key, limit in (("path", None), ("title", 255), ("message", 700))))]
+    """The model findings an annotation may carry. One past the cap that the comment leaves out is left out here
+    too: one the forge helper refused when asked (`refused`, see cli.screen_past_cap), or whose text the local
+    check refuses, as the annotation quotes it (cut, line breaks joined). The helper refuses the whole check for
+    one such annotation."""
+    def kept(f):
+        if not f.get("beyond_cap"):
+            return True
+        return not f.get("refused") and not any(isinstance(f.get(key), str) and refused(fence(f[key], limit))
+                                                for key, limit in (("path", None), ("title", 255), ("message", 700)))
+    return [f for f in findings if kept(f)]
 
 
 def annotation_groups(value, withheld=()):
