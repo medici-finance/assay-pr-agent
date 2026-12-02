@@ -1,8 +1,12 @@
 package main
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"os"
+	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -12,22 +16,59 @@ func warmBody(sha string) string {
 	return `{"repo":"` + repoName + `","sha":"` + sha + `","warm":true}`
 }
 
-// Warming may hold half the queue at most, so a review-time request always finds room.
-func TestWarmRequestsLeaveRoomForReviews(t *testing.T) {
-	api, _ := testAPI(t, Allowed)
-	api.cfg.MaxQueue = 4
+// A review-time request always finds room: a warm entry makes way for it.
+func TestWarmEntriesMakeRoomForReviews(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxQueue = 2
 	h := api.Handler()
-	for i, want := range []int{202, 202, 429} {
-		sha := strings.Repeat(string(rune('a'+i)), 40)
-		if w, out := call(t, h, "POST", "/v1/index", "good", warmBody(sha)); w.Code != want {
-			t.Fatalf("warm request %d: %d %v", i, w.Code, out)
-		}
+	if w, out := call(t, h, "POST", "/v1/index", "good", warmBody(strings.Repeat("a", 40))); w.Code != 202 {
+		t.Fatalf("warm request: %d %v", w.Code, out)
 	}
 	for i := 0; i < 2; i++ {
 		sha := strings.Repeat(string(rune('d'+i)), 40)
 		if w, out := call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha+`"}`); w.Code != 202 {
 			t.Fatalf("review request %d behind warming: %d %v", i, w.Code, out)
 		}
+	}
+	if store.ReviewWaiting() == false {
+		t.Fatal("no review waiting")
+	}
+	for _, e := range store.entries() {
+		if e.req.Warm {
+			t.Fatalf("warm entry kept in a full queue: %+v", e.req)
+		}
+	}
+	// A warm request is refused once the queue is full of review-time ones.
+	if w, _ := call(t, h, "POST", "/v1/index", "good", warmBody(strings.Repeat("f", 40))); w.Code != 429 {
+		t.Fatalf("warm request into a full queue: %d", w.Code)
+	}
+}
+
+// Warm entries hold half the queue at most.
+func TestWarmEntriesHoldHalfTheQueue(t *testing.T) {
+	store := testStore(t)
+	for i, want := range []error{nil, nil, errQueueFull} {
+		repo := fmt.Sprintf("github.com/o/r%d", i)
+		if err := store.EnqueueWarm(repo, sha1, 4, 4, time.Now()); !errors.Is(err, want) && err != want {
+			t.Fatalf("warm entry %d: %v", i, err)
+		}
+	}
+}
+
+// A repository's newer synced head replaces its older warm entry: the older head is superseded.
+func TestAWarmEntryReplacesItsRepositorysOlderOne(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	store.EnqueueWarm(repoName, strings.Repeat("a", 40), 16, 1, now)
+	store.Enqueue(repoName, strings.Repeat("b", 40), 16, 1, now)
+	store.EnqueueWarm(repoName, strings.Repeat("c", 40), 16, 1, now.Add(time.Second))
+	var shas []string
+	for _, e := range store.entries() {
+		shas = append(shas, e.req.SHA[:1])
+	}
+	sort.Strings(shas)
+	if strings.Join(shas, "") != "bc" {
+		t.Fatalf("queue %v: the superseded warm head stayed, or a review-time one went", shas)
 	}
 }
 
@@ -85,22 +126,6 @@ func TestWarmRequestsNeverRetryAFailedHead(t *testing.T) {
 	}
 }
 
-// Each repository's warm share is half its share of the queue.
-func TestOneRepositoryCannotFillTheWarmTier(t *testing.T) {
-	store := testStore(t)
-	for i := 0; i < 2; i++ {
-		if err := store.EnqueueWarm(repoName, strings.Repeat(string(rune('a'+i)), 40), 16, 4, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	if err := store.EnqueueWarm(repoName, strings.Repeat("f", 40), 16, 4, time.Now()); !errors.Is(err, errRepoQueueFull) {
-		t.Fatalf("third warm entry for one repository: %v", err)
-	}
-	if err := store.Enqueue(repoName, strings.Repeat("f", 40), 16, 4, time.Now()); err != nil {
-		t.Fatalf("a review request for the same repository: %v", err)
-	}
-}
-
 // A warm entry another toolset queued stays warm when it is moved.
 func TestAMovedWarmEntryStaysWarm(t *testing.T) {
 	old := testStore(t)
@@ -125,5 +150,76 @@ func TestAReviewThroughTheAPIPromotesAWarmEntry(t *testing.T) {
 	}
 	if req, _, ok := store.Next(); !ok || req.SHA != sha1 || req.Warm {
 		t.Fatalf("%+v", req)
+	}
+}
+
+// Promotion never queues a head: an entry the worker has taken meanwhile is not written back.
+func TestPromotionNeverQueuesATakenHead(t *testing.T) {
+	store := testStore(t)
+	if err := store.Promote(repoName, sha1); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, ok := store.Next(); ok {
+		t.Fatal("promotion queued a head with no entry")
+	}
+}
+
+// A warm run gives the worker up as soon as a review-time request waits: it goes back to the
+// queue, not counted as an attempt, and runs again after the review.
+func TestAWarmRunYieldsToAWaitingReview(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "sleep")}, time.Minute)
+	store.EnqueueWarm(repoName, sha, 4, 1, time.Now())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	defer func() { cancel(); <-done }()
+	waitFor := func(what string, ok func() bool) {
+		t.Helper()
+		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal(what)
+			}
+		}
+	}
+	waitFor("the warm head never ran", func() bool { st, _ := store.Status(repoName, sha); return st.State == StateRunning })
+	review := strings.Repeat("e", 40) // not in the checkout: the review fails fast once it runs
+	store.Enqueue(repoName, review, 4, 1, time.Now())
+	waitFor("the review never ran", func() bool { st, _ := store.Status(repoName, review); return st.State == StateFailed })
+	waitFor("the warm head was not queued again", func() bool {
+		for _, e := range store.entries() {
+			if e.req.SHA == sha && e.req.Warm {
+				return true
+			}
+		}
+		return false
+	})
+	if st, _ := store.Status(repoName, sha); st.State == StateFailed || st.Attempts > 1 {
+		t.Fatalf("the yielded warm run was counted: %+v", st)
+	}
+	if dirs, _ := filepath.Glob(filepath.Join(w.scratch, "job-*")); len(dirs) > 1 {
+		t.Fatalf("the yielded run left its job directory: %v", dirs)
+	}
+}
+
+// Warming takes no head when the index volume is short of room, or cannot be measured.
+func TestWarmingStopsWhenTheIndexVolumeRunsLow(t *testing.T) {
+	api, _ := testAPI(t, Allowed)
+	h := api.Handler()
+	for _, free := range []func() (float64, error){
+		func() (float64, error) { return 0.1, nil },
+		func() (float64, error) { return 0, errors.New("statfs") },
+	} {
+		api.free = free
+		if w, _ := call(t, h, "POST", "/v1/index", "good", warmBody(sha1)); w.Code != 429 {
+			t.Fatalf("warm request on a full volume: %d", w.Code)
+		}
+	}
+	// A review-time request is not held back by it.
+	if w, _ := call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`); w.Code != 202 {
+		t.Fatalf("review request: %d", w.Code)
+	}
+	if share, err := freeShare(t.TempDir()); err != nil || share <= 0 || share > 1 {
+		t.Fatalf("freeShare: %v %v", share, err)
 	}
 }

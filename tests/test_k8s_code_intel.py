@@ -121,10 +121,12 @@ class CodeIntelManifestTests(unittest.TestCase):
         warm = self.by[("NetworkPolicy", "code-intel-warm")]["spec"]
         self.assertEqual(sorted(warm["policyTypes"]), ["Egress", "Ingress"])
         self.assertNotIn("ingress", warm)
-        self.assertEqual(warm["egress"][1], {"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel"}}}],
-                                             "ports": [{"protocol": "TCP", "port": 8080}]})
-        self.assertEqual(sorted(p["port"] for p in warm["egress"][0]["ports"]), [53, 53])
-        self.assertEqual(len(warm["egress"]), 2)
+        self.assertEqual(warm["egress"][-1], {"to": [{"podSelector": {"matchLabels": {"app.kubernetes.io/name": "code-intel"}}}],
+                                              "ports": [{"protocol": "TCP", "port": 8080}]})
+        # Otherwise DNS only.
+        for rule in warm["egress"][:-1]:
+            self.assertEqual(sorted(p["port"] for p in rule["ports"]), [53, 53])
+        self.assertEqual(len(warm["egress"]), 3)
         # One egress rule: a single address (the API server's), on the API server's ports. No DNS.
         [rule] = policy["egress"]
         [destination] = rule["to"]

@@ -54,6 +54,10 @@ class WarmRequestTests(unittest.TestCase):
         self.assertEqual(kwargs["headers"], {"Authorization": "Bearer secret-token"})
         self.assertEqual(kwargs["timeout"], warm.SECONDS)
         self.assertFalse(kwargs["follow_redirects"])
+        self.assertFalse(kwargs["trust_env"])
+        gitlab = Project("gitlab", "https://user@git.example.com/base/group/proj", "group/proj", Path("/x"),
+                         frozenset({7}), managed=True)
+        self.assertEqual(warm.repo_name(gitlab), "git.example.com/base/group/proj")
 
     def test_a_refused_or_unreachable_service_is_dropped_without_raising(self):
         refused = httpx.Response(429, json={"error": "full"}, request=httpx.Request("POST", "http://x"))
@@ -95,6 +99,34 @@ class WarmerTests(unittest.TestCase):
                 threading.Event().wait(0.05)
         self.assertEqual(asked.count(HEAD), 1)
         self.assertLessEqual(len(asked), warm.WAITING + 1, "more heads than the bound were kept")
+
+    def test_a_head_the_service_did_not_take_is_handed_over_again(self):
+        answers = iter([None, "queued"])
+        asked = []
+        done = threading.Event()
+
+        def answer(config, project, sha):
+            asked.append(sha)
+            if len(asked) == 2:
+                done.set()
+            return next(answers)
+
+        with patch.object(warm, "request", side_effect=answer):
+            warmer = warm.Warmer(("http://x", Path("/t")))
+            warmer.submit(project(), HEAD)
+            for _ in range(100):
+                if not warmer.pending:
+                    break
+                threading.Event().wait(0.02)
+            warmer.submit(project(), HEAD)  # refused the first time: asked again
+            self.assertTrue(done.wait(5))
+            for _ in range(100):
+                if not warmer.pending:
+                    break
+                threading.Event().wait(0.02)
+            warmer.submit(project(), HEAD)  # accepted: not asked again
+            threading.Event().wait(0.1)
+        self.assertEqual(asked, [HEAD, HEAD])
 
     def test_a_failing_request_does_not_stop_the_thread(self):
         done = threading.Event()
@@ -190,6 +222,20 @@ class NightlyTests(unittest.TestCase):
                     patch("sys.stdout", new_callable=io.StringIO):
                 self.assertEqual(warm.main(["--projects", str(projects)]), 0)
         self.assertEqual(seen, [("acme/repo", sha)])
+
+    def test_the_nightly_run_succeeds_with_no_managed_project_and_refuses_a_malformed_file(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            projects = Path(tmp, "projects.json")
+            env = {warm.URL: "http://code-intel:8080", warm.TOKEN: str(Path(tmp, "t"))}
+            for content, code in ((json.dumps({"projects": [{"provider": "github", "url": "https://github.com/a/b",
+                                                             "requester_ids": [7], "checkout": tmp}]}), 0),
+                                  (json.dumps({"projects": ["not an object"]}), 0),
+                                  (json.dumps({"projects": {"a": 1}}), 0),
+                                  ("not json", 2)):
+                projects.write_text(content)
+                with self.subTest(content=content), patch.dict(os.environ, env), \
+                        patch("sys.stdout", new_callable=io.StringIO), patch("sys.stderr", new_callable=io.StringIO):
+                    self.assertEqual(warm.main(["--projects", str(projects)]), code)
 
     def test_the_nightly_run_says_when_warming_is_off(self):
         with patch.dict(os.environ, {}, clear=True), patch("sys.stderr", new_callable=io.StringIO) as err:

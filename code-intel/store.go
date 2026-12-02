@@ -259,68 +259,146 @@ var (
 )
 
 // Enqueue adds a review-time request unless one is already waiting. It refuses beyond limit
-// waiting requests, or beyond limit/repos for one repository. A warm entry already waiting for
-// the head is made a review-time one, keeping its place.
+// waiting requests, or beyond limit/repos for one repository, unless a warm entry can make room:
+// warm entries yield to review-time ones. A warm entry already waiting for the head is made a
+// review-time one, keeping its place.
 func (s *Store) Enqueue(repo, sha string, limit, repos int, now time.Time) error {
-	path := s.queuePath(repo, sha)
-	if b, err := os.ReadFile(path); err == nil {
-		var r Request
-		if json.Unmarshal(b, &r) == nil && r.Warm {
-			r.Warm = false
-			b, _ = json.Marshal(r)
-			return writeAtomic(path, b)
-		}
-		return nil
+	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
+		return s.Promote(repo, sha)
 	}
 	return s.enqueue(repo, sha, limit, repos, now, false)
 }
 
-// EnqueueWarm adds a warm request unless one is already waiting. Warm requests may hold half
-// the queue (limit/2) and half of each repository's share, so warming never takes the room a
-// review-time request needs.
-func (s *Store) EnqueueWarm(repo, sha string, limit, repos int, now time.Time) error {
-	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
+// Promote makes a warm entry waiting for the head a review-time one, keeping its place. With
+// no entry it does nothing: it never queues a head the worker has just taken or finished.
+func (s *Store) Promote(repo, sha string) error {
+	path := s.queuePath(repo, sha)
+	b, err := os.ReadFile(path)
+	if err != nil {
 		return nil
+	}
+	var r Request
+	if json.Unmarshal(b, &r) != nil || !r.Warm {
+		return nil
+	}
+	r.Warm = false
+	b, _ = json.Marshal(r)
+	if _, err := os.Stat(path); err != nil {
+		return nil // taken meanwhile
+	}
+	return writeAtomic(path, b)
+}
+
+// EnqueueWarm adds a warm request: one made ahead of a review (on push, nightly) for a
+// repository's synced head. It replaces the repository's older warm entries, which name heads
+// since superseded, and is refused once warm entries hold half the queue, or when the queue or
+// the repository's share is full. A review-time request takes a warm entry's place when it
+// needs one, so warming never stands in a review's way.
+func (s *Store) EnqueueWarm(repo, sha string, limit, repos int, now time.Time) error {
+	path := s.queuePath(repo, sha)
+	if _, err := os.Stat(path); err == nil {
+		return nil
+	}
+	for _, e := range s.entries() {
+		if e.req.Warm && e.req.Repo == repo && e.path != path {
+			os.Remove(e.path)
+		}
 	}
 	return s.enqueue(repo, sha, limit, repos, now, true)
 }
 
+type queueEntry struct {
+	path string
+	req  Request
+}
+
+// entries reads this toolset's queue. An unreadable entry is left out (the worker removes junk).
+func (s *Store) entries() []queueEntry {
+	dir := filepath.Join(s.root, "queue")
+	names, err := os.ReadDir(dir)
+	if err != nil {
+		return nil
+	}
+	suffix := "-" + s.toolset.ID() + ".json"
+	var out []queueEntry
+	for _, n := range names {
+		if !strings.HasSuffix(n.Name(), suffix) {
+			continue
+		}
+		p := filepath.Join(dir, n.Name())
+		b, err := os.ReadFile(p)
+		var r Request
+		if err != nil || json.Unmarshal(b, &r) != nil {
+			continue
+		}
+		out = append(out, queueEntry{p, r})
+	}
+	return out
+}
+
+// ReviewWaiting reports a review-time request waiting in this toolset's queue.
+func (s *Store) ReviewWaiting() bool {
+	for _, e := range s.entries() {
+		if !e.req.Warm {
+			return true
+		}
+	}
+	return false
+}
+
 func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm bool) error {
 	path := s.queuePath(repo, sha)
-	entries, err := os.ReadDir(filepath.Dir(path))
+	dir := filepath.Dir(path)
+	names, err := os.ReadDir(dir)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	waiting, mine, warmWaiting, warmMine := 0, 0, 0, 0
-	for _, e := range entries {
+	waiting, mine := 0, 0
+	for _, e := range names {
 		if filepath.Ext(e.Name()) != ".json" {
 			continue
 		}
-		ours := strings.HasPrefix(e.Name(), repoID(repo)+"-")
 		waiting++
-		if ours {
+		if strings.HasPrefix(e.Name(), repoID(repo)+"-") {
 			mine++
-		}
-		if warm {
-			// The warm tier is also counted on its own: half the queue, and half a share, at most.
-			b, err := os.ReadFile(filepath.Join(filepath.Dir(path), e.Name()))
-			var r Request
-			if err == nil && json.Unmarshal(b, &r) == nil && r.Warm {
-				warmWaiting++
-				if ours {
-					warmMine++
-				}
-			}
 		}
 	}
 	share := max(1, limit/max(1, repos))
-	if waiting >= limit || warm && warmWaiting >= limit/2 {
+	if !warm && (waiting >= limit || mine >= share) {
+		// A warm entry makes room: the oldest of this repository's when its share is full, else
+		// the oldest of any.
+		var oldest *queueEntry
+		for _, e := range s.entries() {
+			if e.req.Warm && (mine < share || e.req.Repo == repo) &&
+				(oldest == nil || e.req.Requested.Before(oldest.req.Requested)) {
+				oldest = &e
+			}
+		}
+		if oldest != nil && os.Remove(oldest.path) == nil {
+			waiting--
+			if oldest.req.Repo == repo {
+				mine--
+			}
+		}
+	}
+	if waiting >= limit {
 		return errQueueFull
 	}
 	// Each configured repository may hold its share of the queue, so a caller allowed one
 	// repository cannot fill it for the others; with one repository the share is all of it.
-	if mine >= share || warm && warmMine >= share/2 {
+	if mine >= share {
 		return errRepoQueueFull
+	}
+	if warm {
+		warmWaiting := 0
+		for _, e := range s.entries() {
+			if e.req.Warm {
+				warmWaiting++
+			}
+		}
+		if warmWaiting >= max(1, limit/2) {
+			return errQueueFull
+		}
 	}
 	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC(), Warm: warm})
 	return writeAtomic(path, b)

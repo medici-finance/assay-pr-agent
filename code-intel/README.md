@@ -25,7 +25,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 
 | Request | Verb checked | Answer |
 |---|---|---|
-| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait. With `"warm": true` (asked ahead of a review, see Warming indexes) the request waits behind every review-time request, is refused (429) once warm requests hold half the queue or half a repository's share, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place. |
+| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait. With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place. |
 | `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
 | `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
 | `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
@@ -181,17 +181,28 @@ marker must not run.
 
 ## Warming indexes
 
-Two triggers keep default-branch heads indexed before `/review`. Both send `"warm": true`, so
-warming waits behind review-time requests, takes at most half the queue (and half of each
-repository's share), and never spends a failed head's attempts: it can never take the room a
-review needs, and the worker's limits, the loaded-heads bound and the retry gates are those of any
-other request. Both are off unless configured, and both fail closed: a refused, failed or
+Two triggers keep default-branch heads indexed before `/review`. Both send `"warm": true`, and a
+warm request never stands in a review's way:
+
+- it waits behind every review-time request, and makes way for one (its entry is dropped) when
+  the queue or the repository's share is full; warm entries hold at most half the queue;
+- a warm run gives the worker up as soon as a review-time request waits: it goes back to the
+  queue, not counted as an attempt, and starts again after the review;
+- it replaces the repository's older warm entry, whose head the new one supersedes;
+- it never queues a failed head again, so it spends none of a head's three attempts;
+- it is refused while less than a quarter of the index volume is free (or the free space cannot
+  be read), so warming never fills the volume review-time indexing needs. Old heads are still
+  never deleted (see Known gaps).
+
+Warming loads nothing into the api container: heads are loaded by queries only, within the same
+bounds. Both triggers are off unless configured, and both fail closed: a refused, failed or
 unreachable request is logged and dropped, never retried on the spot.
 
 - **On push**: the sync container (with `k8s/code-intel/reviewer-client.yaml` applied) asks for
-  each managed project's head after it syncs it, once per head, from a thread of its own with a
-  5-second budget per request, so a slow or absent service never holds the sync loop. At most 16
-  heads wait to be asked for; more are dropped and asked for again on the next sync.
+  each managed project's head after it syncs it, from a thread of its own with 5 seconds for each
+  phase of a request, so a slow or absent service never holds the sync loop. A head the service
+  accepted is not asked for again; one it refused, or that could not be asked, is asked for again
+  on the next sync. At most 16 heads wait to be asked for; more are dropped until the next sync.
 - **Nightly**: the `code-intel-warm` CronJob (`k8s/code-intel/warm.yaml`, after the
   repository-index CronJob) runs `cursor-review-code-intel-warm`, which asks once for each managed
   project's synced head. It catches what the sync missed: a full warm queue, a restart, a new
@@ -199,7 +210,7 @@ unreachable request is logged and dropped, never retried on the spot.
 
 Both read `REVIEW_CODE_INTEL_URL` (the service's base URL) and `REVIEW_CODE_INTEL_TOKEN` (the path
 of a projected token for the service's audience). A repository is named as `repos.json` lists it,
-host and path (`github.com/o/r`), so list each managed project under that name.
+the host and path of its URL (`github.com/o/r`), so list each managed project under that name.
 
 Pull request heads are not warmed: the sync service fetches only default branches into the shared
 checkout, and the worker indexes only commits it finds there. The reviewer is meant to query with

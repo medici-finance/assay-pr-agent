@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
+	"sync/atomic"
 	"time"
 )
 
@@ -319,7 +320,24 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			removeOrWait(ctx, path, poll)
 			continue
 		}
-		st := w.Index(ctx, req)
+		run, yielded, stop := w.yieldable(ctx, req, poll)
+		st := w.Index(run, req)
+		stop()
+		if yielded() && ctx.Err() == nil && !complete(st) {
+			// A warm run gave the worker up to a waiting review: it is queued again, not counted as
+			// an attempt, and its entry stays, behind the review. Its job directory goes now.
+			st.State, st.Indexers, st.Error, st.Updated = StateQueued, nil, "", time.Now().UTC()
+			st.Attempts--
+			if err := w.store.WriteStatus(st); err != nil {
+				log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
+			}
+			if old, err := filepath.Glob(filepath.Join(w.scratch, "job-*")); err == nil {
+				for _, dir := range old {
+					os.RemoveAll(dir)
+				}
+			}
+			continue
+		}
 		if ctx.Err() != nil && !complete(st) {
 			// Shutting down: the request stays queued and runs again. Its status says queued,
 			// keeping the attempt count, so the next worker neither takes it for a run that
@@ -343,6 +361,36 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 		removeOrWait(ctx, path, poll)
 	}
+}
+
+// yieldable gives a warm request's run a context that ends as soon as a review-time request
+// waits, so warming never holds the worker from a review. For a review-time request it is ctx.
+func (w *Worker) yieldable(ctx context.Context, req Request, poll time.Duration) (context.Context, func() bool, func()) {
+	if !req.Warm {
+		return ctx, func() bool { return false }, func() {}
+	}
+	run, cancel := context.WithCancel(ctx)
+	var yielded atomic.Bool
+	done := make(chan struct{})
+	go func() {
+		tick := time.NewTicker(poll)
+		defer tick.Stop()
+		for {
+			select {
+			case <-done:
+				return
+			case <-run.Done():
+				return
+			case <-tick.C:
+				if w.store.ReviewWaiting() {
+					yielded.Store(true)
+					cancel()
+					return
+				}
+			}
+		}
+	}()
+	return run, yielded.Load, func() { close(done); cancel() }
 }
 
 // documentPrefix is where an index's document paths start, relative to the snapshot root:

@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 )
 
@@ -23,6 +24,9 @@ type APIConfig struct {
 	MaxQueue     int
 	MaxLoaded    int   // heads kept decoded in memory
 	MaxLoadBytes int64 // total .scip bytes of one head that may be loaded
+	// WarmMinFree is the share of the index volume that must be free for a warm request to be
+	// queued: warming never fills the volume that review-time indexing needs.
+	WarmMinFree float64
 }
 
 // maxAttempts is how many times a head is indexed before a failure stands.
@@ -35,7 +39,7 @@ const authTimeout = 3 * time.Second
 const failedRetry = 10 * time.Minute
 
 var DefaultAPIConfig = APIConfig{QueryTimeout: 2 * time.Second, LoadTimeout: 60 * time.Second, MaxResults: 100,
-	MaxQueue: 64, MaxLoaded: 2, MaxLoadBytes: MaxIndexBytes}
+	MaxQueue: 64, MaxLoaded: 2, MaxLoadBytes: MaxIndexBytes, WarmMinFree: 0.25}
 
 // MaxIndexBytes bounds the .scip bytes of one head: the worker refuses a larger index and the
 // API never loads more. Loading takes about 3 times the file size at its peak (a 147 MB Go
@@ -53,6 +57,8 @@ type API struct {
 	logf     func(string, ...any)
 	// loader decodes a head's indexes; tests replace it.
 	loader func(ctx context.Context, dir string, st Status) (*Head, error)
+	// free is the share of the index volume left free; tests replace it.
+	free func() (float64, error)
 
 	slots chan struct{} // one load at a time
 	queue sync.Mutex    // serializes the queue's count and write
@@ -81,6 +87,7 @@ func NewAPI(cfg APIConfig, store *Store, repos Repos, auth Authorizer) *API {
 	a := &API{cfg: cfg, store: store, repos: repos, auth: auth, logf: log.Printf, loaded: map[string]*loading{},
 		failures: map[string]failure{}, slots: make(chan struct{}, 1)}
 	a.loader = a.load
+	a.free = func() (float64, error) { return freeShare(store.root) }
 	return a
 }
 
@@ -191,10 +198,11 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 		st.State == StateReady:
 		if st.State == StateQueued && !body.Warm {
 			// A review now waits for a head warming queued: it leaves the warm tier, in its place.
+			// Promote only rewrites a waiting entry: one the worker has taken meanwhile stays taken.
 			a.queue.Lock()
-			err = a.store.Enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
+			err = a.store.Promote(body.Repo, body.SHA)
 			a.queue.Unlock()
-			if err != nil && !errors.Is(err, errQueueFull) && !errors.Is(err, errRepoQueueFull) {
+			if err != nil {
 				errorJSON(w, http.StatusInternalServerError, "could not queue")
 				return
 			}
@@ -205,6 +213,11 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	// not indexed, or failed long enough ago: (re)queue.
 	enqueue := a.store.Enqueue
 	if body.Warm {
+		// Fail closed: a volume that is short of room, or that cannot be measured, takes no warm head.
+		if free, err := a.free(); err != nil || free < a.cfg.WarmMinFree {
+			errorJSON(w, http.StatusTooManyRequests, "the index volume has too little room to warm")
+			return
+		}
 		enqueue = a.store.EnqueueWarm
 	}
 	a.queue.Lock()
@@ -531,4 +544,16 @@ func inside(docs []Document, prefix string) []Document {
 		kept = append(kept, d)
 	}
 	return kept
+}
+
+// freeShare is the share of the file system holding dir that an unprivileged writer may still use.
+func freeShare(dir string) (float64, error) {
+	var st syscall.Statfs_t
+	if err := syscall.Statfs(dir, &st); err != nil {
+		return 0, err
+	}
+	if st.Blocks == 0 {
+		return 0, errors.New("file system reports no blocks")
+	}
+	return float64(st.Bavail) / float64(st.Blocks), nil
 }

@@ -92,6 +92,18 @@ spec:
           port: 53
         - protocol: TCP
           port: 53
+    # DNS on port 53 to any other destination, as pr-agent-egress allows: NodeLocal DNSCache and,
+    # on CNIs that evaluate egress before Service DNAT, the kube-dns Service address.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: ::/0
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
     - to:
         - podSelector:
             matchLabels:

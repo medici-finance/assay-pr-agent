@@ -25,7 +25,7 @@ from .source import ReviewError, git
 log = logging.getLogger(__name__)
 URL = "REVIEW_CODE_INTEL_URL"
 TOKEN = "REVIEW_CODE_INTEL_TOKEN"
-# One request's whole budget: warming never waits on a slow service.
+# Each phase of one request (connect, send, read) has this long: warming never waits on a slow service.
 SECONDS = 5
 # Heads waiting to be asked for; more are dropped, not queued without bound.
 WAITING = 16
@@ -44,8 +44,10 @@ def settings():
 
 
 def repo_name(project):
-    """The repository's name as code-intel's repos.json lists it: host and path, as in github.com/o/r."""
-    return f"{urlsplit(project.url).netloc}/{project.slug}"
+    """The repository's name as code-intel's repos.json lists it: host and path, as in github.com/o/r,
+    the path the checkout is synced under."""
+    parts = urlsplit(project.url)
+    return f"{parts.netloc.rsplit('@', 1)[-1]}/{parts.path.strip('/')}"
 
 
 def head(checkout):
@@ -63,9 +65,10 @@ def request(config, project, sha):
     name = repo_name(project)
     try:
         token = token_path.read_text().strip()
+        # No proxy from the environment: the service is in the cluster, and the token goes to it alone.
         response = httpx.post(url + "/v1/index", json={"repo": name, "sha": sha, "warm": True},
                               headers={"Authorization": "Bearer " + token}, timeout=SECONDS,
-                              follow_redirects=False)
+                              follow_redirects=False, trust_env=False)
     except (OSError, httpx.HTTPError) as err:
         log.warning("Code-intel warming skipped %s: %s", name, type(err).__name__)
         return None
@@ -86,27 +89,36 @@ class Warmer:
     def __init__(self, config):
         self.config = config
         self.waiting = queue.Queue(maxsize=WAITING)
-        self.asked = {}  # project key: the head last handed over
+        self.lock = threading.Lock()
+        self.asked = {}  # project key: the head the service last accepted
+        self.pending = set()  # (project key, head) handed over and not yet answered
         self.thread = threading.Thread(target=self.run, name="code-intel-warm", daemon=True)
         self.thread.start()
 
     def submit(self, project, sha):
-        """Hand over a head once: the same head is not asked for again while it stays synced."""
-        if sha is None or self.asked.get(project.key) == sha:
-            return
-        try:
-            self.waiting.put_nowait((project, sha))
-        except queue.Full:
-            return  # dropped, and asked for again on the next sync
-        self.asked[project.key] = sha
+        """Hand over a head unless the service accepted it already or it waits: one the service
+        refused, or that could not be asked, is handed over again on the next sync."""
+        with self.lock:
+            if sha is None or self.asked.get(project.key) == sha or (project.key, sha) in self.pending:
+                return
+            try:
+                self.waiting.put_nowait((project, sha))
+            except queue.Full:
+                return  # dropped, and handed over again on the next sync
+            self.pending.add((project.key, sha))
 
     def run(self):
         while True:
             project, sha = self.waiting.get()
+            state = None
             try:
-                request(self.config, project, sha)
+                state = request(self.config, project, sha)
             except Exception as err:  # noqa: BLE001  Warming must never stop the sync service.
                 log.warning("Code-intel warming failed for %s: %s", repo_name(project), type(err).__name__)
+            with self.lock:
+                self.pending.discard((project.key, sha))
+                if state is not None:
+                    self.asked[project.key] = sha
 
 
 def warmer():
@@ -128,8 +140,9 @@ def main(argv=None):
     from .config import parse_projects
     try:
         rows = json.loads(options.projects.read_text())["projects"]
-        projects = parse_projects([row for row in rows if row.get("managed") is True]).values()
-    except (OSError, ValueError, KeyError, TypeError) as err:
+        managed = [row for row in rows if isinstance(row, dict) and row.get("managed") is True]
+        projects = parse_projects(managed).values() if managed else []
+    except (OSError, ValueError, KeyError, TypeError, AttributeError) as err:
         print(f"projects unreadable: {type(err).__name__}", file=sys.stderr)
         return 2
     for project in projects:
