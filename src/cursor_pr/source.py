@@ -267,10 +267,17 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         elif keep is not None:
             try:
                 private_file(kept, keep)
-                # A whole body kept by an earlier build for the same comment is no longer read.
-                (directory / (keys[0] + ".body")).unlink(missing_ok=True)
             except OSError as err:  # A replay then posts every finding past the cap again: twice, never nowhere.
                 log.warning("Could not keep the publication record (%s)", type(err).__name__)
+                try:  # An earlier attempt's record would not describe this body.
+                    kept.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        if keep is not None:
+            try:  # A whole body an earlier build kept for this comment is no longer read.
+                (directory / (keys[0] + ".body")).unlink(missing_ok=True)
+            except OSError:
+                pass
         marker = None
         if recovery is not None and not posted:
             path, outcome = recovery

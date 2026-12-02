@@ -471,6 +471,54 @@ class MoreFindingsTests(unittest.TestCase):
             recorded = list(publications.glob("*.shown"))
             self.assertEqual(len(recorded), 1)
             self.assertLess(recorded[0].stat().st_size, 4096)
+            # A body an earlier build kept beside a summary already posted is removed on the next run.
+            stale = recorded[0].with_suffix(".body")
+            stale.write_text("an earlier build's kept body")
+            cli.publish("acme/app#1", self.head, report, project=self.project(tmp), state=Path(tmp))
+            self.assertFalse(stale.exists())
+
+    def test_a_retry_never_takes_a_summary_past_its_limit_of_follow_ups(self):
+        report = self.receipted(self.report(6, 80, message="m" * 900))
+        sent, failing = [], [False]
+
+        def forge(verb, project, *, publication, **_):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                if failing[0]:
+                    failing[0] = False
+                    raise source.ReviewError("interrupted")
+                sent.append(publication["Body"])
+
+        with patch.object(more_findings, "MAX_FOLLOW_UPS", 2), tempfile.TemporaryDirectory() as tmp, \
+                patch.object(source, "run_forge", side_effect=forge):
+            # Run 1 posts the summary and both follow-ups; the second counts the findings past the limit.
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(len(sent), 3)
+            self.assertIn("not posted: past the limit of 2 follow-up comments", sent[-1])
+            # A retry posts none of the findings held back past the limit.
+            cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp), state=Path(tmp))
+            self.assertEqual(len(sent), 3)
+        sent.clear()
+        with patch.object(more_findings, "MAX_FOLLOW_UPS", 2), tempfile.TemporaryDirectory() as tmp, \
+                patch.object(source, "run_forge", side_effect=forge):
+            # Run 1 posts the summary and one follow-up, then fails; a retry may post only one more.
+            calls = [0]
+            original = forge
+
+            def failing_second(verb, project, *, publication, **options):
+                if verb == "comment" and not publication["AlreadyPosted"]:
+                    calls[0] += 1
+                    if calls[0] == 3:
+                        raise source.ReviewError("interrupted")
+                return original(verb, project, publication=publication, **options)
+
+            with patch.object(source, "run_forge", side_effect=failing_second):
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+                cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
+                            state=Path(tmp))
+        self.assertEqual(len(sent), 3, "the summary and two follow-ups in all")
 
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))

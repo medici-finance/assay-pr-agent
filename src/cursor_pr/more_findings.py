@@ -58,7 +58,7 @@ def fitted_section(rows, cap, spare, held=None):
     return best
 
 
-def follow_ups(heading, rows, *, first, total, cap):
+def follow_ups(heading, rows, *, first, total, cap, limit=MAX_FOLLOW_UPS):
     """The follow-up comments for `rows`: the findings past the cap from the `first` of them (1-based) of `total`."""
     room = COMMENT_BYTES - FOLLOW_UP_RESERVE
     chunks, current, used = [], [], 0
@@ -71,8 +71,9 @@ def follow_ups(heading, rows, *, first, total, cap):
         used += size
     if current:
         chunks.append(current)
-    withheld = sum(len(chunk) for chunk in chunks[MAX_FOLLOW_UPS:])
-    chunks = chunks[:MAX_FOLLOW_UPS]
+    # `limit`: the follow-ups this summary may still have, after those an earlier run posted.
+    withheld = sum(len(chunk) for chunk in chunks[max(limit, 0):])
+    chunks = chunks[:max(limit, 0)]
     comments, number = [], first
     for index, chunk in enumerate(chunks, 1):
         last = number + len(chunk) - 1

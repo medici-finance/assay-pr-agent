@@ -1100,6 +1100,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
 
         def format_security(lines, attribution):
             # The retry keys (attribution=False) name the findings past the cap by a digest instead.
+            if attribution:
+                held["shown"] = 0  # Set again by the section this rendering fits, if it fits one.
             text = "\n".join(security.comment(report, receipt_lines=lines, attribution=attribution,
                                                past_cap=attribution, held=held if attribution else None)) + "\n"
             return text if attribution else past_cap_digest(report) + text
@@ -1300,6 +1302,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     extra_label = "Not reviewed" if failed_coverage else "Not reviewed (token limit)"
     extra = [f"- {extra_label}: {extra_coverage} more files"] if extra_coverage else []
     def format_comment(lines, attribution):
+        if attribution:
+            held["shown"] = 0  # Set again by the section this rendering fits, if it fits one.
         footer = receipt.footer(lines, report.get("receipt") if attribution else None)
         header = top + (past_header if attribution else
                         [line for line in [past_cap_digest(report).rstrip("\n")] if line])
@@ -1486,22 +1490,29 @@ def follow_up_record(project, number, head, state, summary, options):
 
 
 def followed(record):
+    """(identities the follow-ups carried or held back, follow-ups posted) from the record beside the summary."""
     try:
-        value = json.loads(record.read_text(encoding="utf-8")) if record is not None else []
+        value = json.loads(record.read_text(encoding="utf-8")) if record is not None else {}
     except (OSError, ValueError):
-        return set()
-    return {key for key in value if isinstance(key, str)} if isinstance(value, list) else set()
+        return set(), 0
+    if not isinstance(value, dict):
+        return set(), 0
+    keys, posts = value.get("ids"), value.get("posts")
+    return ({key for key in keys if isinstance(key, str)} if isinstance(keys, list) else set(),
+            posts if type(posts) is int and posts >= 0 else 0)
 
 
-def remember_followed(record, keys):
-    """Add findings a follow-up carried to the record, under a lock, so no later run posts them again."""
+def remember_followed(record, keys, posts=0):
+    """Add findings a follow-up carried (or the last one held back) and the follow-ups posted to the record,
+    under a lock, so no later run posts them again or goes past the summary's limit of follow-ups."""
     if record is None:
         return
     try:
         record.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         with (record.parent / (record.name + ".lock")).open("a") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            private_file(record, json.dumps(sorted(followed(record) | set(keys))))
+            done, count = followed(record)
+            private_file(record, json.dumps({"ids": sorted(done | set(keys)), "posts": count + posts}))
     except OSError as err:  # A later run may then post them again: twice, never nowhere.
         print(f"cursor-review: could not record a posted follow-up: {type(err).__name__}", file=sys.stderr)
 
@@ -1515,11 +1526,13 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
     reading a body: a retry whose screening or layout differs skips every finding already posted. The summary
     is already public, so a follow-up that fails stops the rest and is recorded in the report, never turning
     the summary's publication into a failure. An automatic review rechecks its eligibility before each one."""
-    done = set(shown_ids) | followed(record)
+    done, earlier = followed(record)
+    done |= set(shown_ids)
     left = [(key, row) for key, row in items if key not in done]
     rows = [row for _, row in items]
     shown = len(items) - len(left)
-    bodies = more_findings.follow_ups(heading, [row for _, row in left], first=shown + 1, total=len(rows), cap=cap)
+    bodies = more_findings.follow_ups(heading, [row for _, row in left], first=shown + 1, total=len(rows), cap=cap,
+                                      limit=more_findings.MAX_FOLLOW_UPS - earlier)
     posted = 0
     try:
         for body in bodies:
@@ -1529,7 +1542,9 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
                 before_post()
             post_comment(project, number, head, body, state)
             posted += 1
-            remember_followed(record, [key for key, row in left if f"\n{row}\n" in body])
+            # The last one also settles the findings past the limit it counts as not posted.
+            carried = left if posted == len(bodies) else [(key, row) for key, row in left if f"\n{row}\n" in body]
+            remember_followed(record, [key for key, _ in carried], posts=1)
     except Exception as err:  # noqa: BLE001  The summary is public: nothing here may undo its publication.
         print(f"cursor-review: follow-up comment {posted + 1} of {len(bodies)} was not posted: "
               f"{type(err).__name__}", file=sys.stderr)
