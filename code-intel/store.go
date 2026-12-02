@@ -90,16 +90,23 @@ var (
 	fullSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 )
 
-// Repo is one repository the service may index, by the name callers use.
+// Repo is one repository the service may index, by the name callers use. Its commits come
+// from code-intel's own clone of Remote (fetch.go); only the local index command, for the
+// comparison script, reads a Checkout instead.
 type Repo struct {
 	Name     string `json:"name"`
-	Checkout string `json:"checkout"`
+	Checkout string `json:"checkout,omitempty"`
+	Remote   string `json:"remote,omitempty"`
+	// Token names the key of the fetch credentials Secret that holds a read-only token for a
+	// private repository. A public one has none.
+	Token string `json:"token,omitempty"`
 }
 
 type Repos map[string]Repo
 
-// LoadRepos reads {"repos": [{"name": ..., "checkout": ...}]}. Callers can only name a
-// repository listed here; they never pass a path.
+// LoadRepos reads {"repos": [{"name": ..., "remote": ..., "token": ...}]}. Callers can only
+// name a repository listed here; they never pass a path. A "checkout" is refused: nothing mounts
+// one any more, and a leftover entry from before must stop the service, not fail every head.
 func LoadRepos(path string) (Repos, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -113,8 +120,17 @@ func LoadRepos(path string) (Repos, error) {
 	}
 	out := Repos{}
 	for _, r := range raw.Repos {
-		if r.Name == "" || len(r.Name) > 256 || !filepath.IsAbs(r.Checkout) {
-			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and an absolute checkout", path)
+		if r.Name == "" || len(r.Name) > 256 || r.Remote == "" {
+			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and a remote", path)
+		}
+		if r.Checkout != "" {
+			return nil, fmt.Errorf("repos %s: %q: \"checkout\" is no longer read; name the repository's https \"remote\" (code-intel/README.md, upgrading)", path, r.Name)
+		}
+		if err := validRemote(r.Remote); err != nil {
+			return nil, fmt.Errorf("repos %s: %q: %w", path, r.Name, err)
+		}
+		if r.Token != "" && !credentialName.MatchString(r.Token) {
+			return nil, fmt.Errorf("repos %s: %q: a token names a key of the fetch credentials, for a remote", path, r.Name)
 		}
 		if _, dup := out[r.Name]; dup {
 			return nil, fmt.Errorf("repos %s: %q is listed twice", path, r.Name)
@@ -170,10 +186,13 @@ type Status struct {
 	State   string    `json:"state"`
 	Updated time.Time `json:"updated"`
 	// Attempts counts the runs of this head, including one the worker died in.
-	Attempts int          `json:"attempts,omitempty"`
-	Snapshot *Snapshot    `json:"snapshot,omitempty"`
-	Indexers []IndexerRun `json:"indexers,omitempty"`
-	Error    string       `json:"error,omitempty"`
+	Attempts int `json:"attempts,omitempty"`
+	// Unavailable marks a failure that was not the commit's (the fetch service or the forge
+	// could not serve it), which spent no attempt: a warm request may retry it after failedRetry.
+	Unavailable bool         `json:"unavailable,omitempty"`
+	Snapshot    *Snapshot    `json:"snapshot,omitempty"`
+	Indexers    []IndexerRun `json:"indexers,omitempty"`
+	Error       string       `json:"error,omitempty"`
 }
 
 type Request struct {
@@ -183,6 +202,10 @@ type Request struct {
 	// Warm marks a request made ahead of a review (on push, nightly) rather than by one: it waits
 	// behind every review-time request and holds at most half the queue.
 	Warm bool `json:"warm,omitempty"`
+	// Tip, when set, is the sequence number of the latest warm request that named this head as
+	// its repository's default-branch head. It is apart from Warm, the queue's priority: a review
+	// that promotes the entry keeps it. The worker records the head as the tip once it is indexed.
+	Tip int64 `json:"tip,omitempty"`
 }
 
 type Store struct {
@@ -191,6 +214,8 @@ type Store struct {
 	// lastRepo is the repository Next returned last.
 	mu       sync.Mutex
 	lastRepo string
+	// tipMu orders the worker's tip writes (RecordTip).
+	tipMu sync.Mutex
 	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
 	beforeRename func(dir string)
 }
@@ -301,7 +326,7 @@ func (s *Store) Enqueue(repo, sha string, limit, repos int, now time.Time) error
 	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
 		return s.Promote(repo, sha)
 	}
-	return s.enqueue(repo, sha, limit, repos, now, false)
+	return s.enqueue(repo, sha, limit, repos, now, false, 0)
 }
 
 // Promote makes a warm entry waiting for the head a review-time one, keeping its place. With
@@ -330,11 +355,18 @@ func (s *Store) Promote(repo, sha string) error {
 // the repository's share is full. A review-time request takes a warm entry's place when it
 // needs one, so warming never stands in a review's way.
 func (s *Store) EnqueueWarm(repo, sha string, limit, repos int, now time.Time) error {
-	path := s.queuePath(repo, sha)
-	if _, err := os.Stat(path); err == nil {
+	return s.EnqueueTip(repo, sha, 0, limit, repos, now)
+}
+
+// EnqueueTip is EnqueueWarm for a warm request admitted with sequence number tip: the entry
+// carries it, so the worker records the head as the repository's tip once it is indexed. An
+// entry already there is left as it is: only the worker and a promotion, which keeps the tip,
+// rewrite an entry.
+func (s *Store) EnqueueTip(repo, sha string, tip int64, limit, repos int, now time.Time) error {
+	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
 		return nil
 	}
-	return s.enqueue(repo, sha, limit, repos, now, true)
+	return s.enqueue(repo, sha, limit, repos, now, true, tip)
 }
 
 type queueEntry struct {
@@ -378,7 +410,7 @@ func (s *Store) running(e queueEntry) bool {
 // writeEntry writes a queue entry; tests replace it.
 var writeEntry = writeAtomic
 
-func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm bool) error {
+func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm bool, tip int64) error {
 	path := s.queuePath(repo, sha)
 	dir := filepath.Dir(path)
 	names, err := os.ReadDir(dir)
@@ -450,7 +482,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 			return errQueueFull
 		}
 	}
-	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC(), Warm: warm})
+	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC(), Warm: warm, Tip: tip})
 	// The replacement first: a failed write keeps the entry it would have superseded.
 	if err := writeEntry(path, b); err != nil {
 		return err

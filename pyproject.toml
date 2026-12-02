@@ -25,6 +25,7 @@ cursor-review-rerun = "cursor_pr.native_rerun:main"
 cursor-review-index = "cursor_pr.repo_index:main"
 cursor-review-code-intel-warm = "cursor_pr.code_intel_warm:main"
 review-bench = "cursor_pr.bench:main"
+review-triage = "cursor_pr.triage:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

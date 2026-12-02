@@ -776,6 +776,69 @@ func TestAWarmQueuedHeadIsKept(t *testing.T) {
 	}
 }
 
+func TestAFetchedRepositorysWarmedHeadIsItsTip(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	warmed := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	old := head(t, store, sha2, StateReady, 10, now.Add(-30*24*time.Hour))
+	// No checkout to read: the ref reader is never asked.
+	tips := func(context.Context, string) (map[string]bool, error) { return nil, errors.New("no checkout") }
+	repos := Repos{repoName: {Name: repoName, Remote: "https://h/o/r"}}
+	if err := store.RecordTip(repoName, sha1, 1); err != nil {
+		t.Fatal(err)
+	}
+	evicted, err := store.Evict(context.Background(), testPolicy, repos, tips, now)
+	if err != nil || !exists(warmed) || exists(old) || len(evicted) != 1 {
+		t.Fatalf("warmed kept=%v old kept=%v evicted=%v %v", exists(warmed), exists(old), evicted, err)
+	}
+	// A newer warm head takes its place, as a moved branch would.
+	if err := store.RecordTip(repoName, sha3, 2); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := store.Evict(context.Background(), testPolicy, repos, tips, now); err != nil || exists(warmed) {
+		t.Fatalf("the old tip was kept: %v", err)
+	}
+	// A tip that cannot be read keeps every head, as unreadable refs do.
+	kept := head(t, store, sha2, StateReady, 10, now.Add(-30*24*time.Hour))
+	os.WriteFile(filepath.Join(store.tipsDir(), repoID(repoName)), []byte("junk"), 0o640)
+	if _, err := store.Evict(context.Background(), testPolicy, repos, tips, now); err == nil || !exists(kept) {
+		t.Fatalf("an unreadable tip removed a head: %v", err)
+	}
+}
+
+// A tip is replaced only by one named by a newer warm request, whatever order the runs end in.
+func TestATipIsReplacedOnlyByANewerOne(t *testing.T) {
+	store := testStore(t)
+	tipIs := func(want string) {
+		t.Helper()
+		if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[want] || len(tip) != 1 {
+			t.Fatalf("want %s: %v %v", want, tip, err)
+		}
+	}
+	if err := store.RecordTip(repoName, sha2, 20); err != nil {
+		t.Fatal(err)
+	}
+	// An older warm head that finishes later.
+	if err := store.RecordTip(repoName, sha1, 10); err != nil {
+		t.Fatal(err)
+	}
+	tipIs(sha2)
+	// The branch moved back to an older head, named by a newer request.
+	if err := store.RecordTip(repoName, sha1, 30); err != nil {
+		t.Fatal(err)
+	}
+	tipIs(sha1)
+	// The same head named again by a newer request keeps it, with the newer sequence: a run of
+	// an older request that ends now does not take it.
+	if err := store.RecordTip(repoName, sha1, 40); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordTip(repoName, sha2, 35); err != nil {
+		t.Fatal(err)
+	}
+	tipIs(sha1)
+}
+
 func TestAQueryRefreshesTheUseMarkWholeOrByModule(t *testing.T) {
 	for _, byModule := range []bool{false, true} {
 		api, store := testAPI(t, Allowed)
