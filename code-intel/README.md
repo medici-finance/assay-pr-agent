@@ -274,7 +274,10 @@ status write, or the last time the api container served a query from it or answe
 an index request for it. The api marks a head each time, at most once a minute. The worker makes
 each mark group-writable, and an api that does not own a mark sets it to the current time, which
 needs only write permission: the two containers may run as different users that share the
-volume's group (`fsGroup`).
+volume's group (`fsGroup`). A mark made before marks were group-writable is widened only by the
+pass that reads it, so run the worker for one pass before moving the containers to different users.
+If you split them in the same rollout instead, a head the api used but could not mark may be
+removed on that first pass: it answers `not_indexed` until it is indexed again.
 
 Eviction fails closed. These heads are always kept:
 
@@ -324,11 +327,17 @@ the api still holds it in memory, until a new index request indexes it again. Wh
 heads alone exceed the budget, nothing more is removed and the worker logs it, as it logs a head
 it failed to remove, a directory it cannot list and a use mark it cannot make. A directory it
 cannot list also makes the size rule wait, since the bytes under it cannot be counted. What a deletion
-leaves behind still counts toward the budget until a later pass deletes it, and while that
-leftover cannot be deleted the size rule waits, from the failed deletion on, as it does for
-unreadable refs, and the worker logs that the trash holds it over budget. Whenever the size rule
-waits, for trash, unreadable refs or a directory it cannot list, the worker still logs that the
-tree is over budget and why. Ref tips
+leaves behind stays in the trash until a later pass deletes it. No removal can give those bytes
+back, so the size rule never takes a head for them: it weighs the live heads alone against the
+budget, and a small remnant does not stop it. A deletion that fails stops the size rule for the
+rest of that pass, and while the trash earlier passes left holds more than 1% of the budget, more
+than 16 entries, or anything that cannot be listed or measured, the rule waits. Deletions that keep
+failing therefore take at most one head a pass out of service through the size rule, and at most
+about 16 before the rule waits, fewer when what they leave holds 1% of the budget. When the trash
+takes the volume over the budget, the worker logs that. Whenever the tree is over budget, because
+of trash, protected heads, or unreadable refs or a directory the size rule waits for, the worker
+logs it and why, and says when the figure is an estimate because some bytes could not be counted.
+When what it could count fits but some could not be counted, it logs that it cannot tell. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
 and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
 Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable
@@ -341,8 +350,16 @@ is made for it, so a full volume can still be evicted. If the worker stops in be
 the pending head back where it came from, whether or not its status can still be read, and
 finishes only the deletions that were confirmed. This recovery runs even while both rules are off.
 A pending head whose place now holds a ready head of the same commit is removed; one whose place
-holds anything else is kept and reported. The trash directory an earlier version used is drained
-the same way.
+holds anything else is kept and reported, and as trash past its share of the budget it holds the
+size rule until an operator removes it. A pass only ever moves a directory, so a link or a file
+under a pending name is never put back: it stays in the trash and is reported, and it never makes
+the size rule wait (a file's bytes still show when the worker logs the tree over budget). The trash
+directory an earlier version used is drained the same way, except
+that an entry there whose `head` is a link or a file is kept with whatever sits beside it: those
+files, and a file at `head` itself, count as trash, and past the trash's share of the budget they
+hold the size rule until an operator removes the entry. An earlier version never reads the
+`indexes/evicting-*` names, so after a rollback, what a stopped pass left there is neither put
+back nor deleted: it takes room, unserved, until this version runs again.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
@@ -525,12 +542,29 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   merges their answers in path order. The worker records each module's path and the modules
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
   512 bytes; past that, or for a require that does not decode, a module is taken to require
-  anything; a module path over 512 bytes, or one that does not decode, is treated as
-  unknown, so the module may define anything and is always searched). References to a symbol of a
-  module no `go.mod` names (the standard library) search the asking module only, and list the
-  other modules in `incomplete`. Its definition asked by position comes from the asking module
-  alone: no module of the head defines it, unless one whose `go.mod` could not be read does,
-  and those are listed;
+  anything; a `go.mod` whose `go` directive is missing or before 1.17, which need not list
+  every module it imports from, is taken to require what it lists and any dependency
+  (recorded beside the modules it names, which stay named; a module of the head it must
+  still name with a `replace`; a head indexed before this was recorded searches a module
+  whose path is unknown whatever it lists, as it did then); a module path over 512 bytes, one that does not
+  decode, or one two modules declare, is treated as unknown, so the module may define
+  anything). A module taken to require anything is searched too, after those that name the
+  module, and so is one whose path is unknown when the symbol is of the head's own modules
+  (scip-go gives them the commit as their version) and no module has the symbol's module
+  path, or when its requires could not be read. References to a dependency no `go.mod` names
+  (one that only such modules may require) search the asking module and those, and list the other
+  modules in `incomplete`. References to the standard library search the asking module only,
+  and list the others: any module may use it, so it would load them all (a module of the head
+  that declares its path names its own symbols with the commit, and those are searched as any
+  other module's);
+- `definition` of a symbol of the head's own modules (scip-go gives them the commit as their
+  version) whose module is no module's path, and which the asking module does not define,
+  searches the modules whose path is unknown, as many as fit (the same rule as a
+  `references` search), and lists the rest in `incomplete`. When one or more of those use the
+  symbol and none defines it, the answer is `ok` with no results, as when the asking module
+  uses a symbol it neither defines nor declares. A dependency's or the standard
+  library's definition is answered by the asking module; a module whose path is unknown is
+  not loaded to look for its definition, but listed;
 - a `references` search searches the asking module, then the defining one, then the others,
   while together they fit half the cache by their estimated heap and by its entries
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
@@ -538,11 +572,16 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
   A module already loaded is always searched, as using it loads and evicts nothing; its heap
   and its entry still count toward what a later load must fit beside.
-  The first that would not fit ends the search, and the rest are listed in
-  `incomplete`: otherwise each retry would evict what the last one loaded, and time out;
-- a query by symbol starts from the module that defines it, or else one that requires it (a
-  `definition` lists the others that do in `incomplete`; `references` searches them too), or else (the standard library) the first module, with
-  the others in `incomplete`.
+  The first module that would not fit, and every later one not loaded already, is listed in
+  `incomplete` (otherwise each retry would evict what the last one loaded, and time out); a
+  module loaded already after it is still searched;
+- a query by symbol starts from the module that defines it, or else the first one that may
+  require it (it names it, is taken to require anything, or its path is unknown), or else (the
+  standard library, or a dependency no `go.mod` names) the first module, as before modules
+  metadata was recorded: that metadata only adds modules to search after the starting one,
+  and never moves the start. `references` searches the others that may refer to it too. A
+  `definition` lists them in `incomplete` unless the starting module knows the symbol (or one
+  whose path is unknown defines it) and no module that could define it was left unsearched.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

@@ -381,8 +381,14 @@ func (s *Store) statusPlace(moved string) (string, error) {
 }
 
 // restore puts a head moved out by a pass that stopped before confirming it back at dst. It never
-// replaces a head that is there.
+// replaces a head that is there. Only a real directory goes back: a pass only ever moves one, so a
+// link or a file under a trash name is not a head, and it is left where it is.
 func (s *Store) restore(moved, dst string) error {
+	if info, err := os.Lstat(moved); err != nil {
+		return err
+	} else if !info.IsDir() {
+		return errNotAHead
+	}
 	if _, err := os.Lstat(dst); err == nil {
 		// Only a ready head of the same commit makes this copy redundant; anything else in its place
 		// (a failed or partial run) leaves the copy kept and reported.
@@ -405,6 +411,9 @@ var toolsetID = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // errPlaceTaken is a pending head whose place holds the same head, indexed again since it moved.
 var errPlaceTaken = errors.New("the head was indexed again in its place")
+
+// errNotAHead is a pending trash entry that is not a directory, so no pass moved it there.
+var errNotAHead = errors.New("it is not a directory, so it is left in the trash")
 
 // RefTips lists the commits the checkout's refs and HEAD point at, every tag peeled however deeply
 // tags nest. A tag of a tree or a blob names no commit, so no head, and is skipped. A checkout with no
@@ -500,8 +509,29 @@ var errOverBudget = errors.New("the index tree is over its budget; every head le
 // not read.
 var errRuleWaits = errors.New("the index tree is over its budget, and the size rule waits for what the pass could not read")
 
-// errTrashHolds reports a pass that stopped the size rule because trash it cannot delete holds bytes.
-var errTrashHolds = errors.New("the index tree is over its budget, and the size rule waits until the trash can be emptied")
+// errDeleteFailed reports a pass over budget whose size rule stopped after a deletion failed.
+var errDeleteFailed = errors.New("the index tree is over its budget, and the size rule stopped for this pass after a deletion failed")
+
+// trashSlack: trash left by earlier passes holding more than 1/trashSlack of the budget makes the
+// size rule wait.
+const trashSlack = 100
+
+// trashSlackEntries: more trash entries than this, left by earlier passes, also make the size rule
+// wait, however few bytes they hold: deletions that keep failing while leaving almost nothing
+// (an empty directory that cannot be removed) would otherwise pile up one entry a pass, and every
+// pass would retry and report each of them.
+const trashSlackEntries = 16
+
+// errTrashWaits reports a pass over budget whose size rule waits for trash earlier passes left.
+var errTrashWaits = errors.New("the index tree is over its budget, and the size rule waits for trash the pass could not empty")
+
+// errBudgetUnknown reports a pass whose counted bytes fit the budget while some could not be
+// counted, so whether the tree fits cannot be told.
+var errBudgetUnknown = errors.New("the index tree may be over its budget: some bytes could not be counted")
+
+// errTrashHolds reports a pass whose live heads fit the budget but whose trash, which it could not
+// delete, takes the volume over it. No head is taken for those bytes.
+var errTrashHolds = errors.New("the index tree is over its budget because of trash the pass could not delete or leaves in place")
 
 // busy covers a failed head too: its status holds the attempt count that stops a commit which kills
 // the worker from being run again, and it is only a small file.
@@ -533,25 +563,62 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// What an interrupted pass left. A head is renamed evicting-pending-* and evicting-delete-* only
 	// once its last check passed: a pending head was never confirmed, so it goes back to its place; an
 	// approved one is deleted. What can do neither is reported and left; it does not stop the pass.
-	var total int64
-	// Trash that stays still takes room, but no removal can give it back: the size rule waits until
-	// it is gone, as it waits for unreadable refs.
-	stuck := false
-	// A directory the scan cannot list hides bytes it cannot count: the size rule waits for it too.
+	// live is what the heads this pass can judge hold, trash what it could not delete. Trash still
+	// takes room, but no removal can give it back, so the size rule never takes a head for it: the
+	// rule weighs live bytes against the budget alone. A small remnant does not pause the rule while
+	// the live heads are over the budget on their own; trash earlier passes left past 1/trashSlack of
+	// the budget or trashSlackEntries entries does (see below).
+	var live, trash int64
+	var stray int64   // files under trash names: reported, never waited for
+	unwalked := false // a walk of the trash failed, so its byte count is an estimate
+	trashEntries := 0
+	// A deletion that fails in this pass stops the size rule for the rest of it: its cause may hold
+	// for every head, and the rule must not take one served head after another out of the tree
+	// while freeing nothing. What it left is trash to the next pass, which waits for it only past
+	// its share of the budget (1/trashSlack), past trashSlackEntries entries, or when it cannot be
+	// measured.
+	failedDelete := false
+	// A directory the scan cannot list hides bytes it cannot count: the size rule waits for it, as it
+	// does for unreadable refs.
 	hidden := false
+	// Trash the pass cannot list or measure holds bytes it cannot count: the size rule waits for it,
+	// as for trash past its share of the budget.
+	trashUnread := false
 	left := func(name, entry string, err error) {
 		failures = append(failures, fmt.Errorf("trash %s: %w", name, err))
-		stuck = true
+		// A link or file under a trash name is no head a pass moved there and no pass will empty it:
+		// reported, but it never makes the size rule wait. A real directory is counted, without
+		// following any link inside it (an earlier version's entry whose head is a link still holds
+		// whatever files sit beside it).
+		// A file's bytes still show in the over-budget report.
+		info, lerr := os.Lstat(entry)
+		if errors.Is(lerr, fs.ErrNotExist) {
+			return // gone since it was listed: nothing left to count or wait for
+		}
+		if lerr == nil && !info.IsDir() {
+			if info.Mode().IsRegular() {
+				stray += info.Size()
+			}
+			return
+		}
 		if p.MaxBytes > 0 {
-			n, _ := treeSize(ctx, entry)
-			total += n
+			n, err := treeSize(ctx, entry)
+			trash += n
+			trashEntries++
+			// A root gone mid-walk was removed by someone else: nothing to wait for.
+			if errors.Is(err, fs.ErrNotExist) {
+				if _, lerr := os.Lstat(entry); errors.Is(lerr, fs.ErrNotExist) {
+					err = nil
+				}
+			}
+			trashUnread = trashUnread || (err != nil && ctx.Err() == nil)
 		}
 	}
 	indexes := filepath.Join(s.root, "indexes")
 	rootEntries, err := os.ReadDir(indexes)
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
-		stuck = true
+		trashUnread = true
 	}
 	for _, e := range rootEntries {
 		if ctx.Err() != nil {
@@ -592,7 +659,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
-		stuck = true
+		trashUnread = true
 	}
 	for _, e := range entries {
 		if ctx.Err() != nil {
@@ -609,8 +676,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		if strings.HasPrefix(e.Name(), "pending-") {
 			moved := filepath.Join(entry, "head")
 			var dst string
-			if _, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
+			// Neither the entry nor its head is read through a link: only a real directory is a head.
+			if info, lerr := os.Lstat(entry); lerr == nil && !info.IsDir() {
+				err = errNotAHead
+			} else if info, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
 				err = os.RemoveAll(entry) // stopped before the head moved in, or after it went back
+			} else if lerr == nil && !info.IsDir() {
+				// The entry is a directory; its head is not. Kept, and counted, until removed by hand.
+				err = fmt.Errorf("its head: %w; remove the entry by hand", errNotAHead)
 			} else if dst, err = s.statusPlace(moved); err == nil {
 				if err = s.restore(moved, dst); err == nil {
 					err = os.Remove(entry)
@@ -628,6 +701,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	if lerr == nil && info.IsDir() && !changed {
 		os.Remove(legacy) // once empty
 	}
+	startTrash := trash // what earlier passes left and this one could not delete either
 	// Recovery runs even with both rules off: a head a stopped pass left pending is put back.
 	if !p.enabled() {
 		return nil, errors.Join(failures...)
@@ -740,7 +814,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 				// judge (another repository's, an unreadable one) must not push out the rest.
 				judged := known && sizeErr == nil && statusErr == nil && fullSHA.MatchString(sd.Name())
 				if judged {
-					total += h.size
+					live += h.size
 				}
 				h.judged = judged
 				h.kept = !judged || busy(st) || now.Sub(use) < p.Recent || inQueue(rd.Name(), sd.Name())
@@ -832,19 +906,24 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			return
 		}
 		if err := os.RemoveAll(out); err != nil {
-			// Out of the tree, so no longer served. What could not be deleted stays in the budget, and
-			// the next pass tries again.
-			left, _ := treeSize(ctx, out)
-			total -= max(h.size-left, 0)
+			// Out of the tree, so no longer served. What could not be deleted is trash now: it is
+			// reported against the budget, and the next pass tries again.
+			// A remnant it cannot walk is taken as the whole head: nothing it could not count is
+			// reported as freed. The report then says its figure is an estimate.
+			left, serr := treeSize(ctx, out)
+			if serr != nil {
+				left = h.size
+				unwalked = true
+			}
+			live -= h.size
+			trash += min(left, h.size)
 			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
-			// As for trash found at the start of a pass: no removal can give those bytes back, so the
-			// size rule stops here rather than take another head for them.
-			stuck = true
+			failedDelete = true
 			return
 		}
 		os.Remove(filepath.Dir(h.dir))               // the commit's directory, once empty
 		os.Remove(filepath.Dir(filepath.Dir(h.dir))) // the repository's, once empty
-		total -= h.size
+		live -= h.size
 		evicted = append(evicted, h.name)
 	}
 	if p.MaxAge > 0 {
@@ -859,7 +938,11 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	// The size rule needs every counted repository's refs: a repository it cannot judge would hold
 	// bytes it can never give back, and the rule would take them from the others instead.
-	sizeRule := p.MaxBytes > 0 && total > p.MaxBytes && !stuck && !hidden
+	// Trash that earlier passes left, past a small share of the budget, means deletions keep failing:
+	// the rule waits, so it does not move served heads into trash pass after pass until the volume
+	// fills. Below that share a remnant never stalls it.
+	trashWaits := trashUnread || startTrash > p.MaxBytes/trashSlack || trashEntries > trashSlackEntries
+	sizeRule := p.MaxBytes > 0 && live > p.MaxBytes && !hidden && !trashWaits
 	for _, h := range heads {
 		// Tips protect only current-toolset heads, so only theirs make the rule wait.
 		if sizeRule && h.judged && h.current && tipsOf(h) == nil {
@@ -869,7 +952,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	if sizeRule {
 		sort.SliceStable(heads, func(i, j int) bool { return heads[i].lastUse.Before(heads[j].lastUse) })
 		for _, h := range heads {
-			if total <= p.MaxBytes || stuck || ctx.Err() != nil {
+			if live <= p.MaxBytes || failedDelete || ctx.Err() != nil {
 				break
 			}
 			if !h.kept {
@@ -877,16 +960,35 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			}
 		}
 	}
-	// Over budget is reported whether the rule ran or waited, and says why it waited.
-	if p.MaxBytes > 0 && total > p.MaxBytes && ctx.Err() == nil {
-		why := errOverBudget
+	// Over budget is reported whether the rule ran or waited, and says why: live heads it kept or
+	// waited for, or trash it could not empty.
+	if total := live + trash + stray; p.MaxBytes > 0 && total > p.MaxBytes && ctx.Err() == nil {
+		why := errTrashHolds
 		switch {
-		case stuck:
-			why = errTrashHolds
-		case !sizeRule:
+		case live > p.MaxBytes && sizeRule && failedDelete:
+			why = errDeleteFailed
+		case live > p.MaxBytes && hidden:
+			// A directory it cannot list may hide live bytes: named first, whatever the trash holds.
 			why = errRuleWaits
+		case live > p.MaxBytes && trashWaits:
+			why = errTrashWaits
+		case live > p.MaxBytes && !sizeRule, hidden:
+			// A directory it cannot list may hide live bytes, so trash may not be the only cause.
+			why = errRuleWaits
+		case live > p.MaxBytes:
+			why = errOverBudget
 		}
-		failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", why, total-p.MaxBytes, p.MaxBytes))
+		if unwalked || trashUnread || hidden {
+			// What a failed listing or walk could not count is guessed: the whole head for a remnant,
+			// nothing for anything else. The rule acts on the guess; the report says so.
+			failures = append(failures, fmt.Errorf("%w (an estimated %d bytes over %d: some bytes could not be counted)",
+				why, total-p.MaxBytes, p.MaxBytes))
+		} else {
+			failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", why, total-p.MaxBytes, p.MaxBytes))
+		}
+	} else if p.MaxBytes > 0 && (trashUnread || hidden) && ctx.Err() == nil {
+		// Under budget only by what it could count: whether the tree fits cannot be told.
+		failures = append(failures, fmt.Errorf("%w (%d bytes counted of %d)", errBudgetUnknown, total, p.MaxBytes))
 	}
 	return evicted, errors.Join(append(failures, ctx.Err())...)
 }
