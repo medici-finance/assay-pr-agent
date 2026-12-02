@@ -531,7 +531,9 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		// as the home module would have had it known the symbol. For a symbol of the head's own
 		// modules it ends only at one that defines it, past any that only uses it (the home
 		// module included); a module that only uses it answers when none defines it, and those
-		// that did not fit are listed. The start does not move: the home module is asked first.
+		// after the one that ends the search are listed. Either way, those that did not fit are
+		// listed whichever module answers. The start does not move: the home module is asked
+		// first.
 		var naming []string
 		for _, run := range st.Indexers {
 			// Not one of the candidates above: those were searched, or did not fit and are listed.
@@ -549,12 +551,12 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 			if err != nil {
 				return Result{}, home, nil, err
 			}
-			if stop == stopDefined {
-				// Not searched, so it may define the symbol too: listed whatever answers.
-				for _, id := range left {
-					if !slices.Contains(rest, id) {
-						rest = append(rest, id)
-					}
+			for _, id := range left {
+				// Not searched for want of room (or, for a symbol of the head's own modules, after
+				// the one that ends the search), so it may define the symbol too: listed whatever
+				// answers.
+				if (stop == stopDefined || slices.Contains(b.skipped, id)) && !slices.Contains(rest, id) {
+					rest = append(rest, id)
 				}
 			}
 			for _, id := range naming {
@@ -601,10 +603,12 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 }
 
 // budget is what one query's searches have used of its share of the cache: the estimated heap
-// of the modules searched, and the modules loaded (the home module counted).
+// of the modules searched, and the modules loaded (the home module counted). skipped are the
+// modules its searches left out because they did not fit or could not be loaded.
 type budget struct {
-	used  int64
-	loads int
+	used    int64
+	loads   int
+	skipped []string
 }
 
 // stopAt says when a search ends before it has searched every module.
@@ -678,7 +682,7 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 		if id != homeID {
 			if !a.isLoaded(dir, st, id) {
 				if b.loads >= a.queryEntries() || !a.fits(dir, st, id, b.used) {
-					unsearched = append(unsearched, id)
+					unsearched, b.skipped = append(unsearched, id), append(b.skipped, id)
 					continue
 				}
 				b.loads++
@@ -687,7 +691,7 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 				if err != nil {
 					return nil, false, false, nil, nil, err
 				}
-				unsearched = append(unsearched, id)
+				unsearched, b.skipped = append(unsearched, id), append(b.skipped, id)
 				continue
 			}
 		}

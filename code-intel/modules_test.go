@@ -304,7 +304,11 @@ func TestGoModFileIsBounded(t *testing.T) {
 	if m, r, a := goModFile(filepath.Join(dir, "missing", "go.mod")); m != "" || strings.Join(r, ",") != "*" || a {
 		t.Fatalf("missing go.mod: %q %v %v", m, r, a)
 	}
-	if m, r, a := goModFile(write("module m\n")); m != "m" || r != nil || a {
+	// Written here, not by write: a go 1.17 go.mod lists every module it requires, so one that
+	// lists none requires none.
+	plain := filepath.Join(dir, "plain.mod")
+	os.WriteFile(plain, []byte("module m\n\ngo 1.17\n"), 0o640)
+	if m, r, a := goModFile(plain); m != "m" || r != nil || a {
 		t.Fatalf("no requires: %q %v %v", m, r, a)
 	}
 }
@@ -1525,5 +1529,36 @@ func TestADefinitionByNameAnsweredByAModuleThatOnlyUsesAHeadSymbolListsThoseNotS
 				t.Fatalf("loads %v", got)
 			}
 		})
+	}
+}
+
+func TestADependencyDefinitionByNameListsANamingModuleThatDidNotFit(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, first, is taken to require anything and does not know yaml; b requires yaml and is far
+	// over the cache; c requires yaml and defines it (a local replace). c answers, and b, not
+	// searched, is listed whichever module answers.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	dir := store.HeadDir(repoName, sha1)
+	addModuleC(t, store, "example.com/c", "gopkg.in/yaml.v3")
+	ic := encodeIndex("file:///src/c", fixtureDoc{"c.go", []fixtureOcc{
+		{rng: []int32{0, 5, 6}, symbol: yaml, roles: RoleDefinition, enclosing: []int32{0, 0, 2, 1}, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-c.scip"), ic, 0o640)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires = []string{"*"}
+	st.Indexers[2].Requires, st.Indexers[2].Bytes = []string{"gopkg.in/yaml.v3"}, 1<<40
+	st.Indexers[3].Bytes, st.Indexers[3].RequiresAny = int64(len(ic)), boolPtr(false)
+	store.WriteStatus(st)
+	api.mu.Lock()
+	api.cfg.MaxResident = 1 << 30
+	api.mu.Unlock()
+	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "c/c.go:1" ||
+		jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:c" {
+		t.Fatalf("loads %v", got)
 	}
 }

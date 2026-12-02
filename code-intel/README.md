@@ -538,7 +538,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   it, which answers. For a symbol of the head's own modules it does so
   unless one searched defines it, goes on past any that only uses it (the starting module
   included), and stops only at one that defines it; if none does, the first that uses it answers (`ok` with no results), and
-  those that did not fit are listed. The others are listed in `incomplete` unless the module
+  those after the one that ends the search are listed. Either way, a module that did not fit is
+  listed whichever module answers. The others are listed in `incomplete` unless the module
   that answers knows a dependency's symbol (or one whose path is unknown defines it) and no
   module that could define it was left unsearched; for a symbol of the head's own modules, a
   module that only uses it does not clear them.
