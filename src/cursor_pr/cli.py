@@ -1390,7 +1390,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         """Post the refused summary without the rows of `left_out`, every other line exactly as it was rendered
         and screened: laid out again, the room they leave could show text the helper was never asked about.
         It keeps the refused summary's retry keys, so a later run that clears those findings finds it posted;
-        which findings it left out is recorded beside its receipt."""
+        which findings it left out is recorded apart (left_out_record)."""
         text = without_rows(attempted["text"], layout, left_out)
         if size_of(text) > FORGE_COMMENT_BYTES:
             raise err or ReviewError("Review exceeded the forge comment limit")
@@ -1409,7 +1409,7 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
                 issue.pop("refused", None)
             raise
-        if screened and (path := left_out_record(project, int(number), head, state, attempted["text"], options)):
+        if screened and (path := left_out_record(project, int(number), head, state, capped)):
             try:
                 private_file(path, json.dumps(sorted(finding_id(issue) for issue in left_out)))
             except OSError as error:  # A replay then asks the helper about each row again.
@@ -1417,22 +1417,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                       file=sys.stderr)
         return recorded, text, options, mine
 
-    def recorded_left_out():
-        """The findings an earlier run left out of this same summary, when it recorded them and each is here."""
-        path = left_out_record(project, int(number), head, state, attempted["text"],
-                               {"dedupe_body": attempted["text"], **attempted["options"]})
-        try:
-            ids = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
-        except (OSError, ValueError):
-            return None
-        if not isinstance(ids, list) or not ids or not all(isinstance(value, str) for value in ids):
-            return None
-        found = [issue for issue in capped if finding_id(issue) in ids]
-        return found if len(found) == len(ids) else None
-
     render_summary()
     try:
-        if known := recorded_left_out():
+        if known := recorded_left_out(project, int(number), head, state, capped):
             # Posted already, without these: the same summary is checked again, with no new asks.
             recorded, text, options, mine = post_without(None, known, screened=False)
         else:
@@ -1446,6 +1433,10 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         lines = attempted.get("text", "").split("\n")
         rows = [(issue, lines[index]) for issue, index in layout.get("rows", ())]
         left_out = refused_within_cap(err, project, int(number), head, rows)
+        if known:  # Those recorded stay out: the summary posted earlier left them out.
+            if all(any(issue is out for out in known) for issue in left_out):
+                raise  # Nothing new explains the refusal: leaving out the same findings again cannot clear it.
+            left_out = [issue for issue in capped if any(issue is out for out in [*known, *left_out])]
         if not left_out:
             raise
         if before_post is not None:
@@ -1677,14 +1668,36 @@ def legacy_section_ids(body, items):
     return shown
 
 
-def left_out_record(project, number, head, state, summary, options):
-    """Where the findings within the cap a summary left out are recorded, beside its receipt: its retry keys are
-    the ones of the summary that held them."""
-    if project is None or state is None:
+def left_out_record(project, number, head, state, capped):
+    """Where the findings within the cap that a summary left out are recorded: by the change, its head and those
+    findings, so a replay that skips the posted summary still reads it (mark_left_out)."""
+    if project is None or state is None or not capped:
         return None
-    key = source_publication_keys(project, number, head, summary, options.get("dedupe_body"),
-                                  options.get("legacy_dedupe_body"))[0]
+    key = hashlib.sha256(json.dumps([project.key, number, head, sorted(finding_id(issue) for issue in capped)])
+                         .encode()).hexdigest()
     return state / "publications" / (key + ".left-out")
+
+
+def recorded_left_out(project, number, head, state, capped):
+    """The findings of `capped` an earlier summary left out, when it recorded them and each is here."""
+    path = left_out_record(project, number, head, state, capped)
+    try:
+        ids = json.loads(path.read_text(encoding="utf-8")) if path is not None else None
+    except (OSError, ValueError):
+        return None
+    if not isinstance(ids, list) or not ids or not all(isinstance(value, str) for value in ids):
+        return None
+    found = [issue for issue in capped if finding_id(issue) in ids]
+    return found if len(found) == len(ids) else None
+
+
+def mark_left_out(address, head, report, *, project=None, state=None):
+    """Mark the findings the posted summary left out, for a replay that does not post it again: they stay out of
+    its line comments and check-run annotations."""
+    capped = [issue for issue in report.get("findings", ()) if not issue.get("beyond_cap")]
+    state = state if state is not None else state_dir()  # As publish reads it.
+    for issue in recorded_left_out(project, int(address.rsplit("#", 1)[1]), head, state, capped) or ():
+        issue["refused"] = True
 
 
 def follow_up_record(project, number, head, state, summary, options):
@@ -3440,6 +3453,9 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                 return failed_publication(args, dict(
                     report, publication="failed", publication_error=str(err) or type(err).__name__,
                     publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), err), 2
+        elif "findings" in report:
+            mark_left_out(args.change, report["head"], report, project=getattr(args, "forge_project", None),
+                          state=getattr(args, "forge_state", None))
         report["publication"] = "posted-or-already-present"
         if (("walkthrough" in report or getattr(args, "walkthrough_first", False))
                 and report.get("state") in WALKTHROUGH_STATES and report.get("tier") == "regular"):

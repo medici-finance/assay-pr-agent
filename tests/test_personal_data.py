@@ -263,6 +263,8 @@ class FallbackTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
             for allowed in (False, True):
                 refusing[0] = not allowed
+                for record in Path(tmp).glob("publications/*.left-out"):
+                    record.unlink()  # The keys alone recognise the summary: the record is not what does it.
                 value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
                 cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
         self.assertEqual(len(posts), 1)
@@ -313,6 +315,47 @@ class FallbackTests(unittest.TestCase):
             self.assertEqual(run(), [False, True, True])
             self.assertEqual(run(), [False, True, True])
         self.assertEqual(len(posts), 1)
+
+    def test_the_findings_left_out_are_marked_for_a_replay_that_does_not_post_the_summary(self):
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
+                        project=project(tmp), state=Path(tmp))
+            value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+            cli.mark_left_out("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+            other = report(finding(1), finding(2, "It names HELPER-ONLY."))  # Another summary: no record.
+            cli.mark_left_out("acme/app#1", HEAD, other, project=project(tmp), state=Path(tmp))
+        self.assertEqual([bool(issue.get("refused")) for issue in value["findings"]], [False, True, False])
+        self.assertNotIn("refused", other["findings"][1])
+        self.assertEqual([row[1] for row in inline.comments(value)[0]], [1, 3])
+
+    def test_a_replay_whose_refusal_the_recorded_findings_explain_fails_without_posting_again(self):
+        # Asked again, only the recorded finding is refused: leaving it out once more cannot clear the summary.
+        posts, extra, tries = [], ["OUTSIDE-ONLY"], []
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if verb == "comment":
+                tries.append(body)
+            if "HELPER-ONLY" in body or (verb == "comment" and extra[0] in body):
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment":
+                posts.append(body)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
+                        project=project(tmp), state=Path(tmp))
+            value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+            value["omitted"] = ["OUTSIDE-ONLY"]
+            posted, tries[:] = len(posts), []
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(posts), posted)
+        self.assertEqual(len(tries), 1)  # The summary without the recorded finding, and no second try.
+        self.assertFalse(any(issue.get("refused") for issue in value["findings"]))
 
     def test_a_policy_row_like_a_finding_row_is_never_taken_for_it(self):
         # The policy row, ahead of the model's, renders the same path, line, severity and title. Only its message
