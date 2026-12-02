@@ -28,6 +28,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"time"
@@ -47,13 +48,17 @@ const evictEvery = time.Hour
 // usedMarker is the file the API touches when it uses a head; its time is the head's last use.
 const usedMarker = "used"
 
-// MarkUsed records that a head was used at t. It never creates a head directory.
+// MarkUsed records that a head was used at t. A ready head already has its mark, made with its
+// status, so this only changes a time and needs no new file. It never creates a head directory.
 func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 	dir := s.HeadDir(repo, sha)
 	if _, err := os.Stat(dir); err != nil {
 		return err
 	}
 	path := filepath.Join(dir, usedMarker)
+	if err := os.Chtimes(path, t, t); !errors.Is(err, fs.ErrNotExist) {
+		return err
+	}
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0o640)
 	if err != nil {
 		return err
@@ -63,6 +68,32 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 	}
 	return os.Chtimes(path, t, t)
 }
+
+// restore puts a head moved out by a pass that stopped before confirming it back where its status
+// says it belongs. It never replaces a head that is there.
+func (s *Store) restore(moved string) error {
+	b, err := os.ReadFile(filepath.Join(moved, "status.json"))
+	if err != nil {
+		return err
+	}
+	var st Status
+	if err := json.Unmarshal(b, &st); err != nil {
+		return err
+	}
+	if st.Repo == "" || !fullSHA.MatchString(st.SHA) || !toolsetID.MatchString(st.Toolset) {
+		return errors.New("the status does not say where the head belongs")
+	}
+	dst := filepath.Join(s.root, "indexes", repoID(st.Repo), st.SHA, st.Toolset)
+	if _, err := os.Lstat(dst); err == nil {
+		return errors.New("another head is in its place")
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o750); err != nil {
+		return err
+	}
+	return os.Rename(moved, dst)
+}
+
+var toolsetID = regexp.MustCompile(`^[0-9a-f]{16}$`)
 
 // RefTips lists the commits the checkout's refs and HEAD point at, every tag peeled however deeply
 // tags nest. A tag of a tree or a blob names no commit, so no head, and is skipped. A checkout with no
@@ -74,12 +105,18 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 	// Git must not find a repository above the checkout and read that one's refs.
 	env := append(gitEnv(home), "GIT_CEILING_DIRECTORIES="+filepath.Dir(filepath.Clean(checkout)))
 	tips := map[string]bool{}
+	// Git skips a ref it cannot read with a warning and lists the rest: any message makes the refs
+	// unreadable, so a head named only by the skipped ref is not taken for unprotected.
+	var warnings bytes.Buffer
 	cmd := exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "for-each-ref",
 		"--format=%(objectname)")
-	cmd.Env = env
+	cmd.Env, cmd.Stderr = env, &warnings
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
+	}
+	if warnings.Len() > 0 {
+		return nil, fmt.Errorf("git warned while listing the refs: %q", strings.TrimSpace(warnings.String()))
 	}
 	objects := strings.Fields(string(out))
 	if len(objects) == 0 {
@@ -91,9 +128,12 @@ func RefTips(ctx context.Context, checkout, home string) (map[string]bool, error
 		in.WriteString(oid + "^{}\n")
 	}
 	cmd = exec.CommandContext(ctx, "git", "-c", "safe.directory=*", "-C", checkout, "cat-file", "--batch-check")
-	cmd.Env, cmd.Stdin = env, &in
+	cmd.Env, cmd.Stdin, cmd.Stderr = env, &in, &warnings
 	if out, err = cmd.Output(); err != nil {
 		return nil, err
+	}
+	if warnings.Len() > 0 {
+		return nil, fmt.Errorf("git warned while peeling the refs: %q", strings.TrimSpace(warnings.String()))
 	}
 	lines := strings.Split(strings.TrimSpace(string(out)), "\n")
 	if len(lines) != len(objects) {
@@ -165,18 +205,35 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	}
 	var failures []error
 	trash := filepath.Join(s.root, "evicting")
-	// What an interrupted pass had already taken out of the tree. What cannot be removed is reported
-	// and left; it does not stop the pass.
+	// What an interrupted pass left in the trash. A head is moved to pending-* and renamed delete-* only
+	// once its last check passed: a pending head was never confirmed, so it goes back to its place; an
+	// approved one is deleted. What can do neither is reported and left; it does not stop the pass.
 	var total int64
-	// Trash that cannot be emptied still takes room, but no removal can give it back: the size rule
-	// waits until it can be emptied, as it waits for unreadable refs.
+	// Trash that stays still takes room, but no removal can give it back: the size rule waits until
+	// it is gone, as it waits for unreadable refs.
 	stuck := false
-	if err := os.RemoveAll(trash); err != nil {
+	entries, err := os.ReadDir(trash)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		failures = append(failures, err)
 		stuck = true
-		if p.MaxBytes > 0 {
-			left, _ := treeSize(ctx, trash)
-			total += left
+	}
+	for _, e := range entries {
+		entry := filepath.Join(trash, e.Name())
+		if strings.HasPrefix(e.Name(), "pending-") {
+			err = s.restore(filepath.Join(entry, "head"))
+			if err == nil {
+				os.Remove(entry)
+			}
+		} else {
+			err = os.RemoveAll(entry)
+		}
+		if err != nil {
+			failures = append(failures, fmt.Errorf("trash %s: %w", e.Name(), err))
+			stuck = true
+			if p.MaxBytes > 0 {
+				left, _ := treeSize(ctx, entry)
+				total += left
+			}
 		}
 	}
 	byID := map[string]Repo{}
@@ -234,6 +291,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 					h.size, sizeErr = treeSize(ctx, h.dir)
 				}
 				st, use, statusErr := lastUse(h.dir)
+				if errors.Is(statusErr, errNoMark) {
+					// Written before heads were marked, or the mark could not be made: kept this pass, and
+					// given a mark dated at its last write, so a later pass can judge it.
+					if f, err := os.OpenFile(filepath.Join(h.dir, usedMarker), os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0o640); err == nil {
+						f.Close()
+						os.Chtimes(filepath.Join(h.dir, usedMarker), use, use)
+					}
+				}
 				h.lastUse = use
 				// Only heads this pass could ever remove count toward the budget: a head it can never
 				// judge (another repository's, an unreadable one) must not push out the rest.
@@ -285,7 +350,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			failures = append(failures, err)
 			return
 		}
-		out, err := os.MkdirTemp(trash, "head-")
+		out, err := os.MkdirTemp(trash, "pending-")
 		if err != nil {
 			failures = append(failures, err)
 			return
@@ -312,6 +377,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			}
 			return
 		}
+		// Confirmed: from here on a stop leaves an approved deletion, which the next pass finishes. If
+		// it cannot be approved, it stays pending and the next pass puts it back.
+		approved := filepath.Join(trash, "delete-"+strings.TrimPrefix(filepath.Base(out), "pending-"))
+		if err := os.Rename(out, approved); err != nil {
+			failures = append(failures, fmt.Errorf("%s: %w", h.name, err))
+			return
+		}
+		out = approved
 		if err := os.RemoveAll(out); err != nil {
 			// Out of the tree, so no longer served. What could not be deleted stays in the budget, and
 			// the next pass tries again.
@@ -383,8 +456,11 @@ func treeSize(ctx context.Context, dir string) (int64, error) {
 	return total, err
 }
 
+// errNoMark is a head without a use mark: whether it was used cannot be told, so it is kept.
+var errNoMark = errors.New("the head has no use mark")
+
 // lastUse reads a head's status and the latest of its update time, its status file's time and
-// its use marker's time.
+// its use marker's time. A head without a use mark is an error, with the status and time read so far.
 func lastUse(dir string) (Status, time.Time, error) {
 	path := filepath.Join(dir, "status.json")
 	info, err := os.Stat(path)
@@ -403,10 +479,14 @@ func lastUse(dir string) (Status, time.Time, error) {
 	if st.Updated.After(use) {
 		use = st.Updated
 	}
-	if marker, err := os.Stat(filepath.Join(dir, usedMarker)); err == nil && marker.ModTime().After(use) {
-		use = marker.ModTime()
-	} else if err != nil && !errors.Is(err, fs.ErrNotExist) {
+	marker, err := os.Stat(filepath.Join(dir, usedMarker))
+	if errors.Is(err, fs.ErrNotExist) {
+		return st, use, errNoMark
+	} else if err != nil {
 		return st, use, err
+	}
+	if marker.ModTime().After(use) {
+		use = marker.ModTime()
 	}
 	return st, use, nil
 }

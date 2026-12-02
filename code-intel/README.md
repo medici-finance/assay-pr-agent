@@ -160,7 +160,10 @@ Eviction fails closed. These heads are always kept:
   in that moment may find the head missing even though it is put back: a query then answers
   `not_indexed`, and an index request queues it, which the worker skips once it sees the head
   ready. A load already under way when a head is removed answers `not_indexed`;
-- a head whose status cannot be read, or whose repository is no longer configured.
+- a head whose status cannot be read, or whose repository is no longer configured;
+- a head without a use mark. The worker makes the mark when it writes a ready status, so the api
+  only has to change its time. A head that has none is kept, and is given one dated at its last
+  write so a later pass can judge it.
 
 A pull request head fetched by id is on no ref, so it is kept only while it is used. Asking for
 it again (`POST /v1/index`) keeps it. Each head is checked again just before it is removed, then
@@ -171,7 +174,12 @@ heads alone exceed the budget, nothing more is removed and the worker logs it, a
 it failed to remove. What a deletion leaves behind still counts toward the budget until a later pass deletes it, and
 while that leftover cannot be deleted the size rule waits, as it does for unreadable refs. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
-and is skipped; a ref whose object is missing counts as unreadable refs.
+and is skipped. A ref whose object is missing, and any warning Git prints while listing or peeling
+the refs (it skips a ref it cannot read), count as unreadable refs.
+
+A head is first moved into the trash as pending, and marked for deletion only after its last
+check. If the worker stops in between, the next pass puts the pending head back where its status
+says it belongs, and finishes only the deletions that were confirmed.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).

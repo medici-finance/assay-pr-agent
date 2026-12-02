@@ -35,6 +35,8 @@ func head(t *testing.T, store *Store, sha, state string, size int, used time.Tim
 		t.Fatal(err)
 	}
 	os.Chtimes(filepath.Join(dir, "status.json"), used, used)
+	os.WriteFile(filepath.Join(dir, usedMarker), nil, 0o640)
+	os.Chtimes(filepath.Join(dir, usedMarker), used, used)
 	return dir
 }
 
@@ -414,6 +416,8 @@ func TestUnreadableRefsStopTheSizeRule(t *testing.T) {
 	os.WriteFile(filepath.Join(big, "python.scip"), make([]byte, 5000), 0o640)
 	b, _ := json.Marshal(Status{Repo: other, SHA: sha3, State: StateReady, Updated: now.Add(-3 * 24 * time.Hour)})
 	os.WriteFile(filepath.Join(big, "status.json"), b, 0o640)
+	os.WriteFile(filepath.Join(big, usedMarker), nil, 0o640) // every ready head has its mark
+	os.Chtimes(filepath.Join(big, usedMarker), now.Add(-3*24*time.Hour), now.Add(-3*24*time.Hour))
 	mine := head(t, store, sha1, StateReady, 100, now.Add(-4*24*time.Hour))
 	tips := func(_ context.Context, checkout string) (map[string]bool, error) {
 		if checkout == "/repos/other" {
@@ -630,5 +634,60 @@ func TestAHeadThatCannotBeJudgedAfterItsRenameIsPutBack(t *testing.T) {
 	evicted, _ := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
 	if !exists(old) || len(evicted) != 0 {
 		t.Fatalf("kept=%v evicted=%v", exists(old), evicted)
+	}
+}
+
+func TestAHeadLeftPendingByACrashIsRestored(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	dir := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	// The worker stopped after moving the head out and before checking it again.
+	pending := filepath.Join(store.root, "evicting", "pending-x")
+	os.MkdirAll(pending, 0o750)
+	if err := os.Rename(dir, filepath.Join(pending, "head")); err != nil {
+		t.Fatal(err)
+	}
+	// An approved deletion that was interrupted is finished.
+	approved := filepath.Join(store.root, "evicting", "delete-y", "head")
+	os.MkdirAll(approved, 0o750)
+	os.WriteFile(filepath.Join(approved, "python.scip"), []byte("x"), 0o640)
+	policy := testPolicy
+	policy.MaxAge = 0 // only the recovery is under test
+	store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(filepath.Join(dir, "python.scip")) {
+		t.Fatal("a head whose removal was never confirmed was deleted")
+	}
+	if exists(filepath.Dir(approved)) {
+		t.Fatal("an approved deletion was not finished")
+	}
+}
+
+func TestAHeadWithoutAUseMarkIsKeptAndGetsOne(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	long := now.Add(-30 * 24 * time.Hour)
+	dir := head(t, store, sha1, StateReady, 10, long)
+	os.Remove(filepath.Join(dir, usedMarker))
+	store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	marker, err := os.Stat(filepath.Join(dir, usedMarker))
+	if !exists(dir) || err != nil {
+		t.Fatalf("a head with no use mark: kept=%v, mark=%v", exists(dir), err)
+	}
+	if !marker.ModTime().Before(now.Add(-time.Hour)) {
+		t.Fatalf("the new mark claims a recent use: %v", marker.ModTime())
+	}
+	// A ready status brings its mark, so the api never needs a new file to mark a head.
+	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: now})
+	if !exists(filepath.Join(store.HeadDir(repoName, sha2), usedMarker)) {
+		t.Fatal("a ready status was written without its use mark")
+	}
+}
+
+func TestRefsGitWarnsAboutAreUnreadable(t *testing.T) {
+	repo, _ := gitRepo(t)
+	// A malformed loose ref: git skips it with a warning and lists the others.
+	os.WriteFile(filepath.Join(repo, ".git", "refs", "heads", "broken"), []byte("not an object id\n"), 0o640)
+	if _, err := RefTips(context.Background(), repo, t.TempDir()); err == nil {
+		t.Fatal("refs git skipped with a warning were read as complete")
 	}
 }
