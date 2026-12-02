@@ -23,6 +23,13 @@ def git(repo, *args):
                           env={**os.environ, **GIT_ENV}).stdout.decode().strip()
 
 
+def commit_from_stdin(repo, message, *options):
+    """A commit whose message is read from standard input, as written: a long message never goes through argv."""
+    subprocess.run(["git", "-C", str(repo), "commit", "-q", "--allow-empty", *options, "-F", "-"], check=True,
+                   capture_output=True, input=message.encode(), env={**os.environ, **GIT_ENV})
+    return git(repo, "rev-parse", "HEAD")
+
+
 def commit(repo, message, **files):
     for name, text in files.items():
         path = Path(repo) / name
@@ -1016,10 +1023,10 @@ class RevisionThreeCaptureTests(TriageCase):
     def test_a_slow_path_scan_leaves_history_unknown(self):
         real = triage.Git.stream
 
-        def stream(self, *args):
+        def stream(self, *args, **options):
             if "--name-only" in args:
                 raise triage.CallTimeout("git log timed out")
-            return real(self, *args)
+            return real(self, *args, **options)
 
         commit(self.repo, "Drop", **{"src/old.py": None})
         with patch.object(triage.Git, "stream", stream):
@@ -1079,10 +1086,10 @@ class RevisionThreeFinalTests(TriageCase):
     def test_a_failed_path_scan_leaves_history_unknown(self):
         real = triage.Git.stream
 
-        def stream(self, *args):
+        def stream(self, *args, **options):
             if "--name-only" in args:
                 raise triage.TriageError("git log exited 128")
-            return real(self, *args)
+            return real(self, *args, **options)
 
         with patch.object(triage.Git, "stream", stream):
             report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/never.py`")]))
@@ -1818,7 +1825,8 @@ class RevisionTwoTests(TriageCase):
 
 
     def test_removing_trailing_whitespace_is_linear_inside_a_line(self):
-        git(self.repo, "commit", "-q", "--allow-empty", "-m", "a" + " " * 200000 + "b\nFixes #5")
+        # Through standard input: one argument this long passes Linux's per-argument limit.
+        commit_from_stdin(self.repo, "a" + " " * 200000 + "b\nFixes #5")
         started = time.monotonic()
         triage.Git(self.repo).load(self.project("github"))
         self.assertLess(time.monotonic() - started, 5.0)
@@ -1839,6 +1847,32 @@ class RevisionTwoTests(TriageCase):
             [issue(5, "Widget")], [change(9, "Fix widget", "Closes #5", base="release")]))
         self.assertFalse(report["linked_changes"][0]["reverted"])
         self.assertTrue(report["delivered"])
+
+
+    def test_message_padding_does_not_spend_the_commit_scan_byte_limit(self):
+        # Blank lines before the subject and spaces after it are dropped by Git's %s and %b, as base read them.
+        commit_from_stdin(self.repo, "\n" * 2500 + "Fix widget" + " " * 2500 + "\n\nCloses #5", "--cleanup=verbatim")
+        with patch.object(triage, "MAX_LOG_BYTES", 2000):
+            report = triage.report_issue(self.project("github"), 5, FakeForge(
+                [issue(5, "Widget")], [change(9, "Fix", "Closes #5")]))
+        self.assertTrue(report["delivered"])
+        self.assertFalse(any("byte limit" in note for note in report["incomplete"]))
+
+    def test_padding_past_the_raw_read_limit_still_stops_the_commit_scan(self):
+        commit_from_stdin(self.repo, "\n" * 20000 + "Fix widget\n\nCloses #5", "--cleanup=verbatim")
+        with patch.object(triage, "MAX_LOG_BYTES", 2000):
+            report = triage.report_issue(self.project("github"), 5, FakeForge(
+                [issue(5, "Widget")], [change(9, "Fix", "Closes #5")]))
+        self.assertFalse(report["delivered"])
+        self.assertIn("the commit scan stopped at its byte limit: no delivered flag is raised", report["incomplete"])
+
+    def test_a_list_item_opening_with_indented_code_holds_no_directive(self):
+        project = self.project("github")
+        for text in ("> quoted\n-     Fixes #5", "-     Fixes #5", "Intro\n*      Fixes #5", "1.      Fixes #5",
+                     "> quoted\n- \t  Fixes #5"):
+            self.assertEqual(triage.links(project, text), {}, text)
+        for text in ("> quoted\n-    Fixes #5", "- Fixes #5", "1.  Fixes #5", "-\tFixes #5"):
+            self.assertEqual(triage.links(project, text), {5: "closes"}, text)
 
 
 if __name__ == "__main__":

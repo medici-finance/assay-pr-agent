@@ -43,6 +43,9 @@ HELPER_TEXT = 64 << 10  # The helper's bound on each title and body it returns.
 MAX_TOUCHED = 500000
 # Each history scan reads at most this much of git log's output, as it streams, never all of it at once.
 MAX_LOG_BYTES = 32 << 20
+# The commit scan counts MAX_LOG_BYTES on each message as Git's %s and %b give it, padding removed, as base did. The
+# raw bytes it reads (%B, padding included) are bounded separately, and generously.
+RAW_LOG_FACTOR = 4
 MAX_REVERTED_MERGES = 20
 MAX_REVERT_FOLLOW = 1000  # commits followed into one reverted merge
 MAX_MENTIONS = 40
@@ -167,9 +170,12 @@ class Git:
             raise TriageError(f"git {args[0]} exited {result.returncode}" + (f": {reason}" if reason else ""))
         return result.returncode, result.stdout
 
-    def stream(self, *args):
+    def stream(self, *args, record=None):
         """Run a git command whose output can be large, reading it as it comes. Returns (output, capped): capped when
-        the output passed MAX_LOG_BYTES, in which case the rest is never read and the command is stopped."""
+        the output passed MAX_LOG_BYTES, in which case the rest is never read and the command is stopped.
+        With record, each NUL-ended record is handed to it as it arrives and nothing is returned as output: record
+        returns False once what it keeps passes the limit. Then the raw bytes read are bounded at RAW_LOG_FACTOR times
+        MAX_LOG_BYTES, and one record waiting for its end at MAX_LOG_BYTES."""
         limit = remaining(self.deadline, GIT_SECONDS)
         ends = time.monotonic() + limit
         command = ["git", "--literal-pathspecs", "--no-replace-objects", "-c", "log.showSignature=false",
@@ -177,7 +183,7 @@ class Git:
         with subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                               env=git_env(self.root)) as proc, selectors.DefaultSelector() as selector:
             selector.register(proc.stdout, selectors.EVENT_READ)
-            output, capped = bytearray(), False
+            output, capped, read = bytearray(), False, 0
             try:
                 while True:
                     left = ends - time.monotonic()
@@ -185,10 +191,25 @@ class Git:
                         raise CallTimeout(f"git {args[0]} timed out")
                     chunk = os.read(proc.stdout.fileno(), 1 << 20)
                     if not chunk:
+                        if record is not None and output and not record(bytes(output)):
+                            capped = True
                         break
                     output += chunk
-                    if len(output) > MAX_LOG_BYTES:
-                        del output[MAX_LOG_BYTES:]
+                    if record is None:
+                        if len(output) > MAX_LOG_BYTES:
+                            del output[MAX_LOG_BYTES:]
+                            capped = True
+                            break
+                        continue
+                    read += len(chunk)
+                    cut = output.rfind(b"\0", len(output) - len(chunk))  # Only the new bytes: linear.
+                    if cut != -1:
+                        done = bytes(output[:cut])
+                        del output[:cut + 1]
+                        if not all(map(record, done.split(b"\0"))):
+                            capped = True
+                            break
+                    if read > RAW_LOG_FACTOR * MAX_LOG_BYTES or len(output) > MAX_LOG_BYTES:
                         capped = True
                         break
                 if not capped:
@@ -202,7 +223,7 @@ class Git:
                 proc.wait()
             if not capped and proc.returncode:
                 raise TriageError(f"git {args[0]} exited {proc.returncode}")
-        return output, capped
+        return (b"" if record is not None else output), capped
 
     def check(self, key, lookup):
         """One budgeted lookup, cached for the run. None when the run's budget of Git checks is spent, or when the
@@ -266,34 +287,38 @@ class Git:
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
         # The raw message (%B), split here as Git splits %s and %b: %s joins the first paragraph's lines, so a keyword
         # ending one line would reach a reference opening the next. Directives are read from the lines as written.
-        output, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%B",
-                                              self.head)
-        # Parsed record by record from the bytes, each field decoded on its own after the cut. Memory stays within a
-        # few times the bytes read (a non-ASCII character makes Python store a string at up to 4 bytes per character).
-        entries = output.split(b"\0")
-        del output
-        if self.log_capped:
-            entries.pop()  # The record the limit cut through.
-        self.commits = []
-        for index, entry in enumerate(entries):
-            if index % 50 == 0:
+        # Each record is parsed as it arrives, each field decoded on its own after the cut, so memory stays within a few
+        # times what is kept (a non-ASCII character makes Python store a string at up to 4 bytes per character).
+        self.commits, kept, seen = [], 0, 0
+
+        def parse(entry):
+            nonlocal kept, seen
+            if seen % 50 == 0:
                 remaining(self.deadline, 1)
+            seen += 1
             parts = entry.strip(b"\n").split(b"\x1f", 1)
-            if len(parts) == 2:
-                first, body = split_message(parts[1])
-                if len(first) > COMMIT_SUBJECT:  # A whole first paragraph is the subject.
-                    # Cut after removing each line's trailing whitespace, as Git's %s does, so padding never spends
-                    # the cap. One regex pass, no Python step per line.
-                    first = TRAILING_SPACE.sub(b"\n", first).rstrip(b" \t\r")
-                    if len(first) > COMMIT_SUBJECT:
-                        first = without_cut_word(first[:COMMIT_SUBJECT], first, end=True)
-                if len(body) > COMMIT_BODY:
-                    head, tail = body[:COMMIT_BODY - COMMIT_TAIL], body[-COMMIT_TAIL:]
-                    body = without_cut_word(head, body, end=True) + b"\n" + without_cut_word(tail, body, end=False)
-                # (sha, the first paragraph with its line breaks, body as %b). The subject as %s shows it is joined
-                # from the paragraph when needed, so no second copy is kept.
-                self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], first, body)))
-        del entries
+            if len(parts) != 2:
+                return True
+            first, body = split_message(parts[1])
+            # Each line's trailing whitespace removed, as Git's %s does, before the limit and the cap are counted, so
+            # padding never spends either. One regex pass, no Python step per line.
+            first = TRAILING_SPACE.sub(b"\n", first).rstrip(b" \t\r")
+            # Counted as base's %H, %s and %b were: a record past the limit is not kept, as the one it cut through.
+            kept += len(parts[0]) + len(first) + len(body) + 3
+            if kept > MAX_LOG_BYTES:
+                return False
+            if len(first) > COMMIT_SUBJECT:  # A whole first paragraph is the subject.
+                first = without_cut_word(first[:COMMIT_SUBJECT], first, end=True)
+            if len(body) > COMMIT_BODY:
+                head, tail = body[:COMMIT_BODY - COMMIT_TAIL], body[-COMMIT_TAIL:]
+                body = without_cut_word(head, body, end=True) + b"\n" + without_cut_word(tail, body, end=False)
+            # (sha, the first paragraph with its line breaks, body as %b). The subject as %s shows it is joined
+            # from the paragraph when needed, so no second copy is kept.
+            self.commits.append(tuple(part.decode("utf-8", "replace") for part in (parts[0], first, body)))
+            return True
+
+        _, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%B",
+                                         self.head, record=parse)
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
         # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
@@ -606,6 +631,8 @@ INDENTED = r"(?: {4}| {0,3}\t)"
 # or a thematic break.
 QUOTE_END = re.compile(r"[ \t]{0,3}(?:#{1,6}(?:[ \t]|$)|[-*+][ \t]+\S|0{0,8}1[.)][ \t]+\S"
                        r"|(?:\*[ \t]*){3,}$|(?:-[ \t]*){3,}$|(?:_[ \t]*){3,}$)")
+# A list item: its marker and the whitespace after it. Five columns or more of it open the item with indented code.
+LIST_ITEM = re.compile(r"[ \t]{0,3}(?:[-*+]|[0-9]{1,9}[.)])([ \t]+)\S")
 PARAGRAPH_BREAK = re.compile(rf"[ \t]{{0,3}}>|{FENCE}|(?: {{4}}| {{0,3}}\t)")
 
 
@@ -646,6 +673,12 @@ def without_comments(text):
     return "".join(kept)
 
 
+def opens_with_code(line):
+    """Whether a line is a list item whose content is an indented code block: five columns or more after the marker."""
+    item = LIST_ITEM.match(line)
+    return bool(item) and len(line[:item.end(1)].expandtabs(4)) - len(line[:item.start(1)].expandtabs(4)) >= 5
+
+
 def without_code(text):
     """Text with Markdown code blocks, code spans and block quotes blanked: an example or a quotation there is not a
     directive. The one Markdown mask for every directive read from a description or message: closing and referring
@@ -654,7 +687,8 @@ def without_code(text):
     text = (text or "").replace("\r\n", "\n")
     if "<!--" in text:
         text = without_comments(text)
-    if "`" not in text and "~" not in text and not re.search(r"(?m)^(?: {4}| {0,3}\t|[ \t]{0,3}>)", text):
+    if "`" not in text and "~" not in text and not re.search(
+            r"(?m)^(?: {4}| {0,3}\t|[ \t]{0,3}>|[ \t]{0,3}(?:[-*+]|[0-9]{1,9}[.)])(?: {5}| {0,4}\t))", text):
         return text
     lines, closer, opened_at, paragraph, quoted = [], None, 0, [], False
 
@@ -675,6 +709,13 @@ def without_code(text):
 
     for line in text.split("\n"):
         if closer is None and line.strip():
+            if opens_with_code(line):
+                # A list item opening with indented code (CommonMark): it ends a block quote and its text is code. Where
+                # it could not interrupt a paragraph ("2." after text), masking it only removes flags.
+                flush()
+                quoted = False
+                lines.append("")
+                continue
             breaks = PARAGRAPH_BREAK.match(line)
             if quoted and not breaks:
                 if not QUOTE_END.match(line):
