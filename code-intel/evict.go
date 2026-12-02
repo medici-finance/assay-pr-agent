@@ -7,7 +7,8 @@ package main
 // A head is kept when
 //   - it is queued, running or failed, or a queue entry names it (under any toolset);
 //   - it is the tip of a ref in its repository's checkout (the default branch, and pull request
-//     heads the checkout has fetched), or those refs cannot be read or there are none;
+//     heads the checkout has fetched), or those refs cannot be read or there are none. A
+//     repository fetched from its remote has no checkout here, and no head is kept for this;
 //   - it was used within Recent: the API marks a head when it serves a query from it or answers
 //     an index request for it, so a head a query holds was marked moments before;
 //   - its status cannot be read, or its repository is no longer configured.
@@ -347,7 +348,12 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		t, read := refTips[h.repoKey]
 		if !read {
 			err := errors.New("no ref reader")
-			if tips != nil {
+			if h.checkout == "" {
+				// Fetched from a remote: code-intel has no checkout of the repository's branches,
+				// so no head is kept as a ref tip. The default branch is kept by its use marks
+				// (every sync and warm request marks it).
+				t, err = map[string]bool{}, nil
+			} else if tips != nil {
 				t, err = tips(ctx, h.checkout)
 			}
 			if err != nil {

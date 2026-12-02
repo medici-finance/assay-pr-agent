@@ -775,3 +775,16 @@ func TestAWarmQueuedHeadIsKept(t *testing.T) {
 		t.Fatal("a head with a warm queue entry was evicted")
 	}
 }
+
+func TestRepositoriesFetchedFromARemoteHaveNoRefTips(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	// No checkout to read: the ref reader is never asked, and the old head goes by its age.
+	tips := func(context.Context, string) (map[string]bool, error) { return nil, errors.New("no checkout") }
+	repos := Repos{repoName: {Name: repoName, Remote: "https://h/o/r"}}
+	evicted, err := store.Evict(context.Background(), testPolicy, repos, tips, now)
+	if err != nil || exists(old) || len(evicted) != 1 {
+		t.Fatalf("kept=%v evicted=%v %v", exists(old), evicted, err)
+	}
+}

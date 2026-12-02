@@ -218,7 +218,9 @@ Eviction fails closed. These heads are always kept:
   from being run again;
 - the tip of any ref in its repository's checkout: the default branch, and the pull request
   heads the checkout has fetched. If the refs cannot be read, or the checkout has none, every
-  head of that repository is kept;
+  head of that repository is kept. A repository fetched from its `"remote"` (every one
+  `repos.json` lists) has no checkout here, so this rule keeps none of its heads: its default
+  branch head stays by its use marks, since each sync and warm request marks it;
 - a head used in the last hour. A query or an index request marks its head before it reads the
   head's status. The worker checks that mark just before it renames a head away, and again just
   after, putting the head back if the mark arrived in between, or if it cannot tell. So an index
