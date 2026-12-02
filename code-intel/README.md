@@ -231,7 +231,10 @@ status write, or the last time the api container served a query from it or answe
 an index request for it. The api marks a head each time, at most once a minute. The worker makes
 each mark group-writable, and an api that does not own a mark sets it to the current time, which
 needs only write permission: the two containers may run as different users that share the
-volume's group (`fsGroup`).
+volume's group (`fsGroup`). A mark made before marks were group-writable is widened only by the
+pass that reads it, so run the worker for one pass before moving the containers to different users:
+on that first pass, a head the api used but could not mark may be removed, and answers
+`not_indexed` until it is indexed again.
 
 Eviction fails closed. These heads are always kept:
 
@@ -272,11 +275,12 @@ the api still holds it in memory, until a new index request indexes it again. Wh
 heads alone exceed the budget, nothing more is removed and the worker logs it, as it logs a head
 it failed to remove, a directory it cannot list and a use mark it cannot make. A directory it
 cannot list also makes the size rule wait, since the bytes under it cannot be counted. What a deletion
-leaves behind still counts toward the budget until a later pass deletes it, and while that
-leftover cannot be deleted the size rule waits, from the failed deletion on, as it does for
-unreadable refs, and the worker logs that the trash holds it over budget. Whenever the size rule
-waits, for trash, unreadable refs or a directory it cannot list, the worker still logs that the
-tree is over budget and why. Ref tips
+leaves behind stays in the trash until a later pass deletes it. No removal can give those bytes
+back, so the size rule never takes a head for them: it weighs the live heads alone against the
+budget, and keeps removing them while they are over it, whatever the trash holds. When the trash
+takes the volume over the budget, the worker logs that. Whenever the tree is over budget, because
+of trash, protected heads, or unreadable refs or a directory the size rule waits for, the worker
+logs it and why. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
 and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
 Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable
@@ -289,8 +293,11 @@ is made for it, so a full volume can still be evicted. If the worker stops in be
 the pending head back where it came from, whether or not its status can still be read, and
 finishes only the deletions that were confirmed. This recovery runs even while both rules are off.
 A pending head whose place now holds a ready head of the same commit is removed; one whose place
-holds anything else is kept and reported. The trash directory an earlier version used is drained
-the same way.
+holds anything else is kept and reported. A pass only ever moves a directory, so a link or a file
+under a pending name is never put back: it stays in the trash and is reported. The trash directory
+an earlier version used is drained the same way. An earlier version never reads the
+`indexes/evicting-*` names, so after a rollback, what a stopped pass left there is neither put
+back nor deleted: it takes room, unserved, until this version runs again.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).

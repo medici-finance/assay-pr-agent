@@ -539,8 +539,7 @@ func TestBytesLeftInTheTrashStillCount(t *testing.T) {
 		t.Fatalf("the failed deletion was not reported: %v", err)
 	}
 	// a's bytes still count, so the pass reports the volume over its budget because of them. No
-	// removal can give them back, so the size rule holds rather than take b for them, as it does for
-	// such trash found at the start of a pass.
+	// removal can give them back, so the size rule takes no head for them: b alone fits the budget.
 	if !errors.Is(err, errTrashHolds) || errors.Is(err, errOverBudget) {
 		t.Fatalf("the pass counted a's bytes as reclaimed (evicted %v, err %v)", evicted, err)
 	}
@@ -614,7 +613,7 @@ func TestOnlyTheBytesAPartialDeletionLeftStillCount(t *testing.T) {
 	}
 }
 
-func TestATrashThatCannotBeEmptiedHoldsTheSizeRule(t *testing.T) {
+func TestATrashThatCannotBeEmptiedTakesNoHead(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permissions do not bind root")
 	}
@@ -982,7 +981,7 @@ func TestAPendingHeadIsRestoredWithEvictionOff(t *testing.T) {
 	}
 }
 
-func TestAFailedDeletionHoldsTheSizeRuleForThePass(t *testing.T) {
+func TestAFailedDeletionDoesNotPauseTheSizeRule(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permissions do not bind root")
 	}
@@ -1003,12 +1002,24 @@ func TestAFailedDeletionHoldsTheSizeRuleForThePass(t *testing.T) {
 			return nil
 		})
 	})
+	sc, _ := treeSize(context.Background(), c)
 	policy := testPolicy
 	policy.MaxAge = 0
-	policy.MaxBytes = 500 // still over once a's 4000 bytes are gone, with its 10 left
-	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
-	if !exists(b) || !exists(c) || err == nil {
-		t.Fatalf("a head was evicted for bytes a failed deletion left (b=%v c=%v err=%v)", exists(b), exists(c), err)
+	// b and c are over the budget on their own once a is gone, whatever a's 10 bytes left behind.
+	policy.MaxBytes = sc + 1
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if exists(b) || !exists(c) || len(evicted) != 1 || err == nil {
+		t.Fatalf("a failed deletion paused the size rule (b=%v c=%v evicted=%v err=%v)", exists(b), exists(c), evicted, err)
+	}
+	// The remnant is still in the trash at the start of the next pass: it does not pause the rule
+	// either, while the live heads alone are over the budget.
+	d := head(t, store, sha4, StateReady, 400, now.Add(-2*24*time.Hour))
+	evicted, err = store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if exists(c) || !exists(d) || len(evicted) != 1 {
+		t.Fatalf("trash left by an earlier pass paused the size rule (c=%v d=%v evicted=%v err=%v)", exists(c), exists(d), evicted, err)
+	}
+	if left := trashLeft(store); len(left) == 0 {
+		t.Fatal("the remnant was not left in the trash")
 	}
 }
 
@@ -1336,9 +1347,9 @@ func TestAQueryRefreshesTheUseMarkWholeOrByModule(t *testing.T) {
 	}
 }
 
-// Trash found at the start of a pass pauses the size rule, and the pass still says it is over budget
-// and why.
-func TestAPausedSizeRuleStillReportsTheBudget(t *testing.T) {
+// Trash found at the start of a pass takes no head while the live heads fit, and the pass still says
+// it is over budget and why.
+func TestTrashOverTheBudgetIsReported(t *testing.T) {
 	if os.Geteuid() == 0 {
 		t.Skip("permissions do not bind root")
 	}
@@ -1350,14 +1361,15 @@ func TestAPausedSizeRuleStillReportsTheBudget(t *testing.T) {
 	os.Chmod(stuck, 0o500)
 	t.Cleanup(func() { os.Chmod(stuck, 0o750) })
 	kept := head(t, store, sha1, StateReady, 100, now.Add(-2*time.Hour))
+	sk, _ := treeSize(context.Background(), kept)
 	policy := testPolicy
-	policy.MaxBytes = 1
+	policy.MaxBytes = sk + 50 // the head fits; with the trash's 100 bytes the volume does not
 	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
 	if !errors.Is(err, errTrashHolds) {
-		t.Fatalf("a paused size rule did not report the budget: %v", err)
+		t.Fatalf("trash over the budget was not reported: %v", err)
 	}
 	if !exists(kept) {
-		t.Fatal("the size rule ran with trash it cannot empty")
+		t.Fatal("a head was taken for trash no removal can give back")
 	}
 }
 
@@ -1377,5 +1389,54 @@ func TestUnreadableRefsDoNotHoldTheSizeRuleForAnOlderToolset(t *testing.T) {
 	evicted, err := store.Evict(context.Background(), policy, evictRepos(), unreadable, now)
 	if len(evicted) != 1 || exists(older) || errors.Is(err, errRuleWaits) {
 		t.Fatalf("unreadable refs held the size rule for an older toolset's head: %v %v", evicted, err)
+	}
+}
+
+// A pass only ever moves a real directory into the trash. A link under a pending name, or one in
+// place of an earlier version's pending entry or its head, is never put back into the index tree,
+// even with both rules off: it stays in the trash and is reported.
+func TestALinkInTheTrashIsNeverPutBack(t *testing.T) {
+	now := time.Now()
+	for _, tc := range []struct {
+		name string
+		link func(store *Store) string
+	}{
+		{"pending", func(store *Store) string {
+			return filepath.Join(store.root, "indexes", fmt.Sprintf("%s%s-%s-%s-1", pendingPrefix, repoID(repoName), sha2,
+				store.toolset.ID()))
+		}},
+		{"earlier version's entry", func(store *Store) string {
+			return filepath.Join(store.root, "evicting", "pending-x")
+		}},
+		{"earlier version's head", func(store *Store) string {
+			return filepath.Join(store.root, "evicting", "pending-x", "head")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store := testStore(t)
+			// A real head, moved outside the index tree, that a link names.
+			dir := head(t, store, sha2, StateReady, 10, now.Add(-time.Hour))
+			outside := filepath.Join(t.TempDir(), "elsewhere")
+			if tc.name == "earlier version's entry" {
+				os.MkdirAll(outside, 0o750)
+				if err := os.Rename(dir, filepath.Join(outside, "head")); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Rename(dir, outside); err != nil {
+				t.Fatal(err)
+			}
+			link := tc.link(store)
+			os.MkdirAll(filepath.Dir(link), 0o750)
+			if err := os.Symlink(outside, link); err != nil {
+				t.Fatal(err)
+			}
+			_, err := store.Evict(context.Background(), EvictPolicy{}, evictRepos(), noTips, now)
+			if _, lerr := os.Lstat(dir); lerr == nil {
+				t.Fatalf("a link in the trash was put back into the index tree (err %v)", err)
+			}
+			if _, lerr := os.Lstat(link); lerr != nil || !errors.Is(err, errNotAHead) {
+				t.Fatalf("the link was not left in the trash and reported: %v, %v", lerr, err)
+			}
+		})
 	}
 }
