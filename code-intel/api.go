@@ -70,6 +70,9 @@ type API struct {
 	loaded map[string]*loading // by head directory
 	// failures remembers heads whose load failed, for failedLoad.
 	failures map[string]failure
+	// resident remembers each group's estimated heap once loaded, evicted or not, so a search
+	// can tell whether its modules fit the cache together (answerByModule).
+	resident map[string]int64
 	order    []string // least recently used first
 }
 
@@ -88,7 +91,7 @@ type loading struct {
 
 func NewAPI(cfg APIConfig, store *Store, repos Repos, auth Authorizer) *API {
 	a := &API{cfg: cfg, store: store, repos: repos, auth: auth, logf: log.Printf, loaded: map[string]*loading{},
-		failures: map[string]failure{}, slots: make(chan struct{}, 1)}
+		failures: map[string]failure{}, resident: map[string]int64{}, slots: make(chan struct{}, 1)}
 	a.loader = a.load
 	return a
 }
@@ -370,7 +373,7 @@ func (a *API) head(ctx context.Context, repo, sha string) (*Head, Status, string
 // at a time, a group still loading is never evicted, and no load starts while maxPending are
 // waiting or running.
 func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Head, error) {
-	key := dir + "\x00" + st.Updated.String() + "\x00" + id
+	key := groupKey(dir, st, id)
 	a.mu.Lock()
 	if f, failed := a.failures[key]; failed && time.Since(f.at) < f.ttl {
 		a.mu.Unlock()
@@ -416,6 +419,10 @@ func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Hea
 				a.failures[key] = failure{time.Now(), fmt.Errorf("loading the head: %v", err), ttl}
 				a.drop(key)
 			} else {
+				if len(a.resident) >= 4096 {
+					a.resident = map[string]int64{}
+				}
+				a.resident[key] = head.Resident()
 				a.touch(key)
 			}
 			a.evict()
@@ -431,6 +438,18 @@ func (a *API) group(ctx context.Context, dir string, st Status, id string) (*Hea
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
+}
+
+func groupKey(dir string, st Status, id string) string {
+	return dir + "\x00" + st.Updated.String() + "\x00" + id
+}
+
+// knownResident is the estimated heap of a group loaded before, whether still loaded or not.
+func (a *API) knownResident(dir string, st Status, id string) (int64, bool) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	n, ok := a.resident[groupKey(dir, st, id)]
+	return n, ok
 }
 
 // maxPending bounds the heads waiting for or running a load.

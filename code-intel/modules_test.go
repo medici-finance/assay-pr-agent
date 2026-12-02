@@ -346,3 +346,52 @@ func TestModulesSharingAPathHaveNone(t *testing.T) {
 		t.Fatalf("%+v", runs)
 	}
 }
+
+func TestASearchWhoseHeapWouldNotFitIsCutByItsMeasuredHeap(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	// The modules' real heap, as the cache counts it: far more than 1.5 times their tiny files.
+	st, _ := store.Status(repoName, sha1)
+	dir := store.HeadDir(repoName, sha1)
+	ha, err := api.load(context.Background(), dir, groupStatus(st, "go:a"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hb, err := api.load(context.Background(), dir, groupStatus(st, "go:b"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Room for either module, not both; the file sizes would say both fit.
+	api.cfg.MaxResident = ha.Resident() + hb.Resident() - 1
+	if float64(st.Indexers[1].Bytes+st.Indexers[2].Bytes)*residentPerIndexByte >= float64(api.cfg.MaxResident) {
+		t.Fatal("fixture: the index sizes must fit the budget")
+	}
+	// The first search may load both, as their sizes allow; once their heap is known, every
+	// later one searches what fits and names the rest, rather than reloading both each time.
+	query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	for i := 0; i < 2; i++ {
+		out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+		if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4" || jsonString(out["incomplete"]) != `["go:b"]` {
+			t.Fatalf("%v", out)
+		}
+	}
+}
+
+func TestAnUnknownFileOnAGoOnlyHeadIsNotFound(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers = st.Indexers[1:] // Go modules only
+	store.WriteStatus(st)
+	for file, want := range map[string]string{"README.md": StatusNotFound, "x.py": StatusNotIndexed} {
+		out := query(t, api, "definition", `"path":"`+file+`","line":1,"column":1`)
+		if out["status"] != want {
+			t.Errorf("%s: %v", file, out)
+		}
+	}
+	if got := groups(); len(got) != 0 {
+		t.Fatalf("loads %v", got)
+	}
+}

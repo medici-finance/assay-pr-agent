@@ -300,6 +300,15 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	if homeID == "" {
 		return Result{Status: StatusNotIndexed}, nil, nil, nil
 	}
+	if homeID == baseGroup && len(groupStatus(st, baseGroup).Indexers) == 0 {
+		// A head of Go modules only: nothing to load for another file. As a whole head would
+		// answer: a file of a language this service indexes was not indexed; any other file
+		// has nothing at that position.
+		if languageOf[path.Ext(p.Path)] != "" {
+			return Result{Status: StatusNotIndexed}, nil, nil, nil
+		}
+		return Result{Status: StatusNotFound}, nil, nil, nil
+	}
 	home, err := a.group(ctx, dir, st, homeID)
 	if err != nil {
 		return Result{}, nil, nil, err
@@ -363,33 +372,47 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		}
 		return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, nil, nil
 	}
-	// A search whose modules would not fit the cache together would evict its own modules as it
-	// loads them, and time out on every retry: past the budget, only the asking and the defining
-	// module are searched, and the others are named as not searched.
-	var size float64
-	for _, run := range st.Indexers {
-		if slices.Contains(ids, run.Language) {
-			size += float64(run.Bytes) * residentPerIndexByte
+	// The defining module is searched right after the asking one.
+	if target := moduleUnit(st, module); target != "" && target != homeID {
+		if i := slices.Index(ids, target); i > 1 {
+			ids = slices.Insert(slices.Delete(ids, i, i+1), 1, target)
 		}
 	}
-	// The count matters too: past MaxLoaded entries, eviction is by count. The default (128) is
-	// above the 64 Go modules a head may have, so this binds only when it is set lower.
-	if a.cfg.MaxResident > 0 && size > float64(a.cfg.MaxResident) || len(ids) > a.cfg.MaxLoaded {
-		keep := []string{homeID}
-		if target := moduleUnit(st, module); target != "" && target != homeID {
-			keep = append(keep, target)
-		}
-		for _, id := range ids {
-			if !slices.Contains(keep, id) {
-				unsearched = append(unsearched, id)
-			}
-		}
-		ids = keep
+	// Past MaxLoaded entries, eviction is by count. The default (128) is above the 64 Go modules
+	// a head may have, so this binds only when it is set lower.
+	if len(ids) > a.cfg.MaxLoaded {
+		unsearched = append(unsearched, ids[max(a.cfg.MaxLoaded, 1):]...)
+		ids = ids[:max(a.cfg.MaxLoaded, 1)]
 	}
 	var locs []Location
 	truncated, known := false, false
-	for _, id := range ids {
+	// The modules searched must fit the cache together, by their estimated heap: otherwise each
+	// load evicts one this search already used, and every retry times out reloading them. A
+	// module loaded before counts at its estimated heap; one never loaded, at its index size
+	// times the heap-per-byte the modules already searched show (at least residentPerIndexByte),
+	// so at most the first search can overshoot. The first module that would not fit ends the
+	// search: the answer has what fitted, and names the rest as not searched.
+	var used, usedBytes int64
+	for i, id := range ids {
+		var run IndexerRun
+		if j := slices.IndexFunc(st.Indexers, func(r IndexerRun) bool { return r.Language == id }); j >= 0 {
+			run = st.Indexers[j]
+		}
 		h := home
+		if id != homeID && a.cfg.MaxResident > 0 {
+			next, known := a.knownResident(dir, st, id)
+			if !known {
+				ratio := residentPerIndexByte
+				if usedBytes > 0 {
+					ratio = max(ratio, float64(used)/float64(usedBytes))
+				}
+				next = int64(float64(run.Bytes) * ratio)
+			}
+			if used+next > a.cfg.MaxResident {
+				unsearched = append(unsearched, ids[i:]...)
+				break
+			}
+		}
 		if id != homeID {
 			if h, err = a.other(ctx, dir, st, id); h == nil {
 				if err != nil {
@@ -399,6 +422,7 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 				continue
 			}
 		}
+		used, usedBytes = used+h.Resident(), usedBytes+run.Bytes
 		known = known || h.known(key)
 		found, more, err := h.Locations(ctx, key, false, limit)
 		if err != nil {

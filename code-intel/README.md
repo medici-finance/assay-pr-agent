@@ -224,9 +224,11 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
   512 bytes; past that a module is taken to require anything). A symbol of a module no `go.mod` names (the standard library) is
   searched in the asking module only, and the other modules are listed in `incomplete`;
-- a `references` search whose modules would not fit the cache together (by their index sizes)
-  searches only the asking and the defining module, and lists the others in `incomplete`:
-  otherwise each retry would evict what the last one loaded;
+- a `references` search searches the asking module, then the defining one, then the others,
+  while together they fit the cache by their estimated heap (a module loaded before counts at
+  its measured estimate, one never loaded at its index size times the heap-per-byte of those
+  already searched). The first that would not fit ends the search, and the rest are listed in
+  `incomplete`: otherwise each retry would evict what the last one loaded, and time out;
 - a query by symbol starts from the module that defines it, or else one that requires it (with
   the others that do in `incomplete`), or else (the standard library) the first module, with
   the others in `incomplete`.
