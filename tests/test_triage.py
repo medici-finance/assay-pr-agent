@@ -1784,5 +1784,25 @@ class RevisionOneTests(TriageCase):
         self.assertEqual(triage.links(self.project("github"), "> quoted\n02. Fixes #5"), {})
 
 
+    def test_a_verbatim_crlf_squashed_revert_marks_every_entry(self):
+        a = commit(self.repo, "Fix gadget\n\nCloses #6")
+        b = commit(self.repo, "Fix widget\n\nCloses #5")
+        git(self.repo, "commit", "-q", "--allow-empty", "--cleanup=verbatim", "-m",
+            f'Revert two (#12)\r\n\r\n* Revert "Fix gadget"\r\n\r\nThis reverts commit {a}.\r\n\r\n'
+            f'* Revert "Fix widget"\r\n\r\nThis reverts commit {b}.')
+        self.assertFalse(triage.report_issue(self.project("github"), 6, FakeForge([issue(6, "Gadget")]))["delivered"])
+        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+
+    def test_a_reverted_squash_clears_a_change_tied_by_the_fallback(self):
+        commit(self.repo, "Note widget plan (#9)")
+        real = commit(self.repo, "Fix widget handling (#9)")
+        commit(self.repo, f'Revert "Fix widget handling (#9)"\n\nThis reverts commit {real}.')
+        report = triage.report_issue(self.project("github"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Fix widget", "Closes #5")]))
+        self.assertTrue(report["linked_changes"][0]["reverted"])
+        self.assertFalse(report["delivered"])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -335,7 +335,8 @@ class Git:
             # author may rewrite git's 'Revert "..."' one). A squashed revert of several commits opens with a
             # '* Revert "..."' bullet instead; a trailer may follow.
             if opened := re.match(
-                    r'(?:\* Revert "[^\n]*"\n+)?This reverts commit ([0-9a-f]{40})(?![0-9a-f])', body.lstrip("\n")):
+                    r'(?:\* Revert "[^\n]*"[ \t\r]*\n(?:[ \t\r]*\n)*)?This reverts commit ([0-9a-f]{40})(?![0-9a-f])',
+                    body.lstrip("\r\n")):
                 self.reverted.add(opened.group(1))
                 # Every further commit a squash of several reverts lists: only as git's line opening the paragraph
                 # right under its own 'Revert "..."' subject line (a '* ' bullet in GitHub's squash form). A bare line,
@@ -382,6 +383,12 @@ class Git:
                 tied = self.commits[found[-1]][0]
             if tied is not None:
                 self.merges[number] = tied
+
+    def candidate_reverted(self, number):
+        """Whether a change whose commit is not known exactly (no merge commit, no squash repeating its title) has any
+        commit whose subject ends in its number reverted: any of them may be its squash, and this only clears flags."""
+        return number not in self.exact and any(self.commits[at][0] in self.reverted
+                                                for at in self.squashed.get(number, ()))
 
     def revert_merges(self):
         """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
@@ -954,7 +961,8 @@ def linked_changes(ctx, number):
         rows.append({"number": change["number"], "title": clean(change.get("title")), "relation": how,
                      "base": clean(change.get("base"), 200), "merged_at": change.get("mergedAt"),
                      "merge_commit": merge,
-                     "reverted": change["number"] in ctx.reverted_changes or merge in ctx.git.reverted})
+                     "reverted": change["number"] in ctx.reverted_changes or merge in ctx.git.reverted
+                     or ctx.git.candidate_reverted(change["number"])})
     return sorted(rows, key=lambda row: row["number"])
 
 
