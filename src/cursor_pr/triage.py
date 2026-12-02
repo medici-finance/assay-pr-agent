@@ -188,14 +188,16 @@ class Git:
             output, capped, read = bytearray(), False, 0
 
             def parsed(entry):
-                # Parsing is the caller's work, not Git's: its time moves Git's own limit on, and the run's deadline,
-                # which record checks, still bounds it.
+                # Parsing is the caller's work, not Git's: its time moves Git's own limit on, never past the run's
+                # deadline, which bounds every wait as before.
                 nonlocal ends
                 began = time.monotonic()
                 try:
                     return record(entry)
                 finally:
                     ends += time.monotonic() - began
+                    if self.deadline is not None:
+                        ends = min(ends, self.deadline)
             try:
                 while True:
                     left = ends - time.monotonic()

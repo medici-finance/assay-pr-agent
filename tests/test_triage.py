@@ -1955,5 +1955,27 @@ class RevisionTwoTests(TriageCase):
         self.assertEqual(len(scan.commits), int(git(self.repo, "rev-list", "--count", "HEAD")))
 
 
+    def test_parse_time_never_moves_a_wait_past_the_runs_deadline(self):
+        for n in range(3):
+            commit(self.repo, f"Change {n}")
+        real_split, real_select = triage.split_message, triage.selectors.DefaultSelector.select
+        deadline = time.monotonic() + 8
+        waits = []
+
+        def slow(message):
+            time.sleep(0.5)
+            return real_split(message)
+
+        def select(selector, timeout=None):
+            waits.append(time.monotonic() + timeout)
+            return real_select(selector, timeout)
+
+        with patch.object(triage, "split_message", slow), \
+                patch.object(triage.selectors.DefaultSelector, "select", select):
+            triage.Git(self.repo, deadline).load(self.project("github"))
+        self.assertTrue(waits)
+        self.assertLessEqual(max(waits), deadline + 0.05)
+
+
 if __name__ == "__main__":
     unittest.main()
