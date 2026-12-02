@@ -470,8 +470,15 @@ class RecipeTests(unittest.TestCase):
         self.assertIn(rule, " ".join(section.split()))
         self.assertNotIn('A "yes" to any question', " ".join(people.split()))
         # The prescribed commit check must show whole messages, bodies included, not only subjects.
-        self.assertIn("%B' <remote branch>..HEAD", section)
+        self.assertIn("%B' <what you push> --not --remotes=<remote>", section)
+        self.assertIn("run `git fetch --prune <remote>` first", section)
+        self.assertIn("must be the remote you push to and fetch from", " ".join(section.split()))
         self.assertNotIn("| %s' <remote branch>..HEAD", section)
+        # A range ending at HEAD misses a new branch's or a tag's own commits.
+        self.assertNotIn("<remote branch>..HEAD", section)
+        contributing = " ".join((ROOT / "CONTRIBUTING.md").read_text().split())
+        self.assertIn("automation merges only under the documented rules in", contributing)
+        self.assertNotIn("a human maintainer is the merge authority", contributing)
         # The required no-reply commit address must not itself trip question 2.
         self.assertIn("an email address other than a GitHub no-reply address", " ".join(people.split()))
 
