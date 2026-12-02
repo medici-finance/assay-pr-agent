@@ -209,6 +209,19 @@ kubectl apply -k k8s/code-intel
 kubectl -n pr-agent rollout status deploy/code-intel
 ```
 
+- **Pulling the image.** GHCR creates a new package as private, so the
+  `assay-pr-agent-code-intel` package is private until its owner changes its visibility
+  (the package's settings on GitHub). For a private package, as for the reviewer image,
+  create a pull secret in the namespace with a token that has `read:packages`, and
+  uncomment `imagePullSecrets` in `deployment.yaml`:
+
+  ```sh
+  kubectl -n pr-agent create secret docker-registry ghcr-pull --docker-server=ghcr.io \
+    --docker-username=<github-user> --docker-password="$GHCR_READ_TOKEN"
+  ```
+
+  The Deployment pulls with that secret; the `code-intel` ServiceAccount needs none.
+
 - **Identity.** The pod runs as its own `code-intel` ServiceAccount, bound to
   `system:auth-delegator` only. Its token is a projected volume mounted into the `api`
   container only; `automountServiceAccountToken` is off for the pod.
