@@ -396,7 +396,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// the live heads are over the budget on their own; trash earlier passes left past 1/trashSlack of
 	// the budget or trashSlackEntries entries does (see below).
 	var live, trash int64
-	var stray int64 // files under trash names: reported, never waited for
+	var stray int64   // files under trash names: reported, never waited for
+	unwalked := false // a walk of the trash failed, so its byte count is an estimate
 	trashEntries := 0
 	// A deletion that fails in this pass stops the size rule for the rest of it: its cause may hold
 	// for every head, and the rule must not take one served head after another out of the tree
@@ -729,10 +730,11 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			// Out of the tree, so no longer served. What could not be deleted is trash now: it is
 			// reported against the budget, and the next pass tries again.
 			// A remnant it cannot walk is taken as the whole head: nothing it could not count is
-			// reported as freed.
+			// reported as freed. The report then says its figure is an estimate.
 			left, serr := treeSize(ctx, out)
 			if serr != nil {
 				left = h.size
+				unwalked = true
 			}
 			live -= h.size
 			trash += min(left, h.size)
@@ -797,7 +799,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		case live > p.MaxBytes:
 			why = errOverBudget
 		}
-		failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", why, total-p.MaxBytes, p.MaxBytes))
+		if unwalked || trashUnread {
+			// What a failed walk could not count is guessed: the whole head for a remnant, nothing for
+			// trash found unreadable at the start. The rule acts on the guess; the report says so.
+			failures = append(failures, fmt.Errorf("%w (an estimated %d bytes over %d: a walk of the trash failed)",
+				why, total-p.MaxBytes, p.MaxBytes))
+		} else {
+			failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", why, total-p.MaxBytes, p.MaxBytes))
+		}
 	}
 	return evicted, errors.Join(append(failures, ctx.Err())...)
 }

@@ -1693,6 +1693,11 @@ func TestARemnantThatCannotBeWalkedIsNotReportedAsFreed(t *testing.T) {
 	if !errors.Is(err, errTrashHolds) {
 		t.Fatalf("a remnant it could not walk was reported as freed: %v", err)
 	}
+	// The figure is the whole head's size from before the deletion, not a measurement: the report
+	// says it is an estimate.
+	if !strings.Contains(err.Error(), "an estimated") {
+		t.Fatalf("an estimated overage was reported as exact: %v", err)
+	}
 }
 
 // Remnants that hold almost no bytes still make the size rule wait once there are more than
