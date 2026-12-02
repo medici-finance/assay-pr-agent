@@ -216,6 +216,7 @@ class Git:
         # Full ref names, so a tag that shares the branch's name cannot turn "main" into "heads/main".
         code, name = self.run("symbolic-ref", "--quiet", "HEAD", ok=(0, 1, 128))
         name = name.strip().removeprefix(b"refs/heads/")
+        name_from_head = code == 0
         if code:
             code, name = self.run("symbolic-ref", "--quiet", "refs/remotes/origin/HEAD", ok=(0, 1, 128))
             name = name.strip().removeprefix(b"refs/remotes/origin/")
@@ -229,6 +230,7 @@ class Git:
                 if not contained:
                     code = 1
         self.branch = clean(name.decode("utf-8", "replace").strip(), 200) if code == 0 else None
+        self.branch_source = None if self.branch is None else "checkout" if name_from_head else "origin/HEAD"
         self.shallow = self.run("rev-parse", "--is-shallow-repository")[1].strip() != b"false"
         output, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%s%x1f%b",
                                               self.head)
@@ -500,6 +502,9 @@ class Context:
         self.issues = {row["number"]: row for row in issues.get("records", [])
                        if not (project.provider == "github" and row["number"] in self.changes)}
         self.git.load(project)
+        if self.git.branch is None and project.default_branch:
+            # The checkout cannot tell (a managed checkout is detached with no origin/HEAD): the configured one.
+            self.git.branch, self.git.branch_source = project.default_branch, "configuration"
         if self.git.branch is None:
             # Not guessed: with the default branch unknown, nothing can show a change reached it.
             self.notes.append("the default branch is unknown: no delivered flag is raised")
@@ -522,7 +527,8 @@ class Context:
             if index % 500 == 0:
                 remaining(deadline, 1)
             if state_of(change) == "merged":
-                undone = re.findall(reverts, change.get("body") or "")
+                # A revert line quoted as code or in a block quote is an example, not a revert.
+                undone = re.findall(reverts, without_code(change.get("body") or ""))
                 if self.on_default(change):
                     # Only a revert that reached the default branch clears a fix there.
                     self.reverted_changes.update(int(n) for n in undone)
@@ -531,7 +537,7 @@ class Context:
                 for number, how in links(project, f"{change.get('title', '')}\n{change.get('body', '')}").items():
                     self.change_links.setdefault(number, []).append((change, how))
         for _, subject, body in self.git.commits:
-            if subject.startswith('Revert "') and (undone := re.match(opening, body.lstrip("\n"))):
+            if subject.startswith('Revert "') and (undone := re.match(opening, without_code(body).lstrip("\n"))):
                 self.reverted_changes.add(int(undone.group(1)))
         self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
         self.git.revert_merges()
@@ -564,6 +570,11 @@ class Context:
             for row in answer.get("items", []):
                 if row.get("number") in batch:
                     self.known[row["number"]] = row
+            for row in answer.get("refused", []):
+                # Not found (a confidential issue the token cannot see is not found too), a pull request or a bad
+                # number are answers. Anything else, a rate limit or a server error included, is a failed read.
+                if not re.search(r"\(HTTP 404\)|names a pull request|must be positive", str(row.get("reason", ""))):
+                    self.read_failed = True
             for n in batch:
                 self.known.setdefault(n, None)
         return len(wanted) - len(allowed)
@@ -790,7 +801,7 @@ def report_issue(project, number, forge, deadline=None):
                           "or it could not be read")
     report = facts(ctx, target)
     report["incomplete"] = ctx.notes + report["incomplete"] + ctx.run_notes()
-    report["head"], report["branch"] = ctx.git.head, ctx.git.branch
+    report["head"], report["branch"], report["branch_source"] = ctx.git.head, ctx.git.branch, ctx.git.branch_source
     return report
 
 
@@ -841,6 +852,7 @@ def sweep(project, forge, deadline=None):
     notes += ctx.run_notes()
     complete = not notes and not any(row["incomplete"] for row in rows)
     return {"project": project.slug, "head": ctx.git.head, "branch": ctx.git.branch,
+            "branch_source": ctx.git.branch_source,
             "open_issues": len(targets),
             "reported": len(rows), "skipped_confidential": skipped, "unread": unread + failed, "complete": complete,
             "incomplete": notes, "issues": rows}

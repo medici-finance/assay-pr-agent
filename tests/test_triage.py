@@ -1106,6 +1106,52 @@ class BranchCheckTimeoutTests(TriageCase):
         self.assertIsNone(report["branch"])
 
 
+class RevisionFourTests(TriageCase):
+    def configured(self, provider, branch):
+        return Project(provider, URLS[provider], "org/repo", self.repo, frozenset({1}), default_branch=branch)
+
+    def test_a_configured_default_branch_names_a_managed_checkouts_branch(self):
+        git(self.repo, "checkout", "-q", "--detach")
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Work", "Closes #5")])
+        report = triage.report_issue(self.configured("github", "main"), 5, forge)
+        self.assertEqual((report["branch"], report["branch_source"]), ("main", "configuration"))
+        self.assertTrue(report["delivered"])
+        self.assertNotIn("the default branch is unknown: no delivered flag is raised", report["incomplete"])
+
+    def test_the_checkouts_own_answer_wins_over_the_configuration(self):
+        report = triage.report_issue(self.configured("github", "develop"), 5, FakeForge(
+            [issue(5, "Widget")], [change(9, "Work", "Closes #5")]))
+        self.assertEqual((report["branch"], report["branch_source"]), ("main", "checkout"))
+        self.assertTrue(report["delivered"])
+
+    def test_a_revert_quoted_in_code_or_a_block_quote_clears_nothing(self):
+        for body in ("Example:\n\n```\nReverts org/repo#9\n```", "> Reverts org/repo#9"):
+            with self.subTest(body=body):
+                forge = FakeForge([issue(5, "Widget")], [change(9, "Fix", "Closes #5"), change(13, "Docs", body)])
+                report = triage.report_issue(self.project("github"), 5, forge)
+                self.assertFalse(report["linked_changes"][0]["reverted"])
+                self.assertTrue(report["delivered"])
+
+    def test_a_refused_read_that_failed_marks_the_run_incomplete(self):
+        class Refusing(FakeForge):
+            def __init__(self, *rows, reason, **options):
+                super().__init__(*rows, **options)
+                self.reason = reason
+
+            def issues(self, numbers):
+                answer = super().issues(numbers)
+                if any(call[0] == "issues" for call in self.calls[:-1]):
+                    answer = {"items": [], "refused": [{"number": n, "reason": self.reason} for n in numbers]}
+                return answer
+        rows = [issue(1, "Widget plan", "See #3"), issue(3, "Widget plan old", state="closed")]
+        failed = triage.sweep(self.project("gitlab"), Refusing(rows, reason="read issue failed (HTTP 429)"))
+        self.assertFalse(failed["complete"])
+        self.assertIn("some issue reads failed or timed out: what they would show is missing", failed["incomplete"])
+        # Not found is an answer, not a failure: a confidential issue the token cannot see is not found either.
+        missing = triage.sweep(self.project("gitlab"), Refusing(rows, reason="read issue failed (HTTP 404)"))
+        self.assertNotIn("some issue reads failed or timed out: what they would show is missing", missing["incomplete"])
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),
