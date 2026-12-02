@@ -1097,8 +1097,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
 
         def format_security(lines, attribution):
             # The retry keys (attribution=False) leave the findings past the cap out, as the summary may.
-            return "\n".join(security.comment(report, receipt_lines=lines, attribution=attribution,
+            text = "\n".join(security.comment(report, receipt_lines=lines, attribution=attribution,
                                                past_cap=attribution and allowed[0])) + "\n"
+            return text if attribution else "".join(line + "\n" for line in more_findings.digest(rows)) + text
 
         text, options = render_publication(format_security, report, security.MAX_COMMENT_BYTES)
         if past_cap_refused(project, int(number), head, text, rows, security.MAX_FINDINGS):
@@ -1189,7 +1190,6 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
     # None for a row holding text the forge helper refuses: it would make it refuse the whole comment.
     all_more_rows = [more_row(issue, withheld) for issue in past_cap]
     more_rows = [row for row in all_more_rows if row is not None]
-    shown_past_cap = [issue for issue, row in zip(past_cap, all_more_rows) if row is not None]
     cap = report.get("max_findings", len(capped))
     findings = [finding_line(issue, withheld=withheld) for issue in capped]
     if more_rows:
@@ -1199,10 +1199,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         # In the header, which every shortened form of the comment keeps.
         header.append(f"{refused_more} more finding{'s' if refused_more > 1 else ''} past the cap left out: "
                         "they held text the forge does not publish.")
-    # A finding past the cap is named by its place among those, as its section and follow-ups count them.
-    verification = [verification_line(issue, position) for position, issue in
-                    [*enumerate(capped, 1),
-                     *((f"{n} past the cap", issue) for n, issue in enumerate(shown_past_cap, 1))]
+    # Only the findings within the cap: the section is the one place a finding past the cap appears in the
+    # summary, so it alone decides whether the summary may hold them (see past_cap_refused).
+    verification = [verification_line(issue, position) for position, issue in enumerate(capped, 1)
                     if "verification_summary" in issue]
     # Keep the counts even when the comment needs to shorten its evidence.
     dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
@@ -1329,9 +1328,11 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         # cap come before it and take what it leaves: every section above has no other place to go, and what
         # does not fit here follows in the follow-up comments.
         reading = walkthrough_section(report, FORGE_COMMENT_BYTES - size_of(text))
-        # The retry keys (attribution=False) leave the findings past the cap out, as the summary may.
-        section = more_findings.fitted_section(more_rows if attribution and allowed[0] else [], cap,
-                                               FORGE_COMMENT_BYTES - size_of(text) - size_of(reading))
+        # The retry keys (attribution=False) name the findings past the cap by a digest, not by the rows the
+        # summary holds: it may hold them or not.
+        section = (more_findings.fitted_section(more_rows if allowed[0] else [], cap,
+                                                FORGE_COMMENT_BYTES - size_of(text) - size_of(reading))
+                   if attribution else more_findings.digest(more_rows))
         return text.removesuffix(ending) + more_findings.text(section) + reading + ending
 
     # Ledger counts stay out of the comment: the ledger records this review only after the post.
@@ -1374,13 +1375,13 @@ def past_cap_refused(project, number, head, summary, rows, cap):
     Those rows are checked locally only for the shapes and names scanners.withheld knows; the helper applies
     more rules (credentials, machine paths, short private references, rulings). When it refuses, or cannot be
     asked, the summary is posted without them and they go to the follow-up comments, where a refusal stops
-    only the follow-ups. The retry keys never include them, so either summary is recognised as posted."""
+    only the follow-ups. The retry keys name them by a digest, so either summary is recognised as posted."""
     if project is None or not more_findings.shown_in(summary, rows, cap):
         return False
     try:
         check_publication(project, number, head, summary)
     except (ReviewError, OSError, ValueError, subprocess.TimeoutExpired) as err:
-        print(f"cursor-review: the summary is posted without the findings past the cap: {type(err).__name__}",
+        print(f"cursor-review: the findings past the cap are left out of the summary: {type(err).__name__}",
               file=sys.stderr)
         return True
     return False

@@ -29,6 +29,14 @@ def plural(count, noun):
     return f"{count} {noun}" + ("" if count == 1 else "s")
 
 
+def digest(rows):
+    """The line that stands for the findings past the cap in a summary's retry keys: it names the rows, not
+    how many of them a rendering holds, so a summary posted with or without them is recognised as posted and
+    one with other findings past the cap is not."""
+    import hashlib
+    return [f"{TITLE}: {hashlib.sha256(chr(10).join(rows).encode('utf-8')).hexdigest()}"] if rows else []
+
+
 def pointer(count, cap):
     """The line a summary always keeps, even when it has no room for the section: where the findings past the
     cap are."""

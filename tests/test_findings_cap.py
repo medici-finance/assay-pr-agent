@@ -291,14 +291,18 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertNotIn("follow-up comments below", body)
         self.assertIn("Model severity counts: 0 critical, 0 high, 9 medium", body)
 
-    def test_verification_rows_name_a_finding_past_the_cap_as_its_section_counts_it(self):
+    def test_a_finding_past_the_cap_has_no_verification_row_in_the_summary(self):
+        # The section is the one place a finding past the cap appears in the summary: a verification row
+        # quoting text the forge helper refuses would otherwise stay when the section is left out.
         report = self.report(2, 2)
         summary = {"line": 1, "quote": "x", "trigger": "When called", "consequence": "It fails"}
         for row in (report["findings"][0], report["findings"][3]):
             row.update(verification_status="confirmed", verification_summary=summary)
+        report["findings"][3]["verification_summary"] = dict(summary, trigger="It uses ghp_token123")
         body = self.posts(report)[0]
         self.assertIn("Verification details for finding 1 (head line 1).", body)
-        self.assertIn("Verification details for finding 2 past the cap (head line 1).", body)
+        self.assertNotIn("past the cap (head line", body)
+        self.assertNotIn("ghp_token123", body)
 
     def test_findings_past_the_cap_leave_room_to_the_sections_that_have_no_follow_up(self):
         report = self.report(6, 40, message="m" * 900)
@@ -449,6 +453,28 @@ class MoreFindingsTests(unittest.TestCase):
         for n in range(7, 10):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
 
+    def test_a_review_with_other_findings_past_the_cap_is_not_taken_for_the_posted_one(self):
+        def report(word):
+            value = self.report(6, 3)
+            for row in value["findings"][6:]:
+                row["message"] = f"A {word} finding."
+            value.update(agent_version="0.1.0", models=["m"], max_input_tokens=40000, estimated_input_tokens=100,
+                         model_invocations=1, coverage={})
+            value["receipt"] = cli.receipt.build(value)
+            return value
+
+        sent = []
+
+        def forge(verb, project, *, publication):
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                sent.append(publication["Body"])
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", self.head, report("first"), project=self.project(tmp), state=Path(tmp))
+            cli.publish("acme/app#1", self.head, report("second"), project=self.project(tmp), state=Path(tmp))
+        self.assertEqual(len(sent), 2)
+        self.assertIn("A second finding.", sent[1])
+
     def test_a_finding_past_the_cap_naming_a_withheld_identifier_is_counted_not_posted(self):
         report = self.report(6, 3)
         report["findings"][7]["message"] = "The Acme-Internal token leaks."
@@ -561,15 +587,6 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("org/repo#1", self.head, report, before_post=lambda: {}["missing"])
         self.assertEqual(post.call_count, 1)
         self.assertEqual((report["follow_ups"]["state"], report["follow_ups"]["error"]), ("failed", "'missing'"))
-
-    def test_verification_rows_count_only_the_findings_past_the_cap_that_are_shown(self):
-        report = self.report(6, 3)
-        report["findings"][6]["message"] = "Mail admin@example.com for access."
-        report["findings"][8]["verification_summary"] = {"line": 9, "trigger": "A call.", "consequence": "A fault."}
-        report["findings"][8]["verification_status"] = "confirmed"
-        (body,) = self.posts(report)
-        self.assertIn("finding 2 past the cap", body)
-        self.assertNotIn("finding 3 past the cap", body)
 
     def test_a_refused_finding_past_the_cap_gets_no_annotation(self):
         report = dict(self.report(6, 3), head=self.head)
