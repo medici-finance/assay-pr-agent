@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -26,10 +27,14 @@ type stubKube struct {
 	calls         []string
 	lastSAR       subjectAccessReview
 	lastTR        tokenReview
+	during        func(path string) // runs at the start of each review, standing in for a concurrent request
 }
 
 func (s *stubKube) Post(_ context.Context, path string, in, out any) error {
 	s.calls = append(s.calls, path)
+	if s.during != nil {
+		s.during(path)
+	}
 	switch v := in.(type) {
 	case *tokenReview:
 		s.lastTR = *v
@@ -200,5 +205,99 @@ func TestTokenReviewErrorsRefuseWithoutCaching(t *testing.T) {
 	a2.Authorize(context.Background(), "tok", "get", "r")
 	if len(k2.calls) != 1 {
 		t.Fatalf("calls %v", k2.calls)
+	}
+}
+
+func TestAnExpiredAllowDoesNotShadowANewerRefusal(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	a.Authorize(context.Background(), "tok", "get", "r") // allowed, cached for 30 s
+	now = now.Add(31 * time.Second)
+	k.allowed = false
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+		t.Fatal(d)
+	}
+	calls := len(k.calls)
+	// Within the refusal's 5 s, the refusal is reused: the expired allow must not hide it.
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden || len(k.calls) != calls {
+		t.Fatalf("%v; reviewed again (%d calls, was %d)", d, len(k.calls), calls)
+	}
+}
+
+func TestAnExpiredAllowDoesNotFallThroughToAnOlderRefusal(t *testing.T) {
+	// Allows kept for less time than refusals, and two misses around a grant: the request
+	// refused before the grant writes first, the one allowed after it writes last. Once that
+	// allow expires, the answer comes from a fresh review, not from the older refusal.
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	a.Allow, a.Deny = 5*time.Second, 30*time.Second
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	k.during = func(path string) {
+		if strings.Contains(path, "subjectaccessreviews") {
+			k.during, k.allowed = nil, false
+			if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+				t.Errorf("the concurrent request was %v", d)
+			}
+			k.allowed = true
+		}
+	}
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatal(d)
+	}
+	now = now.Add(6 * time.Second)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatalf("answered %v from the older refusal", d)
+	}
+}
+
+func TestRefusedTokensDoNotFlushTheAllows(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k) // MaxCached 8
+	a.Authorize(context.Background(), "good", "get", "r")
+	k.allowed = false
+	for i := 0; i < 20; i++ {
+		a.Authorize(context.Background(), "bad"+strconv.Itoa(i), "get", "r")
+	}
+	k.allowed = true
+	calls := len(k.calls)
+	if d, _ := a.Authorize(context.Background(), "good", "get", "r"); d != Allowed || len(k.calls) != calls {
+		t.Fatalf("%v; the allow was flushed (%d calls, was %d)", d, len(k.calls), calls)
+	}
+}
+
+func TestAFullCacheDropsExpiredEntriesBeforeLiveAllows(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k) // MaxCached 8, allows kept 30 s
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	for i := 0; i < 7; i++ {
+		a.Authorize(context.Background(), "old"+strconv.Itoa(i), "get", "r")
+	}
+	now = now.Add(20 * time.Second)
+	a.Authorize(context.Background(), "good", "get", "r") // the map is full
+	now = now.Add(11 * time.Second)                       // the seven old allows have expired
+	// A new allow: with the expired ones dropped there is room, so the map is not started over.
+	a.Authorize(context.Background(), "new", "get", "r")
+	calls := len(k.calls)
+	if d, _ := a.Authorize(context.Background(), "good", "get", "r"); d != Allowed || len(k.calls) != calls {
+		t.Fatalf("%v; the live allow was flushed (%d calls, was %d)", d, len(k.calls), calls)
+	}
+}
+
+func TestARefusalNeverResetsACacheFullOfLiveAllows(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k) // MaxCached 8
+	for i := 0; i < 8; i++ {
+		a.Authorize(context.Background(), "tok"+strconv.Itoa(i), "get", "r")
+	}
+	k.allowed = false
+	a.Authorize(context.Background(), "bad", "get", "r")
+	k.allowed = true
+	calls := len(k.calls)
+	if d, _ := a.Authorize(context.Background(), "tok0", "get", "r"); d != Allowed || len(k.calls) != calls {
+		t.Fatalf("%v; the allows were flushed (%d calls, was %d)", d, len(k.calls), calls)
 	}
 }
