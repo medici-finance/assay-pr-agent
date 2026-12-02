@@ -394,3 +394,16 @@ func TestFailedUnitsMakeNoSymbolExternal(t *testing.T) {
 		t.Fatalf("%v", out)
 	}
 }
+
+func TestNotIndexedAnswersNameTheFailedUnits(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ready(t, store)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:svc", State: "timeout"})
+	store.WriteStatus(st)
+	_, out := call(t, api.Handler(), "POST", "/v1/definition", "good",
+		`{"repo":"`+repoName+`","sha":"`+sha1+`","path":"svc/main.go","line":1,"column":1}`)
+	if out["status"] != StatusNotIndexed || fmt.Sprint(out["incomplete"]) != "[typescript go:svc]" {
+		t.Fatalf("%v", out)
+	}
+}
