@@ -180,7 +180,9 @@ it failed to remove, a directory it cannot list and a use mark it cannot make. A
 cannot list also makes the size rule wait, since the bytes under it cannot be counted. What a deletion
 leaves behind still counts toward the budget until a later pass deletes it, and while that
 leftover cannot be deleted the size rule waits, from the failed deletion on, as it does for
-unreadable refs, and the worker logs that the trash holds it over budget. Ref tips
+unreadable refs, and the worker logs that the trash holds it over budget. Whenever the size rule
+waits, for trash, unreadable refs or a directory it cannot list, the worker still logs that the
+tree is over budget and why. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
 and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
 Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable

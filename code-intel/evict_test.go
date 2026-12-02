@@ -1266,3 +1266,28 @@ func TestAQueryRefreshesTheUseMarkWholeOrByModule(t *testing.T) {
 		}
 	}
 }
+
+// Trash found at the start of a pass pauses the size rule, and the pass still says it is over budget
+// and why.
+func TestAPausedSizeRuleStillReportsTheBudget(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	stuck := filepath.Join(store.root, "indexes", deletePrefix+"x", "locked")
+	os.MkdirAll(stuck, 0o750)
+	os.WriteFile(filepath.Join(stuck, "f"), make([]byte, 100), 0o640)
+	os.Chmod(stuck, 0o500)
+	t.Cleanup(func() { os.Chmod(stuck, 0o750) })
+	kept := head(t, store, sha1, StateReady, 100, now.Add(-2*time.Hour))
+	policy := testPolicy
+	policy.MaxBytes = 1
+	_, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !errors.Is(err, errTrashHolds) {
+		t.Fatalf("a paused size rule did not report the budget: %v", err)
+	}
+	if !exists(kept) {
+		t.Fatal("the size rule ran with trash it cannot empty")
+	}
+}

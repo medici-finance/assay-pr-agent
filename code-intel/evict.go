@@ -266,7 +266,11 @@ type evictable struct {
 // errOverBudget reports a pass that kept more than the budget: every head left was protected.
 var errOverBudget = errors.New("the index tree is over its budget; every head left is kept")
 
-// errTrashHolds reports a pass that stopped the size rule because a deletion left bytes behind.
+// errRuleWaits reports a pass over budget whose size rule waited for refs or directories it could
+// not read.
+var errRuleWaits = errors.New("the index tree is over its budget, and the size rule waits for what the pass could not read")
+
+// errTrashHolds reports a pass that stopped the size rule because trash it cannot delete holds bytes.
 var errTrashHolds = errors.New("the index tree is over its budget, and the size rule waits until the trash can be emptied")
 
 // busy covers a failed head too: its status holds the attempt count that stops a commit which kills
@@ -635,10 +639,14 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			}
 		}
 	}
-	if sizeRule && total > p.MaxBytes && ctx.Err() == nil {
+	// Over budget is reported whether the rule ran or waited, and says why it waited.
+	if p.MaxBytes > 0 && total > p.MaxBytes && ctx.Err() == nil {
 		why := errOverBudget
-		if stuck {
+		switch {
+		case stuck:
 			why = errTrashHolds
+		case !sizeRule:
+			why = errRuleWaits
 		}
 		failures = append(failures, fmt.Errorf("%w (%d bytes over %d)", why, total-p.MaxBytes, p.MaxBytes))
 	}
