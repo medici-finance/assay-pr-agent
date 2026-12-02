@@ -200,9 +200,9 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 
 `k8s/code-intel/` deploys the [code-intel prototype](../code-intel/README.md) (issue #235): SCIP
 definition, references and enclosing queries for one commit of a configured repository. It is a
-spike for evaluation. It is not listed in `k8s/kustomization.yaml`, its image is not published,
-and the reviewer does not call it. Build the image, pin it by digest on both `image:` lines of
-`deployment.yaml`, set the API server address in `network.yaml`, then:
+spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the reviewer does not call it. Pin
+an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
+digest on both `image:` lines of `deployment.yaml`, set the API server address in `network.yaml`, then:
 
 ```sh
 kubectl apply -k k8s/code-intel

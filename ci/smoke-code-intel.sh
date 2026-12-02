@@ -8,13 +8,16 @@
 # image or rust-analyzer that would run them; the removal of those files is covered by the Go
 # unit tests (TestRustPlanDisablesRepositoryCode).
 #
+# The fixture is streamed into the container on stdin rather than bind-mounted, so this also
+# works with a remote Docker daemon (a publishing runner's Docker-in-Docker service), as the
+# test suite in ci/publish-image.sh does. ci/publish-image.sh calls it with SMOKE_PLATFORM and
+# SMOKE_PULL=never for each platform it builds.
+#
 # Usage: ci/smoke-code-intel.sh IMAGE
 set -eu
 image=${1:?usage: ci/smoke-code-intel.sh IMAGE}
 fixture=$(mktemp -d)
 trap 'rm -rf "$fixture"' EXIT
-# mktemp -d is 0700 and the host user's; the image runs as UID 65532.
-chmod 0755 "$fixture"
 mkdir -p "$fixture/py/pkg" "$fixture/web" "$fixture/gomod" "$fixture/java/src/p" "$fixture/rust/src" "$fixture/rust/.cargo"
 printf 'def helper(x):\n    return x + 1\n' > "$fixture/py/pkg/util.py"
 : > "$fixture/py/pkg/__init__.py"
@@ -42,12 +45,12 @@ queries='{"kind":"definition","path":"py/pkg/app.py","line":5,"column":12}
 {"kind":"definition","path":"rust/src/lib.rs","line":2,"column":26}
 {"kind":"references","path":"py/pkg/util.py","line":1,"column":5}
 {"kind":"enclosing","path":"py/pkg/app.py","line":5}'
-chmod -R a+rX "$fixture"
 
-out=$(docker run -i --rm --pull "${SMOKE_PULL:-never}" ${SMOKE_PLATFORM:+--platform "$SMOKE_PLATFORM"} \
+# COPYFILE_DISABLE: macOS tar would otherwise add ._ files for extended attributes.
+out=$(COPYFILE_DISABLE=1 tar -C "$fixture" -cf - . | docker run -i --rm --pull "${SMOKE_PULL:-never}" ${SMOKE_PLATFORM:+--platform "$SMOKE_PLATFORM"} \
     --network none --read-only --cap-drop ALL --security-opt no-new-privileges:true \
-    --tmpfs /tmp:mode=1777,size=1g,exec -v "$fixture:/fixture:ro" --entrypoint sh "$image" -ec '
-        cp -R /fixture /tmp/repo && cd /tmp/repo
+    --tmpfs /tmp:mode=1777,size=1g,exec --entrypoint sh "$image" -ec '
+        mkdir /tmp/repo && tar -xf - -C /tmp/repo && cd /tmp/repo
         export HOME=/tmp GIT_CONFIG_NOSYSTEM=1 GIT_AUTHOR_NAME=s GIT_AUTHOR_EMAIL=s@e GIT_COMMITTER_NAME=s GIT_COMMITTER_EMAIL=s@e
         git init -q . && git add -A && git commit -qm fixture
         sha=$(git rev-parse HEAD)

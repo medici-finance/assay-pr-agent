@@ -10,6 +10,7 @@ import hashlib
 import os
 import re
 import subprocess
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -21,6 +22,8 @@ SCRIPT = ROOT / "ci" / "publish-image.sh"
 WORKFLOWS = ROOT / ".github" / "workflows"
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 REPO = "ghcr.io/o/r"
+# The workflows that publish an image through ci/publish-image.sh.
+IMAGE_WORKFLOWS = ("container.yml", "laya-container.yml", "code-intel-container.yml")
 
 
 def publish(kind, name, calls_out=None, root=None, env_extra=None, cwd=None, check=True):
@@ -220,6 +223,49 @@ class EmulationTests(unittest.TestCase):
         self.assertEqual(calls, [])
 
 
+class CodeIntelSmokeScriptTests(unittest.TestCase):
+    """ci/smoke-code-intel.sh streams its fixture on stdin, so a remote Docker daemon works."""
+
+    def run_smoke(self, env_extra):
+        with tempfile.TemporaryDirectory() as tmp:
+            log, stdin = os.path.join(tmp, "docker-calls"), os.path.join(tmp, "docker-stdin")
+            stub = os.path.join(tmp, "docker")
+            with open(stub, "w") as f:
+                # One docker call, its arguments NUL-separated: the in-container script spans lines.
+                f.write('#!/bin/sh\nprintf "%s\\0" "$@" > "$DOCKER_STUB_LOG"\ncat > "$DOCKER_STUB_STDIN"\n')
+            os.chmod(stub, 0o755)
+            env = {"PATH": tmp + os.pathsep + os.environ["PATH"], "DOCKER_STUB_LOG": log,
+                   "DOCKER_STUB_STDIN": stdin, **env_extra}
+            # The stub answers nothing, so the script reports failed queries; only the call is checked.
+            subprocess.run(["sh", str(ROOT / "ci" / "smoke-code-intel.sh"), "code-intel:local"],
+                           capture_output=True, text=True, env=env)
+            args = Path(log).read_text().split("\0")[:-1]
+            with tarfile.open(stdin) as archive:
+                names = {n.lstrip("./") for n in archive.getnames()} - {""}
+        return args, names
+
+    def test_the_fixture_is_streamed_not_mounted(self):
+        words, names = self.run_smoke({"SMOKE_PLATFORM": "linux/arm64", "SMOKE_PULL": "never"})
+        call = " ".join(words[:words.index("code-intel:local")])
+        self.assertEqual(words[:2], ["run", "-i"])
+        self.assertNotIn("-v", words)
+        self.assertNotIn("--volume", words)
+        self.assertNotIn("--mount", words)
+        self.assertEqual((option(call, "--platform"), option(call, "--pull"), option(call, "--network")),
+                         ("linux/arm64", "never", "none"))
+        self.assertIn("--read-only", words)
+        self.assertIn("tar -xf - -C /tmp/repo", words[words.index("code-intel:local") + 2])
+        for path in ("py/pkg/app.py", "web/main.ts", "gomod/go.mod", "java/src/p/App.java",
+                     "rust/Cargo.toml", "rust/build.rs", "rust/.cargo/config.toml", "rust/rust-analyzer.toml"):
+            self.assertIn(path, names)
+        self.assertFalse([n for n in names if os.path.basename(n).startswith("._")], names)
+
+    def test_by_hand_it_uses_the_daemon_platform_and_a_local_image(self):
+        words, _ = self.run_smoke({})
+        self.assertNotIn("--platform", words)
+        self.assertEqual(words[words.index("--pull") + 1], "never")
+
+
 class SmokeScriptTests(unittest.TestCase):
     def run_smoke(self, env_extra):
         with tempfile.TemporaryDirectory() as tmp:
@@ -253,7 +299,7 @@ class WorkflowTests(unittest.TestCase):
         return yaml.safe_load((WORKFLOWS / name).read_text())
 
     def test_both_images_build_on_main_and_tags_and_queue(self):
-        for name in ("container.yml", "laya-container.yml"):
+        for name in IMAGE_WORKFLOWS:
             with self.subTest(name):
                 workflow = self.load(name)
                 self.assertEqual(workflow[True]["push"], {"branches": ["main"], "tags": ["**"]})
@@ -267,7 +313,7 @@ class WorkflowTests(unittest.TestCase):
     def test_both_publish_jobs_default_to_amd64_and_take_the_platforms_from_the_variable(self):
         # Unset, IMAGE_PLATFORMS leaves the publish amd64-only, which a classic-store runner can
         # build; the owner opts into arm64 once the runner has the containerd image store.
-        for name in ("container.yml", "laya-container.yml"):
+        for name in IMAGE_WORKFLOWS:
             with self.subTest(name):
                 publish = self.load(name)["jobs"]["publish"]
                 self.assertEqual(publish["env"]["PLATFORMS"], "${{ vars.IMAGE_PLATFORMS || 'linux/amd64' }}")
@@ -302,7 +348,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual([c for c in calls if c.split()[0] in ("build", "push", "tag")], [])
 
     def test_the_scripts_the_workflows_run_directly_are_executable(self):
-        for script in ("publish-image.sh", "install-emulation.sh", "smoke-laya.sh"):
+        for script in ("publish-image.sh", "install-emulation.sh", "smoke-laya.sh", "smoke-code-intel.sh"):
             with self.subTest(script):
                 self.assertTrue(os.access(ROOT / "ci" / script, os.X_OK))
 
@@ -325,6 +371,44 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("docker build --platform linux/arm64 ", step["run"])
         self.assertEqual(step["env"], {"SMOKE_PLATFORM": "linux/arm64"})
 
+    def test_each_code_intel_pull_request_job_smoke_tests_the_platform_it_built(self):
+        workflow = self.load("code-intel-container.yml")
+        self.assertEqual(workflow["permissions"], {"contents": "read"})
+        self.assertEqual(set(workflow[True]), {"push", "pull_request"})
+        paths = workflow[True]["pull_request"]["paths"]
+        for path in ("code-intel/**", "ci/publish-image.sh", "ci/smoke-code-intel.sh",
+                     ".github/workflows/code-intel-container.yml"):
+            self.assertIn(path, paths)
+        jobs = workflow["jobs"]
+        for name, platform, runner in (("test", "linux/amd64", "ubuntu-latest"),
+                                       ("test-arm64", "linux/arm64", "ubuntu-24.04-arm")):
+            with self.subTest(name):
+                job = jobs[name]
+                # Hosted runners with the read-only token: pull request code never reaches the
+                # publishing runner or packages: write.
+                self.assertEqual(job["if"], "github.event_name == 'pull_request'")
+                self.assertEqual(job["runs-on"], runner)
+                self.assertNotIn("permissions", job)
+                self.assertNotIn("secrets.", yaml.safe_dump(job))
+                [step] = [s for s in job["steps"] if "run" in s]
+                self.assertIn("docker build --platform %s -t code-intel:pr code-intel\n" % platform, step["run"])
+                self.assertIn("ci/smoke-code-intel.sh code-intel:pr", step["run"])
+                self.assertEqual(step["env"], {"SMOKE_PLATFORM": platform})
+
+    def test_code_intel_publishes_through_publish_image_sh_like_the_reviewer(self):
+        code_intel, reviewer = self.load("code-intel-container.yml"), self.load("container.yml")
+        self.assertEqual(code_intel["jobs"]["publish"]["if"], "github.event_name == 'push'")
+        self.assertEqual(code_intel["jobs"]["publish"]["runs-on"], reviewer["jobs"]["publish"]["runs-on"])
+        step = lambda wf: next(s for s in wf["jobs"]["publish"]["steps"] if "ci/publish-image.sh" in s.get("run", ""))
+        code_intel_step, reviewer_step = step(code_intel), step(reviewer)
+        extra = {"BUILD_CONTEXT": "code-intel", "RUN_SUITE": "0", "SMOKE_TEST": "ci/smoke-code-intel.sh"}
+        self.assertEqual(code_intel_step["env"], {**reviewer_step["env"], **extra})
+        self.assertEqual(code_intel_step["run"].replace('${GITHUB_REPOSITORY,,}-code-intel"', '${GITHUB_REPOSITORY,,}"'),
+                         reviewer_step["run"])
+        # Its own queue: a code-intel build never waits behind, or holds up, the other images.
+        groups = {self.load(name)["concurrency"]["group"] for name in IMAGE_WORKFLOWS}
+        self.assertEqual(len(groups), len(IMAGE_WORKFLOWS))
+
     def test_no_promotion_workflows_remain(self):
         self.assertFalse((WORKFLOWS / "promote-release.yml").exists())
         self.assertFalse((WORKFLOWS / "release-tag.yml").exists())
@@ -337,7 +421,7 @@ class WorkflowTests(unittest.TestCase):
         # tests/test_image_platforms.py, tests/test_trusted.py and the emulation tests read these.
         for path in ("Dockerfile", "laya-service/Dockerfile", "ci/install-emulation.sh", "ci/smoke-laya.sh",
                      "compose.yaml", "compose.shepherd.yaml", "ci/trusted.py", ".gitignore", ".dockerignore",
-                     ".env.example", "AGENTS.md", "README.md", "compose.trusted.yaml"):
+                     ".env.example", "AGENTS.md", "README.md", "compose.trusted.yaml", "ci/smoke-code-intel.sh"):
             self.assertRegex(archive, r"\s%s\s" % re.escape(path))
 
 
