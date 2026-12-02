@@ -44,21 +44,22 @@ const (
 // it may require others too (requiresAny: its go directive is missing, does not parse, or is
 // before 1.17). It
 // reads only the module, go, require and replace directives, line by line. requires is ["*"],
-// and requiresAny false, when the list cannot be recorded whole; module and requires are
-// empty when the file cannot be read, which the API also takes as requiring anything.
+// and requiresAny false, when the list cannot be recorded whole, and when the file cannot be
+// read (module is then empty too); a go.mod that was read and lists nothing records none.
 func goModFile(file string) (module string, requires []string, requiresAny bool) {
+	unread := []string{"*"}
 	fh, err := os.Open(file)
 	if err != nil {
-		return "", nil, false
+		return "", unread, false
 	}
 	defer fh.Close()
 	// Checked on the open file, so what is read is what was checked.
 	if info, err := fh.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > maxGoModBytes {
-		return "", nil, false
+		return "", unread, false
 	}
 	b, err := io.ReadAll(io.LimitReader(fh, maxGoModBytes+1))
 	if err != nil || len(b) > maxGoModBytes {
-		return "", nil, false
+		return "", unread, false
 	}
 	old := true // until a go directive of 1.17 or later is read
 	block := ""
@@ -111,9 +112,9 @@ func goModFile(file string) (module string, requires []string, requiresAny bool)
 	return module, requires, old
 }
 
-// goVersion is the grammar of a go directive's version: 1.N, 1.N.P, or a pre-release 1.NrcM or
-// 1.NbetaM.
-var goVersion = regexp.MustCompile(`^1\.([0-9]+)(?:\.[0-9]+|((?:rc|beta)[0-9]+))?$`)
+// goVersion is the grammar of a go directive's version: 1.N, 1.N.P, or a pre-release 1.NrcM,
+// 1.NbetaM or 1.NalphaM.
+var goVersion = regexp.MustCompile(`^1\.([0-9]+)(?:\.[0-9]+|((?:rc|beta|alpha)[0-9]+))?$`)
 
 // listsEveryImport reports whether a go.mod's go version ("1.17", "1.21.0", "1.22rc1") is 1.17
 // or later, from which go.mod lists every module that provides a package the module imports.
@@ -257,25 +258,27 @@ func moduleUnit(st Status, module string) string {
 	return ""
 }
 
-// searchSet lists the indexed Go modules that may refer to a symbol of module: home first, then
-// the module itself and those whose go.mod requires it (named), then those whose metadata
-// cannot rule it out: a go.mod taken to require anything ("*"), one before Go 1.17
-// (RequiresAny) for a dependency's symbol (such a go.mod must still name, by a replace, a
-// module of the head it builds against), or one whose requires are unknown,
-// or, for a symbol of the head's own modules (inRepo) whose path no module has, a module
-// whose path is unknown (its
-// go.mod could not be read, or another module declares the same path): it may be the symbol's
-// module. A module whose path is unknown but whose requires were read lists every dependency
-// it imports from, as any other module does; one from a status written before RequiresAny was
-// recorded is searched whatever it lists, as it was then. named is false when no go.mod names
-// the module (the standard library, or a module that only modules metadata cannot rule out may require):
-// any module may then refer to it, and for references, or a query by symbol, the caller lists
-// those not in ids as not searched.
+// searchSet lists the indexed Go modules that may refer to a symbol of module: home first, then,
+// in the status's order, the module itself, those whose go.mod requires it (named), and those
+// whose metadata cannot rule it out. Metadata only decides which modules are listed, never
+// their order, so a module that does not fit the cache cannot take the place of an earlier one
+// that does. Those that cannot rule it out are:
+//   - a go.mod taken to require anything ("*": over the requires limit, or not read);
+//   - one before Go 1.17 (RequiresAny), for a dependency's symbol: such a go.mod must still
+//     name, by a replace, a module of the head it builds against;
+//   - for a symbol of the head's own modules (inRepo) whose path no module has, a module whose
+//     path is unknown (another module declares the same path, or it could not be decoded): it
+//     may be the symbol's module;
+//   - a module whose path is unknown on a status written before RequiresAny was recorded, which
+//     is searched whatever it lists, as it was then.
+//
+// named is false when no go.mod names the module (the standard library, or a module that only
+// modules metadata cannot rule out may require): any module may then refer to it, and for
+// references, or a query by symbol, the caller lists those not in ids as not searched.
 func searchSet(st Status, module, home string, inRepo bool) (ids []string, named bool) {
 	if home != "" {
 		ids = append(ids, home)
 	}
-	var possible []string
 	// A module whose path is unknown may be the symbol's module only when no module has its path.
 	unowned := inRepo && moduleUnit(st, module) == ""
 	for _, run := range st.Indexers {
@@ -287,14 +290,12 @@ func searchSet(st Status, module, home string, inRepo bool) (ids []string, named
 		if run.Language == home {
 			continue
 		}
-		if names {
+		if names || run.RequiresAny != nil && *run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
+			run.Module == "" && (unowned || run.RequiresAny == nil) {
 			ids = append(ids, run.Language)
-		} else if run.RequiresAny != nil && *run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
-			run.Module == "" && (unowned || len(run.Requires) == 0 || run.RequiresAny == nil) {
-			possible = append(possible, run.Language)
 		}
 	}
-	return append(ids, possible...), named
+	return ids, named
 }
 
 // homeGroup is the group a query starts from: the Go module holding its file or naming its
@@ -438,8 +439,10 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 // module when it defines the symbol; else from the module whose path is the symbol's module
 // when it fits beside the home module; else, when no module has that path and the symbol is
 // of the head's own modules, from the modules whose path is unknown, which may define it, as
-// many as fit (for a dependency's symbol they are listed, not loaded). When only such a module
-// uses the symbol and none searched defines it, the answer is ok with no results. Every module
+// many as fit (for a dependency's symbol they are listed, not loaded). Asked by name, when the
+// home module does not know the symbol, the other modules in ids are searched too, in order,
+// and the first that knows it answers. When only such a module uses the symbol and none
+// searched defines it, the answer is ok with no results. Every module
 // that may define the symbol and was not searched is listed in the answer's incomplete, as are
 // those in unsearched (modules that may mention a symbol no go.mod names) unless the home
 // module knows the symbol and no module that may define it is left.
@@ -474,10 +477,12 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 		}
 		return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, nil, nil
 	}
+	byName := p.Path == "" && !home.known(key)
 	if p.Path == "" {
-		// A symbol asked by name: the answer comes from the first module that names its module
-		// (or may), which may not mention it; the others in ids may, and are listed unless the
-		// home module knows the symbol and every module that could define it was searched.
+		// A symbol asked by name: the answer comes from the module the query started from,
+		// which may not mention it; the others in ids may, and are listed unless they are
+		// searched below, or the home module knows the symbol and every module that could
+		// define it was searched.
 		for _, id := range ids {
 			if id != homeID && !slices.Contains(unsearched, id) {
 				unsearched = append(unsearched, id)
@@ -487,32 +492,53 @@ func (a *API) definitionByModule(ctx context.Context, dir string, st Status, hom
 	// No module has the symbol's module path. One whose path is unknown may define a symbol of
 	// this head: those are searched, as many as fit beside the home module, and the rest
 	// listed. A dependency's or the standard library's symbol no module of the head defines;
-	// those modules are listed, not loaded, as their path is not known for certain.
+	// those modules are listed, not loaded, as their path is not known for certain. Asked by
+	// name, when the home module does not know the symbol, the others in ids are searched too,
+	// in the status's order after it: the first that knows it answers, as the home module
+	// would have.
+	inRepo := inRepository(st, sym)
 	candidates := []string{homeID}
+	var rest []string
 	for _, run := range st.Indexers {
-		if unknownModule(run) && run.Language != homeID {
+		if run.Language == homeID || !isGo(run) || run.State != "ok" {
+			continue
+		}
+		if byName && slices.Contains(ids, run.Language) || unknownModule(run) && inRepo {
 			candidates = append(candidates, run.Language)
+		} else if unknownModule(run) {
+			rest = append(rest, run.Language)
 		}
 	}
-	var rest []string
 	othersKnow := false
-	if !inRepository(st, sym) {
-		rest = candidates[1:]
-	} else if len(candidates) > 1 {
+	if len(candidates) > 1 {
 		locs, truncated, known, left, err := a.search(ctx, dir, st, home, homeID, candidates, key, true, limit)
 		if err != nil {
 			return Result{}, home, nil, err
 		}
 		if len(locs) > 0 {
 			// Defined there: only another module whose path is unknown could add a definition.
-			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, left, nil
+			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated},
+				home, append(rest, left...), nil
 		}
-		rest = left
+		rest = append(rest, left...)
 		// Searched for a definition, none found: not left out, so not listed.
 		unsearched = slices.DeleteFunc(unsearched, func(id string) bool {
 			return slices.Contains(candidates, id) && !slices.Contains(left, id)
 		})
 		othersKnow = known && !home.known(key)
+		if othersKnow && byName {
+			// Asked by name: the first searched module that knows the symbol answers, external
+			// or not, as the home module would have had it known the symbol.
+			for _, id := range candidates[1:] {
+				if slices.Contains(left, id) || !a.isLoaded(dir, st, id) {
+					continue
+				}
+				if h, _ := a.other(ctx, dir, st, id); h != nil && h.known(key) {
+					res, err := ask(ctx, h, "definition", p, limit)
+					return res, home, unsearched, err
+				}
+			}
+		}
 	}
 	if home.known(key) && len(rest) == 0 {
 		// The home module knows the symbol, and every module that could define it was searched.

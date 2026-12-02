@@ -242,13 +242,13 @@ func TestASymbolOfAModuleNoGoModNamesIsAnsweredFromOneModule(t *testing.T) {
 	if out["status"] != StatusOK || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}
-	// A dependency both modules require: the first is asked, and the other, which may mention
-	// it where the first does not, is named as not searched.
+	// A dependency both modules require: the first is asked, and as it does not know the
+	// symbol, the other, which may mention it, is searched too. Neither does: complete.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Requires = []string{"gopkg.in/yaml.v3"}
 	store.WriteStatus(st)
 	out = query(t, api, "definition", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
-	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:b"]` {
+	if out["status"] != StatusNotFound || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}
 }
@@ -292,8 +292,16 @@ func TestGoModFileIsBounded(t *testing.T) {
 		strings.Join(r, ",") != "example.com/a" {
 		t.Fatalf("require(: %q %v", m, r)
 	}
-	if m, r, _ := goModFile(write("module m\n" + strings.Repeat("// padding\n", 30000))); m != "" || r != nil {
-		t.Fatalf("oversized go.mod read: %q %v", m, r)
+	// A go.mod that cannot be read may require anything: recorded as such, so that a read one
+	// that lists no requires is not taken for it.
+	if m, r, a := goModFile(write("module m\n" + strings.Repeat("// padding\n", 30000))); m != "" || strings.Join(r, ",") != "*" || a {
+		t.Fatalf("oversized go.mod read: %q %v %v", m, r, a)
+	}
+	if m, r, a := goModFile(filepath.Join(dir, "missing", "go.mod")); m != "" || strings.Join(r, ",") != "*" || a {
+		t.Fatalf("missing go.mod: %q %v %v", m, r, a)
+	}
+	if m, r, a := goModFile(write("module m\n")); m != "m" || r != nil || a {
+		t.Fatalf("no requires: %q %v %v", m, r, a)
 	}
 }
 
@@ -316,6 +324,8 @@ func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 		"go 1.20.1.1\n":       true,
 		"go 1.21-foo\n":       true,
 		"go 1.21beta1\n":      false,
+		"go 1.22alpha1\n":     false,
+		"go 1.17alpha1\n":     true,
 		"go 1.17rc1\n":        true,
 		"go 1.17beta1\n":      true,
 		"go 1.17.1\n":         false,
@@ -828,17 +838,88 @@ func TestASymbolAskedByNameStartsFromTheFirstModuleThatMayRequireItsModule(t *te
 	api.cfg.MaxLoadBytes = 0
 	groups := modularHead(t, api, store)
 	// symB's module, example.com/b, is no module's path here: b requires it, and a's go.mod is
-	// taken to require anything. a comes first, and the query starts there, as it always has; b,
-	// which a by-name definition does not search, is listed.
+	// taken to require anything. a comes first, and the query starts there, as it always has;
+	// a does not know symB, so b, which may, is searched after it, and defines it.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Requires = []string{"*"}
 	st.Indexers[2].Module, st.Indexers[2].Requires = "example.com/b2", []string{"example.com/b"}
 	store.WriteStatus(st)
 	out := query(t, api, "definition", `"symbol":"`+symB+`"`)
-	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:b"]` {
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "b/main.go:1" || out["incomplete"] != nil {
 		t.Fatalf("%v", out)
 	}
-	if got := groups(); strings.Join(got, " ") != "go:a" {
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestADependencyAskedByNameIsAnsweredByALaterModuleThatKnowsIt(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, first, is taken to require anything and does not use yaml; b requires yaml and uses
+	// it. The query starts from a, and b answers.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	dir := store.HeadDir(repoName, sha1)
+	ib := encodeIndex("file:///src/b", fixtureDoc{"main.go", []fixtureOcc{{rng: []int32{2, 3, 4}, symbol: yaml, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-b.scip"), ib, 0o640)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires = []string{"*"}
+	st.Indexers[2].Bytes = int64(len(ib))
+	store.WriteStatus(st)
+	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
+	if out["status"] != StatusOK || out["symbol"] != yaml || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestAddedModulesAreSearchedInIndexOrder(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// c asks; a, first, is taken to require anything and uses yaml; b requires yaml but is far
+	// over the cache. a is searched before b, as it comes first: b's cut does not stop it.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	dir := store.HeadDir(repoName, sha1)
+	ia := encodeIndex("file:///src/a", fixtureDoc{"f.go", []fixtureOcc{{rng: []int32{0, 1, 2}, symbol: yaml, typed: true}}})
+	ic := encodeIndex("file:///src/c", fixtureDoc{"c.go", []fixtureOcc{{rng: []int32{1, 3, 4}, symbol: yaml, typed: true}}})
+	os.WriteFile(filepath.Join(dir, "go-a.scip"), ia, 0o640)
+	os.WriteFile(filepath.Join(dir, "go-c.scip"), ic, 0o640)
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[1].Requires, st.Indexers[1].Bytes = []string{"*"}, int64(len(ia))
+	st.Indexers[2].Bytes = 1 << 40
+	st.Indexers = append(st.Indexers, IndexerRun{Language: "go:c", State: "ok", File: "go-c.scip", Prefix: "c",
+		Bytes: int64(len(ic)), Occurrences: 1, Module: "example.com/c", Requires: []string{"gopkg.in/yaml.v3"},
+		RequiresAny: boolPtr(false)})
+	store.WriteStatus(st)
+	out := query(t, api, "references", `"path":"c/c.go","line":2,"column":4`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/f.go:1,c/c.go:2" ||
+		jsonString(out["incomplete"]) != `["go:b"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:c go:a" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestAModuleOfUnknownPathWhoseGoModListsNothingIsNotSearchedForADependency(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// c's path is unknown, and its go.mod (1.17 or later) was read and lists no requires: it
+	// uses no dependency. (One that could not be read records "*".)
+	addModuleC(t, store, "")
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[3].RequiresAny = boolPtr(false)
+	store.WriteStatus(st)
+	out := query(t, api, "references", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	if out["status"] != StatusNotFound || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:b" {
 		t.Fatalf("loads %v", got)
 	}
 }
@@ -849,8 +930,11 @@ func TestADependencyDefinitionLoadsNoModuleWhosePathIsUnknown(t *testing.T) {
 	groups := modularHead(t, api, store)
 	// c's path is unknown, so c may define any symbol of the head; a dependency's symbol (its
 	// own version, not the commit) no module of the head defines. b, which requires yaml,
-	// answers; c is listed, not loaded.
-	addModuleC(t, store, "")
+	// answers; c, whose go.mod rules yaml out, is listed, not loaded.
+	addModuleC(t, store, "", "example.com/q")
+	st, _ := store.Status(repoName, sha1)
+	st.Indexers[3].RequiresAny = boolPtr(false)
+	store.WriteStatus(st)
 	out := query(t, api, "definition", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
 	if out["status"] != StatusNotFound || jsonString(out["incomplete"]) != `["go:c"]` {
 		t.Fatalf("%v", out)
