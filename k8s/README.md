@@ -220,7 +220,9 @@ kubectl -n pr-agent rollout status deploy/code-intel
     --docker-username=<github-user> --docker-password="$GHCR_READ_TOKEN"
   ```
 
-  The Deployment pulls with that secret; the `code-intel` ServiceAccount needs none.
+  If `ghcr-pull` already exists for the reviewer image, reuse it: its token reads both
+  packages when its account can. The Deployment pulls with that secret; the `code-intel`
+  ServiceAccount needs none.
 
 - **Identity.** The pod runs as its own `code-intel` ServiceAccount, bound to
   `system:auth-delegator` only. Its token is a projected volume mounted into the `api`
