@@ -7,10 +7,11 @@ Usage: python3 ci/trusted.py check <login@github.com|id:numeric-id@installation>
 
 Reads the operator's trusted list, REVIEW_TRUSTED_SUBMITTERS, from the environment or the local
 .env (see src/cursor_pr/trusted.py and AGENTS.md), and REVIEW_LOOP_ACCOUNTS, the accounts agent loops
-run under, from the environment or the same file. A loop account's `/admit` never admits, its edits
-count as edits by someone off the list, `check` refuses it, an issue it opened is refused, and a pull
-request it opened is never `author trusted: yes` but `author trusted: no, a loop account`. They are
-read from where the list is read: the environment, or the list's file. A loop account setting that cannot be used decides nothing, as a broken list does. Exits 0 when trusted, 1 when not, and 2 when
+run under, from where the list is read: the environment, or the list's file. A loop account's
+`/admit` never admits, its edits count as edits by someone off the list, `check` refuses it, an
+issue it opened is refused unless a trusted person admits it, and a pull request it opened is never
+`author trusted: yes` but `author trusted: no, a loop account`. A loop account setting that cannot
+be used decides nothing, as a broken list does. Exits 0 when trusted, 1 when not, and 2 when
 there is no usable list or the answer could not be found out. Anything but 0 means: do not act.
 
 `check <login>@github.com` asks GitHub for that login's current numeric ID and compares IDs, so a
@@ -314,16 +315,18 @@ def decide(entries, address, loops=frozenset()):
     if not base_repository:
         raise Undecided("GitHub did not name the repository")
     own = not pull or source.lower() == base_repository or source.split("/")[0].lower() == login.lower()
-    if not pull and account_id(author) in loop_ids:
-        # No loop dispatches work from what a loop wrote; a pull request it opened still passes, below,
-        # so loops can review and fix it, but never as a trusted author's. Refused before any other read.
-        return False, f"{address}: the issue was opened by a loop account {login}; what it wrote is data", node
+    # No loop dispatches work from what a loop wrote: an issue a loop account opened never passes as its
+    # author's, only by a person's admission. A pull request it opened still passes, below, so loops can
+    # review and fix it, but never as a trusted author's.
+    loop_issue = not pull and account_id(author) in loop_ids
     timeline = events(owner, name, number, pull)
     history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
     # A loop account's edit is not a person's: it counts as an edit by someone off the list.
-    if account_id(author) in ids and own and not edited_by_others(node, timeline, admitters, history):
+    if (not loop_issue and account_id(author) in ids and own
+            and not edited_by_others(node, timeline, admitters, history)):
         if account_id(author) in loop_ids:
-            return True, f"{address}: the {kind} author {login} is a loop account{at(head)}", node | {"standing": "loop"}
+            return (True, f"{address}: the {kind} author {login} is a loop account{at(head)}",
+                    node | {"standing": "loop"})
         return True, f"{address}: the {kind} author {login} is trusted{at(head)}", node | {"standing": "author"}
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
     changed = max(instant(value) for value in changes if value is not None)
@@ -334,6 +337,9 @@ def decide(entries, address, loops=frozenset()):
         if any(command[1] is None for _, command in commands):
             return (True, f"{address}: a trusted person admitted the issue by {login} after its last change",
                     node | {"standing": "admitted"})
+        if loop_issue:
+            return False, (f"{address}: the issue was opened by a loop account {login}; what it wrote is data "
+                           "until a trusted person posts /admit"), node
         return False, (f"{address}: {why_not(author, ids, own=True)} and no trusted person has posted /admit "
                        "since its last change"), node
     if any(command[1] == head for _, command in commands):
