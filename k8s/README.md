@@ -214,14 +214,15 @@ kubectl -n pr-agent rollout status deploy/code-intel
 ```
 
 The second and third lines check the pinning described under Admission below. The second must
-list three `pr-agent-serviceaccount-` policies and three bindings. The third must fail, with
-`ValidatingAdmissionPolicy 'pr-agent-serviceaccount-tokens' ... denied request: A token of the
-pr-agent ServiceAccount is issued only to a kubelet, for a pod.` If it prints nothing, or fails
-with any other error, the pinning is not in force. It takes a second or two after the apply, so
-try once more; do not rely on it before both hold. If the `pr-agent` namespace does not exist
-yet, only the cluster-wide objects are created: apply `pr-agent.yaml`, then this again. On an
-older cluster the six admission objects are refused and the rest applies, so the service runs
-without the pinning.
+list three `pr-agent-serviceaccount-` policies and three bindings. The third is expected to
+fail, with `ValidatingAdmissionPolicy 'pr-agent-serviceaccount-tokens' ... denied request: A
+token of the pr-agent ServiceAccount is issued only to a kubelet, for a pod.` The policies take a
+second or two to take effect, so run as a block the third line usually prints nothing the first
+time: run it again on its own a few seconds later. If it still prints nothing, the pinning is
+not in force. Any other error says nothing about it either way. Do not rely on the pinning
+before both lines hold. If the `pr-agent` namespace does not exist yet, only the cluster-wide
+objects are created: apply `pr-agent.yaml`, then this again. On an older cluster the six
+admission objects are refused and the rest applies, so the service runs without the pinning.
 
 - **Pulling the image.** GHCR creates a new package as private, so the
   `assay-pr-agent-code-intel` package is private until its owner changes its visibility
@@ -259,8 +260,9 @@ without the pinning.
   shows in its events. The namespace, the account and the Deployment's name are written out in
   the file: change them there if you deploy under other names, or the policies match nothing or
   refuse the reviewer. Whoever may change the
-  `pr-agent` Deployment, its ReplicaSets or its pods, or exec into its pods, is not stopped by
-  them, and a pod or a token from before they were applied is not looked at again.
+  `pr-agent` Deployment, its ReplicaSets or its pods, or exec into or debug its pods, is not
+  stopped by them, and a ReplicaSet, a pod or a token from before they were applied is not
+  looked at again (such a ReplicaSet still gets new pods).
 - **Network.** Ingress only from the `pr-agent` pods on 8080. Egress only to the API server,
   for the reviews; the address is cluster-specific and the file ships a documentation address
   (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a
@@ -286,11 +288,12 @@ kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
 This restarts the reviewer, and it is where the admission policies first meet your control plane.
 They accept the ReplicaSet and Deployment controllers under the names a control plane run with
 per-controller credentials gives them (kubeadm's does), or as `system:kube-controller-manager`.
-The Deployment is `Recreate`: the old pod is stopped before the new one is admitted, so if a
-policy refuses the new one the reviewer has no running pod until you act. If none is running
-within a few seconds, do not wait for the timeout:
-`kubectl -n pr-agent get events --field-selector type=Warning` names the policy that refused it.
-Take the patch off again:
+The Deployment is `Recreate`: the old pod is stopped first, which can take its 30-second grace
+period, and nothing is admitted or refused before it is gone. If a policy then refuses the new
+one, the reviewer has no running pod until you act. Do not wait for the timeout to find out:
+`kubectl -n pr-agent get events --field-selector type=Warning` shows the refusal as soon as the
+old pod has gone, as an event that names a `pr-agent-serviceaccount-` policy. If it shows one,
+take the patch off again:
 
 ```sh
 kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client-remove.yaml
@@ -302,9 +305,11 @@ as the account before the policies were applied, restart it under the same watch
 its next unattended restart.
 
 If the cluster is reconciled from Git, list `reviewer-client.yaml` as a patch there instead of
-running `kubectl patch`. To take it off, drop that entry and run the `kubectl patch` above once:
-dropping the entry alone leaves the account on, and so does listing
-`reviewer-client-remove.yaml` in its place.
+running `kubectl patch`. To take it off, drop that entry and, once that is reconciled, run the
+`kubectl patch` with `reviewer-client-remove.yaml` above once: dropping the entry alone leaves
+the account on, and so does listing `reviewer-client-remove.yaml` in its place. If the reviewer
+is down, run that `kubectl patch` first, and drop the entry before the next reconciliation,
+which would put the account back.
 
 To remove the service, take the patch off the reviewer first (without the account its next pod
 would not start), then `kubectl delete -k k8s/code-intel`, which also deletes the index volume.

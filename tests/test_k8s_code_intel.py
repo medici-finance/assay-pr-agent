@@ -49,7 +49,7 @@ class CodeIntelManifestTests(unittest.TestCase):
         cls.pod = cls.by[("Deployment", "code-intel")]["spec"]["template"]["spec"]
         cls.containers = {c["name"]: c for c in cls.pod["containers"]}
 
-    def test_kustomization_lists_every_manifest_but_the_client_patch(self):
+    def test_kustomization_lists_every_manifest_but_the_reviewer_patches(self):
         kustomization = yaml.safe_load((MANIFESTS / "kustomization.yaml").read_text())
         # Nothing but the list and the namespace: no patch, prefix or generator changes what the files say.
         self.assertEqual(set(kustomization), {"apiVersion", "kind", "namespace", "resources"})
