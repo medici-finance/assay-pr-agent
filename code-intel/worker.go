@@ -31,6 +31,9 @@ type Worker struct {
 	// only, when set, restricts indexing to these languages (the local index command).
 	only map[string]bool
 	logf func(string, ...any)
+	// remote takes the snapshot of a repository with a remote from the fetch service, which
+	// keeps code-intel's clones in a pod of its own (fetchserve.go).
+	remote func(ctx context.Context, repo Repo, sha, dir string, lim SnapshotLimits) (Snapshot, error)
 	// free is the share of the index volume left free (freeShare when nil); tests replace it.
 	free func() (float64, error)
 	// evict is the index volume's eviction policy; tips reads a checkout's ref tips for it.
@@ -93,10 +96,17 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	if err := os.Mkdir(src, 0o750); err != nil {
 		return fail(err)
 	}
-	snap, err := TakeSnapshot(ctx, repo.Checkout, req.SHA, src, job, w.snapshot)
+	snap, err := w.takeSnapshot(ctx, repo, req.SHA, src, job)
 	st.Snapshot = &snap
 	if err != nil {
-		return fail(fmt.Errorf("snapshot: %w", err))
+		// A fetch service that is starting, restarting, busy or cut off is not the commit's
+		// fault: that does not use up one of the head's attempts. A fetch or snapshot that ran
+		// and failed does. On shutdown Loop gives the attempt back itself.
+		if errors.Is(err, ErrFetchUnavailable) && ctx.Err() == nil {
+			st.Attempts--
+			st.Unavailable = true
+		}
+		return fail(err)
 	}
 	var over []Unit
 	units, err := Detect(ctx, src, &over, func(lang string) bool {
@@ -200,6 +210,27 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		st.Error = "no language this service indexes"
 	}
 	return st
+}
+
+// takeSnapshot writes the tree of sha into src. A repository with a remote is read from the
+// fetch service only; a failed fetch fails the head and never falls back to another copy of the
+// repository. Only the local index command names a checkout.
+func (w *Worker) takeSnapshot(ctx context.Context, repo Repo, sha, src, job string) (Snapshot, error) {
+	if repo.Remote == "" {
+		snap, err := TakeSnapshot(ctx, repo.Checkout, sha, src, job, w.snapshot)
+		if err != nil {
+			return snap, fmt.Errorf("snapshot: %w", err)
+		}
+		return snap, nil
+	}
+	if w.remote == nil {
+		return Snapshot{}, errors.New("fetch: no fetch service is configured")
+	}
+	snap, err := w.remote(ctx, repo, sha, src, w.snapshot)
+	if err != nil {
+		return snap, fmt.Errorf("fetch: %w", err)
+	}
+	return snap, nil
 }
 
 func suffix(s string) string {
@@ -353,7 +384,11 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			st.State == StateFailed && req.Requested.Before(st.Updated)) {
 			// Already indexed, or failed since it was asked for: a leftover entry (one a promotion
 			// rewrote just as the run ended, say) must not rebuild it. A failed head is asked for
-			// again only by a new request, which the API admits after failedRetry.
+			// again only by a new request, which the API admits after failedRetry. A warm request
+			// for a head already indexed queues an entry only so that it is recorded as the tip.
+			if st.State == StateReady {
+				w.recordTip(req)
+			}
 			removeOrWait(ctx, path, poll)
 			continue
 		}
@@ -399,7 +434,20 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			}
 			continue
 		}
+		if st.State == StateReady {
+			w.recordTip(req)
+		}
 		removeOrWait(ctx, path, poll)
+	}
+}
+
+// recordTip records a head just found indexed as its repository's tip, when a warm request named
+// it.
+func (w *Worker) recordTip(req Request) {
+	if req.Tip > 0 {
+		if err := w.store.RecordTip(req.Repo, req.SHA, req.Tip); err != nil {
+			log.Printf("recording the tip of %s: %v", req.Repo, err)
+		}
 	}
 }
 

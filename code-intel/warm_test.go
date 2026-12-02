@@ -2,8 +2,10 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"sort"
 	"strings"
@@ -388,5 +390,135 @@ func TestARunningWarmHeadHoldsNoPlace(t *testing.T) {
 	}
 	if _, err := os.Stat(store.queuePath(repoName, running)); err != nil {
 		t.Fatal("the running head lost its entry")
+	}
+}
+
+// queued reads the queue entry of a head.
+func queued(t *testing.T, store *Store, sha string) (Request, bool) {
+	t.Helper()
+	b, err := os.ReadFile(store.queuePath(repoName, sha))
+	if err != nil {
+		return Request{}, false
+	}
+	var r Request
+	if err := json.Unmarshal(b, &r); err != nil {
+		t.Fatal(err)
+	}
+	return r, true
+}
+
+// A warm request names the default branch's synced head. The API never writes the tip: the head's
+// queue entry carries the request's sequence number, apart from its priority, for the worker to
+// record once the head is indexed. A review-time request carries none.
+func TestWarmRequestsCarryTheTipToTheWorker(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	h := api.Handler()
+	call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`)
+	if r, ok := queued(t, store, sha1); !ok || r.Tip != 0 || r.Warm {
+		t.Fatalf("a review request: %+v %v", r, ok)
+	}
+	// Named by a warm request while queued for a review: the API leaves the entry as it is.
+	call(t, h, "POST", "/v1/index", "good", warmBody(sha1))
+	if r, ok := queued(t, store, sha1); !ok || r.Tip != 0 || r.Warm {
+		t.Fatalf("a warm request rewrote a queued entry: %+v %v", r, ok)
+	}
+	// A warm entry promoted by a review keeps its tip.
+	call(t, h, "POST", "/v1/index", "good", warmBody(sha2))
+	call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha2+`"}`)
+	second, ok := queued(t, store, sha2)
+	if !ok || second.Warm || second.Tip == 0 {
+		t.Fatalf("a promoted warm entry: %+v %v", second, ok)
+	}
+	// A head already indexed is queued only to be recorded, with a newer sequence still.
+	store.WriteStatus(Status{Repo: repoName, SHA: sha3, State: StateReady, Updated: time.Now()})
+	if w, _ := call(t, h, "POST", "/v1/index", "good", warmBody(sha3)); w.Code != 200 {
+		t.Fatalf("%d", w.Code)
+	}
+	if third, ok := queued(t, store, sha3); !ok || third.Tip <= second.Tip {
+		t.Fatalf("a warm request for an indexed head: %+v %v", third, ok)
+	}
+	if _, err := os.Stat(store.tipsDir()); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the API wrote a tip: %v", err)
+	}
+}
+
+// A warm request retries a failed head after failedRetry only when its failure spent no attempt.
+func TestAWarmRequestRetriesOnlyAnUnavailableFailure(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	h := api.Handler()
+	long := time.Now().Add(-2 * failedRetry)
+	for _, tc := range []struct {
+		st   Status
+		code int
+	}{
+		{Status{SHA: sha1, Unavailable: true, Updated: long}, 202},
+		{Status{SHA: sha2, Unavailable: true, Updated: time.Now()}, 200},
+		{Status{SHA: sha3, Attempts: 1, Updated: long}, 200},
+	} {
+		tc.st.Repo, tc.st.State = repoName, StateFailed
+		store.WriteStatus(tc.st)
+		if w, _ := call(t, h, "POST", "/v1/index", "good", warmBody(tc.st.SHA)); w.Code != tc.code {
+			t.Fatalf("%+v: %d, want %d", tc.st, w.Code, tc.code)
+		}
+	}
+}
+
+// The worker records the tip when it has indexed a head a warm request named, and when it finds
+// a head so named already indexed; the sequence decides between them, not the order.
+func TestTheWorkerRecordsTheTip(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "ok")}, time.Minute)
+	w.free = func() (float64, error) { return 1, nil }
+	run := func() {
+		t.Helper()
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan struct{})
+		go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+		for deadline := time.Now().Add(10 * time.Second); len(store.entries()) > 0; time.Sleep(10 * time.Millisecond) {
+			if time.Now().After(deadline) {
+				t.Fatal("the entry stayed")
+			}
+		}
+		cancel()
+		<-done
+	}
+	// Promoted before it ran: the tip is kept apart from the priority.
+	store.EnqueueTip(repoName, sha, 5, 4, 1, time.Now())
+	store.Promote(repoName, sha)
+	run()
+	if st, _ := store.Status(repoName, sha); st.State != StateReady {
+		t.Fatalf("not indexed: %+v", st)
+	}
+	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha] {
+		t.Fatalf("the indexed head is not the tip: %v %v", tip, err)
+	}
+	// Another head is the tip by a newer request; an entry for this one with an older sequence
+	// does not take it back, one with a newer sequence does.
+	if err := store.RecordTip(repoName, sha1, 10); err != nil {
+		t.Fatal(err)
+	}
+	store.EnqueueTip(repoName, sha, 7, 4, 1, time.Now())
+	run()
+	if tip, _ := store.recordedTip(repoID(repoName)); !tip[sha1] {
+		t.Fatalf("an older request took the tip back: %v", tip)
+	}
+	store.EnqueueTip(repoName, sha, 11, 4, 1, time.Now())
+	run()
+	if tip, _ := store.recordedTip(repoID(repoName)); !tip[sha] {
+		t.Fatalf("a newer request for an indexed head did not move the tip: %v", tip)
+	}
+}
+
+// Sequence numbers come from the clock, but never fall below the recorded tip's: a clock set back,
+// or an API restarted on a node behind, does not leave every new warm request ignored.
+func TestATipSequenceStaysAboveTheRecordedOne(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	ahead := time.Now().Add(time.Hour).UnixNano()
+	if err := store.RecordTip(repoName, sha1, ahead); err != nil {
+		t.Fatal(err)
+	}
+	call(t, api.Handler(), "POST", "/v1/index", "good", warmBody(sha2))
+	if r, ok := queued(t, store, sha2); !ok || r.Tip <= ahead {
+		t.Fatalf("%+v %v", r, ok)
 	}
 }
