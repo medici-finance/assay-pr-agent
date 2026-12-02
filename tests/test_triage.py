@@ -450,19 +450,17 @@ class RoundTwoTests(TriageCase):
         self.assertEqual(report["branch"], "main")
         self.assertTrue(report["delivered"])
 
-    def test_a_detached_checkout_takes_the_most_common_target_of_merged_changes(self):
+    def test_a_detached_checkout_with_no_recorded_branch_raises_no_delivered_flag(self):
         # A managed checkout is git-sync's detached fetch of the remote HEAD: no branch and no origin/HEAD.
+        merge = commit(self.repo, merge_message("github", 9))
         git(self.repo, "checkout", "-q", "--detach")
-        changes = [change(9, "Work", "Closes #5"), change(10, "More", base="main"), change(11, "Stacked", base="feature/a"),
-                   change(12, "Stacked", "Closes #6", base="feature/a"), change(13, "Other", base="main")]
-        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget"), issue(6, "Gadget")], changes))
-        self.assertEqual((report["branch"], report["branch_inferred"]), ("main", True))
-        self.assertTrue(report["delivered"])
-        # An inference, not a gap: a managed checkout's sweep can still be complete.
-        self.assertEqual(report["incomplete"], [])
-        self.assertTrue(triage.sweep(self.project("github"), FakeForge([issue(7, "Lone")], changes))["complete"])
-        report = triage.report_issue(self.project("github"), 6, FakeForge([issue(5, "Widget"), issue(6, "Gadget")], changes))
+        changes = [change(9, "Work", "Closes #5"), change(10, "More", base="main")]
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")], changes))
+        self.assertIsNone(report["branch"])
+        self.assertNotIn("branch_inferred", report)
+        self.assertEqual(report["linked_changes"][0]["merge_commit"], merge)
         self.assertFalse(report["delivered"])
+        self.assertIn("the default branch is unknown: no delivered flag is raised", report["incomplete"])
 
     def test_a_local_merge_commit_delivers_whatever_the_target_branch(self):
         merge = commit(self.repo, merge_message("github", 9))
@@ -675,12 +673,6 @@ class RoundFourTests(TriageCase):
                                                  change(3, "Revert", "This reverts merge request !2")])
         self.assertFalse(triage.report_issue(self.project("gitlab"), 5, forge)["delivered"])
 
-    def test_a_gitlab_revert_committed_to_the_default_branch_is_seen(self):
-        commit(self.repo, "Merge branch 'fix' into 'main'\n\nCloses #5\n\nSee merge request org/repo!2")
-        commit(self.repo, "Revert \"Fix\"\n\nThis reverts merge request !2")
-        report = triage.report_issue(self.project("gitlab"), 5, FakeForge([issue(5, "Widget")], [change(2, "Fix", "Closes #5")]))
-        self.assertFalse(report["delivered"])
-
     def test_reverting_a_merge_undoes_the_commits_it_brought(self):
         git(self.repo, "checkout", "-q", "-b", "fix")
         commit(self.repo, "Fix crash\n\nFixes #5", **{"src/fix.py": "x\n"})
@@ -785,7 +777,7 @@ class RevisionTwoTests(TriageCase):
         # Ordinary reverted commits whose IDs might sort ahead of the merge must not use up the cap.
         for n in range(3):
             plain = commit(self.repo, f"Plain {n}")
-            commit(self.repo, f"Revert plain {n}\n\nThis reverts commit {plain}.")
+            commit(self.repo, f'Revert "Plain {n}"\n\nThis reverts commit {plain}.')
         subprocess.run(["git", "-C", str(self.repo), "revert", "--no-edit", "-m", "1", merge], check=True,
                        capture_output=True, env={**os.environ, **GIT_ENV})
         with patch.object(triage, "MAX_REVERTED_MERGES", 1):
@@ -909,19 +901,61 @@ class EvidenceOnlyTests(TriageCase):
     def test_a_reverted_closing_commit_in_the_evidence_suppresses_delivered(self):
         # A rebase merge: no merge commit or "(#9)" subject ties the change to its commit.
         fix = commit(self.repo, "Fix widget\n\nCloses #5")
-        commit(self.repo, f"Back out the fix\n\nThis reverts commit {fix}.")
+        commit(self.repo, f'Revert "Fix widget"\n\nThis reverts commit {fix}.')
         forge = FakeForge([issue(5, "Widget")], [change(9, "Fix widget", "Closes #5")])
         report = triage.report_issue(self.project("github"), 5, forge)
         self.assertFalse(report["delivered"])
 
-    def test_a_github_revert_commit_body_clears_the_change(self):
-        squash = commit(self.repo, "Fix widget (#9)\n\nCloses #5")
-        commit(self.repo, "Revert the widget fix (#12)\n\nReverts org/repo#9")
-        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")],
-                                                                         [change(9, "Fix widget", "Closes #5")]))
-        self.assertEqual(report["linked_changes"][0]["merge_commit"], squash)
-        self.assertTrue(report["linked_changes"][0]["reverted"])
+
+class RevisionThreeTests(TriageCase):
+    def test_a_commit_scan_past_its_byte_limit_notes_it_and_raises_no_delivered_flag(self):
+        for n in range(5):
+            commit(self.repo, f"Filler {n}\n\n" + "x" * 400)
+        commit(self.repo, "Fix widget\n\nCloses #5")
+        with patch.object(triage, "MAX_LOG_BYTES", 600):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")],
+                                                                             [change(9, "Fix", "Closes #5")]))
         self.assertFalse(report["delivered"])
+        self.assertIn("the commit scan stopped at its byte limit: no delivered flag is raised", report["incomplete"])
+
+    def test_a_path_scan_past_its_byte_limit_leaves_history_unknown(self):
+        commit(self.repo, "Many", **{f"src/many{n:03}.py": "x\n" for n in range(60)})
+        commit(self.repo, "Drop", **{"src/old.py": None})
+        with patch.object(triage, "MAX_LOG_BYTES", 200):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/never.py`")]))
+        # The cut scan cannot rule the path out: unknown, never "never touched".
+        self.assertIsNone(report["paths"][0]["in_history"])
+
+    def test_a_later_read_that_times_out_makes_the_sweep_incomplete(self):
+        class Flaky(FakeForge):
+            def issues(self, numbers):
+                if any(call[0] == "issues" for call in self.calls):
+                    self.calls.append(("issues", tuple(numbers)))
+                    raise triage.CallTimeout("the forge read issues timed out")
+                return super().issues(numbers)
+        forge = Flaky([issue(1, "Widget plan", "See #3"), issue(3, "Widget plan old", state="closed")])
+        sweep = triage.sweep(self.project("gitlab"), forge)
+        self.assertFalse(sweep["complete"])
+        self.assertIn("some issue reads failed or timed out: what they would show is missing", sweep["incomplete"])
+        report = triage.report_issue(self.project("gitlab"), 1, Flaky([issue(1, "Widget plan", "See #3"),
+                                                                     issue(3, "Old", state="closed")]))
+        self.assertIn("some issue reads failed or timed out: what they would show is missing", report["incomplete"])
+
+    def test_block_quoted_lines_are_not_directives(self):
+        project = self.project("github")
+        for body in ("> Closes #5", "> ```\n> Closes #5\n> ```", "   > > Fixes #5"):
+            with self.subTest(body=body):
+                self.assertEqual(triage.links(project, body), {})
+        self.assertEqual(triage.links(project, "> quoted\n\nCloses #5"), {5: "closes"})
+
+    def test_only_gits_own_revert_form_reverts_a_commit(self):
+        fix = commit(self.repo, "Fix widget\n\nCloses #5")
+        commit(self.repo, f"Document reverting\n\nTo undo it, run git revert; it writes:\n\nThis reverts commit {fix}.")
+        commit(self.repo, f"Revert \"Something\"\n\nSee below.\n\nThis reverts commit {fix}.")
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertTrue(report["delivered"])
+        commit(self.repo, f'Revert "Fix widget"\n\nThis reverts commit {fix}.')
+        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
 
 
 class SweepLimitTests(TriageCase):
