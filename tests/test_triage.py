@@ -1946,10 +1946,11 @@ class RevisionTwoTests(TriageCase):
         real = triage.split_message
 
         def slow(message):
-            time.sleep(0.6)
+            time.sleep(1.2)
             return real(message)
 
-        with patch.object(triage, "GIT_SECONDS", 1), patch.object(triage, "split_message", slow):
+        # Four records parse in about 5 s, past a 3 s limit that still leaves each Git start-up ample time.
+        with patch.object(triage, "GIT_SECONDS", 3), patch.object(triage, "split_message", slow):
             scan = triage.Git(self.repo)
             scan.load(self.project("github"))
         self.assertEqual(len(scan.commits), int(git(self.repo, "rev-list", "--count", "HEAD")))
