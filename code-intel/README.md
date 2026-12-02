@@ -330,14 +330,15 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   decode, or one two modules declare, is treated as unknown, so the module may define
   anything). A module taken to require anything is searched too, after those that name the
   module, and so is one whose path is unknown when the symbol is of the head's own modules
-  (scip-go gives them the commit as their version) or its requires could not be read. References to a dependency no `go.mod` names (one that
-  only such modules may require) search the asking module and those, and list the other
+  (scip-go gives them the commit as their version) and no module has the symbol's module
+  path, or when its requires could not be read. References to a dependency no `go.mod` names
+  (one that only such modules may require) search the asking module and those, and list the other
   modules in `incomplete`. References to the standard library search the asking module only,
   and list the others: any module may use it, so it would load them all;
 - `definition` of a symbol of the head's own modules (scip-go gives them the commit as their
   version) whose module is no module's path, and which the asking module does not define,
   searches the modules whose path is unknown, as many as fit (the same rule as a
-  `references` search), and lists the rest in `incomplete`. When only one of those uses the
+  `references` search), and lists the rest in `incomplete`. When one or more of those use the
   symbol and none defines it, the answer is `ok` with no results, as when the asking module
   uses a symbol it neither defines nor declares. A dependency's or the standard
   library's definition is answered by the asking module alone; a module whose path is

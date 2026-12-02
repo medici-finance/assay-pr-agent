@@ -312,6 +312,10 @@ func TestAGoModBefore117MayImportWhatItDoesNotRequire(t *testing.T) {
 		"go 2.0\n":            true,
 		"go \"1.22\"\n":       true,
 		"go 1.22 // padded\n": false,
+		"go 1.17x\n":          true,
+		"go 1.20.1.1\n":       true,
+		"go 1.21-foo\n":       true,
+		"go 1.21beta1\n":      false,
 	} {
 		os.WriteFile(f, []byte("module m\n"+version+"require example.com/a v1\n"), 0o640)
 		if m, r, a := goModFile(f); m != "m" || strings.Join(r, ",") != "example.com/a" || a != anyOther {
@@ -385,7 +389,6 @@ func TestADefinitionIsCompleteOnlyWhenEveryModulePathIsKnown(t *testing.T) {
 	api, store := testAPI(t, Allowed)
 	api.cfg.MaxLoadBytes = 0
 	modularHead(t, api, store)
-	api.cfg.MaxLoaded = 1 // a query may load only its home module, so a cannot be searched
 	// a's go.mod could not be read: the symbol's module may be a.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Module = ""
@@ -394,7 +397,11 @@ func TestADefinitionIsCompleteOnlyWhenEveryModulePathIsKnown(t *testing.T) {
 	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:a"]` {
 		t.Fatalf("%v", out)
 	}
-	// b requires a, whose path is unknown: a.F's definition may be there.
+	// b requires a, whose path is unknown: a.F's definition may be there. A query may load
+	// only its home module, so a cannot be searched. (Under mu: b's load may still be evicting.)
+	api.mu.Lock()
+	api.cfg.MaxLoaded = 1
+	api.mu.Unlock()
 	out = query(t, api, "definition", `"path":"b/main.go","line":3,"column":4`)
 	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:a"]` {
 		t.Fatalf("%v", out)
@@ -820,9 +827,7 @@ func TestADependencyAskedByNameStartsFromAModuleThatRequiresIt(t *testing.T) {
 	// taken to require anything. a comes first in the status but cannot know more than b does.
 	st, _ := store.Status(repoName, sha1)
 	st.Indexers[1].Requires = []string{"*"}
-	// b's go.mod is before Go 1.17: it may require others too, but it names example.com/b.
 	st.Indexers[2].Module, st.Indexers[2].Requires = "example.com/b2", []string{"example.com/b"}
-	st.Indexers[2].RequiresAny = true
 	store.WriteStatus(st)
 	out := query(t, api, "definition", `"symbol":"`+symB+`"`)
 	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "b/main.go:1" || out["incomplete"] != nil {
@@ -928,7 +933,28 @@ func TestAnOldGoModIsSearchedForADependencyOnly(t *testing.T) {
 		t.Fatalf("loads %v", got)
 	}
 	out = query(t, api, "references", `"symbol":"scip-go gomod gopkg.in/yaml.v3 v3.0.1 `+"`gopkg.in/yaml.v3`"+`/Unmarshal()."`)
+	// A dependency: b names yaml and starts the search, and c may require it, so c is loaded
+	// and searched too; a's go.mod rules yaml out. No module knows the symbol.
+	if out["status"] != StatusNotFound || out["incomplete"] != nil {
+		t.Fatalf("dependency: %v", out)
+	}
 	if got := groups(); strings.Join(got, " ") != "go:a go:b go:c" {
-		t.Fatalf("dependency: loads %v (%v)", got, out)
+		t.Fatalf("dependency: loads %v", got)
+	}
+}
+
+func TestAModuleWhosePathIsUnknownIsNotSearchedForAModuleWithAnOwner(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// c's path is unknown (another module declares it too, say) and its go.mod names only
+	// example.com/q. a owns example.com/a, so c is not a.F's module, and does not require it.
+	addModuleC(t, store, "", "example.com/q")
+	out := query(t, api, "references", `"path":"a/f.go","line":1,"column":6`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "a/g.go:4,b/main.go:3" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
 	}
 }

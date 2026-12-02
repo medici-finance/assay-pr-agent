@@ -4,10 +4,10 @@ package main
 // (MaxIndexBytes, MaxOccurrences) is loaded module by module: each Go module on its own, and the
 // head's other units together. A query loads the module that holds its file; a cross-module
 // definition loads the defining module; references search the defining module and every module
-// whose go.mod requires it. A module whose metadata cannot rule a symbol out (its go.mod is
-// taken to require anything, or its path is unknown) is searched too, within the query's share
-// of the cache, or listed in the answer's incomplete: never left out silently. scip-go names in-repository modules with the commit as their
-// version, so a symbol reads the same in every module of the head.
+// whose go.mod requires it. A module whose metadata cannot rule a symbol out (searchSet says
+// which) is searched too, within the query's share of the cache, or listed in the answer's
+// incomplete: never left out silently. scip-go names in-repository modules with the commit as
+// their version, so a symbol reads the same in every module of the head.
 
 import (
 	"context"
@@ -15,6 +15,7 @@ import (
 	"io"
 	"os"
 	"path"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -38,8 +39,11 @@ const (
 	maxRequires   = 64
 )
 
-// goModFile reads a go.mod's module path and required module paths. It reads only the
-// module and require directives, line by line: no other part of go.mod matters here.
+// goModFile reads a go.mod's module path and required (or replaced) module paths, and whether
+// it may require others too (requiresAny: its go directive is missing or before 1.17). It
+// reads only the module, go, require and replace directives, line by line. requires is ["*"],
+// and requiresAny false, when the list cannot be recorded whole; module and requires are
+// empty when the file cannot be read, which the API also takes as requiring anything.
 func goModFile(file string) (module string, requires []string, requiresAny bool) {
 	fh, err := os.Open(file)
 	if err != nil {
@@ -105,19 +109,19 @@ func goModFile(file string) (module string, requires []string, requiresAny bool)
 	return module, requires, old
 }
 
+// goVersion is the grammar of a go directive's version: 1.N, 1.N.P, or a pre-release 1.NrcM or
+// 1.NbetaM.
+var goVersion = regexp.MustCompile(`^1\.([0-9]+)(?:\.[0-9]+|(?:rc|beta)[0-9]+)?$`)
+
 // listsEveryImport reports whether a go.mod's go version ("1.17", "1.21.0", "1.22rc1") is 1.17
 // or later, from which go.mod lists every module that provides a package the module imports.
 // A version that does not parse is taken as earlier.
 func listsEveryImport(version string) bool {
-	minor, ok := strings.CutPrefix(version, "1.")
-	if !ok {
+	m := goVersion.FindStringSubmatch(version)
+	if m == nil {
 		return false
 	}
-	n := 0
-	for n < len(minor) && minor[n] >= '0' && minor[n] <= '9' {
-		n++
-	}
-	v, err := strconv.Atoi(minor[:n])
+	v, err := strconv.Atoi(m[1])
 	return err == nil && v >= 17
 }
 
@@ -252,7 +256,8 @@ func moduleUnit(st Status, module string) string {
 // cannot rule it out: a go.mod taken to require anything ("*"), one before Go 1.17
 // (RequiresAny) for a dependency's symbol (such a go.mod must still name, by a replace, a
 // module of the head it builds against), or one whose requires are unknown,
-// or, for a symbol of the head's own modules (inRepo), a module whose path is unknown (its
+// or, for a symbol of the head's own modules (inRepo) whose path no module has, a module
+// whose path is unknown (its
 // go.mod could not be read, or another module declares the same path): it may be the symbol's
 // module. A module whose path is unknown but whose requires were read lists every dependency
 // it imports from, as any other module does. named is
@@ -264,6 +269,8 @@ func searchSet(st Status, module, home string, inRepo bool) (ids []string, named
 		ids = append(ids, home)
 	}
 	var possible []string
+	// A module whose path is unknown may be the symbol's module only when no module has its path.
+	unowned := inRepo && moduleUnit(st, module) == ""
 	for _, run := range st.Indexers {
 		if !isGo(run) || run.State != "ok" {
 			continue
@@ -276,7 +283,7 @@ func searchSet(st Status, module, home string, inRepo bool) (ids []string, named
 		if names {
 			ids = append(ids, run.Language)
 		} else if run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
-			run.Module == "" && (inRepo || len(run.Requires) == 0) {
+			run.Module == "" && (unowned || len(run.Requires) == 0) {
 			possible = append(possible, run.Language)
 		}
 	}
