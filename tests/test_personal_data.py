@@ -580,6 +580,34 @@ class FallbackTests(unittest.TestCase):
             cli.add_left_out(path, [capped[0]], "key", "reduced")
             self.assertEqual(len(list(path.glob("*.json"))), 2)  # The same entry again is the same file.
 
+    def test_an_entry_written_after_another_body_was_confirmed_still_counts(self):
+        # The whole body was taken, then the helper's rules tightened: a later run left a finding out of a body it
+        # only checked against that comment. Only entries already there when a body was confirmed stop counting.
+        capped = report(finding(1), finding(2), finding(3))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, [capped[0]], "key", "reduced")
+            cli.confirm_posted(path, "key", "whole")
+            cli.add_left_out(path, [capped[1]], "key", "stricter")
+            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
+
+    def test_an_entry_in_a_record_made_by_another_writer_still_syncs_the_record_itself(self):
+        # An earlier attempt made the directory, but could not sync it or was still syncing it. The entry this
+        # writer adds is durable only once the directory is too.
+        capped = report(finding(1))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            path.mkdir(mode=0o700)
+            opened, real = [], os.open
+
+            def recording(target, *args, **kwargs):
+                opened.append(Path(target))
+                return real(target, *args, **kwargs)
+
+            with patch.object(cli.os, "open", side_effect=recording):
+                cli.add_left_out(path, [capped[0]], "key", "reduced")
+            self.assertIn(Path(tmp), opened)
+
     def test_two_writers_of_one_record_at_once_both_keep_what_they_left_out(self):
         # Two summaries of the same findings record at the same moment: the second writes while the first is
         # writing. Neither takes the other's findings out of the record a skipping replay reads.

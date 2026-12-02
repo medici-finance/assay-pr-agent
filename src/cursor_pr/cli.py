@@ -1732,8 +1732,9 @@ def body_digest(text):
     return hashlib.sha256(text.encode()).hexdigest()[:32]
 
 
-def record_items(path, suffix):
-    """The JSON objects or lists the files of the record at `path` with `suffix` hold, skipping any unreadable."""
+def record_files(path, suffix):
+    """The names and JSON objects or lists of the files of the record at `path` with `suffix`, skipping any
+    unreadable."""
     try:
         files = [entry for entry in path.iterdir() if entry.suffix == suffix]
     except OSError:
@@ -1741,40 +1742,55 @@ def record_items(path, suffix):
     items = []
     for entry in files:
         try:
-            items.append(json.loads(entry.read_text(encoding="utf-8")))
+            items.append((entry.name, json.loads(entry.read_text(encoding="utf-8"))))
         except (OSError, ValueError):
             continue
     return items
 
 
+def record_items(path, suffix):
+    """The JSON objects or lists the files of the record at `path` with `suffix` hold, skipping any unreadable."""
+    return [item for _, item in record_files(path, suffix)]
+
+
 def recorded_ids(path):
     """Every finding identity the record at `path` holds, or None. Each entry names the summary (its fitted
-    retry key) and the body it was written for, before that body was posted. An entry counts unless another body
-    of its summary is confirmed posted and its own is not: a body that never reached the forge then left
-    nothing out. With no body of its summary confirmed, as after a stop between the post and its confirmation,
-    every entry counts. The entries of an earlier build (a plain list) and its single file, at the same name
-    without the directory suffix, count always."""
+    retry key) and the body it was written for, before that body was posted. A confirmation that a body was
+    posted names the entries of other bodies of its summary already there: those bodies never reached the forge
+    and left nothing out, so those entries stop counting unless their own body is confirmed as well. Every other
+    entry counts: with no body confirmed, as after a stop between the post and its confirmation, and any entry
+    written after the confirmation. The entries of an earlier build (a plain list) and its single file, at the
+    same name without the directory suffix, count always."""
     if path is None:
         return None
-    entries = record_items(path, ".json")
+    entries = record_files(path, ".json")
     try:
-        entries.append(json.loads(path.with_name(path.name.removesuffix(".d")).read_text(encoding="utf-8")))
+        entries.append((None, json.loads(path.with_name(path.name.removesuffix(".d")).read_text(encoding="utf-8"))))
     except (OSError, ValueError):
         pass
-    confirmed = {(item.get("summary"), item.get("body")) for item in record_items(path, ".posted")
-                 if isinstance(item, dict)}
-    summaries = {summary for summary, _ in confirmed}
+    confirmations = [item for item in record_items(path, ".posted") if isinstance(item, dict)]
+    confirmed = {(item.get("summary"), item.get("body")) for item in confirmations}
+    superseded = {name for item in confirmations if isinstance(item.get("superseded"), list)
+                  for name in item["superseded"] if isinstance(name, str)}
     ids = set()
-    for entry in entries:
+    for name, entry in entries:
         if isinstance(entry, list):
             entry = {"ids": entry}
         if not isinstance(entry, dict) or not isinstance(entry.get("ids"), list):
             continue
-        key = (entry.get("summary"), entry.get("body"))
-        if key[0] is not None and key[0] in summaries and key not in confirmed:
+        if name in superseded and (entry.get("summary"), entry.get("body")) not in confirmed:
             continue
         ids.update(value for value in entry["ids"] if isinstance(value, str))
     return sorted(ids) or None
+
+
+def sync_directory(path):
+    """Make the entries of the directory `path` survive a crash."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 def add_left_out(path, left_out, summary, body):
@@ -1784,22 +1800,22 @@ def add_left_out(path, left_out, summary, body):
     name = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:32] + ".json"
     if (path / name).is_file():
         return  # Written whole before (a rename puts it there), as an earlier attempt at this body did.
-    if not path.is_dir():
-        path.mkdir(mode=0o700, exist_ok=True)
-        descriptor = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)  # The new directory survives a crash too.
-        try:
-            os.fsync(descriptor)
-        finally:
-            os.close(descriptor)
+    path.mkdir(mode=0o700, exist_ok=True)
     durable_private_file(path / name, json.dumps(item, sort_keys=True))
+    # The record itself survives a crash too, even when an earlier attempt or another writer made it and
+    # could not sync it, or has not yet.
+    sync_directory(path.parent)
 
 
 def confirm_posted(path, summary, body):
     """Record in the record at `path`, when there is one, that the forge has taken the body `body` of the summary
-    `summary`. A confirmation that cannot be written only leaves every entry of that summary counting."""
+    `summary`, naming the entries of its other bodies already there. A confirmation that cannot be written only
+    leaves those entries counting."""
     if path is None or not path.is_dir():
         return
-    item = {"summary": summary, "body": body}
+    superseded = sorted(name for name, entry in record_files(path, ".json") if isinstance(entry, dict)
+                        and entry.get("summary") == summary and entry.get("body") != body)
+    item = {"summary": summary, "body": body, "superseded": superseded}
     name = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:32] + ".posted"
     try:
         private_file(path / name, json.dumps(item, sort_keys=True))
