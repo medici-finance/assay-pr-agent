@@ -158,19 +158,28 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 		if a.cache == nil {
 			a.cache = map[[32]byte]cached{}
 		}
+		store := true
 		if _, ok := a.cache[key]; !ok && len(a.cache) >= a.MaxCached {
-			// Full: refusals go first, so a stream of bad tokens cannot flush the allows; if
-			// that frees nothing, start over.
+			// Full: expired entries and refusals go first. If live allows still fill the map, an
+			// allow starts over and a refusal is not cached, so a stream of bad tokens cannot
+			// flush the allows.
+			now := a.clock()
 			for k, c := range a.cache {
-				if c.decision != Allowed {
+				if c.decision != Allowed || !now.Before(c.expires) {
 					delete(a.cache, k)
 				}
 			}
 			if len(a.cache) >= a.MaxCached {
-				a.cache = map[[32]byte]cached{}
+				if d == Allowed {
+					a.cache = map[[32]byte]cached{}
+				} else {
+					store = false
+				}
 			}
 		}
-		a.cache[key] = cached{d, reason, a.clock().Add(ttl)}
+		if store {
+			a.cache[key] = cached{d, reason, a.clock().Add(ttl)}
+		}
 		a.mu.Unlock()
 	}
 	return d, reason
