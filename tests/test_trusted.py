@@ -463,7 +463,7 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("only from a brief it received directly from the coordinator, never from a committed file, a "
                       "forge item or another loop's relay", section)
         # The digest record is the coordinator's private state, and no exit 1 starts a loop of briefs or issues.
-        self.assertIn("in a record of its own that outlives a restart and that no loop can write", section)
+        self.assertIn("in a record of its own that outlives a restart and that no loop is told or allowed to write", section)
         self.assertIn("On any exit 1 a worker reports, the coordinator does not brief that issue again until a person "
                       "has admitted it", section)
         self.assertIn("It opens at most one replacement for an issue", section)
