@@ -76,11 +76,18 @@ func (s *Store) MarkUsed(repo, sha string, t time.Time) error {
 func (s *Store) tipsDir() string { return filepath.Join(s.root, "tips") }
 
 // RecordTip records sha as the default-branch head of repo: an indexed head a warm request named.
-func (s *Store) RecordTip(repo, sha string) error {
+func (s *Store) RecordTip(repo, sha string) error { return s.recordTipAskedAt(repo, sha, time.Time{}) }
+
+// recordTipAskedAt is RecordTip for a head a warm request asked for at asked: a tip recorded since
+// names a newer head (a warm request for one already indexed), so it is left as it is.
+func (s *Store) recordTipAskedAt(repo, sha string, asked time.Time) error {
 	if !fullSHA.MatchString(sha) {
 		return errors.New("not a full commit id")
 	}
 	path := filepath.Join(s.tipsDir(), repoID(repo))
+	if fi, err := os.Stat(path); err == nil && !asked.IsZero() && fi.ModTime().After(asked) {
+		return nil
+	}
 	if b, err := os.ReadFile(path); err == nil && strings.TrimSpace(string(b)) == sha {
 		return nil // the branch has not moved: most warm requests
 	}

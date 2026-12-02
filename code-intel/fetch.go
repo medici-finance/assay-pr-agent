@@ -158,7 +158,12 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 			}
 		}
 	}()
-	if err := f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...); err != nil {
+	err := f.git(fctx, dir, repo.Remote, auth, fetchArgs(repo.Remote, sha)...)
+	// Whether the watcher stopped this fetch, read as git returns: the volume crossing the
+	// reserve during the checks below does not turn the forge's answer into a full volume.
+	killedFull := errors.Is(context.Cause(fctx), full)
+	stop(nil)
+	if err != nil {
 		clearLeftovers(dir)
 		// Killed or failed after index-pack had moved the pack into place (a ref lock, the
 		// free-space watcher racing the end): the commit is there whole, since index-pack
@@ -170,7 +175,7 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 		if present {
 			return f.keepReserve(dir, before)
 		}
-		if errors.Is(context.Cause(fctx), full) {
+		if killedFull {
 			return full
 		}
 		if errors.Is(err, errNoSuchCommit) {

@@ -404,8 +404,9 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			continue
 		}
 		if req.Warm && st.State == StateReady {
-			// A warm head is the default branch's: now indexed, it is the tip eviction keeps.
-			if err := w.store.RecordTip(req.Repo, req.SHA); err != nil {
+			// A warm head is the default branch's: now indexed, it is the tip eviction keeps,
+			// unless a newer one was recorded while it ran.
+			if err := w.store.recordTipAskedAt(req.Repo, req.SHA, req.Requested); err != nil {
 				log.Printf("recording the tip of %s: %v", req.Repo, err)
 			}
 		}

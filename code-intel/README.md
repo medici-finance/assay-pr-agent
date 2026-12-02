@@ -144,7 +144,7 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   refused or expired token, the fetch deadline), the service unreachable, busy, restarted or cut
   off mid-stream, a repository it is not configured for or has another remote for, a wrong or
   missing shared secret, a missing forge credential, a full clones volume, or a check of the
-  fetched commit that could not run. A head that keeps failing this way is retried every ten
+  fetched commit or a listing of its tree that could not run. A head that keeps failing this way is retried every ten
   minutes for as long as the cause lasts. A stream that ends early is caught by the entry count the service sends after the last entry. A
   commit whose fetch kills the fetch pod (out of memory) looks like a restart, so it is retried
   every ten minutes without spending attempts; give the pod more memory, or drop the repository.

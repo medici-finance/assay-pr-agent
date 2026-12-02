@@ -446,3 +446,25 @@ func TestAnIndexedWarmHeadBecomesTheTip(t *testing.T) {
 		t.Fatalf("the indexed warm head is not the tip: %v %v", tip, err)
 	}
 }
+
+// A warm head that finishes after a newer tip was recorded (a warm request for a head already
+// indexed) leaves that tip: the older head does not take it back.
+func TestAFinishedWarmHeadDoesNotReplaceANewerTip(t *testing.T) {
+	store := testStore(t)
+	asked := time.Now().Add(-time.Minute)
+	if err := store.RecordTip(repoName, sha2); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.recordTipAskedAt(repoName, sha1, asked); err != nil {
+		t.Fatal(err)
+	}
+	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha2] || len(tip) != 1 {
+		t.Fatalf("an older warm head replaced the newer tip: %v %v", tip, err)
+	}
+	if err := store.recordTipAskedAt(repoName, sha1, time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	if tip, err := store.recordedTip(repoID(repoName)); err != nil || !tip[sha1] {
+		t.Fatalf("a head asked for after the tip was recorded did not move it: %v %v", tip, err)
+	}
+}

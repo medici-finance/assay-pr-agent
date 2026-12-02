@@ -387,7 +387,7 @@ func TestCommitPresentTellsMissingFromUnknown(t *testing.T) {
 // Only a remote that says it has no such commit charges the head. One that will not serve
 // commits by id at all (protocol v0 without allowReachableSHA1InWant) refuses every head alike:
 // that is its configuration, retried uncharged, not the commit's fault.
-func TestOnlyAMissingCommitIsTheCommitsFault(t *testing.T) {
+func TestAForgeThatServesNoCommitByIDIsNotCharged(t *testing.T) {
 	for out, absent := range map[string]bool{
 		"fatal: remote error: upload-pack: not our ref 1234":                      true,
 		"fatal: couldn't find remote ref 1234":                                    true,

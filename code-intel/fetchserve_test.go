@@ -677,3 +677,17 @@ func TestTheTrailerIsWrittenUnderAFreshDeadline(t *testing.T) {
 			w.deadline, w.wrote)
 	}
 }
+
+// A tree over the limits is the commit's; a listing that could not run (git killed, a broken
+// clone) is not, and is answered as unavailable.
+func TestAListingThatCouldNotRunIsNotCharged(t *testing.T) {
+	bare, _, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	_, client := testFetchService(t, Repos{repoName: repo}, repo, func(s *FetchServer, _ *http.Server) {
+		s.ensure = func(context.Context, Repo, string) error { return nil } // no clone to list
+	})
+	_, err := client.Snapshot(context.Background(), repo, prSHA, t.TempDir(), DefaultSnapshotLimits)
+	if !errors.Is(err, ErrFetchUnavailable) {
+		t.Fatalf("a listing that could not run was charged: %v", err)
+	}
+}

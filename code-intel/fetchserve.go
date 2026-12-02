@@ -188,6 +188,12 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 		if ctx.Err() != nil {
 			panic(http.ErrAbortHandler) // the worker hung up, or the service is stopping
 		}
+		if !errors.Is(err, errSnapshotLimit) {
+			// The fetch checked the commit, and git's connectivity check its tree: a listing
+			// that fails anyway is git or the clone (killed, out of files), not the commit.
+			refuse(w, http.StatusServiceUnavailable, true, "listing the tree: "+err.Error())
+			return
+		}
 		refuse(w, http.StatusUnprocessableEntity, false, err.Error())
 		return
 	}
