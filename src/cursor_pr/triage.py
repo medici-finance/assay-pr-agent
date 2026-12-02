@@ -194,8 +194,9 @@ class Git:
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
         # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
-        listed = self.run("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames", "--name-only", "--format=",
-                          self.head)[1]
+        # Merges are diffed against their first parent, so a path only a conflict resolution added or removed counts.
+        listed = self.run("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames", "--diff-merges=first-parent",
+                          "--name-only", "--format=", self.head)[1]
         self.touched, self.touched_dirs = set(), set()
         self.history_capped = False
         for name in listed.decode("utf-8", "replace").split("\0"):
@@ -212,6 +213,7 @@ class Git:
                 parent = parent.rpartition("/")[0]
         del listed
         self.reverted = set()
+        self.revert_capped = False
         merged, squashed = {}, {}
         # Newest first: the last assignment is the oldest commit, the one the merge or squash made.
         for sha, subject, body in self.commits:
@@ -228,11 +230,24 @@ class Git:
         self.merges = {**squashed, **merged}
 
     def revert_merges(self):
-        """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound."""
-        for sha in sorted(self.reverted)[:MAX_REVERTED_MERGES]:
+        """A reverted merge also undoes the commits it brought in: mark those reverted too, within a bound. When more
+        merges were reverted than the bound allows, revert_capped is set and commit evidence carries no flag."""
+        self.revert_capped = False
+        if not self.reverted:
+            return
+        try:
+            _, out = self.run("rev-list", "--no-walk", "--min-parents=2", "--ignore-missing", "--stdin",
+                              data="".join(sha + "\n" for sha in sorted(self.reverted)).encode())
+        except TriageError:
+            self.revert_capped = True
+            return
+        merges = sorted(out.decode().split())
+        self.revert_capped = len(merges) > MAX_REVERTED_MERGES
+        for sha in merges[:MAX_REVERTED_MERGES]:
             try:
                 code, out = self.run("rev-list", "--max-count=1000", f"{sha}^2", f"^{sha}^1", "--", ok=(0, 128))
             except TriageError:
+                self.revert_capped = True
                 continue
             if code == 0:
                 self.reverted.update(out.decode().split())
@@ -299,11 +314,29 @@ def references(project, text, limit=500):
     return found
 
 
+def without_code(text):
+    """Text with Markdown fenced blocks and code spans blanked: an example there is not a directive."""
+    lines, fence = [], None
+    for line in (text or "").split("\n"):
+        opener = re.match(r"[ \t]{0,3}(`{3,}|~{3,})", line)
+        if fence is None and opener:
+            fence = opener.group(1)
+        elif fence is not None and re.match(rf"[ \t]{{0,3}}{re.escape(fence[0])}{{{len(fence)},}}[ \t]*$", line):
+            fence = None
+        elif fence is None:
+            lines.append(re.sub(r"`[^`\n]*`", " ", line))
+            continue
+        lines.append("")
+    return "\n".join(lines)
+
+
 def links(project, text):
     """The issues one change or commit text refers to, each with its strongest relation: closes, refers or mentions.
 
-    GitHub closes only the reference right after each keyword; GitLab also closes a list ("Closes #1, #2 and #3")."""
+    GitHub closes only the reference right after each keyword; GitLab also closes a list ("Closes #1, #2 and #3").
+    Code blocks and spans are left out: a quoted "Closes #5" is an example, not a directive."""
     out = {}
+    text = without_code(text)
 
     def put(found, how):
         for kind, number in found:
@@ -370,7 +403,9 @@ class Context:
                 remaining(deadline, 1)
             if state_of(change) == "merged":
                 undone = re.findall(reverts, change.get("body") or "")
-                self.reverted_changes.update(int(n) for n in undone)
+                if self.on_default(change):
+                    # Only a revert that reached the default branch clears a fix there.
+                    self.reverted_changes.update(int(n) for n in undone)
                 if undone or is_revert(change.get("title"), change.get("body")):
                     continue  # A revert quotes the title it undoes: its keywords deliver nothing.
                 for number, how in links(project, f"{change.get('title', '')}\n{change.get('body', '')}").items():
@@ -381,6 +416,8 @@ class Context:
                 self.reverted_changes.update(int(n) for n in re.findall(reverts, body))
         self.git.reverted.update(self.git.merges[n] for n in self.reverted_changes if n in self.git.merges)
         self.git.revert_merges()
+        if self.git.revert_capped:
+            self.notes.append("some reverted merges were not followed: commit evidence carries no delivered flag")
         for index, (sha, subject, body) in enumerate(self.git.commits):
             if index % 500 == 0:
                 remaining(deadline, 1)
@@ -409,6 +446,11 @@ class Context:
             for n in batch:
                 self.known.setdefault(n, None)
         return len(wanted) - len(allowed)
+
+    def on_default(self, change):
+        """Whether a merged change reached the default branch: its target is the branch, or Git shows its merge."""
+        return change["number"] in self.git.merges or (
+            self.git.branch is not None and clean(change.get("base"), 200) == self.git.branch)
 
     def budget_note(self):
         """One note for the run, about the budget alone, so it tells nothing about any one issue."""
@@ -588,8 +630,10 @@ def facts(ctx, target, with_identifiers=True):
         if row["relation"] == "closes" and not row["reverted"] and (
                 row["merge_commit"] is not None or (ctx.git.branch is not None and row["base"] == ctx.git.branch)):
             delivered.append(f"change {ctx.change_ref(row['number'])} (merged into {row['base'] or 'its base'}) closes it")
-    delivered += [f"commit {row['sha'][:12]} on the default branch closes it" for row in commits
-                  if row["relation"] == "closes" and not row["reverted"]]
+    if not ctx.git.revert_capped:
+        # Unfollowed reverted merges may have undone a closing commit: the commits are listed, but flag nothing.
+        delivered += [f"commit {row['sha'][:12]} on the default branch closes it" for row in commits
+                      if row["relation"] == "closes" and not row["reverted"]]
     # Only a removed path flags stale. A cited commit off the default branch may be the branch commit of a change
     # that was squash-merged, so it is reported without a flag.
     stale = [f"{row['path']} existed in history but not at the default branch" for row in paths
@@ -734,8 +778,8 @@ def render_sweep(report):
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="review-triage", description=__doc__.splitlines()[0])
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--issue", metavar="OWNER/REPO#N", help="Report on one issue of a configured project")
-    mode.add_argument("--sweep", metavar="OWNER/REPO", help="Report on every open issue of a configured project")
+    mode.add_argument("--issue", metavar="[HOST/]OWNER/REPO#N", help="Report on one issue of a configured project")
+    mode.add_argument("--sweep", metavar="[HOST/]OWNER/REPO", help="Report on every open issue of a configured project")
     parser.add_argument("--json", action="store_true", help="Print the report as JSON")
     args = parser.parse_args(argv)
     state = state_dir().resolve()
@@ -749,10 +793,17 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         print(f"review-triage: {clean(exc, 400)}", file=sys.stderr)
         return 1
-    slug, _, number = args.issue.rpartition("#") if args.issue else (args.sweep, "", "")
-    project = next((p for p in projects.values() if p.slug.casefold() == slug.casefold()), None)
+    address, _, number = args.issue.rpartition("#") if args.issue else (args.sweep, "", "")
+    # OWNER/REPO, or HOST[/PATH]/OWNER/REPO to choose among projects of that name on different forge hosts.
+    matches = [p for p in projects.values()
+               if address.casefold() in (p.slug.casefold(), p.url.removeprefix("https://").casefold())]
+    if len(matches) > 1:
+        print(f"review-triage: {clean(address, 200)} names more than one configured project; "
+              "add its host, as in github.com/OWNER/REPO", file=sys.stderr)
+        return 2
+    project = matches[0] if matches else None
     if project is None or (args.issue and not re.fullmatch(r"[1-9][0-9]{0,8}", number)):
-        print("review-triage: use an OWNER/REPO[#N] address from the configured review projects", file=sys.stderr)
+        print("review-triage: use a [HOST/]OWNER/REPO[#N] address from the configured review projects", file=sys.stderr)
         return 2
     deadline = time.monotonic() + RUN_SECONDS
     try:

@@ -733,6 +733,94 @@ class AfterRoundFourTests(TriageCase):
         self.assertTrue(report["delivered"])
 
 
+class RevisionTwoTests(TriageCase):
+    def run_with(self, projects, *argv):
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": "[]"}), \
+                patch.object(triage, "load_config", return_value=projects), \
+                patch.object(triage, "apply_saved_setup"), \
+                patch.object(triage, "forge_credentials", side_effect=lambda chosen: contextlib.nullcontext()), \
+                patch.object(triage.source, "run_forge", side_effect=serve(FakeForge([issue(5, "Widget")]))), \
+                contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+            code = triage.main(list(argv))
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_a_slug_on_two_forge_hosts_is_refused_unless_the_host_is_named(self):
+        github = self.project("github")
+        mirror = Project("gitlab", "https://gitlab.example/org/repo", "org/repo", self.repo, frozenset({1}))
+        projects = {github.key: github, mirror.key: mirror}
+        code, _, err = self.run_with(projects, "--issue", "org/repo#5")
+        self.assertEqual(code, 2)
+        self.assertIn("more than one", err)
+        code, out, _ = self.run_with(projects, "--issue", "github.com/org/repo#5", "--json")
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out)["number"], 5)
+        code, _, _ = self.run_with(projects, "--sweep", "gitlab.example/org/repo")
+        self.assertEqual(code, 0)
+        code, _, err = self.run_with(projects, "--issue", "elsewhere.example/org/repo#5")
+        self.assertEqual(code, 2)
+
+    def test_a_closing_keyword_in_code_is_not_a_closing_directive(self):
+        for body in ("Docs:\n\n```\nCloses #5\n```\n", "Write `Closes #5` in the description", "~~~md\nFixes #5\n"):
+            with self.subTest(body=body):
+                report = triage.report_issue(self.project("github"), 5, FakeForge(
+                    [issue(5, "Widget")], [change(9, "Docs", body)]))
+                self.assertFalse(report["delivered"])
+        commit(self.repo, "Docs\n\n```\nCloses #5\n```")
+        self.assertFalse(triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))["delivered"])
+
+    def test_a_revert_merged_into_another_branch_does_not_clear_a_fix(self):
+        forge = FakeForge([issue(5, "Widget")], [change(9, "Fix", "Closes #5"),
+                                                 change(10, "Revert on release", "Reverts org/repo#9", base="release/1")])
+        report = triage.report_issue(self.project("github"), 5, forge)
+        self.assertTrue(report["delivered"])
+        self.assertFalse(report["linked_changes"][0]["reverted"])
+
+    def test_more_reverted_merges_than_the_cap_drops_the_commit_route_flag(self):
+        git(self.repo, "checkout", "-q", "-b", "fix")
+        commit(self.repo, "Fix crash\n\nFixes #5", **{"src/fix.py": "x\n"})
+        git(self.repo, "checkout", "-q", "main")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff", "fix", "-m", "Merge pull request #9 from org/fix"],
+                       check=True, capture_output=True, env={**os.environ, **GIT_ENV})
+        merge = git(self.repo, "rev-parse", "HEAD")
+        # Ordinary reverted commits whose IDs might sort ahead of the merge must not use up the cap.
+        for n in range(3):
+            plain = commit(self.repo, f"Plain {n}")
+            commit(self.repo, f"Revert plain {n}\n\nThis reverts commit {plain}.")
+        subprocess.run(["git", "-C", str(self.repo), "revert", "--no-edit", "-m", "1", merge], check=True,
+                       capture_output=True, env={**os.environ, **GIT_ENV})
+        with patch.object(triage, "MAX_REVERTED_MERGES", 1):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertFalse(report["delivered"])
+        with patch.object(triage, "MAX_REVERTED_MERGES", 0):
+            report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Widget")]))
+        self.assertFalse(report["delivered"])
+        self.assertIn("some reverted merges were not followed: commit evidence carries no delivered flag",
+                      report["incomplete"])
+
+    def test_a_path_a_merge_commit_added_counts_as_touched(self):
+        git(self.repo, "checkout", "-q", "-b", "side")
+        commit(self.repo, "Side", **{"src/side.py": "x\n"})
+        git(self.repo, "checkout", "-q", "main")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff", "--no-commit", "side"], check=True,
+                       capture_output=True, env={**os.environ, **GIT_ENV})
+        (Path(self.repo) / "src" / "resolved.py").write_text("y\n")
+        git(self.repo, "add", "src/resolved.py")
+        git(self.repo, "commit", "-q", "-m", "Merge side")
+        # A second merge removes it while resolving, so no ordinary commit ever touches the path.
+        git(self.repo, "checkout", "-q", "-b", "other", "HEAD~1")
+        commit(self.repo, "Other", **{"src/other.py": "z\n"})
+        git(self.repo, "checkout", "-q", "main")
+        subprocess.run(["git", "-C", str(self.repo), "merge", "-q", "--no-ff", "--no-commit", "other"], check=True,
+                       capture_output=True, env={**os.environ, **GIT_ENV})
+        git(self.repo, "rm", "-q", "src/resolved.py")
+        git(self.repo, "commit", "-q", "-m", "Merge other")
+        self.assertNotIn("src/resolved.py", git(self.repo, "log", "--name-only", "--format=", "HEAD"))
+        report = triage.report_issue(self.project("github"), 5, FakeForge([issue(5, "Bug", "`src/resolved.py`")]))
+        self.assertEqual(report["paths"], [{"path": "src/resolved.py", "exists": False, "in_history": True}])
+        self.assertTrue(report["stale"])
+
+
 class SweepLimitTests(TriageCase):
     def test_unread_gitlab_issues_are_never_counted_as_open(self):
         forge = FakeForge([issue(1, "Public"), issue(2, "Hidden", confidential=True),
