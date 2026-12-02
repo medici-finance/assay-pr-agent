@@ -528,6 +528,25 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertNotEqual(cli.finding_id(finding), cli.finding_id(dict(finding, rule="R2")))
         self.assertNotEqual(cli.finding_id(finding), cli.finding_id(dict(finding, side="base")))
 
+    def test_a_follow_up_is_credited_with_the_findings_it_carried_not_with_rows_that_read_alike(self):
+        # Two findings apart only by their end line render the same row; one per follow-up, the second fails.
+        items = [("first", "- ` a.py `:1 — ` Same `. ` Same. `"), ("second", "- ` a.py `:1 — ` Same `. ` Same. `")]
+        posts = []
+
+        def post(project, number, head, body, state, **options):
+            posts.append(body)
+            if len(posts) == 2:
+                raise source.ReviewError("interrupted")
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "post_comment", side_effect=post), \
+                patch.object(more_findings, "COMMENT_BYTES", more_findings.FOLLOW_UP_RESERVE + 40):
+            record = Path(tmp) / "summary.followed"
+            cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
+            self.assertEqual(cli.followed(record), ({"first"}, 1))
+            cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
+            self.assertEqual(cli.followed(record), ({"first", "second"}, 2))
+        self.assertEqual(len(posts), 3)
+
     def project(self, tmp):
         return project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp))
 

@@ -60,6 +60,11 @@ def fitted_section(rows, cap, spare, held=None):
 
 def follow_ups(heading, rows, *, first, total, cap, limit=MAX_FOLLOW_UPS):
     """The follow-up comments for `rows`: the findings past the cap from the `first` of them (1-based) of `total`."""
+    return [body for body, _ in follow_up_chunks(heading, rows, first=first, total=total, cap=cap, limit=limit)]
+
+
+def follow_up_chunks(heading, rows, *, first, total, cap, limit=MAX_FOLLOW_UPS):
+    """(body, how many of `rows` it carries, in order) for each follow-up comment."""
     room = COMMENT_BYTES - FOLLOW_UP_RESERVE
     chunks, current, used = [], [], 0
     for row in rows:
@@ -83,6 +88,6 @@ def follow_ups(heading, rows, *, first, total, cap, limit=MAX_FOLLOW_UPS):
         if withheld and index == len(chunks):
             lines += ["", f"{plural(withheld, 'more finding')} not posted: past the limit of {MAX_FOLLOW_UPS} "
                           "follow-up comments. The JSON report lists every finding."]
-        comments.append(text(lines))
+        comments.append((text(lines), len(chunk)))
         number = last + 1
     return comments

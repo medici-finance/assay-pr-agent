@@ -1463,8 +1463,7 @@ def past_cap_digest(report):
     """The line that stands for the findings past the cap in a summary's retry keys: every one of them, whatever
     the forge accepted, so a summary is recognised as posted however the screening went, and one with other
     findings past the cap is not."""
-    rows = [json.dumps([issue.get(key) for key in ("path", "line", "end_line", "title", "message")])
-            for issue in report["findings"] if issue.get("beyond_cap")]
+    rows = [finding_id(issue) for issue in report["findings"] if issue.get("beyond_cap")]
     if not rows:
         return ""
     return f"{more_findings.TITLE}: {hashlib.sha256(chr(10).join(rows).encode('utf-8')).hexdigest()}\n"
@@ -1533,8 +1532,9 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
     left = [(key, row) for key, row in items if key not in done]
     rows = [row for _, row in items]
     shown = len(items) - len(left)
-    bodies = more_findings.follow_ups(heading, [row for _, row in left], first=shown + 1, total=len(rows), cap=cap,
-                                      limit=more_findings.MAX_FOLLOW_UPS - earlier)
+    chunks = more_findings.follow_up_chunks(heading, [row for _, row in left], first=shown + 1, total=len(rows),
+                                            cap=cap, limit=more_findings.MAX_FOLLOW_UPS - earlier)
+    bodies = [body for body, _ in chunks]
     posted = 0
     try:
         for body in bodies:
@@ -1544,8 +1544,9 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
                 before_post()
             post_comment(project, number, head, body, state)
             posted += 1
-            # The last one also settles the findings past the limit it counts as not posted.
-            carried = left if posted == len(bodies) else [(key, row) for key, row in left if f"\n{row}\n" in body]
+            # Each carries the next of `left` in order; the last also settles those it counts as not posted.
+            start = sum(count for _, count in chunks[:posted - 1])
+            carried = left[start:] if posted == len(bodies) else left[start:start + chunks[posted - 1][1]]
             remember_followed(record, [key for key, _ in carried], posts=1)
     except Exception as err:  # noqa: BLE001  The summary is public: nothing here may undo its publication.
         print(f"cursor-review: follow-up comment {posted + 1} of {len(bodies)} was not posted: "
