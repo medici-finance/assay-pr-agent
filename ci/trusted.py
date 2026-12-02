@@ -296,7 +296,8 @@ def decide(entries, address, loops=frozenset()):
     node = meta(owner, name, number)
     ids = {e.id for e in entries if e.installation == HOST}
     # Only a person admits: an /admit by an account a loop runs under is not an admission (ruling A).
-    admitters = ids - {e.id for e in loops if e.installation == HOST}
+    loop_ids = {e.id for e in loops if e.installation == HOST}
+    admitters = ids - loop_ids
     pull = node.get("__typename") == "PullRequest"
     kind = "pull request" if pull else "issue"
     author = node.get("author") or {}
@@ -315,15 +316,15 @@ def decide(entries, address, loops=frozenset()):
     own = not pull or source.lower() == base_repository or source.split("/")[0].lower() == login.lower()
     timeline = events(owner, name, number, pull)
     history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
-    if not pull and account_id(author) in ids and account_id(author) not in admitters:
+    if not pull and account_id(author) in loop_ids:
         # No loop dispatches work from what a loop wrote; a pull request it opened still passes, below,
         # so loops can review and fix it, but never as a trusted author's.
         return False, f"{address}: the issue was opened by a loop account {login}; what it wrote is data", node
     # A loop account's edit is not a person's: it counts as an edit by someone off the list.
     if account_id(author) in ids and own and not edited_by_others(node, timeline, admitters, history):
-        author_line = f"{address}: the {kind} author {login} is trusted{at(head)}"
-        standing = "author" if account_id(author) in admitters else "loop"
-        return True, author_line, node | {"standing": standing}
+        if account_id(author) in loop_ids:
+            return True, f"{address}: the {kind} author {login} is a loop account{at(head)}", node | {"standing": "loop"}
+        return True, f"{address}: the {kind} author {login} is trusted{at(head)}", node | {"standing": "author"}
     changes = [node.get("createdAt"), node.get("lastEditedAt")] + [e.get("createdAt") for e in timeline]
     changed = max(instant(value) for value in changes if value is not None)
     field = "pullRequest" if pull else "issue"
@@ -393,6 +394,8 @@ def item(entries, address, expect_head=None, expect_digest=None, loops=frozenset
     # Whether the author is on the list, not merely admitted: an admission grants automation, never a
     # merge, so a loop merges only an item whose author is trusted (AGENTS.md).
     standing = {"author": "yes", "loop": "no, a loop account"}.get(node.get("standing"), "no, admitted")
+    if account_id(node.get("author")) in {e.id for e in loops if e.installation == HOST}:
+        standing = "no, a loop account"  # admitted or not, a loop wrote it
     return True, f"{why}{base}; digest {text}; author trusted: {standing}"
 
 

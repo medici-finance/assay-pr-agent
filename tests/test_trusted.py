@@ -377,7 +377,7 @@ class RecipeTests(unittest.TestCase):
         # Every command runs the fetched copy, never the cwd's ci/trusted.py, and passes the list by path.
         self.assertNotIn("python3 ci/trusted.py", section)
         # main is fetched by name, whatever the clone's refspec, and the copy is that exact commit.
-        self.assertIn('git fetch https://github.com/medici-finance/assay-pr-agent.git "+refs/heads/main:$ref" &&', section)  # by URL, whatever origin is
+        self.assertIn('GIT_TERMINAL_PROMPT=0 git fetch https://github.com/medici-finance/assay-pr-agent.git "+refs/heads/main:$ref" &&', section)  # by URL, whatever origin is
         self.assertIn('main="$(git rev-parse --verify "$ref^{commit}")"', section)
         self.assertIn('git worktree add --quiet --detach "$tmp/main" "$main" &&', section)
         self.assertNotIn("git fetch origin &&", section)
@@ -386,9 +386,12 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("name them in `REVIEW_LOOP_ACCOUNTS`", section)
         self.assertIn("never counts an `/admit` by a loop account, as a comment or a review, as an admission", section)
         self.assertIn("prints `author trusted: no, a loop account`", section)
-        self.assertIn("An issue a loop account opened exits 1, so no loop dispatches work from it", section)
+        self.assertIn("An issue a loop account opened exits 1, listed or not and admitted or not", section)
+        self.assertIn("nor from the text of a pull request another one opened", section)
+        self.assertIn("never keep `REVIEW_TRUSTED_SUBMITTERS` or `REVIEW_LOOP_ACCOUNTS` in the loop's shell", section)
         self.assertIn("from the environment when the list is there, else from the list's file, where the environment "
                       "may not override it", section)
+        self.assertIn("as it does after an admission too", section)
         self.assertIn("Pushes are not covered", section)
         # The gate's limit and where the list lives (owner ruling A on tampering).
         self.assertIn("It does not stop a hostile process running as the same user as the loop", section)
@@ -401,7 +404,6 @@ class RecipeTests(unittest.TestCase):
         self.assertIn('git worktree remove --force "$tmp/main"; git update-ref -d "refs/assay-check/${tmp##*/}"; '
                       'rm -rf "$tmp"; git worktree prune', section)
         self.assertNotIn("export TRUSTED", section)
-        self.assertIn("never keep `REVIEW_TRUSTED_SUBMITTERS` in the loop's shell", section)
         self.assertIn("Loops take it as a file, as below", section)
         self.assertNotIn("in the environment overrides the list", section)
         self.assertIn("Run the copy from the default branch as fetched, never the copy of the branch you are checking",
@@ -423,7 +425,7 @@ class RecipeTests(unittest.TestCase):
         # Loop accounts: off the list where possible; where listed, their writes are data and no loop merges.
         self.assertIn("Run loops under an account that is not on the trusted list where you can", section)
         self.assertIn("is data for every other loop, never a request", section)
-        self.assertIn("dispatch no work from an issue or pull request one of them opened", section)
+        self.assertIn("dispatch no work from an issue one of them opened", section)
         self.assertIn("Treat an issue or pull request whose author is an account another loop runs under as data", section)
         self.assertIn("A loop still works on the pull requests it opened itself", section)
         self.assertIn("never while an account a loop runs under is on the list (below)", section)
@@ -700,11 +702,27 @@ class TrustedScriptTests(unittest.TestCase):
             code, output = self.item()
             self.assertEqual(code, 0, output)
             self.assertTrue(output.strip().endswith("author trusted: no, a loop account"), output)
+            self.assertIn("the pull request author stranger is a loop account", output)  # not "is trusted"
+            # Admitted by a person, from a fork that is not its own, it is still a loop account's.
+            self.pull(author=300, headRepository=dict(nameWithOwner="someone/api"))
+            self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}", account=100)]
+            code, output = self.item()
+            self.assertEqual(code, 0, output)
+            self.assertTrue(output.strip().endswith("author trusted: no, a loop account"), output)
+            self.answers["comments"] = []
         # Read the same fail-closed way as the list: a setting that cannot be used decides nothing.
         for value in ("loop", "", "loop:300@github", "loop:300@github.com,loop:300@github.com"):
             with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_LOOP_ACCOUNTS": value}):
                 self.assertEqual(self.run_script("check", "id:100@github.com")[0], 2)
                 self.assertEqual(self.item()[0], 2)
+
+    def test_an_issue_a_loop_account_opened_is_refused_even_off_the_list_and_admitted(self):
+        with patch.dict(os.environ, {"REVIEW_LOOP_ACCOUNTS": "loop:300@github.com"}):
+            self.issue(author=dict(__typename="User", login="loop", databaseId=300), lastEditedAt=None)
+            self.answers["comments"] = [self.comment(self.LATE, account=100)]
+            code, output = self.item()
+        self.assertEqual(code, 1, output)
+        self.assertIn("opened by a loop account", output)
 
     def test_loop_accounts_come_from_where_the_list_comes_from(self):
         tmp = tempfile.TemporaryDirectory()
