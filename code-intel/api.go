@@ -183,67 +183,59 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	if !decode(w, r, &body) || !a.known(w, body.Repo, body.SHA) || !a.authorize(w, r, "create", body.Repo) {
 		return
 	}
-	st, err := a.store.Status(body.Repo, body.SHA)
-	if err != nil {
-		errorJSON(w, http.StatusInternalServerError, "status unreadable")
+	// The status is read and acted on under one lock, so no other request of this API (a newer
+	// warm head superseding this one, say) changes the queue between the two.
+	a.queue.Lock()
+	st, code, msg := a.admit(body.Repo, body.SHA, body.Warm)
+	a.queue.Unlock()
+	if msg != "" {
+		errorJSON(w, code, msg)
 		return
+	}
+	writeJSON(w, code, st)
+}
+
+// admit decides a POST /v1/index under the queue lock: the head's status as it stands, or the
+// head queued, and the HTTP code; msg is set for an error.
+func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg string) {
+	st, err := a.store.Status(repo, sha)
+	if err != nil {
+		return st, http.StatusInternalServerError, "status unreadable"
 	}
 	switch {
 	case st.State == StateRunning || st.State == StateQueued,
 		// A failed head is retried, but not more often than failedRetry, and not after
 		// maxAttempts: a commit that kills the worker would otherwise stall the queue for good.
-		st.State == StateFailed && (body.Warm || time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
+		st.State == StateFailed && (warm || time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
 		// A ready head stays as it is, failed units and all: re-indexing it would take down
 		// the answers that work, and most unit failures repeat.
 		st.State == StateReady:
-		if (st.State == StateQueued || st.State == StateRunning) && !body.Warm {
-			// A review now waits for a head warming queued or is running: it leaves the warm tier, in its
-			// place, and a running warm run no longer yields.
-			// Promote only rewrites a waiting entry: one the worker has taken meanwhile stays taken.
-			// A running head's entry may be gone (superseded, or taken for a review's room): its
-			// run is promoted with a review-time entry of its own, or, in a queue full of reviews
-			// it would yield to anyway, left as it is.
-			a.queue.Lock()
-			if st.State == StateRunning {
-				err = a.store.PromoteRunning(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
-				if errors.Is(err, errQueueFull) || errors.Is(err, errRepoQueueFull) {
-					err = nil
-				}
-			} else {
-				err = a.store.Promote(body.Repo, body.SHA)
-			}
-			a.queue.Unlock()
-			if err != nil {
-				errorJSON(w, http.StatusInternalServerError, "could not queue")
-				return
+		if st.State == StateQueued && !warm {
+			// A review now waits for a head queued warm: it leaves the warm tier, in its place.
+			// A running head is left to finish: a warm run is never preempted.
+			if err := a.store.Promote(repo, sha); err != nil {
+				return st, http.StatusInternalServerError, "could not queue"
 			}
 		}
-		writeJSON(w, http.StatusOK, st)
-		return
+		return st, http.StatusOK, ""
 	}
 	// not indexed, or failed long enough ago: (re)queue.
 	enqueue := a.store.Enqueue
-	if body.Warm {
+	if warm {
 		// Fail closed: a volume that is short of room, or that cannot be measured, takes no warm head.
 		if free, err := a.free(); err != nil || free < a.cfg.WarmMinFree {
-			errorJSON(w, http.StatusTooManyRequests, "the index volume has too little room to warm")
-			return
+			return st, http.StatusTooManyRequests, "the index volume has too little room to warm"
 		}
 		enqueue = a.store.EnqueueWarm
 	}
-	a.queue.Lock()
-	err = enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
-	a.queue.Unlock()
-	if err != nil {
+	if err := enqueue(repo, sha, a.cfg.MaxQueue, len(a.repos), time.Now()); err != nil {
 		if errors.Is(err, errQueueFull) || errors.Is(err, errRepoQueueFull) {
-			errorJSON(w, http.StatusTooManyRequests, err.Error())
-			return
+			return st, http.StatusTooManyRequests, err.Error()
 		}
-		errorJSON(w, http.StatusInternalServerError, "could not queue")
-		return
+		return st, http.StatusInternalServerError, "could not queue"
 	}
 	st.State = StateQueued
-	writeJSON(w, http.StatusAccepted, st)
+	return st, http.StatusAccepted, ""
 }
 
 func (a *API) getIndex(w http.ResponseWriter, r *http.Request) {

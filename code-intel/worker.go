@@ -17,7 +17,6 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"strings"
-	"sync/atomic"
 	"time"
 )
 
@@ -303,8 +302,12 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 		// A head still marked running was being indexed when the worker died, most likely
 		// killed for memory. Running it again would kill it again and block the queue.
-		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && st.State == StateReady {
-			removeOrWait(ctx, path, poll) // already indexed: a leftover entry must not rebuild it
+		if st, err := w.store.recorded(req.Repo, req.SHA); err == nil && (st.State == StateReady ||
+			st.State == StateFailed && req.Requested.Before(st.Updated)) {
+			// Already indexed, or failed since it was asked for: a leftover entry (one a promotion
+			// rewrote just as the run ended, say) must not rebuild it. A failed head is asked for
+			// again only by a new request, which the API admits after failedRetry.
+			removeOrWait(ctx, path, poll)
 			continue
 		}
 		if st, err := w.store.Status(req.Repo, req.SHA); err == nil && (st.State == StateRunning ||
@@ -327,35 +330,7 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			removeOrWait(ctx, path, poll)
 			continue
 		}
-		run, yielded, stop := w.yieldable(ctx, req, path, poll)
-		st := w.Index(run, req)
-		stop()
-		if yielded() {
-			// Index leaves its job directory to a cancelled run's caller, finished or not: it goes
-			// before the review starts, so two snapshots never share the scratch volume.
-			if old, err := filepath.Glob(filepath.Join(w.scratch, "job-*")); err == nil {
-				for _, dir := range old {
-					os.RemoveAll(dir)
-				}
-			}
-		}
-		if yielded() && ctx.Err() == nil && !complete(st) {
-			// A warm run gave the worker up to a waiting review: it is queued again, not counted as
-			// an attempt, and its entry stays, behind the review. What it wrote goes: the indexes it
-			// published (no status lists them) and its job directory.
-			st.State, st.Indexers, st.Error, st.Updated = StateQueued, nil, "", time.Now().UTC()
-			st.Attempts--
-			if err := w.store.WriteStatus(st); err != nil {
-				log.Printf("status for %s@%s: %v", req.Repo, req.SHA, err)
-			}
-			w.store.Restore(req, path, DefaultAPIConfig.MaxQueue, len(w.repos))
-			if published, err := filepath.Glob(filepath.Join(w.store.HeadDir(req.Repo, req.SHA), "*.scip")); err == nil {
-				for _, file := range published {
-					os.Remove(file)
-				}
-			}
-			continue
-		}
+		st := w.Index(ctx, req)
 		if ctx.Err() != nil && !complete(st) {
 			// Shutting down: the request stays queued and runs again. Its status says queued,
 			// keeping the attempt count, so the next worker neither takes it for a run that
@@ -389,40 +364,6 @@ func (w *Worker) roomToWarm() bool {
 	}
 	share, err := free()
 	return err == nil && share >= DefaultAPIConfig.WarmMinFree
-}
-
-// yieldable gives a warm request's run a context that ends as soon as a review-time request
-// waits, so warming never holds the worker from a review. For a review-time request it is ctx.
-func (w *Worker) yieldable(ctx context.Context, req Request, own string, poll time.Duration) (context.Context, func() bool, func()) {
-	if !req.Warm {
-		return ctx, func() bool { return false }, func() {}
-	}
-	run, cancel := context.WithCancel(ctx)
-	var yielded atomic.Bool
-	done := make(chan struct{})
-	go func() {
-		tick := time.NewTicker(poll)
-		defer tick.Stop()
-		for {
-			select {
-			case <-done:
-				return
-			case <-run.Done():
-				return
-			case <-tick.C:
-				other, promoted := w.store.ReviewWaiting(own)
-				if promoted {
-					return // a review now waits for this very head: it runs to the end
-				}
-				if other {
-					yielded.Store(true)
-					cancel()
-					return
-				}
-			}
-		}
-	}()
-	return run, yielded.Load, func() { close(done); cancel() }
 }
 
 // documentPrefix is where an index's document paths start, relative to the snapshot root:

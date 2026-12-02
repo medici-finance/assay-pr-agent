@@ -227,12 +227,8 @@ func (s *Store) WriteStatus(st Status) error {
 // Status reports a head's state: its status file, else queued if a request waits, else
 // not_indexed.
 func (s *Store) Status(repo, sha string) (Status, error) {
-	b, err := os.ReadFile(filepath.Join(s.HeadDir(repo, sha), "status.json"))
+	st, err := s.recorded(repo, sha)
 	if err == nil {
-		var st Status
-		if err := json.Unmarshal(b, &st); err != nil {
-			return Status{}, err
-		}
 		_, qerr := os.Stat(s.queuePath(repo, sha))
 		switch {
 		case st.State == StateFailed && qerr == nil:
@@ -253,31 +249,30 @@ func (s *Store) Status(repo, sha string) (Status, error) {
 	return Status{Repo: repo, SHA: sha, Toolset: s.toolset.ID(), State: StatusNotIndexed}, nil
 }
 
+// recorded reads the status the worker last wrote for a head, whatever its queue entry says.
+func (s *Store) recorded(repo, sha string) (Status, error) {
+	b, err := os.ReadFile(filepath.Join(s.HeadDir(repo, sha), "status.json"))
+	if err != nil {
+		return Status{}, err
+	}
+	var st Status
+	return st, json.Unmarshal(b, &st)
+}
+
 var (
 	errQueueFull     = errors.New("the index queue is full")
 	errRepoQueueFull = errors.New("this repository's share of the index queue is full")
 )
 
 // Enqueue adds a review-time request unless one is already waiting. It refuses beyond limit
-// waiting requests, or beyond limit/repos for one repository, unless a warm entry can make room:
-// warm entries yield to review-time ones. A warm entry already waiting for the head is made a
+// waiting requests, or beyond limit/repos for one repository, unless a waiting warm entry can
+// make room: warm entries give way to review-time ones. A warm entry already waiting for the head is made a
 // review-time one, keeping its place.
 func (s *Store) Enqueue(repo, sha string, limit, repos int, now time.Time) error {
 	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
 		return s.Promote(repo, sha)
 	}
 	return s.enqueue(repo, sha, limit, repos, now, false)
-}
-
-// PromoteRunning makes the run of a head a review now waits for its own: it promotes the head's
-// warm entry, or, when a newer warm head or a review took that entry's place, queues a review-time
-// one at the same path. Either way the run sees its entry review-time and no longer yields. A head
-// no longer running (the worker writes its status before removing its entry) is only promoted.
-func (s *Store) PromoteRunning(repo, sha string, limit, repos int, now time.Time) error {
-	if st, err := s.Status(repo, sha); err != nil || st.State != StateRunning {
-		return s.Promote(repo, sha)
-	}
-	return s.Enqueue(repo, sha, limit, repos, now)
 }
 
 // Promote makes a warm entry waiting for the head a review-time one, keeping its place. With
@@ -342,40 +337,16 @@ func (s *Store) entries() []queueEntry {
 	return out
 }
 
+// running reports an entry whose head the worker is indexing: its file stays until the run ends,
+// and is how a run the worker died in is found and marked failed, so it is never superseded or
+// taken for room (removing it would free no room either).
+func (s *Store) running(e queueEntry) bool {
+	st, err := s.recorded(e.req.Repo, e.req.SHA)
+	return err == nil && st.State == StateRunning
+}
+
 // writeEntry writes a queue entry; tests replace it.
 var writeEntry = writeAtomic
-
-// Restore puts back the entry of a yielded warm run that a review took the place of meanwhile,
-// so the head runs after the reviews. A newer warm entry for the repository supersedes it, and it
-// is admitted as a warm request is, within the queue's limit, the repository's share and the warm
-// half, or dropped: warming is best-effort.
-func (s *Store) Restore(req Request, path string, limit, repos int) {
-	if _, err := os.Stat(path); err == nil {
-		return
-	}
-	for _, e := range s.entries() {
-		if e.req.Warm && e.req.Repo == req.Repo {
-			return
-		}
-	}
-	s.enqueue(req.Repo, req.SHA, limit, repos, req.Requested, true)
-}
-
-// ReviewWaiting reports a review-time request waiting in this toolset's queue besides the entry
-// at own (the run asking), and whether own itself has become a review-time request.
-func (s *Store) ReviewWaiting(own string) (other, promoted bool) {
-	for _, e := range s.entries() {
-		if e.req.Warm {
-			continue
-		}
-		if e.path == own {
-			promoted = true
-		} else {
-			other = true
-		}
-	}
-	return other, promoted
-}
 
 func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm bool) error {
 	path := s.queuePath(repo, sha)
@@ -389,7 +360,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 	var superseded []string
 	if warm {
 		for _, e := range s.entries() {
-			if e.req.Warm && e.req.Repo == repo && e.path != path {
+			if e.req.Warm && e.req.Repo == repo && e.path != path && !s.running(e) {
 				superseded = append(superseded, e.path)
 			}
 		}
@@ -410,7 +381,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 		// the oldest of any.
 		var oldest *queueEntry
 		for _, e := range s.entries() {
-			if e.req.Warm && (mine < share || e.req.Repo == repo) &&
+			if e.req.Warm && (mine < share || e.req.Repo == repo) && !s.running(e) &&
 				(oldest == nil || e.req.Requested.Before(oldest.req.Requested)) {
 				oldest = &e
 			}

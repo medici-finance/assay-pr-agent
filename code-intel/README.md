@@ -25,7 +25,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 
 | Request | Verb checked | Answer |
 |---|---|---|
-| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait and none of them is warm (a review-time request takes a warm one's place). With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place. |
+| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait and none of them is a warm one not yet started (a review-time request takes its place). With `"warm": true` (asked ahead of a review, see Warming indexes) the request replaces the repository's older warm entry, waits behind every review-time request and makes way for one when the queue or the repository's share is full, holds at most half the queue, is refused (429) while less than a quarter of the index volume is free, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place; a warm run already started finishes first. |
 | `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
 | `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
 | `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
@@ -192,19 +192,20 @@ marker must not run.
 ## Warming indexes
 
 Two triggers keep default-branch heads indexed before `/review`. Both send `"warm": true`, and a
-warm request never stands in a review's way:
+warm request waits for every review that is already asking:
 
 - it waits behind every review-time request, and makes way for one (its entry is dropped) when
   the queue or the repository's share is full; warm entries hold at most half the queue;
-- a warm run gives the worker up to a review-time request: within one poll (2 s) the run is
-  stopped, then its indexer killed and its job directory removed, which can take some seconds
-  more. It goes back to the queue, not counted as an attempt, the indexes it had published are
-  removed, and it starts again after the review (dropped instead if the queue, the repository's
-  share or the warm half has filled meanwhile);
 - it replaces the repository's older warm entry, whose head the new one supersedes, once the new
-  entry is written. A review asking for a head being warmed keeps the run from yielding even when
-  its entry has gone: it gets a review-time entry of its own, unless the queue or the
-  repository's share is full of reviews;
+  entry is written;
+- a review asking for a head waiting warm moves it ahead, in its place;
+- a warm run, once started, is never stopped for a review. A review that arrives meanwhile, for
+  that head or another, waits until the run finishes, as it would behind any running head. This
+  is the accepted cost of warming: a review may wait up to one warm indexing run (at most the
+  worker's time limit for one head, an hour by default). The running head keeps its queue entry
+  until the run ends, as any head does: a newer warm head does not supersede it, and a review
+  does not take its place. Stopping and re-queuing a warm run instead raced with the
+  API, which runs in another container without a shared lock;
 - it never queues a failed head again, so it spends none of a head's three attempts;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot
   be read), and the worker drops a warm head instead of running it when the volume has filled

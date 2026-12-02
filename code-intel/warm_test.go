@@ -5,9 +5,9 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -29,9 +29,6 @@ func TestWarmEntriesMakeRoomForReviews(t *testing.T) {
 		if w, out := call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha+`"}`); w.Code != 202 {
 			t.Fatalf("review request %d behind warming: %d %v", i, w.Code, out)
 		}
-	}
-	if other, _ := store.ReviewWaiting(""); !other {
-		t.Fatal("no review waiting")
 	}
 	for _, e := range store.entries() {
 		if e.req.Warm {
@@ -164,9 +161,9 @@ func TestPromotionNeverQueuesATakenHead(t *testing.T) {
 	}
 }
 
-// A warm run gives the worker up as soon as a review-time request waits: it goes back to the
-// queue, not counted as an attempt, and runs again after the review.
-func TestAWarmRunYieldsToAWaitingReview(t *testing.T) {
+// A warm run is never preempted: a review-time request that arrives while it runs waits for it to
+// finish, as behind any running head.
+func TestAWarmRunIsNeverPreempted(t *testing.T) {
 	repo, sha := gitRepo(t)
 	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "sleep")}, time.Minute)
 	store.EnqueueWarm(repoName, sha, 4, 1, time.Now())
@@ -174,31 +171,22 @@ func TestAWarmRunYieldsToAWaitingReview(t *testing.T) {
 	done := make(chan struct{})
 	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
 	defer func() { cancel(); <-done }()
-	waitFor := func(what string, ok func() bool) {
-		t.Helper()
-		for deadline := time.Now().Add(10 * time.Second); !ok(); time.Sleep(10 * time.Millisecond) {
-			if time.Now().After(deadline) {
-				t.Fatal(what)
-			}
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		if st, _ := store.Status(repoName, sha); st.State == StateRunning {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the warm head never ran")
 		}
 	}
-	waitFor("the warm head never ran", func() bool { st, _ := store.Status(repoName, sha); return st.State == StateRunning })
-	review := strings.Repeat("e", 40) // not in the checkout: the review fails fast once it runs
+	review := strings.Repeat("e", 40)
 	store.Enqueue(repoName, review, 4, 1, time.Now())
-	waitFor("the review never ran", func() bool { st, _ := store.Status(repoName, review); return st.State == StateFailed })
-	waitFor("the warm head was not queued again", func() bool {
-		for _, e := range store.entries() {
-			if e.req.SHA == sha && e.req.Warm {
-				return true
-			}
-		}
-		return false
-	})
-	if st, _ := store.Status(repoName, sha); st.State == StateFailed || st.Attempts > 1 {
-		t.Fatalf("the yielded warm run was counted: %+v", st)
+	time.Sleep(300 * time.Millisecond)
+	if st, _ := store.Status(repoName, sha); st.State != StateRunning {
+		t.Fatalf("the warm run gave the worker up: %+v", st)
 	}
-	if dirs, _ := filepath.Glob(filepath.Join(w.scratch, "job-*")); len(dirs) > 1 {
-		t.Fatalf("the yielded run left its job directory: %v", dirs)
+	if st, _ := store.Status(repoName, review); st.State != StateQueued {
+		t.Fatalf("the review ran before the warm run finished: %+v", st)
 	}
 }
 
@@ -243,9 +231,8 @@ func TestARefusedWarmRequestKeepsTheOlderEntry(t *testing.T) {
 	}
 }
 
-// A review asking for the head a warm run is indexing keeps that run going: it does not yield to
-// another review, and the head is a review-time one from then on.
-func TestAWarmRunAReviewAsksForDoesNotYield(t *testing.T) {
+// A review asking for the head a warm run is indexing finds it running, and the run goes on.
+func TestAReviewFindsAWarmRunRunning(t *testing.T) {
 	repo, sha := gitRepo(t)
 	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "sleep")}, time.Minute)
 	api := NewAPI(DefaultAPIConfig, store, Repos{repoName: {Name: repoName, Checkout: repo}}, fixedAuth{Allowed})
@@ -264,13 +251,14 @@ func TestAWarmRunAReviewAsksForDoesNotYield(t *testing.T) {
 			t.Fatal("never ran")
 		}
 	}
-	if w, out := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha+`"}`); w.Code != 200 {
+	if w, out := call(t, api.Handler(), "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha+`"}`); w.Code != 200 ||
+		out["state"] != StateRunning {
 		t.Fatalf("%d %v", w.Code, out)
 	}
 	store.Enqueue(repoName, strings.Repeat("e", 40), 4, 1, time.Now())
 	time.Sleep(200 * time.Millisecond)
 	if st, _ := store.Status(repoName, sha); st.State != StateRunning {
-		t.Fatalf("the run a review asked for gave the worker up: %+v", st)
+		t.Fatalf("the warm run gave the worker up: %+v", st)
 	}
 }
 
@@ -295,48 +283,6 @@ func TestTheWorkerDropsAWarmHeadWhenTheVolumeIsLow(t *testing.T) {
 	}
 }
 
-// A review asking for the head being warmed promotes the run even when its entry is gone: a newer
-// warm head replaced it, or a review took its place. The run then sees a review-time entry of its
-// own and does not yield.
-func TestAReviewPromotesARunningHeadWhoseEntryIsGone(t *testing.T) {
-	for _, gone := range []string{"superseded", "taken"} {
-		t.Run(gone, func(t *testing.T) {
-			api, store := testAPI(t, Allowed)
-			h := api.Handler()
-			call(t, h, "POST", "/v1/index", "good", warmBody(sha1))
-			store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateRunning, Updated: time.Now()})
-			if gone == "superseded" {
-				call(t, h, "POST", "/v1/index", "good", warmBody(strings.Repeat("b", 40)))
-			} else {
-				os.Remove(store.queuePath(repoName, sha1))
-			}
-			if _, err := os.Stat(store.queuePath(repoName, sha1)); err == nil {
-				t.Fatal("the entry is still there")
-			}
-			if w, out := call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`); w.Code != 200 ||
-				out["state"] != StateRunning {
-				t.Fatalf("%d %v", w.Code, out)
-			}
-			if _, promoted := store.ReviewWaiting(store.queuePath(repoName, sha1)); !promoted {
-				t.Fatal("the running head was not promoted: another review would preempt it")
-			}
-		})
-	}
-}
-
-// A head the worker finished after the review read it running is not queued again: the worker
-// removes its entry after writing its status, so the status is read again under the queue lock.
-func TestPromotingARunNeverQueuesAFinishedHead(t *testing.T) {
-	store := testStore(t)
-	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Attempts: 1, Updated: time.Now()})
-	if err := store.PromoteRunning(repoName, sha1, 8, 1, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	if e := store.entries(); len(e) != 0 {
-		t.Fatalf("a failed head was queued again past its retry wait: %+v", e)
-	}
-}
-
 // A replacement warm entry is written before the one it supersedes goes: a failed write keeps it.
 func TestAFailedReplacementKeepsTheOlderWarmEntry(t *testing.T) {
 	store := testStore(t)
@@ -352,45 +298,73 @@ func TestAFailedReplacementKeepsTheOlderWarmEntry(t *testing.T) {
 	}
 }
 
-// A yielded warm run whose entry a review took the place of is queued again behind the reviews,
-// unless a newer warm head of the repository supersedes it or the queue has no room for it.
-func TestAYieldedRunWhoseEntryWasDisplacedRunsLater(t *testing.T) {
-	store := testStore(t)
-	req := Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}
-	path := store.queuePath(repoName, sha1)
-	store.Restore(req, path, 8, 1)
-	if e := store.entries(); len(e) != 1 || !e[0].req.Warm || e[0].req.SHA != sha1 {
-		t.Fatalf("%+v", e)
-	}
-	os.Remove(path)
-	store.EnqueueWarm(repoName, strings.Repeat("b", 40), 8, 1, time.Now())
-	store.Restore(req, path, 8, 1)
-	if e := store.entries(); len(e) != 1 || e[0].req.SHA == sha1 {
-		t.Fatalf("a superseded head came back: %+v", e)
+// A review asking for a head queued warm moves it ahead even when a newer warm head of the
+// repository arrives at the same moment: the status is read and acted on under one lock, so the
+// review either promotes the entry or, once it is superseded, queues the head itself.
+func TestAReviewIsNotLostToAConcurrentWarmReplacement(t *testing.T) {
+	for i := 0; i < 100; i++ {
+		api, store := testAPI(t, Allowed)
+		h := api.Handler()
+		call(t, h, "POST", "/v1/index", "good", warmBody(sha1))
+		var wg sync.WaitGroup
+		wg.Add(2)
+		go func() { defer wg.Done(); call(t, h, "POST", "/v1/index", "good", warmBody(strings.Repeat("b", 40))) }()
+		go func() {
+			defer wg.Done()
+			call(t, h, "POST", "/v1/index", "good", `{"repo":"`+repoName+`","sha":"`+sha1+`"}`)
+		}()
+		wg.Wait()
+		if st, _ := store.Status(repoName, sha1); st.State != StateQueued {
+			t.Fatalf("round %d: the review's head is %s", i, st.State)
+		}
 	}
 }
 
-// Restore never fills the queue past its limit: the warm head is dropped instead.
-func TestRestoreRespectsTheQueueLimit(t *testing.T) {
+// An entry left for a head that failed after it was asked for (a promotion that rewrote it just
+// as the run ended) does not run the head again: only a new request does, after failedRetry.
+func TestAStaleEntryDoesNotRetryAFailedHead(t *testing.T) {
+	repo, sha := gitRepo(t)
+	w, store := testWorker(t, repo, Tools{ScipPython: stubTool(t, "ok")}, time.Minute)
+	asked := time.Now().Add(-time.Minute)
+	store.Enqueue(repoName, sha, 4, 1, asked)
+	store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateFailed, Attempts: 1, Updated: time.Now()})
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { w.Loop(ctx, 10*time.Millisecond); close(done) }()
+	for deadline := time.Now().Add(5 * time.Second); len(store.entries()) > 0; time.Sleep(10 * time.Millisecond) {
+		if time.Now().After(deadline) {
+			t.Fatal("the stale entry stayed")
+		}
+	}
+	cancel()
+	<-done
+	if st, _ := store.Status(repoName, sha); st.State != StateFailed || st.Attempts != 1 {
+		t.Fatalf("the failed head ran again: %+v", st)
+	}
+}
+
+// The entry of the head the worker is indexing is neither superseded nor taken for room: it is how
+// a run the worker died in is found and marked failed.
+func TestTheRunningHeadKeepsItsEntry(t *testing.T) {
 	store := testStore(t)
-	for _, sha := range []string{"b", "c"} {
-		if err := store.Enqueue("other", strings.Repeat(sha, 40), 2, 1, time.Now()); err != nil {
-			t.Fatal(err)
+	running := strings.Repeat("a", 40)
+	store.EnqueueWarm(repoName, running, 4, 1, time.Now())
+	store.WriteStatus(Status{Repo: repoName, SHA: running, State: StateRunning, Updated: time.Now()})
+	if err := store.EnqueueWarm(repoName, strings.Repeat("b", 40), 4, 1, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(store.queuePath(repoName, running)); err != nil {
+		t.Fatal("a newer warm head superseded the running one")
+	}
+	for _, sha := range []string{"c", "d", "e"} { // e takes the waiting warm head's place
+		if err := store.Enqueue(repoName, strings.Repeat(sha, 40), 4, 1, time.Now()); err != nil {
+			t.Fatalf("%s: %v", sha, err)
 		}
 	}
-	store.Restore(Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}, store.queuePath(repoName, sha1), 2, 1)
-	if e := store.entries(); len(e) != 2 {
-		t.Fatalf("the queue holds %d entries past its limit of 2", len(e))
+	if err := store.Enqueue(repoName, strings.Repeat("f", 40), 4, 1, time.Now()); !errors.Is(err, errQueueFull) {
+		t.Fatalf("the running head's entry was taken for room: %v", err)
 	}
-	// Nor the repository's share: two of eight for each of four repositories.
-	store = testStore(t)
-	for _, sha := range []string{"b", "c"} {
-		if err := store.Enqueue(repoName, strings.Repeat(sha, 40), 8, 4, time.Now()); err != nil {
-			t.Fatal(err)
-		}
-	}
-	store.Restore(Request{Repo: repoName, SHA: sha1, Requested: time.Now(), Warm: true}, store.queuePath(repoName, sha1), 8, 4)
-	if e := store.entries(); len(e) != 2 {
-		t.Fatalf("the repository holds %d entries past its share of 2", len(e))
+	if _, err := os.Stat(store.queuePath(repoName, running)); err != nil {
+		t.Fatal("the running head lost its entry")
 	}
 }
