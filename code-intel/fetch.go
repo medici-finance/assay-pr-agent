@@ -189,7 +189,8 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	if err := f.initClone(ctx, dir, sha256Objects); err != nil {
 		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
 			// Room for the next request, if other clones can give it.
-			f.reclaim(dir)
+			took := false
+			f.reclaim(dir, &took)
 			return fmt.Errorf("%w: %v", errVolumeFull, err)
 		}
 		return err
@@ -225,8 +226,9 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	// unsure: another reclaim is running, or the free space could not be read during this one.
 	// The head is a full volume then, and this clone is kept.
 	inReserve, unsure := false, false
+	took := false // a clone in use was taken for this request
 	if free < f.minFree {
-		r := f.reclaim(dir)
+		r := f.reclaim(dir, &took)
 		inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 	}
 	killed := false
@@ -240,7 +242,7 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			inReserve = true
 		case !inReserve && !unsure:
 			if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
-				r := f.reclaim(dir)
+				r := f.reclaim(dir, &took)
 				inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 			}
 		}
@@ -346,7 +348,10 @@ func (f *Fetcher) dropClone(dir string) {
 // waits, and removes nothing once the free space cannot be read. It reports whether the volume
 // is out of the reserve, still inside it, or unsure: another reclaim or fetch is running (and
 // may yet change it), or the free space could not be read.
-func (f *Fetcher) reclaim(keep string) reclaimResult {
+//
+// took is the request's own: once a clone in use is taken for it, a later reclaim of the same
+// request takes none.
+func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 	state := func() reclaimResult {
 		free, err := f.free(f.root)
 		switch {
@@ -382,13 +387,13 @@ func (f *Fetcher) reclaim(keep string) reclaimResult {
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
-	if s := state(); s != reclaimInside || len(inUse) == 0 {
+	if s := state(); s != reclaimInside || len(inUse) == 0 || *took {
 		return s
 	}
-	if f.fetchesRunning() > 0 {
-		return reclaimUnsure
-	}
 	for _, c := range inUse {
+		if f.fetchesRunning() > 0 {
+			return reclaimUnsure
+		}
 		var dropped bool
 		if c.repo == owner[keep] {
 			dropped = f.dropUnread(c.dir) // the requester's lock, held already
@@ -397,6 +402,7 @@ func (f *Fetcher) reclaim(keep string) reclaimResult {
 		}
 		if dropped {
 			f.logf("removed the least recently used clone of %s, for the clones volume's reserve", c.repo)
+			*took = true
 			break // one per request
 		}
 	}

@@ -932,7 +932,7 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 		}
 		return 0, errors.New("statfs")
 	}
-	if r := f.reclaim(ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false)); r != reclaimUnsure {
+	if r := f.reclaim(ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false), new(bool)); r != reclaimUnsure {
 		t.Fatalf("reported %v", r)
 	}
 	// Nor after a killed fetch.
@@ -947,7 +947,7 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 	f.free = func(string) (uint64, error) { return 0, nil }
 	f.reclaimMu.Lock()
 	done := make(chan reclaimResult)
-	go func() { done <- f.reclaim("") }()
+	go func() { done <- f.reclaim("", new(bool)) }()
 	select {
 	case r := <-done:
 		if r != reclaimUnsure {
@@ -1154,5 +1154,45 @@ func TestAFailedFetchInAFullVolumeIsNotCharged(t *testing.T) {
 	}
 	if _, err := os.Stat(ClonePath(f.root, repo, false)); err != nil {
 		t.Fatalf("the clone was removed while another reclaim ran: %v", err)
+	}
+}
+
+// A request whose reclaim before the fetch took a clone in use takes none after it, even if the
+// fetch leaves the volume inside its reserve again.
+func TestOneCloneInUseAcrossBothReclaimsOfARequest(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	long := time.Now().Add(-time.Hour)
+	os.Chtimes(ClonePath(f.root, b, false), long, long)
+	bDir := ClonePath(f.root, b, false)
+	f.minFree = 1 << 20
+	var afterB atomic.Int32
+	f.free = func(string) (uint64, error) {
+		if _, err := os.Stat(bDir); err == nil {
+			return 0, nil
+		}
+		if afterB.Add(1) == 1 {
+			return 1 << 30, nil // taking b made room, for the fetch
+		}
+		return 0, nil // and the fetch filled it again
+	}
+	if err := f.Ensure(context.Background(), a, prSHA); !errors.Is(err, errVolumeFull) {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("b was kept: %v", err)
+	}
+	if _, err := os.Stat(ClonePath(f.root, c, false)); err != nil {
+		t.Fatalf("a second clone in use was taken by the same request: %v", err)
 	}
 }

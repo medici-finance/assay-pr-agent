@@ -137,9 +137,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
   eating into the reserve (then every clone of no configured repository goes too, but no clone
   in use: a repository that does not fit beside the others needs a larger volume), that
-  repository's own clone is removed whole (removing needs no free space) and the head is
-  answered as a full volume, uncharged; the next request clones again. So the volume does not
-  stay full: the cost, once it is near the reserve, is a repository cloned again from
+  repository's own clone is removed whole (removing needs no free space; a clone a snapshot is
+  still being streamed from waits for the next request) and the head is answered as a full
+  volume, uncharged; the next request clones again. So the volume does not stay full: the cost, once it is near the reserve, is a repository cloned again from
   scratch. A peer that stops sending its request, or stops
   reading the snapshot, loses its connection after 30 s, and the service serves at most four
   requests at once. The locks and partial packs a killed fetch
