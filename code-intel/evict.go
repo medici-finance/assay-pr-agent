@@ -302,13 +302,15 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		// The api marks a head before it reads the head's status. A mark made between the last check
 		// and the rename is seen here, and the head goes back, so a request that read it as ready was
 		// right; one that reads the status after the rename finds it gone and queues it again.
-		if _, use, err := lastUse(moved); err == nil && now.Sub(use) < p.Recent {
+		// A head that cannot be judged here goes back too. If it cannot go back, it is left in the trash
+		// and reported, not deleted in this pass.
+		if _, use, err := lastUse(moved); err != nil || now.Sub(use) < p.Recent {
 			if err := os.Rename(moved, h.dir); err != nil {
 				failures = append(failures, fmt.Errorf("%s was marked used while it was removed: %w", h.name, err))
 			} else {
 				os.Remove(out)
-				return
 			}
+			return
 		}
 		if err := os.RemoveAll(out); err != nil {
 			// Out of the tree, so no longer served. What could not be deleted stays in the budget, and

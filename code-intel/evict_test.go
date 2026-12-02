@@ -620,3 +620,15 @@ func TestATrashThatCannotBeEmptiedHoldsTheSizeRule(t *testing.T) {
 		t.Fatalf("a head was evicted for bytes no eviction can free (kept=%v, err=%v)", exists(recent), err)
 	}
 }
+
+func TestAHeadThatCannotBeJudgedAfterItsRenameIsPutBack(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	old := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	// Its status becomes unreadable between the last check and the rename.
+	store.beforeRename = func(dir string) { os.WriteFile(filepath.Join(dir, "status.json"), []byte("{"), 0o640) }
+	evicted, _ := store.Evict(context.Background(), testPolicy, evictRepos(), noTips, now)
+	if !exists(old) || len(evicted) != 0 {
+		t.Fatalf("kept=%v evicted=%v", exists(old), evicted)
+	}
+}
