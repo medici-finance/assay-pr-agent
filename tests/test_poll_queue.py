@@ -1111,6 +1111,33 @@ class RequestRowTests(unittest.TestCase):
             notes.assert_called_once()
             post.assert_called_once()
 
+    def test_a_replay_that_skips_the_confirmed_summary_marks_the_findings_it_left_out(self):
+        # The summary is not posted again, so its left-out findings are marked from their record before the
+        # line comments and the check run, as publish marked them.
+        head = "b" * 40
+        url = "https://github.com/acme/api/pull/3"
+        args = cli.parser().parse_args(["--change", "acme/api#3", "--expected-change-url", url,
+                                       "--post", "--inline-comments", *self.options])
+        args.max_input_tokens = 6000
+        args.own_row = True
+        with patch.object(cli, "forge_change", return_value=Change(head, [], url)), \
+             patch.object(cli, "post_comment"):
+            with patch.object(cli.forge_status, "outcome", side_effect=cli.Stopped("before posting status")), \
+                 self.assertRaises(cli.Stopped):
+                cli.run_request(args)
+            with self.assertLogs("cursor_pr.poll", level="WARNING"):
+                Jobs(self.state).next()
+            order = []
+            with patch.object(cli, "mark_left_out", side_effect=lambda *a, **k: order.append("mark")) as mark, \
+                 patch.object(cli.forge_status, "outcome", side_effect=lambda *a, **k: order.append("check") or "posted"), \
+                 patch.object(cli.inline, "outcome",
+                              side_effect=lambda *a, **k: order.append("inline") or {"inline_publication": "posted"}):
+                cli.run_request(args)
+        mark.assert_called_once()
+        self.assertEqual(mark.call_args.args[:2], ("acme/api#3", head))
+        self.assertEqual(order[0], "mark")
+        self.assertEqual(sorted(order[1:]), ["check", "inline"])
+
     def test_a_refused_confirmation_does_not_skip_an_ordinary_reviews_forge_writes(self):
         head = "b" * 40
         url = "https://github.com/acme/api/pull/3"
