@@ -1567,10 +1567,10 @@ def remember_followed(record, ids, key):
         print(f"cursor-review: could not record a posted follow-up: {type(err).__name__}", file=sys.stderr)
 
 
-def follow_up_key(heading, carried):
-    """A follow-up's receipt key: the findings it carries, not its number or its rendered text, so a retry that
-    renumbers or rewords it recognises it as posted."""
-    return json.dumps(["follow-up", heading, sorted(key for key, _ in carried)])
+def follow_up_key(heading, carried, summary=None):
+    """A follow-up's receipt key: the summary it follows and the findings it carries, not its number or its
+    rendered text, so a retry that renumbers or rewords it recognises it as posted."""
+    return json.dumps(["follow-up", heading, summary, sorted(key for key, _ in carried)])
 
 
 def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap, *, record=None, report=None,
@@ -1606,7 +1606,7 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
                 before_post()
             start = sum(count for _, count in chunks[:posted])
             own = left[start:start + chunks[posted][1]]  # The findings this follow-up carries, in order.
-            content = follow_up_key(heading, own)
+            content = follow_up_key(heading, own, record.name if record is not None else None)
             post_comment(project, number, head, body, state, dedupe_body=content)
             posted += 1
             # The last one also settles the findings it counts as not posted.
