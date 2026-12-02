@@ -244,8 +244,17 @@ docker build -f code-intel/Dockerfile -t code-intel code-intel
 ci/smoke-code-intel.sh code-intel                   # the real indexers, no network
 ```
 
-The image is about 1.1 GB (a JDK, a Go toolchain and Node). It is not published and no CI
-workflow builds it.
+The image is about 1.1 GB (a JDK, a Go toolchain and Node). It builds for linux/amd64 and
+linux/arm64. `.github/workflows/code-intel-container.yml` builds and smoke-tests it on both
+platforms for a pull request that touches it, and publishes it to
+`ghcr.io/medici-finance/assay-pr-agent-code-intel` through `ci/publish-image.sh` on every push
+to `main` (`sha-<commit>`, `main`, `latest`) and every tag, for the platforms the
+`IMAGE_PLATFORMS` repository variable lists (linux/amd64 when unset), after the smoke test
+passes on each. A tag is published under its own name, except a reserved or
+registry-incompatible one (`main`, `latest`, `sha-…`, `git-ref-…`, or a name outside the
+registry tag grammar), which becomes `git-ref-<hash>`. The publish log prints each name it
+pushed with its digest (`<name>: digest: sha256:…`); pin that digest. See the repository
+README's Container CI section.
 
 ## Local comparison
 
