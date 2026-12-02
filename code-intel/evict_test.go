@@ -89,7 +89,7 @@ func TestProtectedHeadsSurviveAgeAndSizePressure(t *testing.T) {
 	long := now.Add(-60 * 24 * time.Hour)
 	running := head(t, store, sha1, StateRunning, 100, long)
 	tip := head(t, store, sha2, StateReady, 100, long)
-	queued := head(t, store, sha3, StateFailed, 100, long)
+	queued := head(t, store, sha3, StateReady, 100, long) // kept by its queue entry alone
 	if err := store.Enqueue(repoName, sha3, 10, 1, long); err != nil {
 		t.Fatal(err)
 	}
@@ -259,7 +259,7 @@ func TestAHeadUsedOrQueuedDuringThePassIsKept(t *testing.T) {
 	now := time.Now()
 	long := now.Add(-60 * 24 * time.Hour)
 	used := head(t, store, sha1, StateReady, 10, long)
-	queued := head(t, store, sha2, StateFailed, 10, long)
+	queued := head(t, store, sha2, StateReady, 10, long) // kept by the entry made during the pass alone
 	// The refs are read after the scan saw both heads idle: a query and an index request arrive then.
 	tips := func(context.Context, string) (map[string]bool, error) {
 		store.MarkUsed(repoName, sha1, time.Now())
