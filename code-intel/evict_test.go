@@ -1694,3 +1694,45 @@ func TestARemnantThatCannotBeWalkedIsNotReportedAsFreed(t *testing.T) {
 		t.Fatalf("a remnant it could not walk was reported as freed: %v", err)
 	}
 }
+
+// Remnants that hold almost no bytes still make the size rule wait once there are more than
+// trashSlackEntries of them: deletions that keep failing would otherwise pile up one a pass.
+func TestManyRemnantsPauseTheSizeRule(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("permissions do not bind root")
+	}
+	store := testStore(t)
+	now := time.Now()
+	place := func(n int) {
+		for i := 0; i < n; i++ {
+			// An empty directory inside a read-only one: no bytes, and it cannot be removed.
+			locked := filepath.Join(store.root, "indexes", fmt.Sprintf("%sx%d", deletePrefix, i), "locked")
+			os.MkdirAll(filepath.Join(locked, "empty"), 0o750)
+			os.Chmod(locked, 0o500)
+		}
+	}
+	t.Cleanup(func() {
+		matches, _ := filepath.Glob(filepath.Join(store.root, "indexes", deletePrefix+"*", "locked"))
+		for _, m := range matches {
+			os.Chmod(m, 0o750)
+		}
+	})
+	place(trashSlackEntries)
+	older := head(t, store, sha1, StateReady, 2000, now.Add(-4*time.Hour))
+	middle := head(t, store, sha2, StateReady, 2000, now.Add(-3*time.Hour))
+	newer := head(t, store, sha3, StateReady, 2000, now.Add(-2*time.Hour))
+	sn, _ := treeSize(context.Background(), newer)
+	policy := testPolicy
+	policy.MaxBytes = 2*sn + 1
+	// At the limit, the rule still runs.
+	if evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); exists(older) || len(evicted) != 1 {
+		t.Fatalf("remnants at the limit paused the size rule (evicted=%v err=%v)", evicted, err)
+	}
+	// One more, and it waits.
+	place(trashSlackEntries + 1)
+	head(t, store, sha4, StateReady, 2000, now.Add(-time.Hour))
+	evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now)
+	if !exists(middle) || len(evicted) != 0 || !errors.Is(err, errTrashWaits) {
+		t.Fatalf("the size rule ran past remnants piling up (evicted=%v err=%v)", evicted, err)
+	}
+}

@@ -347,6 +347,12 @@ var errDeleteFailed = errors.New("the index tree is over its budget, and the siz
 // size rule wait.
 const trashSlack = 100
 
+// trashSlackEntries: more trash entries than this, left by earlier passes, also make the size rule
+// wait, however few bytes they hold: deletions that keep failing while leaving almost nothing
+// (an empty directory that cannot be removed) would otherwise pile up one entry a pass, and every
+// pass would retry and report each of them.
+const trashSlackEntries = 16
+
 // errTrashWaits reports a pass over budget whose size rule waits for trash earlier passes left.
 var errTrashWaits = errors.New("the index tree is over its budget, and the size rule waits for trash the pass could not empty")
 
@@ -391,6 +397,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// than trashSlack of the budget does (see below).
 	var live, trash int64
 	var stray int64 // files under trash names: reported, never waited for
+	trashEntries := 0
 	// A deletion that fails in this pass stops the size rule for the rest of it: its cause may hold
 	// for every head, and the rule must not take one served head after another out of the tree
 	// while freeing nothing. What it left is trash to the next pass, which waits for it only past
@@ -418,6 +425,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		if p.MaxBytes > 0 {
 			n, err := treeSize(ctx, entry)
 			trash += n
+			trashEntries++
 			trashUnread = trashUnread || (err != nil && ctx.Err() == nil)
 		}
 	}
@@ -489,7 +497,8 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			} else if info, lerr := os.Lstat(moved); errors.Is(lerr, fs.ErrNotExist) {
 				err = os.RemoveAll(entry) // stopped before the head moved in, or after it went back
 			} else if lerr == nil && !info.IsDir() {
-				err = errNotAHead
+				// The entry is a directory; its head is not. Kept, and counted, until removed by hand.
+				err = fmt.Errorf("its head: %w; remove the entry by hand", errNotAHead)
 			} else if dst, err = s.statusPlace(moved); err == nil {
 				if err = s.restore(moved, dst); err == nil {
 					err = os.Remove(entry)
@@ -746,7 +755,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	// Trash that earlier passes left, past a small share of the budget, means deletions keep failing:
 	// the rule waits, so it does not move served heads into trash pass after pass until the volume
 	// fills. Below that share a remnant never stalls it.
-	trashWaits := trashUnread || startTrash > p.MaxBytes/trashSlack
+	trashWaits := trashUnread || startTrash > p.MaxBytes/trashSlack || trashEntries > trashSlackEntries
 	sizeRule := p.MaxBytes > 0 && live > p.MaxBytes && !hidden && !trashWaits
 	for _, h := range heads {
 		// Tips protect only current-toolset heads, so only theirs make the rule wait.

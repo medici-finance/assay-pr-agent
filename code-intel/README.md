@@ -291,11 +291,11 @@ cannot list also makes the size rule wait, since the bytes under it cannot be co
 leaves behind stays in the trash until a later pass deletes it. No removal can give those bytes
 back, so the size rule never takes a head for them: it weighs the live heads alone against the
 budget, and a small remnant does not stop it. A deletion that fails stops the size rule for the
-rest of that pass, and while the trash earlier passes left holds more than 1% of the budget, or
-cannot be listed or measured, the rule waits. Deletions that keep failing therefore take at most one
-head a pass out of service through the size rule, until the trash they leave holds about 1% of the
-budget: with heads small next to the budget, that can be many heads before the rule waits. When the trash takes the volume over
-the budget, the worker logs that. Whenever the tree is over budget, because
+rest of that pass, and while the trash earlier passes left holds more than 1% of the budget, more
+than 16 entries, or anything that cannot be listed or measured, the rule waits. Deletions that keep
+failing therefore take at most one head a pass out of service through the size rule, and at most
+about 16 before the rule waits, fewer when what they leave holds 1% of the budget. When the trash
+takes the volume over the budget, the worker logs that. Whenever the tree is over budget, because
 of trash, protected heads, or unreadable refs or a directory the size rule waits for, the worker
 logs it and why. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
@@ -315,8 +315,8 @@ under a pending name is never put back: it stays in the trash and is reported, a
 the size rule wait (a file's bytes still show when the worker logs the tree over budget). The trash
 directory an earlier version used is drained the same way, except
 that an entry there whose `head` is a link or a file is kept with whatever sits beside it: those
-files count as trash, and past the trash's share of the budget they hold the size rule until an
-operator removes the entry. An earlier version never reads the
+files, and a file at `head` itself, count as trash, and past the trash's share of the budget they
+hold the size rule until an operator removes the entry. An earlier version never reads the
 `indexes/evicting-*` names, so after a rollback, what a stopped pass left there is neither put
 back nor deleted: it takes room, unserved, until this version runs again.
 
