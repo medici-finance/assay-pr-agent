@@ -1198,7 +1198,7 @@ func TestAStrayHelperVariableDoesNotReplaceTheRun(t *testing.T) {
 func TestALinkInPlaceOfTheOldTrashIsNotFollowed(t *testing.T) {
 	store := testStore(t)
 	now := time.Now()
-	dir := head(t, store, sha1, StateReady, 10, now)
+	dir := head(t, store, sha1, StateReady, 10, now.Add(-2*time.Hour))
 	if err := os.Symlink(filepath.Join(store.root, "indexes"), filepath.Join(store.root, "evicting")); err != nil {
 		t.Fatal(err)
 	}
@@ -1211,6 +1211,12 @@ func TestALinkInPlaceOfTheOldTrashIsNotFollowed(t *testing.T) {
 	}
 	if _, err := os.Lstat(filepath.Join(store.root, "evicting")); err != nil {
 		t.Fatalf("the link itself was removed: %v", err)
+	}
+	// It holds no trash, so it does not hold the size rule either.
+	policy := testPolicy
+	policy.MaxBytes = 1
+	if evicted, err := store.Evict(context.Background(), policy, evictRepos(), noTips, now); len(evicted) != 1 || errors.Is(err, errTrashHolds) {
+		t.Fatalf("a link in place of the old trash held the size rule: evicted %v, %v", evicted, err)
 	}
 }
 

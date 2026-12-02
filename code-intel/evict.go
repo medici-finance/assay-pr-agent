@@ -351,10 +351,11 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 	legacy := filepath.Join(s.root, "evicting")
 	var entries []os.DirEntry
 	info, lerr := os.Lstat(legacy)
+	changed := false
 	if lerr == nil && !info.IsDir() {
 		// A link (or anything but a directory) in its place is never followed: what it names is not
-		// trash.
-		err = fmt.Errorf("%s is not a directory, so it is left alone", legacy)
+		// trash, so it holds no trash bytes either and does not hold the size rule.
+		failures = append(failures, fmt.Errorf("%s is not a directory, so it is left alone", legacy))
 	} else {
 		entries, err = os.ReadDir(legacy)
 	}
@@ -370,6 +371,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 		// either (a narrower window; whoever can do it is trusted with the volume anyway).
 		if now, err := os.Lstat(legacy); err != nil || !os.SameFile(info, now) {
 			failures = append(failures, fmt.Errorf("%s changed during the pass, so it is left for the next", legacy))
+			changed = true
 			break
 		}
 		entry := filepath.Join(legacy, e.Name())
@@ -392,7 +394,7 @@ func (s *Store) Evict(ctx context.Context, p EvictPolicy, repos Repos,
 			left(e.Name(), entry, err)
 		}
 	}
-	if lerr == nil && info.IsDir() {
+	if lerr == nil && info.IsDir() && !changed {
 		os.Remove(legacy) // once empty
 	}
 	// Recovery runs even with both rules off: a head a stopped pass left pending is put back.
