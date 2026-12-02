@@ -124,8 +124,9 @@ any commit reachable from a branch or a pull request head.
   fetch holds up the queue for that long.
 - **Fails closed.** A fetch that fails or times out, or a remote that does not send the commit,
   fails the head (`fetch: ...` in its status; queries answer `not_indexed`), and counts as one
-  of its three attempts. Only a fetch that never started (the fetch container unreachable or
-  busy) does not. Every pack goes through `index-pack`, which moves it into place whole, so a
+  of its three attempts. A fetch that never started for a reason that is not the commit's does
+  not: the fetch container unreachable or busy, a repository it is not configured for or has
+  another remote for, a missing credential, or a full clones volume. Every pack goes through `index-pack`, which moves it into place whole, so a
   killed fetch never leaves a commit without its tree. Nothing falls back to another copy of
   the repository. A fetch request names the remote the worker read; a fetch container that read
   another (the ConfigMap changed and only one container restarted) refuses it.

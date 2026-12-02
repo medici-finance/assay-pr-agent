@@ -389,6 +389,17 @@ func TestFetchSocket(t *testing.T) {
 	if err := client(context.Background(), repo, prSHA); err != nil {
 		t.Fatal(err)
 	}
+	// Refusals that are no fault of the commit come back as ErrFetchUnavailable.
+	for _, r := range []Repo{repos["local"], {Name: repoName, Remote: "file:///elsewhere.git"}} {
+		if err := client(context.Background(), r, prSHA); !errors.Is(err, ErrFetchUnavailable) {
+			t.Errorf("%v: %v", r, err)
+		}
+	}
+	f.minFree = 1 << 62
+	if err := client(context.Background(), repo, strings.Repeat("6", 40)); !errors.Is(err, ErrFetchUnavailable) {
+		t.Errorf("a full volume: %v", err)
+	}
+	f.minFree = 0
 	moved := Repo{Name: repoName, Remote: "file:///elsewhere.git"}
 	for _, c := range []struct {
 		repo Repo

@@ -44,6 +44,9 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
+        # The clones volume gains files with every fetch: change ownership only when the root
+        # does not match, not on every start.
+        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:

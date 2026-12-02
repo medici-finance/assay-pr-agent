@@ -50,6 +50,7 @@ class CodeIntelManifestTests(unittest.TestCase):
         self.assertTrue(security["runAsNonRoot"])
         self.assertNotEqual(security["runAsUser"], 0)
         self.assertEqual(security["seccompProfile"], {"type": "RuntimeDefault"})
+        self.assertEqual(security["fsGroupChangePolicy"], "OnRootMismatch")
         self.assertIs(self.pod["automountServiceAccountToken"], False)
         self.assertIs(self.pod.get("shareProcessNamespace", False), False)
         self.assertEqual(self.pod["serviceAccountName"], "code-intel")

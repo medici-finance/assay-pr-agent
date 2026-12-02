@@ -15,7 +15,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io/fs"
 	"log"
 	"net"
 	"net/url"
@@ -134,7 +133,7 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	// held, so no other git process is writing into the clone.
 	clearLeftovers(dir)
 	if free, err := freeBytes(f.root); err != nil || free < f.minFree {
-		return errors.New("the clones volume is full")
+		return errVolumeFull
 	}
 	// Watch the volume while the fetch runs: one that eats into the reserve is killed.
 	fctx, stop := context.WithCancelCause(ctx)
@@ -170,7 +169,11 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 		}
 		return err
 	}
-	if !hasCommit(ctx, dir, sha, f.home) {
+	// On its own clock, like the check after a failure: a fetch that finished at the deadline
+	// is not reported as missing its commit.
+	vctx, vcancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer vcancel()
+	if !hasCommit(vctx, dir, sha, f.home) {
 		return errors.New("the remote did not send that commit")
 	}
 	return nil
@@ -187,15 +190,17 @@ func (f *Fetcher) initClone(ctx context.Context, dir string) error {
 		return err
 	}
 	defer os.RemoveAll(tmp)
-	// MkdirTemp makes it 0700; the worker reads the clone under the pod's fsGroup.
-	if err := os.Chmod(tmp, 0o750); err != nil {
+	// MkdirTemp makes it 0700; the worker reads the clone under the pod's fsGroup, whose setgid
+	// bit is kept so what git writes inside stays in that group.
+	if err := os.Chmod(tmp, 0o750|os.ModeSetgid); err != nil {
 		return err
 	}
 	// No template: no sample hooks, no description file.
 	if err := f.git(ctx, "", "", nil, "init", "--quiet", "--bare", "--template=", tmp); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, dir); err != nil && !errors.Is(err, fs.ErrExist) {
+	if err := os.Rename(tmp, dir); err != nil {
+		// Another fetch made it first, or the directory is there but is no repository.
 		if _, serr := os.Stat(filepath.Join(dir, "objects")); serr != nil {
 			return err
 		}
@@ -206,12 +211,12 @@ func (f *Fetcher) initClone(ctx context.Context, dir string) error {
 // credential reads a key of the mounted Secret, fresh on every fetch so a rotated token is used.
 func (f *Fetcher) credential(name string) (string, error) {
 	if f.credentials == "" || !credentialName.MatchString(name) {
-		return "", errors.New("the repository's credential is not available")
+		return "", errNoCredential
 	}
 	b, err := os.ReadFile(filepath.Join(f.credentials, name))
 	token := strings.TrimSpace(string(b))
 	if err != nil || token == "" || strings.ContainsAny(token, "\r\n") {
-		return "", errors.New("the repository's credential is not available")
+		return "", errNoCredential
 	}
 	return token, nil
 }
@@ -245,7 +250,7 @@ func authEnv(remote, token string) []string {
 // fetchConfig hardens every git run of the fetcher: the remote's own scheme only, no redirect
 // (a header must not follow one to another host), no credential helper or prompt, no hooks, no
 // automatic gc (the worker reads the clone while the next fetch writes it), and a fetch that
-// stalls below 1 KiB/s for a minute is dropped before the overall deadline.
+// stays below 1 byte/s for two minutes is dropped before the overall deadline.
 func (f *Fetcher) fetchConfig(remote string) []string {
 	scheme := "https"
 	if u, err := url.Parse(remote); err == nil && f.anyScheme && u.Scheme != "" {
@@ -354,7 +359,15 @@ type fetchRequest struct {
 
 type fetchAnswer struct {
 	Error string `json:"error,omitempty"`
+	// Unavailable: no fetch ran, for a reason that is not the commit's (the configuration, a
+	// missing credential, a full volume). The head does not spend an attempt on it.
+	Unavailable bool `json:"unavailable,omitempty"`
 }
+
+var (
+	errVolumeFull   = errors.New("the clones volume is full")
+	errNoCredential = errors.New("the repository's credential is not available")
+)
 
 // maxFetchClients bounds the connections served at once; the worker makes one at a time.
 const maxFetchClients = 4
@@ -417,11 +430,12 @@ func (f *Fetcher) handle(ctx context.Context, conn net.Conn, repos Repos) {
 	if err := json.Unmarshal(line, &req); err != nil {
 		answer.Error = "bad request"
 	} else if repo, ok := repos[req.Repo]; !ok || repo.Remote == "" {
-		answer.Error = "repository not configured for fetching"
+		answer.Error, answer.Unavailable = "repository not configured for fetching", true
 	} else if repo.Remote != req.Remote {
-		answer.Error = "the fetch service has another remote for this repository; restart the pod after changing repos.json"
+		answer.Error, answer.Unavailable = "the fetch service has another remote for this repository; restart the pod after changing repos.json", true
 	} else if err := f.Ensure(ctx, repo, req.SHA); err != nil {
 		answer.Error = err.Error()
+		answer.Unavailable = errors.Is(err, errVolumeFull) || errors.Is(err, errNoCredential)
 	}
 	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
 	json.NewEncoder(conn).Encode(answer)
@@ -443,7 +457,8 @@ func FetchClient(socket string, wait time.Duration) func(context.Context, Repo, 
 		stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
 		defer stop()
 		if err := json.NewEncoder(conn).Encode(fetchRequest{Repo: repo.Name, Remote: repo.Remote, SHA: sha}); err != nil {
-			return err
+			// Nothing has started: the service closed the connection (busy) before the request.
+			return fmt.Errorf("%w: %v", ErrFetchUnavailable, err)
 		}
 		line, err := bufio.NewReader(&limitedReader{r: conn, left: 4096}).ReadBytes('\n')
 		if err != nil {
@@ -456,8 +471,8 @@ func FetchClient(socket string, wait time.Duration) func(context.Context, Repo, 
 		if err := json.Unmarshal(line, &answer); err != nil {
 			return errors.New("the fetch service sent a bad answer")
 		}
-		if answer.Error == busyAnswer {
-			return fmt.Errorf("%w: busy", ErrFetchUnavailable)
+		if answer.Error == busyAnswer || answer.Unavailable {
+			return fmt.Errorf("%w: %s", ErrFetchUnavailable, answer.Error)
 		}
 		if answer.Error != "" {
 			return errors.New(answer.Error)
