@@ -22,11 +22,12 @@ Thanks for your interest. A few expectations up front, so nobody is surprised:
   the supported artifact. Pin a tag or an image digest, and re-pin deliberately when you want a
   change.
 - **Security problems** must never be a public issue. See [Security problems](#security-problems).
-- **Everything you post here is public.** Read [Before you publish](#before-you-publish) and
-  run its checklist on every issue, pull request, comment and release note before you post it.
+- **Everything you post or push here is public.** Read [Before you publish](#before-you-publish)
+  and run its checklist on every issue, pull request, comment, review, release note and push.
 
 Coding agents, and agent loops working on this repository, also follow [AGENTS.md](AGENTS.md).
-It holds the rules that bind them; this page does not repeat them.
+It holds the rules that bind them; this page does not repeat them, except
+[Before you publish](#before-you-publish), which applies to everyone.
 
 ## Build and test
 
@@ -40,7 +41,8 @@ uv run --frozen --python 3.12 python -m unittest discover -s tests
 
 The first run builds the environment. Tests that need tools shipped only in the container
 image (the Go bridge, git-sync, the scanners, haproxy) are skipped locally, so a local pass
-reports some skips. Install ShellCheck to run the integration fixtures. Tests stub every
+reports some skips. A few tests also need ShellCheck (installed in the image) and skip
+without it. Tests stub every
 provider CLI and never post to a forge; a test that starts a real model CLI or reaches the
 network does not belong in the suite.
 
@@ -65,16 +67,18 @@ Do not weaken, skip or delete tests to get a pass.
 
 - **Before you open a pull request,** run this repository's own review on your branch, as
   [AGENTS.md](AGENTS.md#review-your-branch-before-you-submit-it) describes, and fix what it
-  finds. The procedure is written for agents and works the same for a person.
-- **Reviews on a pull request** are started by a comment that is exactly `/review`, or
-  `/review-mid` or `/review-max` for a deeper review ([README](README.md#request-a-review-in-a-pr-or-mr)).
-  Only the accounts the deployment lists as requesters can start one; a command from anyone
-  else is ignored. Do not post these commands yourself unless a maintainer asks you to: each
+  finds. The procedure is written for agents: its independent-review step needs an agent
+  harness, so a person without one says in the pull request that it was not run.
+- **Reviews on a pull request** are started by a comment that is exactly `/review` (the
+  project's default depth), or `/review-regular`, `/review-mid` or `/review-max` to choose a
+  depth ([README](README.md#request-a-review-in-a-pr-or-mr)). Only accounts the deployment
+  authorises can start one (listed requesters, or repository write access where that policy is
+  configured); a command from anyone else is ignored. Do not post these commands yourself unless a maintainer asks you to: each
   one starts a model run.
 - **The trust gate** decides what automation acts on at all; see the next section.
 - **When findings keep coming back,** and for when a pull request counts as ready to merge,
   follow the matching sections of [AGENTS.md](AGENTS.md). A finding you checked and judged not
-  real counts as answered once the reason is in the pull request.
+  real counts as answered once the reason is in the pull request description.
 - **The pull request description** says what changed and why, then how it was validated, then
   what was not exercised (no live forge, no model call, no container build, and so on).
 
@@ -108,18 +112,21 @@ public posts, so the checklist below applies to them too.
 
 ## Before you publish
 
-This repository is public. Once something is posted to an issue, a pull request, a comment, a
-commit or a release note, it is hard to take back: notifications, mirrors and clones keep it
-after an edit or a deletion. Before you post, re-read the full text you are about to publish,
-not just the part you changed, and remove:
+This repository is public. Once something is published here, in an issue, a pull request's
+title or body, a comment, a review, a release note, or a push (its branch name and each
+commit's author, committer and message), it is hard to take back: notifications, mirrors and
+clones keep it after an edit or a deletion. Before you post or push, re-read the full text you
+are about to publish, not just the part you changed, and remove:
 
 - **Personal data:** names of private individuals, email addresses, account details beyond a
-  public GitHub handle, and anything taken from a private conversation (a chat, an email, a
-  call, a private issue).
+  public GitHub handle, local file paths, user names and machine names, and anything taken from
+  a private conversation (a chat, an email, a call, a private issue). Commit under your GitHub
+  no-reply address.
 - **Internal configuration:** self-hosted runner names and labels; cluster, namespace and pod
   names; internal hostnames and URLs; the values of repository or organisation variables;
   secret names other than those this repository already documents; token scopes; details of
-  internal teams or vendors; names of private repositories; and links to internal tickets.
+  internal teams or vendors; names of private repositories; links to internal tickets; who is
+  on the trusted-submitter list; and which accounts automation runs under.
 - **Credentials,** or anything that looks like one: API keys, tokens, passwords, private keys,
   session cookies, and connection strings.
 - **Raw logs, transcripts and screenshots,** which usually carry one of the above without
@@ -127,23 +134,29 @@ not just the part you changed, and remove:
 
 The checklist, run on the final text just before you post:
 
-1. Did I read the whole text, including quoted output, links and code blocks?
-2. Does it name a private person, an email address, or anything said in private?
-3. Does it name a runner, cluster, namespace, pod, internal host or URL, variable value,
-   secret, token scope, internal team or vendor, private repository or internal ticket?
+1. Did I read the whole text, including quoted output, links, code blocks, the title, the
+   branch name and every commit message?
+2. Does it name a private person, an email address, a local path or machine, or anything said
+   in private?
+3. Does it name a runner, cluster, namespace, pod, internal host or URL, variable value, an
+   undocumented secret name or any secret value, a token scope, an internal team or vendor, a
+   private repository, an internal ticket, or who is trusted or runs automation?
 4. Does anything look like a credential, even a revoked or test one?
 5. Is there a pasted log, transcript or screenshot that should be a few quoted lines instead?
 
-When in doubt, leave it out, and link to where an authorised reader can find it, such as a
-private issue or the operator's own documentation, without quoting its content.
+A "yes" or "not sure" to any question means fix it before you post. When in doubt, leave it
+out, and say where an authorised reader can find it in words that name nothing on this list,
+such as "the operator's runbook" or "sent to a maintainer privately"; never an internal URL, a
+private repository name or a ticket link.
 
 This applies equally to a person and to an AI agent acting for one. An agent's output is not
 exempt, and its own confidence that the text is clean is not a check. Agents and agent loops
 follow the binding version of this rule in [AGENTS.md](AGENTS.md#before-you-publish).
 
 If something on this list does get published, editing or deleting it does not undo it, and a
-follow-up commit on the same branch does not remove it from history. Tell a maintainer
-privately (see below) so the exposure can be handled, and rotate any credential at once.
+follow-up commit on the same branch does not remove it from history. Do not edit, delete or
+post about it yourself: tell a maintainer privately (see below) what was published and where,
+and leave the clean-up to them. If the credential is yours, revoke it at once as well.
 
 ## Security problems
 
