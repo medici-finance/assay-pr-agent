@@ -7,3 +7,6 @@ dist/
 trusted/
 
 /.benchmark-runs/
+
+# Build output of `go build` in code-intel/
+/code-intel/code-intel
