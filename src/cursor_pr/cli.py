@@ -1415,27 +1415,33 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                     issue.pop("refused", None)
                 raise ReviewError("The findings left out of the summary could not be recorded "
                                   f"({type(error).__name__})") from error
-        created = []
+        created, before = [], superseded_now(text)
         try:
             recorded = post_comment(project, int(number), head, text, state, created=created, **options)
         except BaseException:
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
                 issue.pop("refused", None)
             raise
-        confirm(text, created)
+        confirm(text, created, before)
         return recorded, text, options, mine
 
     def record_paths():
         """This summary's own left-out record and the one by its findings."""
         return summary_paths()[0], left_out_record(project, int(number), head, state, capped)
 
-    def confirm(text, created):
+    def superseded_now(text):
+        """For each left-out record, the entries of this summary's other bodies, listed before posting `text`."""
+        if project is None or state is None:
+            return ()
+        return tuple(other_bodies(path, summary_paths()[1][0], body_digest(text)) for path in record_paths())
+
+    def confirm(text, created, before):
         """Record that the forge has taken `text` as this summary, in each left-out record that exists, when the
         post created the comment. A body the forge only checked against one posted earlier is not the one it
         shows: confirming it would stop counting the entry of the body that was posted."""
         if created == [True] and project is not None and state is not None:
-            for path in record_paths():
-                confirm_posted(path, summary_paths()[1][0], body_digest(text))
+            for path, superseded in zip(record_paths(), before):
+                confirm_posted(path, summary_paths()[1][0], body_digest(text), superseded)
 
     def summary_paths():
         """This summary's own left-out record, beside its receipt, and its receipt's markers (fitted, legacy)."""
@@ -1463,9 +1469,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             recorded, text, options, mine = post_without(None, known, screened=False)
         else:
             text, options, mine = attempted["text"], attempted["options"], attempted["mine"]
-            created = []
+            created, before = [], superseded_now(text)
             recorded = post_comment(project, int(number), head, text, state, created=created, **options)
-            confirm(text, created)  # An entry of a body without some findings that never posted counts no more.
+            confirm(text, created, before)  # An entry of a body without some findings that never posted counts no more.
     except ForgeCommentError as err:
         # Refused, even without the findings an earlier run left out (the helper's rules can change): every row
         # is asked about again, as with no record. The summary posted earlier is kept by its keys either way.
@@ -1799,23 +1805,35 @@ def add_left_out(path, left_out, summary, body):
     item = {"ids": sorted({finding_id(issue) for issue in left_out}), "summary": summary, "body": body}
     name = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:32] + ".json"
     if (path / name).is_file():
-        return  # Written whole before (a rename puts it there), as an earlier attempt at this body did.
-    path.mkdir(mode=0o700, exist_ok=True)
-    durable_private_file(path / name, json.dumps(item, sort_keys=True))
+        # Written whole before (a rename puts it there), as an earlier attempt at this body did. That attempt
+        # can have stopped before the entry's name was synced into the record.
+        sync_directory(path)
+    else:
+        path.mkdir(mode=0o700, exist_ok=True)
+        durable_private_file(path / name, json.dumps(item, sort_keys=True))
     # The record itself survives a crash too, even when an earlier attempt or another writer made it and
     # could not sync it, or has not yet.
     sync_directory(path.parent)
 
 
-def confirm_posted(path, summary, body):
+def other_bodies(path, summary, body):
+    """The names of the entries in the record at `path` of the summary `summary` for a body other than `body`."""
+    if path is None:
+        return []
+    return sorted(name for name, entry in record_files(path, ".json") if isinstance(entry, dict)
+                  and entry.get("summary") == summary and entry.get("body") != body)
+
+
+def confirm_posted(path, summary, body, superseded=None):
     """Record in the record at `path`, when there is one, that the forge has taken the body `body` of the summary
-    `summary`, naming the entries of its other bodies already there. A confirmation that cannot be written only
-    leaves those entries counting."""
+    `summary`, naming the entries of its other bodies in `superseded`: those listed before the post, so an entry
+    another run writes during it keeps counting (all there now when not given). A confirmation that cannot be
+    written only leaves those entries counting."""
     if path is None or not path.is_dir():
         return
-    superseded = sorted(name for name, entry in record_files(path, ".json") if isinstance(entry, dict)
-                        and entry.get("summary") == summary and entry.get("body") != body)
-    item = {"summary": summary, "body": body, "superseded": superseded}
+    if superseded is None:
+        superseded = other_bodies(path, summary, body)
+    item = {"summary": summary, "body": body, "superseded": sorted(superseded)}
     name = hashlib.sha256(json.dumps(item, sort_keys=True).encode()).hexdigest()[:32] + ".posted"
     try:
         private_file(path / name, json.dumps(item, sort_keys=True))

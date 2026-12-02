@@ -608,6 +608,37 @@ class FallbackTests(unittest.TestCase):
                 cli.add_left_out(path, [capped[0]], "key", "reduced")
             self.assertIn(Path(tmp), opened)
 
+    def test_an_entry_written_before_still_syncs_its_record(self):
+        # An earlier attempt at this body wrote the entry, then stopped before the record was synced. The retry
+        # finds the entry and goes on to post: the record has to be durable first.
+        capped = report(finding(1))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, [capped[0]], "key", "reduced")
+            opened, real = [], os.open
+
+            def recording(target, *args, **kwargs):
+                opened.append(Path(target))
+                return real(target, *args, **kwargs)
+
+            with patch.object(cli.os, "open", side_effect=recording):
+                cli.add_left_out(path, [capped[0]], "key", "reduced")
+            self.assertIn(Path(tmp), opened)
+            self.assertIn(path, opened)
+
+    def test_an_entry_written_by_another_run_during_the_post_still_counts(self):
+        # While this run posts the summary, another run at the same head, under stricter rules, leaves out one
+        # more finding of a body the forge only checks against this one. This run's confirmation names only the
+        # entries already there before its post, so the other run's entry keeps counting.
+        capped = report(finding(1), finding(2), finding(3))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, [capped[0]], "key", "failed")
+            before = cli.other_bodies(path, "key", "posted")
+            cli.add_left_out(path, [capped[1]], "key", "stricter")  # The other run, during this run's post.
+            cli.confirm_posted(path, "key", "posted", before)
+            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
+
     def test_two_writers_of_one_record_at_once_both_keep_what_they_left_out(self):
         # Two summaries of the same findings record at the same moment: the second writes while the first is
         # writing. Neither takes the other's findings out of the record a skipping replay reads.
