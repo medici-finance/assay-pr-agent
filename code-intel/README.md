@@ -25,7 +25,7 @@ are named as `repos.json` lists them; a caller never passes a path. `sha` is a f
 
 | Request | Verb checked | Answer |
 |---|---|---|
-| `POST /v1/index {"repo","sha"}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait. |
+| `POST /v1/index {"repo","sha"[,"warm"]}` | `create` | 202 and `queued`, or the current status if it is queued, running or ready. A failed head is queued again. 429 when 64 requests wait. With `"warm": true` (asked ahead of a review, see Warming indexes) the request waits behind every review-time request, is refused (429) once warm requests hold half the queue or half a repository's share, and never queues a failed head again. A review-time request for a head waiting warm moves it ahead, in its place. |
 | `GET /v1/index/{repo}/{sha}` | `get` | `{"state": "not_indexed" \| "queued" \| "running" \| "ready" \| "failed", "indexers": [...]}` with each indexer's time, size, documents and peak memory. |
 | `POST /v1/definition {"repo","sha","path","line","column"}` or `{..., "symbol"}` | `get` | The symbol at the position and where it is defined. `external: true` only when the index declares the symbol external (scip-python does; the other pinned indexers declare none, so their dependency symbols answer `ok` with no results). A symbol the head has no trace of, asked for by name, is `not_found`. |
 | `POST /v1/references` (same body, optional `limit`) | `get` | Every other occurrence, each with the definition enclosing it (the caller). |
@@ -142,7 +142,7 @@ split a name into extra javac arguments in the `@argfile`).
 - **Wildcard RBAC.** A subject with `*` rights in the namespace or cluster (cluster-admin, some
   GitOps controllers) also passes the SubjectAccessReview. Add `resourceNames` to the Role to
   limit even the reviewer to some repositories.
-- **No eviction.** Old heads are never deleted from the index volume.
+- **No eviction.** Old heads are never deleted from the index volume. Warming adds a head each time a default branch moves.
 - **One pod.** A runaway indexer that fills the 8Gi scratch volume gets the whole pod evicted,
   the api container with it. A head is indexed at most three times; a commit that keeps
   killing the worker then stays failed. Each configured repository may hold its share of the
@@ -179,17 +179,31 @@ language, indexed with no network in the hardened runtime, must resolve a call s
 language, and a Cargo build script and `.cargo/config.toml` rustc wrapper that would leave a
 marker must not run.
 
-## Warming indexes (not implemented)
+## Warming indexes
 
-The spike implements the endpoint and the manual trigger below. Two triggers would keep heads
-indexed before `/review`:
+Two triggers keep default-branch heads indexed before `/review`. Both send `"warm": true`, so
+warming waits behind review-time requests, takes at most half the queue (and half of each
+repository's share), and never spends a failed head's attempts: it can never take the room a
+review needs, and the worker's limits, the loaded-heads bound and the retry gates are those of any
+other request. Both are off unless configured, and both fail closed: a refused, failed or
+unreachable request is logged and dropped, never retried on the spot.
 
-- **Nightly, for default branches**: a step in the repository-index CronJob
-  (`k8s/repository-index.yaml`), or a sibling CronJob running as the `pr-agent`
-  ServiceAccount, that posts `POST /v1/index` for each managed project's synced head.
-- **On push**: the sync service, after it fetches a pull request head, posts the same request
-  asynchronously, so the head is usually indexed by the time `/review` runs. The reviewer then
-  queries with a short deadline and treats `not_indexed` and `timeout` as "no evidence".
+- **On push**: the sync container (with `k8s/code-intel/reviewer-client.yaml` applied) asks for
+  each managed project's head after it syncs it, once per head, from a thread of its own with a
+  5-second budget per request, so a slow or absent service never holds the sync loop. At most 16
+  heads wait to be asked for; more are dropped and asked for again on the next sync.
+- **Nightly**: the `code-intel-warm` CronJob (`k8s/code-intel/warm.yaml`, after the
+  repository-index CronJob) runs `cursor-review-code-intel-warm`, which asks once for each managed
+  project's synced head. It catches what the sync missed: a full warm queue, a restart, a new
+  indexer image (whose toolset has no index for the head yet).
+
+Both read `REVIEW_CODE_INTEL_URL` (the service's base URL) and `REVIEW_CODE_INTEL_TOKEN` (the path
+of a projected token for the service's audience). A repository is named as `repos.json` lists it,
+host and path (`github.com/o/r`), so list each managed project under that name.
+
+Pull request heads are not warmed: the sync service fetches only default branches into the shared
+checkout, and the worker indexes only commits it finds there. The reviewer is meant to query with
+a short deadline and treat `not_indexed` and `timeout` as "no evidence".
 
 Manual trigger, from a workstation with access to the namespace:
 

@@ -1,4 +1,4 @@
-# Ingress: only the reviewer's pods, on the API port. NetworkPolicy cannot filter traffic from
+# Ingress: only the reviewer's pods and the nightly warming run, on the API port. NetworkPolicy cannot filter traffic from
 # the node itself (kubelet probes), which keeps the probes working.
 #
 # Egress: none, except the Kubernetes API server, which the api container needs for
@@ -27,6 +27,10 @@ spec:
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: pr-agent
+        # The nightly warming run (warm.yaml).
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: code-intel-warm
       ports:
         - protocol: TCP
           port: 8080
@@ -54,6 +58,40 @@ spec:
   policyTypes:
     - Egress
   egress:
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: code-intel
+      ports:
+        - protocol: TCP
+          port: 8080
+---
+# The nightly warming run (warm.yaml) may reach cluster DNS, to find the code-intel Service, and
+# code-intel on its port. Nothing else: no forge, no internet.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: code-intel-warm
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: code-intel-warm
+  policyTypes:
+    - Ingress
+    - Egress
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
     - to:
         - podSelector:
             matchLabels:

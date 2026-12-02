@@ -233,12 +233,17 @@ kubectl -n pr-agent rollout status deploy/code-intel
   `code-intel.assay.medici-finance.dev` group, named after the repository. The
   `code-intel-client` Role grants that to the `pr-agent` ServiceAccount only.
   `reviewer-client.yaml`, not applied by the Kustomization, is the patch that runs the
-  reviewer pod as `pr-agent` and mounts such a token into the `reviewer` container.
-- **Network.** Ingress only from the `pr-agent` pods on 8080. Egress only to the API server,
+  reviewer pod as `pr-agent` and mounts such a token into the `reviewer` and `sync` containers;
+  the `sync` container then asks for each head it syncs to be indexed ahead of review.
+- **Warming.** The `code-intel-warm` CronJob (`warm.yaml`) asks nightly, as `pr-agent`, for
+  each managed project's synced head to be indexed ahead of review. Warm requests wait behind
+  review-time ones and hold at most half the queue ([details](../code-intel/README.md#warming-indexes)).
+- **Network.** Ingress only from the `pr-agent` pods and the `code-intel-warm` run, on 8080. Egress only to the API server,
   for the reviews; the address is cluster-specific and the file ships a documentation address
   (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a
   `CiliumNetworkPolicy` with `toEntities: [kube-apiserver]` says the same without an address.
-  `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`.
+  `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`, and
+  `code-intel-warm` lets the nightly run reach cluster DNS and code-intel only.
 - **Volumes.** The `worker` container mounts `pr-agent-repos` read-only (so the pod is
   scheduled on the reviewer's node: the volume is ReadWriteOnce) and writes indexes to its own
   `code-intel-indexes` volume. `code-intel-repos` lists the repositories callers may name.

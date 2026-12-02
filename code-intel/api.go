@@ -169,6 +169,9 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		Repo string `json:"repo"`
 		SHA  string `json:"sha"`
+		// Warm: asked ahead of a review (on push, nightly). It waits behind review-time requests,
+		// holds at most half the queue, and never retries a failed head.
+		Warm bool `json:"warm"`
 	}
 	if !decode(w, r, &body) || !a.known(w, body.Repo, body.SHA) || !a.authorize(w, r, "create", body.Repo) {
 		return
@@ -182,16 +185,30 @@ func (a *API) postIndex(w http.ResponseWriter, r *http.Request) {
 	case st.State == StateRunning || st.State == StateQueued,
 		// A failed head is retried, but not more often than failedRetry, and not after
 		// maxAttempts: a commit that kills the worker would otherwise stall the queue for good.
-		st.State == StateFailed && (time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
+		st.State == StateFailed && (body.Warm || time.Since(st.Updated) < failedRetry || st.Attempts >= maxAttempts),
 		// A ready head stays as it is, failed units and all: re-indexing it would take down
 		// the answers that work, and most unit failures repeat.
 		st.State == StateReady:
+		if st.State == StateQueued && !body.Warm {
+			// A review now waits for a head warming queued: it leaves the warm tier, in its place.
+			a.queue.Lock()
+			err = a.store.Enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
+			a.queue.Unlock()
+			if err != nil && !errors.Is(err, errQueueFull) && !errors.Is(err, errRepoQueueFull) {
+				errorJSON(w, http.StatusInternalServerError, "could not queue")
+				return
+			}
+		}
 		writeJSON(w, http.StatusOK, st)
 		return
 	}
 	// not indexed, or failed long enough ago: (re)queue.
+	enqueue := a.store.Enqueue
+	if body.Warm {
+		enqueue = a.store.EnqueueWarm
+	}
 	a.queue.Lock()
-	err = a.store.Enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
+	err = enqueue(body.Repo, body.SHA, a.cfg.MaxQueue, len(a.repos), time.Now())
 	a.queue.Unlock()
 	if err != nil {
 		if errors.Is(err, errQueueFull) || errors.Is(err, errRepoQueueFull) {

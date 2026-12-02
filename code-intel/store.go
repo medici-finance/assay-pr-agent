@@ -169,6 +169,9 @@ type Request struct {
 	Repo      string    `json:"repo"`
 	SHA       string    `json:"sha"`
 	Requested time.Time `json:"requested"`
+	// Warm marks a request made ahead of a review (on push, nightly) rather than by one: it waits
+	// behind every review-time request and holds at most half the queue.
+	Warm bool `json:"warm,omitempty"`
 }
 
 type Store struct {
@@ -255,35 +258,71 @@ var (
 	errRepoQueueFull = errors.New("this repository's share of the index queue is full")
 )
 
-// Enqueue adds a request unless one is already waiting. It refuses beyond limit waiting
-// requests, or beyond limit/repos for one repository.
+// Enqueue adds a review-time request unless one is already waiting. It refuses beyond limit
+// waiting requests, or beyond limit/repos for one repository. A warm entry already waiting for
+// the head is made a review-time one, keeping its place.
 func (s *Store) Enqueue(repo, sha string, limit, repos int, now time.Time) error {
 	path := s.queuePath(repo, sha)
-	if _, err := os.Stat(path); err == nil {
+	if b, err := os.ReadFile(path); err == nil {
+		var r Request
+		if json.Unmarshal(b, &r) == nil && r.Warm {
+			r.Warm = false
+			b, _ = json.Marshal(r)
+			return writeAtomic(path, b)
+		}
 		return nil
 	}
+	return s.enqueue(repo, sha, limit, repos, now, false)
+}
+
+// EnqueueWarm adds a warm request unless one is already waiting. Warm requests may hold half
+// the queue (limit/2) and half of each repository's share, so warming never takes the room a
+// review-time request needs.
+func (s *Store) EnqueueWarm(repo, sha string, limit, repos int, now time.Time) error {
+	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
+		return nil
+	}
+	return s.enqueue(repo, sha, limit, repos, now, true)
+}
+
+func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm bool) error {
+	path := s.queuePath(repo, sha)
 	entries, err := os.ReadDir(filepath.Dir(path))
 	if err != nil && !errors.Is(err, fs.ErrNotExist) {
 		return err
 	}
-	waiting, mine := 0, 0
+	waiting, mine, warmWaiting, warmMine := 0, 0, 0, 0
 	for _, e := range entries {
-		if filepath.Ext(e.Name()) == ".json" {
-			waiting++
-			if strings.HasPrefix(e.Name(), repoID(repo)+"-") {
-				mine++
+		if filepath.Ext(e.Name()) != ".json" {
+			continue
+		}
+		ours := strings.HasPrefix(e.Name(), repoID(repo)+"-")
+		waiting++
+		if ours {
+			mine++
+		}
+		if warm {
+			// The warm tier is also counted on its own: half the queue, and half a share, at most.
+			b, err := os.ReadFile(filepath.Join(filepath.Dir(path), e.Name()))
+			var r Request
+			if err == nil && json.Unmarshal(b, &r) == nil && r.Warm {
+				warmWaiting++
+				if ours {
+					warmMine++
+				}
 			}
 		}
 	}
-	if waiting >= limit {
+	share := max(1, limit/max(1, repos))
+	if waiting >= limit || warm && warmWaiting >= limit/2 {
 		return errQueueFull
 	}
 	// Each configured repository may hold its share of the queue, so a caller allowed one
 	// repository cannot fill it for the others; with one repository the share is all of it.
-	if mine >= max(1, limit/max(1, repos)) {
+	if mine >= share || warm && warmMine >= share/2 {
 		return errRepoQueueFull
 	}
-	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC()})
+	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC(), Warm: warm})
 	return writeAtomic(path, b)
 }
 
@@ -327,10 +366,15 @@ func (s *Store) next(rescanned bool) (Request, string, bool) {
 			os.Remove(p) // not one this service wrote
 			continue
 		}
-		// Oldest first, but not the repository served last while another has a request
-		// waiting: one repository's long runs cannot hold the worker for all the others.
+		// Review-time requests before warm ones. Then oldest first, but not the repository served
+		// last while another has a request waiting: one repository's long runs cannot hold the
+		// worker for all the others.
 		other := r.Repo != s.lastRepo
-		if bestPath == "" || other && !bestOther || other == bestOther && r.Requested.Before(best.Requested) {
+		switch {
+		case bestPath == "", best.Warm && !r.Warm:
+			best, bestPath, bestOther = r, p, other
+		case r.Warm && !best.Warm:
+		case other && !bestOther || other == bestOther && r.Requested.Before(best.Requested):
 			best, bestPath, bestOther = r, p, other
 		}
 	}

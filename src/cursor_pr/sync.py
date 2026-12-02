@@ -8,7 +8,7 @@ import sys
 import tempfile
 import time
 
-from . import failures
+from . import code_intel_warm, failures
 from .manager import ConfigurationWatch
 from .gitlab_tls import local_url
 from .config import MAX_INTERVAL_SECONDS, load_config
@@ -134,12 +134,16 @@ def main():
     except ValueError as err:
         print(f"Sync configuration: {err}", file=sys.stderr)
         return 2
+    # Off unless configured: each synced head is then handed to code-intel to index ahead of review.
+    warmer = code_intel_warm.warmer()
     with forge_credentials(projects):
         while not watch.changed():
             for project in projects.values():
                 try:
                     sync_project(project, state)
                     SYNC.recovered(project.key)
+                    if warmer is not None and project.managed:
+                        warmer.submit(project, code_intel_warm.head(project.checkout))
                 except (OSError, subprocess.SubprocessError, ReviewError) as err:
                     # The detail names the cause: a ReviewError carries the forge helper's reason. An outage
                     # fails every cycle, so it is said once, and again when its cause changes or it lasts.
