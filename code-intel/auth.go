@@ -120,9 +120,8 @@ type KubeAuthorizer struct {
 	MaxCached int
 	now       func() time.Time
 
-	mu      sync.Mutex
-	cache   map[[32]byte]cached // allows
-	refused map[[32]byte]cached
+	mu    sync.Mutex
+	cache map[[32]byte]cached // one entry per key: the latest decision written for it
 }
 
 func (a *KubeAuthorizer) clock() time.Time {
@@ -138,17 +137,15 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	key := sha256.Sum256([]byte(verb + "\x00" + repo + "\x00" + token))
 	a.mu.Lock()
-	now := a.clock()
-	// Each map is checked for a live entry in turn: an expired allow must not hide a newer
-	// refusal (or the reverse). Expired entries go.
-	for _, m := range []map[[32]byte]cached{a.cache, a.refused} {
-		if c, ok := m[key]; ok {
-			if now.Before(c.expires) {
-				a.mu.Unlock()
-				return c.decision, c.reason
-			}
-			delete(m, key)
+	// One entry per key, so an expired decision has nothing behind it to fall through to: past
+	// its expiry the answer comes from a fresh review. Two misses for one key that overlap
+	// write in either order, so the earlier decision can stand for one TTL (#250).
+	if c, ok := a.cache[key]; ok {
+		if a.clock().Before(c.expires) {
+			a.mu.Unlock()
+			return c.decision, c.reason
 		}
+		delete(a.cache, key)
 	}
 	a.mu.Unlock()
 	d, reason, cacheable := a.review(ctx, token, verb, repo)
@@ -158,15 +155,22 @@ func (a *KubeAuthorizer) Authorize(ctx context.Context, token, verb, repo string
 	}
 	if d != Unavailable && cacheable && ttl > 0 {
 		a.mu.Lock()
-		// Refusals live in their own map, so a stream of bad tokens cannot flush the allows.
-		m := &a.cache
-		if d != Allowed {
-			m = &a.refused
+		if a.cache == nil {
+			a.cache = map[[32]byte]cached{}
 		}
-		if *m == nil || len(*m) >= a.MaxCached {
-			*m = map[[32]byte]cached{} // simple bound: start over when full
+		if _, ok := a.cache[key]; !ok && len(a.cache) >= a.MaxCached {
+			// Full: refusals go first, so a stream of bad tokens cannot flush the allows; if
+			// that frees nothing, start over.
+			for k, c := range a.cache {
+				if c.decision != Allowed {
+					delete(a.cache, k)
+				}
+			}
+			if len(a.cache) >= a.MaxCached {
+				a.cache = map[[32]byte]cached{}
+			}
 		}
-		(*m)[key] = cached{d, reason, a.clock().Add(ttl)}
+		a.cache[key] = cached{d, reason, a.clock().Add(ttl)}
 		a.mu.Unlock()
 	}
 	return d, reason

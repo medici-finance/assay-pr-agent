@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -26,10 +27,14 @@ type stubKube struct {
 	calls         []string
 	lastSAR       subjectAccessReview
 	lastTR        tokenReview
+	during        func(path string) // runs at the start of each review, standing in for a concurrent request
 }
 
 func (s *stubKube) Post(_ context.Context, path string, in, out any) error {
 	s.calls = append(s.calls, path)
+	if s.during != nil {
+		s.during(path)
+	}
 	switch v := in.(type) {
 	case *tokenReview:
 		s.lastTR = *v
@@ -218,5 +223,47 @@ func TestAnExpiredAllowDoesNotShadowANewerRefusal(t *testing.T) {
 	// Within the refusal's 5 s, the refusal is reused: the expired allow must not hide it.
 	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden || len(k.calls) != calls {
 		t.Fatalf("%v; reviewed again (%d calls, was %d)", d, len(k.calls), calls)
+	}
+}
+
+func TestAnExpiredAllowDoesNotFallThroughToAnOlderRefusal(t *testing.T) {
+	// Allows kept for less time than refusals, and two misses around a grant: the request
+	// refused before the grant writes first, the one allowed after it writes last. Once that
+	// allow expires, the answer comes from a fresh review, not from the older refusal.
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	a.Allow, a.Deny = 5*time.Second, 30*time.Second
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	k.during = func(path string) {
+		if strings.Contains(path, "subjectaccessreviews") {
+			k.during, k.allowed = nil, false
+			if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+				t.Errorf("the concurrent request was %v", d)
+			}
+			k.allowed = true
+		}
+	}
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatal(d)
+	}
+	now = now.Add(6 * time.Second)
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Allowed {
+		t.Fatalf("answered %v from the older refusal", d)
+	}
+}
+
+func TestRefusedTokensDoNotFlushTheAllows(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k) // MaxCached 8
+	a.Authorize(context.Background(), "good", "get", "r")
+	k.allowed = false
+	for i := 0; i < 20; i++ {
+		a.Authorize(context.Background(), "bad"+strconv.Itoa(i), "get", "r")
+	}
+	k.allowed = true
+	calls := len(k.calls)
+	if d, _ := a.Authorize(context.Background(), "good", "get", "r"); d != Allowed || len(k.calls) != calls {
+		t.Fatalf("%v; the allow was flushed (%d calls, was %d)", d, len(k.calls), calls)
 	}
 }
