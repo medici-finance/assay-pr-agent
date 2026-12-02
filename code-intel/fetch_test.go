@@ -5,7 +5,6 @@ import (
 	"encoding/base64"
 	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/cgi"
 	"net/http/httptest"
@@ -70,7 +69,7 @@ func TestFetchClonesTheCommitByIDAndSnapshotsFromIt(t *testing.T) {
 			t.Fatalf("%s: %v", sha, err)
 		}
 	}
-	clone := ClonePath(f.root, repo)
+	clone := ClonePath(f.root, repo, false)
 	if partialClone(context.Background(), clone, t.TempDir()) {
 		t.Fatal("the clone is partial: the snapshot would refuse it")
 	}
@@ -92,7 +91,7 @@ func TestFetchClonesTheCommitByIDAndSnapshotsFromIt(t *testing.T) {
 	// In a clone that holds main only, a stale shallow.lock does not block fetching the pull
 	// request head.
 	f2, _ := testFetcher(t, repo)
-	clone2 := ClonePath(f2.root, repo)
+	clone2 := ClonePath(f2.root, repo, false)
 	if err := f2.Ensure(context.Background(), repo, mainSHA); err != nil {
 		t.Fatal(err)
 	}
@@ -236,7 +235,7 @@ func TestFetchCredentialGoesInAHeaderOnly(t *testing.T) {
 			t.Fatalf("the token is in an argument: %q", a)
 		}
 	}
-	b, _ := os.ReadFile(filepath.Join(ClonePath(f.root, private), "config"))
+	b, _ := os.ReadFile(filepath.Join(ClonePath(f.root, private, false), "config"))
 	if strings.Contains(string(b), token) || strings.Contains(string(b), base64.StdEncoding.EncodeToString([]byte("oauth2:"+token))) {
 		t.Fatal("the token is in the clone's configuration")
 	}
@@ -294,7 +293,7 @@ func TestClonePathStaysUnderRoot(t *testing.T) {
 	root := "/clones"
 	seen := map[string]bool{}
 	for _, name := range []string{"github.com/o/r", "../../etc", "/abs", "a/../../b", "github.com/o/R"} {
-		p := ClonePath(root, Repo{Name: name, Remote: "https://h/o/r"})
+		p := ClonePath(root, Repo{Name: name, Remote: "https://h/o/r"}, false)
 		if filepath.Dir(p) != root || seen[p] {
 			t.Fatalf("%q -> %q", name, p)
 		}
@@ -361,120 +360,5 @@ func TestLoadReposRemotes(t *testing.T) {
 		if _, err := LoadRepos(p); err == nil {
 			t.Errorf("%s accepted", bad)
 		}
-	}
-}
-
-func TestFetchSocket(t *testing.T) {
-	bare, _, prSHA := remoteRepo(t)
-	repo := Repo{Name: repoName, Remote: "file://" + bare}
-	repos := Repos{repoName: repo, "local": {Name: "local", Checkout: "/x"}}
-	f, _ := testFetcher(t, repo)
-	// A short path: a Unix socket's path is limited to about 100 bytes.
-	dir, err := os.MkdirTemp("/tmp", "ci-")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer os.RemoveAll(dir)
-	socket := filepath.Join(dir, "f.sock")
-	ctx, cancel := context.WithCancel(context.Background())
-	done := make(chan error, 1)
-	go func() { done <- serveFetch(ctx, socket, f, repos) }()
-	for i := 0; i < 100; i++ {
-		if _, err := os.Stat(socket); err == nil {
-			break
-		}
-		time.Sleep(20 * time.Millisecond)
-	}
-	client := FetchClient(socket, 30*time.Second)
-	if err := client(context.Background(), repo, prSHA); err != nil {
-		t.Fatal(err)
-	}
-	// Refusals that are no fault of the commit come back as ErrFetchUnavailable.
-	for _, r := range []Repo{repos["local"], {Name: repoName, Remote: "file:///elsewhere.git"}} {
-		if err := client(context.Background(), r, prSHA); !errors.Is(err, ErrFetchUnavailable) {
-			t.Errorf("%v: %v", r, err)
-		}
-	}
-	f.minFree = 1 << 62
-	if err := client(context.Background(), repo, strings.Repeat("6", 40)); !errors.Is(err, ErrFetchUnavailable) {
-		t.Errorf("a full volume: %v", err)
-	}
-	f.minFree = 0
-	moved := Repo{Name: repoName, Remote: "file:///elsewhere.git"}
-	for _, c := range []struct {
-		repo Repo
-		sha  string
-	}{{repos["local"], prSHA}, {Repo{Name: "nope", Remote: repo.Remote}, prSHA}, {repo, "main"}, {moved, prSHA}} {
-		if err := client(context.Background(), c.repo, c.sha); err == nil {
-			t.Errorf("%v accepted", c)
-		}
-	}
-	// A client gives up at its own deadline even when the server is slow to answer.
-	l, err := net.Listen("unix", filepath.Join(dir, "slow.sock"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer l.Close()
-	go func() {
-		if c, err := l.Accept(); err == nil {
-			time.Sleep(5 * time.Second)
-			c.Close()
-		}
-	}()
-	// A socket not there yet (fetch starting) is waited for, up to the client's deadline.
-	fetchDialWait = 3 * time.Second
-	defer func() { fetchDialWait = time.Minute }()
-	late := filepath.Join(dir, "late.sock")
-	g, _ := testFetcher(t, repo)
-	lateDone := make(chan error, 1)
-	go func() {
-		time.Sleep(1500 * time.Millisecond)
-		lateDone <- serveFetch(ctx, late, g, repos)
-	}()
-	defer func() { cancel(); <-lateDone }()
-	if err := FetchClient(late, 20*time.Second)(context.Background(), repo, prSHA); err != nil {
-		t.Fatalf("a fetch service that came up late: %v", err)
-	}
-	start := time.Now()
-	if err := FetchClient(filepath.Join(dir, "slow.sock"), 200*time.Millisecond)(context.Background(), repo, prSHA); err == nil {
-		t.Fatal("a server that never answered was taken as success")
-	}
-	if time.Since(start) > 3*time.Second {
-		t.Fatal("the client waited past its deadline")
-	}
-	cancel()
-	if err := <-done; err != nil {
-		t.Fatal(err)
-	}
-}
-
-func TestWorkerIndexesFromItsOwnClone(t *testing.T) {
-	bare, _, prSHA := remoteRepo(t)
-	repo := Repo{Name: repoName, Remote: "file://" + bare}
-	f, _ := testFetcher(t, repo)
-	w, _ := testWorker(t, "", Tools{ScipPython: stubTool(t, "ok")}, 10*time.Second)
-	w.repos = Repos{repoName: repo}
-	w.clones = f.root
-	w.fetch = func(ctx context.Context, r Repo, sha string) error { return f.Ensure(ctx, r, sha) }
-	st := w.Index(context.Background(), Request{Repo: repoName, SHA: prSHA})
-	if st.State != StateReady || st.Snapshot.Files != 2 {
-		t.Fatalf("%+v", st)
-	}
-	// A failed fetch fails the head; nothing is indexed from anywhere else.
-	w.fetch = func(context.Context, Repo, string) error { return errors.New("forge unreachable") }
-	other := strings.Repeat("3", 40)
-	st = w.Index(context.Background(), Request{Repo: repoName, SHA: other})
-	if st.State != StateFailed || !strings.HasPrefix(st.Error, "fetch: ") || len(st.Indexers) != 0 || st.Attempts != 1 {
-		t.Fatalf("%+v", st)
-	}
-	// A fetch service that could not be reached does not use up an attempt.
-	w.fetch = func(context.Context, Repo, string) error { return fmt.Errorf("%w: refused", ErrFetchUnavailable) }
-	st = w.Index(context.Background(), Request{Repo: repoName, SHA: strings.Repeat("5", 40)})
-	if st.State != StateFailed || st.Attempts != 0 {
-		t.Fatalf("%+v", st)
-	}
-	w.fetch = nil
-	if st = w.Index(context.Background(), Request{Repo: repoName, SHA: prSHA}); st.State != StateFailed {
-		t.Fatalf("indexed with no fetch service: %+v", st)
 	}
 }

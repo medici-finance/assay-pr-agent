@@ -1,0 +1,307 @@
+package main
+
+// The fetch service runs in a pod of its own (code-intel-fetch), the only code-intel pod that
+// reaches the forge. It answers one request: given a configured repository and a commit id, it
+// fetches the commit into its clone (fetch.go) and streams the commit's tree as a tar, made by the
+// same code as a local snapshot. The worker extracts it with Extract, which treats it as
+// untrusted: no absolute or climbing paths, no links, and the snapshot limits.
+//
+// Callers authenticate with a shared secret (the code-intel-fetch-auth Secret, mounted into the
+// worker container and the fetch pod only). A TokenReview would need the fetch pod, the one with
+// forge egress, to hold an API token and reach the API server; the secret needs neither.
+
+import (
+	"bytes"
+	"context"
+	"crypto/subtle"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log"
+	"net/http"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+)
+
+// ErrFetchUnavailable is a snapshot the fetch service could not give for a reason that is not the
+// commit's: the service unreachable, busy or misconfigured, the connection lost, a missing
+// credential, a full clones volume. The head does not spend an attempt on it.
+var ErrFetchUnavailable = errors.New("the fetch service is not available")
+
+var (
+	errVolumeFull   = errors.New("the clones volume is full")
+	errNoCredential = errors.New("the repository's credential is not available")
+)
+
+// snapshotEntriesTrailer carries the number of tar entries sent, after the last one: a stream cut
+// at an entry boundary still reads as a complete tar, so the count is what says it is whole.
+const snapshotEntriesTrailer = "X-Snapshot-Entries"
+
+// minAuthSecret is the shortest shared secret the service accepts.
+const minAuthSecret = 32
+
+type fetchRequest struct {
+	Repo string `json:"repo"`
+	// The remote the asker's repos.json names: a fetch service that read another refuses, rather
+	// than send a commit of a remote the asker did not mean.
+	Remote string `json:"remote"`
+	SHA    string `json:"sha"`
+}
+
+type fetchError struct {
+	Error       string `json:"error"`
+	Unavailable bool   `json:"unavailable,omitempty"`
+}
+
+// FetchServer is the fetch service's HTTP side.
+type FetchServer struct {
+	f        *Fetcher
+	repos    Repos
+	authFile string         // the shared secret, read on every request so a rotation applies at once
+	lim      SnapshotLimits // the same limits the worker applies
+	stream   time.Duration  // streaming one snapshot, after the fetch
+	slots    chan struct{}
+	logf     func(string, ...any)
+	// ensure brings the commit into the clone: the Fetcher's Ensure; tests replace it.
+	ensure func(context.Context, Repo, string) error
+}
+
+// maxFetchClients bounds the requests served at once; the worker makes one at a time.
+const maxFetchClients = 4
+
+func NewFetchServer(f *Fetcher, repos Repos, authFile string, lim SnapshotLimits, stream time.Duration) *FetchServer {
+	return &FetchServer{f: f, repos: repos, authFile: authFile, lim: lim, stream: stream,
+		slots: make(chan struct{}, maxFetchClients), logf: log.Printf, ensure: f.Ensure}
+}
+
+func (s *FetchServer) Handler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusOK) })
+	mux.HandleFunc("POST /v1/snapshot", s.snapshot)
+	return mux
+}
+
+func readSecret(path string) (string, error) {
+	b, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	secret := strings.TrimSpace(string(b))
+	if len(secret) < minAuthSecret || strings.ContainsAny(secret, "\r\n") {
+		return "", fmt.Errorf("the shared secret must be one line of at least %d bytes", minAuthSecret)
+	}
+	return secret, nil
+}
+
+func (s *FetchServer) authorized(r *http.Request) bool {
+	secret, err := readSecret(s.authFile)
+	if err != nil {
+		s.logf("fetch auth: %v", err)
+		return false
+	}
+	given, ok := strings.CutPrefix(r.Header.Get("Authorization"), "Bearer ")
+	return ok && subtle.ConstantTimeCompare([]byte(given), []byte(secret)) == 1
+}
+
+func refuse(w http.ResponseWriter, status int, unavailable bool, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	json.NewEncoder(w).Encode(fetchError{Error: msg, Unavailable: unavailable})
+}
+
+func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
+	if !s.authorized(r) {
+		refuse(w, http.StatusUnauthorized, true, "unauthorized")
+		return
+	}
+	select {
+	case s.slots <- struct{}{}:
+		defer func() { <-s.slots }()
+	default:
+		refuse(w, http.StatusServiceUnavailable, true, "busy")
+		return
+	}
+	var req fetchRequest
+	dec := json.NewDecoder(io.LimitReader(r.Body, 4096))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
+		// Not the commit's fault: a worker and a fetch service of different versions, say.
+		refuse(w, http.StatusBadRequest, true, "bad request")
+		return
+	}
+	repo, ok := s.repos[req.Repo]
+	switch {
+	case !ok || repo.Remote == "":
+		refuse(w, http.StatusNotFound, true, "repository not configured for fetching")
+		return
+	case repo.Remote != req.Remote:
+		refuse(w, http.StatusConflict, true, "the fetch service has another remote for this repository; restart both pods after changing repos.json")
+		return
+	case !fullSHA.MatchString(req.SHA):
+		refuse(w, http.StatusBadRequest, false, "not a full commit id")
+		return
+	}
+	// The request's context ends when the worker hangs up: the fetch stops with it.
+	ctx := r.Context()
+	if err := s.ensure(ctx, repo, req.SHA); err != nil {
+		if ctx.Err() != nil {
+			return
+		}
+		if errors.Is(err, errVolumeFull) || errors.Is(err, errNoCredential) {
+			refuse(w, http.StatusServiceUnavailable, true, err.Error())
+			return
+		}
+		refuse(w, http.StatusUnprocessableEntity, false, err.Error())
+		return
+	}
+	dir := ClonePath(s.f.root, repo, len(req.SHA) == 64)
+	entries, err := snapshotEntries(ctx, dir, req.SHA, s.f.home, s.lim)
+	if err != nil {
+		refuse(w, http.StatusUnprocessableEntity, false, err.Error())
+		return
+	}
+	w.Header().Set("Content-Type", "application/x-tar")
+	w.Header().Set("Trailer", snapshotEntriesTrailer)
+	w.WriteHeader(http.StatusOK)
+	sctx, cancel := context.WithTimeout(ctx, s.stream)
+	defer cancel()
+	if err := writeTar(sctx, w, dir, s.f.home, entries, s.lim); err != nil {
+		s.logf("%s@%s: streaming the snapshot: %v", req.Repo, req.SHA[:12], err)
+		// Cut the connection: the worker sees a broken stream, never a short one that ends well.
+		panic(http.ErrAbortHandler)
+	}
+	w.Header().Set(snapshotEntriesTrailer, strconv.Itoa(len(entries)))
+}
+
+// httpServer serves the handler with bounds on reading the request; the response, a snapshot,
+// is bounded by the stream deadline instead.
+func (s *FetchServer) httpServer(addr string) *http.Server {
+	return &http.Server{Addr: addr, Handler: s.Handler(), ReadHeaderTimeout: 5 * time.Second,
+		ReadTimeout: 10 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 16 << 10}
+}
+
+// serveFetch is `code-intel fetch`: the fetch service, until ctx ends.
+func serveFetch(ctx context.Context, addr string, s *FetchServer) error {
+	if err := os.MkdirAll(s.f.root, 0o750); err != nil {
+		return err
+	}
+	// Nothing is fetching yet: what a fetch service killed part way (out of memory, say) left in
+	// any clone goes now, not only when its own repository is next asked for.
+	clearAllLeftovers(s.f.root)
+	srv := s.httpServer(addr)
+	failed := make(chan error, 1)
+	go func() {
+		s.logf("fetch service listening on %s (%d repositories with a remote)", addr, len(s.f.locks))
+		if err := srv.ListenAndServe(); !errors.Is(err, http.ErrServerClosed) {
+			failed <- err
+		}
+	}()
+	select {
+	case err := <-failed:
+		return err
+	case <-ctx.Done():
+	}
+	shutdown, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	return srv.Shutdown(shutdown)
+}
+
+// SnapshotClient asks the fetch service for a commit's tree and extracts it.
+type SnapshotClient struct {
+	URL      string // the fetch service's base URL
+	AuthFile string // the shared secret
+	Wait     time.Duration
+	Client   *http.Client
+}
+
+func unavailable(format string, args ...any) error {
+	return fmt.Errorf("%w: %s", ErrFetchUnavailable, fmt.Sprintf(format, args...))
+}
+
+// Snapshot writes the tree of sha into dir, which must exist and be empty, checking the stream
+// as untrusted input: Extract's path and type rules and the snapshot limits, and the entry count
+// the service sends after the last entry.
+func (c *SnapshotClient) Snapshot(ctx context.Context, repo Repo, sha, dir string, lim SnapshotLimits) (Snapshot, error) {
+	start := time.Now()
+	if c.URL == "" {
+		return Snapshot{}, unavailable("no fetch service address")
+	}
+	secret, err := readSecret(c.AuthFile)
+	if err != nil {
+		return Snapshot{}, unavailable("the shared secret: %v", err)
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.Wait)
+	defer cancel()
+	body, _ := json.Marshal(fetchRequest{Repo: repo.Name, Remote: repo.Remote, SHA: sha})
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, strings.TrimSuffix(c.URL, "/")+"/v1/snapshot",
+		bytes.NewReader(body))
+	if err != nil {
+		return Snapshot{}, unavailable("%v", err)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer "+secret)
+	client := c.Client
+	if client == nil {
+		client = &http.Client{}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		if ctx.Err() != nil {
+			return Snapshot{}, ctx.Err()
+		}
+		return Snapshot{}, unavailable("%v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		var e fetchError
+		if err := json.NewDecoder(io.LimitReader(resp.Body, 4096)).Decode(&e); err != nil || e.Error == "" {
+			e.Error = resp.Status
+		}
+		if e.Unavailable || resp.StatusCode >= 500 || resp.StatusCode == http.StatusUnauthorized {
+			return Snapshot{}, unavailable("%s", e.Error)
+		}
+		return Snapshot{}, errors.New(e.Error)
+	}
+	// Headers, extended headers and padding for every entry the limits allow, on top of the bytes.
+	limit := lim.MaxBytes + int64(lim.MaxFiles+1)*4*512 + 1<<20
+	stream := &streamReader{r: io.LimitReader(resp.Body, limit)}
+	snap, err := Extract(stream, dir, lim)
+	snap.Seconds = time.Since(start).Seconds()
+	if err != nil {
+		if ctx.Err() != nil {
+			return snap, ctx.Err()
+		}
+		if stream.err != nil {
+			// The stream broke (the service restarted, the connection dropped): not the commit's
+			// fault. An error writing the snapshot here, or a tree over the limits, is.
+			return snap, unavailable("the snapshot stream broke: %v", stream.err)
+		}
+		return snap, err
+	}
+	// Read to the end, so the trailer arrives; anything after the tar is ignored.
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<20)); err != nil {
+		return snap, unavailable("the snapshot stream broke: %v", err)
+	}
+	if got := resp.Trailer.Get(snapshotEntriesTrailer); got == "" || got != strconv.Itoa(snap.Files+snap.Skipped) {
+		return snap, unavailable("the snapshot was incomplete")
+	}
+	return snap, nil
+}
+
+// streamReader keeps the first error reading the stream other than its end, so a broken
+// connection can be told from an error in what the stream holds or in writing it out.
+type streamReader struct {
+	r   io.Reader
+	err error
+}
+
+func (s *streamReader) Read(p []byte) (int, error) {
+	n, err := s.r.Read(p)
+	if err != nil && !errors.Is(err, io.EOF) && s.err == nil {
+		s.err = err
+	}
+	return n, err
+}

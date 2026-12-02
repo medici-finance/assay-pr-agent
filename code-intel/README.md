@@ -91,75 +91,82 @@ flush the allows, and a refusal is cached however many allows there are.
 
 ## The sandbox
 
-The pod has three containers. `api` holds the ServiceAccount token, reads the index volume and
-never sees a clone. `worker` reads code-intel's own clones read-only, writes the index volume
-and holds no token or credential. `fetch` keeps those clones on their own volume
-(`code-intel-clones`) and is the only container that writes them or mounts the optional fetch
-credentials. All run as UID 65532 with a read-only root filesystem, no capabilities and the
-RuntimeDefault seccomp profile. None has model credentials. See
-[k8s/code-intel](../k8s/code-intel) and the
+Two pods. The `code-intel` pod has two containers sharing only the index volume: `api` holds
+the ServiceAccount token, reads indexes and never sees a snapshot; `worker` runs the indexers
+and holds no token or forge credential. The `code-intel-fetch` pod keeps code-intel's own clones
+on their own volume (`code-intel-clones`), holds the optional forge credentials, and is the only
+code-intel pod that reaches the internet. All run as UID 65532 with a read-only root filesystem,
+no capabilities and the RuntimeDefault seccomp profile. None has model credentials, and none
+mounts a volume of the reviewer's. See [k8s/code-intel](../k8s/code-intel) and the
 [k8s/README.md section](../k8s/README.md#code-intel-service-spike).
 
-### Clones (`fetch.go`)
+### The fetch service (`fetch.go`, `fetchserve.go`)
 
 code-intel does not read the reviewer's checkouts. Each repository in `repos.json` names an
-`https` remote, and the `fetch` container keeps a bare clone of it under `/clones`, in a
-directory named by a hash of the repository's name and remote (no name can reach another
-directory, and a name pointed at another remote gets a new clone). When the worker takes a
-request, it asks `fetch`, over a Unix socket on a volume only the two share, for that commit.
-If the clone lacks it, `fetch` fetches exactly that commit, one commit deep
-(`git fetch --depth=1 -- <remote> +<sha>:refs/code-intel/last`, no tags, no submodules), and
-the worker snapshots from the clone. The forge must serve a commit by its id: GitHub does for
-any commit reachable from a branch or a pull request head.
+`https` remote, and the fetch service (`code-intel fetch`) keeps a bare clone of it under
+`/clones`, in a directory named by a hash of the repository's name and remote (no name can reach
+another directory, and a name pointed at another remote gets a new clone). When the worker takes
+a request, it asks the fetch service over HTTP (`POST /v1/snapshot`, port 8081) for that
+repository, by name, and that commit. If the clone lacks it, the service fetches exactly that
+commit, one commit deep (`git fetch --depth=1 -- <remote> +<sha>:refs/code-intel/last`, no tags,
+no submodules). It then streams the commit's tree to the worker as a tar, made by the same code
+as a local snapshot, and the worker unpacks it with the same checks as any snapshot (no links,
+no absolute or climbing paths, the size and file limits). The forge must serve a commit by its
+id: GitHub does for any commit reachable from a branch or a pull request head.
 
+- **Who may ask.** The service takes a repository name and a commit id, never a URL: it fetches
+  only the remotes its own `repos.json` names. The request also carries the remote the worker
+  read, and a service that read another (the ConfigMap changed and only one pod restarted)
+  refuses it. The NetworkPolicy admits the `code-intel` pod only, and the service asks for the
+  shared secret in `code-intel-fetch-auth`, which the `worker` container holds and the `api`
+  container does not. The worker finds the service by the `CODE_INTEL_FETCH_SERVICE_HOST` and
+  `_PORT` variables Kubernetes sets (its pod has no DNS), or `CODE_INTEL_FETCH_URL`.
 - **Bounded.** One fetch per repository at a time and `CODE_INTEL_FETCH_TIMEOUT_SECONDS` (600)
-  per fetch; a transfer that stays under 1 byte/s for two minutes is dropped sooner (the forge's
-  progress messages keep a slow start alive). git and its helpers run in their own process
-  group, killed at the deadline, and `index-pack` runs one thread. A fetch is refused, or
-  killed, when it would leave less than 1 GiB free on the clones volume. The locks and partial
-  pack a killed fetch leaves are removed before the next. The worker waits at most twice the
-  timeout plus 30 s (set the same timeout in both containers), within its per-commit deadline
-  (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`), which the fetch therefore shares with the indexers.
-  The fetch stops when the worker hangs up. The worker indexes one head at a time, so a slow
-  fetch holds up the queue for that long.
-- **Fails closed.** A fetch that fails or times out, or a remote that does not send the commit,
-  fails the head (`fetch: ...` in its status; queries answer `not_indexed`), and counts as one
-  of its three attempts. A fetch that never started for a reason that is not the commit's does
-  not: the fetch container unreachable or busy, a repository it is not configured for or has
-  another remote for, a missing credential, or a full clones volume. Every pack goes through `index-pack`, which moves it into place whole, so a
-  killed fetch never leaves a commit without its tree. Nothing falls back to another copy of
-  the repository. A fetch request names the remote the worker read; a fetch container that read
-  another (the ConfigMap changed and only one container restarted) refuses it.
+  per fetch, and as long again to stream the snapshot; a transfer that stays under 1 byte/s for
+  two minutes is dropped sooner. git and its helpers run in their own process group, killed at
+  the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
+  leave less than 1 GiB free on the clones volume. The locks and partial packs a killed fetch
+  leaves are removed before the next fetch of that repository, and in every clone when the
+  service starts (after an out-of-memory kill, say). The worker waits at most three times the
+  timeout plus 30 s (set the same timeout in both pods), within its per-commit deadline
+  (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`). The fetch stops when the worker hangs up. The worker
+  indexes one head at a time, so a slow fetch holds up the queue for that long.
+- **Fails closed.** A fetch that fails or times out, a remote that does not send the commit, or
+  a tree over the snapshot limits fails the head (`fetch: ...` in its status; queries answer
+  `not_indexed`) and counts as one of its three attempts. A failure that is not the commit's
+  does not: the service unreachable, busy, restarted or cut off mid-stream, a repository it is
+  not configured for or has another remote for, a wrong or missing shared secret, a missing
+  forge credential, or a full clones volume. Such a head is retried after the usual wait. A
+  stream that ends early is caught by the entry count the service sends after the last entry.
+  Every pack goes through `index-pack`, which moves it into place whole, so a killed fetch never
+  leaves a commit without its tree. Nothing falls back to another copy of the repository.
 - **Hardened git.** No system or global configuration, no prompt or credential helper, the
   remote's `https` scheme only (`protocol.allow=never`), no redirects (a renamed repository
   needs its new remote in `repos.json`), no hooks, no automatic gc. The remote is validated
   when `repos.json` loads: `https`, a host and a path, and no user, query or fragment. The
-  commit id must be a full 40-character hex id, and `--` ends git's options before both.
+  commit id must be a full hex id, and `--` ends git's options before both. A 64-character id
+  is fetched into a SHA-256 clone of its own.
 - **Credentials.** A public repository needs none, and none is sent. A private one names, in
   `"token"`, a key of the optional `code-intel-fetch-credentials` Secret, which holds a read-only
-  token and is mounted into the `fetch` container only. The token is read on every fetch (a
-  rotated one is used at once) and given to that one git process as an `Authorization` header
-  scoped to the remote's URL, through its environment: never in an argument, the clone's
-  configuration, a status or the log. The user name sent with it is `x-access-token` for
-  github.com and `oauth2` for other hosts (GitLab). A private repository whose key is missing
-  is not fetched.
-- **Space.** Clones are never garbage-collected or repacked (the worker reads a clone while the
-  next fetch writes it), so the volume grows with the commits fetched, and each fetch adds a
-  pack, which slows object lookups once there are thousands. The last commit fetched is kept as
-  a ref, so the next fetch receives only the objects that commit lacks. Each commit fetched also
-  stays in the clone's `shallow` list, which every later fetch sends to the forge. A clone left
-  by a changed remote is not removed. Deleting a clone's directory, or the volume, resets it:
-  the next request clones again.
+  token and is mounted into the fetch pod only. The token is read on every fetch (a rotated one
+  is used at once) and given to that one git process as an `Authorization` header scoped to the
+  remote's URL, through its environment: never in an argument, the clone's configuration, a
+  status or the log. The user name sent with it is `x-access-token` for github.com and `oauth2`
+  for other hosts (GitLab). A private repository whose key is missing is not fetched.
+- **Space.** Clones are never garbage-collected or repacked, so the volume grows with the
+  commits fetched, and each fetch adds a pack, which slows object lookups once there are
+  thousands. The last commit fetched is kept as a ref, so the next fetch receives only the
+  objects that commit lacks. Each commit fetched also stays in the clone's `shallow` list, which
+  every later fetch sends to the forge. A clone left by a changed remote is not removed.
+  Deleting a clone's directory, or the volume, resets it: the next request clones again.
 - **Large repositories.** The first fetch of a repository brings its whole tree. One of several
   GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` (and a longer per-commit deadline) and
-  more memory for the `fetch` container than the shipped 600 s and 1Gi; a killed first fetch
-  starts again from nothing.
-- **Startup.** The worker waits up to a minute for the socket, so a head taken while `fetch` is
-  starting or restarting does not fail for that alone.
+  more memory for the fetch pod than the shipped 600 s and 1Gi; a killed first fetch starts
+  again from nothing.
 
 For each request the worker:
 
-1. Reads the commit's tree from code-intel's own clone, mounted read-only (`git ls-tree`, then the blobs with
+1. Has the fetch service read the commit's tree from code-intel's own clone (`git ls-tree`, then the blobs with
    `git cat-file --batch`) and writes it into its scratch volume. Not `git archive`: that
    applies the commit's own `.gitattributes`, so `export-ignore` could hide files from the
    index. Only regular files and directories are written: symbolic links are left out, so no
@@ -197,10 +204,9 @@ split a name into extra javac arguments in the `@argfile`).
 ### Known gaps
 
 - **Indexers are the trust boundary.** Indexer processes run in the worker container, which can
-  read every clone on the clones volume and write the index volume. The pod may now reach
-  public HTTPS addresses (the `fetch` container needs the forge, and a NetworkPolicy applies to
-  the whole pod), so an indexer exploited this way could also send what it reads out. It holds
-  no credential to send. Nothing here runs
+  write the index volume and ask the fetch service, with the secret the worker holds, for any
+  commit of a configured repository. The pod reaches nothing but the API server and the fetch
+  service, so what it reads cannot leave the cluster that way. Nothing here runs
   repository code, but a bug in Pyright, TypeScript, javac, `go list` or rust-analyzer that a
   crafted repository could exploit would reach other repositories' code and indexes. A
   repository's own configuration (a tsconfig `include`, a Pyright `extraPaths`, a go.mod
@@ -233,8 +239,9 @@ split a name into extra javac arguments in the `@argfile`).
 - **Rust.** Only the outermost Cargo.toml of a tree is indexed, so crates below a root crate that
   are not workspace members (`fuzz/`, `benches/`) are not.
 
-The NetworkPolicy allows the pod egress to the API server's address (for the reviews), DNS, and
-HTTPS to public addresses (for the forge), and ingress only from the reviewer's pods. The image has no Python interpreter, no package manager
+The NetworkPolicy allows the `code-intel` pod egress to the API server's address (for the
+reviews) and the fetch service only, and ingress only from the reviewer's pods. The fetch pod
+alone has DNS and HTTPS to public addresses, for the forge. The image has no Python interpreter, no package manager
 for any language, no `rustc`, and no Gradle or Maven.
 
 ### What runs, per language
@@ -254,19 +261,15 @@ marker must not run.
 
 ## Upgrading from the reviewer's repos volume
 
-Earlier manifests mounted the reviewer's `pr-agent-repos` volume read-only and tied the pod to
-the reviewer's node. A storage driver that allows one mount per volume refuses that second
-mount, and the pod never starts. To move to code-intel's own clones:
-
-1. Replace each `"checkout"` in the `code-intel-repos` ConfigMap with the repository's `https`
-   `"remote"` (no credentials in the URL). For a private repository, create the Secret with one
-   key per read-only token and name the key in `"token"`:
-   `kubectl -n pr-agent create secret generic code-intel-fetch-credentials --from-file=github=<token file>`.
-2. Apply `k8s/code-intel` again. It creates the `code-intel-clones` volume and the `fetch`
-   container, and drops the reviewer's volume and the node affinity. The index volume and its
-   indexes are kept: an index is stored by commit, not by where the commit was read.
-
-The first request for each repository clones it; later ones fetch only the commit asked for.
+Earlier manifests mounted the reviewer's `pr-agent-repos` volume read-only into the worker and
+tied the pod to the reviewer's node. A storage driver that allows one mount per volume refuses
+that second mount, and the pod never starts. Now the fetch service keeps code-intel's own clones,
+and no code-intel pod mounts a volume of the reviewer's. The steps are in
+[k8s/README.md](../k8s/README.md#code-intel-service-spike): replace each `"checkout"` in
+`repos.json` with the repository's `"remote"`, create the `code-intel-fetch-auth` Secret, and
+apply `k8s/code-intel` again. Indexes are kept: an index is stored by commit, not by where the
+commit was read. The first request for each repository clones it; later ones fetch only the
+commit asked for.
 
 ## Warming indexes
 

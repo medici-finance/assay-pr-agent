@@ -1,15 +1,13 @@
-# Three containers in one pod:
+# Two containers in one pod, sharing only the index volume:
 #   api     answers the HTTP API. It holds the pod's ServiceAccount token (for TokenReview and
-#           SubjectAccessReview) and reads indexes; it never sees a clone or a fetch credential.
-#   worker  runs the indexers on snapshots taken from code-intel's own clones, mounted
-#           read-only. It holds no token or credential of any kind, and its memory limit caps the
-#           one indexer it runs at a time.
-#   fetch   keeps those clones on the code-intel-clones volume and fetches the commits the worker
-#           asks for, over a Unix socket on a volume only the two of them mount. It alone mounts
-#           the optional code-intel-fetch-credentials Secret (read-only forge tokens for private
-#           repositories).
-# None has model credentials. The pod has no process namespace sharing, so the worker's children
-# cannot read another container's files through /proc.
+#           SubjectAccessReview) and reads indexes; it never sees a snapshot or the fetch secret.
+#   worker  runs the indexers on snapshots of commits that the fetch service (fetch.yaml, a pod
+#           of its own) streams to it. It holds no token or forge credential, only the shared
+#           secret that the fetch service asks for, and its memory limit caps the one indexer it
+#           runs at a time.
+# Neither has forge or model credentials, and the pod mounts no volume of the reviewer's. The pod
+# has no process namespace sharing, so the worker's children cannot read the api container's
+# files through /proc.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -32,7 +30,10 @@ spec:
       serviceAccountName: code-intel
       # The token is mounted into the api container only, below.
       automountServiceAccountToken: false
-      enableServiceLinks: false
+      # The worker finds the fetch service by the CODE_INTEL_FETCH_SERVICE_HOST and _PORT
+      # variables Kubernetes sets: the pod has no DNS. The code-intel-fetch Service must exist
+      # before the pod starts (kubectl apply -k creates Services before Deployments).
+      enableServiceLinks: true
       shareProcessNamespace: false
       terminationGracePeriodSeconds: 30
       # Pin a published ghcr.io/medici-finance/assay-pr-agent-code-intel digest (or your own
@@ -44,9 +45,6 @@ spec:
         runAsUser: 65532
         runAsGroup: 65532
         fsGroup: 65532
-        # The clones volume gains files with every fetch: change ownership only when the root
-        # does not match, not on every start.
-        fsGroupChangePolicy: OnRootMismatch
         seccompProfile:
           type: RuntimeDefault
       containers:
@@ -117,9 +115,9 @@ spec:
             # The worker's own heap: it decodes each index once (up to 160 MiB) to check it.
             - name: GOMEMLIMIT
               value: 1GiB
-            # How long the fetch container may take for one commit (keep it equal to fetch's).
-            # The worker waits up to twice this, plus 30 s, for a fetch of the same repository
-            # already running and then its own.
+            # How long the fetch service may take for one commit (keep it equal to fetch.yaml's).
+            # The worker waits up to three times this, plus 30 s: for a fetch of the same
+            # repository already running, its own, and streaming the snapshot.
             - name: CODE_INTEL_FETCH_TIMEOUT_SECONDS
               value: "600"
           resources:
@@ -133,62 +131,23 @@ spec:
           volumeMounts:
             - {name: indexes, mountPath: /data}
             - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
-            - {name: clones, mountPath: /clones, readOnly: true}
-            # Read-only: connecting needs no write to the volume, and an indexer cannot replace
-            # the socket with its own.
-            - {name: fetch-socket, mountPath: /run/code-intel-fetch, readOnly: true}
+            # The secret the fetch service asks for. The api container does not mount it.
+            - {name: fetch-auth, mountPath: /etc/code-intel-fetch-auth, readOnly: true}
             - {name: scratch, mountPath: /scratch}
             # The JVM and Node write small files under /tmp regardless of TMPDIR.
             - {name: tmp, mountPath: /tmp}
-        - name: fetch
-          image: ghcr.io/medici-finance/assay-pr-agent-code-intel:spike
-          imagePullPolicy: IfNotPresent
-          args: ["fetch"]
-          env:
-            # One fetch of one commit, one commit deep, from start to finish. A transfer that
-            # stays under 1 byte/s for two minutes is dropped sooner.
-            - name: CODE_INTEL_FETCH_TIMEOUT_SECONDS
-              value: "600"
-            # The keys repos.json names in "token". Absent for public repositories only.
-            - name: CODE_INTEL_FETCH_CREDENTIALS
-              value: /etc/code-intel-fetch
-          resources:
-            requests: {cpu: 100m, memory: 256Mi}
-            limits: {cpu: "1", memory: 1Gi}
-          securityContext:
-            allowPrivilegeEscalation: false
-            readOnlyRootFilesystem: true
-            capabilities:
-              drop: ["ALL"]
-          volumeMounts:
-            - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
-            - {name: clones, mountPath: /clones}
-            - {name: fetch-socket, mountPath: /run/code-intel-fetch}
-            - {name: fetch-credentials, mountPath: /etc/code-intel-fetch, readOnly: true}
-            - {name: fetch-tmp, mountPath: /tmp}
       volumes:
         - name: indexes
           persistentVolumeClaim: {claimName: code-intel-indexes}
-        # code-intel's own clones: written by fetch, read by worker. Not the reviewer's volume.
-        - name: clones
-          persistentVolumeClaim: {claimName: code-intel-clones}
         - name: repos-config
           configMap: {name: code-intel-repos}
         - name: scratch
           emptyDir: {sizeLimit: 8Gi}
         - name: tmp
           emptyDir: {sizeLimit: 512Mi}
-        # The worker's requests to fetch, as a Unix socket. The api container does not mount it.
-        - name: fetch-socket
-          emptyDir: {sizeLimit: 1Mi}
-        - name: fetch-tmp
-          emptyDir: {sizeLimit: 64Mi}
-        # Read-only forge tokens for private repositories, one key per token, named by "token"
-        # in repos.json. Optional: public repositories need none, and the pod starts without it.
-        - name: fetch-credentials
+        - name: fetch-auth
           secret:
-            secretName: code-intel-fetch-credentials
-            optional: true
+            secretName: code-intel-fetch-auth
             defaultMode: 0440
         # The service's own token, for the API server's default audience, in the api container only.
         - name: api-token

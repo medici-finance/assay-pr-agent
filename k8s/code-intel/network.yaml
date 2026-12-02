@@ -1,22 +1,18 @@
 # Ingress: only the reviewer's pods and the nightly warming run, on the API port. NetworkPolicy cannot filter traffic from
 # the node itself (kubelet probes), which keeps the probes working.
 #
-# Egress:
-#   - the Kubernetes API server, which the api container needs for TokenReview and
-#     SubjectAccessReview. The address is cluster-specific: replace the documentation address
-#     below with your API server's endpoint
-#     (kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes). Until
-#     then every authenticated request is refused with 503, never allowed. The api container
-#     reaches it by the KUBERNETES_SERVICE_HOST address. On Cilium, a CiliumNetworkPolicy with
-#     toEntities: [kube-apiserver] expresses the same rule without an address.
-#   - DNS and HTTPS to public addresses, for the fetch container to reach the forge. Private
-#     ranges are excluded, as in pr-agent-egress, plus benchmark, reserved and NAT64 ranges.
-#     A cluster whose pod or Service addresses are globally routable (some IPv6 clusters) must
-#     add them to the except lists. Narrow the HTTPS rule to your forge's addresses if your CNI
-#     can (a CiliumNetworkPolicy with toFQDNs, say).
+# Egress: none, except the Kubernetes API server, which the api container needs for
+# TokenReview and SubjectAccessReview, and the fetch service (fetch.yaml) on its port, which the
+# worker asks for snapshots. The API server's address is cluster-specific: replace the
+# documentation address below with your API server's endpoint
+# (kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes). Until then
+# every authenticated request is refused with 503, never allowed. No DNS: the service reaches
+# the API server by the KUBERNETES_SERVICE_HOST address and the fetch service by
+# CODE_INTEL_FETCH_SERVICE_HOST. On Cilium, a CiliumNetworkPolicy with toEntities:
+# [kube-apiserver] and toEndpoints for the code-intel-fetch pods expresses the same rules.
 #
-# The rules are per pod, so every container could use them: the worker's indexers too. They
-# hold no token or credential; the API server sees them as anonymous.
+# The rules are per pod, so the worker container could reach the API server too. It holds no
+# token; the API server sees it as anonymous. No rule here reaches the internet.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -49,53 +45,16 @@ spec:
           port: 443
         - protocol: TCP
           port: 6443
-    # Cluster DNS by selector (identity-based CNIs never match it by address), then port 53 to
-    # any address, for NodeLocal DNSCache and CNIs that evaluate egress before Service DNAT.
+    # The fetch service, addressed by its Service's ClusterIP. Identity-based CNIs (Cilium,
+    # Calico) apply egress policy after Service DNAT, where this podSelector matches; a CNI that
+    # applies it before DNAT needs an extra rule for the Service IP (see k8s/README.md).
     - to:
-        - namespaceSelector:
+        - podSelector:
             matchLabels:
-              kubernetes.io/metadata.name: kube-system
-          podSelector:
-            matchLabels:
-              k8s-app: kube-dns
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-        - ipBlock:
-            cidr: ::/0
-      ports:
-        - protocol: UDP
-          port: 53
-        - protocol: TCP
-          port: 53
-    # The forge, over HTTPS only.
-    - to:
-        - ipBlock:
-            cidr: 0.0.0.0/0
-            except:
-              - 10.0.0.0/8
-              - 172.16.0.0/12
-              - 192.168.0.0/16
-              - 100.64.0.0/10
-              - 169.254.0.0/16
-              - 198.18.0.0/15
-              - 240.0.0.0/4
-        - ipBlock:
-            cidr: ::/0
-            except:
-              - fc00::/7
-              - fe80::/10
-              # NAT64 reaches IPv4 addresses, private ones included.
-              - 64:ff9b::/96
-              - 64:ff9b:1::/48
+              app.kubernetes.io/name: code-intel-fetch
       ports:
         - protocol: TCP
-          port: 443
+          port: 8081
 ---
 # pr-agent-egress (../pr-agent.yaml) blocks private ranges, which include the pod and Service
 # CIDRs. This adds the one in-cluster destination: code-intel on its port. See the note on
@@ -164,3 +123,82 @@ spec:
       ports:
         - protocol: TCP
           port: 8080
+---
+# The fetch service (fetch.yaml): the only code-intel pod with internet egress.
+#
+# Ingress: the code-intel pod only (where the worker runs), on the fetch port. The service also
+# asks for the shared secret, which only the worker container holds.
+#
+# Egress: DNS, and HTTPS to public addresses, for the forge hosts the remotes in repos.json name
+# (for github.com: github.com; codeload and the API are not used). Private ranges are excluded, as
+# in pr-agent-egress, plus benchmark, reserved and NAT64 ranges. A cluster whose pod or Service
+# addresses are globally routable (some IPv6 clusters) must add them to the except lists. On
+# Cilium, write the HTTPS rule as toFQDNs with matchName for each forge host in repos.json, with
+# a DNS rule to kube-dns that has an L7 dns rule, instead of the address ranges below.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: code-intel-fetch
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: code-intel-fetch
+  policyTypes:
+    - Ingress
+    - Egress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: code-intel
+      ports:
+        - protocol: TCP
+          port: 8081
+  egress:
+    # Cluster DNS by selector (identity-based CNIs never match it by address), then port 53 to
+    # any address, for NodeLocal DNSCache and CNIs that evaluate egress before Service DNAT.
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+        - ipBlock:
+            cidr: ::/0
+      ports:
+        - protocol: UDP
+          port: 53
+        - protocol: TCP
+          port: 53
+    # The forge, over HTTPS only.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 100.64.0.0/10
+              - 169.254.0.0/16
+              - 198.18.0.0/15
+              - 240.0.0.0/4
+        - ipBlock:
+            cidr: ::/0
+            except:
+              - fc00::/7
+              - fe80::/10
+              # NAT64 reaches IPv4 addresses, private ones included.
+              - 64:ff9b::/96
+              - 64:ff9b:1::/48
+      ports:
+        - protocol: TCP
+          port: 443

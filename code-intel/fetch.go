@@ -1,22 +1,20 @@
 package main
 
-// code-intel's own clones. Each configured repository with a remote gets a bare clone under the
-// clones directory, and a commit is fetched into it, by its id and one commit deep, when a
-// request needs it. The worker then snapshots from that clone. Only the fetch container writes
-// the clones and holds fetch credentials; the worker mounts them read-only and asks for a commit
-// over a Unix socket on a volume the api container does not mount.
+// code-intel's own clones, kept by the fetch service (fetchserve.go) in a pod of its own. Each
+// configured repository gets a bare clone under the clones directory, and a commit is fetched
+// into it, by its id and one commit deep, when the worker asks for it. Only the fetch service
+// writes the clones, holds forge credentials and reaches the forge; the worker gets a snapshot
+// of the commit over the pod network and never mounts the clones.
 
 import (
-	"bufio"
 	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
-	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
-	"net"
 	"net/url"
 	"os"
 	"os/exec"
@@ -53,13 +51,18 @@ func validRemote(s string) error {
 
 // ClonePath is where the clone of a repository lives under root. The name and the remote are
 // hashed together, so no repository name can reach outside root or another repository's clone,
-// and a name pointed at another remote gets a new clone rather than the old remote's commits.
-func ClonePath(root string, repo Repo) string {
+// and a name pointed at another remote gets a new clone rather than the old remote's commits. A
+// SHA-256 repository's commits go into a SHA-256 clone of its own.
+func ClonePath(root string, repo Repo, sha256Objects bool) string {
 	sum := sha256.Sum256([]byte(repo.Name + "\x00" + repo.Remote))
-	return filepath.Join(root, hex.EncodeToString(sum[:16])+".git")
+	name := hex.EncodeToString(sum[:16])
+	if sha256Objects {
+		name += "-sha256"
+	}
+	return filepath.Join(root, name+".git")
 }
 
-// Fetcher keeps the clones. It runs in the fetch container only.
+// Fetcher keeps the clones. It runs in the fetch service only.
 type Fetcher struct {
 	root        string        // the clones volume
 	credentials string        // the mounted fetch credentials Secret ("" when none)
@@ -72,6 +75,7 @@ type Fetcher struct {
 	// minFree is the space a fetch must leave on the clones volume: one is refused below it and
 	// killed if it brings the volume below it, so no fetch fills the volume for every other.
 	minFree uint64
+	free    func(dir string) (uint64, error) // freeBytes; tests replace it
 }
 
 // DefaultMinFree is the space on the clones volume that fetches leave free.
@@ -79,7 +83,7 @@ const DefaultMinFree = 1 << 30
 
 func NewFetcher(root, credentials, home string, timeout time.Duration, repos Repos) *Fetcher {
 	f := &Fetcher{root: root, credentials: credentials, home: home, timeout: timeout, logf: log.Printf,
-		locks: map[string]chan struct{}{}, minFree: DefaultMinFree}
+		locks: map[string]chan struct{}{}, minFree: DefaultMinFree, free: freeBytes}
 	for name, r := range repos {
 		if r.Remote != "" {
 			f.locks[name] = make(chan struct{}, 1)
@@ -93,10 +97,6 @@ func NewFetcher(root, credentials, home string, timeout time.Duration, repos Rep
 func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	if !fullSHA.MatchString(sha) {
 		return errors.New("not a full commit id")
-	}
-	if len(sha) != 40 {
-		// The clones are SHA-1 repositories (git init's default, and the forges').
-		return errors.New("SHA-256 repositories cannot be fetched")
 	}
 	if err := validRemote(repo.Remote); err != nil && !f.anyScheme {
 		return err
@@ -113,8 +113,9 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	defer func() { <-lock }()
 	ctx, cancel := context.WithTimeout(ctx, f.timeout)
 	defer cancel()
-	dir := ClonePath(f.root, repo)
-	if err := f.initClone(ctx, dir); err != nil {
+	sha256Objects := len(sha) == 64
+	dir := ClonePath(f.root, repo, sha256Objects)
+	if err := f.initClone(ctx, dir, sha256Objects); err != nil {
 		return err
 	}
 	if hasCommit(ctx, dir, sha, f.home) {
@@ -132,13 +133,13 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 	// would refuse every later fetch, its partial pack takes space. This repository's lock is
 	// held, so no other git process is writing into the clone.
 	clearLeftovers(dir)
-	if free, err := freeBytes(f.root); err != nil || free < f.minFree {
+	if free, err := f.free(f.root); err != nil || free < f.minFree {
 		return errVolumeFull
 	}
 	// Watch the volume while the fetch runs: one that eats into the reserve is killed.
 	fctx, stop := context.WithCancelCause(ctx)
 	defer stop(nil)
-	full := errors.New("the fetch would fill the clones volume")
+	full := fmt.Errorf("%w: the fetch would fill it", errVolumeFull)
 	go func() {
 		for {
 			select {
@@ -146,7 +147,7 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 				return
 			case <-time.After(time.Second):
 			}
-			if free, err := freeBytes(f.root); err == nil && free < f.minFree {
+			if free, err := f.free(f.root); err == nil && free < f.minFree {
 				stop(full)
 				return
 			}
@@ -181,7 +182,7 @@ func (f *Fetcher) Ensure(ctx context.Context, repo Repo, sha string) error {
 
 // initClone creates an empty bare repository at dir if none is there, atomically: a clone half
 // made by a killed fetch is never mistaken for one.
-func (f *Fetcher) initClone(ctx context.Context, dir string) error {
+func (f *Fetcher) initClone(ctx context.Context, dir string, sha256Objects bool) error {
 	if _, err := os.Stat(filepath.Join(dir, "objects")); err == nil {
 		return nil
 	}
@@ -196,7 +197,11 @@ func (f *Fetcher) initClone(ctx context.Context, dir string) error {
 		return err
 	}
 	// No template: no sample hooks, no description file.
-	if err := f.git(ctx, "", "", nil, "init", "--quiet", "--bare", "--template=", tmp); err != nil {
+	format := "--object-format=sha1"
+	if sha256Objects {
+		format = "--object-format=sha256"
+	}
+	if err := f.git(ctx, "", "", nil, "init", "--quiet", "--bare", "--template=", format, tmp); err != nil {
 		return err
 	}
 	if err := os.Rename(tmp, dir); err != nil {
@@ -317,15 +322,43 @@ func (f *Fetcher) git(ctx context.Context, dir, remote string, extra []string, a
 	return nil
 }
 
-// clearLeftovers removes the locks and partial pack a killed fetch leaves in a clone. Call it only
-// while holding the repository's lock.
+// clearLeftovers removes what a killed fetch leaves in a clone: its locks, its temporary pack
+// files, and a pack stranded without its index (index-pack moves the .pack into place before the
+// .idx). Call it only while no fetch writes into the clone: holding the repository's lock, or at
+// start.
 func clearLeftovers(dir string) {
 	for _, lock := range []string{"shallow.lock", "packed-refs.lock", "refs/code-intel/last.lock"} {
 		os.Remove(filepath.Join(dir, filepath.FromSlash(lock)))
 	}
-	if tmp, err := filepath.Glob(filepath.Join(dir, "objects", "pack", "tmp_*")); err == nil {
+	packs := filepath.Join(dir, "objects", "pack")
+	if tmp, err := filepath.Glob(filepath.Join(packs, "tmp_*")); err == nil {
 		for _, p := range tmp {
 			os.Remove(p)
+		}
+	}
+	if stranded, err := filepath.Glob(filepath.Join(packs, "pack-*.pack")); err == nil {
+		for _, p := range stranded {
+			base := strings.TrimSuffix(p, ".pack")
+			if _, err := os.Stat(base + ".idx"); errors.Is(err, fs.ErrNotExist) {
+				for _, ext := range []string{".pack", ".rev", ".keep"} {
+					os.Remove(base + ext)
+				}
+			}
+		}
+	}
+}
+
+// clearAllLeftovers runs clearLeftovers on every clone, and removes clones half made by an init
+// that was killed. For the start of the fetch service, before any fetch runs.
+func clearAllLeftovers(root string) {
+	if old, err := filepath.Glob(filepath.Join(root, ".init-*")); err == nil {
+		for _, dir := range old {
+			os.RemoveAll(dir)
+		}
+	}
+	if clones, err := filepath.Glob(filepath.Join(root, "*.git")); err == nil {
+		for _, dir := range clones {
+			clearLeftovers(dir)
 		}
 	}
 }
@@ -346,167 +379,6 @@ func hasCommit(ctx context.Context, dir, sha, home string) bool {
 	out, err := cmd.Output()
 	return err == nil && strings.TrimSpace(string(out)) == "commit"
 }
-
-// The socket protocol: one JSON request line, one JSON answer line, per connection.
-type fetchRequest struct {
-	Repo string `json:"repo"`
-	// The remote the asker's repos.json names: a fetcher that read another (one container
-	// restarted after the ConfigMap changed) refuses, rather than fill a clone the asker will
-	// not read.
-	Remote string `json:"remote"`
-	SHA    string `json:"sha"`
-}
-
-type fetchAnswer struct {
-	Error string `json:"error,omitempty"`
-	// Unavailable: no fetch ran, for a reason that is not the commit's (the configuration, a
-	// missing credential, a full volume). The head does not spend an attempt on it.
-	Unavailable bool `json:"unavailable,omitempty"`
-}
-
-var (
-	errVolumeFull   = errors.New("the clones volume is full")
-	errNoCredential = errors.New("the repository's credential is not available")
-)
-
-// maxFetchClients bounds the connections served at once; the worker makes one at a time.
-const maxFetchClients = 4
-
-// Serve answers fetch requests on the listener until ctx ends.
-func (f *Fetcher) Serve(ctx context.Context, l net.Listener, repos Repos) error {
-	go func() { <-ctx.Done(); l.Close() }()
-	slots := make(chan struct{}, maxFetchClients)
-	for {
-		conn, err := l.Accept()
-		if err != nil {
-			if ctx.Err() != nil {
-				return nil
-			}
-			if errors.Is(err, net.ErrClosed) {
-				return err
-			}
-			// Out of file descriptors, say: keep serving rather than kill the fetches running.
-			f.logf("accept: %v", err)
-			time.Sleep(time.Second)
-			continue
-		}
-		select {
-		case slots <- struct{}{}:
-			go func() {
-				defer func() { <-slots }()
-				f.handle(ctx, conn, repos)
-			}()
-		default:
-			conn.SetWriteDeadline(time.Now().Add(time.Second))
-			json.NewEncoder(conn).Encode(fetchAnswer{Error: busyAnswer})
-			conn.Close()
-		}
-	}
-}
-
-func (f *Fetcher) handle(ctx context.Context, conn net.Conn, repos Repos) {
-	defer conn.Close()
-	conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-	line, err := bufio.NewReader(&limitedReader{r: conn, left: 4096}).ReadBytes('\n')
-	if err != nil {
-		return
-	}
-	// A client that hangs up (it gave up, or the worker restarted) cancels its fetch, so no
-	// orphan holds the repository's lock or a connection slot.
-	ctx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	conn.SetReadDeadline(time.Time{})
-	go func() {
-		var b [1]byte
-		for {
-			if _, err := conn.Read(b[:]); err != nil {
-				cancel()
-				return
-			}
-		}
-	}()
-	var req fetchRequest
-	answer := fetchAnswer{}
-	if err := json.Unmarshal(line, &req); err != nil {
-		answer.Error = "bad request"
-	} else if repo, ok := repos[req.Repo]; !ok || repo.Remote == "" {
-		answer.Error, answer.Unavailable = "repository not configured for fetching", true
-	} else if repo.Remote != req.Remote {
-		answer.Error, answer.Unavailable = "the fetch service has another remote for this repository; restart the pod after changing repos.json", true
-	} else if err := f.Ensure(ctx, repo, req.SHA); err != nil {
-		answer.Error = err.Error()
-		answer.Unavailable = errors.Is(err, errVolumeFull) || errors.Is(err, errNoCredential)
-	}
-	conn.SetWriteDeadline(time.Now().Add(5 * time.Second))
-	json.NewEncoder(conn).Encode(answer)
-}
-
-// FetchClient asks the fetch container for a commit, waiting at most wait (and never past ctx).
-func FetchClient(socket string, wait time.Duration) func(context.Context, Repo, string) error {
-	return func(ctx context.Context, repo Repo, sha string) error {
-		ctx, cancel := context.WithTimeout(ctx, wait)
-		defer cancel()
-		conn, err := dialFetch(ctx, socket)
-		if err != nil {
-			return fmt.Errorf("%w: %v", ErrFetchUnavailable, err)
-		}
-		defer conn.Close()
-		if dl, ok := ctx.Deadline(); ok {
-			conn.SetDeadline(dl)
-		}
-		stop := context.AfterFunc(ctx, func() { conn.SetDeadline(time.Unix(1, 0)) })
-		defer stop()
-		if err := json.NewEncoder(conn).Encode(fetchRequest{Repo: repo.Name, Remote: repo.Remote, SHA: sha}); err != nil {
-			// Nothing has started: the service closed the connection (busy) before the request.
-			return fmt.Errorf("%w: %v", ErrFetchUnavailable, err)
-		}
-		line, err := bufio.NewReader(&limitedReader{r: conn, left: 4096}).ReadBytes('\n')
-		if err != nil {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
-			return fmt.Errorf("the fetch service did not answer: %w", err)
-		}
-		var answer fetchAnswer
-		if err := json.Unmarshal(line, &answer); err != nil {
-			return errors.New("the fetch service sent a bad answer")
-		}
-		if answer.Error == busyAnswer || answer.Unavailable {
-			return fmt.Errorf("%w: %s", ErrFetchUnavailable, answer.Error)
-		}
-		if answer.Error != "" {
-			return errors.New(answer.Error)
-		}
-		return nil
-	}
-}
-
-// fetchDialWait is how long a client keeps trying to reach the socket: the fetch container may
-// be starting or restarting, and a head must not fail for that alone.
-var fetchDialWait = time.Minute
-
-func dialFetch(ctx context.Context, socket string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(ctx, fetchDialWait)
-	defer cancel()
-	var d net.Dialer
-	for {
-		conn, err := d.DialContext(ctx, "unix", socket)
-		if err == nil {
-			return conn, nil
-		}
-		select {
-		case <-ctx.Done():
-			return nil, err
-		case <-time.After(time.Second):
-		}
-	}
-}
-
-// ErrFetchUnavailable is a fetch that never started: the fetch service could not be reached or
-// had no free connection. It says nothing about the commit.
-var ErrFetchUnavailable = errors.New("the fetch service is not available")
-
-const busyAnswer = "busy"
 
 // tailWriter keeps the last max bytes written.
 type tailWriter struct {
@@ -529,45 +401,4 @@ func (t *tailWriter) String() string {
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	return string(t.b)
-}
-
-type limitedReader struct {
-	r    interface{ Read([]byte) (int, error) }
-	left int
-}
-
-func (l *limitedReader) Read(p []byte) (int, error) {
-	if l.left <= 0 {
-		return 0, errors.New("line too long")
-	}
-	if len(p) > l.left {
-		p = p[:l.left]
-	}
-	n, err := l.r.Read(p)
-	l.left -= n
-	return n, err
-}
-
-// serveFetch is `code-intel fetch`: it listens on the socket and fetches into the clones volume.
-func serveFetch(ctx context.Context, socket string, f *Fetcher, repos Repos) error {
-	if err := os.MkdirAll(f.root, 0o750); err != nil {
-		return err
-	}
-	// Clones half made by a fetcher that was killed.
-	if old, err := filepath.Glob(filepath.Join(f.root, ".init-*")); err == nil {
-		for _, dir := range old {
-			os.RemoveAll(dir)
-		}
-	}
-	os.Remove(socket) // a socket a killed fetcher left
-	l, err := net.Listen("unix", socket)
-	if err != nil {
-		return err
-	}
-	if err := os.Chmod(socket, 0o660); err != nil {
-		l.Close()
-		return err
-	}
-	f.logf("fetcher listening on %s (%d repositories with a remote)", socket, len(f.locks))
-	return f.Serve(ctx, l, repos)
 }

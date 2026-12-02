@@ -31,10 +31,9 @@ type Worker struct {
 	// only, when set, restricts indexing to these languages (the local index command).
 	only map[string]bool
 	logf func(string, ...any)
-	// clones is code-intel's own clones volume, read-only here, and fetch asks the fetch
-	// container to bring a commit into a repository's clone (fetch.go).
-	clones string
-	fetch  func(ctx context.Context, repo Repo, sha string) error
+	// remote takes the snapshot of a repository with a remote from the fetch service, which
+	// keeps code-intel's clones in a pod of its own (fetchserve.go).
+	remote func(ctx context.Context, repo Repo, sha, dir string, lim SnapshotLimits) (Snapshot, error)
 	// free is the share of the index volume left free (freeShare when nil); tests replace it.
 	free func() (float64, error)
 }
@@ -78,20 +77,16 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	if err := os.Mkdir(src, 0o750); err != nil {
 		return fail(err)
 	}
-	checkout, err := w.checkout(ctx, repo, req.SHA)
+	snap, err := w.takeSnapshot(ctx, repo, req.SHA, src, job)
+	st.Snapshot = &snap
 	if err != nil {
-		// A fetch service that is starting, restarting or busy is not the commit's fault: that
-		// does not use up one of the head's attempts. A fetch that ran and failed does.
-		// On shutdown Loop gives the attempt back itself.
+		// A fetch service that is starting, restarting, busy or cut off is not the commit's
+		// fault: that does not use up one of the head's attempts. A fetch or snapshot that ran
+		// and failed does. On shutdown Loop gives the attempt back itself.
 		if errors.Is(err, ErrFetchUnavailable) && ctx.Err() == nil {
 			st.Attempts--
 		}
-		return fail(fmt.Errorf("fetch: %w", err))
-	}
-	snap, err := TakeSnapshot(ctx, checkout, req.SHA, src, job, w.snapshot)
-	st.Snapshot = &snap
-	if err != nil {
-		return fail(fmt.Errorf("snapshot: %w", err))
+		return fail(err)
 	}
 	var over []Unit
 	units, err := Detect(ctx, src, &over, func(lang string) bool {
@@ -171,20 +166,25 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	return st
 }
 
-// checkout is where the commit is read from: a repository with a remote is read from
-// code-intel's own clone, once the fetch container has the commit in it. A failed fetch fails the
-// head; it never falls back to another copy of the repository.
-func (w *Worker) checkout(ctx context.Context, repo Repo, sha string) (string, error) {
+// takeSnapshot writes the tree of sha into src. A repository with a remote is read from the
+// fetch service only; a failed fetch fails the head and never falls back to another copy of the
+// repository. Only the local index command names a checkout.
+func (w *Worker) takeSnapshot(ctx context.Context, repo Repo, sha, src, job string) (Snapshot, error) {
 	if repo.Remote == "" {
-		return repo.Checkout, nil
+		snap, err := TakeSnapshot(ctx, repo.Checkout, sha, src, job, w.snapshot)
+		if err != nil {
+			return snap, fmt.Errorf("snapshot: %w", err)
+		}
+		return snap, nil
 	}
-	if w.fetch == nil || w.clones == "" {
-		return "", errors.New("no fetch service is configured")
+	if w.remote == nil {
+		return Snapshot{}, errors.New("fetch: no fetch service is configured")
 	}
-	if err := w.fetch(ctx, repo, sha); err != nil {
-		return "", err
+	snap, err := w.remote(ctx, repo, sha, src, w.snapshot)
+	if err != nil {
+		return snap, fmt.Errorf("fetch: %w", err)
 	}
-	return ClonePath(w.clones, repo), nil
+	return snap, nil
 }
 
 func suffix(s string) string {

@@ -1,0 +1,124 @@
+# The fetch service: code-intel's only pod that reaches the forge. It keeps one bare clone per
+# configured repository on the code-intel-clones volume, fetches the commit the worker asks for
+# (by repository name and commit id; it never takes a URL from a caller), and streams the
+# commit's tree back as a tar. It mounts no volume of the reviewer's, and the worker never mounts
+# the clones.
+#
+# It holds the optional code-intel-fetch-credentials Secret (read-only forge tokens for private
+# repositories) and the code-intel-fetch-auth Secret, the shared secret the worker presents.
+# It needs no ServiceAccount token: nothing here talks to the API server.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: code-intel-fetch
+automountServiceAccountToken: false
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: code-intel-fetch
+  labels:
+    app.kubernetes.io/name: code-intel-fetch
+spec:
+  replicas: 1
+  strategy:
+    # The clones volume is ReadWriteOnce.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: code-intel-fetch
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: code-intel-fetch
+    spec:
+      serviceAccountName: code-intel-fetch
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      terminationGracePeriodSeconds: 30
+      # Pin the same image as deployment.yaml.
+      # imagePullSecrets:
+      #   - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        # The clones volume gains files with every fetch: change ownership only when the root
+        # does not match, not on every start.
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: fetch
+          image: ghcr.io/medici-finance/assay-pr-agent-code-intel:spike
+          imagePullPolicy: IfNotPresent
+          args: ["fetch"]
+          ports:
+            - name: fetch
+              containerPort: 8081
+          env:
+            # One fetch of one commit, one commit deep, from start to finish; streaming its
+            # snapshot gets as long again. A transfer that stays under 1 byte/s for two minutes
+            # is dropped sooner. Keep the worker's value (deployment.yaml) equal.
+            - name: CODE_INTEL_FETCH_TIMEOUT_SECONDS
+              value: "600"
+            # The keys repos.json names in "token". Absent for public repositories only.
+            - name: CODE_INTEL_FETCH_CREDENTIALS
+              value: /etc/code-intel-fetch
+          resources:
+            requests: {cpu: 100m, memory: 256Mi}
+            limits: {cpu: "1", memory: 1Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
+            - {name: clones, mountPath: /clones}
+            - {name: fetch-auth, mountPath: /etc/code-intel-fetch-auth, readOnly: true}
+            - {name: fetch-credentials, mountPath: /etc/code-intel-fetch, readOnly: true}
+            - {name: tmp, mountPath: /tmp}
+          readinessProbe:
+            httpGet: {path: /healthz, port: fetch}
+            periodSeconds: 10
+          livenessProbe:
+            httpGet: {path: /healthz, port: fetch}
+            periodSeconds: 30
+      volumes:
+        # code-intel's own clones. Not the reviewer's volume.
+        - name: clones
+          persistentVolumeClaim: {claimName: code-intel-clones}
+        - name: repos-config
+          configMap: {name: code-intel-repos}
+        - name: fetch-auth
+          secret:
+            secretName: code-intel-fetch-auth
+            defaultMode: 0440
+        # Read-only forge tokens for private repositories, one key per token, named by "token"
+        # in repos.json. Optional: public repositories need none, and the pod starts without it.
+        - name: fetch-credentials
+          secret:
+            secretName: code-intel-fetch-credentials
+            optional: true
+            defaultMode: 0440
+        - name: tmp
+          emptyDir: {sizeLimit: 64Mi}
+---
+# Reached by the worker only (network.yaml), at the address Kubernetes gives the worker in
+# CODE_INTEL_FETCH_SERVICE_HOST and _PORT.
+apiVersion: v1
+kind: Service
+metadata:
+  name: code-intel-fetch
+  labels:
+    app.kubernetes.io/name: code-intel-fetch
+spec:
+  type: ClusterIP
+  selector:
+    app.kubernetes.io/name: code-intel-fetch
+  ports:
+    - name: fetch
+      port: 8081
+      targetPort: fetch

@@ -9,5 +9,6 @@ resources:
   - rbac.yaml
   - storage.yaml
   - deployment.yaml
+  - fetch.yaml
   - service.yaml
   - network.yaml
