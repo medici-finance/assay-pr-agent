@@ -285,7 +285,7 @@ class CodeIntelSmokeScriptTests(unittest.TestCase):
             if output is not None:
                 env["DOCKER_STUB_OUTPUT"] = os.path.join(tmp, "output")
                 Path(env["DOCKER_STUB_OUTPUT"]).write_text(output)
-            # Without output the stub answers nothing, so the script reports failed queries.
+            # Without output the stub only records the calls: the checker is not run.
             run = subprocess.run(["sh", str(ROOT / "ci" / "smoke-code-intel.sh"), "code-intel:local"],
                                  capture_output=True, text=True, env=env, timeout=60)
             result = []
