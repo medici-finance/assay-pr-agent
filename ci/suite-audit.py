@@ -2,18 +2,21 @@
 
 Run from the repository root:
 
-    uv run --frozen --python 3.12 python ci/suite-audit.py --out audit.json
-    uv run --frozen --python 3.12 --with coverage==7.6.10 python ci/suite-audit.py --coverage --out audit.json
+    out="$(mktemp -d)"
+    uv run --frozen --python 3.12 python ci/suite-audit.py --out "$out/times.json"
+    uv run --frozen --python 3.12 --with coverage==7.6.10 python ci/suite-audit.py --coverage --out "$out/coverage.json"
 
 It runs the suite in this process as `python -m unittest discover -s tests` does and writes a JSON
 report. Without --coverage: the time of every test and the slowest 5%. With --coverage: the line and
 branch coverage of src/ and the tests whose covered lines and branches of src/ are a strict subset of
-another test's, and no times, which the tracer would skew; run it twice for both.
+another test's, the groups of tests that cover exactly the same, and no per-test times, which the
+tracer would skew; run it twice for both. Tests that fail or error are named, and left out of the
+coverage comparison.
 
 A strict subset is a candidate to look at, not a test to remove: a test can cover fewer lines than
 another and still assert something the other does not. The list is also only approximate. Coverage
-is per test function, so what a test covers through a subprocess, another thread, setUp or tearDown
-is not counted for it, and a test method inherited by several classes is counted once, under the
+is per test function, so what a test covers through a subprocess, another thread, another asyncio
+task, setUp or tearDown is not counted for it, and a test method inherited by several classes is counted once, under the
 class that defines it. A test's time likewise leaves out setUpClass and setUpModule. Coverage is not
 a dependency of the project; --coverage needs it supplied, as above.
 """
@@ -41,20 +44,24 @@ class _Timed(unittest.TextTestResult):
 
 def _run(start):
     _Timed.times = []
+    # As `python -m unittest` from the repository root: the working directory first on the path, not ci/.
+    here = os.path.dirname(os.path.abspath(__file__))
+    sys.path[:] = [os.getcwd()] + [entry for entry in sys.path if os.path.abspath(entry or ".") != here]
     suite = unittest.defaultTestLoader.discover(start)
     with open(os.devnull, "w") as quiet:
         result = unittest.TextTestRunner(resultclass=_Timed, verbosity=0, stream=quiet).run(suite)
     return result, list(_Timed.times)
 
 
-def _subsets(data):
-    """Each context (test) whose covered lines and arcs are a strict subset of another context's."""
+def _subsets(data, failed=()):
+    """Each context (test) whose covered lines and arcs are a strict subset of another context's, and the
+    groups of contexts that cover exactly the same. Contexts of failed tests are left out."""
     cover = defaultdict(set)
     files = data.measured_files()
     for name in files:
         for line, contexts in data.contexts_by_lineno(name).items():
             for context in contexts:
-                if context:
+                if context and not any(context == test or test.startswith(context + " ") for test in failed):
                     cover[context].add((name, line))
     if data.has_arcs():
         for context in list(cover):
@@ -74,7 +81,11 @@ def _subsets(data):
                   if other != context and len(cover[other]) > len(items) and items <= cover[other]]
         if larger:
             found[context] = sorted(larger, key=lambda other: len(cover[other]))[:3]
-    return len(cover), found
+    same = defaultdict(list)
+    for context, items in cover.items():
+        same[frozenset(items)].append(context)
+    equal = sorted(sorted(group) for group in same.values() if len(group) > 1)
+    return len(cover), found, equal
 
 
 def main(argv=None):
@@ -100,13 +111,16 @@ def main(argv=None):
             measure.stop()
     wall = time.perf_counter() - began
 
+    failed = sorted(test.id() for test, _ in result.failures + result.errors)
     report = {
         "tests": result.testsRun, "failures": len(result.failures), "errors": len(result.errors),
-        "skipped": len(result.skipped), "wall_seconds": round(wall, 1),
+        "skipped": len(result.skipped), "failed": failed,
+        # Under the tracer the suite runs slower: that wall time is labelled so, not compared with a plain run.
+        ("traced_wall_seconds" if measure is not None else "wall_seconds"): round(wall, 1),
     }
     if measure is None:
         times.sort(key=lambda row: -row[1])
-        slowest = times[:max(1, len(times) // 20)] if times else []
+        slowest = times[:max(1, -(-len(times) // 20))] if times else []
         report.update({
             "slowest_5_percent": [{"test": test, "seconds": round(seconds, 3)} for test, seconds in slowest],
             "slowest_5_percent_seconds": round(sum(seconds for _, seconds in slowest), 1),
@@ -125,7 +139,7 @@ def main(argv=None):
             # Nothing of --source ran in this process (a wrong path, or only subprocesses): still a report.
             totals = {"num_statements": 0, "num_branches": 0, "covered_lines": 0, "covered_branches": 0,
                       "percent_covered": 0.0}
-        contexts, found = _subsets(measure.get_data())
+        contexts, found, equal = _subsets(measure.get_data(), failed)
         statements, branches = totals["num_statements"], totals["num_branches"]
         report["coverage"] = {
             "combined_percent": round(totals["percent_covered"], 2),
@@ -133,6 +147,7 @@ def main(argv=None):
             "branch_percent": round(100 * totals["covered_branches"] / branches, 2) if branches else None,
             "tests_with_coverage": contexts,
             "strict_subsets": [{"test": test, "within": larger} for test, larger in sorted(found.items())],
+            "equal_coverage": equal,
         }
     with open(out_path, "w") as out:
         json.dump(report, out, indent=1)
@@ -141,8 +156,11 @@ def main(argv=None):
     else:
         cover = report["coverage"]
         detail = (f"lines {cover['line_percent']}%, branches {cover['branch_percent']}%, "
-                  f"{len(cover['strict_subsets'])} strict subsets")
-    print(f"Ran {report['tests']} tests in {report['wall_seconds']}s; {detail}")
+                  f"{len(cover['strict_subsets'])} strict subsets, {len(cover['equal_coverage'])} groups of equal coverage")
+    seconds = report.get("wall_seconds", report.get("traced_wall_seconds"))
+    print(f"Ran {report['tests']} tests in {seconds}s{' (traced)' if measure is not None else ''}; {detail}")
+    for test in failed:
+        print(f"FAILED {test}")
     return 0 if result.wasSuccessful() else 1
 
 
