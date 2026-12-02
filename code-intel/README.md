@@ -194,8 +194,8 @@ warm request never stands in a review's way:
 - it never queues a failed head again, so it spends none of a head's three attempts;
 - it is refused while less than a quarter of the index volume is free (or the free space cannot
   be read), and the worker drops a warm head instead of running it when the volume has filled
-  since; warming stops short of the last quarter, which stays for review-time indexing. Old
-  heads are still never deleted (see Known gaps).
+  since. No warm head starts with less than a quarter free; one run may then write up to one
+  head's indexes (160 MiB) past that. Old heads are still never deleted (see Known gaps).
 
 Warming loads nothing into the api container: heads are loaded by queries only, within the same
 bounds. Both triggers are off unless configured, and both fail closed: a refused, failed or

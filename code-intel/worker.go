@@ -330,6 +330,15 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		run, yielded, stop := w.yieldable(ctx, req, path, poll)
 		st := w.Index(run, req)
 		stop()
+		if yielded() {
+			// Index leaves its job directory to a cancelled run's caller, finished or not: it goes
+			// before the review starts, so two snapshots never share the scratch volume.
+			if old, err := filepath.Glob(filepath.Join(w.scratch, "job-*")); err == nil {
+				for _, dir := range old {
+					os.RemoveAll(dir)
+				}
+			}
+		}
 		if yielded() && ctx.Err() == nil && !complete(st) {
 			// A warm run gave the worker up to a waiting review: it is queued again, not counted as
 			// an attempt, and its entry stays, behind the review. What it wrote goes: the indexes it
@@ -342,12 +351,6 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			if published, err := filepath.Glob(filepath.Join(w.store.HeadDir(req.Repo, req.SHA), "*.scip")); err == nil {
 				for _, file := range published {
 					os.Remove(file)
-				}
-			}
-			// Removed before the review starts, so two snapshots never share the scratch volume.
-			if old, err := filepath.Glob(filepath.Join(w.scratch, "job-*")); err == nil {
-				for _, dir := range old {
-					os.RemoveAll(dir)
 				}
 			}
 			continue
