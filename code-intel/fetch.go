@@ -347,7 +347,8 @@ func (f *Fetcher) dropClone(dir string) {
 // the reserve, nor one whose repository's fetch runs or that a snapshot is read from. It never
 // waits, and removes nothing once the free space cannot be read. It reports whether the volume
 // is out of the reserve, still inside it, or unsure: another reclaim or fetch is running (and
-// may yet change it), or the free space could not be read.
+// may yet change it, so a volume inside the reserve while another fetch runs is unsure), or the
+// free space could not be read.
 //
 // took is the request's own: once a clone in use is taken for it, a later reclaim of the same
 // request takes none.
@@ -387,10 +388,10 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
-	if s := state(); s != reclaimInside || len(inUse) == 0 || *took {
-		return s
-	}
 	for _, c := range inUse {
+		if s := state(); s != reclaimInside || *took {
+			return s
+		}
 		if f.fetchesRunning() > 0 {
 			return reclaimUnsure
 		}
@@ -402,11 +403,13 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 		}
 		if dropped {
 			f.logf("removed the least recently used clone of %s, for the clones volume's reserve", c.repo)
-			*took = true
-			break // one per request
+			*took = true // one per request
 		}
 	}
-	return state()
+	if s := state(); s != reclaimInside || f.fetchesRunning() == 0 {
+		return s
+	}
+	return reclaimUnsure
 }
 
 // dropRetired removes every clone of no configured repository: after a fetch killed for the
@@ -444,13 +447,16 @@ func (f *Fetcher) cloneOwners() map[string]string {
 	return owner
 }
 
+// cloneName is the name ClonePath gives a clone: nothing else on the volume is ever removed.
+var cloneName = regexp.MustCompile(`^[0-9a-f]{32}(-sha256)?\.git$`)
+
 // otherClones lists the clones other than keep, those of no configured repository apart from the
 // rest, each least recently used first.
 func (f *Fetcher) otherClones(keep string, owner map[string]string) (retired, inUse []cloneDir) {
 	dirs, _ := filepath.Glob(filepath.Join(f.root, "*.git"))
 	for _, dir := range dirs {
 		info, err := os.Lstat(dir)
-		if dir == keep || err != nil || !info.IsDir() {
+		if dir == keep || err != nil || !info.IsDir() || !cloneName.MatchString(filepath.Base(dir)) {
 			continue
 		}
 		c := cloneDir{dir, owner[dir], info.ModTime()}

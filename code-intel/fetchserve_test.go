@@ -806,6 +806,28 @@ func TestAFullVolumeGivesUpRetiredClonesFirst(t *testing.T) {
 	}
 }
 
+// Only directories named as this service names its clones are taken: a mirror someone else put
+// on the volume stays, even when it is older than every clone.
+func TestAFullVolumeTakesOnlyItsOwnClones(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	retired := filepath.Join(f.root, strings.Repeat("ab", 16)+".git")
+	os.MkdirAll(filepath.Join(retired, "objects"), 0o750)
+	mirror := filepath.Join(f.root, "mirror.git")
+	os.MkdirAll(filepath.Join(mirror, "objects"), 0o750)
+	long := time.Now().Add(-time.Hour)
+	os.Chtimes(mirror, long, long)
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatalf("%v", err)
+	}
+	if _, err := os.Stat(mirror); err != nil {
+		t.Fatalf("a directory this service did not make was removed: %v", err)
+	}
+}
+
 // Another configured repository's clone, least recently used first, makes room too, but never one
 // a snapshot is being read from, nor one whose fetch is running.
 func TestAFullVolumeGivesUpAnotherRepositorysIdleClone(t *testing.T) {
@@ -1018,6 +1040,32 @@ func TestAFetchThatWorkedKeepsItsAnswerWhileAnotherReclaimRuns(t *testing.T) {
 	err := f.Ensure(context.Background(), repo, mainSHA)
 	f.reclaimMu.Unlock()
 	if err != nil {
+		t.Fatalf("%v", err)
+	}
+	if !hasCommit(context.Background(), ClonePath(f.root, repo, false), mainSHA, t.TempDir()) {
+		t.Fatal("the clone was dropped")
+	}
+}
+
+// A fetch that worked and leaves the volume inside its reserve while another repository's fetch
+// writes its pack keeps its clone and its answer, though no clone in use is left to take: that
+// pack may be all that holds the volume in the reserve.
+func TestAFetchThatWorkedKeepsItsAnswerWhileAnotherFetchRuns(t *testing.T) {
+	bare, mainSHA, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	f.minFree = 1 << 20
+	var calls atomic.Int32
+	f.free = func(string) (uint64, error) {
+		if calls.Add(1) == 1 {
+			return 1 << 30, nil // before the fetch
+		}
+		return 0, nil
+	}
+	f.mu.Lock()
+	f.fetching = 1 // another repository's fetch
+	f.mu.Unlock()
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
 		t.Fatalf("%v", err)
 	}
 	if !hasCommit(context.Background(), ClonePath(f.root, repo, false), mainSHA, t.TempDir()) {

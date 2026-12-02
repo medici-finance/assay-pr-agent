@@ -125,7 +125,8 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
   leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
-  reserve, or leaves it there, other clones make room first. Clones of no repository
+  reserve, or leaves it there, other clones make room first (only directories named as this
+service names its clones: nothing else on the volume is removed). Clones of no repository
   `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
   first, until the volume is out of the reserve. If it is still inside, one request takes at
   most one clone in use: the least recently used idle clone of another repository, or the
@@ -133,7 +134,7 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   writing its pack (which may be all that holds the volume in the reserve), none whose
   repository's fetch runs or that a snapshot is being streamed from, and nothing once the
   volume's free space cannot be read. A request does not wait for another request's reclaim:
-  if it cannot tell, it keeps its clone, and is answered as a full volume, uncharged (a fetch
+  if it cannot tell, or another fetch is writing its pack, it keeps its clone, and is answered as a full volume, uncharged (a fetch
   that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
   eating into the reserve (then every clone of no configured repository goes too, but no clone
   in use: a repository that does not fit beside the others needs a larger volume), that
