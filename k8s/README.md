@@ -289,7 +289,9 @@ kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-c
 kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
 ```
 
-This restarts the reviewer. To take the patch off again:
+This restarts the reviewer. If you have already applied the admission policies below, this
+rollout is the first one they judge: make it under watch as that section says.
+To take the patch off again:
 
 ```sh
 kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client-remove.yaml
@@ -303,7 +305,7 @@ does listing `reviewer-client-remove.yaml` in its place.
 
 **Pinning the account (opt-in).** `k8s/code-intel/opt-in/admission.yaml` lets only the pods of
 the `pr-agent` Deployment run as the `pr-agent` ServiceAccount, only that Deployment's ReplicaSets
-name it, and only a kubelet take its token, for a pod. A pod made by hand and
+name it, and only a kubelet ask for its token, for a pod. A pod made by hand and
 `kubectl create token pr-agent` are refused; a Job or another Deployment that names the account
 is accepted and gets no pod, which shows in its events. That includes the nightly warming CronJob
 (`warm.yaml`), which runs as the account: use one or the other. It needs Kubernetes 1.30 or
@@ -325,7 +327,11 @@ Both listed means the controllers have accounts of their own, which is the first
 are not listed, or to be sure, read the name from the API server's audit log, where you have
 one: the `user.username` of a `create` of `replicasets` and of `pods` made by a controller. A
 name of neither form goes into the two lists in the file before you apply it; if you cannot find
-the name out, leave the component off. Neither check is proof. The reviewer's next rollout is,
+the name out, leave the component off. The token rule names the kubelet too: it accepts a
+`system:node:` user of the group `system:nodes`, as kubelets are named where the API server runs
+the `Node` authorizer (`--authorization-mode` includes `Node`; kubeadm's does). Where kubelets
+act under another name, the reviewer's new pod never gets its token and does not start. Neither
+check is proof. The reviewer's next rollout is,
 so make it under watch:
 
 ```sh
@@ -338,8 +344,10 @@ kubectl -n pr-agent get events --field-selector type=Warning
 
 The second line is expected to fail, with `ValidatingAdmissionPolicy
 'pr-agent-serviceaccount-tokens' ... denied request: A token of the pr-agent ServiceAccount is
-issued only to a kubelet, for a pod.` The policies take a second or two to take effect, so run
-as a block it usually prints nothing the first time: run it again on its own. The restart only
+issued only to a kubelet, for a pod.` Run these one at a time. The policies take a second or
+two to take effect: repeat the second line until it is refused, and only then restart, or the
+new pod can be admitted before the policies hold and the rollout proves nothing. Run the last
+line in a second terminal while the status waits, and again until the rollout ends. The restart only
 tests anything once the reviewer runs as the account (`reviewer-client.yaml`, above). Its old pod
 is stopped first, which can take its 30-second grace period, and nothing is admitted or refused
 before it is gone. If a policy then refuses the new one, the reviewer has no running pod until
@@ -361,6 +369,10 @@ restart the controller does try again by itself, 22 seconds after a minute of re
 cluster and later the longer it was refused. Whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or
 exec into or debug its pods, is not stopped by the policies, and a ReplicaSet, a pod or a token
 from before they were applied is not looked at again (such a ReplicaSet still gets new pods).
+Nor do they look at Secrets: whoever may create a Secret in `pr-agent` can still have a
+long-lived token of the account written into one (type `kubernetes.io/service-account-token`).
+Such a token carries no audience of its own, so code-intel refuses it unless the API server's
+`--api-audiences` lists the service's audience, but the API server accepts it as `pr-agent`.
 
 To remove the service, take the client patch off the reviewer first (without the account its
 next pod would not start), then `kubectl delete -k k8s/code-intel`, which also deletes the index

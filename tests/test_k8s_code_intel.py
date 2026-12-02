@@ -138,14 +138,20 @@ class CodeIntelManifestTests(unittest.TestCase):
             self.assertNotIn("admissionregistration", path.read_text(), path.name)
         kustomization = yaml.safe_load((MANIFESTS / "kustomization.yaml").read_text())
         self.assertFalse([name for name in kustomization["resources"] if "opt-in" in name or "admission" in name])
-        # The opt-in directory holds that one file, and no kustomization that could pull it in.
-        self.assertEqual([path.name for path in ADMISSION.parent.iterdir()], [ADMISSION.name])
+        # The opt-in directory holds that one manifest, and no kustomization that could pull it in.
+        # Other files (an editor's backup, a Finder record) apply nothing and are ignored.
+        manifests = [path.name for path in ADMISSION.parent.iterdir()
+                     if path.suffix in (".yaml", ".yml", ".json") or path.name.lower().startswith("kustomization")]
+        self.assertEqual(manifests, [ADMISSION.name])
 
     def test_the_opt_in_policies_pin_the_callers_account_to_the_reviewer_deployment(self):
         documents_ = [d for d in yaml.safe_load_all(ADMISSION.read_text()) if d]
         admission = {(d["kind"], d["metadata"]["name"]): d for d in documents_}
         self.assertEqual(len(admission), len(documents_))  # none written twice
         self.assertEqual({kind for kind, _ in admission}, {POLICY, BINDING})
+        # The tokens policy and its binding come last: kubectl applies and deletes in file order,
+        # so the README's `create token` check stands for all three.
+        self.assertEqual([d["metadata"]["name"] for d in documents_[-2:]], [f"{CALLER}-serviceaccount-tokens"] * 2)
         policies = {name: d["spec"] for (kind, name), d in admission.items() if kind == POLICY}
         bindings = {name: d["spec"] for (kind, name), d in admission.items() if kind == BINDING}
         prefix = f"{CALLER}-serviceaccount-"
@@ -276,6 +282,8 @@ class CodeIntelManifestTests(unittest.TestCase):
         # Backing out waits for the token to be issued again before it restarts the reviewer.
         self.assertEqual(blocks[2].splitlines(keepends=True), [f"kubectl delete -f {path}\n", token, *restart])
         self.assertIn("repeat the second line until it succeeds, and only then restart", " ".join(pinning.split()))
+        # Applying, too, waits for the token to be refused before the restart is the test.
+        self.assertIn("repeat the second line until it is refused, and only then restart", " ".join(pinning.split()))
 
     def test_the_removal_patch_takes_back_all_the_client_patch_gives(self):
         [given] = documents({"reviewer-client.yaml"})
