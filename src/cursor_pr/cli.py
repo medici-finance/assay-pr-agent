@@ -1410,17 +1410,23 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         # not already leave those findings out: the existing entries complete it.
         written = []
         if project is not None and state is not None:
+            summary, body = summary_paths()[1][0], body_digest(text)
             try:
                 for path in record_paths():
-                    if screened or set(map(finding_id, left_out)) - set(recorded_ids(path) or ()):
-                        written.append((path, add_left_out(path, left_out, summary_paths()[1][0], body_digest(text))))
+                    # Only the entries this post's confirmation can never supersede complete a known replay.
+                    if screened or set(map(finding_id, left_out)) - set(
+                            recorded_ids(path, excluding=other_bodies(path, summary, body)) or ()):
+                        written.append((path, add_left_out(path, left_out, summary, body)))
             except OSError as error:
                 for issue in left_out:
                     issue.pop("refused", None)
+                for path, name in written:  # Nothing is posted: an entry already written is of a body never posted.
+                    mark_failed(path, name)
                 raise ReviewError("The findings left out of the summary could not be recorded "
                                   f"({type(error).__name__})") from error
-        created, before = [], superseded_now(text)
+        created = []
         try:
+            before = superseded_now(text)
             recorded = post_comment(project, int(number), head, text, state, created=created, **options)
         except BaseException as error:
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
@@ -1767,17 +1773,18 @@ def record_items(path, suffix):
     return [item for _, item in record_files(path, suffix)]
 
 
-def recorded_ids(path):
-    """Every finding identity the record at `path` holds, or None. Each entry names the summary (its fitted
-    retry key) and the body it was written for, before that body was posted. A confirmation that a body was
-    posted names the entries of other bodies of its summary already there: those bodies never reached the forge
-    and left nothing out, so those entries stop counting unless their own body is confirmed as well. Every other
-    entry counts: with no body confirmed, as after a stop between the post and its confirmation, and any entry
-    written after the confirmation. The entries of an earlier build (a plain list) and its single file, at the
-    same name without the directory suffix, count always."""
+def recorded_ids(path, excluding=()):
+    """Every finding identity the record at `path` holds, leaving out the entries named in `excluding`, or None.
+    Each entry names the summary (its fitted retry key) and the body it was written for, before that body was
+    posted. A confirmation that a body was posted names the entries of other bodies of its summary whose post
+    had failed before it: those bodies never reached the forge and left nothing out, so those entries stop
+    counting unless their own body is confirmed as well. Every other entry counts: with no body confirmed, as
+    after a stop between the post and its confirmation, a pending entry, and any entry written after the
+    confirmation. The entries of an earlier build (a plain list) and its single file, at the same name without
+    the directory suffix, count always."""
     if path is None:
         return None
-    entries = record_files(path, ".json")
+    entries = [(name, entry) for name, entry in record_files(path, ".json") if name not in excluding]
     try:
         entries.append((None, json.loads(path.with_name(path.name.removesuffix(".d")).read_text(encoding="utf-8"))))
     except (OSError, ValueError):

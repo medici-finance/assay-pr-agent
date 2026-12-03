@@ -644,6 +644,82 @@ class FallbackTests(unittest.TestCase):
             cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
         self.assertTrue(replay["findings"][1].get("refused"))
 
+    def test_a_known_replay_covered_only_by_entries_its_confirmation_supersedes_writes_its_own(self):
+        # Two earlier reduced bodies, each leaving out one finding, failed to post. A replay takes the known path
+        # and leaves out both. Should its post create the comment (its marker gone between the check and the
+        # post), its confirmation supersedes both failed entries: the replay needs an entry of its own body.
+        refused, posts = ["A-ONLY"], []
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if refused[0] and refused[0] in body:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                raise ReviewError("The forge is unavailable")
+
+        def value():
+            return report(finding(1), finding(2, "It names A-ONLY."), finding(3, "It names B-ONLY."))
+
+        def created_post(*args, created=None, **kwargs):
+            created.append(True)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            for token in ("A-ONLY", "B-ONLY"):
+                refused[0] = token
+                with self.assertRaises(ReviewError):
+                    cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            refused[0] = None
+            with patch.object(cli, "source_posted_marker", return_value=(True, True)), \
+                    patch.object(cli, "post_comment", side_effect=created_post):
+                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            replay = value()
+            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
+        self.assertEqual([bool(issue.get("refused")) for issue in replay["findings"]], [False, True, True])
+
+    def test_an_entry_left_behind_by_a_record_that_could_not_be_written_is_marked_failed(self):
+        # The summary's own record took the entry, the record by findings did not: nothing is posted, so the
+        # entry already written is of a body that was never posted.
+        capped = report(finding(1), finding(2, "It names HELPER-ONLY."))
+        real, calls = cli.add_left_out, []
+
+        def second_fails(path, *args):
+            calls.append(path)
+            if len(calls) == 2:
+                raise OSError("full")
+            return real(path, *args)
+
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge), \
+                patch.object(cli, "add_left_out", side_effect=second_fails):
+            with self.assertRaises(ReviewError):
+                cli.publish("acme/app#1", HEAD, capped, project=project(tmp), state=Path(tmp))
+            entries = list(calls[0].glob("*.json"))
+            self.assertEqual(len(entries), 1)
+            self.assertTrue(entries[0].with_suffix(".failed").is_file())
+        self.assertFalse(any(issue.get("refused") for issue in capped["findings"]))
+
+    def test_a_record_that_cannot_be_listed_before_the_post_leaves_no_finding_marked(self):
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+
+        value, real, calls = report(finding(1), finding(2, "It names HELPER-ONLY.")), cli.other_bodies, []
+
+        def listing(path, *args):
+            calls.append(path)
+            if len(calls) > 2:  # The whole summary's post lists both records first; the fallback's cannot.
+                raise PermissionError("denied")
+            return real(path, *args)
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge), \
+                patch.object(cli, "other_bodies", side_effect=listing):
+            with self.assertRaises(PermissionError):
+                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
+        self.assertFalse(any(issue.get("refused") for issue in value["findings"]))
+
     def test_a_renewed_refusal_of_the_same_body_counts_again(self):
         # A reduced body failed to post, the whole summary was posted and confirmed, then the helper refused the
         # same finding again and the fallback rendered the same reduced body. Its post is only checked against
