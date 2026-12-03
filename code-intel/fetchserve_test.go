@@ -1256,6 +1256,44 @@ func TestACanceledReclaimTakesNoMoreClones(t *testing.T) {
 	}
 }
 
+// A clone used after reclaim listed the candidates is judged by when it was used, read again
+// under its repository's lock: one now newer than the next candidate is skipped for that one.
+func TestAReclaimReadsACandidatesUseAgainUnderItsLock(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{a, b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bDir, cDir := ClonePath(f.root, b, false), ClonePath(f.root, c, false)
+	older, old := time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, older, older)
+	os.Chtimes(cDir, old, old)
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir, cDir)
+	used := false
+	f.beforeTake = func() {
+		if !used { // b's snapshot is served after the candidates were listed
+			used = true
+			now := time.Now()
+			os.Chtimes(bDir, now, now)
+		}
+	}
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(bDir); err != nil {
+		t.Fatalf("the clone just used was taken: %v", err)
+	}
+	if _, err := os.Stat(cDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the least recently used clone was kept: %v", err)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
