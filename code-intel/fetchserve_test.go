@@ -1440,6 +1440,26 @@ func TestAReclaimThatRanOutIsNotCanceled(t *testing.T) {
 	}
 }
 
+// A request that already took its one clone in use would take no more anyway: its request
+// being gone is not what stopped the reclaim, so it is not answered canceled.
+func TestAReclaimThatHadTakenItsCloneIsNotCanceled(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b}
+	f.locks[b.Name] = make(chan struct{}, 1)
+	bDir := madeClone(t, ClonePath(f.root, b, false))
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	took := true
+	if r := f.reclaim(ctx, ClonePath(f.root, a, false), &took); r != reclaimInside {
+		t.Fatalf("a reclaim that had taken its clone answered %v", r)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {

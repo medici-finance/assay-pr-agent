@@ -162,8 +162,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   is read again with the take), none whose
   repository's fetch runs or that a snapshot is being streamed from, and nothing once the
   volume's free space cannot be read, or once the request is gone (its caller hung up or its
-  deadline passed); a request gone while the volume is still in its reserve keeps its own clone
-  and ends with its context's error, uncharged. A request does not wait for another request's
+  deadline passed); a request whose reclaim stopped so, with clones still to take and the volume
+  still in its reserve, keeps its own clone and ends with its context's error, uncharged (one
+  whose reclaim had nothing left to take is a reclaim not enough, below). A request does not wait for another request's
   reclaim: if it cannot tell, or another fetch is writing its pack, it keeps its clone, and is
   answered as a full volume, uncharged (a fetch that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
   eating into the reserve (then every marked clone of no configured repository goes too, but no clone

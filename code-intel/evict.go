@@ -211,7 +211,8 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	prefix := repoID(repo) + "-"
 	// Zero-padded, so the names of one repository sort by sequence.
 	name := fmt.Sprintf("%s%020d-%s.json", prefix, seq, sha)
-	if limit > 0 {
+	// Fewer notes than the bound on disk is room, read no further.
+	if limit > 0 && len(s.notes("")) >= limit {
 		// Past the bound only in the place of a note of this head that holds one itself.
 		replaces := false
 		tips := map[string]int64{}

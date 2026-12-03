@@ -577,12 +577,12 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// goes back among the rest; on its next turn it is taken without that check, so this ends.
 	remaining := inUse
 	deferred := map[string]bool{}
-	for len(remaining) > 0 && !stopped {
+	for len(remaining) > 0 && !stopped && !*took { // one per request: then none would be taken
 		if ctx.Err() != nil {
 			stopped = true
 			break
 		}
-		if *took || state() != reclaimInside {
+		if state() != reclaimInside {
 			break // the last answer below sees a fetch that runs meanwhile too
 		}
 		for i := range remaining {
