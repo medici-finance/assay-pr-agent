@@ -408,7 +408,9 @@ def quoted_lines(code, lines, start, end, budget=None, base=False):
     variants = [*folded_rows(rows), *folded_rows([numbered_row(row, base) for row in rows])]
     # The cited lines can hold the quote only with as many rows of code as it has: a quote with more
     # rows than lines cited, or a citation of a whole file for one quoted line, is settled by count.
-    count = max(len(quote) for quote in variants)
+    # The count for that second case is of every row written, elision and hunk rows included, because
+    # such a row may be the file's own code and the quote exact.
+    written = sum(1 for row in engine.LINE_ENDING.split(code) if row.strip(" \t"))
     if end - start + 1 < min(len(quote) for quote in variants):
         return None, False
     window, plain, code_rows = {}, {}, 0
@@ -419,7 +421,7 @@ def quoted_lines(code, lines, start, end, budget=None, base=False):
                 return None, True
             window[number], plain[number] = folded(value), value
             code_rows += bool(window[number]) and start <= number <= end
-            if code_rows > count + QUOTE_OFFSET:
+            if code_rows > written + QUOTE_OFFSET:
                 return None, False
     if exact_quote(code, lines, start, end, plain):
         return (start, end), False
@@ -466,7 +468,9 @@ def quote_mismatch(why, code, lines, start, end, base=False):
     cited = [row for row in cited if row]
     # The reading of the quote under which its rows match the cited ones furthest is the one described.
     def read(rows):
-        return next((index for index, (row, line) in enumerate(zip(rows, cited)) if row != line), None)
+        index = next((index for index, (row, line) in enumerate(zip(rows, cited)) if row != line), None)
+        # A quote longer than the lines it cites: its first row past them is the unmatched one.
+        return len(cited) if index is None and len(rows) > len(cited) else index
     # A reading under which no row differs ranks first, then the one whose rows match furthest, and
     # of two that match as far, the one with the copied markers dropped.
     described = max(((read(rows), rows) for rows in reversed(variants) if rows),

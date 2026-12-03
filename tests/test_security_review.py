@@ -344,6 +344,19 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         # The row is on lines 1 and 4; the citation is line 3.
         self.assertEqual(note({"a.py": {1: "a\n", 2: "x\n", 3: "x\n", 4: "a\n"}}, 3, "a"), (1, 4))
 
+    def test_an_exact_quote_whose_rows_look_like_elisions_is_kept_and_names_its_first_unmatched_row(self):
+        # A stub's "..." bodies are the file's own code: an exact quote of them is kept.
+        stub = {"a.py": {1: "def f(): ...\n", 2: "    ...\n", 3: "    ...\n", 4: "    ...\n"}}
+        [kept] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="S", line=1, end_line=4,
+                                                             relevant_code="def f(): ...\n    ...\n    ...\n    ...")])),
+                                       stub)["findings"]
+        self.assertEqual((kept["line"], kept["end_line"]), (1, 4))
+        # A quote with more rows than the lines it cites names the first row past them.
+        [longer] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="L", line=1, end_line=2,
+                                                             relevant_code="a\nb\nc")])),
+                                         {"a.py": {1: "a\n", 2: "b\n", 3: "d\n"}})["dropped"]
+        self.assertEqual((longer["quote_rows"], longer["unmatched_quote_row"], longer["row_found_at_line"]), (3, 3, None))
+
     def test_the_row_count_is_settled_and_the_exact_quote_is_charged_within_the_budget(self):
         lines = {1: "a\n", 2: "b\n"}
         spent = engine.EvidenceBudget()
@@ -370,9 +383,10 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         self.assertEqual((kept["line"], kept["end_line"]), (2, 2))
         # One reading matches the cited line and another a neighbour: the cited line wins.
         plus = {"a.md": {4: "x\n", 5: "+x\n"}}
-        [kept] = security.parse_answer(envelope(answer([dict(SHELL, file="a.md", line=4, end_line=4,
-                                                             relevant_code="4 +x")])), plus)["findings"]
-        self.assertEqual((kept["line"], kept["end_line"]), (4, 4))
+        for quote in ("4 +x", "+x"):  # Read as written the second quote is the neighbour's line.
+            [kept] = security.parse_answer(envelope(answer([dict(SHELL, file="a.md", line=4, end_line=4,
+                                                                 relevant_code=quote)])), plus)["findings"]
+            self.assertEqual((kept["line"], kept["end_line"]), (4, 4))
         # A deleted file's base numbers are a copied number; on head lines "6: " is code.
         numbered = {"a.py": {6: "foo\n", 7: "bar\n"}}
         [dropped] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="N", line=7, end_line=7,
