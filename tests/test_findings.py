@@ -409,7 +409,7 @@ class DroppedSummaryTests(unittest.TestCase):
         dropped = [{"path": "@all", "line": 17, "reason": "cited line outside the reviewed patch"},
                    {"path": "b.py", "line": 3, "reason": "cited line outside the reviewed patch"},
                    {"path": "c.py", "line": None, "reason": "malformed finding"}]
-        with patch.object(cli, "post_comment", side_effect=lambda *args, **_: posts.append(args[3])):
+        with patch.object(cli, "post_comment", side_effect=lambda *args: posts.append(args[3])):
             cli.publish("org/repo#1", "a" * 40, self.report(state="findings-dropped", dropped=dropped,
                                                             comment_request=True))
             cli.publish("org/repo#1", "a" * 40, self.report())
@@ -984,7 +984,7 @@ class QuotedEvidenceTests(unittest.TestCase):
         report = {"provider": "cursor", "state": "reviewed", "checks": [], "omitted": [], "findings": [
             {"path": "a.py", "line": 1, "title": "t", "message": "m", "evidence": "unverified"},
             {"path": "a.py", "line": 1, "title": "t", "message": "m", "evidence": "verified"}]}
-        with patch.object(cli, "post_comment", side_effect=lambda *args, **_: posts.append(args[3])):
+        with patch.object(cli, "post_comment", side_effect=lambda *args: posts.append(args[3])):
             cli.publish("org/repo#1", "a" * 40, report)
             cli.publish("org/repo#1", "a" * 40, dict(report, findings=report["findings"][1:]))
         self.assertIn("Could not verify quoted code for 1 model finding.", posts[0])

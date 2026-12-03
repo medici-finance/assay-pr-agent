@@ -235,11 +235,8 @@ def publication_keys(project, number, head, body, dedupe_body=None, legacy_dedup
 
 
 def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None,
-                 keep=None, created=None):
+                 keep=None):
     """Publish `body` once per change and head.
-
-    `created`, a list, gets True appended when this call posted the comment and False when the forge only
-    checked one posted earlier under the same keys, decided under the keys' lock.
 
     `keep` is a short record about this body (the findings it holds), written beside the receipt under the same
     lock before the forge call. The call returns the record that goes with the comment the change shows: `keep`
@@ -300,8 +297,6 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
             run_forge("comment", project, publication=publication(project, number, head, body, posted))
         except (ReviewError, subprocess.TimeoutExpired, json.JSONDecodeError) as err:
             raise ForgeCommentError(str(err) or type(err).__name__) from err
-        if created is not None:
-            created.append(not posted)
         if marker is not None:
             try:
                 # One atomic marker both confirms this request and deduplicates the exact summary.

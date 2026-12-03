@@ -1,7 +1,6 @@
 """A finding that quotes text shaped like personal data still publishes: the span is redacted, a finding the
 forge helper refuses anyway is left out and counted, and a refusal that stops the summary is named."""
 import hashlib
-import json
 import os
 import shutil
 import subprocess
@@ -435,35 +434,6 @@ class FallbackTests(unittest.TestCase):
         self.assertTrue(replay["findings"][0].get("refused"))
         self.assertEqual([bool(issue.get("refused")) for issue in again["findings"]], [True, False, False])
 
-    def test_a_summary_that_was_never_posted_leaves_no_record_behind(self):
-        # The summary without finding 2 fails to post. The helper then accepts finding 2 and the whole summary is
-        # posted: finding 2 is in it, so neither a replay that skips it nor a later run keeps finding 2 out.
-        refusing, failing, posts = [True], [True], []
-
-        def forge(verb, project, *, publication, **_):
-            body = publication["Body"]
-            if refusing[0] and "HELPER-ONLY" in body:
-                raise ReviewError(REFUSAL.replace("comment", verb, 1))
-            if verb == "comment" and not publication["AlreadyPosted"]:
-                if failing[0]:
-                    raise ReviewError("pr-agent-forge comment exited 1: POST https://api.github.com/x: 502 Bad Gateway")
-                posts.append(body)
-
-        def value():
-            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
-            with self.assertRaises(ForgeCommentError):
-                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            refusing[0] = failing[0] = False
-            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            replay, later = value(), value()
-            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
-            cli.publish("acme/app#1", HEAD, later, project=project(tmp), state=Path(tmp))
-        self.assertEqual(len(posts), 1)
-        self.assertIn("` Finding 2 `", posts[0])
-        self.assertFalse(any(issue.get("refused") for issue in replay["findings"] + later["findings"]))
-
     def test_a_record_that_cannot_be_written_fails_the_publication_before_the_post(self):
         # A replay can take the summary as posted from its receipt alone: without the record, it would send the
         # finding left out to the line comments and the check run. Nothing is posted instead.
@@ -483,22 +453,6 @@ class FallbackTests(unittest.TestCase):
         self.assertIn("could not be recorded", str(failed.exception))
         self.assertEqual(posts, [])
         self.assertFalse(any(issue.get("refused") for issue in value["findings"]))
-
-    def test_a_summary_stopped_between_its_post_and_its_confirmation_keeps_its_record(self):
-        # The receipt can confirm the summary before this run confirms its body: the entry written before the
-        # post counts for a replay that skips the summary.
-        def forge(verb, project, *, publication, **_):
-            if "HELPER-ONLY" in publication["Body"]:
-                raise ReviewError(REFUSAL.replace("comment", verb, 1))
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge), \
-             patch.object(cli, "confirm_posted", side_effect=SystemExit("stopped")):
-            with self.assertRaises(SystemExit):
-                cli.publish("acme/app#1", HEAD, report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3)),
-                            project=project(tmp), state=Path(tmp))
-            replay = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
-            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
-        self.assertEqual([bool(issue.get("refused")) for issue in replay["findings"]], [False, True, False])
 
     def test_a_finding_refused_only_for_its_verification_details_is_left_out(self):
         # The row itself is clean; its verification line quotes what the helper refuses. Asked about together,
@@ -521,104 +475,11 @@ class FallbackTests(unittest.TestCase):
         self.assertIn(cli.LEFT_OUT_ROW, sent[0])
         self.assertTrue(value["findings"][1].get("refused"))
 
-    def test_a_body_the_forge_only_checked_is_never_confirmed(self):
-        # The summary without finding 2 was posted, but its confirmation was lost. The helper then accepts the
-        # whole summary, which the forge only checks against the one posted: confirming it would stop counting
-        # the entry of the body the forge shows, and a replay would send finding 2 to the check run.
-        refusing, posts = [True], []
-
-        def forge(verb, project, *, publication, **_):
-            body = publication["Body"]
-            if refusing[0] and "HELPER-ONLY" in body:
-                raise ReviewError(REFUSAL.replace("comment", verb, 1))
-            if verb == "comment" and not publication["AlreadyPosted"]:
-                posts.append(body)
-
-        def value():
-            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
-            with patch.object(cli, "confirm_posted"):  # Lost: a stop, or a write that failed.
-                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            refusing[0] = False
-            # Without the summary's own record the run takes the plain path, as when that record is missing.
-            own = [path for path in Path(tmp).glob("publications/*.left-out.d")
-                   if not cli.left_out_record(project(tmp), 1, HEAD, Path(tmp), value()["findings"]) == path]
-            self.assertEqual(len(own), 1)
-            shutil.rmtree(own[0])
-            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            replay = value()
-            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
-        self.assertEqual(len(posts), 1)
-        self.assertNotIn("HELPER-ONLY", posts[0])
-        self.assertTrue(replay["findings"][1].get("refused"))
-
-    def test_post_comment_tells_whether_it_created_the_comment(self):
-        created = []
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge"):
-            for _ in range(2):
-                source.post_comment(project(tmp), 1, HEAD, "Body.\n", Path(tmp), created=created)
-        self.assertEqual(created, [True, False])
-
     def test_a_record_naming_a_finding_not_rendered_still_leaves_out_the_others(self):
         capped = report(finding(1), finding(2), finding(3))["findings"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.left-out.d"
-            cli.add_left_out(path, [finding(9), capped[1]], "key", "body")
-            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
-
-    def test_an_entry_of_a_body_never_posted_stops_counting_once_another_is_confirmed(self):
-        capped = report(finding(1), finding(2), finding(3))["findings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "summary.left-out.d"
-            cli.mark_failed(path, cli.add_left_out(path, [capped[0]], "key", "reduced"))  # Its post failed.
-            cli.add_left_out(path, [capped[2]], "other", "its body")
-            self.assertEqual(cli.recorded_left_out(path, capped), [capped[0], capped[2]])  # Nothing confirmed.
-            cli.confirm_posted(path, "key", "whole")
-            self.assertEqual(cli.recorded_left_out(path, capped), [capped[2]])
-            cli.confirm_posted(path, "key", "reduced")  # Both bodies were taken: what either left out counts.
-            self.assertEqual(cli.recorded_left_out(path, capped), [capped[0], capped[2]])
-            cli.add_left_out(path, [capped[0]], "key", "reduced")
-            self.assertEqual(len(list(path.glob("*.json"))), 3)  # Each attempt adds an entry of its own.
-
-    def test_an_entry_written_after_another_body_was_confirmed_still_counts(self):
-        # The whole body was taken, then the helper's rules tightened: a later run left a finding out of a body it
-        # only checked against that comment. Only entries already there when a body was confirmed stop counting.
-        capped = report(finding(1), finding(2), finding(3))["findings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "summary.left-out.d"
-            cli.mark_failed(path, cli.add_left_out(path, [capped[0]], "key", "reduced"))  # Its post failed.
-            cli.confirm_posted(path, "key", "whole")
-            cli.add_left_out(path, [capped[1]], "key", "stricter")
-            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
-
-    def test_an_entry_in_a_record_made_by_another_writer_still_syncs_the_record_itself(self):
-        # An earlier attempt made the directory, but could not sync it or was still syncing it. The entry this
-        # writer adds is durable only once the directory is too.
-        capped = report(finding(1))["findings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "summary.left-out.d"
-            path.mkdir(mode=0o700)
-            opened, real = [], os.open
-
-            def recording(target, *args, **kwargs):
-                opened.append(Path(target))
-                return real(target, *args, **kwargs)
-
-            with patch.object(cli.os, "open", side_effect=recording):
-                cli.add_left_out(path, [capped[0]], "key", "reduced")
-            self.assertIn(Path(tmp), opened)
-
-    def test_an_entry_whose_post_is_still_pending_is_never_superseded(self):
-        # A stricter run wrote its entry and is still posting (a check against the comment another run is
-        # creating). That run's confirmation lists the record before its post: the pending entry is there, but
-        # nothing says its post failed, so it keeps counting.
-        capped = report(finding(1), finding(2), finding(3))["findings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "summary.left-out.d"
-            cli.add_left_out(path, [capped[1]], "key", "stricter")
-            before = cli.other_bodies(path, "key", "whole")
-            cli.confirm_posted(path, "key", "whole", before)
+            cli.add_left_out(path, [finding(9), capped[1]])
             self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
 
     def test_a_replay_of_known_omissions_writes_nothing_and_survives_a_failed_write(self):
@@ -645,205 +506,13 @@ class FallbackTests(unittest.TestCase):
             cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
         self.assertTrue(replay["findings"][1].get("refused"))
 
-    def test_a_known_replay_covered_only_by_entries_its_confirmation_supersedes_writes_its_own(self):
-        # Two earlier reduced bodies, each leaving out one finding, failed to post. A replay takes the known path
-        # and leaves out both. Should its post create the comment (its marker gone between the check and the
-        # post), its confirmation supersedes both failed entries: the replay needs an entry of its own body.
-        refused, posts = ["A-ONLY"], []
-
-        def forge(verb, project, *, publication, **_):
-            body = publication["Body"]
-            if refused[0] and refused[0] in body:
-                raise ReviewError(REFUSAL.replace("comment", verb, 1))
-            if verb == "comment" and not publication["AlreadyPosted"]:
-                raise ReviewError("The forge is unavailable")
-
-        def value():
-            return report(finding(1), finding(2, "It names A-ONLY."), finding(3, "It names B-ONLY."))
-
-        def created_post(*args, created=None, **kwargs):
-            created.append(True)
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
-            for token in ("A-ONLY", "B-ONLY"):
-                refused[0] = token
-                with self.assertRaises(ReviewError):
-                    cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            refused[0] = None
-            with patch.object(cli, "source_posted_marker", return_value=(True, True)), \
-                    patch.object(cli, "post_comment", side_effect=created_post):
-                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            replay = value()
-            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
-        self.assertEqual([bool(issue.get("refused")) for issue in replay["findings"]], [False, True, True])
-
-    def test_a_known_replay_covered_by_pending_entries_of_other_bodies_writes_its_own(self):
-        # Two other runs wrote entries of other bodies and are still posting. A replay at the same head checks the
-        # record, then both those posts fail before the replay lists the record for its confirmation. Entries that
-        # can still fail never complete a known replay: it writes its own.
-        refused = ["A-ONLY"]
-
-        def forge(verb, project, *, publication, **_):
-            body = publication["Body"]
-            if refused[0] and refused[0] in body:
-                raise ReviewError(REFUSAL.replace("comment", verb, 1))
-            if verb == "comment" and not publication["AlreadyPosted"]:
-                raise RuntimeError("stopped")  # Still posting: no forge error, so the entry stays pending.
-
-        def value():
-            return report(finding(1), finding(2, "It names A-ONLY."), finding(3, "It names B-ONLY."))
-
-        def created_post(*args, created=None, **kwargs):
-            created.append(True)
-
-        real, checks = cli.recorded_ids, []
-
-        def failing_meanwhile(path, *args, **kwargs):
-            ids = real(path, *args, **kwargs)
-            if (args or kwargs) and len(checks) < 2:  # The replay's check reads each record with a filter.
-                checks.append(path)
-                if len(checks) == 2:  # After the check of both records, before the listing: the posts fail.
-                    for entry in Path(path).parent.glob("*.left-out.d/*.json"):
-                        entry.with_suffix(".failed").write_text("")
-            return ids
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
-            for token in ("A-ONLY", "B-ONLY"):
-                refused[0] = token
-                with self.assertRaises(RuntimeError):
-                    cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            refused[0] = None
-            with patch.object(cli, "source_posted_marker", return_value=(True, True)), \
-                    patch.object(cli, "post_comment", side_effect=created_post), \
-                    patch.object(cli, "recorded_ids", side_effect=failing_meanwhile):
-                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            replay = value()
-            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
-        self.assertEqual([bool(issue.get("refused")) for issue in replay["findings"]], [False, True, True])
-
-    def test_only_entries_of_the_same_summary_and_body_complete_a_known_replay(self):
-        # Any other entry can still be taken back by a confirmation: one of another body of this summary once its
-        # post fails, one of another summary by that summary's own. Entries of an earlier build always count.
-        capped = report(finding(1), finding(2), finding(3), finding(4))["findings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "record.left-out.d"
-            cli.add_left_out(path, [capped[0]], "mine", "this")
-            cli.mark_failed(path, cli.add_left_out(path, [capped[1]], "mine", "other"))
-            cli.add_left_out(path, [capped[2]], "theirs", "this")
-            (Path(tmp) / "record.left-out").write_text(json.dumps([cli.finding_id(capped[3])]))
-            self.assertEqual(cli.lasting_ids(path, "mine", "this"),
-                             sorted([cli.finding_id(capped[0]), cli.finding_id(capped[3])]))
-
-    def test_a_failed_entry_of_the_same_body_never_completes_a_known_replay(self):
-        # Another run's confirmation can still supersede it, and the replay's own confirmation may be lost.
-        capped = report(finding(1))["findings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "record.left-out.d"
-            cli.mark_failed(path, cli.add_left_out(path, [capped[0]], "mine", "this"))
-            self.assertEqual(cli.lasting_ids(path, "mine", "this"), [])
-
-    def test_a_record_that_cannot_be_synced_takes_no_entry(self):
-        # The sync fails: the publication fails with nothing posted, and no pending entry is left behind for it.
+    def test_an_entry_in_a_record_made_by_another_writer_still_syncs_the_record_itself(self):
+        # An earlier attempt made the directory, but could not sync it or was still syncing it. The entry this
+        # writer adds is durable only once the directory is too.
         capped = report(finding(1))["findings"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.left-out.d"
-            with patch.object(cli, "sync_directory", side_effect=OSError("EIO")), self.assertRaises(OSError):
-                cli.add_left_out(path, [capped[0]], "key", "reduced")
-            self.assertEqual(list(path.glob("*.json")), [])
-
-    def test_an_entry_left_behind_by_a_record_that_could_not_be_written_is_marked_failed(self):
-        # The summary's own record took the entry, the record by findings did not: nothing is posted, so the
-        # entry already written is of a body that was never posted.
-        capped = report(finding(1), finding(2, "It names HELPER-ONLY."))
-        real, calls = cli.add_left_out, []
-
-        def second_fails(path, *args):
-            calls.append(path)
-            if len(calls) == 2:
-                raise OSError("full")
-            return real(path, *args)
-
-        def forge(verb, project, *, publication, **_):
-            if "HELPER-ONLY" in publication["Body"]:
-                raise ReviewError(REFUSAL.replace("comment", verb, 1))
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge), \
-                patch.object(cli, "add_left_out", side_effect=second_fails):
-            with self.assertRaises(ReviewError):
-                cli.publish("acme/app#1", HEAD, capped, project=project(tmp), state=Path(tmp))
-            entries = list(calls[0].glob("*.json"))
-            self.assertEqual(len(entries), 1)
-            self.assertTrue(entries[0].with_suffix(".failed").is_file())
-        self.assertFalse(any(issue.get("refused") for issue in capped["findings"]))
-
-    def test_a_record_that_cannot_be_listed_before_the_post_leaves_no_finding_marked(self):
-        def forge(verb, project, *, publication, **_):
-            if "HELPER-ONLY" in publication["Body"]:
-                raise ReviewError(REFUSAL.replace("comment", verb, 1))
-
-        value, real, calls = report(finding(1), finding(2, "It names HELPER-ONLY.")), cli.other_bodies, []
-
-        def listing(path, *args):
-            calls.append(path)
-            if len(calls) > 2:  # The whole summary's post lists both records first; the fallback's cannot.
-                raise PermissionError("denied")
-            return real(path, *args)
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge), \
-                patch.object(cli, "other_bodies", side_effect=listing):
-            with self.assertRaises(PermissionError):
-                cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
-        self.assertFalse(any(issue.get("refused") for issue in value["findings"]))
-
-    def test_a_renewed_refusal_of_the_same_body_counts_again(self):
-        # A reduced body failed to post, the whole summary was posted and confirmed, then the helper refused the
-        # same finding again and the fallback rendered the same reduced body. Its post is only checked against
-        # the whole one, so it is never confirmed: the new entry is not the one that confirmation superseded.
-        capped = report(finding(1), finding(2), finding(3))["findings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "summary.left-out.d"
-            cli.mark_failed(path, cli.add_left_out(path, [capped[1]], "key", "reduced"))  # Its post failed.
-            cli.confirm_posted(path, "key", "whole")
-            self.assertIsNone(cli.recorded_left_out(path, capped))
-            cli.add_left_out(path, [capped[1]], "key", "reduced")
-            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
-
-    def test_a_renewed_refusal_through_publish_keeps_the_finding_out_of_a_replay(self):
-        # The same sequence through publish: the replay that skips the posted summary keeps finding 2 out.
-        refusing, posts = [True], []
-
-        def forge(verb, project, *, publication, **_):
-            body = publication["Body"]
-            if refusing[0] and "HELPER-ONLY" in body:
-                raise ReviewError(REFUSAL.replace("comment", verb, 1))
-            if verb == "comment" and not publication["AlreadyPosted"]:
-                if not posts and "HELPER-ONLY" not in body:
-                    posts.append(None)
-                    raise ReviewError("The forge is unavailable")  # The reduced body's post fails.
-                posts.append(body)
-
-        def value():
-            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
-
-        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
-            with self.assertRaises(ReviewError):
-                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
-            refusing[0] = False
-            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))  # The whole summary.
-            refusing[0] = True
-            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))  # Refused again.
-            replay = value()
-            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
-        self.assertIn("HELPER-ONLY", posts[-1])
-        self.assertTrue(replay["findings"][1].get("refused"))
-
-    def test_an_entry_written_before_still_syncs_its_record(self):
-        # An earlier attempt at this body wrote the entry, then stopped before the record was synced. The retry
-        # finds the entry and goes on to post: the record has to be durable first.
-        capped = report(finding(1))["findings"]
-        with tempfile.TemporaryDirectory() as tmp:
-            path = Path(tmp) / "summary.left-out.d"
-            cli.add_left_out(path, [capped[0]], "key", "reduced")
+            path.mkdir(mode=0o700)
             opened, real = [], os.open
 
             def recording(target, *args, **kwargs):
@@ -851,22 +520,70 @@ class FallbackTests(unittest.TestCase):
                 return real(target, *args, **kwargs)
 
             with patch.object(cli.os, "open", side_effect=recording):
-                cli.add_left_out(path, [capped[0]], "key", "reduced")
+                cli.add_left_out(path, [capped[0]])
+            self.assertIn(Path(tmp), opened)
+
+    def test_an_entry_written_before_still_syncs_its_record(self):
+        # An earlier attempt wrote the same entry, then stopped before the record was synced. The retry finds the
+        # entry, does not write it again, and goes on to post: the record has to be durable first.
+        capped = report(finding(1))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, [capped[0]])
+            opened, real = [], os.open
+
+            def recording(target, *args, **kwargs):
+                opened.append(Path(target))
+                return real(target, *args, **kwargs)
+
+            entry = next(path.glob("*.json"))
+            written = entry.stat().st_mtime_ns
+            with patch.object(cli.os, "open", side_effect=recording), \
+                    patch.object(cli, "durable_private_file") as write:
+                cli.add_left_out(path, [capped[0]])
+            write.assert_not_called()
+            self.assertEqual(entry.stat().st_mtime_ns, written)
             self.assertIn(Path(tmp), opened)
             self.assertIn(path, opened)
 
-    def test_an_entry_written_by_another_run_during_the_post_still_counts(self):
-        # While this run posts the summary, another run at the same head, under stricter rules, leaves out one
-        # more finding of a body the forge only checks against this one. This run's confirmation names only the
-        # entries already there before its post, so the other run's entry keeps counting.
-        capped = report(finding(1), finding(2), finding(3))["findings"]
+    def test_a_record_that_cannot_be_synced_takes_no_entry(self):
+        # The sync fails: the publication fails with nothing posted, and no entry is left behind for it.
+        capped = report(finding(1))["findings"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.left-out.d"
-            cli.mark_failed(path, cli.add_left_out(path, [capped[0]], "key", "failed"))  # Its post failed.
-            before = cli.other_bodies(path, "key", "posted")
-            cli.add_left_out(path, [capped[1]], "key", "stricter")  # The other run, during this run's post.
-            cli.confirm_posted(path, "key", "posted", before)
-            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
+            with patch.object(cli, "sync_directory", side_effect=OSError("EIO")), self.assertRaises(OSError):
+                cli.add_left_out(path, [capped[0]])
+            self.assertEqual(list(path.glob("*.json")), [])
+
+    def test_a_stale_omission_still_keeps_the_finding_out_of_a_replay(self):
+        # Accepted: the summary without finding 2 failed to post, then the helper accepted finding 2 and the whole
+        # summary was posted. The entry written before the failed post still counts, so a replay that skips the
+        # summary keeps finding 2 out of its line comments and check-run annotations, although the posted summary
+        # shows it. That fails closed: no refused text reaches an unscanned annotation.
+        refusing, failing, posts = [True], [True], []
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if refusing[0] and "HELPER-ONLY" in body:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                if failing[0]:
+                    raise ReviewError("pr-agent-forge comment exited 1: POST https://api.github.com/x: 502 Bad Gateway")
+                posts.append(body)
+
+        def value():
+            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            with self.assertRaises(ForgeCommentError):
+                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            refusing[0] = failing[0] = False
+            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            replay = value()
+            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
+        self.assertEqual(len(posts), 1)
+        self.assertIn("HELPER-ONLY", posts[0])
+        self.assertEqual([bool(issue.get("refused")) for issue in replay["findings"]], [False, True, False])
 
     def test_two_writers_of_one_record_at_once_both_keep_what_they_left_out(self):
         # Two summaries of the same findings record at the same moment: the second writes while the first is
@@ -882,11 +599,11 @@ class FallbackTests(unittest.TestCase):
             def interleaved(target, text):
                 if not nested:
                     nested.append(True)
-                    cli.add_left_out(path, [capped[1]], "key", "b")  # The other writer, mid-write of this one.
+                    cli.add_left_out(path, [capped[1]])  # The other writer, between this one's read and write.
                 return write(target, text)
 
             with patch.object(cli, "durable_private_file", side_effect=interleaved):
-                cli.add_left_out(path, [capped[0]], "key", "a")
+                cli.add_left_out(path, [capped[0]])
             cli.mark_left_out("acme/app#1", HEAD, value, project=project(tmp), state=state)
         self.assertEqual([bool(issue.get("refused")) for issue in value["findings"]], [True, True, False])
 

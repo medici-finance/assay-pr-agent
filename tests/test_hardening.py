@@ -39,7 +39,7 @@ class PublishFenceTests(unittest.TestCase):
                   ],
                   "omitted": ["@all", "[ok](https://evil.example)"]}
         bodies = []
-        with patch.object(cli, "post_comment", side_effect=lambda project, number, head, body, state, **_: bodies.append(body)):
+        with patch.object(cli, "post_comment", side_effect=lambda project, number, head, body, state: bodies.append(body)):
             cli.publish("org/repo#7", "a" * 40, report)
         body = bodies[0]
         self.assertIn("- ` @all `:1 — `` @all [click](https://evil.example) `x` ``. ` [link](https://evil.example) `", body)
