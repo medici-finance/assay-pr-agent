@@ -2,6 +2,7 @@
 import copy
 from contextlib import ExitStack
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -198,7 +199,11 @@ def listing_account(config, state, old):
 
 # How long the page waits for Cursor's team list before the row takes the team's ID instead.
 TEAM_LIST_SECONDS = 10
-TEAM_UNLISTED = "The list of teams could not be read. Enter the team's numeric ID instead."
+TEAM_UNLISTED = "The list of teams could not be read."
+# The save checks a typed ID through the same list, so only a refusal that may not repeat is worth
+# the advice to enter one; the others come back from the save as they are.
+TEAM_ID_MAY_WORK = ("Cursor did not answer in time", "Cursor could not verify team membership")
+TEAM_ENTER_ID = "Enter the team's numeric ID instead."
 # How long the last listing of a saved setup stands, so that opening the row again, or after a
 # failed attempt, asks Cursor once more only after this.
 TEAM_LIST_MEMO_SECONDS = 60
@@ -226,32 +231,30 @@ def _team_choices(state):
             if not bundle:
                 raise ValueError("Run setup before changing its settings.")
             config = json.loads((bundle / "settings.json").read_text())
-        saved = (bundle.name, json.dumps(config, sort_keys=True))  # Another save, or another account's key, is listed again.
-        memo = _listed.get(saved)
+        saved = [bundle.name, json.dumps(config, sort_keys=True)]  # Another save is listed again.
+        key, home = listing_account(config, state, bundle)
+        saved.append(hashlib.sha256((key or "").encode()).digest())  # Another key too, one a file changed in place.
+        memo = _listed.get(tuple(saved))
         if memo and time.monotonic() - memo[0] < TEAM_LIST_MEMO_SECONDS:
             return memo[1], memo[2]
-        current = config["settings"].get("REVIEW_CURSOR_TEAM_ID", "")
-        key, home = listing_account(config, state, bundle)
         with ExitStack() as stack:
             if home is None:  # An API key: the list is read in a configuration of this call's own.
                 home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="review-team-list-")))
             teams = providers.memberships(key, home, timeout=TEAM_LIST_SECONDS)
     except ValueError as err:
-        # Cursor's own refusals say what to check; nothing else about this setup does. An account
-        # with no eligible team gets no advice to enter an ID: every ID would be refused alike.
-        answer = (None, f"{err} {TEAM_UNLISTED}" if str(err).startswith("Cursor ")
-                  else str(err) if str(err).startswith("This Cursor account") else TEAM_UNLISTED)
+        # Cursor's own refusals say what to check; nothing else about this setup does.
+        text = str(err)
+        answer = (None, text + (" " + TEAM_ENTER_ID if text.startswith(TEAM_ID_MAY_WORK) else "")
+                  if text.startswith(("Cursor ", "This Cursor")) else TEAM_UNLISTED)
     except (OSError, KeyError, TypeError):
         answer = (None, TEAM_UNLISTED)
     else:
         # A blank team is saved only where it needs no choice: personal scope, or the only team.
         choices = [("", "Automatic: personal scope, or the only team")] if len(teams) <= 1 else []
         choices += [(team_id, f"{team['name']} ({team_id})") for team_id, team in teams.items()]
-        if current and all(current != value for value, _ in choices):
-            choices.append((current, f"{current} (saved, and not in this account's list)"))
         answer = (choices, None)
     _listed.clear()  # One saved setup is listed at a time.
-    _listed[saved] = (time.monotonic(), *answer)
+    _listed[tuple(saved)] = (time.monotonic(), *answer)
     return answer
 
 

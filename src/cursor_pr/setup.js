@@ -111,13 +111,15 @@ function field(item, project) {
   toggle.onclick = () => {
     lockOtherRows(true);
     toggle.hidden = true; box.hidden = false; problem.textContent = "";
-    if (item.teams) loadTeams();
-    else if (!masked) control.value = item.value;
-    control.focus();
+    if (item.teams) loadTeams();  // It places the focus once the row can take it.
+    else {
+      if (!masked) control.value = item.value;
+      control.focus();
+    }
   };
   const takeTheID = why => {  // The list could not be read: the row takes the team's numeric ID.
     pick.hidden = true; text.hidden = false; control = text; help.textContent = why;
-    text.value = item.value; control.focus();
+    text.value = item.value;
   };
   const takeTheList = () => {  // The list can be read again: the row offers it, with its own help.
     pick.hidden = false; text.hidden = true; control = pick; help.textContent = item.help;
@@ -144,7 +146,10 @@ function field(item, project) {
       else takeTheID("The installer could not read the list of teams. Enter the team's numeric ID instead.");
     } finally {
       clearTimeout(timer);
-      if (version === importVersion) { importing = false; updateControls(); }
+      if (version === importVersion) {  // The row is still open: its editor takes the focus.
+        importing = false; updateControls();
+        if (!box.hidden) control.focus();
+      }
     }
   };
   cancel.onclick = () => {

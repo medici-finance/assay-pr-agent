@@ -455,8 +455,8 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settings.team_choices(self.state)[0][1], ("2", "Engineering (2)"))
             self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
             settings.save(self.state, {"name": "REVIEW_OPERATOR", "value":"bob:5"})  # Another saved setup is listed again.
-            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing " + settings.TEAM_UNLISTED))
-            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing " + settings.TEAM_UNLISTED))  # A failed listing stands too.
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing"))  # The save would refuse an ID alike.
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing"))  # A failed listing stands too.
             self.assertEqual(len(command.call_args_list), 2)
         with patch.object(providers, "team_command", return_value={"teams": teams}) as command, \
                 patch.object(settings.time, "monotonic", return_value=settings._listed[next(iter(settings._listed))][0] + settings.TEAM_LIST_MEMO_SECONDS):
@@ -474,22 +474,64 @@ class SettingsTests(unittest.TestCase):
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
         with patch.object(providers, "team_command", side_effect=ValueError("Cursor could not verify team membership. Check the key and network access.")):
             self.assertEqual(settings.team_choices(self.state),
-                             (None, "Cursor could not verify team membership. Check the key and network access. " + settings.TEAM_UNLISTED))
+                             (None, "Cursor could not verify team membership. Check the key and network access. " + settings.TEAM_ENTER_ID))
+        settings._listed.clear()  # A slow answer may not repeat: an ID may be checked through the list again.
+        with patch.object(providers, "team_command", side_effect=ValueError("Cursor did not answer in time. Check the network access and try again.")):
+            self.assertEqual(settings.team_choices(self.state),
+                             (None, "Cursor did not answer in time. Check the network access and try again. " + settings.TEAM_ENTER_ID))
+        settings._listed.clear()  # A list Cursor cannot shape comes back from the save as it is.
+        with patch.object(providers, "team_command", side_effect=ValueError("Cursor returned invalid team details")):
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor returned invalid team details"))
         settings._listed.clear()  # Each case below is a fresh ask.
         with patch.object(settings.tempfile, "TemporaryDirectory", side_effect=PermissionError("no writable temp")):
             self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
         settings._listed.clear()
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"})  # No key anywhere: nothing of this setup is echoed.
         self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
-        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_AUTH_MODE": "login", "REVIEW_LOGIN_PROFILE": "z" * 32})
-        self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_AUTH_MODE": "login", "REVIEW_LOGIN_PROFILE": "a" * 32})
+        with patch.object(settings, "login_env", side_effect=PermissionError("unreadable sign-in home")):
+            self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
 
-    def test_the_team_list_keeps_a_saved_team_that_is_no_longer_listed_and_offers_automatic_for_one_team(self):
+    def test_the_team_list_is_read_by_one_ask_at_a_time(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        entered, release, peak, calls = threading.Semaphore(0), threading.Event(), [0], []
+
+        def command(*args, **kwargs):
+            calls.append(1); peak[0] = max(peak[0], len(calls))
+            entered.release(); release.wait(timeout=5)
+            calls.pop()
+            return {"teams": []}
+
+        answers = []
+        with patch.object(providers, "team_command", side_effect=command):
+            asks = [threading.Thread(target=lambda: answers.append(settings.team_choices(self.state))) for _ in range(2)]
+            asks[0].start(); self.assertTrue(entered.acquire(timeout=5))
+            asks[1].start(); self.assertFalse(entered.acquire(timeout=0.2))  # The second ask waits for the first.
+            release.set()
+            for ask in asks:
+                ask.join(timeout=5)
+        self.assertEqual([ask.is_alive() for ask in asks], [False, False])
+        self.assertEqual(peak, [1])
+        self.assertEqual(calls, [])
+        self.assertEqual(answers[0], answers[1])  # The second reuses what the first read.
+
+    def test_the_team_list_offers_no_saved_team_that_is_no_longer_listed_and_automatic_for_one_team(self):
+        # A saved ID the account does not list could not be saved again (the save checks it), so it is not offered.
         one = [{"id": 3, "name": "Only", "isSelectable": True}]
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_CURSOR_TEAM_ID": "9"}, secrets={setup.CURSOR: "fixture-cursor"})
         with patch.object(providers, "team_command", return_value={"teams": one}):
-            self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team"), ("3", "Only (3)"),
-                                                                 ("9", "9 (saved, and not in this account's list)")], None))
+            self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team"), ("3", "Only (3)")], None))
+
+    def test_the_team_list_is_read_again_for_a_key_file_changed_in_place(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        bundle = setup.active_bundle(self.state)
+        key_file = bundle / self.document()["secrets"][setup.CURSOR]
+        with patch.object(providers, "team_command", return_value={"teams": [{"id": 1, "name": "One", "isSelectable": True}]}) as command:
+            settings.team_choices(self.state)
+            settings.team_choices(self.state)  # The same saved setup and key: reused.
+            key_file.write_text("rotated-cursor\n")
+            settings.team_choices(self.state)  # The key file changed under the same document.
+        self.assertEqual([call.args[1] for call in command.call_args_list], ["fixture-cursor", "rotated-cursor"])
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
         with patch.object(providers, "team_command", return_value={"teams": []}) as command:
             self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team")], None))
@@ -1138,13 +1180,14 @@ class SettingsSessionTests(unittest.TestCase):
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
 
-    def test_the_page_reads_the_cursor_teams_only_when_the_team_row_asks(self):
-        teams = [{"id": 2, "name": "Engineering", "isSelectable": True}]
-        values = {**SAVED, "REVIEW_PROVIDER": "cursor"}
+    @contextlib.contextmanager
+    def settings_page(self, *extra):
+        """The setup page served from a saved setup that has a Cursor key; yields how to ask it and what Cursor was asked."""
         for bundle in self.state.glob(".review-setup-*"):
             shutil.rmtree(bundle)
         (self.state / "setup").unlink()
-        saved(self.state, self.checkout, values=values, secrets={"CURSOR_API_KEY": "fixture-cursor", setup.KEY: "fixture-pem"})
+        saved(self.state, self.checkout, values={**SAVED, "REVIEW_PROVIDER": "cursor"},
+              secrets={"CURSOR_API_KEY": "fixture-cursor", setup.KEY: "fixture-pem"})
         key = "fixture-setup-key"
 
         def run():
@@ -1155,9 +1198,11 @@ class SettingsSessionTests(unittest.TestCase):
 
         console = io.StringIO()
         with patch.object(web_setup.secrets, "token_urlsafe", return_value=key), \
-             patch.object(providers, "team_command", return_value={"teams": teams}) as command, \
+             patch.object(providers, "team_command", return_value={"teams": [{"id": 2, "name": "Engineering", "isSelectable": True}]}) as command, \
              patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0"}), patch("sys.stdin", io.StringIO()), \
-             contextlib.redirect_stdout(console):
+             contextlib.ExitStack() as stack, contextlib.redirect_stdout(console):
+            for patcher in extra:
+                stack.enter_context(patcher)
             os.environ.pop("REVIEW_SETUP_PUBLIC_PORT", None)  # Reached on the port it binds; patch.dict restores it.
             server = threading.Thread(target=run, daemon=True)
             server.start()
@@ -1182,9 +1227,18 @@ class SettingsSessionTests(unittest.TestCase):
                 finally:
                     conn.close()
 
+            yield request, command
+            # The page still ends as before.
+            page_id = json.loads(request("GET", "/step")[1])["id"]
+            self.assertEqual(request("POST", "/step", json.dumps({"id": page_id, "action": "quit"}))[0], 200)
+            server.join(timeout=5)
+            self.assertFalse(server.is_alive())
+
+    def test_the_page_reads_the_cursor_teams_only_when_the_team_row_asks(self):
+        with self.settings_page() as (request, command):
             # The page opens without asking Cursor, and names the route its team row posts to.
             command.assert_not_called()
-            self.assertEqual(request("POST", "/login", json.dumps({"key": key}))[0], 200)
+            self.assertEqual(request("POST", "/login", json.dumps({"key": "fixture-setup-key"}))[0], 200)
             page = json.loads(request("GET", "/step")[1])
             self.assertEqual(item(page, "REVIEW_CURSOR_TEAM_ID")["teams"], "/teams")
             command.assert_not_called()
@@ -1201,12 +1255,24 @@ class SettingsSessionTests(unittest.TestCase):
             command.side_effect = ValueError("Cursor CLI is missing")
             settings._listed.clear()  # A fresh ask after the minute, or for another saved setup.
             status, body = request("POST", "/teams", "{}")
-            self.assertEqual((status, json.loads(body)), (200, {"choices": None, "reason": "Cursor CLI is missing " + settings.TEAM_UNLISTED}))
+            self.assertEqual((status, json.loads(body)), (200, {"choices": None, "reason": "Cursor CLI is missing"}))
             # A route that is not the page's own is refused, and the page still ends as before.
             self.assertEqual(request("POST", "/elsewhere", "{}")[0], 403)
-            self.assertEqual(request("POST", "/step", json.dumps({"id": page["id"], "action": "quit"}))[0], 200)
-            server.join(timeout=5)
-            self.assertFalse(server.is_alive())
+
+    def test_the_teams_route_refuses_while_the_settings_page_is_not_showing(self):
+        waiting = []
+
+        def not_yet_shown(session, page, *notices):  # The server is up before its settings are showing.
+            waiting.append((session, page))
+
+        shown = Session.show
+        with self.settings_page(patch.object(Session, "show", not_yet_shown)) as (request, command):
+            self.assertEqual(request("POST", "/login", json.dumps({"key": "fixture-setup-key"}))[0], 200)
+            self.assertEqual(request("POST", "/teams", "{}")[0], 409)
+            command.assert_not_called()  # Nothing is asked of Cursor while the row cannot be open.
+            shown(*waiting[0])  # The settings show: the route answers.
+            self.assertEqual(request("POST", "/teams", "{}")[0], 200)
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
 
     def test_the_allowed_hosts_are_the_bound_port_and_bare_names_only_on_port_80(self):
         self.assertEqual(web_setup.allowed_hosts(8765), {"127.0.0.1:8765", "localhost:8765"})
