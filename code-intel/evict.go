@@ -185,7 +185,8 @@ func (s *Store) notes(prefix string) []string {
 // failed, or whose queue entry was lost, goes after it.
 const tipIntentMaxAge = 24 * time.Hour
 
-// tipIntentUnreadableAge is how long a note waits while its head's status cannot be read.
+// tipIntentUnreadableAge is how long after it was written a note waits while its head's status
+// cannot be read.
 const tipIntentUnreadableAge = 7 * tipIntentMaxAge
 
 type tipIntent struct {
@@ -358,6 +359,7 @@ func (s *Store) ApplyTipIntents(now time.Time) {
 		case err != nil:
 			// The head may still be queued or running: the note waits, but not for ever.
 			if now.Sub(info.ModTime()) > tipIntentUnreadableAge {
+				log.Printf("dropping the tip note of %s at %s, written a week ago: its status cannot be read: %v", in.Repo, in.SHA, err)
 				os.Remove(p)
 			}
 		case st.State == StateQueued || st.State == StateRunning:
