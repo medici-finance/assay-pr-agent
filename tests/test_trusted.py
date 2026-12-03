@@ -465,6 +465,9 @@ class RecipeTests(unittest.TestCase):
         # Round 1, "Admitter-side race": the admission names the digest of the text the person read.
         self.assertIn("Such an issue is admitted only by a comment `/admit <digest>`", section)
         self.assertIn("an issue a loop account opened is admitted only the second way (step 3)", section)
+        # Round 3: the digest covers the raw text, so the person reads that, not only the rendered page.
+        self.assertIn("The digest covers the raw text, so the person reads that raw JSON before admitting, never "
+                      "only the rendered page", section)
         self.assertNotIn("the check then passes) or one the coordinator opened", section)
         self.assertIn("unless a person admitted that issue or the coordinator opened it, with the digest in its "
                       "brief (below)", section)
@@ -885,8 +888,11 @@ class TrustedScriptTests(unittest.TestCase):
             code, output = self.item()
             self.assertEqual(code, 1, output)
             self.assertIn("until a trusted person posts /admit <digest> naming its current text", output)
-            # A trusted person's /admit naming its text lets it through, still labelled as a loop account's.
             text = trusted_script_digest(self.script, self.answers["meta"])
+            # Nor does the loop account's own /admit naming its text (round 3).
+            self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}", account=300)]
+            self.assertEqual(self.item()[0], 1)
+            # A trusted person's /admit naming its text lets it through, still labelled as a loop account's.
             self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}", account=100)]
             code, output = self.item()
             self.assertEqual(code, 0, output)
