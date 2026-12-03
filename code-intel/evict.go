@@ -158,6 +158,15 @@ func (s *Store) TipSeq(repo string) int64 {
 	return seq
 }
 
+// TipHead is the head of repo's recorded tip, "" for none or one that cannot be read.
+func (s *Store) TipHead(repo string) string {
+	sha, _, err := readTip(filepath.Join(s.tipsDir(), repoID(repo)))
+	if err != nil {
+		return ""
+	}
+	return sha
+}
+
 // tipIntentsDir holds the warm requests that named a head that already had a state (indexed,
 // queued or running): the API adds one there, the worker records it as the tip once the head is
 // indexed (ApplyTipIntents). So the API never rewrites a queue entry to carry a tip, which the
@@ -185,6 +194,10 @@ func (s *Store) notes(prefix string) []string {
 // failed, or whose queue entry was lost, goes after it.
 const tipIntentMaxAge = 24 * time.Hour
 
+// tipIntentUnreadableAge is how long after it was written a note waits while its head's status
+// cannot be read.
+const tipIntentUnreadableAge = 7 * tipIntentMaxAge
+
 type tipIntent struct {
 	Repo string `json:"repo"`
 	SHA  string `json:"sha"`
@@ -196,18 +209,26 @@ type tipIntent struct {
 // of lower sequence, which the new one replaces. Records for other heads stay: the newer head
 // may never be indexed, and an older one already indexed must still become the tip until a
 // newer one is recorded. The worker removes those (ApplyTipIntents). Pending notes are bounded as
-// the queue is (limit; 0 for none): at the bound a note for a head with none is refused
-// (errQueueFull), as a full queue refuses an entry; a head that already has a note gets its newer
-// one in its place. Nothing is pruned: no note is removed to make room.
+// the queue is (limit; 0 for none), every note on disk counted as it is: one for a head that
+// failed or has no state may become the tip again once the head is queued, and one a newer tip
+// has passed goes on the worker's next pass. At the bound a note for a head with none is refused
+// (errQueueFull), as a full queue refuses an entry; a head with a note gets its newer one in that
+// place, so the count on disk does not grow. Nothing is pruned: no note is removed to make room.
+// The count and the write are made together under one lock: warm requests served at the same time
+// do not each find a place.
 func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	if !fullSHA.MatchString(sha) || seq <= 0 {
 		return errors.New("not a full commit id and sequence")
 	}
+	s.noteMu.Lock()
+	defer s.noteMu.Unlock()
 	dir := s.tipIntentsDir()
 	prefix := repoID(repo) + "-"
 	// Zero-padded, so the names of one repository sort by sequence.
 	name := fmt.Sprintf("%s%020d-%s.json", prefix, seq, sha)
-	if limit > 0 {
+	// Fewer notes than the bound on disk is room, read no further.
+	if limit > 0 && len(s.notes("")) >= limit {
+		// Past the bound only in the place of a note of this head.
 		replaces := false
 		for _, p := range s.notes(prefix) {
 			if strings.HasSuffix(filepath.Base(p), "-"+sha+".json") {
@@ -215,9 +236,12 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 				break
 			}
 		}
-		if !replaces && len(s.notes("")) >= limit {
+		if !replaces {
 			return errQueueFull
 		}
+	}
+	if s.betweenNoteSteps != nil {
+		s.betweenNoteSteps()
 	}
 	b, _ := json.Marshal(tipIntent{Repo: repo, SHA: sha, Tip: seq})
 	if err := writeAtomic(filepath.Join(dir, name), b); err != nil {
@@ -317,7 +341,11 @@ func (s *Store) ApplyTipIntents(now time.Time) {
 			delete(s.tipLogged, p)
 			s.tipMu.Unlock()
 		case err != nil:
-			// The head may still be queued or running: the note waits, however old.
+			// The head may still be queued or running: the note waits, but not for ever.
+			if now.Sub(info.ModTime()) > tipIntentUnreadableAge {
+				log.Printf("dropping the tip note of %s at %s, written a week ago: its status cannot be read: %v", in.Repo, in.SHA, err)
+				os.Remove(p)
+			}
 		case st.State == StateQueued || st.State == StateRunning:
 		case old:
 			os.Remove(p)

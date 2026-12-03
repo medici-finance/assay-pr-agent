@@ -232,9 +232,13 @@ func (f *Fetcher) detachUnread(dir string, forRoom, otherRepo bool) (gone string
 func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, sha256Objects bool) (err error) {
 	if err := f.initClone(ctx, dir, sha256Objects); err != nil {
 		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
-			// Room for the next request, if other clones can give it.
+			// Room for the next request, if other clones can give it. A request that is already
+			// gone takes nothing more: reclaim stops for it, and the volume stays as it is.
 			took := false
-			f.reclaim(dir, &took)
+			if f.reclaim(ctx, dir, &took) == reclaimCanceled {
+				// The request is gone: it ends as its context did, not as a full volume.
+				return fmt.Errorf("%w: %w", ctx.Err(), err)
+			}
 			return fmt.Errorf("%w: %v", errVolumeFull, err)
 		}
 		return err
@@ -272,7 +276,11 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	inReserve, unsure := false, false
 	took := false // a clone in use was taken for this request
 	if free < f.minFree {
-		r := f.reclaim(dir, &took)
+		r := f.reclaim(ctx, dir, &took)
+		if r == reclaimCanceled {
+			// The request is gone: its clone stays, and it ends as its context did.
+			return fmt.Errorf("making room on the clones volume: %w", ctx.Err())
+		}
 		inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 	}
 	killed := false
@@ -288,8 +296,12 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			if free, ferr := f.free(f.root); ferr != nil {
 				unsure = true // cannot tell, as before the fetch
 			} else if free < f.minFree {
-				r := f.reclaim(dir, &took)
+				r := f.reclaim(ctx, dir, &took)
 				inReserve, unsure = r == reclaimInside, r == reclaimUnsure
+				if r == reclaimCanceled && err != nil {
+					// The request is gone: its clone stays, and it ends as its context did.
+					err = fmt.Errorf("%w: %w", ctx.Err(), err)
+				}
 			}
 		}
 		if unsure && !inReserve && err != nil && !errors.Is(err, errVolumeFull) {
@@ -524,8 +536,9 @@ func sweep(root, prefix string) {
 // free space could not be read.
 //
 // took is the request's own: once a clone in use is taken for it, a later reclaim of the same
-// request takes none.
-func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
+// request takes none. ctx is the request's: once it is done (the caller hung up, the deadline
+// passed) no further clone is taken; a volume still inside its reserve then is reclaimCanceled.
+func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimResult {
 	state := func() reclaimResult {
 		free, err := f.free(f.root)
 		switch {
@@ -548,27 +561,74 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 	}
 	// What an earlier removal could not finish.
 	sweep(f.root, dropPrefix)
+	stopped := false // a clone was left for the request being gone
 	owner := f.cloneOwners()
 	retired, inUse := f.otherClones(keep, owner)
 	for _, c := range retired {
+		if ctx.Err() != nil {
+			stopped = true
+			break // the request is gone: it takes no more
+		}
 		if s := state(); s != reclaimInside {
 			return s
 		}
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
-	for _, c := range inUse {
-		if *took || state() != reclaimInside {
+	// Least recently used first, by each candidate's use as listed, once per pass. Each
+	// candidate's use is read once more under its repository's lock before it is taken (the
+	// requester's own clone of the other object format included, whose lock the request holds
+	// already): a request holds that lock to mark a clone used. None is taken over one known to
+	// be older: a candidate is measured against the next one's use as listed and against the
+	// earliest use read again of those that went back. One used more recently than that goes
+	// back to the end of the list once, with the use read again. A candidate whose repository is
+	// busy (its fetch runs, or a snapshot is read from it) is passed over and bars nothing: the
+	// pass goes on to the next candidate, which may be used more recently than it. When only
+	// those that went back are left, they are put in the order of the use read once, and the
+	// first is taken without a further check, so this ends. Each candidate is visited at most
+	// twice, however many there are.
+	remaining := inUse
+	deferred := map[string]bool{}                  // those that went back, to the end of the list
+	var oldest time.Time                           // the earliest use read again, of those that went back
+	ordered := false                               // those that went back are in the order of the use read
+	for len(remaining) > 0 && !stopped && !*took { // one per request: then none would be taken
+		if ctx.Err() != nil {
+			stopped = true
+			break
+		}
+		if state() != reclaimInside {
 			break // the last answer below sees a fetch that runs meanwhile too
 		}
+		if !ordered && deferred[remaining[0].dir] { // only those that went back are left
+			sort.SliceStable(remaining, func(i, j int) bool { return remaining[i].used.Before(remaining[j].used) })
+			ordered = true
+		}
+		c := remaining[0]
+		remaining = remaining[1:]
 		if f.beforeTake != nil {
 			f.beforeTake()
 		}
-		var dropped, unsure bool
-		if c.repo == owner[keep] {
-			dropped, unsure = f.dropUnread(c.dir, true) // the requester's lock, held already
-		} else {
-			dropped, unsure = f.dropIdle(c.repo, c.dir)
+		// The next candidate's use as listed, or the earliest read again, whichever is older;
+		// none for the last or for a second turn.
+		var bar time.Time
+		if !deferred[c.dir] {
+			if len(remaining) > 0 {
+				bar = remaining[0].used
+			}
+			if !oldest.IsZero() && (bar.IsZero() || oldest.Before(bar)) {
+				bar = oldest
+			}
+		}
+		dropped, unsure, passed, used := f.dropIdle(c.repo, c.dir, bar, c.repo == owner[keep])
+		switch {
+		case passed && used.IsZero(): // its repository is busy: not tried again in this pass
+		case passed && !deferred[c.dir]: // used since the listing: it goes back once
+			deferred[c.dir] = true
+			c.used = used
+			if oldest.IsZero() || used.Before(oldest) {
+				oldest = used
+			}
+			remaining = append(remaining, c)
 		}
 		if unsure {
 			return reclaimUnsure
@@ -581,7 +641,11 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 	// The count is read on both sides of the reading: a fetch that ends during it may have
 	// cleared the pack the reading holds.
 	before := f.fetchesRunning()
-	if s := state(); s != reclaimInside || before+f.fetchesRunning() == 0 {
+	s := state()
+	if s == reclaimInside && stopped {
+		return reclaimCanceled // stopped for the request, not for want of clones
+	}
+	if s != reclaimInside || before+f.fetchesRunning() == 0 {
 		return s
 	}
 	return reclaimUnsure
@@ -627,11 +691,14 @@ func (f *Fetcher) cloneOwners() map[string]string {
 // the volume is ever removed.
 var cloneName = regexp.MustCompile(`^[0-9a-f]{32}(-sha256)?\.git$`)
 
+// lstat reads a clone's use, its modification time; tests count the reads.
+var lstat = os.Lstat
+
 // otherClones lists the clones other than keep, those of no configured repository apart from the
 // rest, each least recently used first.
 func (f *Fetcher) otherClones(keep string, owner map[string]string) (retired, inUse []cloneDir) {
 	for _, dir := range cloneDirs(f.root) {
-		info, err := os.Lstat(dir)
+		info, err := lstat(dir)
 		if dir == keep || err != nil || !info.IsDir() {
 			continue
 		}
@@ -656,6 +723,9 @@ const (
 	reclaimOut reclaimResult = iota
 	reclaimInside
 	reclaimUnsure
+	// reclaimCanceled: the request was gone while the volume was still inside its reserve, so
+	// the reclaim stopped taking for it. Not a reading of the volume: the requester's clone stays.
+	reclaimCanceled
 )
 
 // fetchesRunning is the number of git fetches writing into a clone now.
@@ -665,24 +735,44 @@ func (f *Fetcher) fetchesRunning() int {
 	return f.fetching
 }
 
-// dropIdle removes another repository's clone if no fetch of that repository runs (its lock is
-// free) and no snapshot is read from the clone; it never waits for either.
-func (f *Fetcher) dropIdle(repo, dir string) (dropped, unsure bool) {
-	lock, ok := f.locks[repo]
-	if !ok {
-		return false, false
+// dropIdle removes a clone of the requester's repository's other object format, or another
+// repository's clone, if no fetch of that repository runs (its lock is free) and no snapshot is
+// read from the clone; it never waits for either. With held, the clone is the requester's own
+// and its repository's lock is held already.
+//
+// Its use is read again under the lock, which a request holds to mark a clone used: one used
+// more recently than bar is passed over, with the use read again returned; reclaim tries it once
+// more after the rest, where it is taken if none of them could be. A clone whose repository is
+// busy is passed over with no use read (zero).
+func (f *Fetcher) dropIdle(repo, dir string, bar time.Time, held bool) (dropped, unsure, passed bool, used time.Time) {
+	release := func() {}
+	if !held {
+		lock, ok := f.locks[repo]
+		if !ok {
+			return false, false, false, time.Time{}
+		}
+		select {
+		case lock <- struct{}{}:
+		default:
+			return false, false, true, time.Time{}
+		}
+		release = func() { <-lock }
 	}
-	select {
-	case lock <- struct{}{}:
-	default:
-		return false, false
+	info, err := lstat(dir)
+	if err != nil {
+		release()
+		return false, false, false, time.Time{}
 	}
-	gone, dropped, unsure := f.detachUnread(dir, true, true)
-	<-lock // the clone is renamed away: its repository need not wait for the removal
+	if !bar.IsZero() && info.ModTime().After(bar) {
+		release()
+		return false, false, true, info.ModTime()
+	}
+	gone, dropped, unsure := f.detachUnread(dir, true, !held)
+	release() // the clone is renamed away: its repository need not wait for the removal
 	if dropped {
 		f.removeDetached(gone)
 	}
-	return dropped, unsure
+	return dropped, unsure, false, time.Time{}
 }
 
 // initClone creates an empty bare repository at dir if none is there, atomically: a clone half

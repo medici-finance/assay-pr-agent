@@ -218,12 +218,17 @@ type Store struct {
 	lastRepo string
 	// tipMu orders the worker's tip writes (RecordTip), and guards tipLogged.
 	tipMu sync.Mutex
+	// noteMu makes NoteTip's count of the pending notes and its write one step, as the queue's
+	// mutex does an entry's: warm requests served together cannot each pass the bound.
+	noteMu sync.Mutex
 	// tipLogged holds the notes whose failure to record is already logged.
 	tipLogged map[string]bool
 	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
 	beforeRename func(dir, to string)
 	// betweenTipReads, when set, runs between TipFloor's two reads (tests).
 	betweenTipReads func()
+	// betweenNoteSteps, when set, runs between NoteTip's count and its write, under noteMu (tests).
+	betweenNoteSteps func()
 }
 
 func repoID(name string) string {

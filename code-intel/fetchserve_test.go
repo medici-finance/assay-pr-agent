@@ -932,7 +932,7 @@ func TestARequestThatTookACloneIsUnsureWhileAnotherFetchRuns(t *testing.T) {
 	f.fetching = 1 // another repository's fetch
 	f.mu.Unlock()
 	took := true // the request's earlier reclaim took one
-	if r := f.reclaim(ClonePath(f.root, a, false), &took); r != reclaimUnsure {
+	if r := f.reclaim(context.Background(), ClonePath(f.root, a, false), &took); r != reclaimUnsure {
 		t.Fatalf("reclaim answered %v while another fetch ran", r)
 	}
 }
@@ -1032,7 +1032,7 @@ func TestAFetchEndingAsTheVolumeIsReadIsSeen(t *testing.T) {
 		return 0, nil
 	}
 	took := false
-	if r := f.reclaim(ClonePath(f.root, repo, false), &took); r != reclaimUnsure {
+	if r := f.reclaim(context.Background(), ClonePath(f.root, repo, false), &took); r != reclaimUnsure {
 		t.Fatalf("reclaim answered %v from a reading a fetch ended during", r)
 	}
 }
@@ -1226,6 +1226,500 @@ func TestStartRemovesThePreviousVersionsLeftovers(t *testing.T) {
 	}
 }
 
+// A reclaim whose request is gone (the caller hung up, the deadline passed) takes no further
+// clone: it stops before the next one.
+func TestACanceledReclaimTakesNoMoreClones(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	var retired []string
+	for _, c := range []string{"ab", "cd", "ef"} {
+		retired = append(retired, madeClone(t, filepath.Join(f.root, strings.Repeat(c, 16)+".git")))
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired...)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.removing = func() { cancel() } // the caller hangs up during the first removal
+	took := false
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimCanceled {
+		t.Fatalf("a canceled reclaim answered %v", r)
+	}
+	left := 0
+	for _, dir := range retired {
+		if _, err := os.Stat(dir); err == nil {
+			left++
+		}
+	}
+	if left != 2 {
+		t.Fatalf("%d of 3 clones left: a canceled reclaim went on", left)
+	}
+}
+
+// A clone used after reclaim listed the candidates is judged by when it was used, read again
+// under its repository's lock: one now newer than the next candidate is skipped for that one.
+func TestAReclaimReadsACandidatesUseAgainUnderItsLock(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{a, b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bDir, cDir := ClonePath(f.root, b, false), ClonePath(f.root, c, false)
+	older, old := time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, older, older)
+	os.Chtimes(cDir, old, old)
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir, cDir)
+	used := false
+	f.beforeTake = func() {
+		if !used { // b's snapshot is served after the candidates were listed
+			used = true
+			now := time.Now()
+			os.Chtimes(bDir, now, now)
+		}
+	}
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(bDir); err != nil {
+		t.Fatalf("the clone just used was taken: %v", err)
+	}
+	if _, err := os.Stat(cDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the least recently used clone was kept: %v", err)
+	}
+}
+
+// A clone skipped for a use since the listing is still taken when no later one can be: the
+// next candidate's fetch is running, so the clone just used is the room there is. The busy
+// candidate bars nothing: the pass goes on to the next and, finding none idle, comes back to it.
+func TestASkippedCandidateIsTakenWhenNoLaterOneIs(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{a, b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bDir, cDir := ClonePath(f.root, b, false), ClonePath(f.root, c, false)
+	older, old := time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, older, older)
+	os.Chtimes(cDir, old, old)
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir, cDir)
+	used := false
+	f.beforeTake = func() {
+		if !used {
+			used = true
+			now := time.Now()
+			os.Chtimes(bDir, now, now)
+		}
+	}
+	f.locks[c.Name] <- struct{}{} // c's fetch runs
+	defer func() { <-f.locks[c.Name] }()
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the skipped clone was kept though no later one could be taken: %v", err)
+	}
+	if _, err := os.Stat(cDir); err != nil {
+		t.Fatalf("the clone under a running fetch was taken: %v", err)
+	}
+}
+
+// A reclaim orders the candidates as listed and reads a candidate's use again under its lock
+// before it is taken, once more if it went back; it never reads and orders every candidate again
+// before each take, which grew with the square of the busy candidates, under the reclaim lock.
+// Here none goes back: each is read at most twice.
+func TestAReclaimReadsEachCandidatesUseOncePerPass(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a}
+	const busy = 40
+	var dirs []string
+	for i := 0; i < busy; i++ {
+		r := Repo{Name: fmt.Sprintf("b%02d", i), Remote: "file://" + bare}
+		f.repos[r.Name] = r
+		f.locks[r.Name] = make(chan struct{}, 1)
+		f.locks[r.Name] <- struct{}{} // its fetch runs
+		dirs = append(dirs, madeClone(t, ClonePath(f.root, r, false)))
+	}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f.repos[c.Name] = c
+	f.locks[c.Name] = make(chan struct{}, 1)
+	cDir := madeClone(t, ClonePath(f.root, c, false))
+	dirs = append(dirs, cDir) // listed last: the most recently used, so tried last
+	for i, d := range dirs {
+		at := time.Now().Add(-time.Duration(len(dirs)-i) * time.Minute)
+		if err := os.Chtimes(d, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(cDir)
+	var reads atomic.Int32
+	prev := lstat
+	lstat = func(p string) (fs.FileInfo, error) {
+		reads.Add(1)
+		return os.Lstat(p)
+	}
+	defer func() { lstat = prev }()
+	took := false
+	if r := f.reclaim(context.Background(), ClonePath(f.root, a, false), &took); r != reclaimOut {
+		t.Fatalf("the reclaim answered %v", r)
+	}
+	if !took {
+		t.Fatal("the idle clone was not taken")
+	}
+	if n := reads.Load(); n > 2*int32(len(dirs)) {
+		t.Fatalf("%d reads of the candidates' uses for %d candidates: more than two each", n, len(dirs))
+	}
+}
+
+// A reclaim whose request is already gone (a fetch that timed out) takes nothing and, with the
+// volume still inside its reserve, says it stopped for the request (reclaimCanceled), not that
+// there was nothing to take: the caller then keeps its own clone.
+func TestAReclaimForAGoneRequestStillReadsTheVolume(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	retired := madeClone(t, filepath.Join(f.root, strings.Repeat("ab", 16)+".git"))
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	took := false
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimCanceled {
+		t.Fatalf("a reclaim for a gone request answered %v", r)
+	}
+	if _, err := os.Stat(retired); err != nil {
+		t.Fatalf("a reclaim for a gone request took a clone: %v", err)
+	}
+}
+
+// A request that is gone while its reclaim runs keeps its own clone: the reclaim stopped taking
+// for it, not for want of clones to take, and it is answered with its own end, uncharged.
+func TestAGoneRequestKeepsItsOwnClone(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatal(err)
+	}
+	own := ClonePath(f.root, repo, false)
+	retired := madeClone(t, filepath.Join(f.root, strings.Repeat("ab", 16)+".git"))
+	f.minFree = 1 << 20
+	full := fullWhile(retired)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.free = func(p string) (uint64, error) {
+		cancel() // the caller hangs up as the volume is read before the fetch
+		return full(p)
+	}
+	err := f.Ensure(ctx, repo, prSHA)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("a gone request was answered %v", err)
+	}
+	if _, err := os.Stat(own); err != nil {
+		t.Fatalf("a gone request's own clone was removed: %v", err)
+	}
+}
+
+// A request gone while its clone could not be made, with the volume in its reserve, ends with
+// its context's error too, as one gone while its clone is kept does: its reclaim stopped for it.
+func TestAGoneRequestWhoseCloneWasNotMadeEndsAsItsContextDid(t *testing.T) {
+	bare, _, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	os.MkdirAll(filepath.Join(workDir(f.root), "theirs"), 0o750) // no clone is made through it
+	retired := madeClone(t, filepath.Join(f.root, strings.Repeat("ab", 16)+".git"))
+	f.minFree = 1 << 20
+	full := fullWhile(retired)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.free = func(p string) (uint64, error) {
+		cancel() // the caller hangs up as the volume is read
+		return full(p)
+	}
+	if err := f.Ensure(ctx, repo, prSHA); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a gone request was answered %v", err)
+	}
+}
+
+// The candidates are ordered as listed, once per pass; the order is not read again for each
+// take. A candidate used after the listing is judged by the use read again under its lock
+// against the next candidate's as listed: one still older than that is taken, used since or not.
+func TestAReclaimTakesTheListedLeastRecentlyUsedThoughUsedSince(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{a, b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bDir, cDir := ClonePath(f.root, b, false), ClonePath(f.root, c, false)
+	older, old := time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, older, older)
+	os.Chtimes(cDir, old, old)
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir, cDir)
+	used := false
+	f.beforeTake = func() {
+		if !used { // b is used after the listing, still before c's use
+			used = true
+			since := time.Now().Add(-90 * time.Minute)
+			os.Chtimes(bDir, since, since)
+		}
+	}
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(cDir); err != nil {
+		t.Fatalf("the clone used more recently as listed was taken: %v", err)
+	}
+	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone listed least recently used was kept: %v", err)
+	}
+}
+
+// Every candidate is used after the listing, the least recently used as listed first and the
+// most recently last. Each is compared under its lock with the next one's use, as listed or as
+// read again for one that went back, and so each goes back once. The one taken in the end is the
+// one used least recently, now as listed: not the one whose turn came with only deferred
+// candidates after it, which a comparison skipped altogether would have taken.
+func TestAReclaimTakesTheOldestAsListedWhenAllWereUsedSince(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a}
+	var dirs []string
+	for i, name := range []string{"b", "c", "d"} {
+		r := Repo{Name: name, Remote: "file://" + bare}
+		f.repos[r.Name] = r
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+		dir := ClonePath(f.root, r, false)
+		at := time.Now().Add(-time.Duration(4-i) * time.Hour)
+		if err := os.Chtimes(dir, at, at); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(dirs...)
+	used := false
+	f.beforeTake = func() {
+		if !used { // all three are used after the listing, the least recently used as listed first
+			used = true
+			for i, dir := range dirs {
+				at := time.Now().Add(-time.Duration(3-i) * time.Minute)
+				if err := os.Chtimes(dir, at, at); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	}
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(dirs[0]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone listed least recently used was kept: %v", err)
+	}
+	if _, err := os.Stat(dirs[2]); err != nil {
+		t.Fatalf("the clone listed most recently used, used moments ago, was taken: %v", err)
+	}
+}
+
+// Three candidates used after the listing, not in their listed order: the first listed is used
+// last, the second first and the third between. Each goes back: the third is older than the
+// first, as read again, but newer than the second. The one taken is the second, read least
+// recently used, not the third, which a comparison with the first alone would have taken.
+func TestAReclaimTakesTheLeastRecentlyUsedOfThoseThatWentBack(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a}
+	var dirs []string
+	for i, name := range []string{"b", "c", "d"} {
+		r := Repo{Name: name, Remote: "file://" + bare}
+		f.repos[r.Name] = r
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+		dir := ClonePath(f.root, r, false)
+		at := time.Now().Add(-time.Duration(4-i) * time.Hour)
+		if err := os.Chtimes(dir, at, at); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(dirs...)
+	used := false
+	f.beforeTake = func() {
+		if !used {
+			used = true
+			for i, dir := range dirs { // a minute ago, three minutes ago, two minutes ago
+				at := time.Now().Add(-time.Duration([]int{1, 3, 2}[i]) * time.Minute)
+				if err := os.Chtimes(dir, at, at); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	}
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(dirs[1]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone read least recently used was kept: %v", err)
+	}
+	for i, dir := range []string{dirs[0], dirs[2]} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("the clone used more recently, %d, was taken: %v", i, err)
+		}
+	}
+}
+
+// A candidate whose repository is busy (its fetch runs, or a snapshot is read from it) is passed
+// over and the pass goes on to the next candidate, as it always did: a busy clone's use as
+// listed bars nothing. So the least recently used clone busy, the next idle one is the room
+// there is. Held to the bar of the busy one, every later candidate would be passed over, the
+// request answered as a full volume and its own clone removed, with an idle clone left on the
+// volume.
+func TestABusyOldestCloneIsSkippedForTheNextIdleOne(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{a, b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aDir, bDir, cDir := ClonePath(f.root, a, false), ClonePath(f.root, b, false), ClonePath(f.root, c, false)
+	older, old := time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, older, older)
+	os.Chtimes(cDir, old, old)
+	f.minFree = 1 << 20
+	f.free = fullWhile(cDir)      // room once the idle clone is gone
+	f.locks[b.Name] <- struct{}{} // b's fetch runs
+	defer func() { <-f.locks[b.Name] }()
+	if err := f.Ensure(context.Background(), a, prSHA); err != nil {
+		t.Fatalf("a busy clone barred the idle one: %v", err)
+	}
+	if _, err := os.Stat(cDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the idle clone was kept: %v", err)
+	}
+	if _, err := os.Stat(bDir); err != nil {
+		t.Fatalf("the clone under a running fetch was taken: %v", err)
+	}
+	if !hasCommit(context.Background(), aDir, prSHA, t.TempDir()) {
+		t.Fatal("the requested commit was not fetched")
+	}
+}
+
+// The requester's own clone of the other object format is judged like any other candidate, by
+// its use read under the requester's lock, and is not taken over a clone known to be older. A
+// busy candidate (its repository's fetch runs) between them is passed over and bars nothing: a
+// clone passed over because it was used since the listing, still older than the requester's
+// other clone, goes back and is taken before it; the requester's other clone stays.
+func TestABusyCandidateIsSkippedForTheRequestersOtherClone(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	other := ClonePath(f.root, a, true)
+	madeClone(t, other)
+	bDir, cDir := ClonePath(f.root, b, false), ClonePath(f.root, c, false)
+	oldest, middle, newest := time.Now().Add(-3*time.Hour), time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, oldest, oldest)
+	os.Chtimes(cDir, middle, middle)
+	os.Chtimes(other, newest, newest)
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir) // room once the least recently used clone is gone
+	used := false
+	f.beforeTake = func() {
+		if !used { // b is used after the listing: newer than c as listed, older than the requester's other clone
+			used = true
+			since := time.Now().Add(-90 * time.Minute)
+			os.Chtimes(bDir, since, since)
+		}
+	}
+	f.locks[c.Name] <- struct{}{} // c's fetch runs
+	defer func() { <-f.locks[c.Name] }()
+	if err := f.Ensure(context.Background(), a, prSHA); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone still older than the requester's other clone was kept: %v", err)
+	}
+	for _, dir := range []string{cDir, other} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("%s was taken: %v", filepath.Base(dir), err)
+		}
+	}
+}
+
+// A reclaim that took every clone it could, with its request gone only during the last one, was
+// not enough: it answers inside, not that it stopped for the request.
+func TestAReclaimThatRanOutIsNotCanceled(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	retired := madeClone(t, filepath.Join(f.root, strings.Repeat("ab", 16)+".git"))
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired, f.root) // inside, whatever is taken
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.removing = func() { cancel() }
+	took := false
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimInside {
+		t.Fatalf("a reclaim that ran out answered %v", r)
+	}
+}
+
+// A request that already took its one clone in use would take no more anyway: its request
+// being gone is not what stopped the reclaim, so it is not answered canceled.
+func TestAReclaimThatHadTakenItsCloneIsNotCanceled(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b}
+	f.locks[b.Name] = make(chan struct{}, 1)
+	bDir := madeClone(t, ClonePath(f.root, b, false))
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	took := true
+	if r := f.reclaim(ctx, ClonePath(f.root, a, false), &took); r != reclaimInside {
+		t.Fatalf("a reclaim that had taken its clone answered %v", r)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
@@ -1369,7 +1863,7 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 		}
 		return 0, errors.New("statfs")
 	}
-	if r := f.reclaim(ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false), new(bool)); r != reclaimUnsure {
+	if r := f.reclaim(context.Background(), ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false), new(bool)); r != reclaimUnsure {
 		t.Fatalf("reported %v", r)
 	}
 	// Nor after a killed fetch.
@@ -1384,7 +1878,7 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 	f.free = func(string) (uint64, error) { return 0, nil }
 	f.reclaimMu.Lock()
 	done := make(chan reclaimResult)
-	go func() { done <- f.reclaim("", new(bool)) }()
+	go func() { done <- f.reclaim(context.Background(), "", new(bool)) }()
 	select {
 	case r := <-done:
 		if r != reclaimUnsure {

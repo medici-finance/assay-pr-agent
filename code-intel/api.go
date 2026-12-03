@@ -271,7 +271,16 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 		tip = a.tipSeq
 		switch st.State {
 		case StateReady, StateQueued, StateRunning:
-			if err := a.store.NoteTip(repo, sha, tip, a.cfg.MaxQueue); err != nil {
+			err := a.store.NoteTip(repo, sha, tip, a.cfg.MaxQueue)
+			// The note is what would make this head the tip, so a head that is not the recorded
+			// tip is told when the bound refused it, not answered as if the tip were taken; it
+			// can warm again once the worker has applied what is pending. The recorded tip's
+			// head asks for nothing new: its note would only carry this request's number, so it
+			// is answered with its status whatever the bound holds.
+			if errors.Is(err, errQueueFull) && a.store.TipHead(repo) != sha {
+				return st, http.StatusTooManyRequests, "too many tip notes are pending: " + err.Error()
+			}
+			if err != nil {
 				a.logf("noting the tip of %s: %v", repo, err)
 			}
 		}

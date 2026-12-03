@@ -156,14 +156,23 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
   first, until the volume is out of the reserve. If it is still inside, one request takes at
   most one clone in use: the least recently used idle, marked clone of another repository, or the
-  requester's own clone of the other object format. It takes none while another fetch is
+  requester's own clone of the other object format. The candidates are tried as listed, least
+  recently used first, each judged by its use read again under its repository's lock, the
+  requester's own clone too: one used since the listing goes back, and none is taken over a clone
+  known to be older. A candidate whose repository is busy (below) is passed over and the next
+  one is tried, which may have been used more recently than it: the room is taken now rather than
+  left for a clone that cannot be. It takes none while another fetch is
   writing its pack or has yet to clear a failed one's (which may be all that holds the volume
   in the reserve; a fetch that begins or ends as a clone is taken is seen, and the free space
   is read again with the take), none whose
   repository's fetch runs or that a snapshot is being streamed from, and nothing once the
-  volume's free space cannot be read. A request does not wait for another request's reclaim:
-  if it cannot tell, or another fetch is writing its pack, it keeps its clone, and is answered as a full volume, uncharged (a fetch
-  that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
+  volume's free space cannot be read, or once the request is gone (its caller hung up or its
+  deadline passed); a request whose reclaim stopped so, with candidates not yet tried and the volume
+  still in its reserve, keeps its own clone and ends with its context's error, uncharged (a
+  fetch that worked keeps its answer; one whose reclaim had tried every candidate is a
+  reclaim not enough, below). A request does not wait for another request's
+  reclaim: if it cannot tell, or another fetch is writing its pack, it keeps its clone, and is
+  answered as a full volume, uncharged (a fetch that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
   eating into the reserve (then every marked clone of no configured repository goes too, but no clone
   in use: a repository that does not fit beside the others needs a larger volume), that
   repository's own clone is removed whole (removing needs no free space; a clone a snapshot is
@@ -301,12 +310,17 @@ Eviction fails closed. These heads are always kept:
   once the head is indexed; the api never rewrites a queue entry to carry a tip. A note stays
   until a tip with its number or a higher one is recorded, so a newer head that is never indexed
   does not cost an older indexed one its tip. A note waits while its head is queued or running,
-  or while its head's status cannot be read. One older than a day is dropped once its head is
-  neither, including an indexed head whose tip still cannot be written (a full store volume, say);
-  a note that cannot be parsed is dropped at once. Pending notes are bounded like the queue
-  (`MaxQueue`): at the bound a note for a head with none is refused and logged, as a full queue
-  refuses an entry, while a head that already has a note gets its newer one in its place. No
-  note is removed to make room.
+  or while its head's status cannot be read (until a week after it was written, then dropped and
+  logged). One older than a day is dropped once its head is neither, including an indexed head
+  whose tip still cannot be written (a full store volume, say); a note that cannot be parsed is
+  dropped at once. Pending notes are bounded like the queue (`MaxQueue`), every note on disk
+  counted as it is: one for a head that failed or has no state holds its place until the worker
+  drops it (it may become the tip again if the head is queued once more), and so does one a newer
+  tip has passed until the worker's next pass. At the bound a note for a head with none is
+  refused: a warm request for a head that is not the recorded tip, whose note is what would make
+  it the tip, is answered 429, as a full queue refuses an entry, while one for the recorded
+  tip's head, which asks for nothing new, is answered 200 with its status and no note written. A
+  head with a note gets its newer one in that place. No note is removed to make room.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
