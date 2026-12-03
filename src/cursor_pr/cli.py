@@ -1407,17 +1407,26 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         # them, and a replacement's recovery can take the summary as posted from its receipt alone. A run that
         # fails, or runs beside another, never takes back what a posted summary left out. An entry stays even when
         # its post then fails: the findings stay out of line comments and annotations at this head, the safe side.
-        # A replay of known omissions writes only to a record that does not already leave them out.
+        # A replay of known omissions (screened is False: its findings were read from the summary's own record in
+        # this run, and the summary is posted already) writes only to a record that does not already leave them
+        # out. That write is its best effort: one that fails is logged, and the replay goes on with what it knows.
+        # A new refusal is not posted without its records.
         if project is not None and state is not None:
-            try:
-                for path in (summary_paths()[0], left_out_record(project, int(number), head, state, capped)):
-                    if screened or path is not None and set(map(finding_id, left_out)) - set(recorded_ids(path) or ()):
-                        add_left_out(path, left_out)
-            except OSError as error:
-                for issue in left_out:
-                    issue.pop("refused", None)
-                raise ReviewError("The findings left out of the summary could not be recorded "
-                                  f"({type(error).__name__})") from error
+            for path in (summary_paths()[0], left_out_record(project, int(number), head, state, capped)):
+                if not (screened or path is not None
+                        and set(map(finding_id, left_out)) - set(recorded_ids(path) or ())):
+                    continue
+                try:
+                    add_left_out(path, left_out)
+                except OSError as error:
+                    if screened:
+                        for issue in left_out:
+                            issue.pop("refused", None)
+                        raise ReviewError("The findings left out of the summary could not be recorded "
+                                          f"({type(error).__name__})") from error
+                    print("cursor-review: the findings a posted summary left out could not be recorded again "
+                          f"({type(error).__name__}); a replay that skips that summary may not know them",
+                          file=sys.stderr)
         try:
             recorded = post_comment(project, int(number), head, text, state, **options)
         except BaseException:
