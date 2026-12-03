@@ -324,9 +324,10 @@ def shown(lines, number):
 
 
 def folded(row):
-    """A row of code with its runs of whitespace made one space: indentation, tabs and the length of a
-    run are formatting, while a space removed or added where there was none is a change to the code."""
-    return " ".join(row.split())
+    """A row of code with its runs of spaces and tabs made one space: indentation, tabs and the length
+    of a run are formatting, while a space removed or added where there was none is a change to the
+    code. Other whitespace characters, such as one inside a string literal, are characters."""
+    return " ".join(re.split("[ \t]+", row.strip(" \t")))
 
 
 def numbered_row(row, base):
@@ -353,19 +354,23 @@ def quote_rows(code):
 
 
 def folded_rows(rows):
-    """The rows of code with whitespace runs collapsed, then the same with a copied diff marker
-    dropped from every row, when every row that holds code starts with one."""
+    """The rows of code with whitespace runs collapsed, then the same with a copied "+" dropped from
+    each row that starts with one, when any does: a quote may copy the marker on some rows only, and
+    a blank added line copied as "+" is then a blank row."""
     if not any(row.strip(" \t") for row in rows):
         return []
+    marked = [row.lstrip(" \t") for row in rows]
     out = [[folded(row) for row in rows if row.strip(" \t")]]
-    if all(row[:1] in "+ \t" or not row.strip(" \t") for row in rows):
-        out.append([folded(row[1:]) for row in rows if row.strip(" \t")])
+    if any(row.startswith("+") for row in marked):
+        bare = [row[1:] if row.startswith("+") else row for row in marked]
+        out.append([folded(row) for row in bare if row.strip(" \t")])
     return out
 
 
-def exact_quote(code, lines, start, end):
+def exact_quote(code, lines, start, end, values=None):
     """Whether the quote is every cited head line as displayed, in order, with nothing elided. Only
-    trailing whitespace and blank edges are forgiven; indentation and every line must match."""
+    trailing whitespace and blank edges are forgiven; indentation and every line must match. The
+    cited lines are read from `values` when the caller has already read them."""
     if not isinstance(code, str):
         return False
     quoted = [line.rstrip() for line in engine.LINE_ENDING.split(code)]
@@ -377,7 +382,10 @@ def exact_quote(code, lines, start, end):
         while rows and not rows[-1]:
             rows.pop()
         return rows
-    cited = trimmed([shown(lines, number) for number in range(start, end + 1)])
+    if values is not None and not all(number in values for number in range(start, end + 1)):
+        return False
+    cited = trimmed([values[number] if values is not None else shown(lines, number)
+                     for number in range(start, end + 1)])
     return bool(cited) and trimmed(quoted) == cited
 
 
@@ -389,31 +397,36 @@ def quoted_lines(code, lines, start, end, budget=None, base=False):
     line number, and a citation that sits at most QUOTE_OFFSET lines from the lines quoted, when
     those are the only nearby lines that hold the quote: the finding then cites the lines it
     quotes. A quote that elides, marks a hunk, or holds fewer or more rows of code than it cites is
-    not the patch's evidence."""
-    if exact_quote(code, lines, start, end):
-        return (start, end), False
+    not the patch's evidence. Every line the check reads is charged to the budget, the exact check's
+    too."""
     if not isinstance(code, str) or not lines or type(start) is not int or type(end) is not int:
         return None, False
     budget = budget if budget is not None else engine.EvidenceBudget()
     rows, elided, marker = quote_rows(code)
-    if elided or marker or not any(row.strip(" \t") for row in rows):
+    if not any(row.strip(" \t") for row in rows):
         return None, False
-    if not budget.spend(len(code)):
-        return None, True
     variants = [*folded_rows(rows), *folded_rows([numbered_row(row, base) for row in rows])]
-    count = len(variants[0])  # Every variant holds the same rows of code.
-    # The cited lines can hold the quote only with about as many rows of code as it has: a citation
-    # of a whole file for one quoted line is settled after a few lines, not after the whole budget.
-    window, code_rows = {}, 0
+    # The cited lines can hold the quote only with as many rows of code as it has: a quote with more
+    # rows than lines cited, or a citation of a whole file for one quoted line, is settled by count.
+    count = max(len(quote) for quote in variants)
+    if end - start + 1 < min(len(quote) for quote in variants):
+        return None, False
+    window, plain, code_rows = {}, {}, 0
     for number in range(start - QUOTE_OFFSET, end + QUOTE_OFFSET + 1):
         if number in lines:
             value = shown(lines, number)
             if not budget.spend(len(value)):
                 return None, True
-            window[number] = folded(value)
+            window[number], plain[number] = folded(value), value
             code_rows += bool(window[number]) and start <= number <= end
             if code_rows > count + QUOTE_OFFSET:
                 return None, False
+    if exact_quote(code, lines, start, end, plain):
+        return (start, end), False
+    if elided or marker:
+        return None, False
+    if not budget.spend(len(code)):
+        return None, True
     held = set()
     for quote in variants:
         if not quote:
@@ -433,10 +446,9 @@ def quoted_lines(code, lines, start, end, budget=None, base=False):
 def quote_mismatch(why, code, lines, start, end, base=False):
     """Say how a refused quote differed, as counts and line numbers and never as the model's text: how
     many rows of code it holds, how many lines it cites, whether it elided or marked a hunk; then,
-    when the cited lines hold it, that a neighbouring line does too, and otherwise its first row
-    that is not the cited row at the same position and whether any shown line holds that row. The
-    row is left out when one is the other's beginning; the search is left out when the file's shown
-    lines exceed its work budget."""
+    its first row that is not the cited row at the same position and whether a shown line holds that
+    row. The row is left out when one is the other's beginning; the search starts nearest the
+    citation and is left out when the file's shown lines exceed its work budget."""
     why = dict(why)
     if not isinstance(code, str) or type(start) is not int or type(end) is not int or not lines:
         return why
@@ -455,17 +467,19 @@ def quote_mismatch(why, code, lines, start, end, base=False):
     # The reading of the quote under which its rows match the cited ones furthest is the one described.
     def read(rows):
         return next((index for index, (row, line) in enumerate(zip(rows, cited)) if row != line), None)
-    # A reading under which no row differs ranks first, then the one whose rows match furthest.
-    described = max(((read(rows), rows) for rows in variants if rows),
+    # A reading under which no row differs ranks first, then the one whose rows match furthest, and
+    # of two that match as far, the one with the copied markers dropped.
+    described = max(((read(rows), rows) for rows in reversed(variants) if rows),
                     key=lambda seen: (1, 0) if seen[0] is None else (0, seen[0]), default=None)
     if described is None or described[0] is None:
-        if described is not None and len(described[1]) == len(cited):
-            why["ambiguous_citation"] = True
         return why
     differing, rows = described
     why["unmatched_quote_row"] = differing + 1
     found = None
-    for number in sorted(lines):
+
+    def distance(number):
+        return max(start - number, number - end, 0), number
+    for number in sorted(lines, key=distance):
         value = shown(lines, number)
         if not budget.spend(len(value)):
             return why

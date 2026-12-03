@@ -318,13 +318,50 @@ class SecurityReviewTests(Repository, unittest.TestCase):
                           ("Rule shifted one line", 4, 4), ("Rule shifted two lines", 4, 4)])
         self.assertEqual([row["line"] for row in result["dropped"]], [1, 4, 4])
 
+    def test_a_copied_marker_is_forgiven_row_by_row_and_a_blank_added_line_copied_as_plus_is_blank(self):
+        def kept(anchors, quote, end):
+            result = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="R", line=1, end_line=end,
+                                                                 relevant_code=quote)])), anchors)
+            self.assertEqual([(f["line"], f["end_line"]) for f in result["findings"]], [(1, end)])
+            self.assertEqual(result["dropped"], [])
+        kept({"a.py": {1: "a\n", 2: "\n", 3: "b\n"}}, "+ a\n+\n+ b", 3)  # "+" alone is a blank added line.
+        kept({"a.py": {1: "a\n", 2: "b\n"}}, "+a\nb", 2)  # The marker on one row only.
+        kept({"a.py": {1: "a\n", 2: "b\n"}}, "a\n+ b", 2)
+        # A whitespace character that is not a space or a tab is a character of the code.
+        refused = {"a.py": {1: "x = \"a\u00a0b\"\n"}}
+        [dropped] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="U", line=1, end_line=1,
+                                                                 relevant_code='x = "a b"')])), refused)["dropped"]
+        self.assertEqual(dropped["reason"], "quoted code does not match the cited lines")
+
+    def test_a_note_describes_the_quote_without_its_copied_markers_and_searches_nearest_the_citation(self):
+        def note(anchors, line, quote):
+            [dropped] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="N", line=line, end_line=line,
+                                                                 relevant_code=quote)])), anchors)["dropped"]
+            return dropped["unmatched_quote_row"], dropped["row_found_at_line"]
+        # Both readings differ at the first row: the one without the markers is described, so the row
+        # is found where it is.
+        self.assertEqual(note({"a.py": {1: "x\n", 2: "a\n"}}, 1, "+ a\n+ b"), (1, 2))
+        # The row is on lines 1 and 4; the citation is line 3.
+        self.assertEqual(note({"a.py": {1: "a\n", 2: "x\n", 3: "x\n", 4: "a\n"}}, 3, "a"), (1, 4))
+
+    def test_the_row_count_is_settled_and_the_exact_quote_is_charged_within_the_budget(self):
+        lines = {1: "a\n", 2: "b\n"}
+        spent = engine.EvidenceBudget()
+        spent.remaining = 0
+        # More rows of code than lines cited is a mismatch, settled before anything is charged.
+        self.assertEqual(security.quoted_lines("a\nb\nc\nd\ne", lines, 1, 2, spent), (None, False))
+        # An exact quote is charged for the lines it reads, as every other check is.
+        self.assertEqual(security.quoted_lines("a\nb", lines, 1, 2, spent), (None, True))
+        fresh = engine.EvidenceBudget()
+        self.assertEqual(security.quoted_lines("a\nb", lines, 1, 2, fresh), ((1, 2), False))
+        self.assertEqual(fresh.remaining, engine.EVIDENCE_WORK_LIMIT - 2)
+
     def test_a_citation_moves_only_to_the_one_nearby_place_that_holds_the_quote(self):
         braces = {"a.py": {1: "}\n", 2: "    break\n", 3: "}\n"}}
         [brace] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", line=2, end_line=2,
                                                                 relevant_code="}")])), braces)["dropped"]
         # Neither neighbour is the cited line: the finding stays where the model put it.
         self.assertEqual((brace["reason"], brace["line"]), ("quoted code does not match the cited lines", 2))
-        self.assertNotIn("ambiguous_citation", brace)
         # The cited line holds the quote under a reading of its formatting: a neighbour that holds it too
         # does not compete with it.
         indents = {"a.py": {1: "    }\n", 2: "        }\n", 3: "    break\n"}}
@@ -340,7 +377,7 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         numbered = {"a.py": {6: "foo\n", 7: "bar\n"}}
         [dropped] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="N", line=7, end_line=7,
                                                                relevant_code="6: foo")])), numbered)["dropped"]
-        self.assertEqual((dropped["reason"], dropped.get("ambiguous_citation")), ("quoted code does not match the cited lines", None))
+        self.assertEqual(dropped["reason"], "quoted code does not match the cited lines")
         steps = {"a.py": {1: "    break\n", 2: "}\n", 3: "    done()\n"}}
         [moved] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", line=1, end_line=1,
                                                               relevant_code="}")])), steps)["findings"]
