@@ -414,7 +414,11 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	// the symbol, and, when no go.mod names its module (it may be the standard library, which
 	// any module may refer to), every other module for references, and for a definition by
 	// symbol of a dependency's. A symbol of the head's own modules only a module that names its
-	// module, or may be it, can define.
+	// module, or may be it, can define. That holds in a Go workspace too: the worker indexes
+	// each module with GOWORK=off and GOPROXY=off (TestGoPlanIsOffline), so a module resolves
+	// another of the head only through a require or replace in its own go.mod, which goModFile
+	// records; one that imports it through go.work alone cannot resolve the import, and its
+	// index holds no symbol of that module.
 	may := slices.Clone(ids)
 	if !named && (kind == "references" || p.Path == "" && !inRepository(st, sym)) {
 		may = append(may, otherModules(st, ids...)...)

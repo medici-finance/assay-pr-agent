@@ -120,6 +120,10 @@ func TestPythonPlanRunsNeitherPipNorGit(t *testing.T) {
 }
 
 func TestGoPlanIsOffline(t *testing.T) {
+	// GOWORK=off and GOPROXY=off are relied on beyond isolation: with them a module resolves
+	// another module of the head only through its own go.mod's require or replace, so the
+	// modules a definition by name of the head's symbol may be in are those go.mod metadata
+	// lists (answerByModule).
 	steps, _ := planFor(t, "go", "svc", "svc/go.mod")
 	env := envMap(steps[0].env)
 	for k, v := range map[string]string{"GOPROXY": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOWORK": "off",

@@ -606,7 +606,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   asked by name, every module that may refer to it (one may define even a dependency's
   symbol, through a local replace; for a dependency no `go.mod` names, every module, but for
   a symbol of the head's own modules only one that names its module, or may be it, can define
-  it). One rule narrows that: when the asking module knows a
+  it: modules are indexed with `GOWORK=off` and `GOPROXY=off`, so a `go.work` alone resolves no
+  import of another module of the head). One rule narrows that: when the asking module knows a
   dependency's symbol it answers, as before, and only modules whose path is unknown are left.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
