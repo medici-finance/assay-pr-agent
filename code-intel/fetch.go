@@ -234,7 +234,7 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
 			// Room for the next request, if other clones can give it.
 			took := false
-			f.reclaim(dir, &took)
+			f.reclaim(ctx, dir, &took)
 			return fmt.Errorf("%w: %v", errVolumeFull, err)
 		}
 		return err
@@ -272,7 +272,7 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	inReserve, unsure := false, false
 	took := false // a clone in use was taken for this request
 	if free < f.minFree {
-		r := f.reclaim(dir, &took)
+		r := f.reclaim(ctx, dir, &took)
 		inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 	}
 	killed := false
@@ -282,13 +282,13 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			// What it freed by clearing its partial pack says nothing of what the next fetch
 			// needs: clones of no configured repository go, and so does this one. Clones in
 			// use stay: a repository that does not fit beside them needs a larger volume.
-			f.dropRetired(dir)
+			f.dropRetired(ctx, dir)
 			inReserve = true
 		case !inReserve && !unsure:
 			if free, ferr := f.free(f.root); ferr != nil {
 				unsure = true // cannot tell, as before the fetch
 			} else if free < f.minFree {
-				r := f.reclaim(dir, &took)
+				r := f.reclaim(ctx, dir, &took)
 				inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 			}
 		}
@@ -524,8 +524,9 @@ func sweep(root, prefix string) {
 // free space could not be read.
 //
 // took is the request's own: once a clone in use is taken for it, a later reclaim of the same
-// request takes none.
-func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
+// request takes none. ctx is the request's: once it is done (the caller hung up, the deadline
+// passed) no further clone is taken, and the answer is unsure.
+func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimResult {
 	state := func() reclaimResult {
 		free, err := f.free(f.root)
 		switch {
@@ -551,6 +552,9 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 	owner := f.cloneOwners()
 	retired, inUse := f.otherClones(keep, owner)
 	for _, c := range retired {
+		if ctx.Err() != nil {
+			return reclaimUnsure // the request is gone: it takes no more
+		}
 		if s := state(); s != reclaimInside {
 			return s
 		}
@@ -558,6 +562,9 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
 	for _, c := range inUse {
+		if ctx.Err() != nil {
+			return reclaimUnsure
+		}
 		if *took || state() != reclaimInside {
 			break // the last answer below sees a fetch that runs meanwhile too
 		}
@@ -590,14 +597,14 @@ func (f *Fetcher) reclaim(keep string, took *bool) reclaimResult {
 // dropRetired removes every clone of no configured repository: after a fetch killed for the
 // reserve, whose partial pack, now cleared, says nothing of what the next fetch needs. It does
 // nothing while another reclaim runs or once the free space cannot be read.
-func (f *Fetcher) dropRetired(keep string) {
+func (f *Fetcher) dropRetired(ctx context.Context, keep string) {
 	if !f.reclaimMu.TryLock() {
 		return
 	}
 	defer f.reclaimMu.Unlock()
 	retired, _ := f.otherClones(keep, f.cloneOwners())
 	for _, c := range retired {
-		if _, err := f.free(f.root); err != nil {
+		if _, err := f.free(f.root); err != nil || ctx.Err() != nil {
 			return
 		}
 		f.dropClone(c.dir)

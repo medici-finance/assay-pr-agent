@@ -932,7 +932,7 @@ func TestARequestThatTookACloneIsUnsureWhileAnotherFetchRuns(t *testing.T) {
 	f.fetching = 1 // another repository's fetch
 	f.mu.Unlock()
 	took := true // the request's earlier reclaim took one
-	if r := f.reclaim(ClonePath(f.root, a, false), &took); r != reclaimUnsure {
+	if r := f.reclaim(context.Background(), ClonePath(f.root, a, false), &took); r != reclaimUnsure {
 		t.Fatalf("reclaim answered %v while another fetch ran", r)
 	}
 }
@@ -1032,7 +1032,7 @@ func TestAFetchEndingAsTheVolumeIsReadIsSeen(t *testing.T) {
 		return 0, nil
 	}
 	took := false
-	if r := f.reclaim(ClonePath(f.root, repo, false), &took); r != reclaimUnsure {
+	if r := f.reclaim(context.Background(), ClonePath(f.root, repo, false), &took); r != reclaimUnsure {
 		t.Fatalf("reclaim answered %v from a reading a fetch ended during", r)
 	}
 }
@@ -1226,6 +1226,36 @@ func TestStartRemovesThePreviousVersionsLeftovers(t *testing.T) {
 	}
 }
 
+// A reclaim whose request is gone (the caller hung up, the deadline passed) takes no further
+// clone: it stops before the next one.
+func TestACanceledReclaimTakesNoMoreClones(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	var retired []string
+	for _, c := range []string{"ab", "cd", "ef"} {
+		retired = append(retired, madeClone(t, filepath.Join(f.root, strings.Repeat(c, 16)+".git")))
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired...)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.removing = func() { cancel() } // the caller hangs up during the first removal
+	took := false
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimUnsure {
+		t.Fatalf("a canceled reclaim answered %v", r)
+	}
+	left := 0
+	for _, dir := range retired {
+		if _, err := os.Stat(dir); err == nil {
+			left++
+		}
+	}
+	if left != 2 {
+		t.Fatalf("%d of 3 clones left: a canceled reclaim went on", left)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
@@ -1369,12 +1399,12 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 		}
 		return 0, errors.New("statfs")
 	}
-	if r := f.reclaim(ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false), new(bool)); r != reclaimUnsure {
+	if r := f.reclaim(context.Background(), ClonePath(f.root, Repo{Name: repoName, Remote: "file:///nowhere.git"}, false), new(bool)); r != reclaimUnsure {
 		t.Fatalf("reported %v", r)
 	}
 	// Nor after a killed fetch.
 	f.free = func(string) (uint64, error) { return 0, errors.New("statfs") }
-	f.dropRetired("")
+	f.dropRetired(context.Background(), "")
 	for _, dir := range retired {
 		if _, err := os.Stat(dir); err != nil {
 			t.Fatalf("removed although the volume could not be read: %v", err)
@@ -1384,7 +1414,7 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 	f.free = func(string) (uint64, error) { return 0, nil }
 	f.reclaimMu.Lock()
 	done := make(chan reclaimResult)
-	go func() { done <- f.reclaim("", new(bool)) }()
+	go func() { done <- f.reclaim(context.Background(), "", new(bool)) }()
 	select {
 	case r := <-done:
 		if r != reclaimUnsure {
