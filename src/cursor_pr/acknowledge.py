@@ -1,4 +1,5 @@
-"""Mark a queued review request on the forge, and tell the requester when nothing was posted."""
+"""Mark a queued review request on the forge, thank the comment once its command is done, and tell
+the requester when nothing was posted."""
 import logging
 import os
 import queue
@@ -17,6 +18,11 @@ from .source import ReviewError, post_comment, reviewer_token, run_forge, valid_
 log = logging.getLogger(__name__)
 # The forge helper has no reaction operation, so the marker goes straight to each forge's API.
 MARK = {"github": ("eyes", "content"), "gitlab": ("hourglass", "name")}
+# What a completed command leaves on its comment, in the marker's place: a thumbs-up on either forge.
+DONE = {"github": "+1", "gitlab": "thumbsup"}
+# A request that ended in one of these was not answered, so its comment is not thanked: a failed one
+# gets the notice below, and an ignored one (a GitLab note that is not public) is left alone.
+UNANSWERED = ("failed", "ignored")
 # Names its request, so that a second request failing at the same head gets a notice of its own:
 # the helper posts a given text once per head.
 # The request is not named by the command: a plain /review was frozen at its project's depth, and
@@ -173,8 +179,8 @@ def reviewer(project, number, comment):
     return root, markers, {"PRIVATE-TOKEN": token}
 
 
-def own_award(project, root, markers, headers, deadline=None):
-    """ID of this credential's GitLab award, if present."""
+def own_award(project, root, markers, headers, deadline=None, name="hourglass"):
+    """ID of this credential's GitLab award of `name`, if present."""
     response = request(project, "GET", root + "/user", headers, deadline)
     response.raise_for_status()
     account = response.json()
@@ -189,22 +195,22 @@ def own_award(project, root, markers, headers, deadline=None):
         for row in rows:
             if (isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0
                     and isinstance(row.get("user"), dict) and type(row["user"].get("id")) is int
-                    and row["user"]["id"] == account["id"] and row.get("name") == "hourglass"):
+                    and row["user"]["id"] == account["id"] and row.get("name") == name):
                 return row["id"]
         if len(rows) < 100:
             return None
     raise ReviewError("Too many markers to search")
 
 
-def react(project, markers, headers, deadline=None):
+def react(project, markers, headers, deadline=None, content=MARK["github"][0]):
     """Ask GitHub for the reviewer's reaction and return the answer. It creates one only if there is none."""
-    return request(project, "POST", markers, headers, deadline, json={"content": MARK["github"][0]})
+    return request(project, "POST", markers, headers, deadline, json={"content": content})
 
 
-def reaction_id(response):
+def reaction_id(response, content=MARK["github"][0]):
     response.raise_for_status()  # GitHub answers 200 when this account has already reacted.
     row = response.json()
-    if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1 or row.get("content") != MARK["github"][0]:
+    if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1 or row.get("content") != content:
         raise ReviewError("The forge did not identify the reviewer's reaction")
     return row["id"]
 
@@ -218,6 +224,22 @@ def add(project, number, comment, deadline=None):
         request(project, "POST", markers, headers, deadline, params={"name": MARK["gitlab"][0]}).raise_for_status()
     else:
         reaction_id(react(project, markers, headers, deadline))
+
+
+def thank(project, number, comment, deadline=None):
+    """Give the comment a thumbs-up: its command is done. Thanking twice is the same as once, on either forge.
+
+    Both go on the comment itself: GitHub's reactions on it, and a GitLab award on the note, which an
+    account can give once, like the merge request's marker.
+    """
+    root, awards, headers = reviewer(project, number, comment)
+    if project.provider == "gitlab":
+        awards = f"{root}/projects/{quote(project.slug, safe='')}/merge_requests/{number}/notes/{comment}/award_emoji"
+        if own_award(project, root, awards, headers, deadline, name=DONE["gitlab"]):
+            return
+        request(project, "POST", awards, headers, deadline, params={"name": DONE["gitlab"]}).raise_for_status()
+    else:
+        reaction_id(react(project, awards, headers, deadline, DONE["github"]), DONE["github"])
 
 
 def remove(project, number, comment, deadline=None, said=False):
@@ -296,8 +318,8 @@ class Acknowledgement:
 
     Nothing is kept about a marker. Whether a request is marked, and under which ID, is the forge's
     to say, and writing a marker twice or removing one that is not there does no harm. A request's
-    record holds only what it still owes once its review has finished: the marker's removal and,
-    after a failure, the notice.
+    record holds only what it still owes once its review has finished: the marker's removal, with the
+    thumbs-up that replaces it unless the review failed or was ignored, and after a failure the notice.
     """
 
     def __init__(self, jobs, state):
@@ -342,6 +364,17 @@ class Acknowledgement:
             else:
                 remove(project, number, comment, deadline, said)
 
+        def thumbs_up():
+            try:
+                thank(project, number, comment, deadline)
+            except httpx.HTTPStatusError as err:
+                if not refused(err.response):
+                    raise
+                # Refused for good, as without the Issues permission: not to be asked for again.
+                if err.response.status_code not in (404, 410):  # Gone with its comment: nothing to say.
+                    log.warning("The thumbs-up on %s#%d comment %d may be left out: HTTP %d",
+                                project.slug, number, comment, err.response.status_code)
+
         def report_failure():
             # Named for what was asked: posting another command would start another kind of review.
             tier = self.jobs.tier(job)
@@ -353,12 +386,15 @@ class Acknowledgement:
                        category=category)
 
         # Kept apart: each is done, tried again and given up by itself, and while only one is owed
-        # the other is left alone. The notice goes first and has the whole of the time. A removal
+        # the others are left alone. The notice goes first and has the whole of the time. A removal
         # it leaves none for is not a try and is due at once, in a cycle where the notice is not;
         # the other way round, a slow removal would leave the notice a moment each time until
-        # both were given up together.
+        # both were given up together. The thumbs-up, which only a request that was answered owes,
+        # comes last the same way: one the removal leaves no time for is not a try, and the removal
+        # is not made again for it.
         parts = (("notice_sent", report_failure, "report the failed review on", None, "failure notice", status == "failed"),
-                 ("cleared", clear, "clear the queued marker on", comment, "removal of the queued marker", True))
+                 ("cleared", clear, "clear the queued marker on", comment, "removal of the queued marker", True),
+                 ("thanked", thumbs_up, "give a thumbs-up to", comment, "thumbs-up", status not in UNANSWERED))
         for part, action, verb, shown, name, wanted in parts:
             if owed[part] or not wanted:
                 continue
@@ -374,7 +410,7 @@ class Acknowledgement:
             if done is not None:
                 self.jobs.record_acknowledgement(job, part)
                 owed[part] = 1
-        if owed["cleared"] and (owed["notice_sent"] or status != "failed"):
+        if all(owed[part] or not wanted for part, _, _, _, _, wanted in parts):
             self.jobs.clear_acknowledgement(job)  # Also one a poller that stopped left with nothing owed.
 
     def settle(self, projects):
