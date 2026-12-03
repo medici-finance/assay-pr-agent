@@ -559,15 +559,20 @@ class Jobs:
     # a failure the notice (notice_sent, notice_tries, notice_retry_at).
     PARTS = {"cleared": ("tries", "retry_at"), "notice_sent": ("notice_tries", "notice_retry_at"),
              "thanked": ("thanked_tries", "thanked_retry_at")}
+    # The requests that were not answered, and so owe no thumbs-up, as SQL literals for the queries below.
+    UNANSWERED = ",".join("'%s'" % status for status in acknowledge.UNANSWERED)
 
     def unfinished_acknowledgements(self, now=None):
-        """Finished requests that still owe the forge something; with a time, only those with a part due by then."""
+        """Finished requests that still owe the forge something; with a time, only those with a part due by then.
+        A failure notice still owed comes first, so that a pass over many thumbs-ups cannot put it off."""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""SELECT project, number, comment, status FROM requests JOIN acknowledgements
                 USING (project, number, comment) WHERE status NOT IN ('queued','started')
                 AND (?1 IS NULL OR (cleared=0 AND retry_at <= ?1)
                      OR (status='failed' AND notice_sent=0 AND notice_retry_at <= ?1)
-                     OR (status NOT IN ('failed','ignored') AND thanked=0 AND thanked_retry_at <= ?1))""",
+                     OR (status NOT IN ({UNANSWERED}) AND thanked=0 AND thanked_retry_at <= ?1))
+                ORDER BY status='failed' AND notice_sent=0 DESC, requests.rowid""".format(
+                        UNANSWERED=self.UNANSWERED),
                 (now,)).fetchall()
 
     def owed(self, job):
@@ -592,10 +597,10 @@ class Jobs:
         assert part in self.PARTS
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute(f"UPDATE acknowledgements SET {part}=1 WHERE project=? AND number=? AND comment=?", job)
-            # A failed or ignored request owes no thumbs-up, so that column's 0 must not keep its record.
-            db.execute("""DELETE FROM acknowledgements WHERE project=?1 AND number=?2 AND comment=?3 AND cleared=1
+            # A request that was not answered owes no thumbs-up, so that column's 0 must not keep its record.
+            db.execute(f"""DELETE FROM acknowledgements WHERE project=?1 AND number=?2 AND comment=?3 AND cleared=1
                 AND (thanked=1 OR EXISTS (SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=?3
-                                          AND status IN ('failed','ignored')))
+                                          AND status IN ({self.UNANSWERED})))
                 AND (notice_sent=1 OR EXISTS (SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=?3
                                               AND status NOT IN ('queued','started','failed')))""", job)
 

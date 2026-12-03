@@ -21,8 +21,9 @@ MARK = {"github": ("eyes", "content"), "gitlab": ("hourglass", "name")}
 # What a completed command leaves on its comment, in the marker's place: a thumbs-up on either forge.
 DONE = {"github": "+1", "gitlab": "thumbsup"}
 # A request that ended in one of these was not answered, so its comment is not thanked: a failed one
-# gets the notice below, and an ignored one (a GitLab note that is not public) is left alone.
-UNANSWERED = ("failed", "ignored")
+# gets the notice below, an ignored one (a GitLab note that is not public) is left alone, and an
+# undecided one (a retry command posted after its change closed) gets a receipt that says to post again.
+UNANSWERED = ("failed", "ignored", "undecided")
 # Names its request, so that a second request failing at the same head gets a notice of its own:
 # the helper posts a given text once per head.
 # The request is not named by the command: a plain /review was frozen at its project's depth, and
@@ -38,8 +39,8 @@ LEGACY_NOTICE = ("The `{command}` request {request} was not completed: the revie
                  "published. Post `{command}` again to retry it.\n")
 NOTE = {"github": "#issuecomment-", "gitlab": "#note_"}
 # A removal or a notice that failed is tried again after this long, then after twice as long each
-# time up to an hour, and given up after this many tries, about six hours in all. Each of the two
-# has its own count and its own time: neither can use up the other's tries. A try is one that
+# time up to an hour, and given up after this many tries, about six hours in all. Each of the three
+# has its own count and its own time: none can use up another's tries. A try is one that
 # reached the forge or the helper, however it ended; a call never started for lack of time is none.
 RETRY_SECONDS = 60
 RETRY_CAP_SECONDS = 3600
@@ -50,7 +51,7 @@ TRIES = 12
 BUDGET_SECONDS = 20
 # The marker of one request, written just before its review if the pass did not get to it:
 START_SECONDS = 5
-# The removal and the notice of one request, right after its review:
+# The removal, the notice and the thumbs-up of one request, right after its review:
 FINISH_SECONDS = 20
 TIMEOUT_SECONDS = 15
 SHORTEST_SECONDS = 1
@@ -102,7 +103,7 @@ def request(project, method, url, headers, deadline=None, **options):
     and no other forge's calls.
 
     The limit of it: a thread cannot be stopped from outside. For as long as a forge keeps such a
-    response open, the markers and removals for that host wait, uncounted, and are made when it ends.
+    response open, the markers, removals and thumbs-ups for that host wait, uncounted, and are made when it ends.
     """
     # One reading of the clock for both, so that nothing between them moves the cutoff past the deadline.
     now = time.monotonic()
@@ -391,12 +392,15 @@ class Acknowledgement:
         # the other way round, a slow removal would leave the notice a moment each time until
         # both were given up together. The thumbs-up, which only a request that was answered owes,
         # comes last the same way: one the removal leaves no time for is not a try, and the removal
-        # is not made again for it.
+        # is not made again for it. It also waits for the removal: it takes the marker's place, and
+        # on GitHub an account has one reaction per comment, so the marker's would be answered instead.
         parts = (("notice_sent", report_failure, "report the failed review on", None, "failure notice", status == "failed"),
                  ("cleared", clear, "clear the queued marker on", comment, "removal of the queued marker", True),
                  ("thanked", thumbs_up, "give a thumbs-up to", comment, "thumbs-up", status not in UNANSWERED))
         for part, action, verb, shown, name, wanted in parts:
             if owed[part] or not wanted:
+                continue
+            if part == "thanked" and not owed["cleared"]:  # Read now: the removal above may have done it.
                 continue
             if due is not None and owed[part + "_retry_at"] > due:
                 continue
@@ -414,7 +418,8 @@ class Acknowledgement:
             self.jobs.clear_acknowledgement(job)  # Also one a poller that stopped left with nothing owed.
 
     def settle(self, projects):
-        """Try again what a finished request still owes the forge and is due: its marker's removal, its notice."""
+        """Try again what a finished request still owes the forge and is due: its marker's removal, its
+        notice, its thumbs-up."""
         deadline = time.monotonic() + BUDGET_SECONDS
         now = time.time()
         for key, number, comment, status in self.jobs.unfinished_acknowledgements(now):
