@@ -1,6 +1,8 @@
 """A finding that quotes text shaped like personal data still publishes: the span is redacted, a finding the
 forge helper refuses anyway is left out and counted, and a refusal that stops the summary is named."""
+from contextlib import redirect_stderr
 import hashlib
+import io
 import os
 import shutil
 import subprocess
@@ -505,6 +507,34 @@ class FallbackTests(unittest.TestCase):
             replay = value()
             cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
         self.assertTrue(replay["findings"][1].get("refused"))
+
+    def test_a_replay_whose_backfilled_record_cannot_be_written_goes_on_with_what_it_knows(self):
+        # An earlier run posted the summary without finding 2 but saved only the summary's own record, not the one
+        # a skipping replay reads. The replay takes the known path and tries to write that record. The volume
+        # refuses: the summary is posted already and names nothing new, so the replay goes on, with finding 2
+        # still left out of its line comments and check-run annotations, and says what it could not record.
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+
+        def value():
+            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            shutil.rmtree(cli.left_out_record(project(tmp), 1, HEAD, Path(tmp), value()["findings"]))
+            entries = sorted(Path(tmp).glob("publications/*.left-out.d/*.json"))
+            self.assertEqual(len(entries), 1)
+            again = value()
+            said = io.StringIO()
+            with patch.object(cli, "durable_private_file", side_effect=OSError("read-only")), \
+                    redirect_stderr(said):
+                cli.publish("acme/app#1", HEAD, again, project=project(tmp), state=Path(tmp))
+            self.assertIn("could not be recorded", said.getvalue())
+            self.assertIn("OSError", said.getvalue())
+            self.assertEqual([bool(issue.get("refused")) for issue in again["findings"]], [False, True, False])
+            # The directory may be made before the write fails: it holds no entry, so names nothing.
+            self.assertEqual([entry for entry in Path(tmp).glob("publications/*.left-out.d/*.json")], entries)
 
     def test_an_entry_in_a_record_made_by_another_writer_still_syncs_the_record_itself(self):
         # An earlier attempt made the directory, but could not sync it or was still syncing it. The entry this
