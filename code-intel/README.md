@@ -302,15 +302,15 @@ Eviction fails closed. These heads are always kept:
   once the head is indexed; the api never rewrites a queue entry to carry a tip. A note stays
   until a tip with its number or a higher one is recorded, so a newer head that is never indexed
   does not cost an older indexed one its tip. A note waits while its head is queued or running,
-  or while its head's status cannot be read (until a week after it was written, then dropped
-  and logged). One older than a day is dropped once its head is neither, including an indexed
-  head whose tip still cannot be written (a full store volume, say); a note that cannot be parsed is dropped at once. Pending notes are bounded like the queue
-  (`MaxQueue`), counting only notes that can still become a tip (above the recorded tip, for a
-  head indexed, queued or running): one for a failed head, a head with no state or a status
-  that cannot be read, one that cannot be read itself, or one a newer tip has passed holds no
-  place. At the bound a note for a head with none is refused and the
-  warm request is answered 429, as a full queue refuses an entry; a head that already has a note
-  gets its newer one in its place. No note is removed to make room.
+  or while its head's status cannot be read (until a week after it was written, then dropped and
+  logged). One older than a day is dropped once its head is neither, including an indexed head
+  whose tip still cannot be written (a full store volume, say); a note that cannot be parsed is
+  dropped at once. Pending notes are bounded like the queue (`MaxQueue`), counting only notes
+  that can still become a tip (above the recorded tip, for a head indexed, queued or running):
+  one for a failed head, a head with no state or a status that cannot be read, one that cannot be
+  read itself, or one a newer tip has passed holds no place. At the bound a note for a head with
+  none is refused and the warm request is answered 429, as a full queue refuses an entry; a head
+  that already has a note gets its newer one in its place. No note is removed to make room.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
