@@ -23,6 +23,11 @@ HEAD = "c0ffee" + "0" * 34
 DEFAULT_FILE = trusted.DEFAULT_FILE  # Before the tests replace it.
 
 
+def trusted_script_digest(script, meta):
+    """The digest a person names in `/admit <digest>` for an item as the stub serves it."""
+    return script.digest(meta.get("title"), meta.get("body"))
+
+
 def load_script():
     spec = importlib.util.spec_from_file_location("trusted_script", SCRIPT)
     module = importlib.util.module_from_spec(spec)
@@ -393,7 +398,11 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("`check` exits 1 for a named loop account", section)
         self.assertIn("prints `author trusted: no, a loop account`", section)
         self.assertIn("An issue a named loop account opened exits 1, listed or not, so no loop dispatches work from "
-                      "it, until a person on the list who is not a loop account admits it", section)
+                      "it, until a person on the list who is not a loop account admits it with `/admit <digest>`",
+                      section)
+        # Round 2: every route to a person's admission of a loop account's issue goes through step 3.
+        self.assertIn("a loop works on it only once a person has admitted it as step 3 says", section)
+        self.assertIn("unless a person admits the edited one as step 3 says", section)
         # Which pair the checker refuses, and what a stray environment value does beside a list file.
         self.assertIn("the checker refuses a list file with either of them in the environment: every check exits 2",
                       section)
@@ -870,8 +879,15 @@ class TrustedScriptTests(unittest.TestCase):
             # A loop account's own /admit changes nothing.
             self.answers["comments"] = [self.comment(self.LATE, account=300)]
             self.assertEqual(self.item()[0], 1)
-            # A trusted person's admission lets it through, still labelled as a loop account's.
+            # A trusted person's plain /admit does not say which text they read: refused, even without
+            # --require-admission (round 2, "Unbound loop admission").
             self.answers["comments"] = [self.comment(self.LATE, account=100)]
+            code, output = self.item()
+            self.assertEqual(code, 1, output)
+            self.assertIn("until a trusted person posts /admit <digest> naming its current text", output)
+            # A trusted person's /admit naming its text lets it through, still labelled as a loop account's.
+            text = trusted_script_digest(self.script, self.answers["meta"])
+            self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}", account=100)]
             code, output = self.item()
             self.assertEqual(code, 0, output)
             self.assertTrue(output.strip().endswith("author trusted: no, a loop account"), output)
@@ -882,6 +898,8 @@ class TrustedScriptTests(unittest.TestCase):
             self.assertEqual(code, 1, output)
             self.assertIn("opened by a loop account", output)  # refused as a loop's, not merely as untrusted
             self.answers["comments"] = [self.comment(self.LATE, account=100)]
+            self.assertEqual(self.item()[0], 1)
+            self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}", account=100)]
             self.assertEqual(self.item()[0], 0)
 
     def test_an_admission_required_for_a_loop_accounts_issue_is_bound_to_the_text_it_admitted(self):
@@ -977,6 +995,19 @@ class TrustedScriptTests(unittest.TestCase):
             code, output = self.run_script("check", "id:1@github.com")
         self.assertEqual(code, 2, output)
         self.assertIn("no trusted list is configured", output)
+
+    def test_a_trusted_authors_pull_request_needs_an_admission_under_require_admission(self):
+        # Round 2: the refusal names the missing admission, not the author's standing.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.pull(author=100, headRepository=dict(nameWithOwner="acme/api"))
+        text = self.read(Path(tmp.name) / "item.json")
+        code, output = self.run_script("item", "acme/api#5", "--expect-digest", text, "--require-admission")
+        self.assertEqual(code, 1, output)
+        self.assertIn("an admission is required", output)
+        self.assertNotIn("edited its text", output)
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        self.assertEqual(self.run_script("item", "acme/api#5", "--expect-digest", text, "--require-admission")[0], 0)
 
     def test_an_issue_is_admitted_by_an_admit_naming_its_text(self):
         # /admit <digest> admits an issue whose current title and body have that digest; any other does not.

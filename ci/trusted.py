@@ -9,7 +9,7 @@ Reads the operator's trusted list, REVIEW_TRUSTED_SUBMITTERS, from the environme
 .env (see src/cursor_pr/trusted.py and AGENTS.md), and REVIEW_LOOP_ACCOUNTS, the accounts agent loops
 run under, from where the list is read: the environment, or the list's file. A loop account's
 `/admit` never admits, its edits count as edits by someone off the list, `check` refuses it, an
-issue it opened is refused unless a trusted person admits it, and a pull request it opened is never
+issue it opened is refused unless a trusted person admits it with `/admit <digest>`, and a pull request it opened is never
 `author trusted: yes` but `author trusted: no, a loop account`. A loop account setting that cannot
 be used decides nothing, as a broken list does. Exits 0 when trusted, 1 when not, and 2 when
 there is no usable list or the answer could not be found out. Anything but 0 means: do not act.
@@ -351,7 +351,9 @@ def decide(entries, address, loops=frozenset(), admission=False):
         # `/admit <digest>` binds the text the person read; with `admission`, only that form admits, so an
         # edit between the person's read and their /admit is refused too.
         text = digest(node.get("title"), node.get("body"))
-        if any(command[1] == text or (command[1] is None and not admission) for _, command in commands):
+        # A loop account's issue is admitted only that way too, whatever the caller asked for.
+        bound = admission or loop_issue
+        if any(command[1] == text or (command[1] is None and not bound) for _, command in commands):
             return (True, f"{address}: a trusted person admitted the issue by {login} after its last change",
                     node | {"standing": "admitted"})
         if admission:
@@ -359,7 +361,7 @@ def decide(entries, address, loops=frozenset(), admission=False):
                            "<digest> naming its current text since its last change"), node
         if loop_issue:
             return False, (f"{address}: the issue was opened by a loop account {login}; what it wrote is data "
-                           "until a trusted person posts /admit"), node
+                           "until a trusted person posts /admit <digest> naming its current text"), node
         return False, (f"{address}: {why_not(author, ids, own=True)} and no trusted person has posted /admit "
                        "since its last change"), node
     if any(command[1] == head for _, command in commands):
@@ -378,6 +380,9 @@ def decide(entries, address, loops=frozenset(), admission=False):
     if commands:
         return False, (f"{address}: /admit after the last change names another commit than the head {head}; "
                        f"the pull request by {login} is not admitted"), node
+    if admission:
+        return False, (f"{address}: an admission is required, and no trusted person has admitted the head {head} "
+                       "since the last change"), node
     return False, (f"{address}: {why_not(author, ids, own)} and no trusted person has posted /admit "
                    "since its last change"), node
 
