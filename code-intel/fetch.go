@@ -296,7 +296,7 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 				inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 				if r == reclaimCanceled && err != nil {
 					// The request is gone: its clone stays, and it ends as its context did.
-					err = fmt.Errorf("%w: %v", ctx.Err(), err)
+					err = fmt.Errorf("%w: %w", ctx.Err(), err)
 				}
 			}
 		}
@@ -557,10 +557,12 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	}
 	// What an earlier removal could not finish.
 	sweep(f.root, dropPrefix)
+	stopped := false // a clone was left for the request being gone
 	owner := f.cloneOwners()
 	retired, inUse := f.otherClones(keep, owner)
 	for _, c := range retired {
 		if ctx.Err() != nil {
+			stopped = true
 			break // the request is gone: it takes no more
 		}
 		if s := state(); s != reclaimInside {
@@ -575,8 +577,9 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// goes back among the rest; on its next turn it is taken without that check, so this ends.
 	remaining := inUse
 	deferred := map[string]bool{}
-	for len(remaining) > 0 {
+	for len(remaining) > 0 && !stopped {
 		if ctx.Err() != nil {
+			stopped = true
 			break
 		}
 		if *took || state() != reclaimInside {
@@ -619,7 +622,7 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// cleared the pack the reading holds.
 	before := f.fetchesRunning()
 	s := state()
-	if s == reclaimInside && ctx.Err() != nil {
+	if s == reclaimInside && stopped {
 		return reclaimCanceled // stopped for the request, not for want of clones
 	}
 	if s != reclaimInside || before+f.fetchesRunning() == 0 {

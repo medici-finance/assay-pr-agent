@@ -1334,9 +1334,9 @@ func TestASkippedCandidateIsTakenWhenNoLaterOneIs(t *testing.T) {
 	}
 }
 
-// A reclaim whose request is already gone (a fetch that timed out) takes nothing, but still
-// answers what the volume is: inside its reserve is not "cannot tell", so the attempt is
-// charged as any failed fetch is, not retried for ever as a full volume.
+// A reclaim whose request is already gone (a fetch that timed out) takes nothing and, with the
+// volume still inside its reserve, says it stopped for the request (reclaimCanceled), not that
+// there was nothing to take: the caller then keeps its own clone.
 func TestAReclaimForAGoneRequestStillReadsTheVolume(t *testing.T) {
 	bare, _, _ := remoteRepo(t)
 	repo := Repo{Name: repoName, Remote: "file://" + bare}
@@ -1419,6 +1419,24 @@ func TestAReclaimComparesTheCandidatesUsesAsTheyAreNow(t *testing.T) {
 	}
 	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("the clone used less recently was kept: %v", err)
+	}
+}
+
+// A reclaim that took every clone it could, with its request gone only during the last one, was
+// not enough: it answers inside, not that it stopped for the request.
+func TestAReclaimThatRanOutIsNotCanceled(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	retired := madeClone(t, filepath.Join(f.root, strings.Repeat("ab", 16)+".git"))
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired, f.root) // inside, whatever is taken
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.removing = func() { cancel() }
+	took := false
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimInside {
+		t.Fatalf("a reclaim that ran out answered %v", r)
 	}
 }
 
