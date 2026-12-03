@@ -1432,6 +1432,27 @@ func TestAGoneRequestKeepsItsOwnClone(t *testing.T) {
 	}
 }
 
+// A request gone while its clone could not be made, with the volume in its reserve, ends with
+// its context's error too, as one gone while its clone is kept does: its reclaim stopped for it.
+func TestAGoneRequestWhoseCloneWasNotMadeEndsAsItsContextDid(t *testing.T) {
+	bare, _, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	os.MkdirAll(filepath.Join(workDir(f.root), "theirs"), 0o750) // no clone is made through it
+	retired := madeClone(t, filepath.Join(f.root, strings.Repeat("ab", 16)+".git"))
+	f.minFree = 1 << 20
+	full := fullWhile(retired)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.free = func(p string) (uint64, error) {
+		cancel() // the caller hangs up as the volume is read
+		return full(p)
+	}
+	if err := f.Ensure(ctx, repo, prSHA); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a gone request was answered %v", err)
+	}
+}
+
 // The candidates are ordered as listed, once per pass; the order is not read again for each
 // take. A candidate used after the listing is judged by the use read again under its lock
 // against the next candidate's as listed: one still older than that is taken, used since or not.
@@ -1516,6 +1537,55 @@ func TestAReclaimTakesTheOldestAsListedWhenAllWereUsedSince(t *testing.T) {
 	}
 	if _, err := os.Stat(dirs[2]); err != nil {
 		t.Fatalf("the clone listed most recently used, used moments ago, was taken: %v", err)
+	}
+}
+
+// Three candidates used after the listing, not in their listed order: the first listed is used
+// last, the second first and the third between. Each goes back: the third is older than the
+// first, as read again, but newer than the second. The one taken is the second, read least
+// recently used, not the third, which a comparison with the first alone would have taken.
+func TestAReclaimTakesTheLeastRecentlyUsedOfThoseThatWentBack(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a}
+	var dirs []string
+	for i, name := range []string{"b", "c", "d"} {
+		r := Repo{Name: name, Remote: "file://" + bare}
+		f.repos[r.Name] = r
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+		dir := ClonePath(f.root, r, false)
+		at := time.Now().Add(-time.Duration(4-i) * time.Hour)
+		if err := os.Chtimes(dir, at, at); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(dirs...)
+	used := false
+	f.beforeTake = func() {
+		if !used {
+			used = true
+			for i, dir := range dirs { // a minute ago, three minutes ago, two minutes ago
+				at := time.Now().Add(-time.Duration([]int{1, 3, 2}[i]) * time.Minute)
+				if err := os.Chtimes(dir, at, at); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	}
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(dirs[1]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone read least recently used was kept: %v", err)
+	}
+	for i, dir := range []string{dirs[0], dirs[2]} {
+		if _, err := os.Stat(dir); err != nil {
+			t.Fatalf("the clone used more recently, %d, was taken: %v", i, err)
+		}
 	}
 }
 

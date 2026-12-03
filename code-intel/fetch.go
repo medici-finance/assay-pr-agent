@@ -235,7 +235,10 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			// Room for the next request, if other clones can give it. A request that is already
 			// gone takes nothing more: reclaim stops for it, and the volume stays as it is.
 			took := false
-			f.reclaim(ctx, dir, &took)
+			if f.reclaim(ctx, dir, &took) == reclaimCanceled {
+				// The request is gone: it ends as its context did, not as a full volume.
+				return fmt.Errorf("%w: %w", ctx.Err(), err)
+			}
 			return fmt.Errorf("%w: %v", errVolumeFull, err)
 		}
 		return err
@@ -575,13 +578,15 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// Least recently used first, by each candidate's use as listed, once per pass. The one
 	// chosen is read once more under its repository's lock (which a request holds to mark a clone
 	// used): one used meanwhile, now more recently than the next candidate as listed, goes back
-	// among the rest with the use read again, which the candidates compared with it then are
-	// measured against; on its next turn it is taken without that check, so this ends. A busy
+	// among the rest with the use read again. Each candidate is measured against the next one as
+	// listed and against the earliest use read again so far, so none is taken over one known to be
+	// older. Those that went back are at the end of the list; when only they are left, the one
+	// of them read least recently used is taken without a further check, so this ends. A busy
 	// candidate (its repository's fetch runs, or a snapshot is read from it) is passed over. Each
-	// candidate is visited at most twice, however many there are, and each is read under its lock
-	// before it is taken: none is taken over one known to be older.
+	// candidate is visited at most twice, however many there are.
 	remaining := inUse
 	deferred := map[string]bool{}
+	var oldest time.Time                           // the earliest use read again, of those that went back
 	for len(remaining) > 0 && !stopped && !*took { // one per request: then none would be taken
 		if ctx.Err() != nil {
 			stopped = true
@@ -589,6 +594,15 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		}
 		if state() != reclaimInside {
 			break // the last answer below sees a fetch that runs meanwhile too
+		}
+		if deferred[remaining[0].dir] {
+			least := 0
+			for i := range remaining {
+				if remaining[i].used.Before(remaining[least].used) {
+					least = i
+				}
+			}
+			remaining[0], remaining[least] = remaining[least], remaining[0]
 		}
 		c := remaining[0]
 		remaining = remaining[1:]
@@ -599,17 +613,25 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		if c.repo == owner[keep] {
 			dropped, unsure = f.dropUnread(c.dir, true) // the requester's lock, held already
 		} else {
-			// The next candidate's use: as listed, or as read again for one that went back. None
-			// for the last or for a second turn.
+			// The next candidate's use as listed, or the earliest read again, whichever is older;
+			// none for the last or for a second turn.
 			var next time.Time
-			if len(remaining) > 0 && !deferred[c.dir] {
-				next = remaining[0].used
+			if !deferred[c.dir] {
+				if len(remaining) > 0 {
+					next = remaining[0].used
+				}
+				if !oldest.IsZero() && (next.IsZero() || oldest.Before(next)) {
+					next = oldest
+				}
 			}
 			var used time.Time
 			dropped, unsure, newer, used = f.dropIdle(c.repo, c.dir, next)
 			if newer {
 				deferred[c.dir] = true
 				c.used = used
+				if oldest.IsZero() || used.Before(oldest) {
+					oldest = used
+				}
 				remaining = append(remaining, c)
 			}
 		}
