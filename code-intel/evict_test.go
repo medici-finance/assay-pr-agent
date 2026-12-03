@@ -1288,6 +1288,31 @@ func TestAFetchedRepositorysWarmedHeadIsItsTip(t *testing.T) {
 	}
 }
 
+// A tip the worker records from a warm request's note keeps its head under eviction, and a note
+// still waiting, beside the index tree, is never taken for a head or for trash.
+func TestANotedTipKeepsItsHead(t *testing.T) {
+	store := testStore(t)
+	now := time.Now()
+	warmed := head(t, store, sha1, StateReady, 10, now.Add(-30*24*time.Hour))
+	old := head(t, store, sha2, StateReady, 10, now.Add(-30*24*time.Hour))
+	tips := func(context.Context, string) (map[string]bool, error) { return nil, errors.New("no checkout") }
+	repos := Repos{repoName: {Name: repoName, Remote: "https://h/o/r"}}
+	if err := store.NoteTip(repoName, sha1, 1, 64); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.NoteTip(repoName, sha3, 2, 64); err != nil { // sha3 has no state yet: it waits
+		t.Fatal(err)
+	}
+	store.ApplyTipIntents(now)
+	evicted, err := store.Evict(context.Background(), testPolicy, repos, tips, now)
+	if err != nil || !exists(warmed) || exists(old) || len(evicted) != 1 {
+		t.Fatalf("warmed kept=%v old kept=%v evicted=%v %v", exists(warmed), exists(old), evicted, err)
+	}
+	if got := store.NotedSeq(repoName); got != 2 {
+		t.Fatalf("the waiting note went with eviction: %d", got)
+	}
+}
+
 // A tip is replaced only by one named by a newer warm request, whatever order the runs end in.
 func TestATipIsReplacedOnlyByANewerOne(t *testing.T) {
 	store := testStore(t)

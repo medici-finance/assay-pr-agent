@@ -257,18 +257,21 @@ func (a *API) admit(repo, sha string, warm bool) (st Status, code int, msg strin
 	}
 	// A warm request names its repository's default-branch head. For a repository code-intel
 	// fetches, eviction keeps that head's index as a checkout's ref tip would be kept. The API
-	// never writes the tip: a new queue entry for the head carries this request's sequence
-	// number, and the worker records the tip once the head is indexed. A head already indexed is
-	// queued only for that. One already queued or running keeps its entry as it is: a warm one
-	// carries its own number, and a head a review queued is recorded by the next warm request
-	// that finds it indexed.
+	// never writes the tip, nor puts one into an existing queue entry: a new queue entry for the head carries
+	// this request's sequence number, and the worker records the tip once the head is indexed.
+	// A head that already has a state (indexed, queued or running, for a review or warm) gets a
+	// record of the request's number of its own instead (NoteTip), which the worker applies once
+	// the head is indexed: so the newest warm request's number holds even when its head's entry
+	// carries an older one, or none.
 	var tip int64
 	if warm {
-		// From the clock, and above the last one and the recorded tip's, whatever the clock did.
-		a.tipSeq = max(time.Now().UnixNano(), a.tipSeq+1, a.store.TipSeq(repo)+1)
+		// From the clock, and above the last one, the recorded tip's and any pending note's,
+		// whatever the clock did.
+		a.tipSeq = max(time.Now().UnixNano(), a.tipSeq+1, a.store.TipFloor(repo)+1)
 		tip = a.tipSeq
-		if st.State == StateReady {
-			if err := a.store.EnqueueTip(repo, sha, tip, a.cfg.MaxQueue, len(a.repos), time.Now()); err != nil {
+		switch st.State {
+		case StateReady, StateQueued, StateRunning:
+			if err := a.store.NoteTip(repo, sha, tip, a.cfg.MaxQueue); err != nil {
 				a.logf("noting the tip of %s: %v", repo, err)
 			}
 		}

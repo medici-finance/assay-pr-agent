@@ -138,14 +138,43 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
   leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
-  reserve, is killed for eating into it, or leaves it there, that repository's clone is removed
-  whole (removing needs no free space) and the head is answered as a full volume, uncharged; the
-  next request clones again. So the volume does not stay full: the cost, once it is near the
-  reserve, is a repository cloned again from scratch. A peer that stops sending its request, or stops
+  reserve, or leaves it there, other clones make room first. A name is no proof of ownership: each
+  clone the service makes carries a `code-intel-clone` marker file, and its work in progress
+  (clones being made or removed) lives in the volume's `.code-intel/` directory, which the service
+  makes with a marker of its own; one it did not make is left alone, and no clone is made until
+  it is removed. Nothing else on the volume is removed or swept; a clone made before the marker
+  existed is removed only by its own repository's requests, never to make room for another's, and one left
+  by a repository since dropped stays until removed by hand. What the previous version left at
+  the volume's top when a pod stopped mid-way is removed once, at start: a directory named
+  exactly as it named them (`.drop-<UnixNano in base 36>`, `.init-<decimal uint32>`), not a
+  symbolic link, owned by the service's user. Anything else of those prefixes stays. The service
+  logs what it leaves alone at start (one may be what keeps the volume in its reserve), and any
+  `.code-intel-new-*` it began but did not finish making (it holds at most an empty marker file
+  and is safe to remove). Before rolling back to a version without `.code-intel/`, remove
+  `.code-intel/` by hand: that version never looks inside it, so a clone a stopped pod was
+  removing there would stay. Marked clones of no repository
+  `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
+  first, until the volume is out of the reserve. If it is still inside, one request takes at
+  most one clone in use: the least recently used idle, marked clone of another repository, or the
+  requester's own clone of the other object format. It takes none while another fetch is
+  writing its pack or has yet to clear a failed one's (which may be all that holds the volume
+  in the reserve; a fetch that begins or ends as a clone is taken is seen, and the free space
+  is read again with the take), none whose
+  repository's fetch runs or that a snapshot is being streamed from, and nothing once the
+  volume's free space cannot be read. A request does not wait for another request's reclaim:
+  if it cannot tell, or another fetch is writing its pack, it keeps its clone, and is answered as a full volume, uncharged (a fetch
+  that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
+  eating into the reserve (then every marked clone of no configured repository goes too, but no clone
+  in use: a repository that does not fit beside the others needs a larger volume), that
+  repository's own clone is removed whole (removing needs no free space; a clone a snapshot is
+  still being streamed from waits for the next request) and the head is answered as a full
+  volume, uncharged; the next request clones again. So the volume does not stay full: the cost, once it is near the reserve, is a repository cloned again from
+  scratch. A peer that stops sending its request, or stops
   reading the snapshot, loses its connection after 30 s, and the service serves at most four
   requests at once. The locks and partial packs a killed fetch
-  leaves are removed before the next fetch of that repository, and in every clone when the
-  service starts (after an out-of-memory kill, say). The worker waits at most three times the
+  leaves are removed before the next fetch of that repository, and when the service starts
+  (after an out-of-memory kill, say) in every clone that is its own: marked, or a configured
+  repository's. The worker waits at most three times the
   timeout plus two minutes (set the same timeout in both pods), within its per-commit deadline
   (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`). The fetch stops when the worker hangs up. The worker
   indexes one head at a time, so a slow fetch holds up the queue for that long.
@@ -158,7 +187,8 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   off mid-stream, a repository it is not configured for or has another remote for, a wrong or
   missing shared secret, a missing forge credential, a full clones volume, or a check of the
   fetched commit or a listing of its tree that could not run. A head that keeps failing this way is retried every ten
-  minutes for as long as the cause lasts. A stream that ends early is caught by the entry count the service sends after the last entry. A
+  minutes for as long as the cause lasts: a fetch that never fits within its timeout is
+  retried this way too, holding the worker for the whole timeout each time. A stream that ends early is caught by the entry count the service sends after the last entry. A
   commit whose fetch kills the fetch pod (out of memory) looks like a restart, so it is retried
   every ten minutes without spending attempts; give the pod more memory, or drop the repository.
   Every pack goes through `index-pack`, which moves it into place whole, so a killed fetch never
@@ -180,7 +210,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   commits fetched, and each fetch adds a pack, which slows object lookups once there are
   thousands. The last commit fetched is kept as a ref, so the next fetch receives only the
   objects that commit lacks. Each commit fetched also stays in the clone's `shallow` list, which
-  every later fetch sends to the forge. A clone left by a changed remote is not removed.
+  every later fetch sends to the forge. A clone left by a changed remote, or by a repository
+  dropped from `repos.json`, stays until the volume reaches its reserve (above) if it carries
+  the service's marker; one made before this version has none and stays until removed by hand.
   Deleting a clone's directory, or the volume, resets it: the next request clones again.
 - **Large repositories.** The first fetch of a repository brings its whole tree. One of several
   GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the fetch pod
@@ -264,8 +296,17 @@ Eviction fails closed. These heads are always kept:
   Only the worker writes it. Each warm request is numbered when it is admitted, the number rides
   on the head's queue entry (a review that moves the entry ahead keeps it), and a tip is replaced
   only by one with a higher number, so runs that end out of order cannot move it back. A warm
-  request for a head already indexed queues it only to be recorded; when the
-  queue has no room for that entry, the tip waits for the next warm request.
+  request for a head that is already indexed, queued or running (for a review or an older warm
+  request) is noted under `tip-intents/` with its own number instead, for the worker to record
+  once the head is indexed; the api never rewrites a queue entry to carry a tip. A note stays
+  until a tip with its number or a higher one is recorded, so a newer head that is never indexed
+  does not cost an older indexed one its tip. A note waits while its head is queued or running,
+  or while its head's status cannot be read. One older than a day is dropped once its head is
+  neither, including an indexed head whose tip still cannot be written (a full store volume, say);
+  a note that cannot be parsed is dropped at once. Pending notes are bounded like the queue
+  (`MaxQueue`): at the bound a note for a head with none is refused and logged, as a full queue
+  refuses an entry, while a head that already has a note gets its newer one in its place. No
+  note is removed to make room.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
