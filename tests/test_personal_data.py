@@ -512,7 +512,8 @@ class FallbackTests(unittest.TestCase):
         # An earlier run posted the summary without finding 2 but saved only the summary's own record, not the one
         # a skipping replay reads. The replay takes the known path and tries to write that record, and only that
         # record's volume refuses: the summary is posted already and names nothing new, so the replay goes on,
-        # with finding 2 still out of every body it sends, and says what it could not record.
+        # with finding 2 still out of every body it sends, and says what it could not record. A replay never
+        # rewrites the summary's own record, so that one record is the only write it tries.
         def forge(verb, project, *, publication, **_):
             if "HELPER-ONLY" in publication["Body"]:
                 raise ReviewError(REFUSAL.replace("comment", verb, 1))
@@ -536,8 +537,7 @@ class FallbackTests(unittest.TestCase):
             def recording(verb, project, *, publication, **_):
                 if "HELPER-ONLY" in publication["Body"]:
                     raise ReviewError(REFUSAL.replace("comment", verb, 1))
-                if verb == "comment":
-                    sent.append((publication["Body"], publication["AlreadyPosted"]))
+                sent.append(publication["Body"])  # Every kind of post: the summary, line comments, annotations.
 
             said = io.StringIO()
             with patch.object(source, "run_forge", side_effect=recording), \
@@ -546,10 +546,17 @@ class FallbackTests(unittest.TestCase):
             self.assertIn("could not be recorded", said.getvalue())
             self.assertIn("OSError", said.getvalue())
             self.assertTrue(sent)
-            self.assertTrue(all("HELPER-ONLY" not in body for body, _ in sent))
+            self.assertFalse(any("HELPER-ONLY" in body for body in sent))
             self.assertEqual([bool(issue.get("refused")) for issue in again["findings"]], [False, True, False])
             # The directory may be made before the write fails: it holds no entry, so names nothing.
             self.assertEqual(sorted(Path(tmp).glob("publications/*.left-out.d/*.json")), entries)
+            # With no record writable at all, the one write a replay tries is the one it reports.
+            third = value()
+            said = io.StringIO()
+            with patch.object(cli, "add_left_out", side_effect=OSError("read-only")), redirect_stderr(said):
+                cli.publish("acme/app#1", HEAD, third, project=project(tmp), state=Path(tmp))
+            self.assertEqual(said.getvalue().count("could not be recorded"), 1)
+            self.assertEqual([bool(issue.get("refused")) for issue in third["findings"]], [False, True, False])
 
     def test_an_entry_in_a_record_made_by_another_writer_still_syncs_the_record_itself(self):
         # An earlier attempt made the directory, but could not sync it or was still syncing it. The entry this
