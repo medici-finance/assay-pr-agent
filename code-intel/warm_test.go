@@ -736,6 +736,19 @@ func TestARefusedTipNoteIsReported(t *testing.T) {
 	}
 }
 
+// A note whose head's status stays unreadable does not wait for ever: past a week it goes.
+func TestANoteWhoseStatusStaysUnreadableGoesInTheEnd(t *testing.T) {
+	_, store := testAPI(t, Allowed)
+	if err := store.NoteTip(repoName, sha1, 5, 0); err != nil {
+		t.Fatal(err)
+	}
+	os.MkdirAll(filepath.Join(store.HeadDir(repoName, sha1), "status.json"), 0o750) // unreadable as a file
+	store.ApplyTipIntents(time.Now().Add(7*tipIntentMaxAge + time.Minute))
+	if n := noted(t, store); len(n) != 0 {
+		t.Fatalf("noted: %+v", n)
+	}
+}
+
 // The worker applies the noted tips between requests.
 func TestTheWorkerAppliesNotedTips(t *testing.T) {
 	repo, sha := gitRepo(t)

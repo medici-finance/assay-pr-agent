@@ -302,7 +302,7 @@ Eviction fails closed. These heads are always kept:
   once the head is indexed; the api never rewrites a queue entry to carry a tip. A note stays
   until a tip with its number or a higher one is recorded, so a newer head that is never indexed
   does not cost an older indexed one its tip. A note waits while its head is queued or running,
-  or while its head's status cannot be read. One older than a day is dropped once its head is
+  or while its head's status cannot be read (for at most a week). One older than a day is dropped once its head is
   neither, including an indexed head whose tip still cannot be written (a full store volume, say);
   a note that cannot be parsed is dropped at once. Pending notes are bounded like the queue
   (`MaxQueue`), counting only notes that can still become a tip (above the recorded tip, for a
