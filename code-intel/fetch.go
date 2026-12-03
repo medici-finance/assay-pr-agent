@@ -273,6 +273,10 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 	took := false // a clone in use was taken for this request
 	if free < f.minFree {
 		r := f.reclaim(ctx, dir, &took)
+		if r == reclaimCanceled {
+			// The request is gone: its clone stays, and it ends as its context did.
+			return fmt.Errorf("making room on the clones volume: %w", ctx.Err())
+		}
 		inReserve, unsure = r == reclaimInside, r == reclaimUnsure
 	}
 	killed := false
@@ -290,6 +294,10 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			} else if free < f.minFree {
 				r := f.reclaim(ctx, dir, &took)
 				inReserve, unsure = r == reclaimInside, r == reclaimUnsure
+				if r == reclaimCanceled && err != nil {
+					// The request is gone: its clone stays, and it ends as its context did.
+					err = fmt.Errorf("%w: %v", ctx.Err(), err)
+				}
 			}
 		}
 		if unsure && !inReserve && err != nil && !errors.Is(err, errVolumeFull) {
@@ -525,7 +533,7 @@ func sweep(root, prefix string) {
 //
 // took is the request's own: once a clone in use is taken for it, a later reclaim of the same
 // request takes none. ctx is the request's: once it is done (the caller hung up, the deadline
-// passed) no further clone is taken, and the answer is the volume's reading as it then is.
+// passed) no further clone is taken; a volume still inside its reserve then is reclaimCanceled.
 func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimResult {
 	state := func() reclaimResult {
 		free, err := f.free(f.root)
@@ -553,7 +561,7 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	retired, inUse := f.otherClones(keep, owner)
 	for _, c := range retired {
 		if ctx.Err() != nil {
-			break // the request is gone: it takes no more, and the reading below answers
+			break // the request is gone: it takes no more
 		}
 		if s := state(); s != reclaimInside {
 			return s
@@ -599,7 +607,11 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// The count is read on both sides of the reading: a fetch that ends during it may have
 	// cleared the pack the reading holds.
 	before := f.fetchesRunning()
-	if s := state(); s != reclaimInside || before+f.fetchesRunning() == 0 {
+	s := state()
+	if s == reclaimInside && ctx.Err() != nil {
+		return reclaimCanceled // stopped for the request, not for want of clones
+	}
+	if s != reclaimInside || before+f.fetchesRunning() == 0 {
 		return s
 	}
 	return reclaimUnsure
@@ -674,6 +686,9 @@ const (
 	reclaimOut reclaimResult = iota
 	reclaimInside
 	reclaimUnsure
+	// reclaimCanceled: the request was gone while the volume was still inside its reserve, so
+	// the reclaim stopped taking for it. Not a reading of the volume: the requester's clone stays.
+	reclaimCanceled
 )
 
 // fetchesRunning is the number of git fetches writing into a clone now.

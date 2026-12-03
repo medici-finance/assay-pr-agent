@@ -1242,7 +1242,7 @@ func TestACanceledReclaimTakesNoMoreClones(t *testing.T) {
 	defer cancel()
 	f.removing = func() { cancel() } // the caller hangs up during the first removal
 	took := false
-	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimInside {
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimCanceled {
 		t.Fatalf("a canceled reclaim answered %v", r)
 	}
 	left := 0
@@ -1347,11 +1347,39 @@ func TestAReclaimForAGoneRequestStillReadsTheVolume(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 	took := false
-	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimInside {
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimCanceled {
 		t.Fatalf("a reclaim for a gone request answered %v", r)
 	}
 	if _, err := os.Stat(retired); err != nil {
 		t.Fatalf("a reclaim for a gone request took a clone: %v", err)
+	}
+}
+
+// A request that is gone while its reclaim runs keeps its own clone: the reclaim stopped taking
+// for it, not for want of clones to take, and it is answered with its own end, uncharged.
+func TestAGoneRequestKeepsItsOwnClone(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	if err := f.Ensure(context.Background(), repo, mainSHA); err != nil {
+		t.Fatal(err)
+	}
+	own := ClonePath(f.root, repo, false)
+	retired := madeClone(t, filepath.Join(f.root, strings.Repeat("ab", 16)+".git"))
+	f.minFree = 1 << 20
+	full := fullWhile(retired)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	f.free = func(p string) (uint64, error) {
+		cancel() // the caller hangs up as the volume is read before the fetch
+		return full(p)
+	}
+	err := f.Ensure(ctx, repo, prSHA)
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("a gone request was answered %v", err)
+	}
+	if _, err := os.Stat(own); err != nil {
+		t.Fatalf("a gone request's own clone was removed: %v", err)
 	}
 }
 
