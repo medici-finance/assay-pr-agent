@@ -265,7 +265,8 @@ func moduleUnit(st Status, module string) string {
 // out are:
 //   - a go.mod taken to require anything ("*": over the requires limit, or not read);
 //   - one before Go 1.17 (RequiresAny), for a dependency's symbol: such a go.mod must still
-//     name, by a replace, a module of the head it builds against;
+//     name, by a replace, a module of the head it builds against (one it vendors carries the
+//     version vendor/modules.txt gives it, not the commit);
 //   - for a symbol of the head's own modules (inRepo) whose path no module has, a module whose
 //     path is unknown (another module declares the same path, or it could not be decoded): it
 //     may be the symbol's module;
@@ -414,7 +415,13 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	// the symbol, and, when no go.mod names its module (it may be the standard library, which
 	// any module may refer to), every other module for references, and for a definition by
 	// symbol of a dependency's. A symbol of the head's own modules only a module that names its
-	// module, or may be it, can define.
+	// module, or may be it, can define. That holds in a Go workspace too: the worker indexes
+	// each module with GOWORK=off, GOPROXY=off and an empty module cache (TestGoPlanIsOffline),
+	// so a go.work is never read, and a module loads another of the head only through its own
+	// go.mod (a require or replace, which goModFile records) or from its vendor tree. A
+	// vendored copy carries the version vendor/modules.txt gives it, a tag or pseudo-version,
+	// never the commit a symbol of the head's own modules carries, unless a replace (recorded)
+	// points it at the head's directory.
 	may := slices.Clone(ids)
 	if !named && (kind == "references" || p.Path == "" && !inRepository(st, sym)) {
 		may = append(may, otherModules(st, ids...)...)
