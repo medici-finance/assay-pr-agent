@@ -208,26 +208,38 @@ TEAM_UNLISTED = "The list of teams could not be read."
 TEAM_ID_MAY_WORK = ("Cursor did not answer in time", "Cursor could not verify team membership")
 TEAM_ENTER_ID = "Enter the team's numeric ID instead."
 # How long the last listing of a saved setup stands, so that opening the row again, or after a
-# failed attempt, asks Cursor once more only after this.
+# failed attempt, asks Cursor once more only after this. The page's Refresh the list asks now.
 TEAM_LIST_MEMO_SECONDS = 60
+# How long a refresh waits for the listing before it. The page stops waiting after 15 s; a listing is bounded by
+# TEAM_LIST_SECONDS, so a refresh that waits longer than this could not be answered in time (it would run Cursor
+# again after the wait). It then says so. An ordinary ask only reuses what the listing before it keeps, so it waits.
+TEAM_LIST_WAIT_SECONDS = 4
+TEAM_STILL_READING = "The installer is still reading the teams. Try again in a moment."
 _listed = {}  # saved setup (its settings document) -> (when read, choices, reason)
 _listing = threading.Lock()
 
 
-def team_choices(state):
+def team_choices(state, refresh=False):
     """The billing teams the page offers when its team row is opened, and why not as a list otherwise.
 
     The page asks for this only then, so opening or saving the rest of the settings calls no one.
     Returns the choices as (value, label) pairs, or None and the reason the row takes the ID.
-    One listing runs at a time; a second ask for the same saved setup within the minute reuses it.
+    One listing runs at a time; a second ask for the same saved setup within the minute reuses it,
+    unless the page asks again (refresh: the operator pressed Refresh the list). A listing that
+    finished while this ask waited for the lock is that ask's answer: it is not run over.
     """
     if "REVIEW_CURSOR_TEAM_ID" in os.environ:
         return None, "The team is set by the container environment, so there is nothing to choose."
-    with _listing:
-        return _team_choices(state)
+    asked = time.monotonic()
+    if not _listing.acquire(timeout=TEAM_LIST_WAIT_SECONDS if refresh else -1):
+        return None, TEAM_STILL_READING  # The listing before this one runs long: the row takes the ID for now.
+    try:
+        return _team_choices(state, refresh, asked)
+    finally:
+        _listing.release()
 
 
-def _team_choices(state):
+def _team_choices(state, refresh=False, asked=None):
     saved = None  # The saved setup once read; an answer about an unreadable one is not kept.
     try:
         with setup.locked(state, fcntl.LOCK_SH):
@@ -239,6 +251,8 @@ def _team_choices(state):
         key, home = listing_account(config, state, bundle)
         saved.append(hashlib.sha256((key or "").encode()).digest())  # Another key too, one a file changed in place.
         memo = _listed.get(tuple(saved))
+        if memo and refresh and (asked is None or memo[0] < asked):
+            memo = None  # Asked again: only a listing that ran meanwhile stands.
         if memo and time.monotonic() - memo[0] < TEAM_LIST_MEMO_SECONDS:
             return memo[1], memo[2]
         with ExitStack() as stack:
@@ -348,6 +362,7 @@ def global_rows(config):
                 row["choices"] = field["choices"]
             elif field["name"] == "REVIEW_CURSOR_TEAM_ID" and not env:
                 row["teams"] = "/teams"  # The page posts here for the account's teams when this row is opened.
+                row["help"] += " The list is read when the row is opened and kept for a minute; Refresh the list asks Cursor again."
         rows.append(row)
     return rows
 

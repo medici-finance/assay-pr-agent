@@ -367,8 +367,10 @@ def serve(state, *, force_login=False):
                     showing = session.view["status"] == "settings"
                 if not showing:
                     return self.reply(409)
+                # The page's Refresh the list asks Cursor again within the minute; a plain ask reuses the last listing.
+                refresh = data.get("refresh") is True
                 try:
-                    choices, reason = settings.team_choices(state)
+                    choices, reason = settings.team_choices(state, refresh=refresh)
                 except Exception:  # Like a save, never echo an unexpected failure's details.
                     choices, reason = None, settings.TEAM_UNLISTED
                 return self.reply(200, json.dumps({"choices": choices, "reason": reason}).encode())

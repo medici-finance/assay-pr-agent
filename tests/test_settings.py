@@ -463,6 +463,39 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settings.team_choices(self.state)[0][0], ("", "Automatic: personal scope, or the only team"))
             self.assertEqual(len(command.call_args_list), 1)
 
+    def test_a_refreshed_team_list_asks_cursor_again_within_the_minute(self):
+        engineering = {"id": 2, "name": "Engineering", "isSelectable": True}
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", return_value={"teams": [engineering]}) as command:
+            self.assertEqual(settings.team_choices(self.state)[0][1], ("2", "Engineering (2)"))
+            # A team made selectable just after the listing: a plain ask keeps the list of the minute, a refresh reads again.
+            command.return_value = {"teams": [engineering, {"id": 3, "name": "Platform", "isSelectable": True}]}
+            self.assertEqual(settings.team_choices(self.state)[0][1:], [("2", "Engineering (2)")])
+            self.assertEqual([c[1] for c in settings.team_choices(self.state, refresh=True)[0]], ["Engineering (2)", "Platform (3)"])
+            self.assertEqual([c[1] for c in settings.team_choices(self.state)[0]], ["Engineering (2)", "Platform (3)"])  # The fresh one is kept.
+            self.assertEqual(len(command.call_args_list), 2)
+            # A failure kept for the minute is asked again by a refresh too, and its answer is kept.
+            command.side_effect = ValueError("Cursor CLI is missing")
+            self.assertEqual(settings.team_choices(self.state, refresh=True), (None, "Cursor CLI is missing"))
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing"))
+            self.assertEqual(len(command.call_args_list), 3)
+            # A refresh that waited for another listing of the same setup takes that listing, not a new run.
+            command.side_effect = None
+            self.assertEqual(settings._team_choices(self.state, True, asked=-1.0), (None, "Cursor CLI is missing"))
+            self.assertEqual(len(command.call_args_list), 3)  # The failure was kept just before the ask: reused.
+            written = settings._listed[next(iter(settings._listed))][0]
+            self.assertEqual(settings._team_choices(self.state, True, asked=written + 1.0)[1], None)  # Kept before the ask: run again.
+            self.assertEqual(len(command.call_args_list), 4)
+        row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+        self.assertIn("Refresh the list", row["help"])
+        # An ask that would wait longer than the page waits for it says so, and runs nothing.
+        settings._listed.clear()
+        with patch.object(settings, "TEAM_LIST_WAIT_SECONDS", 0), patch.object(settings, "_listing", threading.Lock()):
+            settings._listing.acquire()
+            self.assertEqual(settings.team_choices(self.state, refresh=True), (None, settings.TEAM_STILL_READING))
+            self.assertEqual(len(command.call_args_list), 4)
+            settings._listing.release()
+
     def test_a_slow_cursor_is_not_reported_as_a_bad_key(self):
         self.assertEqual(providers.team_command.__name__, "team_command")
         with patch.object(providers.shutil, "which", return_value="/usr/bin/cursor-agent"), \
@@ -527,6 +560,26 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(peak, [1])
         self.assertEqual(calls, [])
         self.assertEqual(answers[0], answers[1])  # The second reuses what the first read.
+
+    def test_a_refresh_that_waits_for_a_listing_takes_its_answer(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        entered, release, calls = threading.Semaphore(0), threading.Event(), []
+
+        def command(*args, **kwargs):
+            calls.append(1); entered.release(); release.wait(timeout=5)
+            return {"teams": [{"id": 2, "name": "Engineering", "isSelectable": True}]}
+
+        answers = []
+        with patch.object(providers, "team_command", side_effect=command):
+            opener = threading.Thread(target=lambda: answers.append(settings.team_choices(self.state)))
+            refresher = threading.Thread(target=lambda: answers.append(settings.team_choices(self.state, refresh=True)))
+            opener.start(); self.assertTrue(entered.acquire(timeout=5))
+            refresher.start(); time.sleep(0.2)  # The refresh waits for the listing that runs.
+            release.set()
+            for ask in (opener, refresher):
+                ask.join(timeout=5)
+        self.assertEqual([ask.is_alive() for ask in (opener, refresher)], [False, False])
+        self.assertEqual((len(calls), answers[0], answers[1]), (1, answers[0], answers[0]))  # One listing, both answers.
 
     def test_the_team_list_offers_no_saved_team_that_is_no_longer_listed_and_automatic_for_one_team(self):
         # A saved ID the account does not list could not be saved again (the save checks it), so it is not offered.
@@ -1269,6 +1322,14 @@ class SettingsSessionTests(unittest.TestCase):
             settings._listed.clear()  # A fresh ask after the minute, or for another saved setup.
             status, body = request("POST", "/teams", "{}")
             self.assertEqual((status, json.loads(body)), (200, {"choices": None, "reason": "Cursor CLI is missing"}))
+            self.assertEqual(len(command.call_args_list), 2)  # The failure was kept: a plain ask did not run Cursor.
+            # The page's Refresh the list asks Cursor again within the minute. Anything else is not a refresh.
+            command.side_effect = None
+            status, body = request("POST", "/teams", json.dumps({"refresh": True}))
+            self.assertEqual((status, json.loads(body)["reason"]), (200, None))
+            status, body = request("POST", "/teams", json.dumps({"refresh": "yes"}))
+            self.assertEqual(json.loads(body)["reason"], None)  # Not a refresh: the listing just made is reused.
+            self.assertEqual(len(command.call_args_list), 3)
             # A route that is not the page's own is refused, and the page still ends as before.
             self.assertEqual(request("POST", "/elsewhere", "{}")[0], 403)
 
