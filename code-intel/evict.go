@@ -158,6 +158,15 @@ func (s *Store) TipSeq(repo string) int64 {
 	return seq
 }
 
+// TipHead is the head of repo's recorded tip, "" for none or one that cannot be read.
+func (s *Store) TipHead(repo string) string {
+	sha, _, err := readTip(filepath.Join(s.tipsDir(), repoID(repo)))
+	if err != nil {
+		return ""
+	}
+	return sha
+}
+
 // tipIntentsDir holds the warm requests that named a head that already had a state (indexed,
 // queued or running): the API adds one there, the worker records it as the tip once the head is
 // indexed (ApplyTipIntents). So the API never rewrites a queue entry to carry a tip, which the

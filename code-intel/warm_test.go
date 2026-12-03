@@ -825,6 +825,45 @@ func TestARefusedTipNoteIsReported(t *testing.T) {
 	}
 }
 
+// A warm request for the head that is the recorded tip asks for nothing new: its note would
+// only carry the request's number. While the bound is full of notes the worker has yet to drop,
+// it is answered 200 with the tip's status, its note unwritten, where any other head's request is
+// refused (429): its note is what would make it the tip.
+func TestAWarmRequestForTheRecordedTipIsNotRefusedOverNotes(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxQueue = 1
+	h := api.Handler()
+	for _, sha := range []string{sha1, sha2, sha3} {
+		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Updated: time.Now()})
+	}
+	// The one place is held by a note the recorded tip has passed, which the worker has not yet
+	// dropped; the tip's head has no note of its own.
+	if err := store.NoteTip(repoName, sha2, 5, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordTip(repoName, sha1, 10); err != nil {
+		t.Fatal(err)
+	}
+	rec, out := call(t, h, "POST", "/v1/index", "good", warmBody(sha1))
+	if rec.Code != 200 || out["state"] != StateReady {
+		t.Fatalf("a warm request for the recorded tip was answered %d %v", rec.Code, out)
+	}
+	if rec, _ := call(t, h, "POST", "/v1/index", "good", warmBody(sha3)); rec.Code != 429 {
+		t.Fatalf("a warm request for a head with no recorded tip was answered %d", rec.Code)
+	}
+	if n := noted(t, store); len(n) != 1 || n[0].SHA != sha2 {
+		t.Fatalf("notes: %+v", n)
+	}
+	// Once the worker has dropped the passed note, the other head's note is written.
+	store.ApplyTipIntents(time.Now())
+	if rec, _ := call(t, h, "POST", "/v1/index", "good", warmBody(sha3)); rec.Code != 200 {
+		t.Fatalf("a warm request with room in the bound: %d", rec.Code)
+	}
+	if n := noted(t, store); len(n) != 1 || n[0].SHA != sha3 {
+		t.Fatalf("notes: %+v", n)
+	}
+}
+
 // A note whose head's status stays unreadable does not wait for ever: past a week it goes.
 func TestANoteWhoseStatusStaysUnreadableGoesInTheEnd(t *testing.T) {
 	_, store := testAPI(t, Allowed)

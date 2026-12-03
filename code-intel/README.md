@@ -312,8 +312,10 @@ Eviction fails closed. These heads are always kept:
   counted as it is: one for a head that failed or has no state holds its place until the worker
   drops it (it may become the tip again if the head is queued once more), and so does one a newer
   tip has passed until the worker's next pass. At the bound a note for a head with none is
-  refused and the warm request is answered 429, as a full queue refuses an entry; a head with a
-  note gets its newer one in that place. No note is removed to make room.
+  refused: a warm request for a head that is not the recorded tip, whose note is what would make
+  it the tip, is answered 429, as a full queue refuses an entry, while one for the recorded
+  tip's head, which asks for nothing new, is answered 200 with its status and no note written. A
+  head with a note gets its newer one in that place. No note is removed to make room.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
