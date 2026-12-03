@@ -205,10 +205,14 @@ type tipIntent struct {
 // has passed goes on the worker's next pass. At the bound a note for a head with none is refused
 // (errQueueFull), as a full queue refuses an entry; a head with a note gets its newer one in that
 // place, so the count on disk does not grow. Nothing is pruned: no note is removed to make room.
+// The count and the write are made together under one lock: warm requests served at the same time
+// do not each find a place.
 func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	if !fullSHA.MatchString(sha) || seq <= 0 {
 		return errors.New("not a full commit id and sequence")
 	}
+	s.noteMu.Lock()
+	defer s.noteMu.Unlock()
 	dir := s.tipIntentsDir()
 	prefix := repoID(repo) + "-"
 	// Zero-padded, so the names of one repository sort by sequence.
@@ -226,6 +230,9 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 		if !replaces {
 			return errQueueFull
 		}
+	}
+	if s.betweenNoteSteps != nil {
+		s.betweenNoteSteps()
 	}
 	b, _ := json.Marshal(tipIntent{Repo: repo, SHA: sha, Tip: seq})
 	if err := writeAtomic(filepath.Join(dir, name), b); err != nil {

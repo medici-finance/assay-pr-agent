@@ -731,6 +731,41 @@ func TestAFailedHeadsNoteHoldsItsPlace(t *testing.T) {
 	}
 }
 
+// Warm requests are served at the same time: two that arrive with one place left do not each
+// take it. The count of the pending notes and the write are one step under a lock, as the
+// queue's count and its write are.
+func TestNotesWrittenTogetherStayWithinTheBound(t *testing.T) {
+	store := testStore(t)
+	for _, sha := range []string{sha1, sha2, sha3, sha4} {
+		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Updated: time.Now()})
+	}
+	const limit = 3
+	for _, sha := range []string{sha1, sha2} {
+		if err := store.NoteTip(repoName, sha, 1, limit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The third has passed the count and is about to write when the fourth arrives.
+	entered, release := make(chan struct{}), make(chan struct{})
+	store.betweenNoteSteps = func() { close(entered); <-release }
+	third := make(chan error, 1)
+	go func() { third <- store.NoteTip(repoName, sha3, 1, limit) }()
+	<-entered
+	store.betweenNoteSteps = nil
+	fourth := make(chan error, 1)
+	go func() { fourth <- store.NoteTip(repoName, sha4, 1, limit) }()
+	close(release)
+	if err := <-third; err != nil {
+		t.Fatalf("the third note was refused: %v", err)
+	}
+	if err := <-fourth; !errors.Is(err, errQueueFull) {
+		t.Fatalf("a fourth note took the third's place: %v", err)
+	}
+	if n := noted(t, store); len(n) != limit {
+		t.Fatalf("%d notes under a bound of %d", len(n), limit)
+	}
+}
+
 // A note a newer tip has passed holds its place until the worker's pass drops it: a head's
 // newer note goes in its place (the count on disk does not grow), another head's waits.
 func TestAPassedNoteHoldsItsPlaceUntilTheWorkerDropsIt(t *testing.T) {

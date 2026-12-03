@@ -232,7 +232,8 @@ func (f *Fetcher) detachUnread(dir string, forRoom, otherRepo bool) (gone string
 func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, sha256Objects bool) (err error) {
 	if err := f.initClone(ctx, dir, sha256Objects); err != nil {
 		if free, ferr := f.free(f.root); ferr == nil && free < f.minFree {
-			// Room for the next request, if other clones can give it.
+			// Room for the next request, if other clones can give it. A request that is already
+			// gone takes nothing more: reclaim stops for it, and the volume stays as it is.
 			took := false
 			f.reclaim(ctx, dir, &took)
 			return fmt.Errorf("%w: %v", errVolumeFull, err)
