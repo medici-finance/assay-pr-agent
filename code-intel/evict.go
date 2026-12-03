@@ -218,7 +218,7 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 				break
 			}
 		}
-		if !replaces && s.liveNotes() >= limit {
+		if !replaces && s.liveNotes(limit) >= limit {
 			return errQueueFull
 		}
 	}
@@ -237,10 +237,17 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 // liveNotes counts the pending notes that can still become a tip: above their repository's
 // recorded tip, for a head indexed, queued or running. The rest (a head that failed or has no
 // state, a note a newer tip has passed) only wait for the worker to drop them, and hold no place
-// under the bound.
-func (s *Store) liveNotes() int {
+// under the bound. It reads them only when there are limit notes at all, and stops at limit.
+func (s *Store) liveNotes(limit int) int {
+	all := s.notes("")
+	if len(all) < limit {
+		return len(all)
+	}
 	n := 0
-	for _, p := range s.notes("") {
+	for _, p := range all {
+		if n >= limit {
+			break
+		}
 		b, err := os.ReadFile(p)
 		var in tipIntent
 		if err != nil || json.Unmarshal(b, &in) != nil || in.Tip <= s.TipSeq(in.Repo) {

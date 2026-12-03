@@ -1294,6 +1294,46 @@ func TestAReclaimReadsACandidatesUseAgainUnderItsLock(t *testing.T) {
 	}
 }
 
+// A candidate skipped for a use since the listing is still taken when no later one can be: the
+// next candidate's fetch is running, so the clone just used is the room there is.
+func TestASkippedCandidateIsTakenWhenNoLaterOneIs(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{a, b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	bDir, cDir := ClonePath(f.root, b, false), ClonePath(f.root, c, false)
+	older, old := time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, older, older)
+	os.Chtimes(cDir, old, old)
+	f.minFree = 1 << 20
+	f.free = fullWhile(bDir, cDir)
+	used := false
+	f.beforeTake = func() {
+		if !used {
+			used = true
+			now := time.Now()
+			os.Chtimes(bDir, now, now)
+		}
+	}
+	f.locks[c.Name] <- struct{}{} // c's fetch runs
+	defer func() { <-f.locks[c.Name] }()
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the skipped clone was kept though no later one could be taken: %v", err)
+	}
+	if _, err := os.Stat(cDir); err != nil {
+		t.Fatalf("the clone under a running fetch was taken: %v", err)
+	}
+}
+
 // A failed fetch counts as running until its partial pack is cleared: until then that pack may be
 // what holds the volume in its reserve.
 func TestAFailedFetchRunsUntilItsLeftoversAreCleared(t *testing.T) {
@@ -1442,7 +1482,7 @@ func TestAReclaimThatCannotReadTheVolumeStops(t *testing.T) {
 	}
 	// Nor after a killed fetch.
 	f.free = func(string) (uint64, error) { return 0, errors.New("statfs") }
-	f.dropRetired(context.Background(), "")
+	f.dropRetired("")
 	for _, dir := range retired {
 		if _, err := os.Stat(dir); err != nil {
 			t.Fatalf("removed although the volume could not be read: %v", err)

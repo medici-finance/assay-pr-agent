@@ -282,7 +282,7 @@ func (f *Fetcher) ensureLocked(ctx context.Context, repo Repo, sha, dir string, 
 			// What it freed by clearing its partial pack says nothing of what the next fetch
 			// needs: clones of no configured repository go, and so does this one. Clones in
 			// use stay: a repository that does not fit beside them needs a larger volume.
-			f.dropRetired(ctx, dir)
+			f.dropRetired(dir)
 			inReserve = true
 		case !inReserve && !unsure:
 			if free, ferr := f.free(f.root); ferr != nil {
@@ -561,7 +561,11 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
-	for i, c := range inUse {
+	// A candidate used since the listing, now more recently than the next one, waits at the end:
+	// it is taken there only if no later one was.
+	n := len(inUse)
+	for i := 0; i < len(inUse); i++ {
+		c := inUse[i]
 		if ctx.Err() != nil {
 			return reclaimUnsure
 		}
@@ -571,15 +575,18 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		if f.beforeTake != nil {
 			f.beforeTake()
 		}
-		var dropped, unsure bool
+		var dropped, unsure, newer bool
 		if c.repo == owner[keep] {
 			dropped, unsure = f.dropUnread(c.dir, true) // the requester's lock, held already
 		} else {
-			var next time.Time // the next candidate's use, as listed; none for the last
-			if i+1 < len(inUse) {
+			var next time.Time // the next listed candidate's use; none for the last, or a retry
+			if i+1 < n {
 				next = inUse[i+1].used
 			}
-			dropped, unsure = f.dropIdle(c.repo, c.dir, next)
+			dropped, unsure, newer = f.dropIdle(c.repo, c.dir, next)
+			if newer {
+				inUse = append(inUse, c)
+			}
 		}
 		if unsure {
 			return reclaimUnsure
@@ -601,14 +608,14 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 // dropRetired removes every clone of no configured repository: after a fetch killed for the
 // reserve, whose partial pack, now cleared, says nothing of what the next fetch needs. It does
 // nothing while another reclaim runs or once the free space cannot be read.
-func (f *Fetcher) dropRetired(ctx context.Context, keep string) {
+func (f *Fetcher) dropRetired(keep string) {
 	if !f.reclaimMu.TryLock() {
 		return
 	}
 	defer f.reclaimMu.Unlock()
 	retired, _ := f.otherClones(keep, f.cloneOwners())
 	for _, c := range retired {
-		if _, err := f.free(f.root); err != nil || ctx.Err() != nil {
+		if _, err := f.free(f.root); err != nil {
 			return
 		}
 		f.dropClone(c.dir)
@@ -681,26 +688,31 @@ func (f *Fetcher) fetchesRunning() int {
 //
 // Its use is read again under the lock, which a request holds to mark a clone used: one used
 // since reclaim listed it, now more recently than next (the next candidate, if any), is kept.
-func (f *Fetcher) dropIdle(repo, dir string, next time.Time) (dropped, unsure bool) {
+func (f *Fetcher) dropIdle(repo, dir string, next time.Time) (dropped, unsure, newer bool) {
 	lock, ok := f.locks[repo]
 	if !ok {
-		return false, false
+		return false, false, false
 	}
 	select {
 	case lock <- struct{}{}:
 	default:
-		return false, false
+		return false, false, false
 	}
-	if info, err := os.Lstat(dir); err != nil || !next.IsZero() && info.ModTime().After(next) {
+	info, err := os.Lstat(dir)
+	if err != nil {
 		<-lock
-		return false, false
+		return false, false, false
+	}
+	if !next.IsZero() && info.ModTime().After(next) {
+		<-lock
+		return false, false, true
 	}
 	gone, dropped, unsure := f.detachUnread(dir, true, true)
 	<-lock // the clone is renamed away: its repository need not wait for the removal
 	if dropped {
 		f.removeDetached(gone)
 	}
-	return dropped, unsure
+	return dropped, unsure, false
 }
 
 // initClone creates an empty bare repository at dir if none is there, atomically: a clone half
