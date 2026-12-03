@@ -1294,12 +1294,10 @@ func TestAReclaimReadsACandidatesUseAgainUnderItsLock(t *testing.T) {
 	}
 }
 
-// A candidate skipped for a use since the listing is not taken when the only later candidate is
-// busy: that candidate's use as listed, older than the use read again, is the bar for the rest
-// of the pass, as every candidate after a busy one was used more recently than it. Nothing is
-// taken, the request is a full volume, and the next request takes the least recently used once
-// that fetch has ended.
-func TestABusyCandidateSetsTheBarForASkippedOne(t *testing.T) {
+// A clone skipped for a use since the listing is still taken when no later one can be: the
+// next candidate's fetch is running, so the clone just used is the room there is. The busy
+// candidate bars nothing: the pass goes on to the next and, finding none idle, comes back to it.
+func TestASkippedCandidateIsTakenWhenNoLaterOneIs(t *testing.T) {
 	bare, mainSHA, prSHA := remoteRepo(t)
 	a := Repo{Name: repoName, Remote: "file://" + bare}
 	b := Repo{Name: "b", Remote: "file://" + bare}
@@ -1317,7 +1315,7 @@ func TestABusyCandidateSetsTheBarForASkippedOne(t *testing.T) {
 	os.Chtimes(bDir, older, older)
 	os.Chtimes(cDir, old, old)
 	f.minFree = 1 << 20
-	f.free = fullWhile(cDir) // room once the least recently used clone is gone
+	f.free = fullWhile(bDir, cDir)
 	used := false
 	f.beforeTake = func() {
 		if !used {
@@ -1327,31 +1325,20 @@ func TestABusyCandidateSetsTheBarForASkippedOne(t *testing.T) {
 		}
 	}
 	f.locks[c.Name] <- struct{}{} // c's fetch runs
-	if err := f.Ensure(context.Background(), a, prSHA); !errors.Is(err, errVolumeFull) {
-		t.Fatalf("a reclaim that found nothing to take: %v", err)
+	defer func() { <-f.locks[c.Name] }()
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the skipped clone was kept though no later one could be taken: %v", err)
 	}
-	for _, dir := range []string{bDir, cDir} {
-		if _, err := os.Stat(dir); err != nil {
-			t.Fatalf("%s was taken over a clone known to be older: %v", filepath.Base(dir), err)
-		}
-	}
-	<-f.locks[c.Name] // c's fetch has ended
-	if err := f.Ensure(context.Background(), a, prSHA); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(cDir); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the least recently used clone was kept by the next request: %v", err)
-	}
-	if _, err := os.Stat(bDir); err != nil {
-		t.Fatalf("the clone used moments ago was taken by the next request: %v", err)
+	if _, err := os.Stat(cDir); err != nil {
+		t.Fatalf("the clone under a running fetch was taken: %v", err)
 	}
 }
 
 // A reclaim orders the candidates as listed and reads a candidate's use again under its lock
 // before it is taken, once more if it went back; it never reads and orders every candidate again
 // before each take, which grew with the square of the busy candidates, under the reclaim lock.
-// Here none is taken while the busy ones are listed first: each is read at most twice, the busy
-// ones once. Listed first, the idle one is taken, read twice.
+// Here none goes back: each is read at most twice.
 func TestAReclaimReadsEachCandidatesUseOncePerPass(t *testing.T) {
 	bare, _, _ := remoteRepo(t)
 	a := Repo{Name: repoName, Remote: "file://" + bare}
@@ -1387,20 +1374,11 @@ func TestAReclaimReadsEachCandidatesUseOncePerPass(t *testing.T) {
 	}
 	defer func() { lstat = prev }()
 	took := false
-	if r := f.reclaim(context.Background(), ClonePath(f.root, a, false), &took); r != reclaimInside || took {
-		t.Fatalf("a clone newer than every busy one was taken: %v %v", r, took)
+	if r := f.reclaim(context.Background(), ClonePath(f.root, a, false), &took); r != reclaimOut {
+		t.Fatalf("the reclaim answered %v", r)
 	}
-	if n := reads.Load(); n > 2*int32(len(dirs)) {
-		t.Fatalf("%d reads of the candidates' uses for %d candidates: more than two each", n, len(dirs))
-	}
-	// Listed first now: taken, and the busy ones are not visited.
-	oldest := time.Now().Add(-time.Duration(len(dirs)+1) * time.Minute)
-	if err := os.Chtimes(cDir, oldest, oldest); err != nil {
-		t.Fatal(err)
-	}
-	reads.Store(0)
-	if r := f.reclaim(context.Background(), ClonePath(f.root, a, false), &took); r != reclaimOut || !took {
-		t.Fatalf("the idle clone, listed first, was not taken: %v %v", r, took)
+	if !took {
+		t.Fatal("the idle clone was not taken")
 	}
 	if n := reads.Load(); n > 2*int32(len(dirs)) {
 		t.Fatalf("%d reads of the candidates' uses for %d candidates: more than two each", n, len(dirs))
@@ -1613,14 +1591,53 @@ func TestAReclaimTakesTheLeastRecentlyUsedOfThoseThatWentBack(t *testing.T) {
 	}
 }
 
+// A candidate whose repository is busy (its fetch runs, or a snapshot is read from it) is passed
+// over and the pass goes on to the next candidate, as it always did: a busy clone's use as
+// listed bars nothing. So the least recently used clone busy, the next idle one is the room
+// there is. Held to the bar of the busy one, every later candidate would be passed over, the
+// request answered as a full volume and its own clone removed, with an idle clone left on the
+// volume.
+func TestABusyOldestCloneIsSkippedForTheNextIdleOne(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	b := Repo{Name: "b", Remote: "file://" + bare}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a, b.Name: b, c.Name: c}
+	for _, r := range []Repo{a, b, c} {
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aDir, bDir, cDir := ClonePath(f.root, a, false), ClonePath(f.root, b, false), ClonePath(f.root, c, false)
+	older, old := time.Now().Add(-2*time.Hour), time.Now().Add(-time.Hour)
+	os.Chtimes(bDir, older, older)
+	os.Chtimes(cDir, old, old)
+	f.minFree = 1 << 20
+	f.free = fullWhile(cDir)      // room once the idle clone is gone
+	f.locks[b.Name] <- struct{}{} // b's fetch runs
+	defer func() { <-f.locks[b.Name] }()
+	if err := f.Ensure(context.Background(), a, prSHA); err != nil {
+		t.Fatalf("a busy clone barred the idle one: %v", err)
+	}
+	if _, err := os.Stat(cDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the idle clone was kept: %v", err)
+	}
+	if _, err := os.Stat(bDir); err != nil {
+		t.Fatalf("the clone under a running fetch was taken: %v", err)
+	}
+	if !hasCommit(context.Background(), aDir, prSHA, t.TempDir()) {
+		t.Fatal("the requested commit was not fetched")
+	}
+}
+
 // The requester's own clone of the other object format is judged like any other candidate, by
-// its use read under the requester's lock. A busy candidate (its repository's fetch runs) sets
-// the bar for the rest of the pass at its use as listed: as every candidate listed after it was
-// used more recently, none of them is taken in that pass. So a clone passed over because of that
-// busy candidate's use, still older than the requester's other clone, is not lost to it: nothing
-// is taken, the request is a full volume, and the next request, once that fetch has ended,
-// takes the least recently used.
-func TestABusyCandidateSetsTheBarForTheRequestersOtherClone(t *testing.T) {
+// its use read under the requester's lock, and is not taken over a clone known to be older. A
+// busy candidate (its repository's fetch runs) between them is passed over and bars nothing: a
+// clone passed over because it was used since the listing, still older than the requester's
+// other clone, goes back and is taken before it; the requester's other clone stays.
+func TestABusyCandidateIsSkippedForTheRequestersOtherClone(t *testing.T) {
 	bare, mainSHA, prSHA := remoteRepo(t)
 	a := Repo{Name: repoName, Remote: "file://" + bare}
 	b := Repo{Name: "b", Remote: "file://" + bare}
@@ -1641,7 +1658,7 @@ func TestABusyCandidateSetsTheBarForTheRequestersOtherClone(t *testing.T) {
 	os.Chtimes(cDir, middle, middle)
 	os.Chtimes(other, newest, newest)
 	f.minFree = 1 << 20
-	f.free = fullWhile(cDir) // room once the least recently used clone is gone
+	f.free = fullWhile(bDir) // room once the least recently used clone is gone
 	used := false
 	f.beforeTake = func() {
 		if !used { // b is used after the listing: newer than c as listed, older than the requester's other clone
@@ -1651,24 +1668,16 @@ func TestABusyCandidateSetsTheBarForTheRequestersOtherClone(t *testing.T) {
 		}
 	}
 	f.locks[c.Name] <- struct{}{} // c's fetch runs
-	if err := f.Ensure(context.Background(), a, prSHA); !errors.Is(err, errVolumeFull) {
-		t.Fatalf("a reclaim with nothing to take: %v", err)
-	}
-	for _, dir := range []string{bDir, cDir, other} {
-		if _, err := os.Stat(dir); err != nil {
-			t.Fatalf("%s was taken over a clone known to be older: %v", filepath.Base(dir), err)
-		}
-	}
-	<-f.locks[c.Name] // c's fetch has ended
+	defer func() { <-f.locks[c.Name] }()
 	if err := f.Ensure(context.Background(), a, prSHA); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := os.Stat(cDir); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the least recently used clone was kept by the next request: %v", err)
+	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone still older than the requester's other clone was kept: %v", err)
 	}
-	for _, dir := range []string{bDir, other} {
+	for _, dir := range []string{cDir, other} {
 		if _, err := os.Stat(dir); err != nil {
-			t.Fatalf("the next request took %s: %v", filepath.Base(dir), err)
+			t.Fatalf("%s was taken: %v", filepath.Base(dir), err)
 		}
 	}
 }

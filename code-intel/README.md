@@ -159,9 +159,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   requester's own clone of the other object format. The candidates are tried as listed, least
   recently used first, each judged by its use read again under its repository's lock, the
   requester's own clone too: one used since the listing goes back, and none is taken over a clone
-  known to be older. A candidate whose repository is busy (below) sets that bar at its use as
-  listed, so nothing listed after it is taken in that pass: the request is then a full volume,
-  and the next request reclaims again. It takes none while another fetch is
+  known to be older. A candidate whose repository is busy (below) is passed over and the next
+  one is tried, which may have been used more recently than it: the room is taken now rather than
+  left for a clone that cannot be. It takes none while another fetch is
   writing its pack or has yet to clear a failed one's (which may be all that holds the volume
   in the reserve; a fetch that begins or ends as a clone is taken is seen, and the free space
   is read again with the take), none whose

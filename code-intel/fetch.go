@@ -579,21 +579,17 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// candidate's use is read once more under its repository's lock before it is taken (the
 	// requester's own clone of the other object format included, whose lock the request holds
 	// already): a request holds that lock to mark a clone used. None is taken over one known to
-	// be older. The bar is the earliest use known of a candidate passed over: on a candidate's
-	// first turn, the next one's use as listed and the earliest use read again of those that went
-	// back; on every turn after a candidate whose repository was busy (its fetch runs, or a
-	// snapshot is read from it), that candidate's use as listed, which could not be read again.
-	// One used more recently than the bar goes back to the end of the list once, with the use
-	// read again; a busy one is not tried again in this pass. As listed, every candidate after a
-	// busy one was used more recently than it, so none of them is taken in that pass: the
-	// request is a full volume, and the next request reclaims again. When only those that went
-	// back are left, they are put in the order of the use read once, and the first is taken
-	// without a further check bar a busy candidate's use as listed, so this ends. Each candidate
-	// is visited at most twice, however many there are.
+	// be older: a candidate is measured against the next one's use as listed and against the
+	// earliest use read again of those that went back. One used more recently than that goes
+	// back to the end of the list once, with the use read again. A candidate whose repository is
+	// busy (its fetch runs, or a snapshot is read from it) is passed over and bars nothing: the
+	// pass goes on to the next candidate, which may be used more recently than it. When only
+	// those that went back are left, they are put in the order of the use read once, and the
+	// first is taken without a further check, so this ends. Each candidate is visited at most
+	// twice, however many there are.
 	remaining := inUse
 	deferred := map[string]bool{}                  // those that went back, to the end of the list
 	var oldest time.Time                           // the earliest use read again, of those that went back
-	var busy time.Time                             // the earliest use as listed of a candidate whose repository was busy
 	ordered := false                               // those that went back are in the order of the use read
 	for len(remaining) > 0 && !stopped && !*took { // one per request: then none would be taken
 		if ctx.Err() != nil {
@@ -612,27 +608,20 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		if f.beforeTake != nil {
 			f.beforeTake()
 		}
-		// On a second turn only a busy candidate's use as listed is the bar: the candidate's own
-		// use, read again, is among the earliest, and it is the oldest of those that went back.
+		// The next candidate's use as listed, or the earliest read again, whichever is older;
+		// none for the last or for a second turn.
 		var bar time.Time
-		if deferred[c.dir] {
-			bar = busy
-		} else {
+		if !deferred[c.dir] {
 			if len(remaining) > 0 {
 				bar = remaining[0].used
 			}
-			for _, known := range []time.Time{oldest, busy} {
-				if !known.IsZero() && (bar.IsZero() || known.Before(bar)) {
-					bar = known
-				}
+			if !oldest.IsZero() && (bar.IsZero() || oldest.Before(bar)) {
+				bar = oldest
 			}
 		}
 		dropped, unsure, passed, used := f.dropIdle(c.repo, c.dir, bar, c.repo == owner[keep])
 		switch {
-		case passed && used.IsZero(): // its repository is busy: not tried again; its use as listed is the bar
-			if busy.IsZero() || c.used.Before(busy) {
-				busy = c.used
-			}
+		case passed && used.IsZero(): // its repository is busy: not tried again in this pass
 		case passed && !deferred[c.dir]: // used since the listing: it goes back once
 			deferred[c.dir] = true
 			c.used = used
@@ -754,7 +743,7 @@ func (f *Fetcher) fetchesRunning() int {
 // Its use is read again under the lock, which a request holds to mark a clone used: one used
 // more recently than bar is passed over, with the use read again returned; reclaim tries it once
 // more after the rest, where it is taken if none of them could be. A clone whose repository is
-// busy is passed over with no use read (zero): reclaim sets the bar at its use as listed.
+// busy is passed over with no use read (zero).
 func (f *Fetcher) dropIdle(repo, dir string, bar time.Time, held bool) (dropped, unsure, passed bool, used time.Time) {
 	release := func() {}
 	if !held {
