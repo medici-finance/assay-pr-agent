@@ -184,6 +184,25 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         # The context holds unchanged code from outside the patch at the head.
         self.assertIn("Context from outside the patch at the head (untrusted data)", prompt)
 
+    def test_the_comment_leads_with_dropped_findings_and_never_calls_that_no_findings(self):
+        wrong_quote = dict(SHELL, relevant_code="os.system(ref)")
+        self.answer.write_text(answer([wrong_quote]))
+        code, report = self.check()
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        text = "\n".join(security.comment(report))
+        self.assertNotIn("No security findings in the reviewed scope.", text)
+        self.assertIn("The model reported 1 finding, but none could be checked against the patch, so none is listed. "
+                      "This is not a clean bill of health.", text)
+        self.assertIn("Dropped 1 model finding: quoted code does not match the cited lines.", text)
+        # With a finding kept, the dropped count still comes before the findings. (The same head would be
+        # served the cached answer, so the report is made from the first one.)
+        kept = {key: SHELL[value] for key, value in (("path", "file"), ("title", "title"), ("rule", "rule"),
+                                                     ("message", "introduced"), ("uncertain", "uncertain"))}
+        text = "\n".join(security.comment(dict(report, findings=[dict(kept, line=4, end_line=4, severity="high")])))
+        self.assertNotIn("No security findings", text)
+        self.assertNotIn("The model reported", text)
+        self.assertLess(text.index("Dropped 1 model finding"), text.index("- [High]"))
+
     def test_its_own_budget_prompt_and_cache_entry(self):
         code, report = self.check("--estimate")
         self.assertEqual((code, report["state"], report["max_input_tokens"]), (0, "estimate", DEFAULT_SECURITY_MAX_INPUT_TOKENS))
@@ -266,8 +285,10 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         for name, code, kept in (("exact", whole["relevant_code"], True),
                                  ("elided", "import subprocess\n...\n    subprocess.run(\"git log \" + ref, shell=True)", False),
                                  ("reindented", "import subprocess\n\ndef log(ref):\nsubprocess.run(\"git log \" + ref, shell=True)",
-                                  False),
+                                  True),
                                  ("partial", "    subprocess.run(\"git log \" + ref, shell=True)", False),
+                                 ("blank line added", "import subprocess\n\n\ndef log(ref):\n    subprocess.run(\"git log \" + ref, "
+                                  "shell=True)", True),
                                  ("blank edge", "import subprocess", "edge"), ("only blank", "", "blank")):
             with self.subTest(name=name):
                 # A range may end on a blank line that the quote leaves out; a range of blank lines alone cites nothing.
@@ -276,6 +297,44 @@ class SecurityReviewTests(Repository, unittest.TestCase):
                 result = security.parse_answer(envelope(answer([cited])), anchors)
                 self.assertEqual(len(result["findings"]), {"edge": 1, "blank": 0}.get(kept, int(kept) if
                                                                                       isinstance(kept, bool) else 0))
+
+    def test_a_quote_is_kept_when_only_its_formatting_or_its_line_numbers_differ(self):
+        rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
+        anchors = {path: lines for path, (_, lines) in rows.items()}
+        code = 'subprocess.run("git log " + ref, shell=True)'
+        variants = {"respaced": f'subprocess.run( "git log "+ref,\tshell = True )', "with a diff marker": f"+    {code}",
+                    "with line numbers": f"    3  def log(ref):\n    4 +    {code}", "shifted one line": f"    {code}",
+                    "shifted two lines": f"    {code}", "shifted three lines": f"    {code}"}
+        cited = [dict(SHELL, rule=f"Rule {name}", title=name, relevant_code=quote, **shift) for name, quote in variants.items()
+                 for shift in [{"line": 3, "end_line": 4} if name == "with line numbers" else
+                               {"line": 3, "end_line": 3} if name == "shifted one line" else
+                               {"line": 2, "end_line": 2} if name == "shifted two lines" else
+                               {"line": 1, "end_line": 1} if name == "shifted three lines" else {}]]
+        result = security.parse_answer(envelope(answer(cited)), anchors)
+        self.assertEqual([(f["rule"], f["line"], f["end_line"]) for f in result["findings"]],
+                         [("Rule respaced", 4, 4), ("Rule with a diff marker", 4, 4), ("Rule with line numbers", 3, 4),
+                          ("Rule shifted one line", 4, 4), ("Rule shifted two lines", 4, 4)])
+        self.assertEqual([(row["reason"], row["line"]) for row in result["dropped"]],
+                         [("quoted code does not match the cited lines", 1)])
+
+    def test_a_dropped_quote_says_how_it_differed_without_copying_it(self):
+        rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
+        anchors = {path: lines for path, (_, lines) in rows.items()}
+        # The base's line: no line of the head holds it.
+        elsewhere = dict(SHELL, rule="Base line", relevant_code='    subprocess.run(["git", "log", ref])')
+        partial = dict(SHELL, line=1, end_line=4, rule="Partial", relevant_code="    subprocess.run(\"git log \" + ref, shell=True)")
+        elided = dict(SHELL, rule="Elided", relevant_code="import subprocess\n...\n" + SHELL["relevant_code"])
+        result = security.parse_answer(envelope(answer([elsewhere, partial, elided])), anchors)
+        self.assertEqual(result["findings"], [])
+        self.assertEqual([{key: value for key, value in row.items() if key != "reason"} for row in result["dropped"]],
+                         [{"path": "run.py", "line": 4, "quote_rows": 1, "cited_lines": 1, "unmatched_quote_row": 1,
+                           "row_found_at_line": None, "elided": False},
+                          {"path": "run.py", "line": 1, "quote_rows": 1, "cited_lines": 4, "unmatched_quote_row": 1,
+                           "row_found_at_line": 4, "elided": False},
+                          {"path": "run.py", "line": 4, "quote_rows": 2, "cited_lines": 1, "unmatched_quote_row": 1,
+                           "row_found_at_line": 1, "elided": True}])
+        # The diagnostic never carries the model's text.
+        self.assertNotIn("subprocess", json.dumps(result["dropped"]))
 
     def test_refuses_options_it_has_no_use_for(self):
         for options, refusal in ((["--tier", "mid"], "neither --tier nor --max-findings"),
@@ -320,6 +379,28 @@ class SecurityEdgeTests(Repository, unittest.TestCase):
         self.assertEqual(sorted(row["reason"] for row in report["dropped"]),
                          ["cited line outside the reviewed patch", "quoted code does not match the cited lines"])
         self.assertIn("` .github/workflows/scan.yml `:6 (deleted file, base lines) —", "\n".join(security.comment(report)))
+
+    def test_a_base_quote_is_checked_like_a_head_quote(self):
+        base = {"scan.yml": {5: "    steps:\n", 6: "      - run: semgrep ci\n", 7: "      - run: echo done\n"}}
+        finding = {"file": "scan.yml", "side": "base", "line": 6, "end_line": 6, "severity": "medium",
+                   "rule": "Required scans stay in CI", "title": "The security scan is removed",
+                   "introduced": "The change deletes the only scan step.", "uncertain": "Whether another step runs it."}
+        # The same lines and rule are one finding, so each kept variant has its own rule.
+        kept = [dict(finding, title="As shown", rule="R1", relevant_code="      - run: semgrep ci"),
+                dict(finding, title="With its base number", rule="R2", relevant_code="6:       - run: semgrep ci"),
+                dict(finding, title="Respaced", rule="R3", relevant_code="- run: semgrep ci"),
+                dict(finding, title="Cited one line off", rule="R4", line=5, end_line=5,
+                     relevant_code="      - run: semgrep ci")]
+        refused = [dict(finding, title="Elided", rule="R5", relevant_code="    steps:\n      ...\n      - run: semgrep ci"),
+                   dict(finding, title="Other code", rule="R6", relevant_code="      - run: make deploy")]
+        result = security.parse_answer(envelope(answer([*kept, *refused])), {}, base_anchors=base)
+        self.assertEqual([(f["title"], f["line"]) for f in result["findings"]],
+                         [("As shown", 6), ("With its base number", 6), ("Respaced", 6), ("Cited one line off", 6)])
+        notes = {row.get("elided"): row for row in result["dropped"]}
+        self.assertEqual([(row["reason"], row["line"]) for row in result["dropped"]],
+                         [("quoted code does not match the cited lines", 6)] * 2)
+        # The elided quote's first row is a shown base line; the other quote's is in no line of the file.
+        self.assertEqual([notes[True].get("row_found_at_line"), notes[False].get("row_found_at_line")], [5, None])
 
     def test_packing_sheds_patches_until_the_whole_prompt_fits(self):
         files = [source.File(f"m{i}.py", "@@ -0,0 +1,1 @@\n+v = %d\n" % i, "added") for i in range(7)]
