@@ -129,8 +129,9 @@ function field(item, project) {
   };
   const loadTeams = async again => {  // again: the operator pressed Refresh the list, so the installer asks Cursor now.
     const version = ++importVersion; importing = true; updateControls();
-    // What the row shows now: the saved team on opening, or the operator's unsaved choice or typed ID before a refresh.
-    const held = again ? control.value : item.value;
+    // What the row shows now: the saved team on opening, or the operator's unsaved choice or typed ID before a
+    // refresh. The placeholder is no choice: nothing is held for it.
+    const held = again ? (control.value === "choose" ? "" : control.value) : item.value;
     pick.replaceChildren(new Option("Reading the teams from Cursor…", ""));
     // The installer stops asking Cursor after ten seconds; the page stops waiting a little after that.
     const waiter = new AbortController(), timer = setTimeout(() => waiter.abort(), 15000);
