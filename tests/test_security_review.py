@@ -321,9 +321,26 @@ class SecurityReviewTests(Repository, unittest.TestCase):
     def test_a_citation_moves_only_to_the_one_nearby_place_that_holds_the_quote(self):
         braces = {"a.py": {1: "}\n", 2: "    break\n", 3: "}\n"}}
         [brace] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", line=2, end_line=2,
-                                                                relevant_code="}") ])), braces)["dropped"]
-        # Both neighbours hold the quote, so the finding stays where the model put it and is refused there.
+                                                                relevant_code="}")])), braces)["dropped"]
+        # Neither neighbour is the cited line: the finding stays where the model put it.
         self.assertEqual((brace["reason"], brace["line"]), ("quoted code does not match the cited lines", 2))
+        self.assertNotIn("ambiguous_citation", brace)
+        # The cited line holds the quote under a reading of its formatting: a neighbour that holds it too
+        # does not compete with it.
+        indents = {"a.py": {1: "    }\n", 2: "        }\n", 3: "    break\n"}}
+        [kept] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", line=2, end_line=2, relevant_code="}")])),
+                                       indents)["findings"]
+        self.assertEqual((kept["line"], kept["end_line"]), (2, 2))
+        # One reading matches the cited line and another a neighbour: the cited line wins.
+        plus = {"a.md": {4: "x\n", 5: "+x\n"}}
+        [kept] = security.parse_answer(envelope(answer([dict(SHELL, file="a.md", line=4, end_line=4,
+                                                             relevant_code="4 +x")])), plus)["findings"]
+        self.assertEqual((kept["line"], kept["end_line"]), (4, 4))
+        # A deleted file's base numbers are a copied number; on head lines "6: " is code.
+        numbered = {"a.py": {6: "foo\n", 7: "bar\n"}}
+        [dropped] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="N", line=7, end_line=7,
+                                                               relevant_code="6: foo")])), numbered)["dropped"]
+        self.assertEqual((dropped["reason"], dropped.get("ambiguous_citation")), ("quoted code does not match the cited lines", None))
         steps = {"a.py": {1: "    break\n", 2: "}\n", 3: "    done()\n"}}
         [moved] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", line=1, end_line=1,
                                                               relevant_code="}")])), steps)["findings"]
@@ -362,19 +379,35 @@ class SecurityReviewTests(Repository, unittest.TestCase):
                            "hunk_marker": False, "unmatched_quote_row": 2, "row_found_at_line": None}])
         # The diagnostic never carries the model's text.
         self.assertNotIn("subprocess", json.dumps(result["dropped"]))
-        [marker] = security.parse_answer(envelope(answer([dict(SHELL, rule="Hunk",
-                                                                relevant_code="@@ -1,3 +1,4 @@", line=1, end_line=1)])),
-                                          anchors)["dropped"]
-        self.assertEqual((marker["elided"], marker["hunk_marker"]), (False, True))
-
-    def test_a_quote_the_budget_did_not_cover_is_said_to_be_unchecked(self):
+        for header in ("@@ -1,3 +1,4 @@", "@@ -1,3 +1,4 @@ def log(ref):"):
+            [marker] = security.parse_answer(envelope(answer([dict(SHELL, rule="Hunk", relevant_code=header,
+                                                                  line=1, end_line=1)])), anchors)["dropped"]
+            self.assertEqual((marker["elided"], marker["hunk_marker"]), (False, True))
+        # A quote copied with its markers and one wrong row: the row described is the wrong one, under
+        # the reading that gets furthest, and the search says whether the file holds that row.
+        pair = {"a.py": {1: "a\n", 2: "x\n"}}
+        for quote, found in (("+ a\n+ b", None), ("+ a\n+ a", 1)):
+            [copied] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="C", line=1, end_line=2,
+                                                                  relevant_code=quote)])), pair)["dropped"]
+            self.assertEqual((copied["unmatched_quote_row"], copied["row_found_at_line"]), (2, found))
+        # A quote the budget did not cover is said to be just that, in the comment's own words.
         budget = engine.EvidenceBudget()
         budget.remaining = 0
-        valid = {"path": "run.py", "line": 4, "end_line": 4, "title": "T", "message": "M"}
         quote = dict(SHELL, rule="R", relevant_code="subprocess.run(\"git log \" + ref, shell=True)")
+        valid = {"path": "run.py", "line": 4, "end_line": 4, "title": "T", "message": "M"}
         dropped, why = security.quote_checked(quote, valid, {4: SHELL["relevant_code"] + "\n"}, budget)
         self.assertIsNone(dropped)
-        self.assertEqual((why["reason"], why["unchecked"]), ("quoted code does not match the cited lines", True))
+        self.assertEqual(why, {"path": "run.py", "line": 4, "reason": "quoted code was not checked"})
+        report = {"provider": "cursor", "state": "reviewed", "head": "a" * 40, "omitted": [], "findings": [], "dropped": [why],
+                  "security": {"policy": {"state": "absent", "path": security.POLICY_FILE}, "answered": True,
+                               "candidates": [], "assessments": [], "scanners": [], "unsupported": [], "skipped": [],
+                               "unseen": []}}
+        text = "\n".join(security.comment(report))
+        self.assertIn("Dropped 1 model finding: quoted code was not checked.", text)
+        # One short quote citing a whole file is refused after a few lines, not after the whole budget.
+        budget, whole = engine.EvidenceBudget(), {n: f"line {n}\n" for n in range(1, 5001)}
+        self.assertEqual(security.quoted_lines("no such line", whole, 1, 5000, budget), (None, False))
+        self.assertGreater(budget.remaining, 240_000)
 
     def test_refuses_options_it_has_no_use_for(self):
         for options, refusal in ((["--tier", "mid"], "neither --tier nor --max-findings"),
