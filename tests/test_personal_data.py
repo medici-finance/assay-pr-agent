@@ -535,9 +535,9 @@ class FallbackTests(unittest.TestCase):
                 return write(target, text)
 
             def recording(verb, project, *, publication, **_):
+                sent.append(publication["Body"])  # Every kind of post: the summary, line comments, annotations.
                 if "HELPER-ONLY" in publication["Body"]:
                     raise ReviewError(REFUSAL.replace("comment", verb, 1))
-                sent.append(publication["Body"])  # Every kind of post: the summary, line comments, annotations.
 
             said = io.StringIO()
             with patch.object(source, "run_forge", side_effect=recording), \
