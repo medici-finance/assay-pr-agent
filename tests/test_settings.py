@@ -61,6 +61,19 @@ def saved(state, checkout, *, values=SAVED, projects=None, secrets=None):
     (state / "setup").symlink_to(bundle.name)
 
 
+class AskingLock:
+    """A lock that says when an ask has reached it, so a test waits for that and not for a guessed time."""
+    def __init__(self):
+        self.lock, self.asking = threading.Lock(), threading.Event()
+
+    def acquire(self, *args, **options):
+        self.asking.set()
+        return self.lock.acquire(*args, **options)
+
+    def release(self):
+        self.lock.release()
+
+
 def item(view, name):
     return next(row for section in view["sections"] for row in section["settings"] if row["name"] == name)
 
@@ -564,22 +577,48 @@ class SettingsTests(unittest.TestCase):
     def test_a_refresh_that_waits_for_a_listing_takes_its_answer(self):
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
         entered, release, calls = threading.Semaphore(0), threading.Event(), []
+        lock = AskingLock()  # Says when an ask is at the lock, so the test need not sleep and guess.
 
         def command(*args, **kwargs):
             calls.append(1); entered.release(); release.wait(timeout=5)
             return {"teams": [{"id": 2, "name": "Engineering", "isSelectable": True}]}
 
         answers = []
-        with patch.object(providers, "team_command", side_effect=command):
+        with patch.object(providers, "team_command", side_effect=command), patch.object(settings, "_listing", lock):
             opener = threading.Thread(target=lambda: answers.append(settings.team_choices(self.state)))
             refresher = threading.Thread(target=lambda: answers.append(settings.team_choices(self.state, refresh=True)))
-            opener.start(); self.assertTrue(entered.acquire(timeout=5))
-            refresher.start(); time.sleep(0.2)  # The refresh waits for the listing that runs.
+            opener.start(); self.assertTrue(entered.acquire(timeout=5)); lock.asking.clear()
+            refresher.start(); self.assertTrue(lock.asking.wait(timeout=5))  # The refresh waits for the listing that runs.
             release.set()
             for ask in (opener, refresher):
                 ask.join(timeout=5)
         self.assertEqual([ask.is_alive() for ask in (opener, refresher)], [False, False])
         self.assertEqual((len(calls), answers[0], answers[1]), (1, answers[0], answers[0]))  # One listing, both answers.
+
+    def test_an_ordinary_ask_waits_for_a_listing_however_long_the_refreshs_wait_is(self):
+        # Cancel, then reopen while a slow listing runs: the reopen is shown the list, not "still reading".
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        entered, release, calls = threading.Semaphore(0), threading.Event(), []
+        lock = AskingLock()
+
+        def command(*args, **kwargs):
+            calls.append(1); entered.release(); release.wait(timeout=5)
+            return {"teams": [{"id": 2, "name": "Engineering", "isSelectable": True}]}
+
+        answers = []
+        with patch.object(providers, "team_command", side_effect=command), patch.object(settings, "TEAM_LIST_WAIT_SECONDS", 0.1), \
+                patch.object(settings, "_listing", lock):
+            first = threading.Thread(target=lambda: settings.team_choices(self.state))
+            again = threading.Thread(target=lambda: answers.append(settings.team_choices(self.state)))
+            first.start(); self.assertTrue(entered.acquire(timeout=5)); lock.asking.clear()
+            again.start(); self.assertTrue(lock.asking.wait(timeout=5)); time.sleep(0.3)  # Longer than a refresh would wait.
+            self.assertTrue(again.is_alive())  # Still waiting: an ordinary ask is not capped.
+            release.set()
+            for ask in (first, again):
+                ask.join(timeout=5)
+        self.assertFalse(again.is_alive())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(answers, [([("", "Automatic: personal scope, or the only team"), ("2", "Engineering (2)")], None)])
 
     def test_the_team_list_offers_no_saved_team_that_is_no_longer_listed_and_automatic_for_one_team(self):
         # A saved ID the account does not list could not be saved again (the save checks it), so it is not offered.
