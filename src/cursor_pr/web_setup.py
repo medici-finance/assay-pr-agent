@@ -356,10 +356,24 @@ def serve(state, *, force_login=False):
                 if not isinstance(candidate, str) or not secrets.compare_digest(candidate.encode(), key.encode()):
                     return self.reply(401)
                 return self.reply(200, headers=[("Set-Cookie", f"{cookie}={key}; Path=/; HttpOnly; SameSite=Strict")])
-            if url.path not in ("/step", "/setting"):
+            if url.path not in ("/step", "/setting", "/teams"):
                 return self.reply(403)
             if not self.unlocked():
                 return self.reply(401)
+            if url.path == "/teams":
+                # The settings page's Cursor team row asks for the account's teams when it is opened.
+                # A POST, so the same-origin check above covers this call with the account's key.
+                with session.cv:
+                    showing = session.view["status"] == "settings"
+                if not showing:
+                    return self.reply(409)
+                # The page's Refresh the list asks Cursor again within the minute; a plain ask reuses the last listing.
+                refresh = data.get("refresh") is True
+                try:
+                    choices, reason = settings.team_choices(state, refresh=refresh)
+                except Exception:  # Like a save, never echo an unexpected failure's details.
+                    choices, reason = None, settings.TEAM_UNLISTED
+                return self.reply(200, json.dumps({"choices": choices, "reason": reason}).encode())
             if url.path == "/setting":
                 return self.change(data)
             with session.editing:
