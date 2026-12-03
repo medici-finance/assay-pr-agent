@@ -447,28 +447,32 @@ class MarkerTests(Offline):
                 status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, head TEXT NOT NULL DEFAULT '', prepared TEXT,
                 PRIMARY KEY(project, number, comment))""")
             db.executemany("INSERT INTO requests (project, number, comment, status) VALUES (?,?,?,?)",
-                           [(self.gh.key, 3, 81, "reviewed"), (self.gh.key, 3, 82, "failed"), (self.gh.key, 3, 83, "reviewed")])
+                           [(self.gh.key, 3, 81, "reviewed"), (self.gh.key, 3, 82, "failed"), (self.gh.key, 3, 83, "reviewed"),
+                            (self.gh.key, 3, 84, "failed")])
             db.execute("""CREATE TABLE acknowledgements (project TEXT NOT NULL, number INTEGER NOT NULL,
                 comment INTEGER NOT NULL, notice_sent INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0,
                 retry_at REAL NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0,
                 notice_tries INTEGER NOT NULL DEFAULT 0, notice_retry_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY(project, number, comment))""")
             db.executemany("INSERT INTO acknowledgements (project, number, comment, tries, cleared) VALUES (?,?,?,?,?)",
-                           [(self.gh.key, 3, 81, 2, 0), (self.gh.key, 3, 82, 1, 1), (self.gh.key, 3, 83, 1, 1)])
-            # 81 owes its removal still; 82 and 83 had theirs removed, the first with a review that failed.
+                           [(self.gh.key, 3, 81, 2, 0), (self.gh.key, 3, 82, 1, 1), (self.gh.key, 3, 83, 1, 1), (self.gh.key, 3, 84, 0, 0)])
+            db.execute("UPDATE acknowledgements SET notice_retry_at=? WHERE comment=84", (time.time() + 3600,))
+            # 81 owes its removal still; 82 and 83 had theirs removed, the first with a review that failed;
+            # 84 owes both, and its notice was tried a moment ago.
         jobs = Jobs(self.state)
         self.assertEqual([row[1] for row in self.sql_columns("acknowledgements")][-3:], ["thanked", "thanked_tries", "thanked_retry_at"])
         owed = jobs.owed((self.gh.key, 3, 81))
         self.assertEqual([owed[name] for name in ("cleared", "cleared_tries", "thanked", "thanked_tries", "thanked_retry_at")],
                          [0, 2, 0, 0, 0])  # Answered: it owes the thumbs-up too, due at once.
         self.assertEqual(jobs.owed((self.gh.key, 3, 82))["thanked"], 0)  # Failed: nothing of the kind is owed.
-        # The notice first, then the marker still to be removed, then the thumbs-up of the older request.
-        self.assertEqual([row[2] for row in jobs.unfinished_acknowledgements(time.time())], [82, 81, 83])
+        # The notice that is due first, then the markers still to be removed, then the thumbs-up of the older
+        # request; a notice that waits for its next try does not rank as due.
+        self.assertEqual([row[2] for row in jobs.unfinished_acknowledgements(time.time())], [82, 81, 84, 83])
         with patch.object(acknowledge, "notify"), patch.object(acknowledge, "remove"), patch.object(acknowledge, "thank") as thanks:
             ack = Acknowledgement(jobs, self.state)
             ack.settle({self.gh.key: self.gh})
         self.assertEqual([call.args[:3] for call in thanks.call_args_list], [(self.gh, 3, 81), (self.gh, 3, 83)])
-        self.assertEqual(jobs.unfinished_acknowledgements(), [])
+        self.assertEqual(jobs.unfinished_acknowledgements(), [(self.gh.key, 3, 84, "failed")])  # Its notice waits for its next try.
 
     def sql_columns(self, table):
         with closing(sqlite3.connect(self.state / "requests.sqlite3")) as db:

@@ -564,7 +564,7 @@ class Jobs:
 
     def unfinished_acknowledgements(self, now=None):
         """Finished requests that still owe the forge something; with a time, only those with a part due by then.
-        A failure notice still owed comes first, so that a pass over many thumbs-ups cannot put it off, then a
+        A failure notice still due comes first, so that a pass over many thumbs-ups cannot put it off, then a
         request whose marker is still to be removed: a thumbs-up ahead of it would cost the removal its time."""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""SELECT project, number, comment, status FROM requests JOIN acknowledgements
@@ -572,7 +572,8 @@ class Jobs:
                 AND (?1 IS NULL OR (cleared=0 AND retry_at <= ?1)
                      OR (status='failed' AND notice_sent=0 AND notice_retry_at <= ?1)
                      OR (status NOT IN ({UNANSWERED}) AND cleared=1 AND thanked=0 AND thanked_retry_at <= ?1))
-                ORDER BY status='failed' AND notice_sent=0 DESC, cleared, requests.rowid""".format(
+                ORDER BY status='failed' AND notice_sent=0 AND (?1 IS NULL OR notice_retry_at <= ?1) DESC,
+                         cleared, requests.rowid""".format(
                         UNANSWERED=self.UNANSWERED),
                 (now,)).fetchall()
 
