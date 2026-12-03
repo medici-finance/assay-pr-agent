@@ -120,12 +120,16 @@ func TestPythonPlanRunsNeitherPipNorGit(t *testing.T) {
 }
 
 func TestGoPlanIsOffline(t *testing.T) {
-	// GOWORK=off and GOPROXY=off are relied on beyond isolation: with them a module resolves
-	// another module of the head only through its own go.mod's require or replace, so the
-	// modules a definition by name of the head's symbol may be in are those go.mod metadata
-	// lists (answerByModule).
+	// GOWORK=off, GOPROXY=off and an empty module cache are relied on beyond isolation: with
+	// them a module loads another module of the head only through its own go.mod or its
+	// vendor tree, so the modules a definition by name of the head's symbol may be in are
+	// those go.mod metadata lists (answerByModule).
 	steps, _ := planFor(t, "go", "svc", "svc/go.mod")
 	env := envMap(steps[0].env)
+	// The job's own module cache, beside its output, which the worker creates empty.
+	if out := steps[0].argv[slices.Index(steps[0].argv, "--output")+1]; env["GOMODCACHE"] != filepath.Join(filepath.Dir(out), "gomodcache") {
+		t.Errorf("GOMODCACHE=%q, output %q", env["GOMODCACHE"], out)
+	}
 	for k, v := range map[string]string{"GOPROXY": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOWORK": "off",
 		"GOFLAGS": "-mod=mod"} {
 		if env[k] != v {
