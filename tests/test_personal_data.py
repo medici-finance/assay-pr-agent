@@ -1,6 +1,7 @@
 """A finding that quotes text shaped like personal data still publishes: the span is redacted, a finding the
 forge helper refuses anyway is left out and counted, and a refusal that stops the summary is named."""
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -675,6 +676,72 @@ class FallbackTests(unittest.TestCase):
             replay = value()
             cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
         self.assertEqual([bool(issue.get("refused")) for issue in replay["findings"]], [False, True, True])
+
+    def test_a_known_replay_covered_by_pending_entries_of_other_bodies_writes_its_own(self):
+        # Two other runs wrote entries of other bodies and are still posting. A replay at the same head checks the
+        # record, then both those posts fail before the replay lists the record for its confirmation. Entries that
+        # can still fail never complete a known replay: it writes its own.
+        refused = ["A-ONLY"]
+
+        def forge(verb, project, *, publication, **_):
+            body = publication["Body"]
+            if refused[0] and refused[0] in body:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+            if verb == "comment" and not publication["AlreadyPosted"]:
+                raise RuntimeError("stopped")  # Still posting: no forge error, so the entry stays pending.
+
+        def value():
+            return report(finding(1), finding(2, "It names A-ONLY."), finding(3, "It names B-ONLY."))
+
+        def created_post(*args, created=None, **kwargs):
+            created.append(True)
+
+        real, checks = cli.recorded_ids, []
+
+        def failing_meanwhile(path, *args, **kwargs):
+            ids = real(path, *args, **kwargs)
+            if (args or kwargs) and len(checks) < 2:  # The replay's check reads each record with a filter.
+                checks.append(path)
+                if len(checks) == 2:  # After the check of both records, before the listing: the posts fail.
+                    for entry in Path(path).parent.glob("*.left-out.d/*.json"):
+                        entry.with_suffix(".failed").write_text("")
+            return ids
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            for token in ("A-ONLY", "B-ONLY"):
+                refused[0] = token
+                with self.assertRaises(RuntimeError):
+                    cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            refused[0] = None
+            with patch.object(cli, "source_posted_marker", return_value=(True, True)), \
+                    patch.object(cli, "post_comment", side_effect=created_post), \
+                    patch.object(cli, "recorded_ids", side_effect=failing_meanwhile):
+                cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            replay = value()
+            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
+        self.assertEqual([bool(issue.get("refused")) for issue in replay["findings"]], [False, True, True])
+
+    def test_only_entries_of_the_same_summary_and_body_complete_a_known_replay(self):
+        # Any other entry can still be taken back by a confirmation: one of another body of this summary once its
+        # post fails, one of another summary by that summary's own. Entries of an earlier build always count.
+        capped = report(finding(1), finding(2), finding(3), finding(4))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "record.left-out.d"
+            cli.add_left_out(path, [capped[0]], "mine", "this")
+            cli.mark_failed(path, cli.add_left_out(path, [capped[1]], "mine", "other"))
+            cli.add_left_out(path, [capped[2]], "theirs", "this")
+            (Path(tmp) / "record.left-out").write_text(json.dumps([cli.finding_id(capped[3])]))
+            self.assertEqual(cli.lasting_ids(path, "mine", "this"),
+                             sorted([cli.finding_id(capped[0]), cli.finding_id(capped[3])]))
+
+    def test_a_record_that_cannot_be_synced_takes_no_entry(self):
+        # The sync fails: the publication fails with nothing posted, and no pending entry is left behind for it.
+        capped = report(finding(1))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            with patch.object(cli, "sync_directory", side_effect=OSError("EIO")), self.assertRaises(OSError):
+                cli.add_left_out(path, [capped[0]], "key", "reduced")
+            self.assertEqual(list(path.glob("*.json")), [])
 
     def test_an_entry_left_behind_by_a_record_that_could_not_be_written_is_marked_failed(self):
         # The summary's own record took the entry, the record by findings did not: nothing is posted, so the
