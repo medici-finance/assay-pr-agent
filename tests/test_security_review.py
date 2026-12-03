@@ -191,8 +191,7 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         self.assertEqual((code, report["state"]), (0, "reviewed"))
         text = "\n".join(security.comment(report))
         self.assertNotIn("No security findings in the reviewed scope.", text)
-        self.assertIn("The model reported 1 finding, but none could be checked against the patch, so none is listed. "
-                      "This is not a clean bill of health.", text)
+        self.assertIn("None of the model's findings is listed. This is not a clean bill of health.", text)
         self.assertIn("Dropped 1 model finding: quoted code does not match the cited lines.", text)
         # With a finding kept, the dropped count still comes before the findings. (The same head would be
         # served the cached answer, so the report is made from the first one.)
@@ -200,7 +199,7 @@ class SecurityReviewTests(Repository, unittest.TestCase):
                                                      ("message", "introduced"), ("uncertain", "uncertain"))}
         text = "\n".join(security.comment(dict(report, findings=[dict(kept, line=4, end_line=4, severity="high")])))
         self.assertNotIn("No security findings", text)
-        self.assertNotIn("The model reported", text)
+        self.assertNotIn("None of the model's findings", text)
         self.assertLess(text.index("Dropped 1 model finding"), text.index("- [High]"))
 
     def test_its_own_budget_prompt_and_cache_entry(self):
@@ -302,20 +301,43 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
         anchors = {path: lines for path, (_, lines) in rows.items()}
         code = 'subprocess.run("git log " + ref, shell=True)'
-        variants = {"respaced": f'subprocess.run( "git log "+ref,\tshell = True )', "with a diff marker": f"+    {code}",
+        variants = {"reindented": f'\tsubprocess.run("git log "\t+ ref,   shell=True)\t', "with a diff marker": f"+    {code}",
                     "with line numbers": f"    3  def log(ref):\n    4 +    {code}", "shifted one line": f"    {code}",
-                    "shifted two lines": f"    {code}", "shifted three lines": f"    {code}"}
-        cited = [dict(SHELL, rule=f"Rule {name}", title=name, relevant_code=quote, **shift) for name, quote in variants.items()
-                 for shift in [{"line": 3, "end_line": 4} if name == "with line numbers" else
-                               {"line": 3, "end_line": 3} if name == "shifted one line" else
-                               {"line": 2, "end_line": 2} if name == "shifted two lines" else
-                               {"line": 1, "end_line": 1} if name == "shifted three lines" else {}]]
+                    "shifted two lines": f"    {code}", "shifted three lines": f"    {code}",
+                    # A space inside a string literal, or none between two tokens, is code: not forgiven.
+                    "literal changed": '    subprocess.run("git log" + ref, shell=True)',
+                    "tokens joined": "    subprocess.run(\"git log\"+ref,shell=True)"}
+        shifts = {"with line numbers": {"line": 3, "end_line": 4}, "shifted one line": {"line": 3, "end_line": 3},
+                  "shifted two lines": {"line": 2, "end_line": 2}, "shifted three lines": {"line": 1, "end_line": 1}}
+        cited = [dict(SHELL, rule=f"Rule {name}", title=name, relevant_code=quote, **shifts.get(name, {}))
+                 for name, quote in variants.items()]
         result = security.parse_answer(envelope(answer(cited)), anchors)
+        # A finding whose citation moved cites the lines it quotes.
         self.assertEqual([(f["rule"], f["line"], f["end_line"]) for f in result["findings"]],
-                         [("Rule respaced", 4, 4), ("Rule with a diff marker", 4, 4), ("Rule with line numbers", 3, 4),
+                         [("Rule reindented", 4, 4), ("Rule with a diff marker", 4, 4), ("Rule with line numbers", 3, 4),
                           ("Rule shifted one line", 4, 4), ("Rule shifted two lines", 4, 4)])
-        self.assertEqual([(row["reason"], row["line"]) for row in result["dropped"]],
-                         [("quoted code does not match the cited lines", 1)])
+        self.assertEqual([row["line"] for row in result["dropped"]], [1, 4, 4])
+
+    def test_a_citation_moves_only_to_the_one_nearby_place_that_holds_the_quote(self):
+        braces = {"a.py": {1: "}\n", 2: "    break\n", 3: "}\n"}}
+        [brace] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", line=2, end_line=2,
+                                                                relevant_code="}") ])), braces)["dropped"]
+        # Both neighbours hold the quote, so the finding stays where the model put it and is refused there.
+        self.assertEqual((brace["reason"], brace["line"]), ("quoted code does not match the cited lines", 2))
+        steps = {"a.py": {1: "    break\n", 2: "}\n", 3: "    done()\n"}}
+        [moved] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", line=1, end_line=1,
+                                                              relevant_code="}")])), steps)["findings"]
+        self.assertEqual((moved["line"], moved["end_line"]), (2, 2))
+        # A "+" that is part of the code stays code: its quote may differ in whitespace only.
+        bullets = {"doc.md": {1: "+ item one\n", 2: "+\titem two\n"}}
+        for quote in ("+ item one\n+ item two", "   + item one\n+    item   two"):
+            with self.subTest(quote=quote):
+                [kept] = security.parse_answer(envelope(answer([dict(SHELL, file="doc.md", line=1, end_line=2,
+                                                                      relevant_code=quote)])), bullets)["findings"]
+                self.assertEqual((kept["line"], kept["end_line"]), (1, 2))
+        [dropped] = security.parse_answer(envelope(answer([dict(SHELL, file="doc.md", rule="No marker", line=1, end_line=2,
+                                                               relevant_code="item one\nitem two")])), bullets)["dropped"]
+        self.assertEqual(dropped["reason"], "quoted code does not match the cited lines")
 
     def test_a_dropped_quote_says_how_it_differed_without_copying_it(self):
         rows = engine.render_sections(source.local_change(self.root, self.base, self.head).files)
@@ -324,17 +346,35 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         elsewhere = dict(SHELL, rule="Base line", relevant_code='    subprocess.run(["git", "log", ref])')
         partial = dict(SHELL, line=1, end_line=4, rule="Partial", relevant_code="    subprocess.run(\"git log \" + ref, shell=True)")
         elided = dict(SHELL, rule="Elided", relevant_code="import subprocess\n...\n" + SHELL["relevant_code"])
-        result = security.parse_answer(envelope(answer([elsewhere, partial, elided])), anchors)
+        # Rows copied with their numbers: the first row is a shown line, the second is the base's.
+        numbered = dict(SHELL, rule="Numbered", line=3, end_line=4,
+                        relevant_code="3  def log(ref):\n4      subprocess.run([\"git\", \"log\", ref])")
+        result = security.parse_answer(envelope(answer([elsewhere, partial, elided, numbered])), anchors)
         self.assertEqual(result["findings"], [])
         self.assertEqual([{key: value for key, value in row.items() if key != "reason"} for row in result["dropped"]],
-                         [{"path": "run.py", "line": 4, "quote_rows": 1, "cited_lines": 1, "unmatched_quote_row": 1,
-                           "row_found_at_line": None, "elided": False},
-                          {"path": "run.py", "line": 1, "quote_rows": 1, "cited_lines": 4, "unmatched_quote_row": 1,
-                           "row_found_at_line": 4, "elided": False},
-                          {"path": "run.py", "line": 4, "quote_rows": 2, "cited_lines": 1, "unmatched_quote_row": 1,
-                           "row_found_at_line": 1, "elided": True}])
+                         [{"path": "run.py", "line": 4, "quote_rows": 1, "cited_lines": 1, "elided": False,
+                           "hunk_marker": False, "unmatched_quote_row": 1, "row_found_at_line": None},
+                          {"path": "run.py", "line": 1, "quote_rows": 1, "cited_lines": 4, "elided": False,
+                           "hunk_marker": False, "unmatched_quote_row": 1, "row_found_at_line": 4},
+                          {"path": "run.py", "line": 4, "quote_rows": 2, "cited_lines": 1, "elided": True,
+                           "hunk_marker": False, "unmatched_quote_row": 1, "row_found_at_line": 1},
+                          {"path": "run.py", "line": 3, "quote_rows": 2, "cited_lines": 2, "elided": False,
+                           "hunk_marker": False, "unmatched_quote_row": 2, "row_found_at_line": None}])
         # The diagnostic never carries the model's text.
         self.assertNotIn("subprocess", json.dumps(result["dropped"]))
+        [marker] = security.parse_answer(envelope(answer([dict(SHELL, rule="Hunk",
+                                                                relevant_code="@@ -1,3 +1,4 @@", line=1, end_line=1)])),
+                                          anchors)["dropped"]
+        self.assertEqual((marker["elided"], marker["hunk_marker"]), (False, True))
+
+    def test_a_quote_the_budget_did_not_cover_is_said_to_be_unchecked(self):
+        budget = engine.EvidenceBudget()
+        budget.remaining = 0
+        valid = {"path": "run.py", "line": 4, "end_line": 4, "title": "T", "message": "M"}
+        quote = dict(SHELL, rule="R", relevant_code="subprocess.run(\"git log \" + ref, shell=True)")
+        dropped, why = security.quote_checked(quote, valid, {4: SHELL["relevant_code"] + "\n"}, budget)
+        self.assertIsNone(dropped)
+        self.assertEqual((why["reason"], why["unchecked"]), ("quoted code does not match the cited lines", True))
 
     def test_refuses_options_it_has_no_use_for(self):
         for options, refusal in ((["--tier", "mid"], "neither --tier nor --max-findings"),
