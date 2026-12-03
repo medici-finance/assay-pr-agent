@@ -74,7 +74,7 @@ func planFor(t *testing.T, lang, dir string, files ...string) ([]step, string) {
 	return steps, src
 }
 
-// planIn is planFor, and also returns the job's work directory.
+// planIn is planFor, and also returns the unit's work directory.
 func planIn(t *testing.T, lang, dir string, files ...string) ([]step, string, string) {
 	t.Helper()
 	src, work := t.TempDir(), t.TempDir()
@@ -133,7 +133,7 @@ func TestGoPlanIsOffline(t *testing.T) {
 	// go.mod names its module, or that may be it (answerByModule).
 	steps, _, work := planIn(t, "go", "svc", "svc/go.mod")
 	env := envMap(steps[0].env)
-	// The module cache is in the job's work directory, which the worker makes fresh for each
+	// The module cache is in the unit's work directory, which the worker makes fresh for each
 	// unit and removes after it.
 	if env["GOMODCACHE"] != filepath.Join(work, "gomodcache") {
 		t.Errorf("GOMODCACHE=%q, work %q", env["GOMODCACHE"], work)
