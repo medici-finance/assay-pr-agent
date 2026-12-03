@@ -536,9 +536,12 @@ def forge_change(address, expected_url=None, *, project=None, with_description=F
     description = bounded_text(last.get("body"), DESCRIPTION_LIMIT)
     truncated = last.get("descriptionTruncated") is True or any(text.endswith(TRUNCATED) for text in (title, description))
     # Evidence from the old side is usable only when both reads agree around the patch fetch.
-    base = first.get("baseSha") if first.get("baseSha") == last.get("baseSha") else None
-    if branch_read:
+    # A merge request reports its merge base as baseSha. Its base is the target tip read above, or
+    # nothing when the branch was not read or moved: the merge base is not the target.
+    if project.provider == "gitlab":
         base = tip if tip and tip == target_tip(project, base_ref) else None
+    else:
+        base = first.get("baseSha") if first.get("baseSha") == last.get("baseSha") else None
     patch_base = first.get("diffBaseSha") if first.get("diffBaseSha") == last.get("diffBaseSha") else None
     return Change(head, files, first.get("url") or address, base=base if valid_sha(base) else "",
                   base_ref=base_ref if isinstance(base_ref, str) else "", title=title, description=description,

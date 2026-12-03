@@ -150,19 +150,13 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         self.assertEqual((code, report["security"]["policy"]["state"]), (0, "absent"))
         self.assertNotIn("Trust boundary of this repository", self.prompts()[0])
 
-    def test_a_target_the_forge_never_named_is_not_said_to_be_one_that_could_not_be_read(self):
+    def test_a_target_commit_that_was_given_and_could_not_be_read_is_named_in_the_line(self):
         self.default_branch(self.base)
-        _, report = security.read_policy(self.root, self.root, "")
-        self.assertEqual((report["state"], report["base"]), ("base-unnamed", None))
-        self.assertEqual(security.policy_line(report),
-                         "Trust boundary: the forge reported no target commit for the change.")
         _, report = security.read_policy(self.root, self.root, "a" * 40)
-        self.assertEqual(report["state"], "base-unavailable")
+        self.assertEqual((report["state"], report["base"]), ("base-unavailable", "a" * 40))
+        # A checkout that lags the target is told which commit it does not hold.
         self.assertEqual(security.policy_line(report),
                          "Trust boundary: the target commit ` aaaaaaaaaaaa ` could not be read.")
-        rows = cli.guidance_rows({"state": "base-unnamed", "passes": {}, "tree_capped": False, "omitted": [],
-                                  "unread_matching_rules": 0})
-        self.assertEqual(rows, ["Repository guidance was not read: the forge reported no target commit for the change."])
 
     def test_a_gitlab_change_reads_the_trust_boundary_from_its_target_branch_tip(self):
         from unittest.mock import Mock

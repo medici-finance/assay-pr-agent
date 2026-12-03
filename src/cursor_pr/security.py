@@ -59,13 +59,11 @@ def read_policy(root, checkout, base, deadline_seconds=review_rules.READ_SECONDS
     """The trust-boundary file at the trusted base commit, and a report of how the read ended.
 
     The state is "available", "absent" (the base has no such file), "not-a-file", "too-large",
-    "not-text", "empty", "base-unnamed" (the caller gave no commit), "base-unavailable" (a commit
-    no checkout holds) or "timed-out". No ref, worktree or head is ever read.
+    "not-text", "empty", "base-unavailable" or "timed-out". No ref, worktree or head is ever read.
     """
-    report = {"path": POLICY_FILE, "base": base or None, "state": "base-unnamed"}
+    report = {"path": POLICY_FILE, "base": base or None, "state": "base-unavailable"}
     if not valid_sha(base):
         return None, report
-    report["state"] = "base-unavailable"
     deadline = time.monotonic() + deadline_seconds
     phases = review_rules.read_phases(tuple(dict.fromkeys((root, checkout))), deadline,
                                       review_rules.lazy_fetch_option_supported())
@@ -432,8 +430,7 @@ POLICY_LINES = {
     "too-large": "Trust boundary: {path} on the target is over the {limit:,}-byte limit and was not read.",
     "not-text": "Trust boundary: {path} on the target is not UTF-8 text and was not read.",
     "empty": "Trust boundary: {path} on the target is empty.",
-    "base-unnamed": "Trust boundary: the forge reported no target commit for the change.",
-    "base-unavailable": "Trust boundary: the target commit {base} could not be read.",
+    "base-unavailable": "Trust boundary: the target commit {commit}could not be read.",
     "timed-out": "Trust boundary: reading the target commit timed out.",
     "not-read": "Trust boundary: not read.",
 }
@@ -445,6 +442,8 @@ def policy_line(report):
     state = report.get("state", "not-read")
     return POLICY_LINES.get(state, POLICY_LINES["not-read"]).format(
         path=fence(report.get("path", POLICY_FILE)), base=fence((report.get("base") or "")[:12]),
+        # The commit is named when one was given: a checkout that lags the target shows which.
+        commit=f"{fence(report['base'][:12])} " if report.get("base") else "",
         reason=WITHHELD_REASONS.get(report.get("reason"), "the target could not be confirmed"), limit=MAX_POLICY_BYTES)
 
 

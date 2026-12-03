@@ -473,8 +473,10 @@ class ReviewTest(unittest.TestCase):
         tip, merge_base = "c" * 40, "d" * 40
         for provider in ("github", "gitlab"):
             project, (first, files, last) = self.forge_fixture(provider)
-            first = dict(first, baseRef="release/stable", baseSha=tip, diffBaseSha=merge_base)
-            last = dict(last, baseRef="release/stable", baseSha=tip, diffBaseSha=merge_base)
+            # A merge request reports its merge base as baseSha; GitHub's base is the target tip.
+            reported = tip if provider == "github" else merge_base
+            first = dict(first, baseRef="release/stable", baseSha=reported, diffBaseSha=merge_base)
+            last = dict(last, baseRef="release/stable", baseSha=reported, diffBaseSha=merge_base)
             branch = Mock()
             branch.json.return_value = {"name": "release/stable", "commit": {"id": tip}}
             reads, events = [first, files, last, last], []
@@ -517,6 +519,15 @@ class ReviewTest(unittest.TestCase):
                     # A tip that moved during the read, or a branch that could not be read, is no
                     # evidence; the merge base the forge reported still is.
                     self.assertEqual((change.base, change.patch_base, change.head), ("", merge_base, self.head))
+        # A merge request that names no target branch has no target commit: its merge base is not one.
+        project, (first, files, last) = self.forge_fixture("gitlab")
+        first = dict(first, baseRef=None, baseSha="d" * 40, diffBaseSha="d" * 40)
+        last = dict(last, baseRef=None, baseSha="d" * 40, diffBaseSha="d" * 40)
+        with patch.object(source, "run_forge", side_effect=[first, files, last]), \
+             patch.object(source.httpx, "get") as http:
+            change = source.forge_change("org/repo#1", project=project)
+        self.assertEqual((change.base, change.base_ref, change.patch_base), ("", "", "d" * 40))
+        self.assertEqual(http.call_count, 0)
 
     def test_force_push_rebuilds_the_diff_before_posting_inline(self):
         from cursor_pr import inline, poll

@@ -139,13 +139,11 @@ class ReviewRulesTests(unittest.TestCase):
     def test_missing_base_never_reads_checkout_or_resolves_a_branch(self):
         self.write(".assay-review.md", "untrusted")
         self.commit()
-        # A branch name or nothing at all is a target the caller never named as a commit; a commit
-        # nobody holds is one that was named and could not be read.
-        for base, state in (("", "base-unnamed"), ("main", "base-unnamed"), ("a" * 40, "base-unavailable")):
+        for base in ("", "main", "a" * 40):
             with self.subTest(base=base):
                 rules, report = review_rules.load(self.root, self.root, base, {"src/a.py"})
                 self.assertEqual(rules, [])
-                self.assertEqual(report["state"], state)
+                self.assertEqual(report["state"], "base-unavailable")
 
     def test_scoped_rules_preserve_the_prompt_budget(self):
         files = [source.File("src/a.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")]
