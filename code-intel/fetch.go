@@ -525,7 +525,7 @@ func sweep(root, prefix string) {
 //
 // took is the request's own: once a clone in use is taken for it, a later reclaim of the same
 // request takes none. ctx is the request's: once it is done (the caller hung up, the deadline
-// passed) no further clone is taken, and the answer is unsure.
+// passed) no further clone is taken, and the answer is the volume's reading as it then is.
 func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimResult {
 	state := func() reclaimResult {
 		free, err := f.free(f.root)
@@ -553,7 +553,7 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	retired, inUse := f.otherClones(keep, owner)
 	for _, c := range retired {
 		if ctx.Err() != nil {
-			return reclaimUnsure // the request is gone: it takes no more
+			break // the request is gone: it takes no more, and the reading below answers
 		}
 		if s := state(); s != reclaimInside {
 			return s
@@ -567,7 +567,7 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	for i := 0; i < len(inUse); i++ {
 		c := inUse[i]
 		if ctx.Err() != nil {
-			return reclaimUnsure
+			break
 		}
 		if *took || state() != reclaimInside {
 			break // the last answer below sees a fetch that runs meanwhile too

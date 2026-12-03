@@ -1242,7 +1242,7 @@ func TestACanceledReclaimTakesNoMoreClones(t *testing.T) {
 	defer cancel()
 	f.removing = func() { cancel() } // the caller hangs up during the first removal
 	took := false
-	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimUnsure {
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimInside {
 		t.Fatalf("a canceled reclaim answered %v", r)
 	}
 	left := 0
@@ -1331,6 +1331,27 @@ func TestASkippedCandidateIsTakenWhenNoLaterOneIs(t *testing.T) {
 	}
 	if _, err := os.Stat(cDir); err != nil {
 		t.Fatalf("the clone under a running fetch was taken: %v", err)
+	}
+}
+
+// A reclaim whose request is already gone (a fetch that timed out) takes nothing, but still
+// answers what the volume is: inside its reserve is not "cannot tell", so the attempt is
+// charged as any failed fetch is, not retried for ever as a full volume.
+func TestAReclaimForAGoneRequestStillReadsTheVolume(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	repo := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, repo)
+	retired := madeClone(t, filepath.Join(f.root, strings.Repeat("ab", 16)+".git"))
+	f.minFree = 1 << 20
+	f.free = fullWhile(retired)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	took := false
+	if r := f.reclaim(ctx, ClonePath(f.root, repo, false), &took); r != reclaimInside {
+		t.Fatalf("a reclaim for a gone request answered %v", r)
+	}
+	if _, err := os.Stat(retired); err != nil {
+		t.Fatalf("a reclaim for a gone request took a clone: %v", err)
 	}
 }
 
