@@ -201,8 +201,8 @@ type tipIntent struct {
 // may never be indexed, and an older one already indexed must still become the tip until a
 // newer one is recorded. The worker removes those (ApplyTipIntents). Pending notes are bounded as
 // the queue is (limit; 0 for none): at the bound a note for a head with none is refused
-// (errQueueFull), as a full queue refuses an entry; a head that already has a note gets its newer
-// one in its place. Nothing is pruned: no note is removed to make room.
+// (errQueueFull), as a full queue refuses an entry; a head whose note holds a place gets its newer
+// one in that place. Nothing is pruned: no note is removed to make room.
 func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	if !fullSHA.MatchString(sha) || seq <= 0 {
 		return errors.New("not a full commit id and sequence")
@@ -212,9 +212,11 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	// Zero-padded, so the names of one repository sort by sequence.
 	name := fmt.Sprintf("%s%020d-%s.json", prefix, seq, sha)
 	if limit > 0 {
+		// Past the bound only in the place of a note of this head that holds one itself.
 		replaces := false
+		tips := map[string]int64{}
 		for _, p := range s.notes(prefix) {
-			if strings.HasSuffix(filepath.Base(p), "-"+sha+".json") {
+			if strings.HasSuffix(filepath.Base(p), "-"+sha+".json") && s.noteCounts(p, tips) {
 				replaces = true
 				break
 			}
@@ -250,25 +252,31 @@ func (s *Store) liveNotes(limit int) int {
 		if n >= limit {
 			break
 		}
-		b, err := os.ReadFile(p)
-		var in tipIntent
-		if err != nil || json.Unmarshal(b, &in) != nil {
-			continue
-		}
-		tip, ok := tips[in.Repo]
-		if !ok {
-			tip = s.TipSeq(in.Repo)
-			tips[in.Repo] = tip
-		}
-		if in.Tip <= tip {
-			continue
-		}
-		if st, err := s.Status(in.Repo, in.SHA); err == nil &&
-			(st.State == StateReady || st.State == StateQueued || st.State == StateRunning) {
+		if s.noteCounts(p, tips) {
 			n++
 		}
 	}
 	return n
+}
+
+// noteCounts says whether the note at p holds a place under the bound (see liveNotes). tips
+// caches each repository's recorded tip across calls.
+func (s *Store) noteCounts(p string, tips map[string]int64) bool {
+	b, err := os.ReadFile(p)
+	var in tipIntent
+	if err != nil || json.Unmarshal(b, &in) != nil {
+		return false
+	}
+	tip, ok := tips[in.Repo]
+	if !ok {
+		tip = s.TipSeq(in.Repo)
+		tips[in.Repo] = tip
+	}
+	if in.Tip <= tip {
+		return false
+	}
+	st, err := s.Status(in.Repo, in.SHA)
+	return err == nil && (st.State == StateReady || st.State == StateQueued || st.State == StateRunning)
 }
 
 // TipFloor is the number a new warm request for repo must stay above: the highest of its pending

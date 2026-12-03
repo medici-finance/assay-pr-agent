@@ -749,6 +749,28 @@ func TestANoteWhoseStatusStaysUnreadableGoesInTheEnd(t *testing.T) {
 	}
 }
 
+// A head's newer note goes past the bound in its older one's place only while that older one
+// holds a place: one already applied (at or below the recorded tip) frees its place, and the
+// head's next note is counted as a new one.
+func TestANoteReplacesOnlyANoteThatCounts(t *testing.T) {
+	store := testStore(t)
+	for _, sha := range []string{sha1, sha2} {
+		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Updated: time.Now()})
+	}
+	if err := store.NoteTip(repoName, sha1, 5, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.RecordTip(repoName, sha1, 5); err != nil { // applied; the note not yet removed
+		t.Fatal(err)
+	}
+	if err := store.NoteTip(repoName, sha2, 6, 1); err != nil {
+		t.Fatalf("an applied note held its place: %v", err)
+	}
+	if err := store.NoteTip(repoName, sha1, 7, 1); !errors.Is(err, errQueueFull) {
+		t.Fatalf("a note in an applied one's place went past the bound: %v", err)
+	}
+}
+
 // The worker applies the noted tips between requests.
 func TestTheWorkerAppliesNotedTips(t *testing.T) {
 	repo, sha := gitRepo(t)
