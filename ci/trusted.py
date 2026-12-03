@@ -26,9 +26,10 @@ automation, never a merge. A loop reads the item first, then passes what it read
 `--expect-head` and `--expect-digest`; the answer is then 0 only if that is what was accepted, so
 an edit or a push between the read and the check, re-admitted or not, is refused. With
 `--require-admission` (which needs `--expect-digest`) the author's standing counts for nothing: the
-item passes only on a trusted person's admission after its last change, so for an issue a loop or a
-shared account opened the admission is bound to the text read, and any edit after it, by that
-account included, lapses it. `validate` reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a
+item passes only on a trusted person's admission after its last change, for an issue only an
+`/admit <digest>` naming its current title and body, so for an issue a loop or a shared account
+opened the admission is bound to the text the person read, and any edit after it, by that account
+included, lapses it. `validate` reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a
 usable list; it never prints an entry. `digest` prints
 the digest of a file holding the item's JSON as `gh issue view N --json title,body` or `gh pr view
 N --json title,body,headRefOid` prints it: sha256 of the UTF-8 JSON array [title, body], written
@@ -36,7 +37,8 @@ without spaces and without escaping non-ASCII characters.
 
 `item` (github.com) accepts an issue or pull request whose author is trusted (for a pull request,
 from a branch in the base repository or in the author's own fork), or one a trusted
-person admitted with a comment that is exactly `/admit`, never edited, posted after the item's last
+person admitted with a comment that is exactly `/admit` (for an issue, also `/admit <digest>` naming
+the digest of its current title and body), never edited, posted after the item's last
 change: its creation, closing or reopening, a body edit, a title change, and for a pull request a
 force-push, a deleted or restored head branch, or a new base branch. A bot's comment never admits.
 For a pull request the admission covers only the head it was given for, and the accepted head is
@@ -69,7 +71,8 @@ ACCOUNT = re.compile(rf"(?:id:([1-9][0-9]{{0,18}})|({trusted.LOGIN}))@({trusted.
 DIGEST = re.compile(r"[0-9a-f]{64}")
 ITEM = re.compile(r"([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)#([1-9][0-9]{0,9})")
 FULL_SHA = re.compile(r"[0-9a-f]{40}")
-ADMIT = re.compile(r"/admit(?:[ \t]+([0-9a-f]{40}))?")
+# `/admit`, `/admit <commit>` (a pull request's head) or `/admit <digest>` (an issue's title and body).
+ADMIT = re.compile(r"/admit(?:[ \t]+([0-9a-f]{40}|[0-9a-f]{64}))?")
 AUTHOR = "author { __typename login ... on User { databaseId } ... on Bot { databaseId } }"
 META = """query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) {
@@ -345,9 +348,15 @@ def decide(entries, address, loops=frozenset(), admission=False):
     commands = [(row, command) for row in comments(owner, name, number, field)
                 if (command := admits(row, admitters, changed))]
     if not pull:
-        if any(command[1] is None for _, command in commands):
+        # `/admit <digest>` binds the text the person read; with `admission`, only that form admits, so an
+        # edit between the person's read and their /admit is refused too.
+        text = digest(node.get("title"), node.get("body"))
+        if any(command[1] == text or (command[1] is None and not admission) for _, command in commands):
             return (True, f"{address}: a trusted person admitted the issue by {login} after its last change",
                     node | {"standing": "admitted"})
+        if admission:
+            return False, (f"{address}: an admission is required, and no trusted person has posted /admit "
+                           "<digest> naming its current text since its last change"), node
         if loop_issue:
             return False, (f"{address}: the issue was opened by a loop account {login}; what it wrote is data "
                            "until a trusted person posts /admit"), node

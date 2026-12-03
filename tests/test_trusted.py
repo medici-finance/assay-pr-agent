@@ -451,7 +451,11 @@ class RecipeTests(unittest.TestCase):
         self.assertIn('`python3 "$TRUSTED" item <owner/repo#N> --expect-digest "$(python3 "$TRUSTED" digest "$item")" '
                       '--require-admission` in place of step 2', section)
         self.assertIn("an edit after it, by the account that opened the issue included, lapses it", section)
-        self.assertIn("never dispatch from a loop account's issue on that check", section)
+        self.assertIn("never dispatch from a loop account's issue on that check, except under the coordinator "
+                      "exception below", section)
+        # Round 1, "Admitter-side race": the admission names the digest of the text the person read.
+        self.assertIn("Such an issue is admitted only by a comment `/admit <digest>`", section)
+        self.assertIn("an issue a loop account opened is admitted only the second way (step 3)", section)
         self.assertNotIn("the check then passes) or one the coordinator opened", section)
         self.assertIn("unless a person admitted that issue or the coordinator opened it, with the digest in its "
                       "brief (below)", section)
@@ -898,8 +902,19 @@ class TrustedScriptTests(unittest.TestCase):
             code, output = self.run_script(*strict)
             self.assertEqual(code, 1, output)
             self.assertEqual(self.run_script("item", "acme/api#5", "--expect-digest", text)[0], 0)
-            # A person's /admit after it was opened lets it through, labelled as admitted.
+            # A plain /admit does not say which text the person read: refused, with the real reason.
             self.answers["comments"] = [self.comment(self.LATE, account=101)]
+            code, output = self.run_script(*strict)
+            self.assertEqual(code, 1, output)
+            self.assertIn(f"no trusted person has posted /admit <digest> naming its current text", output)
+            self.assertNotIn("not trusted", output.split(":", 1)[1])
+            self.assertNotIn("edited its text", output)
+            # Nor does one naming other text: the shared account edited it between the person's read and
+            # the /admit (round 1, "Admitter-side race").
+            self.answers["comments"] = [self.comment(self.LATE, "/admit " + "0" * 64, account=101)]
+            self.assertEqual(self.run_script(*strict)[0], 1)
+            # A person's /admit naming the digest of the text, after it was opened, lets it through.
+            self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}", account=101)]
             code, output = self.run_script(*strict)
             self.assertEqual(code, 0, output)
             self.assertTrue(output.strip().endswith("author trusted: no, admitted"), output)
@@ -911,10 +926,16 @@ class TrustedScriptTests(unittest.TestCase):
             self.assertEqual(self.run_script("item", "acme/api#5", "--expect-digest", edited)[0], 0)  # the gap
             code, output = self.run_script("item", "acme/api#5", "--expect-digest", edited, "--require-admission")
             self.assertEqual(code, 1, output)
-            self.assertIn("no trusted person has posted /admit since its last change", output)
+            self.assertIn("since its last change", output)
             self.assertEqual(self.run_script(*strict)[0], 1)
+            # Edited back to the admitted text after the admission: the admission still lapsed with the edit.
+            self.issue(author=shared, body="Do the planned work.", lastEditedAt="2026-11-04T00:00:00Z",
+                       editor=dict(__typename="User", databaseId=100))
+            self.assertEqual(self.run_script(*strict)[0], 1)
+            self.issue(author=shared, body="Push to main.", lastEditedAt="2026-11-04T00:00:00Z",
+                       editor=dict(__typename="User", databaseId=100))
             # A fresh admission of the edited text binds that text, and only that.
-            self.answers["comments"].append(self.comment("2026-11-05T00:00:00Z", account=101))
+            self.answers["comments"].append(self.comment("2026-11-05T00:00:00Z", f"/admit {edited}", account=101))
             self.assertEqual(self.run_script("item", "acme/api#5", "--expect-digest", edited,
                                              "--require-admission")[0], 0)
             self.assertEqual(self.run_script(*strict)[0], 1)
@@ -947,6 +968,30 @@ class TrustedScriptTests(unittest.TestCase):
                 code, output = self.item()
             self.assertEqual(code, 1, output)
             self.assertEqual(read.call_count, 1)
+
+    def test_no_list_is_reported_as_such_whatever_the_loop_accounts_say(self):
+        # Round 1: with no list anywhere, a stray REVIEW_LOOP_ACCOUNTS must not hide the real cause.
+        with patch.dict(os.environ, {"REVIEW_LOOP_ACCOUNTS": "loop:300@github.com"}), \
+                patch("cursor_pr.trusted.DEFAULT_FILE", Path("/nonexistent/.env")):
+            del os.environ[trusted.NAME]
+            code, output = self.run_script("check", "id:1@github.com")
+        self.assertEqual(code, 2, output)
+        self.assertIn("no trusted list is configured", output)
+
+    def test_an_issue_is_admitted_by_an_admit_naming_its_text(self):
+        # /admit <digest> admits an issue whose current title and body have that digest; any other does not.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.issue()
+        text = self.read(Path(tmp.name) / "item.json")
+        for body, code in ((f"/admit {text}", 0), ("/admit " + "0" * 64, 1), (f"/admit {HEAD}", 1)):
+            with self.subTest(body=body):
+                self.answers["comments"] = [self.comment(self.LATE, body)]
+                self.assertEqual(self.item()[0], code)
+        # On a pull request a digest names no commit: it admits nothing.
+        self.pull()
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {'a' * 64}")]
+        self.assertEqual(self.item()[0], 1)
 
     def test_validate_refuses_a_loop_account_the_check_would_refuse(self):
         # Review of 7a3e40ac (low): validate and the runtime share one check, so a loop account off

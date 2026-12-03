@@ -234,7 +234,9 @@ def settings(environ=None):
     one = dict(environ)
     if NAME not in environ:  # both come from the file: read it once
         one[_TEXT] = _file_text(environ)
-    return load(one), loop_accounts(one)
+    entries = load(one)
+    # Without a list nothing is decided: say that, not what the loop accounts setting lacks.
+    return entries, frozenset() if entries is None else loop_accounts(one)
 
 
 def load(environ=None):
