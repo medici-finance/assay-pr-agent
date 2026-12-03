@@ -140,9 +140,10 @@ function field(item, project) {
       if (!listed.choices) return takeTheID(listed.reason, held);
       pick.replaceChildren(...listed.choices.map(([value, name]) => new Option(name, value)));
       if (listed.choices.some(([value]) => value === held)) pick.value = held;
-      else {  // Nothing held that the list shows: nothing is chosen for the user.
-        const choose = new Option("Choose a team", ""); choose.disabled = true;
-        pick.add(choose, 0); pick.value = "";
+      else {  // Nothing held that the list shows: nothing is chosen for the user. The placeholder's value is not
+        // the blank of the automatic choice, so a Save without a choice is refused rather than saving a team.
+        const choose = new Option("Choose a team", "choose"); choose.disabled = true;
+        pick.add(choose, 0); pick.value = "choose";
       }
       takeTheList();
     } catch (error) {
