@@ -44,21 +44,22 @@ const (
 // it may require others too (requiresAny: its go directive is missing, does not parse, or is
 // before 1.17). It
 // reads only the module, go, require and replace directives, line by line. requires is ["*"],
-// and requiresAny false, when the list cannot be recorded whole; module and requires are
-// empty when the file cannot be read, which the API also takes as requiring anything.
+// and requiresAny false, when the list cannot be recorded whole, and when the file cannot be
+// read (module is then empty too); a go.mod that was read and lists nothing records none.
 func goModFile(file string) (module string, requires []string, requiresAny bool) {
+	unread := []string{"*"}
 	fh, err := os.Open(file)
 	if err != nil {
-		return "", nil, false
+		return "", unread, false
 	}
 	defer fh.Close()
 	// Checked on the open file, so what is read is what was checked.
 	if info, err := fh.Stat(); err != nil || !info.Mode().IsRegular() || info.Size() > maxGoModBytes {
-		return "", nil, false
+		return "", unread, false
 	}
 	b, err := io.ReadAll(io.LimitReader(fh, maxGoModBytes+1))
 	if err != nil || len(b) > maxGoModBytes {
-		return "", nil, false
+		return "", unread, false
 	}
 	old := true // until a go directive of 1.17 or later is read
 	block := ""
@@ -111,9 +112,9 @@ func goModFile(file string) (module string, requires []string, requiresAny bool)
 	return module, requires, old
 }
 
-// goVersion is the grammar of a go directive's version: 1.N, 1.N.P, or a pre-release 1.NrcM or
-// 1.NbetaM.
-var goVersion = regexp.MustCompile(`^1\.([0-9]+)(?:\.[0-9]+|((?:rc|beta)[0-9]+))?$`)
+// goVersion is the grammar of a go directive's version: 1.N, 1.N.P, or a pre-release 1.NrcM,
+// 1.NbetaM or 1.NalphaM.
+var goVersion = regexp.MustCompile(`^1\.([0-9]+)(?:\.[0-9]+|((?:rc|beta|alpha)[0-9]+))?$`)
 
 // listsEveryImport reports whether a go.mod's go version ("1.17", "1.21.0", "1.22rc1") is 1.17
 // or later, from which go.mod lists every module that provides a package the module imports.
@@ -257,25 +258,29 @@ func moduleUnit(st Status, module string) string {
 	return ""
 }
 
-// searchSet lists the indexed Go modules that may refer to a symbol of module: home first, then
-// the module itself and those whose go.mod requires it (named), then those whose metadata
-// cannot rule it out: a go.mod taken to require anything ("*"), one before Go 1.17
-// (RequiresAny) for a dependency's symbol (such a go.mod must still name, by a replace, a
-// module of the head it builds against), or one whose requires are unknown,
-// or, for a symbol of the head's own modules (inRepo) whose path no module has, a module
-// whose path is unknown (its
-// go.mod could not be read, or another module declares the same path): it may be the symbol's
-// module. A module whose path is unknown but whose requires were read lists every dependency
-// it imports from, as any other module does; one from a status written before RequiresAny was
-// recorded is searched whatever it lists, as it was then. named is false when no go.mod names
-// the module (the standard library, or a module that only modules metadata cannot rule out may require):
-// any module may then refer to it, and for references, or a query by symbol, the caller lists
-// those not in ids as not searched.
+// searchSet lists the indexed Go modules that may refer to a symbol of module: home first, then,
+// in the status's order, the module itself, those whose go.mod requires it (named), and those
+// whose metadata cannot rule it out. Metadata only decides which modules are listed, never
+// their order (search may still take those already loaded early). Those that cannot rule it
+// out are:
+//   - a go.mod taken to require anything ("*": over the requires limit, or not read);
+//   - one before Go 1.17 (RequiresAny), for a dependency's symbol: such a go.mod must still
+//     name, by a replace, a module of the head it builds against;
+//   - for a symbol of the head's own modules (inRepo) whose path no module has, a module whose
+//     path is unknown (another module declares the same path, or it could not be decoded): it
+//     may be the symbol's module;
+//   - a module whose path is unknown and whose requires are empty: its go.mod could not be read
+//     on a status written before such a go.mod recorded "*" (or it lists none);
+//   - a module whose path is unknown on a status written before RequiresAny was recorded, which
+//     is searched whatever it lists, as it was then.
+//
+// named is false when no go.mod names the module (the standard library, or a module that only
+// modules metadata cannot rule out may require): any module may then refer to it, and for
+// references, or a query by symbol, every other module may hold the answer too.
 func searchSet(st Status, module, home string, inRepo bool) (ids []string, named bool) {
 	if home != "" {
 		ids = append(ids, home)
 	}
-	var possible []string
 	// A module whose path is unknown may be the symbol's module only when no module has its path.
 	unowned := inRepo && moduleUnit(st, module) == ""
 	for _, run := range st.Indexers {
@@ -287,14 +292,12 @@ func searchSet(st Status, module, home string, inRepo bool) (ids []string, named
 		if run.Language == home {
 			continue
 		}
-		if names {
-			ids = append(ids, run.Language)
-		} else if run.RequiresAny != nil && *run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
+		if names || run.RequiresAny != nil && *run.RequiresAny && !inRepo || slices.Contains(run.Requires, "*") ||
 			run.Module == "" && (unowned || len(run.Requires) == 0 || run.RequiresAny == nil) {
-			possible = append(possible, run.Language)
+			ids = append(ids, run.Language)
 		}
 	}
-	return append(ids, possible...), named
+	return ids, named
 }
 
 // homeGroup is the group a query starts from: the Go module holding its file or naming its
@@ -407,181 +410,289 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 		// names its symbols with the commit, and is searched as any other).
 		ids, named = ids[:min(len(ids), 1)], false
 	}
-	var unsearched []string
-	if !named && (kind == "references" || p.Path == "") {
-		// No go.mod names the module: it may be the standard library, which any module may refer
-		// to. References, and a query by symbol that started from an arbitrary module, search
-		// the modules metadata cannot rule out and list the others as not searched.
-		unsearched = otherModules(st, ids...)
+	// may is every module that metadata cannot rule out for this query: those that may refer to
+	// the symbol, and, when no go.mod names its module (it may be the standard library, which
+	// any module may refer to), every other module for references, and for a definition by
+	// symbol of a dependency's. A symbol of the head's own modules only a module that names its
+	// module, or may be it, can define.
+	may := slices.Clone(ids)
+	if !named && (kind == "references" || p.Path == "" && !inRepository(st, sym)) {
+		may = append(may, otherModules(st, ids...)...)
 	}
+	b := &budget{loads: 1, searched: []string{homeID}}
+	var res Result
 	if kind == "definition" {
-		return a.definitionByModule(ctx, dir, st, home, homeID, p, key, sym, module, ids, unsearched, limit)
-	}
-	// The defining module is searched right after the asking one.
-	if target := moduleUnit(st, module); target != "" && target != homeID {
-		if i := slices.Index(ids, target); i > 1 {
-			ids = slices.Insert(slices.Delete(ids, i, i+1), 1, target)
+		res, may, err = a.definitionByModule(ctx, dir, st, home, homeID, p, key, sym, module, may, b, limit)
+	} else {
+		// The defining module is searched right after the asking one.
+		var locs []Location
+		var truncated, known bool
+		locs, truncated, known, _, err = a.search(ctx, dir, st, home, homeID, ids, key, moduleUnit(st, module), false,
+			stopNever, b, limit)
+		res = Result{Status: StatusNotFound}
+		if known {
+			res = Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}
 		}
 	}
-	locs, truncated, known, rest, err := a.search(ctx, dir, st, home, homeID, ids, key, false, limit)
 	if err != nil {
 		return Result{}, home, nil, err
 	}
-	unsearched = append(unsearched, rest...)
-	if !known {
-		return Result{Status: StatusNotFound}, home, unsearched, nil
-	}
-	return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, unsearched, nil
+	return res, home, notSearched(st, may, b.searched), nil
 }
 
-// definitionByModule answers a definition from a head loaded module by module: from the home
-// module when it defines the symbol; else from the module whose path is the symbol's module
-// when it fits beside the home module; else, when no module has that path and the symbol is
-// of the head's own modules, from the modules whose path is unknown, which may define it, as
-// many as fit (for a dependency's symbol they are listed, not loaded). When only such a module
-// uses the symbol and none searched defines it, the answer is ok with no results. Every module
-// that may define the symbol and was not searched is listed in the answer's incomplete, as are
-// those in unsearched (modules that may mention a symbol no go.mod names) unless the home
-// module knows the symbol and no module that may define it is left.
+// notSearched is the query's incomplete, computed here alone for every query: the modules in
+// may (those metadata cannot rule out for it) that it did not search, in the status's order.
+func notSearched(st Status, may, searched []string) []string {
+	var out []string
+	for _, run := range st.Indexers {
+		if slices.Contains(may, run.Language) && !slices.Contains(searched, run.Language) &&
+			!slices.Contains(out, run.Language) {
+			out = append(out, run.Language)
+		}
+	}
+	return out
+}
+
+// definitionByModule answers a definition from a head loaded module by module, and returns
+// the modules that may hold the answer (its caller lists those not searched, b.searched, as
+// incomplete). It answers from the home module when that defines the symbol, or is its module:
+// nothing else may define it. Else from the module whose path is the symbol's module, when it
+// fits beside the home module: that one alone may define it. Else no module has that path:
+// those whose path is unknown may define it, and, asked by name, so may every module in may
+// (any that may refer to it: one may define even a dependency's symbol, through a local
+// replace). For a symbol of the head's own modules, those whose path is unknown are searched,
+// as many as fit; for a dependency's, they are not loaded, as their path is not known for
+// certain. When only a module whose path is unknown uses the symbol and none searched defines
+// it, the answer is ok with no results. Asked by name, when no module searched so far knows a
+// dependency's symbol, or for a symbol of the head's own modules, the modules whose go.mod
+// names its module are searched too, within the same budget, until one knows it (for a
+// dependency's symbol) or defines it (for one of the head's own modules), and that one answers
+// with its own definition. One rule narrows what may hold the answer: when the home module
+// knows a dependency's symbol it answers, as before, and only modules whose path is unknown
+// (one may be the dependency itself) remain.
 func (a *API) definitionByModule(ctx context.Context, dir string, st Status, home *Head, homeID string, p Position,
-	key, sym, module string, ids, unsearched []string, limit int) (Result, *Head, []string, error) {
-	if len(home.defs[key]) > 0 {
-		res, err := ask(ctx, home, "definition", p, limit)
-		return res, home, nil, err
-	}
+	key, sym, module string, may []string, b *budget, limit int) (Result, []string, error) {
 	target := moduleUnit(st, module)
-	if target == homeID {
+	if len(home.defs[key]) > 0 || target == homeID {
 		res, err := ask(ctx, home, "definition", p, limit)
-		return res, home, nil, err
+		return res, nil, err
 	}
+	b.used = home.Resident()
 	if target != "" {
-		if a.queryEntries() < 2 && !a.isLoaded(dir, st, target) || !a.fits(dir, st, target, home.Resident()) {
+		may = []string{target}
+		if a.queryEntries() < 2 && !a.isLoaded(dir, st, target) || !a.fits(dir, st, target, b.used) {
 			// Loading the target would evict the asking module, so each retry would load both
-			// again: the home module answers, and names the target as not searched.
+			// again: the home module answers, and the target is not searched.
 			res, err := ask(ctx, home, "definition", p, limit)
-			return res, home, []string{target}, err
+			return res, may, err
 		}
 		th, err := a.other(ctx, dir, st, target)
-		if th == nil {
-			res, qerr := ask(ctx, home, "definition", p, limit)
-			return res, home, []string{target}, errors.Join(err, qerr)
+		if th != nil {
+			b.searched = append(b.searched, target)
+			var locs []Location
+			var truncated bool
+			if locs, truncated, err = th.Locations(ctx, key, true, limit); err == nil && len(locs) > 0 {
+				return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, may, nil
+			}
 		}
-		locs, truncated, err := th.Locations(ctx, key, true, limit)
-		if err != nil || len(locs) == 0 {
-			// Not defined there either: the home module's answer (external or not) stands.
-			res, qerr := ask(ctx, home, "definition", p, limit)
-			return res, home, nil, errors.Join(err, qerr)
-		}
-		return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, nil, nil
+		// Not defined there, or not loaded: the home module's answer (external or not) stands.
+		res, qerr := ask(ctx, home, "definition", p, limit)
+		return res, may, errors.Join(err, qerr)
 	}
-	if p.Path == "" {
-		// A symbol asked by name: the answer comes from the first module that names its module
-		// (or may), which may not mention it; the others in ids may, and are listed unless the
-		// home module knows the symbol and every module that could define it was searched.
-		for _, id := range ids {
-			if id != homeID && !slices.Contains(unsearched, id) {
-				unsearched = append(unsearched, id)
+	if p.Path != "" {
+		// Asked at a position: the home module knows the symbol there; only a module that may
+		// define it matters.
+		may = nil
+	}
+	var unknown []string
+	for _, run := range st.Indexers {
+		if unknownModule(run) && run.Language != homeID {
+			unknown = append(unknown, run.Language)
+		}
+	}
+	may = append(may, unknown...)
+	inRepo := inRepository(st, sym)
+	othersKnow := false
+	if inRepo && len(unknown) > 0 {
+		locs, truncated, known, _, err := a.search(ctx, dir, st, home, homeID, unknown, key, "", true, stopNever, b, limit)
+		if err != nil {
+			return Result{}, nil, err
+		}
+		if len(locs) > 0 {
+			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, may, nil
+		}
+		othersKnow = known && !home.known(key)
+	}
+	var knower *Head
+	used := home.known(key) || othersKnow
+	if p.Path == "" && (!used || inRepo) {
+		// Asked by name, and not defined by a module searched above: the modules whose go.mod
+		// names its module are searched after them, within what is left of the same budget.
+		// For a dependency's symbol, this is only when no module searched knows it, and the
+		// search ends at the first that does, which answers as the home module would have had
+		// it known the symbol. For a symbol of the head's own modules it ends only at one that
+		// defines it, past any that only uses it (the home module included); a module that
+		// only uses it answers when none defines it. The start does not move: the home module
+		// is asked first.
+		var naming []string
+		for _, run := range st.Indexers {
+			// For a symbol of the head's own modules, not one whose path is unknown: those were
+			// taken above.
+			if isGo(run) && run.State == "ok" && run.Language != homeID && !(inRepo && slices.Contains(unknown, run.Language)) &&
+				slices.Contains(run.Requires, module) {
+				naming = append(naming, run.Language)
+			}
+		}
+		if len(naming) > 0 {
+			may = append(may, naming...)
+			stop := stopKnown
+			if inRepo {
+				stop = stopDefined
+			}
+			locs, truncated, _, k, err := a.search(ctx, dir, st, home, homeID, naming, key, "", true, stop, b, limit)
+			if err != nil {
+				return Result{}, nil, err
+			}
+			if len(locs) > 0 {
+				return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, may, nil
+			}
+			if !used {
+				knower = k
 			}
 		}
 	}
-	// No module has the symbol's module path. One whose path is unknown may define a symbol of
-	// this head: those are searched, as many as fit beside the home module, and the rest
-	// listed. A dependency's or the standard library's symbol no module of the head defines;
-	// those modules are listed, not loaded, as their path is not known for certain.
-	candidates := []string{homeID}
-	for _, run := range st.Indexers {
-		if unknownModule(run) && run.Language != homeID {
-			candidates = append(candidates, run.Language)
-		}
+	if home.known(key) && !inRepo {
+		// The one rule: the home module knows a dependency's symbol and answers, as before; of
+		// the modules that may hold it, only those whose path is unknown remain.
+		may = slices.DeleteFunc(may, func(id string) bool { return !slices.Contains(unknown, id) })
 	}
-	var rest []string
-	othersKnow := false
-	if !inRepository(st, sym) {
-		rest = candidates[1:]
-	} else if len(candidates) > 1 {
-		locs, truncated, known, left, err := a.search(ctx, dir, st, home, homeID, candidates, key, true, limit)
-		if err != nil {
-			return Result{}, home, nil, err
-		}
-		if len(locs) > 0 {
-			// Defined there: only another module whose path is unknown could add a definition.
-			return Result{Status: StatusOK, Symbol: sym, Results: locs, Truncated: truncated}, home, left, nil
-		}
-		rest = left
-		// Searched for a definition, none found: not left out, so not listed.
-		unsearched = slices.DeleteFunc(unsearched, func(id string) bool {
-			return slices.Contains(candidates, id) && !slices.Contains(left, id)
-		})
-		othersKnow = known && !home.known(key)
-	}
-	if home.known(key) && len(rest) == 0 {
-		// The home module knows the symbol, and every module that could define it was searched.
-		unsearched = nil
-	}
-	for _, id := range rest {
-		if !slices.Contains(unsearched, id) {
-			unsearched = append(unsearched, id)
-		}
+	if knower != nil {
+		res, err := ask(ctx, knower, "definition", p, limit)
+		return res, may, err
 	}
 	if othersKnow {
 		// Another module uses the symbol, and none searched defines it: where it is defined is
 		// unknown, as a module that uses a symbol it neither defines nor declares answers.
-		return Result{Status: StatusOK, Symbol: sym}, home, unsearched, nil
+		return Result{Status: StatusOK, Symbol: sym}, may, nil
 	}
 	res, err := ask(ctx, home, "definition", p, limit)
-	return res, home, unsearched, err
+	return res, may, err
 }
 
-// search looks a symbol key up in modules ids, the home module (already loaded) among them: its
-// definitions (defs) or its other occurrences. It returns their locations merged in path order,
-// at most limit, whether any module knew the key, and the modules it did not search.
+// budget is what one query's searches have used of its share of the cache: the estimated heap
+// of the modules searched, and the modules loaded (the home module counted). searched are the
+// modules the query searched, the home module first.
+type budget struct {
+	used     int64
+	loads    int
+	searched []string
+}
+
+// stopAt says when a search ends before it has searched every module.
+type stopAt int
+
+const (
+	stopNever   stopAt = iota
+	stopKnown          // at the first module, other than home, that knows the key
+	stopDefined        // at the first module that defines it
+)
+
+// search looks a symbol key up in modules ids, the home module (already loaded) among them or
+// not: its definitions (defs) or its other occurrences. It returns their locations merged in
+// path order, at most limit, whether any module knew the key, and the module (other than
+// home) that ended the search under stop, else the first that knew the key. It adds each module
+// it searches to b.searched.
 //
 // The modules searched must fit the cache together, by their estimated heap: otherwise each
 // load evicts one this search already used, and every retry times out reloading them. A
 // module loaded before counts at its estimated heap, remembered past eviction; one never
 // loaded, at its index size times residentPerIndexByte (another module's heap-per-byte says
 // little: a small module's is mostly fixed overhead), so a search that loads it may overshoot
-// once, and later ones use what it measured. A module that would not fit is skipped and named
-// as not searched, as is every later one not loaded already; a module already loaded after it
-// is still searched.
+// once, and later ones use what it measured.
 // A search takes at most half the cache, so it does not evict what the head's other queries
 // (its other modules, its other languages) keep loaded. It loads at most half the cache's
 // entries too (queryEntries): the default (128) leaves 64, the Go modules a head may have,
-// so that binds only when it is set lower. A module already loaded is always searched; its
-// heap still counts toward what a later load must fit beside.
+// so that binds only when it is set lower.
+//
+// A module not loaded when its turn comes is loaded only if it still fits; one that does not
+// is skipped (left out of b.searched, so listed), and the search goes on with the next, so a module
+// too large to load never keeps a later one that fits from being searched. The budget is
+// still spent in turn: a module that fits can leave too little for a later one.
+//
+// Without a stop, the turns are: the home module, then first (the defining module, so that
+// it is weighed beside the home module alone), then every module already loaded (they cost
+// no load, and their heap counts toward what a later load must fit beside), then the others
+// in ids' order. With a stop, ids' order alone, so which module ends the search does not
+// depend on what the cache holds. Either way, the modules of ids already loaded are made the
+// most recently used before the first load, so a load evicts other entries first. A load is
+// weighed only against the heap counted so far, so when the loaded modules still to come are
+// large it can evict one of them; that one is loaded again at its turn only if it fits, so a
+// query never loads more than the budget allows.
 func (a *API) search(ctx context.Context, dir string, st Status, home *Head, homeID string, ids []string, key string,
-	defs bool, limit int) (locs []Location, truncated, known bool, unsearched []string, err error) {
-	var used int64
-	loads := 1 // the home module
-	cut := false
-	for _, id := range ids {
-		h := home
-		if id != homeID && !a.isLoaded(dir, st, id) {
-			if cut || loads >= a.queryEntries() || !a.fits(dir, st, id, used) {
-				// After one is cut, no other is loaded: a later load could evict a module
-				// further on that is loaded now, and each retry would load the other back.
-				cut = true
-				unsearched = append(unsearched, id)
-				continue
+	first string, defs bool, stop stopAt, b *budget, limit int) (locs []Location, truncated, known bool, found *Head, err error) {
+	// Every module of ids already loaded becomes more recently used than the rest of the
+	// cache, the home module most of all, before any load, so a load this search makes evicts
+	// other entries before them, and the asking module last.
+	a.touchLoaded(dir, st, ids, homeID)
+	order := ids
+	if stop == stopNever {
+		var lead, warm, cold []string
+		for _, id := range ids {
+			switch {
+			case id == homeID:
+				lead = append([]string{id}, lead...)
+			case id == first:
+				lead = append(lead, id)
+			case a.isLoaded(dir, st, id):
+				warm = append(warm, id)
+			default:
+				cold = append(cold, id)
 			}
-			loads++
 		}
+		order = slices.Concat(lead, warm, cold)
+	}
+	var knower *Head
+	for _, id := range order {
+		h := home
 		if id != homeID {
+			if !a.isLoaded(dir, st, id) {
+				if b.loads >= a.queryEntries() || !a.fits(dir, st, id, b.used) {
+					continue
+				}
+				b.loads++
+				// Using a loaded module made it more recent than the asking module: that one is
+				// made the most recently used again, so this load evicts it last.
+				a.touchLoaded(dir, st, nil, homeID)
+			}
 			if h, err = a.other(ctx, dir, st, id); h == nil {
 				if err != nil {
 					return nil, false, false, nil, err
 				}
-				unsearched = append(unsearched, id)
 				continue
 			}
 		}
-		used += h.Resident()
+		b.used += h.Resident()
+		b.searched = append(b.searched, id)
 		known = known || h.known(key)
-		found, more, err := h.Locations(ctx, key, defs, limit)
+		more, cut, err := h.Locations(ctx, key, defs, limit)
 		if err != nil {
 			return nil, false, false, nil, err
 		}
-		locs, truncated = append(locs, found...), truncated || more
+		locs, truncated = append(locs, more...), truncated || cut
+		if id == homeID {
+			continue
+		}
+		if stop == stopKnown && h.known(key) || stop == stopDefined && len(h.defs[key]) > 0 {
+			// This one ends the search: those after it are not searched.
+			found = h
+			break
+		}
+		if knower == nil && h.known(key) {
+			knower = h
+		}
+	}
+	if found == nil {
+		found = knower
 	}
 	// Each module's locations are in path order; together they are sorted again, so a
 	// truncated answer is still the first `limit` in path order.
@@ -598,7 +709,7 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 	if len(locs) > limit {
 		locs, truncated = locs[:limit], true
 	}
-	return locs, truncated, known, unsearched, nil
+	return locs, truncated, known, found, nil
 }
 
 // queryEntries is how many cache entries one query may load: half of MaxLoaded, so that the
@@ -613,6 +724,19 @@ func (a *API) isLoaded(dir string, st Status, id string) bool {
 	defer a.mu.Unlock()
 	l, ok := a.loaded[groupKey(dir, st, id)]
 	return ok && done(l) && l.head != nil
+}
+
+// touchLoaded makes each of ids that is loaded the most recently used, in ids' order, and then
+// home, so that it stays the most recently used of them.
+func (a *API) touchLoaded(dir string, st Status, ids []string, home string) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+	for _, id := range append(slices.Clone(ids), home) {
+		key := groupKey(dir, st, id)
+		if l, ok := a.loaded[key]; ok && done(l) && l.head != nil {
+			a.touch(key)
+		}
+	}
 }
 
 // fits reports whether module id, already loaded or loaded beside modules of one query holding used bytes of
