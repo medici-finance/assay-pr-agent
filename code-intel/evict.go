@@ -215,7 +215,7 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 				break
 			}
 		}
-		if !replaces && len(s.notes("")) >= limit {
+		if !replaces && s.liveNotes() >= limit {
 			return errQueueFull
 		}
 	}
@@ -229,6 +229,26 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 		}
 	}
 	return nil
+}
+
+// liveNotes counts the pending notes that can still become a tip: above their repository's
+// recorded tip, for a head indexed, queued or running. The rest (a head that failed or has no
+// state, a note a newer tip has passed) only wait for the worker to drop them, and hold no place
+// under the bound.
+func (s *Store) liveNotes() int {
+	n := 0
+	for _, p := range s.notes("") {
+		b, err := os.ReadFile(p)
+		var in tipIntent
+		if err != nil || json.Unmarshal(b, &in) != nil || in.Tip <= s.TipSeq(in.Repo) {
+			continue
+		}
+		if st, err := s.Status(in.Repo, in.SHA); err == nil &&
+			(st.State == StateReady || st.State == StateQueued || st.State == StateRunning) {
+			n++
+		}
+	}
+	return n
 }
 
 // TipFloor is the number a new warm request for repo must stay above: the highest of its pending

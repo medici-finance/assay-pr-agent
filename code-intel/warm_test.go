@@ -677,6 +677,9 @@ func TestANoteBeyondTheBoundIsRefused(t *testing.T) {
 		}
 		return false
 	}
+	for _, sha := range []string{sha1, sha2, sha3} {
+		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Updated: time.Now()})
+	}
 	for i, sha := range []string{sha1, sha2} {
 		if err := store.NoteTip(repoName, sha, int64(i+1), 2); err != nil {
 			t.Fatal(err)
@@ -693,6 +696,43 @@ func TestANoteBeyondTheBoundIsRefused(t *testing.T) {
 	}
 	if n := noted(t, store); len(n) != 2 || n[0].Tip+n[1].Tip != 4+2 {
 		t.Fatalf("noted: %+v", n)
+	}
+}
+
+// Notes that can no longer become a tip hold no place under the bound: one whose head failed or
+// has no state (it waits only to expire), and one at or below the recorded tip.
+func TestStaleNotesDoNotFillTheBound(t *testing.T) {
+	store := testStore(t)
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Attempts: maxAttempts, Updated: time.Now()})
+	if err := store.NoteTip(repoName, sha1, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: time.Now()})
+	if err := store.NoteTip(repoName, sha2, 2, 1); err != nil {
+		t.Fatalf("a failed head's note filled the bound: %v", err)
+	}
+	if err := store.RecordTip(repoName, sha2, 2); err != nil {
+		t.Fatal(err)
+	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha3, State: StateReady, Updated: time.Now()})
+	if err := store.NoteTip(repoName, sha3, 3, 1); err != nil {
+		t.Fatalf("a note at the recorded tip filled the bound: %v", err)
+	}
+}
+
+// A warm request whose tip note is refused at the bound is answered as refused, not 200: the
+// caller is not told the tip was taken when it was not.
+func TestARefusedTipNoteIsReported(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxQueue = 1
+	for _, sha := range []string{sha1, sha2} {
+		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Updated: time.Now()})
+	}
+	if rec, _ := call(t, api.Handler(), "POST", "/v1/index", "good", warmBody(sha1)); rec.Code != 200 {
+		t.Fatalf("first: %d", rec.Code)
+	}
+	if rec, _ := call(t, api.Handler(), "POST", "/v1/index", "good", warmBody(sha2)); rec.Code != 429 {
+		t.Fatalf("a refused tip note was answered %d", rec.Code)
 	}
 }
 
