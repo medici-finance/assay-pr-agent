@@ -28,11 +28,14 @@ def trusted_script_digest(script, meta):
     return script.digest(meta.get("title"), meta.get("body"))
 
 
-# A push and what follows `push` up to the end of its own command: the code span, a newline that does not
-# continue the line, a shell operator or a comment. What comes after belongs to another command. A line
-# continued with a backslash is taken before a lone backslash is taken as any other character.
-PUSH = re.compile(r"\bgit[^`\n]*?\s+push\b((?:\\\n|[^`\n&;|#])*)")
-CONFIG = re.compile(r"(?<!\S)-c(?!\S)")
+# A push, `git` as its own word and read through git's own options up to `push`, and what follows `push`
+# up to the end of its own command: the code span, a newline that does not continue the line, a shell
+# operator or a comment, none taken from inside a quoted word. What comes after belongs to another command,
+# and what comes before, past an operator, to another command too. A line continued with a backslash is
+# taken before a lone backslash is taken as any other character.
+# (`\x22` and `\x27` are the two quote characters.)
+PUSH = re.compile(r"(?<![\w.-])git(?![\w.-])(?:[^`\n&;|#]|\\\n)*?\s+push\b((?:\\\n|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&;|#])*)")
+CONFIG = re.compile(r"(?<![\w-])-c")
 REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
 
 
@@ -47,7 +50,7 @@ def history_dropping_pushes(text):
     for match in PUSH.finditer(text):
         if CONFIG.search(match[0][:match.start(1)]):
             found.append((match[0], "-c"))
-        for option in re.findall(r"(?<!\S)(-\S*)", match[1]):
+        for option in re.findall(r"(?:(?<=\s)|(?<=[\"']))(-\S*)", match[1]):
             found.append((match[0], option.strip("\"'")))
         for refspec in REFSPEC.findall(match[1]):
             found.append((match[0], refspec.strip()))
@@ -418,8 +421,8 @@ class RecipeTests(unittest.TestCase):
         # mirror, so the setup is run from a clone whose configuration the operator controls.
         self.assertIn("Run the setup from a clone whose configuration the operator controls", section)
         self.assertIn("The URL alone is not proof of where the checker came from", section)
-        self.assertIn("a `url.<base>.insteadOf` rewrite in the clone's own Git configuration would send that URL to a "
-                      "mirror", section)
+        self.assertIn("a `url.<base>.insteadOf` rewrite in the Git configuration the clone reads, its own, the user's "
+                      "or the system's, would send that URL to a mirror", section)
         self.assertIn('GIT_TERMINAL_PROMPT=0 git fetch https://github.com/medici-finance/assay-pr-agent.git "+refs/heads/main:$ref" &&', section)
         # Loop accounts are named, and the checker enforces what it can (owner ruling A on /admit).
         # Every such account's comments and items are data; only those no person also uses are named.
@@ -612,14 +615,30 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(history_dropping_pushes(
             'then `git push <remote> HEAD:<branch> && git fetch <url> "+refs/heads/main:$ref"` and stop'), [])
         self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> # --force` and stop"), [])
-        # A line continued with a backslash is still the push.
+        # A quoted option, and a quoted word holding an operator, are still the push's.
+        self.assertEqual([what for _, what in history_dropping_pushes('then `git push <remote> "--force" <branch>`')],
+                         ["--force"])
+        self.assertIn("--force", [what for _, what in
+                                  history_dropping_pushes('then `git push <remote> -o "a&b" --force <branch>`')])
+        # A push is not blamed for the command before it, nor is `git` read inside another word.
+        self.assertEqual(history_dropping_pushes(
+            "then `git -c x=y fetch <url> && git push <remote> HEAD:<branch>`"), [])
+        self.assertEqual(history_dropping_pushes("see github.com/x/y, then push --force there"), [])
+        self.assertEqual(history_dropping_pushes("then `git -cremote.<name>.mirror=true push <remote>`"),
+                         [("git -cremote.<name>.mirror=true push <remote>", "-c")])
+        # A line continued with a backslash is still the push, before it and after it.
+        self.assertEqual(history_dropping_pushes("then `git \\\n push --force <remote>` and stop")[0][1], "--force")
         self.assertEqual(history_dropping_pushes("then `git push \\\n --force <remote>` and stop")[0][1],
                          "--force")
         # A plain push, and the one allowed form once its lease is cut out, carry nothing.
         self.assertEqual(history_dropping_pushes("then run `git push <remote> HEAD:<branch>` and stop"), [])
         allowed = ("git merge-base --is-ancestor <checked head> HEAD && git push "
                    "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
-        self.assertEqual(len(history_dropping_pushes(f"with exactly `{allowed}`")), 1)
+        # The lease itself is refused by the helper, as the one option the push carries.
+        found = history_dropping_pushes(f"with exactly `{allowed}`")
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0][0].startswith("git push --force-with-lease=<branch>:<checked head>"), found)
+        self.assertTrue(found[0][1].startswith("--force-with-lease=<branch>:<checked"), found)
         self.assertEqual(history_dropping_pushes(f"with exactly `{allowed.replace('--force-with-lease=<branch>:<checked head> ', '')}`"), [])
 
     def test_agents_check_what_they_publish_before_posting_it(self):

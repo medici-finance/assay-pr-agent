@@ -409,7 +409,7 @@ def decide(entries, address, loops=frozenset(), admission=False, expect_head=Non
         if found:
             return False, (f"{address}: {why_not(author, ids, own=True)}, and a trusted person posted {found[0]} "
                            f"since its last change, none of which admits it: {found[1]}. A plain /admit would "
-                           "admit it"), node
+                           "admit it too, bound to no text"), node
         return False, (f"{address}: {why_not(author, ids, own=True)} and no trusted person has posted /admit "
                        "since its last change"), node
     if any(command[1] == head for _, command in commands):
