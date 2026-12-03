@@ -28,7 +28,7 @@ from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, 
 from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_SECURITY_MAX_INPUT_TOKENS,
                      DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
                      MAX_FINDINGS_LIMIT, load_config, project_from)
-from .credentials import forge_credentials, private_file
+from .credentials import durable_private_file, forge_credentials, private_file
 from .artifacts import forge_go_report
 from .checks import blob, go_report, model_proofs, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
@@ -1403,11 +1403,21 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
             # A link to a marker that exists records a summary that was posted: it is kept.
             recovery[0].unlink(missing_ok=True)
-        # Recorded before the post, and only ever added to: a replay that skips the posted summary reads them,
-        # and a run that fails, or runs beside another, never takes back what a posted summary left out.
-        if screened and project is not None and state is not None:
-            for path in (summary_paths()[0], left_out_record(project, int(number), head, state, capped)):
-                add_left_out(path, left_out)
+        # Recorded durably before the post, and only ever added to: a replay that skips the posted summary reads
+        # them, and a replacement's recovery can take the summary as posted from its receipt alone. A run that
+        # fails, or runs beside another, never takes back what a posted summary left out. An entry stays even when
+        # its post then fails: the findings stay out of line comments and annotations at this head, the safe side.
+        # A replay of known omissions writes only to a record that does not already leave them out.
+        if project is not None and state is not None:
+            try:
+                for path in (summary_paths()[0], left_out_record(project, int(number), head, state, capped)):
+                    if screened or path is not None and set(map(finding_id, left_out)) - set(recorded_ids(path) or ()):
+                        add_left_out(path, left_out)
+            except OSError as error:
+                for issue in left_out:
+                    issue.pop("refused", None)
+                raise ReviewError("The findings left out of the summary could not be recorded "
+                                  f"({type(error).__name__})") from error
         try:
             recorded = post_comment(project, int(number), head, text, state, **options)
         except BaseException:
@@ -1449,7 +1459,10 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         # Redaction mirrors only part of the helper's rules. When it refuses the summary for its content anyway,
         # the findings within the cap it refuses are left out and counted, and the rest is posted.
         lines = attempted.get("text", "").split("\n")
-        rows = [(issue, lines[index]) for issue, index in layout.get("rows", ())]
+        # Each row is asked about with its verification line, which the retry leaves out with it.
+        details = {id(issue): lines[index] for issue, index in layout.get("details", ())}
+        rows = [(issue, "\n".join([lines[index], *([details[id(issue)]] if id(issue) in details else [])]))
+                for issue, index in layout.get("rows", ())]
         left_out = refused_within_cap(err, project, int(number), head, rows)
         if known:  # Those recorded stay out: the summary posted earlier left them out.
             if all(any(issue is out for out in known) for issue in left_out):
@@ -1712,8 +1725,9 @@ def entry_ids(path):
 
 
 def recorded_ids(path):
-    """Every finding identity the record at `path` holds, from all its entries, or None. The single file an
-    earlier build of this record kept, at the same name without the directory suffix, counts as one entry."""
+    """Every finding identity the record at `path` holds, from all its entries, or None. Every entry counts once
+    written, even when the post it was written for then failed. The single file an earlier build of this record
+    kept, at the same name without the directory suffix, counts as one entry."""
     if path is None:
         return None
     try:
@@ -1725,22 +1739,35 @@ def recorded_ids(path):
     return sorted(ids) or None
 
 
-def add_left_out(path, left_out):
-    """Add an entry for the findings in `left_out` to the record at `path`."""
-    ids = sorted({finding_id(issue) for issue in left_out})
-    name = hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:32] + ".json"
+def sync_directory(path):
+    """Make the entries of the directory `path` survive a crash."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        path.mkdir(mode=0o700, exist_ok=True)
-        private_file(path / name, json.dumps(ids))
-    except OSError as error:
-        print(f"cursor-review: could not record the findings left out ({type(error).__name__})", file=sys.stderr)
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def add_left_out(path, left_out):
+    """Add a durable entry for the findings in `left_out` to the record at `path`, named by them and never read
+    first. An entry already there is not written again. Raises OSError."""
+    ids = sorted({finding_id(issue) for issue in left_out})
+    entry = path / (hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:32] + ".json")
+    path.mkdir(mode=0o700, exist_ok=True)
+    # The record itself survives a crash too, even when an earlier attempt or another writer made it and could
+    # not sync it, or has not yet.
+    sync_directory(path.parent)
+    if list(entry_ids(entry)) == ids:  # Written whole before; its name may not be synced yet.
+        sync_directory(path)
+    else:  # Missing, or left unreadable by an earlier build's write that was never synced.
+        durable_private_file(entry, json.dumps(ids))
 
 
 def recorded_left_out(path, capped):
-    """The findings of `capped` the record at `path` names, when each it names is here."""
+    """The findings of `capped` the record at `path` names. A summary's own record can also name a finding that
+    rendered the same row in an earlier run; it stands for nothing here."""
     ids = set(recorded_ids(path) or ())
-    found = [issue for issue in capped if finding_id(issue) in ids]
-    return found if ids and {finding_id(issue) for issue in found} == ids else None
+    return [issue for issue in capped if finding_id(issue) in ids] or None
 
 
 def mark_left_out(address, head, report, *, project=None, state=None):
