@@ -677,6 +677,26 @@ class SettingsTests(unittest.TestCase):
             settings.save(self.state, {"project": url, "name": "walkthrough", "value": "on"})
         self.assertEqual(field()["value"], "auto")
 
+    def test_security_reviews_are_turned_on_per_repository(self):
+        self.seed()
+        url = self.document()["projects"][0]["url"]
+
+        def field():
+            return next(item for item in settings.view(self.state)["projects"][0]["settings"]
+                        if item["name"] == "security_review")
+
+        self.assertEqual((field()["value"], field()["label"]), ("0", "Security reviews"))
+        self.assertEqual(field()["choices"], settings.SECURITY_REVIEWS)
+        self.assertNotIn("security_review", self.document()["projects"][0])
+        settings.save(self.state, {"project": url, "name": "security_review", "value": "1"})
+        self.assertIs(self.document()["projects"][0]["security_review"], True)  # What the project entry takes.
+        self.assertEqual(field()["value"], "1")
+        with self.assertRaisesRegex(ValueError, "Select one of the displayed options"):
+            settings.save(self.state, {"project": url, "name": "security_review", "value": "true"})
+        settings.save(self.state, {"project": url, "name": "security_review", "value": "0"})
+        self.assertNotIn("security_review", self.document()["projects"][0])  # Off leaves no key behind.
+        self.assertEqual(field()["value"], "0")
+
     def test_interval_and_token_settings_are_refused_beyond_their_bound(self):
         self.seed()
         document = (setup.active_bundle(self.state) / "settings.json").read_bytes()
