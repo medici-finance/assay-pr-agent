@@ -150,6 +150,31 @@ class PollTests(unittest.TestCase):
             trusted.note_configuration(self.state)
         self.assertIn("was configured at an earlier start and is not now", logs.output[0])
 
+    def test_a_list_seen_by_an_eligibility_check_mid_cycle_is_remembered(self):
+        # The list can appear after a cycle has begun: the first trust query that sees it records it, so
+        # a stop before the next cycle and a restart without the list is still said.
+        from types import SimpleNamespace
+        from cursor_pr import trusted
+        trusted_env.isolate(self, self.state)
+        Jobs(self.state)
+        trusted.note_configuration(self.state)  # started without a list
+        project = SimpleNamespace(url="https://github.com/acme/api", slug="acme/api",
+                                  auto_review=SimpleNamespace(contributors=None))
+        self.assertEqual(trusted.automatic_contributors(project), frozenset())
+        self.assertFalse((self.state / trusted.MARKER).exists())
+        with patch.dict(os.environ, {trusted.NAME: "a:1@github.com"}):
+            self.assertEqual(trusted.automatic_contributors(project), {1})  # no cycle start in between
+        self.assertTrue((self.state / trusted.MARKER).exists())
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            trusted.note_configuration(self.state)
+        self.assertIn("was configured at an earlier start and is not now", logs.output[0])
+        # A list that is set but unusable counts as configured too, as at startup.
+        trusted.note_configuration(self.state)
+        self.assertFalse((self.state / trusted.MARKER).exists())
+        with patch.dict(os.environ, {trusted.NAME: "broken"}):
+            trusted.automatic_contributors(project)
+        self.assertTrue((self.state / trusted.MARKER).exists())
+
     def test_worker_passes_configured_ci_producer_to_review(self):
         from dataclasses import replace
         for project, producer in ((self.gh, "go.yml"), (self.gl, "go-lint")):

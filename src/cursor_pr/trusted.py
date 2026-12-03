@@ -31,6 +31,9 @@ from urllib.parse import urlsplit
 
 NAME = "REVIEW_TRUSTED_SUBMITTERS"
 FILE = "REVIEW_TRUSTED_FILE"
+# The accounts agent loops run under (AGENTS.md): their /admit never admits, and what they write is data.
+# Read from the environment or the list's own file, the same fail-closed way as the list.
+LOOPS = "REVIEW_LOOP_ACCOUNTS"
 # The .env of a source checkout: src/cursor_pr/trusted.py -> the repository root. An installed
 # package has no such file beside it, and the current directory, which may be a reviewed checkout,
 # is never read.
@@ -81,33 +84,35 @@ def project_installation(project):
     return installation(project.url.removesuffix("/" + project.slug))
 
 
-def parse(value):
-    """The entries of a REVIEW_TRUSTED_SUBMITTERS value, or TrustError for the first malformed one."""
+def parse(value, name=NAME):
+    """The entries of a REVIEW_TRUSTED_SUBMITTERS (or REVIEW_LOOP_ACCOUNTS) value, or TrustError for the
+    first malformed one."""
     entries = []
     for position, item in enumerate(value.split(","), 1):
         item = item.strip()
         if "@" not in item and item.count(":") == 2:
-            raise TrustError(f"{NAME} entry {position} is in the older host:login:id form: "
+            raise TrustError(f"{name} entry {position} is in the older host:login:id form: "
                              "write login:numeric-id@installation, such as login:123@github.com")
         match = ENTRY.fullmatch(item)
         if not match or not int(match[2]) < 2**63:
-            raise TrustError(f"{NAME} entry {position} is not login:numeric-id@installation "
+            raise TrustError(f"{name} entry {position} is not login:numeric-id@installation "
                              "with a lowercase host and no default port")
         if match[3].split("/", 1)[0].endswith(":443") or match[3] != installation("https://" + match[3]):
-            raise TrustError(f"{NAME} entry {position} names its installation in a form other than "
+            raise TrustError(f"{name} entry {position} names its installation in a form other than "
                              "host[:port][/path], with no default port and no trailing slash")
         if re.split(r"[:/]", match[3], maxsplit=1)[0] in ("github", "gitlab"):
-            raise TrustError(f"{NAME} entry {position} names a forge, not its installation: "
+            raise TrustError(f"{name} entry {position} names a forge, not its installation: "
                              "write its host, such as login:123@github.com")
         entries.append(Submitter(match[3], match[1], int(match[2])))
     ids = [(entry.installation, entry.id) for entry in entries]
     if len(set(ids)) != len(ids):
-        raise TrustError(f"{NAME} lists one account more than once")
+        raise TrustError(f"{name} lists one account more than once")
     return frozenset(entries)
 
 
-def dotenv_value(text):
-    """The REVIEW_TRUSTED_SUBMITTERS value assigned in .env text, or None when it assigns none.
+def dotenv_value(text, name=NAME):
+    """The value of `name` (the list's variable by default) assigned in .env text, or None when it
+    assigns none.
 
     Other lines are left alone: the file may hold other settings. Only this variable's own line is
     read strictly."""
@@ -116,21 +121,21 @@ def dotenv_value(text):
     for line in text.removeprefix("\ufeff").split("\n"):
         line = line.strip()
         match = ASSIGNMENT.fullmatch(line)
-        if not match or match[1] != NAME:
+        if not match or match[1] != name:
             # A line that mentions the variable but does not assign it plainly is a mistake in the list.
-            name = re.match(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)", line)
-            if name and name[1] == NAME:
-                raise TrustError(f"{NAME} in the trusted file is not a NAME=value line")
+            word = re.match(r"(?:export\s+)?([A-Za-z_][A-Za-z0-9_]*)", line)
+            if word and word[1] == name:
+                raise TrustError(f"{name} in the trusted file is not a NAME=value line")
             continue
         if found is not None:
-            raise TrustError(f"{NAME} is assigned more than once in the trusted file")
+            raise TrustError(f"{name} is assigned more than once in the trusted file")
         value = match[2].strip()
         if value[:1] in ("'", '"'):
             if len(value) < 2 or value[-1] != value[0] or value[0] in value[1:-1]:
-                raise TrustError(f"{NAME} in the trusted file has unbalanced quotes")
+                raise TrustError(f"{name} in the trusted file has unbalanced quotes")
             value = value[1:-1]
         elif "#" in value or any(c in value for c in "'\"\\$`"):
-            raise TrustError(f"{NAME} in the trusted file holds characters a list never has")
+            raise TrustError(f"{name} in the trusted file holds characters a list never has")
         found = value
     return found
 
@@ -162,6 +167,25 @@ def source(environ=None):
     if NAME in environ:
         return environ[NAME]
     named = environ.get(FILE)
+    text = _file_text(environ)
+    if text is None:
+        return None
+    value = dotenv_value(text)
+    if value is None and named is not None:
+        # A file named for the list that holds none is a mistake, not an absent list.
+        raise TrustError(f"the file {FILE} names does not set {NAME}")
+    return value
+
+
+# The key under which settings() keeps one read of the list's file for both settings.
+_TEXT = object()
+
+
+def _file_text(environ):
+    """The text of the list's file (FILE, or the checkout's .env), or None when the default file is absent."""
+    if type(environ) is dict and _TEXT in environ:  # os.environ takes string keys only
+        return environ[_TEXT]
+    named = environ.get(FILE)
     if named is not None and not Path(named).is_absolute():
         raise TrustError(f"{FILE} must be an absolute path")
     path = Path(named) if named is not None else DEFAULT_FILE
@@ -177,14 +201,42 @@ def source(environ=None):
     if len(data) > MAX_FILE_BYTES:
         raise TrustError("the trusted file is larger than 1 MiB")
     try:
-        text = data.decode("utf-8")
+        return data.decode("utf-8")
     except UnicodeDecodeError:
         raise TrustError("the trusted file is not UTF-8") from None
-    value = dotenv_value(text)
-    if value is None and named is not None:
-        # A file named for the list that holds none is a mistake, not an absent list.
-        raise TrustError(f"the file {FILE} names does not set {NAME}")
-    return value
+
+
+def loop_accounts(environ=None):
+    """The accounts agent loops run under, from where the list comes from: the environment when the list
+    is there, else the list's file. An empty set when none are named; TrustError when the setting cannot
+    be used, or when the environment sets it beside a list read from a file (one would shadow the other's
+    edits, as for the list itself). Read for ci/trusted.py."""
+    environ = os.environ if environ is None else environ
+    if NAME in environ:
+        value = environ.get(LOOPS)
+    elif LOOPS in environ:
+        raise TrustError(f"{LOOPS} is set in the environment but the list is read from a file; set it there")
+    else:
+        text = _file_text(environ)
+        value = None if text is None else dotenv_value(text, LOOPS)
+    if value is None:
+        return frozenset()
+    if not value.strip():
+        raise TrustError(f"{LOOPS} is empty")
+    return parse(value, LOOPS)
+
+
+def settings(environ=None):
+    """The trusted submitters (as load()) and the loop accounts (as loop_accounts()) from one read of
+    the list's file, so an operator replacing the file between two reads cannot mix an old list with new
+    loop accounts. TrustError as either function raises it."""
+    environ = os.environ if environ is None else environ
+    one = dict(environ)
+    if NAME not in environ:  # both come from the file: read it once
+        one[_TEXT] = _file_text(environ)
+    entries = load(one)
+    # Without a list nothing is decided: say that, not what the loop accounts setting lacks.
+    return entries, frozenset() if entries is None else loop_accounts(one)
 
 
 def load(environ=None):
@@ -203,6 +255,7 @@ def submitters(environ=None):
     try:
         entries = load(environ)
     except TrustError as err:
+        _observed()  # a list that is set but unusable is configured too
         message = f"{err}; nobody is trusted for automatic reviews until it is fixed"
         if _reported["last"] != message:
             _reported["last"] = message
@@ -211,6 +264,8 @@ def submitters(environ=None):
     if _reported["last"] is not None:
         _reported["last"] = None
         log.warning("%s can be used again" if entries is not None else "%s is no longer configured", NAME)
+    if entries is not None:
+        _observed()
     return entries
 
 
@@ -284,6 +339,18 @@ def warn_paused(projects, environ=None, *, now=None):
 
 # Where the poller notes that it ran with a trusted list, to say so when one is gone at a later start.
 MARKER = "trusted-list-configured"
+# The marker to write when a trust query first sees a list, set at a poller start that had none.
+_armed = {"marker": None}
+
+
+def _observed():
+    """A trust query saw a configured list: record it once, for the next start. Never raises."""
+    marker, _armed["marker"] = _armed["marker"], None
+    if marker is not None:
+        try:
+            marker.touch()
+        except OSError:
+            pass  # said at startup if the state directory cannot be written
 
 
 def note_configuration(state, environ=None):
@@ -291,6 +358,9 @@ def note_configuration(state, environ=None):
     now. Dropping the Compose or Kubernetes opt-in removes the filter, so it should not pass unnoticed."""
     marker = Path(state) / MARKER
     configured = pinned(environ)[_PINNED] != (None, None)
+    # Until a list is seen, the first trust query that sees one records it (an eligibility check can
+    # apply a list that appeared after a cycle began).
+    _armed["marker"] = None if configured else marker
     try:
         if configured:
             marker.touch()
