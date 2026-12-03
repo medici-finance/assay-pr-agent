@@ -1471,6 +1471,54 @@ func TestAReclaimTakesTheListedLeastRecentlyUsedThoughUsedSince(t *testing.T) {
 	}
 }
 
+// Every candidate is used after the listing, the least recently used as listed first and the
+// most recently last. Each is compared under its lock with the next one's use, as listed or as
+// read again for one that went back, and so each goes back once. The one taken in the end is the
+// one used least recently, now as listed: not the one whose turn came with only deferred
+// candidates after it, which a comparison skipped altogether would have taken.
+func TestAReclaimTakesTheOldestAsListedWhenAllWereUsedSince(t *testing.T) {
+	bare, mainSHA, prSHA := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a}
+	var dirs []string
+	for i, name := range []string{"b", "c", "d"} {
+		r := Repo{Name: name, Remote: "file://" + bare}
+		f.repos[r.Name] = r
+		f.locks[r.Name] = make(chan struct{}, 1)
+		if err := f.Ensure(context.Background(), r, mainSHA); err != nil {
+			t.Fatal(err)
+		}
+		dir := ClonePath(f.root, r, false)
+		at := time.Now().Add(-time.Duration(4-i) * time.Hour)
+		if err := os.Chtimes(dir, at, at); err != nil {
+			t.Fatal(err)
+		}
+		dirs = append(dirs, dir)
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(dirs...)
+	used := false
+	f.beforeTake = func() {
+		if !used { // all three are used after the listing, the least recently used as listed first
+			used = true
+			for i, dir := range dirs {
+				at := time.Now().Add(-time.Duration(3-i) * time.Minute)
+				if err := os.Chtimes(dir, at, at); err != nil {
+					t.Error(err)
+				}
+			}
+		}
+	}
+	f.Ensure(context.Background(), a, prSHA)
+	if _, err := os.Stat(dirs[0]); !errors.Is(err, fs.ErrNotExist) {
+		t.Fatalf("the clone listed least recently used was kept: %v", err)
+	}
+	if _, err := os.Stat(dirs[2]); err != nil {
+		t.Fatalf("the clone listed most recently used, used moments ago, was taken: %v", err)
+	}
+}
+
 // A reclaim that took every clone it could, with its request gone only during the last one, was
 // not enough: it answers inside, not that it stopped for the request.
 func TestAReclaimThatRanOutIsNotCanceled(t *testing.T) {

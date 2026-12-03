@@ -731,6 +731,21 @@ func TestAFailedHeadsNoteHoldsItsPlace(t *testing.T) {
 	}
 }
 
+// Under the bound too, a head's newer note goes in its older one's place: one head holds one
+// note, however many warm requests name it before the worker's pass.
+func TestANoteReplacesItsHeadsOlderOneUnderTheBound(t *testing.T) {
+	store := testStore(t)
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateQueued, Updated: time.Now()})
+	for seq := int64(1); seq <= 4; seq++ {
+		if err := store.NoteTip(repoName, sha1, seq, 10); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n := noted(t, store); len(n) != 1 || n[0].Tip != 4 {
+		t.Fatalf("notes: %+v", n)
+	}
+}
+
 // Warm requests are served at the same time: two that arrive with one place left do not each
 // take it. The count of the pending notes and the write are one step under a lock, as the
 // queue's count and its write are.

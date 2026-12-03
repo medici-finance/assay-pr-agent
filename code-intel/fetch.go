@@ -575,9 +575,11 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// Least recently used first, by each candidate's use as listed, once per pass. The one
 	// chosen is read once more under its repository's lock (which a request holds to mark a clone
 	// used): one used meanwhile, now more recently than the next candidate as listed, goes back
-	// among the rest; on its next turn it is taken without that check, so this ends. A busy
-	// candidate (its repository's fetch runs, or a snapshot is read from it) is passed over: each
-	// candidate is visited at most twice, however many there are.
+	// among the rest with the use read again, which the candidates compared with it then are
+	// measured against; on its next turn it is taken without that check, so this ends. A busy
+	// candidate (its repository's fetch runs, or a snapshot is read from it) is passed over. Each
+	// candidate is visited at most twice, however many there are, and each is read under its lock
+	// before it is taken: none is taken over one known to be older.
 	remaining := inUse
 	deferred := map[string]bool{}
 	for len(remaining) > 0 && !stopped && !*took { // one per request: then none would be taken
@@ -597,16 +599,17 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		if c.repo == owner[keep] {
 			dropped, unsure = f.dropUnread(c.dir, true) // the requester's lock, held already
 		} else {
-			// The next candidate's use as listed: none for the last or for a second turn. A deferred
-			// candidate goes to the end of the list, so once the first left is one, all are: each
-			// is then taken without the check.
+			// The next candidate's use: as listed, or as read again for one that went back. None
+			// for the last or for a second turn.
 			var next time.Time
-			if len(remaining) > 0 && !deferred[c.dir] && !deferred[remaining[0].dir] {
+			if len(remaining) > 0 && !deferred[c.dir] {
 				next = remaining[0].used
 			}
-			dropped, unsure, newer = f.dropIdle(c.repo, c.dir, next)
+			var used time.Time
+			dropped, unsure, newer, used = f.dropIdle(c.repo, c.dir, next)
 			if newer {
 				deferred[c.dir] = true
+				c.used = used
 				remaining = append(remaining, c)
 			}
 		}
@@ -719,33 +722,35 @@ func (f *Fetcher) fetchesRunning() int {
 // free) and no snapshot is read from the clone; it never waits for either.
 //
 // Its use is read again under the lock, which a request holds to mark a clone used: one used
-// since reclaim listed the candidates, now more recently than next (the next candidate as
-// listed, if any), is kept.
-func (f *Fetcher) dropIdle(repo, dir string, next time.Time) (dropped, unsure, newer bool) {
+// since reclaim listed the candidates, now more recently than next (the next candidate's use as
+// listed, or as read again), is not taken here; reclaim tries it once more after the rest, where
+// it is taken if none of them could be. The use read is returned, for the candidates compared
+// with one that went back; zero when it could not be read.
+func (f *Fetcher) dropIdle(repo, dir string, next time.Time) (dropped, unsure, newer bool, used time.Time) {
 	lock, ok := f.locks[repo]
 	if !ok {
-		return false, false, false
+		return false, false, false, time.Time{}
 	}
 	select {
 	case lock <- struct{}{}:
 	default:
-		return false, false, false
+		return false, false, false, time.Time{}
 	}
 	info, err := lstat(dir)
 	if err != nil {
 		<-lock
-		return false, false, false
+		return false, false, false, time.Time{}
 	}
 	if !next.IsZero() && info.ModTime().After(next) {
 		<-lock
-		return false, false, true
+		return false, false, true, info.ModTime()
 	}
 	gone, dropped, unsure := f.detachUnread(dir, true, true)
 	<-lock // the clone is renamed away: its repository need not wait for the removal
 	if dropped {
 		f.removeDetached(gone)
 	}
-	return dropped, unsure, false
+	return dropped, unsure, false, time.Time{}
 }
 
 // initClone creates an empty bare repository at dir if none is there, atomically: a clone half
