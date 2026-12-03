@@ -1413,8 +1413,8 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             summary, body = summary_paths()[1][0], body_digest(text)
             try:
                 for path in record_paths():
-                    if path is not None and (screened or set(map(finding_id, left_out)) - set(
-                            lasting_ids(path, summary, body))):
+                    if screened or path is not None and set(map(finding_id, left_out)) - set(
+                            lasting_ids(path, summary, body)):
                         written.append((path, add_left_out(path, left_out, summary, body)))
             except OSError as error:
                 for issue in left_out:
@@ -1800,7 +1800,8 @@ def recorded_ids(path, only=None):
         if not isinstance(entry, dict) or not isinstance(entry.get("ids"), list):
             continue
         key = (entry.get("summary"), entry.get("body"))
-        if only is not None and key[0] is not None and key != tuple(only):
+        if only is not None and key[0] is not None and (
+                key != tuple(only) or name is None or (path / (name.removesuffix(".json") + ".failed")).is_file()):
             continue
         if name in superseded and key not in confirmed:
             continue
@@ -1810,9 +1811,10 @@ def recorded_ids(path, only=None):
 
 def lasting_ids(path, summary, body):
     """The finding identities in the record at `path` that no confirmation can take back from the body `body` of
-    the summary `summary`: those of its own entries and of an earlier build's. A confirmation supersedes only
-    failed entries of another body of its own summary, so an entry of another body (pending or failed) or of
-    another summary can still stop counting; such entries never complete a replay of known omissions."""
+    the summary `summary`: those of its own entries not marked failed, and of an earlier build's. A confirmation
+    supersedes failed entries of another body of its summary, so a failed entry, even of this body (another
+    run's confirmation can name it), an entry of another body (pending or failed) or of another summary can
+    still stop counting; such entries never complete a replay of known omissions."""
     return recorded_ids(path, only=(summary, body)) or []
 
 

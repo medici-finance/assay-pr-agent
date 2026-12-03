@@ -734,6 +734,14 @@ class FallbackTests(unittest.TestCase):
             self.assertEqual(cli.lasting_ids(path, "mine", "this"),
                              sorted([cli.finding_id(capped[0]), cli.finding_id(capped[3])]))
 
+    def test_a_failed_entry_of_the_same_body_never_completes_a_known_replay(self):
+        # Another run's confirmation can still supersede it, and the replay's own confirmation may be lost.
+        capped = report(finding(1))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "record.left-out.d"
+            cli.mark_failed(path, cli.add_left_out(path, [capped[0]], "mine", "this"))
+            self.assertEqual(cli.lasting_ids(path, "mine", "this"), [])
+
     def test_a_record_that_cannot_be_synced_takes_no_entry(self):
         # The sync fails: the publication fails with nothing posted, and no pending entry is left behind for it.
         capped = report(finding(1))["findings"]
