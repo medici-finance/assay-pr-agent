@@ -217,7 +217,12 @@ class Git:
                             break
                         continue
                     read += len(chunk)
-                    cut = output.rfind(b"\0", len(output) - len(chunk))  # Only the new bytes: linear.
+                    over = read - RAW_LOG_FACTOR * MAX_LOG_BYTES
+                    if over > 0:
+                        # Clipped to the raw budget before any record in it is parsed: which records count never
+                        # depends on how Git's output was split into reads.
+                        del output[len(output) - over:]
+                    cut = output.rfind(b"\0", max(0, len(output) - len(chunk)))  # Only the new bytes: linear.
                     if cut != -1:
                         with memoryview(output) as view:
                             done = bytes(view[:cut])  # One copy; the view is released before the buffer shrinks.
@@ -233,7 +238,7 @@ class Git:
                         del entries
                         if capped:
                             break
-                    if read > RAW_LOG_FACTOR * MAX_LOG_BYTES or len(output) > MAX_RECORD_BYTES:
+                    if over > 0 or len(output) > MAX_RECORD_BYTES:
                         capped = True
                         break
                 if not capped:
@@ -277,15 +282,18 @@ class Git:
             if not (root / ".git").exists() and not (all((root / name).is_dir() for name in ("objects", "refs"))
                                                     and (root / "HEAD").is_file()):
                 raise TriageError("the checkout holds no repository of its own")
-            bare = self.run("rev-parse", "--is-bare-repository")[1].strip() == b"true"
-            # Only Git's terminating newline is removed: a directory name may end in a space.
-            top = self.run("rev-parse", "--absolute-git-dir" if bare else "--show-toplevel")[1]
-            top = os.fsdecode(top[:-1] if top.endswith(b"\n") else top)
-            try:
-                same = bool(top) and os.path.samefile(top, self.root)
-            except OSError:
-                same = False
-            if not same:
+            def is_root(answer):
+                # Only Git's terminating newline is removed: a directory name may end in a space.
+                path = os.fsdecode(answer[:-1] if answer.endswith(b"\n") else answer)
+                try:
+                    return bool(path) and os.path.samefile(path, self.root)
+                except OSError:
+                    return False
+
+            # The checkout is the repository itself (a bare one, or a work tree's .git directory), or its work tree.
+            if not is_root(self.run("rev-parse", "--absolute-git-dir")[1]) and not (
+                    self.run("rev-parse", "--is-inside-work-tree", ok=(0, 128))[1].strip() == b"true"
+                    and is_root(self.run("rev-parse", "--show-toplevel")[1])):
                 raise TriageError("the checkout holds no repository of its own")
         self.head = self.run("rev-parse", "--verify", "HEAD^{commit}")[1].decode().strip()
         # A managed checkout is detached at the default branch: origin/HEAD then names it, when Git has recorded it.
@@ -324,11 +332,13 @@ class Git:
             if len(parts) != 2:
                 return True
             first, body = split_message(parts[1])
+            # Git's %b keeps the newlines that end a message: base counted them, so they count here too.
+            ending = trailing_newlines(entry) if body else 0
             # Each line's trailing whitespace removed, as Git's %s does, before the limit and the cap are counted, so
             # padding never spends either. A regex pass per piece of the paragraph, no Python step per line.
             first, length = without_trailing_space(first, COMMIT_SUBJECT)
             # Counted as base's %H, %s and %b were: a record past the limit is not kept, as the one it cut through.
-            kept += len(parts[0]) + length + len(body) + 3
+            kept += len(parts[0]) + length + len(body) + 3 + ending
             if kept > MAX_LOG_BYTES:
                 return False
             if len(first) > COMMIT_SUBJECT:  # A whole first paragraph is the subject.
@@ -342,7 +352,7 @@ class Git:
             return True
 
         _, self.log_capped = self.stream("log", f"--max-count={COMMIT_SCAN + 1}", "-z", "--format=%H%x1f%B",
-                                         self.head, record=parse)
+                                         self.head, "--", record=parse)  # "--": no path is taken for HEAD
         self.scan_capped = len(self.commits) > COMMIT_SCAN
         del self.commits[COMMIT_SCAN:]
         # Every path the scanned commits touched, added or deleted, so a path's history needs no further walk.
@@ -351,7 +361,7 @@ class Git:
         try:
             listed, self.history_capped = self.stream("log", f"--max-count={COMMIT_SCAN}", "-z", "--no-renames",
                                                       "--diff-merges=dense-combined", "--name-only", "--format=",
-                                                      self.head)
+                                                      self.head, "--")
         except DeadlineError:
             raise
         except TriageError:
@@ -416,6 +426,8 @@ class Git:
         self.merges, self.squashed = merged, squashed
         # Each change's one commit, which a revert of the change marks: filled in by tie_squashes.
         self.own = dict(merged)
+        # Changes merged into another branch that a default-branch subject ending in their number does not deliver.
+        self.untied = set()
 
     def tie_squashes(self, changes):
         """Tie each change to exactly one commit: its merge commit, else the oldest commit whose subject repeats its
@@ -424,7 +436,9 @@ class Git:
 
         That commit stands for delivery (merges) only when the change shows it may: a merge commit, a squash that
         repeats the title, or a change merged into the default branch. A change merged into another branch whose number
-        a default-branch subject only cites, and an unlisted change, are not delivered by it."""
+        a default-branch subject only cites, and an unlisted change, are not delivered by it. Local Git cannot tell
+        the squash of a listed change merged elsewhere, picked or merged in, from a commit that only cites it: that
+        change is recorded in untied, so its report says why no merge commit is shown."""
         for number, found in self.squashed.items():
             if number in self.merges:
                 continue
@@ -435,8 +449,11 @@ class Git:
             self.own[number] = tied or self.commits[found[-1]][0]
             if row is None or state_of(row) != "merged":
                 continue
-            if tied is None and self.branch is not None and str(row.get("base") or "") == self.branch:
+            base = str(row.get("base") or "")
+            if tied is None and self.branch is not None and base == self.branch:
                 tied = self.own[number]
+            if tied is None and base and self.branch is not None:
+                self.untied.add(number)
             if tied is not None:
                 self.merges[number] = tied
 
@@ -491,7 +508,7 @@ class Git:
                 return ("unknown",)
             if self.run("merge-base", "--is-ancestor", sha, self.head, ok=(0, 1))[0]:
                 return (sha, False, None)
-            return (sha, True, int(self.run("rev-list", "--count", f"{sha}..{self.head}")[1]))
+            return (sha, True, int(self.run("rev-list", "--count", f"{sha}..{self.head}", "--")[1]))
         return self.check(("commit", prefix), lookup)
 
     def exists(self, paths):
@@ -525,6 +542,14 @@ def joined(first):
 WHITESPACE = re.compile(rb"[ \t\n\r]*")
 # A match starts only where a run of whitespace starts, so a long run inside a line is scanned once: linear.
 TRAILING_SPACE = re.compile(rb"(?<![ \t\r])[ \t\r]+\n")
+
+
+def trailing_newlines(data):
+    """How many newlines end data, read from its end: its last few KiB unless they are all newlines."""
+    tail = data[-4096:]
+    count = len(tail) - len(tail.rstrip(b"\n"))
+    return count if count < len(tail) else len(data) - len(data.rstrip(b"\n"))
+
 STRIP_PIECE = 256 << 10
 
 
@@ -1175,6 +1200,13 @@ def facts(ctx, target, with_identifiers=True):
     similar = candidates(ctx, target, notes)
     cited = cited_commits(ctx, body, notes)
     paths, identifiers = check_names(ctx, body, notes, with_identifiers)
+    explained = set()
+    for row in [*linked, *(row for row in shown if row.get("kind") == "change")]:
+        if row["number"] in ctx.git.untied and row["number"] not in explained:
+            explained.add(row["number"])
+            notes.append(f"change {ctx.change_ref(row['number'])} merged into another branch has a default-branch "
+                         "commit ending in its number, which is not taken for its squash: local Git cannot tell a "
+                         "picked squash from a commit that only cites the change, so no merge commit is shown for it")
     delivered = []
     for row in linked if not ctx.git.revert_capped else []:
         if row["relation"] == "closes" and not row["reverted"] and (
