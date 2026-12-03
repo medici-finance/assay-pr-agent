@@ -13,6 +13,10 @@ from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VIS
                      MAX_FINDINGS_LIMIT, REQUESTER_POLICIES, gitlab_base, parse_projects)
 from .credentials import APP_ID, INSTALL_ID, KEY, TOKEN, private_file, read_secret, validate_operator, validate_pem, validate_token
 from .login import login_directory, login_env
+# The team row takes the account's teams as a list; the ID is entered only where the list cannot be read.
+TEAM_HELP = "Numeric ID of the team that pays for reviews. The list of teams could not be read from Cursor, so enter the ID." \
+            " Leave blank for personal scope or a single team."
+TEAM_LIST_HELP = "The team that pays for reviews, from the selectable teams of this setup's Cursor account."
 
 FIELDS = (
     {"name": "REVIEW_F1_ENABLED", "section": "Timing and limits", "label": "Enable /review-f1",
@@ -68,7 +72,7 @@ FIELDS = (
     {"name": "REVIEW_MODEL", "section": "Review provider", "label": "Model", "kind": "text", "default": "auto",
      "help": "A model the selected provider offers. auto uses its default model."},
     {"name": "REVIEW_CURSOR_TEAM_ID", "section": "Review provider", "label": "Cursor billing team", "kind": "text",
-     "when": "cursor", "help": "Numeric ID of the team that pays for reviews. Leave blank for personal scope or a single team."},
+     "when": "cursor", "help": TEAM_HELP},
     {"name": "REVIEW_AUTH_MODE", "section": "Review provider", "label": "Sign-in method", "wizard": True,
      "help": "Switching between CLI sign-in and an API key needs a sign-in or a key, so change it in the setup wizard."},
     {"name": "REVIEW_OPERATOR", "section": "Operator", "label": "Responsible human", "kind": "text",
@@ -183,15 +187,43 @@ def check_cursor_team(account, value):
         return providers.eligible_team(key, value, Path(temp))
 
 
+def listing_account(config, state, old):
+    """The account whose teams are listed: the key in use, or the sign-in home. The home is never switched."""
+    saved = config["settings"]
+    backend, mode = setup.effective_backend(saved)
+    profile = os.getenv("REVIEW_LOGIN_PROFILE", saved.get("REVIEW_LOGIN_PROFILE", "") if backend == saved.get("REVIEW_PROVIDER", "cursor") else "")
+    return ((stored(config, old, setup.CURSOR), None) if mode == "api-key"
+            else (None, cursor_login_home(state, profile)))
+
+
+# How long the settings page waits for Cursor's team list before it asks for the team's ID instead.
+TEAM_LIST_SECONDS = 10
+
+
+def offered_teams(config, state, old, current):
+    """The billing teams the settings page offers, or None when the list cannot be read."""
+    try:
+        key, home = listing_account(config, state, old)
+        if home is not None:
+            teams = providers.memberships(key, home, timeout=TEAM_LIST_SECONDS)
+        else:
+            with tempfile.TemporaryDirectory(prefix="review-team-list-") as temp:
+                teams = providers.memberships(key, Path(temp), timeout=TEAM_LIST_SECONDS)
+    except (ValueError, OSError):
+        return None
+    # A blank team is saved only where it needs no choice: personal scope, or the only team.
+    choices = [("", "Automatic: personal scope, or the only team")] if len(teams) <= 1 else []
+    choices += [(team_id, f"{team['name']} ({team_id})") for team_id, team in teams.items()]
+    if current and all(current != value for value, _ in choices):
+        choices.append((current, f"{current} (saved, and not in this account's list)"))
+    return choices
+
+
 def cursor_team(value, config, state, old):
     saved = config["settings"]
     saved_backend = saved.get("REVIEW_PROVIDER", "cursor")
     saved_profile = saved.get("REVIEW_LOGIN_PROFILE", "")
-    backend, mode = setup.effective_backend(saved)
-    profile = os.getenv("REVIEW_LOGIN_PROFILE", saved_profile if backend == saved_backend else "")
-    # Inspect team membership without switching the live sign-in profile.
-    effective = ((stored(config, old, setup.CURSOR), None) if mode == "api-key"
-                 else (None, cursor_login_home(state, profile)))
+    effective = listing_account(config, state, old)
     chosen = check_cursor_team(effective, value)
     if saved_backend != "cursor" or chosen == saved.get("REVIEW_CURSOR_TEAM_ID", ""):
         return chosen
@@ -241,7 +273,8 @@ VALIDATORS = {
     INSTALL_ID: plain(lambda value: setup.number(value).lstrip("0"))}
 
 
-def global_rows(config):
+def global_rows(config, state=None, old=None):
+    """The setting rows. With `state` and `old`, the Cursor team row lists the account's teams."""
     saved = config["settings"]
     backend, mode = setup.effective_backend(saved)
     forges = {row["provider"] for row in setup.effective_projects(config)}
@@ -270,6 +303,9 @@ def global_rows(config):
                        value=os.environ[field["name"]] if env else saved.get(field["name"], field.get("default", "")))
             if "choices" in field:
                 row["choices"] = field["choices"]
+            elif field["name"] == "REVIEW_CURSOR_TEAM_ID" and not env and state is not None:
+                if choices := offered_teams(config, state, old, row["value"]):
+                    row.update(kind="choice", choices=choices, help=TEAM_LIST_HELP)
         rows.append(row)
     return rows
 
@@ -341,7 +377,7 @@ def view(state):
         bundle = setup.active_bundle(state)
         config = json.loads((bundle / "settings.json").read_text())
     sections = []
-    for row in [*global_rows(config), *credential_rows(config)]:
+    for row in [*global_rows(config, state, bundle), *credential_rows(config)]:
         section = row.pop("section")
         if not sections or sections[-1]["title"] != section:
             sections.append({"title": section, "settings": []})

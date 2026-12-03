@@ -408,7 +408,7 @@ class SettingsTests(unittest.TestCase):
         with patch.object(providers, "team_command", return_value={"teams": teams}) as command:
             self.assertEqual(item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")["value"], "")
             settings.save(self.state, {"name": "REVIEW_CURSOR_TEAM_ID", "value": "2"})
-            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"], ["list"]])  # the page's list, then the save's check
             self.assertEqual(command.call_args.args[:2], (["list"], "fixture-cursor"))
             self.assertEqual(self.document()["settings"]["REVIEW_CURSOR_TEAM_ID"], "2")
             with self.assertRaisesRegex(ValueError, "not eligible"):
@@ -426,6 +426,62 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.document()["settings"]["REVIEW_LOGIN_PROFILE"], profile)
         self.assertEqual(self.document()["settings"]["REVIEW_CURSOR_TEAM_ID"], "1")
 
+    def test_settings_page_offers_the_account_s_teams_to_switch_between(self):
+        teams = [{"id": i, "name": n, "isSelectable": True, "isActive": i == 1} for i, n in [(1, "Personal team"), (2, "Engineering")]]
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", return_value={"teams": teams}) as command:
+            row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+            self.assertEqual(command.call_args.kwargs.get("timeout"), settings.TEAM_LIST_SECONDS)
+            self.assertEqual((row["kind"], row["choices"], row["value"]),
+                             ("choice", [("1", "Personal team (1)"), ("2", "Engineering (2)")], ""))
+            settings.save(self.state, {"name": "REVIEW_CURSOR_TEAM_ID", "value": "2"})
+            row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+        # Listed three times (twice for the page, once for the save) and never switched.
+        self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]] * 3)
+        self.assertEqual((row["kind"], row["value"]), ("choice", "2"))
+        self.assertEqual(self.document()["settings"]["REVIEW_CURSOR_TEAM_ID"], "2")
+
+    def test_team_row_asks_for_the_id_when_the_list_cannot_be_read(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", side_effect=ValueError("Cursor could not verify team membership.")):
+            row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+        self.assertEqual((row["kind"], row.get("choices"), row["source"], row["value"]), ("text", None, "default", ""))
+        self.assertIn("could not be read from Cursor, so enter the ID", row["help"])
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(settings.tempfile, "TemporaryDirectory", side_effect=PermissionError("no writable temp")):
+            row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+        self.assertEqual(row["kind"], "text")
+
+    def test_team_row_keeps_a_saved_team_that_is_no_longer_listed_and_offers_automatic_for_one_team(self):
+        one = [{"id": 3, "name": "Only", "isSelectable": True}]
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_CURSOR_TEAM_ID": "9"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", return_value={"teams": one}):
+            row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+        self.assertEqual(row["choices"], [("", "Automatic: personal scope, or the only team"), ("3", "Only (3)"),
+                                          ("9", "9 (saved, and not in this account's list)")])
+        self.assertEqual(row["value"], "9")
+
+    def test_a_team_set_by_the_environment_is_shown_read_only_and_not_listed(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.dict(os.environ, {"REVIEW_CURSOR_TEAM_ID": "2"}), patch.object(providers, "team_command") as command:
+            row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+        command.assert_not_called()
+        self.assertEqual((row["kind"], row.get("choices"), row["locked"], row["value"]), ("text", None, True, "2"))
+
+    def test_team_list_for_a_sign_in_reads_the_sign_in_home_without_switching(self):
+        teams = [{"id": i, "name": n, "isSelectable": True, "isActive": i == 1} for i, n in [(1, "Personal team"), (2, "Engineering")]]
+        profile = "a" * 32
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_AUTH_MODE": "login", "REVIEW_LOGIN_PROFILE": profile})
+        with patch.object(providers, "team_command", return_value={"teams": teams}) as command, \
+                patch.object(settings.tempfile, "TemporaryDirectory", side_effect=PermissionError("no writable temp")):
+            row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+        self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+        self.assertIsNone(command.call_args.args[1])
+        self.assertTrue(command.call_args.args[2].is_relative_to(self.state / "provider-login"))
+        self.assertEqual((row["kind"], [value for value, _ in row["choices"]]), ("choice", ["1", "2"]))
+        self.assertEqual(self.document()["settings"]["REVIEW_LOGIN_PROFILE"], profile)
+
     def test_cursor_team_change_with_an_overriding_key_also_checks_the_saved_key(self):
         team_seven = {"id": 7, "name": "Seven", "isSelectable": True}
         team_eight = {"id": 8, "name": "Eight", "isSelectable": True}
@@ -435,7 +491,7 @@ class SettingsTests(unittest.TestCase):
                   secrets={setup.CURSOR: "working-key"})
         old = setup.active_bundle(self.state)
 
-        def list_teams(args, key, _):
+        def list_teams(args, key, _home, **_options):
             self.assertEqual(args, ["list"])
             return {"teams": [team_seven] if key == "working-key" else [team_seven, team_eight]}
 
