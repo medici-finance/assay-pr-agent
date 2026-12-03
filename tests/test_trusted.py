@@ -28,8 +28,12 @@ def trusted_script_digest(script, meta):
     return script.digest(meta.get("title"), meta.get("body"))
 
 
-PUSH = re.compile(r"\bgit(?:\s+-{1,2}[\w-]+(?:[ =](?!push\b)\S+)?)*\s+push\b([^`]*)")
-REFSPEC = re.compile(r"[\s\"']\+\S|\s:\S")  # a +refspec forces, a :refspec deletes
+# A push and what follows `push` up to the end of its own command: the code span, a newline that does not
+# continue the line, a shell operator or a comment. What comes after belongs to another command. A line
+# continued with a backslash is taken before a lone backslash is taken as any other character.
+PUSH = re.compile(r"\bgit[^`\n]*?\s+push\b((?:\\\n|[^`\n&;|#])*)")
+CONFIG = re.compile(r"(?<!\S)-c(?!\S)")
+REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
 
 
 def history_dropping_pushes(text):
@@ -37,9 +41,12 @@ def history_dropping_pushes(text):
     Git takes a long option by any unambiguous prefix and bundles short flags, so the question is not
     which spelling is dangerous but whether a push carries any option at all: the one allowed form,
     `--force-with-lease=<branch>:<checked head>`, is cut out before this reads. A push is found through
-    git's own options too (`git -C <repo> push`)."""
+    git's own options too (`git -C <repo> push`). A `-c` before the push is refused as well: a configuration
+    given there (`remote.<name>.mirror`) can drop history as much as an option after it can."""
     found = []
     for match in PUSH.finditer(text):
+        if CONFIG.search(match[0][:match.start(1)]):
+            found.append((match[0], "-c"))
         for option in re.findall(r"(?<!\S)(-\S*)", match[1]):
             found.append((match[0], option.strip("\"'")))
         for refspec in REFSPEC.findall(match[1]):
@@ -579,12 +586,35 @@ class RecipeTests(unittest.TestCase):
         for push in ("git push --prune <remote> HEAD:<branch>", "git push --prune-tags <remote>",
                      "git push --forc <remote> HEAD:<branch>", "git push --force-with-l=<branch>:<head> <remote>",
                      "git push --dele <remote> <branch>", "git push --mirr <remote>", "git push -fd <remote> <branch>",
-                     "git -c core.pager=cat push -f <remote> <branch>", "git -C <repo> push --force <remote> <branch>",
+                     "git -C <repo> push --force <remote> <branch>", "git -C<repo> push --force <remote> <branch>",
+                     'git push <remote> --force <branch>',
+                     'git push <remote> ":<branch>"', "git push <remote> ':<branch>'",
                      "git push <remote> +HEAD:<branch>", "git push <remote> :<branch>"):
             with self.subTest(push=push):
                 found = history_dropping_pushes(f"then run `{push}` and stop")
                 self.assertEqual(len(found), 1, found)
-                self.assertEqual(found[0][0], push)
+                self.assertTrue(found[0][0].startswith(push.strip("\"'")), found)
+        # A configuration before the push is refused on its own, and with what follows the push.
+        self.assertEqual(history_dropping_pushes("then `git -c remote.<name>.mirror=true push <remote>` and stop"),
+                         [("git -c remote.<name>.mirror=true push <remote>", "-c")])
+        # Git's own options before the push, any spelling of them, are read through to what follows it.
+        for push in ('git -c core.pager=cat push -f <remote> <branch>', 'git -c x="a b" push -f <remote> <branch>',
+                     'git -c remote.<name>.mirror=true push <remote>'):
+            with self.subTest(push=push):
+                found = history_dropping_pushes(f"then run `{push}` and stop")
+                self.assertEqual([what for _, what in found], ["-c", "-f"][:len(found)], found)
+                self.assertEqual(len(found), 2 if "-f " in push else 1, found)
+        # What follows the push's own command is not the push's: a later line of a fenced block, another
+        # command after an operator, a comment, or a fetch with a forced refspec of its own.
+        block = ('```sh\ngit push "$remote" HEAD:"$branch"\npython3 "$TRUSTED" item <item> --expect-head "$head"\n'
+                 'gh pr view <N> --json headRefOid  # never --force\n```\n')
+        self.assertEqual(history_dropping_pushes(block), [])
+        self.assertEqual(history_dropping_pushes(
+            'then `git push <remote> HEAD:<branch> && git fetch <url> "+refs/heads/main:$ref"` and stop'), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> # --force` and stop"), [])
+        # A line continued with a backslash is still the push.
+        self.assertEqual(history_dropping_pushes("then `git push \\\n --force <remote>` and stop")[0][1],
+                         "--force")
         # A plain push, and the one allowed form once its lease is cut out, carry nothing.
         self.assertEqual(history_dropping_pushes("then run `git push <remote> HEAD:<branch>` and stop"), [])
         allowed = ("git merge-base --is-ancestor <checked head> HEAD && git push "
@@ -1092,10 +1122,11 @@ class TrustedScriptTests(unittest.TestCase):
         other = "beef" + "0" * 36
         self.pull()
         # A pull request is admitted by a commit only.
-        for body, found, why in ((f"/admit {text}", "`/admit <digest>`", f"names {text}, which is an issue's "
-                                                                                                                                 "text, not a commit"),
+        for body, found, why in ((f"/admit {text}", "`/admit <digest>`", f"names {text}, an issue's text "
+                                 "digest and not a commit ID"),
                                  (f"/admit {other}", f"`/admit <commit ID>`", f"names {other}, not the head {HEAD}"),
-                                 ("/admit", "a plain `/admit`", "records no commit, so it cannot say which commit")):
+                                 ("/admit", "a plain `/admit`", "a plain `/admit` comment records no commit, "
+                                                               "so it cannot say which commit")):
             with self.subTest(body=body):
                 self.answers["comments"] = [self.comment(self.LATE, body)]
                 code, output = self.item()
@@ -1121,8 +1152,10 @@ class TrustedScriptTests(unittest.TestCase):
         stale = "a" * 64
         strict = ("item", "acme/api#5", "--expect-digest", text, "--require-admission")
         for body, found, why in ((f"/admit {stale}", f"`/admit <digest>`", f"names {stale}, not the digest {text} of"),
-                                 (f"/admit {other}", "`/admit <commit ID>`", "names a commit, which admits nothing on an issue"),
-                                 ("/admit", "a plain `/admit`", "names no text, so it cannot say which text the person read")):
+                                 (f"/admit {other}", "`/admit <commit ID>`",
+                                  f"names {other}, a commit, which admits nothing on an issue"),
+                                 ("/admit", "a plain `/admit`", "a plain `/admit` comment names no text, so it "
+                                                               "cannot say which text the person read")):
             with self.subTest(body=body):
                 self.answers["comments"] = [self.comment(self.LATE, body)]
                 code, output = self.run_script(*strict)

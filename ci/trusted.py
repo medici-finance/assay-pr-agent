@@ -316,16 +316,16 @@ def found_admits(commands, text=None, head=None):
     commits = sorted({command[1] for _, command in commands if command[1] is not None and len(command[1]) == 40})
     if plain:
         posted.append("a plain `/admit`")
-        why.append("a plain `/admit` " + ("records no commit, so it cannot say which commit it admits" if head
+        why.append("a plain `/admit` comment " + ("records no commit, so it cannot say which commit it admits" if head
                   else "names no text, so it cannot say which text the person read"))
     if digests:
         posted.append("`/admit <digest>`")
-        why.append(f"`/admit <digest>` names {', '.join(digests)}, which is an issue's text, not a commit" if head
+        why.append(f"`/admit <digest>` names {', '.join(digests)}, an issue's text digest and not a commit ID" if head
                    else f"`/admit <digest>` names {', '.join(digests)}, not the digest {text} of its current text")
     if commits:
         posted.append("`/admit <commit ID>`")
         why.append(f"`/admit <commit ID>` names {', '.join(commits)}, not the head {head}" if head
-                   else "`/admit <commit ID>` names a commit, which admits nothing on an issue")
+                   else f"`/admit <commit ID>` names {', '.join(commits)}, a commit, which admits nothing on an issue")
     return " and ".join(", ".join(posted).rsplit(", ", 1)), "; ".join(why)
 
 
@@ -394,7 +394,8 @@ def decide(entries, address, loops=frozenset(), admission=False, expect_head=Non
             if found:
                 return False, (f"{address}: an admission is required, and a trusted person posted {found[0]} "
                                f"since its last change, none of which admits it: {found[1]}. Only `/admit <digest>` "
-                               "naming its current text admits it, and none was posted since its last change"), node
+                               "naming its current text admits it, and none naming it was posted since its last "
+                               "change"), node
             return False, (f"{address}: an admission is required, and no trusted person has posted /admit "
                            "<digest> naming its current text since its last change"), node
         if loop_issue:
