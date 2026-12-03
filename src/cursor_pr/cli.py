@@ -1404,12 +1404,16 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
             # A link to a marker that exists records a summary that was posted: it is kept.
             recovery[0].unlink(missing_ok=True)
         # Recorded before the post, as an entry of this body: a replay can take the summary as posted from its
-        # receipt alone, as soon as the forge has it. Once posted, the body is confirmed (confirm_posted), so an
-        # entry of a body that was never posted stops counting when another body of the summary is confirmed.
+        # receipt alone, as soon as the forge has it. An entry is pending until its post fails (mark_failed); once
+        # another body of the summary is posted, it is confirmed (confirm_posted), and only failed entries listed
+        # before that post stop counting. A replay of known omissions writes an entry only where a record does
+        # not already leave those findings out: the existing entries complete it.
+        written = []
         if project is not None and state is not None:
             try:
                 for path in record_paths():
-                    add_left_out(path, left_out, summary_paths()[1][0], body_digest(text))
+                    if screened or set(map(finding_id, left_out)) - set(recorded_ids(path) or ()):
+                        written.append((path, add_left_out(path, left_out, summary_paths()[1][0], body_digest(text))))
             except OSError as error:
                 for issue in left_out:
                     issue.pop("refused", None)
@@ -1418,9 +1422,13 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         created, before = [], superseded_now(text)
         try:
             recorded = post_comment(project, int(number), head, text, state, created=created, **options)
-        except BaseException:
+        except BaseException as error:
             for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
                 issue.pop("refused", None)
+            if isinstance(error, ForgeCommentError):  # The post failed. Even if a timed-out one was taken, the
+                # body that supersedes it passed the helper's scan with these findings in it.
+                for path, name in written:
+                    mark_failed(path, name)
             raise
         confirm(text, created, before)
         return recorded, text, options, mine
@@ -1806,18 +1814,31 @@ def add_left_out(path, left_out, summary, body):
     Raises OSError."""
     item = {"ids": sorted({finding_id(issue) for issue in left_out}), "summary": summary, "body": body}
     path.mkdir(mode=0o700, exist_ok=True)
-    durable_private_file(path / (os.urandom(16).hex() + ".json"), json.dumps(item, sort_keys=True))
+    name = os.urandom(16).hex()
+    durable_private_file(path / (name + ".json"), json.dumps(item, sort_keys=True))
     # The record itself survives a crash too, even when an earlier attempt or another writer made it and
     # could not sync it, or has not yet.
     sync_directory(path.parent)
+    return name
+
+
+def mark_failed(path, name):
+    """Record in the record at `path` that the post of the body the entry `name` was written for has failed.
+    Only such an entry can be superseded by a confirmation; one that cannot be marked stays pending and counts."""
+    try:
+        private_file(path / (name + ".failed"), "")
+    except OSError as error:
+        print(f"cursor-review: could not record the failed post ({type(error).__name__})", file=sys.stderr)
 
 
 def other_bodies(path, summary, body):
-    """The names of the entries in the record at `path` of the summary `summary` for a body other than `body`."""
+    """The names of the entries in the record at `path` of the summary `summary` for a body other than `body`
+    whose post has failed. An entry whose post is pending, or ended without a mark, is never among them."""
     if path is None:
         return []
     return sorted(name for name, entry in record_files(path, ".json") if isinstance(entry, dict)
-                  and entry.get("summary") == summary and entry.get("body") != body)
+                  and entry.get("summary") == summary and entry.get("body") != body
+                  and (path / (name.removesuffix(".json") + ".failed")).is_file())
 
 
 def confirm_posted(path, summary, body, superseded=None):

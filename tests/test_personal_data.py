@@ -570,7 +570,7 @@ class FallbackTests(unittest.TestCase):
         capped = report(finding(1), finding(2), finding(3))["findings"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.left-out.d"
-            cli.add_left_out(path, [capped[0]], "key", "reduced")
+            cli.mark_failed(path, cli.add_left_out(path, [capped[0]], "key", "reduced"))  # Its post failed.
             cli.add_left_out(path, [capped[2]], "other", "its body")
             self.assertEqual(cli.recorded_left_out(path, capped), [capped[0], capped[2]])  # Nothing confirmed.
             cli.confirm_posted(path, "key", "whole")
@@ -586,7 +586,7 @@ class FallbackTests(unittest.TestCase):
         capped = report(finding(1), finding(2), finding(3))["findings"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.left-out.d"
-            cli.add_left_out(path, [capped[0]], "key", "reduced")
+            cli.mark_failed(path, cli.add_left_out(path, [capped[0]], "key", "reduced"))  # Its post failed.
             cli.confirm_posted(path, "key", "whole")
             cli.add_left_out(path, [capped[1]], "key", "stricter")
             self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
@@ -608,6 +608,42 @@ class FallbackTests(unittest.TestCase):
                 cli.add_left_out(path, [capped[0]], "key", "reduced")
             self.assertIn(Path(tmp), opened)
 
+    def test_an_entry_whose_post_is_still_pending_is_never_superseded(self):
+        # A stricter run wrote its entry and is still posting (a check against the comment another run is
+        # creating). That run's confirmation lists the record before its post: the pending entry is there, but
+        # nothing says its post failed, so it keeps counting.
+        capped = report(finding(1), finding(2), finding(3))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, [capped[1]], "key", "stricter")
+            before = cli.other_bodies(path, "key", "whole")
+            cli.confirm_posted(path, "key", "whole", before)
+            self.assertEqual(cli.recorded_left_out(path, capped), [capped[1]])
+
+    def test_a_replay_of_known_omissions_writes_nothing_and_survives_a_failed_write(self):
+        # The summary without finding 2 is posted and recorded. A later run at the same head takes the known path:
+        # the existing entries already leave finding 2 out, so it writes none, and a volume that refuses writes
+        # does not stop it.
+        def forge(verb, project, *, publication, **_):
+            if "HELPER-ONLY" in publication["Body"]:
+                raise ReviewError(REFUSAL.replace("comment", verb, 1))
+
+        def value():
+            return report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
+            cli.publish("acme/app#1", HEAD, value(), project=project(tmp), state=Path(tmp))
+            entries = sorted(Path(tmp).glob("publications/*.left-out.d/*.json"))
+            self.assertEqual(len(entries), 2)
+            again = value()
+            with patch.object(cli, "durable_private_file", side_effect=OSError("read-only")):
+                cli.publish("acme/app#1", HEAD, again, project=project(tmp), state=Path(tmp))
+            self.assertEqual(sorted(Path(tmp).glob("publications/*.left-out.d/*.json")), entries)
+            self.assertTrue(again["findings"][1].get("refused"))
+            replay = value()
+            cli.mark_left_out("acme/app#1", HEAD, replay, project=project(tmp), state=Path(tmp))
+        self.assertTrue(replay["findings"][1].get("refused"))
+
     def test_a_renewed_refusal_of_the_same_body_counts_again(self):
         # A reduced body failed to post, the whole summary was posted and confirmed, then the helper refused the
         # same finding again and the fallback rendered the same reduced body. Its post is only checked against
@@ -615,7 +651,7 @@ class FallbackTests(unittest.TestCase):
         capped = report(finding(1), finding(2), finding(3))["findings"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.left-out.d"
-            cli.add_left_out(path, [capped[1]], "key", "reduced")
+            cli.mark_failed(path, cli.add_left_out(path, [capped[1]], "key", "reduced"))  # Its post failed.
             cli.confirm_posted(path, "key", "whole")
             self.assertIsNone(cli.recorded_left_out(path, capped))
             cli.add_left_out(path, [capped[1]], "key", "reduced")
@@ -675,7 +711,7 @@ class FallbackTests(unittest.TestCase):
         capped = report(finding(1), finding(2), finding(3))["findings"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.left-out.d"
-            cli.add_left_out(path, [capped[0]], "key", "failed")
+            cli.mark_failed(path, cli.add_left_out(path, [capped[0]], "key", "failed"))  # Its post failed.
             before = cli.other_bodies(path, "key", "posted")
             cli.add_left_out(path, [capped[1]], "key", "stricter")  # The other run, during this run's post.
             cli.confirm_posted(path, "key", "posted", before)
