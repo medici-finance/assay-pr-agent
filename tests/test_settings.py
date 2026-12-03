@@ -488,6 +488,10 @@ class SettingsTests(unittest.TestCase):
         settings._listed.clear()
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"})  # No key anywhere: nothing of this setup is echoed.
         self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: ""})  # A blank key is no key.
+        with patch.object(providers, "team_command") as command:
+            self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+            command.assert_not_called()
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_AUTH_MODE": "login", "REVIEW_LOGIN_PROFILE": "a" * 32})
         with patch.object(settings, "login_env", side_effect=PermissionError("unreadable sign-in home")):
             self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))

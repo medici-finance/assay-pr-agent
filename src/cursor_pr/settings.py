@@ -193,8 +193,11 @@ def listing_account(config, state, old):
     saved = config["settings"]
     backend, mode = setup.effective_backend(saved)
     profile = os.getenv("REVIEW_LOGIN_PROFILE", saved.get("REVIEW_LOGIN_PROFILE", "") if backend == saved.get("REVIEW_PROVIDER", "cursor") else "")
-    return ((stored(config, old, setup.CURSOR), None) if mode == "api-key"
-            else (None, cursor_login_home(state, profile)))
+    account = ((stored(config, old, setup.CURSOR), None) if mode == "api-key"
+               else (None, cursor_login_home(state, profile)))
+    if account[1] is None and not account[0]:
+        raise ValueError(f"Set {setup.CURSOR} or {setup.CURSOR}_FILE")  # A blank key is no key.
+    return account
 
 
 # How long the page waits for Cursor's team list before the row takes the team's ID instead.
