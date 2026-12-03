@@ -412,9 +412,11 @@ func (a *API) answerByModule(ctx context.Context, dir string, st Status, kind st
 	}
 	// may is every module that metadata cannot rule out for this query: those that may refer to
 	// the symbol, and, when no go.mod names its module (it may be the standard library, which
-	// any module may refer to), for references and a query by symbol, every other module.
+	// any module may refer to), every other module for references, and for a definition by
+	// symbol of a dependency's. A symbol of the head's own modules only a module that names its
+	// module, or may be it, can define.
 	may := slices.Clone(ids)
-	if !named && (kind == "references" || p.Path == "") {
+	if !named && (kind == "references" || p.Path == "" && !inRepository(st, sym)) {
 		may = append(may, otherModules(st, ids...)...)
 	}
 	b := &budget{loads: 1, searched: []string{homeID}}
@@ -658,6 +660,9 @@ func (a *API) search(ctx context.Context, dir string, st Status, home *Head, hom
 					continue
 				}
 				b.loads++
+				// Using a loaded module made it more recent than the asking module: that one is
+				// made the most recently used again, so this load evicts it last.
+				a.touchLoaded(dir, st, nil, homeID)
 			}
 			if h, err = a.other(ctx, dir, st, id); h == nil {
 				if err != nil {

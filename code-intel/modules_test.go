@@ -1655,29 +1655,32 @@ func TestIncompleteIsWhatMayHoldTheAnswerLessWhatWasSearched(t *testing.T) {
 		kind  string
 		body  string
 		may   []string // every module metadata cannot rule out for the query, in status order
+		loads string   // the modules the query loads
 	}{
 		{"references, all fit", func(t *testing.T, api *API, store *Store) {}, "references",
-			`"path":"b/main.go","line":3,"column":4`, []string{"go:a", "go:b"}},
+			`"path":"b/main.go","line":3,"column":4`, []string{"go:a", "go:b"}, "go:b go:a"},
 		{"the symbol's module does not fit", func(t *testing.T, api *API, store *Store) {
+			api.mu.Lock()
 			api.cfg.MaxResident = 1
-		}, "definition", `"path":"b/main.go","line":3,"column":4`, []string{"go:a"}},
+			api.mu.Unlock()
+		}, "definition", `"path":"b/main.go","line":3,"column":4`, []string{"go:a"}, "go:b"},
 		{"a dependency, answered by a later module", func(t *testing.T, api *API, store *Store) {
 			addModuleC(t, store, "example.com/c", "*")
 			setModule(t, store, "go:a", "example.com/a", "*")
 			useIn(t, store, "go:b", "b", "main.go", false, yaml)
 			setModule(t, store, "go:b", "example.com/b", "gopkg.in/yaml.v3")
-		}, "definition", `"symbol":"` + yaml + `"`, []string{"go:a", "go:b", "go:c"}},
+		}, "definition", `"symbol":"` + yaml + `"`, []string{"go:a", "go:b", "go:c"}, "go:a go:b"},
 		{"a dependency the asking module knows: only a module of unknown path", func(t *testing.T, api *API, store *Store) {
 			addModuleC(t, store, "", "gopkg.in/yaml.v3")
 			setModule(t, store, "go:a", "example.com/a", "gopkg.in/yaml.v3")
 			useIn(t, store, "go:a", "a", "f.go", false, yaml)
-		}, "definition", `"symbol":"` + yaml + `"`, []string{"go:c"}},
+		}, "definition", `"symbol":"` + yaml + `"`, []string{"go:c"}, "go:a"},
 		{"a head symbol, defined by a naming module", func(t *testing.T, api *API, store *Store) {
 			addModuleC(t, store, "example.com/c", "*")
 			setModule(t, store, "go:a", "example.com/a", "*")
 			useIn(t, store, "go:b", "b", "main.go", true, x)
 			setModule(t, store, "go:b", "example.com/b", "example.com/z")
-		}, "definition", `"symbol":"` + x + `"`, []string{"go:a", "go:b", "go:c"}},
+		}, "definition", `"symbol":"` + x + `"`, []string{"go:a", "go:b", "go:c"}, "go:a go:b"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			api, store := testAPI(t, Allowed)
@@ -1686,6 +1689,9 @@ func TestIncompleteIsWhatMayHoldTheAnswerLessWhatWasSearched(t *testing.T) {
 			c.setup(t, api, store)
 			out := query(t, api, c.kind, c.body)
 			loads := groups()
+			if strings.Join(loads, " ") != c.loads {
+				t.Fatalf("loads %v, want %s", loads, c.loads)
+			}
 			want := slices.DeleteFunc(slices.Clone(c.may), func(id string) bool { return slices.Contains(loads, id) })
 			if got := jsonString(out["incomplete"]); len(want) == 0 && out["incomplete"] != nil ||
 				len(want) > 0 && got != jsonString(want) {
@@ -1721,5 +1727,51 @@ func TestASearchKeepsTheAskingModuleTheMostRecentlyUsed(t *testing.T) {
 	ib, ic := slices.Index(order, groupKey(dir, st, "go:b")), slices.Index(order, groupKey(dir, st, "go:c"))
 	if ib < 0 || ic < 0 || ib < ic {
 		t.Fatalf("order when a loads: b at %d, c at %d", ib, ic)
+	}
+}
+
+func TestALoadAfterLoadedModulesKeepsTheAskingModuleTheMostRecentlyUsed(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	// b asks about a.F; a, loaded, is searched before c, which loads: b, the asking module, is
+	// still the most recently used when c loads, though a was used after it.
+	addModuleC(t, store, "example.com/c", "example.com/a")
+	measured(t, api, store, true, map[string]string{"go:a": "a/f.go"})
+	measured(t, api, store, true, map[string]string{"go:b": "b/main.go"})
+	dir := store.HeadDir(repoName, sha1)
+	st, _ := store.Status(repoName, sha1)
+	var order []string
+	api.loader = func(ctx context.Context, d string, s Status) (*Head, error) {
+		api.mu.Lock()
+		order = slices.Clone(api.order)
+		api.mu.Unlock()
+		return api.load(ctx, d, s)
+	}
+	query(t, api, "references", `"path":"b/main.go","line":3,"column":4`)
+	ia, ib := slices.Index(order, groupKey(dir, st, "go:a")), slices.Index(order, groupKey(dir, st, "go:b"))
+	if ia < 0 || ib < 0 || ib < ia {
+		t.Fatalf("order when c loads: a at %d, b at %d", ia, ib)
+	}
+}
+
+func TestAHeadSymbolNoGoModNamesDoesNotListModulesThatCannotReferToIt(t *testing.T) {
+	x := "scip-go gomod example.com/z " + sha1 + " `example.com/z`/X()."
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// X is of example.com/z, a module of the head no go.mod names. a, first, is taken to
+	// require anything; b's path is unknown and it defines X; c has a known path and does not
+	// name z, so it can neither refer to X nor define it: not listed.
+	addModuleC(t, store, "example.com/c", "example.com/a")
+	setModule(t, store, "go:a", "example.com/a", "*")
+	useIn(t, store, "go:b", "b", "main.go", true, x)
+	setModule(t, store, "go:b", "")
+	out := query(t, api, "definition", `"symbol":"`+x+`"`)
+	if out["status"] != StatusOK || strings.Join(paths(out), ",") != "b/main.go:1" || out["incomplete"] != nil {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
 	}
 }

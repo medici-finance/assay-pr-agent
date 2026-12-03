@@ -528,7 +528,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   uses a symbol it neither defines nor declares. A dependency's or the standard
   library's definition is answered by the asking module (or, asked by name, as below); a
   module whose path is unknown is not loaded to look for its definition, but listed (unless,
-  asked by name, its `go.mod` names the symbol's module);
+  asked by name when the asking module does not know the symbol, its `go.mod` names the
+  symbol's module: it is then searched, as below);
 - a search fits half the cache by its modules' estimated heap and by its entries
   (`CODE_INTEL_MAX_LOADED`), leaving the rest to the head's other queries (a module loaded
   before counts at its measured estimate, one never loaded at 1.5 times its index size, so the
@@ -562,7 +563,9 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   those that may define the symbol: none when the asking module defines it or is its module;
   the symbol's module when one has its path; else the modules whose path is unknown and,
   asked by name, every module that may refer to it (one may define even a dependency's
-  symbol, through a local replace). One rule narrows that: when the asking module knows a
+  symbol, through a local replace; for a dependency no `go.mod` names, every module, but for
+  a symbol of the head's own modules only one that names its module, or may be it, can define
+  it). One rule narrows that: when the asking module knows a
   dependency's symbol it answers, as before, and only modules whose path is unknown are left.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
