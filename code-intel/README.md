@@ -540,7 +540,8 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   every module already loaded (using them loads nothing; their heap counts toward what a load
   must fit beside), then the others in the status's order. So the cache can decide which of two
   modules that do not both fit is searched. Before its first load, a search makes the modules it
-  may use that are loaded the most recently used, so its loads evict other entries first (a
+  may use that are loaded, and then the asking module, the most recently used, so its loads
+  evict other entries first, and the asking module last of those (a
   load is weighed against the heap counted so far, so beside large loaded modules still to
   come it can evict one, which is loaded again at its turn only if it fits);
 - a query by symbol starts from the module that defines it, or else the first one that may
@@ -554,14 +555,15 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   definition knows the symbol, and stops at the first that knows it, which answers. For a
   symbol of the head's own modules it does so unless one searched defines it, goes on past any
   that only uses it (the starting module included), and stops only at one that defines it; if
-  none does, the first that uses it answers (`ok` with no results). Either way, once
-  this search runs, the modules it did not search (after the one that ends it, or not fitting)
-  are listed in `incomplete` whichever module answers: a module may define even a dependency's
-  symbol, through a local replace. When the starting module knows a dependency's symbol, it
-  answers as before and this search does not run. The other modules not searched are listed
-  too, unless the module that answers knows a dependency's symbol and every module that could
-  define it was searched; for a symbol of the head's own modules, a module that only uses it
-  does not clear them.
+  none does, the first that uses it answers (`ok` with no results);
+- `incomplete` is worked out in one place, the same for every query: the modules metadata
+  cannot rule out for it, less those it searched. For `references`, those are the search set
+  above (and, when no `go.mod` names the symbol's module, every module). For a `definition`,
+  those that may define the symbol: none when the asking module defines it or is its module;
+  the symbol's module when one has its path; else the modules whose path is unknown and,
+  asked by name, every module that may refer to it (one may define even a dependency's
+  symbol, through a local replace). One rule narrows that: when the asking module knows a
+  dependency's symbol it answers, as before, and only modules whose path is unknown are left.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

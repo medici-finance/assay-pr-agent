@@ -1593,3 +1593,133 @@ func TestADependencyDefinitionByNameListsTheNamingModulesAfterTheOneThatAnswers(
 		t.Fatalf("loads %v", got)
 	}
 }
+
+// useIn writes module id's index (file in its prefix) as one occurrence of each symbol, used,
+// or defined when def is set, and records its size.
+func useIn(t *testing.T, store *Store, id, prefix, file string, def bool, syms ...string) {
+	t.Helper()
+	var occs []fixtureOcc
+	for i, s := range syms {
+		o := fixtureOcc{rng: []int32{int32(i), 3, 4}, symbol: s, typed: true}
+		if def {
+			o = fixtureOcc{rng: []int32{int32(i), 5, 6}, symbol: s, roles: RoleDefinition, enclosing: []int32{int32(i), 0, int32(i), 9}, typed: true}
+		}
+		occs = append(occs, o)
+	}
+	b := encodeIndex("file:///src/"+prefix, fixtureDoc{file, occs})
+	dir := store.HeadDir(repoName, sha1)
+	st, _ := store.Status(repoName, sha1)
+	j := slices.IndexFunc(st.Indexers, func(r IndexerRun) bool { return r.Language == id })
+	if err := os.WriteFile(filepath.Join(dir, st.Indexers[j].File), b, 0o640); err != nil {
+		t.Fatal(err)
+	}
+	st.Indexers[j].Bytes = int64(len(b))
+	store.WriteStatus(st)
+}
+
+// setModule sets module id's path and requires.
+func setModule(t *testing.T, store *Store, id, module string, requires ...string) {
+	t.Helper()
+	st, _ := store.Status(repoName, sha1)
+	j := slices.IndexFunc(st.Indexers, func(r IndexerRun) bool { return r.Language == id })
+	st.Indexers[j].Module, st.Indexers[j].Requires, st.Indexers[j].RequiresAny = module, requires, boolPtr(false)
+	store.WriteStatus(st)
+}
+
+func TestADependencyDefinitionByNameListsAModuleTakenToRequireAnythingWhenALaterOneAnswers(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	groups := modularHead(t, api, store)
+	// a, first, is taken to require anything and does not know yaml; b requires yaml and calls
+	// it, and answers; c, taken to require anything too, is not searched: listed.
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	addModuleC(t, store, "example.com/c", "*")
+	setModule(t, store, "go:a", "example.com/a", "*")
+	useIn(t, store, "go:b", "b", "main.go", false, yaml)
+	setModule(t, store, "go:b", "example.com/b", "gopkg.in/yaml.v3")
+	out := query(t, api, "definition", `"symbol":"`+yaml+`"`)
+	if out["status"] != StatusOK || jsonString(out["incomplete"]) != `["go:c"]` {
+		t.Fatalf("%v", out)
+	}
+	if got := groups(); strings.Join(got, " ") != "go:a go:b" {
+		t.Fatalf("loads %v", got)
+	}
+}
+
+func TestIncompleteIsWhatMayHoldTheAnswerLessWhatWasSearched(t *testing.T) {
+	yaml := "scip-go gomod gopkg.in/yaml.v3 v3.0.1 `gopkg.in/yaml.v3`/Unmarshal()."
+	x := "scip-go gomod example.com/z " + sha1 + " `example.com/z`/X()."
+	for _, c := range []struct {
+		name  string
+		setup func(t *testing.T, api *API, store *Store)
+		kind  string
+		body  string
+		may   []string // every module metadata cannot rule out for the query, in status order
+	}{
+		{"references, all fit", func(t *testing.T, api *API, store *Store) {}, "references",
+			`"path":"b/main.go","line":3,"column":4`, []string{"go:a", "go:b"}},
+		{"the symbol's module does not fit", func(t *testing.T, api *API, store *Store) {
+			api.cfg.MaxResident = 1
+		}, "definition", `"path":"b/main.go","line":3,"column":4`, []string{"go:a"}},
+		{"a dependency, answered by a later module", func(t *testing.T, api *API, store *Store) {
+			addModuleC(t, store, "example.com/c", "*")
+			setModule(t, store, "go:a", "example.com/a", "*")
+			useIn(t, store, "go:b", "b", "main.go", false, yaml)
+			setModule(t, store, "go:b", "example.com/b", "gopkg.in/yaml.v3")
+		}, "definition", `"symbol":"` + yaml + `"`, []string{"go:a", "go:b", "go:c"}},
+		{"a dependency the asking module knows: only a module of unknown path", func(t *testing.T, api *API, store *Store) {
+			addModuleC(t, store, "", "gopkg.in/yaml.v3")
+			setModule(t, store, "go:a", "example.com/a", "gopkg.in/yaml.v3")
+			useIn(t, store, "go:a", "a", "f.go", false, yaml)
+		}, "definition", `"symbol":"` + yaml + `"`, []string{"go:c"}},
+		{"a head symbol, defined by a naming module", func(t *testing.T, api *API, store *Store) {
+			addModuleC(t, store, "example.com/c", "*")
+			setModule(t, store, "go:a", "example.com/a", "*")
+			useIn(t, store, "go:b", "b", "main.go", true, x)
+			setModule(t, store, "go:b", "example.com/b", "example.com/z")
+		}, "definition", `"symbol":"` + x + `"`, []string{"go:a", "go:b", "go:c"}},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			api, store := testAPI(t, Allowed)
+			api.cfg.MaxLoadBytes = 0
+			groups := modularHead(t, api, store)
+			c.setup(t, api, store)
+			out := query(t, api, c.kind, c.body)
+			loads := groups()
+			want := slices.DeleteFunc(slices.Clone(c.may), func(id string) bool { return slices.Contains(loads, id) })
+			if got := jsonString(out["incomplete"]); len(want) == 0 && out["incomplete"] != nil ||
+				len(want) > 0 && got != jsonString(want) {
+				t.Fatalf("incomplete %v, want %v (loads %v): %v", got, want, loads, out)
+			}
+		})
+	}
+}
+
+func TestASearchKeepsTheAskingModuleTheMostRecentlyUsed(t *testing.T) {
+	api, store := testAPI(t, Allowed)
+	api.cfg.MaxLoadBytes = 0
+	modularHead(t, api, store)
+	// b asks about a.F; c, loaded, uses it too. Refreshing c before loading a must not leave
+	// b older than it: b, the asking module, stays the most recently used of the two.
+	addModuleC(t, store, "example.com/c", "example.com/a")
+	measured(t, api, store, true, map[string]string{"go:c": "c/c.go"})
+	measured(t, api, store, true, map[string]string{"go:b": "b/main.go"})
+	dir := store.HeadDir(repoName, sha1)
+	st, _ := store.Status(repoName, sha1)
+	api.mu.Lock()
+	api.cfg.MaxResident = 0
+	api.mu.Unlock()
+	var order []string
+	api.loader = func(ctx context.Context, d string, s Status) (*Head, error) {
+		api.mu.Lock()
+		order = slices.Clone(api.order)
+		api.mu.Unlock()
+		return api.load(ctx, d, s)
+	}
+	query(t, api, "references", `"path":"b/main.go","line":3,"column":4`)
+	// When a loads, b comes after c.
+	ib, ic := slices.Index(order, groupKey(dir, st, "go:b")), slices.Index(order, groupKey(dir, st, "go:c"))
+	if ib < 0 || ic < 0 || ib < ic {
+		t.Fatalf("order when a loads: b at %d, c at %d", ib, ic)
+	}
+}
