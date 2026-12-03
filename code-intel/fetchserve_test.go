@@ -1334,9 +1334,10 @@ func TestASkippedCandidateIsTakenWhenNoLaterOneIs(t *testing.T) {
 	}
 }
 
-// A reclaim reads each candidate's use once per pass: the candidates are ordered as listed, and
-// a busy one is passed over without the rest being read and ordered again. Reading them again
-// before each take grew with the square of the busy candidates, under the reclaim lock.
+// A reclaim orders the candidates as listed and reads a candidate's use again under its lock
+// before it is taken, once more if it went back; it never reads and orders every candidate again
+// before each take, which grew with the square of the busy candidates, under the reclaim lock.
+// Here none goes back: each is read at most twice.
 func TestAReclaimReadsEachCandidatesUseOncePerPass(t *testing.T) {
 	bare, _, _ := remoteRepo(t)
 	a := Repo{Name: repoName, Remote: "file://" + bare}

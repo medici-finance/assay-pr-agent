@@ -580,13 +580,15 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 	// used): one used meanwhile, now more recently than the next candidate as listed, goes back
 	// among the rest with the use read again. Each candidate is measured against the next one as
 	// listed and against the earliest use read again so far, so none is taken over one known to be
-	// older. Those that went back are at the end of the list; when only they are left, the one
-	// of them read least recently used is taken without a further check, so this ends. A busy
+	// older. Those that went back are at the end of the list; when only they are left they are
+	// put in the order of the use read once, and the first is taken without a further check, so
+	// this ends. A busy
 	// candidate (its repository's fetch runs, or a snapshot is read from it) is passed over. Each
 	// candidate is visited at most twice, however many there are.
 	remaining := inUse
 	deferred := map[string]bool{}
 	var oldest time.Time                           // the earliest use read again, of those that went back
+	ordered := false                               // those that went back are in the order of the use read
 	for len(remaining) > 0 && !stopped && !*took { // one per request: then none would be taken
 		if ctx.Err() != nil {
 			stopped = true
@@ -595,14 +597,9 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		if state() != reclaimInside {
 			break // the last answer below sees a fetch that runs meanwhile too
 		}
-		if deferred[remaining[0].dir] {
-			least := 0
-			for i := range remaining {
-				if remaining[i].used.Before(remaining[least].used) {
-					least = i
-				}
-			}
-			remaining[0], remaining[least] = remaining[least], remaining[0]
+		if !ordered && deferred[remaining[0].dir] { // only those that went back are left
+			sort.SliceStable(remaining, func(i, j int) bool { return remaining[i].used.Before(remaining[j].used) })
+			ordered = true
 		}
 		c := remaining[0]
 		remaining = remaining[1:]
