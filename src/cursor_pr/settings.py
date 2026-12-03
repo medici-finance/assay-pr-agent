@@ -8,6 +8,8 @@ from pathlib import Path
 import shutil
 import ssl
 import tempfile
+import threading
+import time
 
 from . import accounts, gitlab_tls, providers, setup
 from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
@@ -197,6 +199,11 @@ def listing_account(config, state, old):
 # How long the page waits for Cursor's team list before the row takes the team's ID instead.
 TEAM_LIST_SECONDS = 10
 TEAM_UNLISTED = "The list of teams could not be read. Enter the team's numeric ID instead."
+# How long the last listing of a saved setup stands, so that opening the row again, or after a
+# failed attempt, asks Cursor once more only after this.
+TEAM_LIST_MEMO_SECONDS = 60
+_listed = {}  # saved setup (its settings document) -> (when read, choices, reason)
+_listing = threading.Lock()
 
 
 def team_choices(state):
@@ -204,15 +211,25 @@ def team_choices(state):
 
     The page asks for this only then, so opening or saving the rest of the settings calls no one.
     Returns the choices as (value, label) pairs, or None and the reason the row takes the ID.
+    One listing runs at a time; a second ask for the same saved setup within the minute reuses it.
     """
     if "REVIEW_CURSOR_TEAM_ID" in os.environ:
         return None, "The team is set by the container environment, so there is nothing to choose."
+    with _listing:
+        return _team_choices(state)
+
+
+def _team_choices(state):
     try:
         with setup.locked(state, fcntl.LOCK_SH):
             bundle = setup.active_bundle(state)
             if not bundle:
                 raise ValueError("Run setup before changing its settings.")
             config = json.loads((bundle / "settings.json").read_text())
+        saved = (bundle.name, json.dumps(config, sort_keys=True))  # Another save, or another account's key, is listed again.
+        memo = _listed.get(saved)
+        if memo and time.monotonic() - memo[0] < TEAM_LIST_MEMO_SECONDS:
+            return memo[1], memo[2]
         current = config["settings"].get("REVIEW_CURSOR_TEAM_ID", "")
         key, home = listing_account(config, state, bundle)
         with ExitStack() as stack:
@@ -220,18 +237,22 @@ def team_choices(state):
                 home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="review-team-list-")))
             teams = providers.memberships(key, home, timeout=TEAM_LIST_SECONDS)
     except ValueError as err:
-        # Cursor's own refusals say what to check; nothing else about this setup does.
-        if not str(err).startswith(("Cursor ", "This Cursor account")):
-            return None, TEAM_UNLISTED
-        return None, f"{err} {TEAM_UNLISTED}"
+        # Cursor's own refusals say what to check; nothing else about this setup does. An account
+        # with no eligible team gets no advice to enter an ID: every ID would be refused alike.
+        answer = (None, f"{err} {TEAM_UNLISTED}" if str(err).startswith("Cursor ")
+                  else str(err) if str(err).startswith("This Cursor account") else TEAM_UNLISTED)
     except (OSError, KeyError, TypeError):
-        return None, TEAM_UNLISTED
-    # A blank team is saved only where it needs no choice: personal scope, or the only team.
-    choices = [("", "Automatic: personal scope, or the only team")] if len(teams) <= 1 else []
-    choices += [(team_id, f"{team['name']} ({team_id})") for team_id, team in teams.items()]
-    if current and all(current != value for value, _ in choices):
-        choices.append((current, f"{current} (saved, and not in this account's list)"))
-    return choices, None
+        answer = (None, TEAM_UNLISTED)
+    else:
+        # A blank team is saved only where it needs no choice: personal scope, or the only team.
+        choices = [("", "Automatic: personal scope, or the only team")] if len(teams) <= 1 else []
+        choices += [(team_id, f"{team['name']} ({team_id})") for team_id, team in teams.items()]
+        if current and all(current != value for value, _ in choices):
+            choices.append((current, f"{current} (saved, and not in this account's list)"))
+        answer = (choices, None)
+    _listed.clear()  # One saved setup is listed at a time.
+    _listed[saved] = (time.monotonic(), *answer)
+    return answer
 
 
 def cursor_team(value, config, state, old):
@@ -318,7 +339,7 @@ def global_rows(config):
             if "choices" in field:
                 row["choices"] = field["choices"]
             elif field["name"] == "REVIEW_CURSOR_TEAM_ID" and not env:
-                row["teams"] = "/teams"  # The page reads the account's teams when this row is opened.
+                row["teams"] = "/teams"  # The page posts here for the account's teams when this row is opened.
         rows.append(row)
     return rows
 

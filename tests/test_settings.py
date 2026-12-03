@@ -73,6 +73,7 @@ def wizard(state, answers, secrets):
 
 class SettingsTests(unittest.TestCase):
     def setUp(self):
+        settings._listed.clear()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -445,13 +446,39 @@ class SettingsTests(unittest.TestCase):
         # The page's JSON never carries the key.
         self.assertNotIn("fixture-cursor", json.dumps(view))
 
+    def test_the_team_list_is_read_once_per_saved_setup_within_a_minute(self):
+        teams = [{"id": 2, "name": "Engineering", "isSelectable": True}]
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", return_value={"teams": teams}) as command:
+            self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team"), ("2", "Engineering (2)")], None))
+            command.side_effect = ValueError("Cursor CLI is missing")  # A second ask inside the minute reuses the first.
+            self.assertEqual(settings.team_choices(self.state)[0][1], ("2", "Engineering (2)"))
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+            settings.save(self.state, {"name": "REVIEW_OPERATOR", "value":"bob:5"})  # Another saved setup is listed again.
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing " + settings.TEAM_UNLISTED))
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing " + settings.TEAM_UNLISTED))  # A failed listing stands too.
+            self.assertEqual(len(command.call_args_list), 2)
+        with patch.object(providers, "team_command", return_value={"teams": teams}) as command, \
+                patch.object(settings.time, "monotonic", return_value=settings._listed[next(iter(settings._listed))][0] + settings.TEAM_LIST_MEMO_SECONDS):
+            self.assertEqual(settings.team_choices(self.state)[0][0], ("", "Automatic: personal scope, or the only team"))
+            self.assertEqual(len(command.call_args_list), 1)
+
+    def test_a_slow_cursor_is_not_reported_as_a_bad_key(self):
+        self.assertEqual(providers.team_command.__name__, "team_command")
+        with patch.object(providers.shutil, "which", return_value="/usr/bin/cursor-agent"), \
+                patch.object(providers.subprocess, "run", side_effect=subprocess.TimeoutExpired(["cursor-agent", "team", "list"], 10)):
+            with self.assertRaisesRegex(ValueError, "Cursor did not answer in time"):
+                providers.team_command(["list"], "key", Path("."), timeout=10)
+
     def test_the_team_row_takes_the_id_when_the_list_cannot_be_read(self):
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
         with patch.object(providers, "team_command", side_effect=ValueError("Cursor could not verify team membership. Check the key and network access.")):
             self.assertEqual(settings.team_choices(self.state),
                              (None, "Cursor could not verify team membership. Check the key and network access. " + settings.TEAM_UNLISTED))
+        settings._listed.clear()  # Each case below is a fresh ask.
         with patch.object(settings.tempfile, "TemporaryDirectory", side_effect=PermissionError("no writable temp")):
             self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        settings._listed.clear()
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"})  # No key anywhere: nothing of this setup is echoed.
         self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_AUTH_MODE": "login", "REVIEW_LOGIN_PROFILE": "z" * 32})
@@ -468,8 +495,9 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team")], None))
         self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
         # An account whose memberships are all ineligible has no list and no automatic choice.
+        settings._listed.clear()
         with patch.object(providers, "team_command", return_value={"teams": [{"id": 4, "name": "Locked", "isSelectable": False}]}):
-            self.assertEqual(settings.team_choices(self.state), (None, "This Cursor account has no eligible team " + settings.TEAM_UNLISTED))
+            self.assertEqual(settings.team_choices(self.state), (None, "This Cursor account has no eligible team"))
 
     def test_a_team_set_by_the_environment_is_shown_read_only_and_not_listed(self):
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
@@ -864,6 +892,7 @@ class SettingsTests(unittest.TestCase):
 
 class SettingsSessionTests(unittest.TestCase):
     def setUp(self):
+        settings._listed.clear()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -1139,8 +1168,12 @@ class SettingsSessionTests(unittest.TestCase):
                 time.sleep(0.02)
             port = int(printed[1])
 
-            def request(method, path, body=None):
-                headers = {"Cookie": f"pr_agent_setup={key}", "Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}
+            def request(method, path, body=None, origin=True, cookie=True):
+                headers = {"Content-Type": "application/json"}
+                if origin:
+                    headers["Origin"] = f"http://127.0.0.1:{port}"
+                if cookie:
+                    headers["Cookie"] = f"pr_agent_setup={key}"
                 conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
                 try:
                     conn.request(method, path, headers=headers, body=body)
@@ -1149,25 +1182,28 @@ class SettingsSessionTests(unittest.TestCase):
                 finally:
                     conn.close()
 
-            # The page opens without asking Cursor, and names the route its team row lists from.
+            # The page opens without asking Cursor, and names the route its team row posts to.
             command.assert_not_called()
             self.assertEqual(request("POST", "/login", json.dumps({"key": key}))[0], 200)
             page = json.loads(request("GET", "/step")[1])
             self.assertEqual(item(page, "REVIEW_CURSOR_TEAM_ID")["teams"], "/teams")
             command.assert_not_called()
-            status, body = request("GET", "/teams")
+            # The same guards as a save: the key, the same origin, and a JSON body.
+            self.assertEqual(request("POST", "/teams", "{}", cookie=False)[0], 401)
+            self.assertEqual(request("POST", "/teams", "{}", origin=False)[0], 403)
+            self.assertEqual(request("GET", "/teams")[0], 403)
+            command.assert_not_called()
+            status, body = request("POST", "/teams", "{}")
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(body), {"choices": [["", "Automatic: personal scope, or the only team"], ["2", "Engineering (2)"]],
                                                 "reason": None})
             self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
             command.side_effect = ValueError("Cursor CLI is missing")
-            status, body = request("GET", "/teams")
+            settings._listed.clear()  # A fresh ask after the minute, or for another saved setup.
+            status, body = request("POST", "/teams", "{}")
             self.assertEqual((status, json.loads(body)), (200, {"choices": None, "reason": "Cursor CLI is missing " + settings.TEAM_UNLISTED}))
             # A route that is not the page's own is refused, and the page still ends as before.
-            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-            conn.request("POST", "/teams", headers={"Origin": f"http://127.0.0.1:{port}", "Content-Type": "application/json"}, body="{}")
-            self.assertEqual(conn.getresponse().status, 403)
-            conn.close()
+            self.assertEqual(request("POST", "/elsewhere", "{}")[0], 403)
             self.assertEqual(request("POST", "/step", json.dumps({"id": page["id"], "action": "quit"}))[0], 200)
             server.join(timeout=5)
             self.assertFalse(server.is_alive())

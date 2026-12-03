@@ -31,9 +31,9 @@ quit.onclick = async () => {
   }
 };
 // The installer console prints a random setup key; it is kept in a session cookie.
-async function api(method, data, path = "/step") {
+async function api(method, data, path = "/step", signal) {
   const res = await fetch(path, {method, headers: {"Content-Type": "application/json"},
-    body: data === undefined ? undefined : JSON.stringify(data), cache: "no-store"});
+    body: data === undefined ? undefined : JSON.stringify(data), cache: "no-store", signal});
   if (res.status === 401) throw Error("key");
   if (!res.ok) {
     const error = Error("The installer refused the request. Open http://127.0.0.1:8765/ in this browser and try again.");
@@ -81,7 +81,7 @@ function field(item, project) {
   const node = row.cloneNode(true), find = selector => node.querySelector(selector);
   const key = (project ? project.url + " " : "") + item.name;
   const box = find(".editor"), toggle = find(".change"), submit = find(".save"), drop = find(".remove");
-  const cancel = find(".cancel"), problem = find(".error");
+  const cancel = find(".cancel"), problem = find(".error"), help = find(".help");   // Found now: the fragment empties once the row is in the page.
   const text = find(".input"), area = find(".multi"), pick = find(".choice"), disk = find(".file");
   const masked = item.kind === "secret";
   // A row with teams (the Cursor billing team) lists them when it is opened, so the page itself loads without asking.
@@ -116,27 +116,34 @@ function field(item, project) {
     control.focus();
   };
   const takeTheID = why => {  // The list could not be read: the row takes the team's numeric ID.
-    pick.hidden = true; text.hidden = false; control = text; find(".help").textContent = why;
+    pick.hidden = true; text.hidden = false; control = text; help.textContent = why;
     text.value = item.value; control.focus();
+  };
+  const takeTheList = () => {  // The list can be read again: the row offers it, with its own help.
+    pick.hidden = false; text.hidden = true; control = pick; help.textContent = item.help;
   };
   const loadTeams = async () => {
     const version = ++importVersion; importing = true; updateControls();
     pick.replaceChildren(new Option("Reading the teams from Cursor…", ""));
+    // The installer stops asking Cursor after ten seconds; the page stops waiting a little after that.
+    const waiter = new AbortController(), timer = setTimeout(() => waiter.abort(), 15000);
     try {
-      const listed = await (await api("GET", undefined, item.teams)).json();
+      const listed = await (await api("POST", {}, item.teams, waiter.signal)).json();  // A POST passes the installer's same-origin check.
       if (version !== importVersion) return;
       if (!listed.choices) return takeTheID(listed.reason);
       pick.replaceChildren(...listed.choices.map(([value, name]) => new Option(name, value)));
-      pick.value = item.value;
-      if (pick.value !== item.value) {  // Nothing saved that the list shows: nothing is chosen for the user.
+      if (listed.choices.some(([value]) => value === item.value)) pick.value = item.value;
+      else {  // Nothing saved that the list shows: nothing is chosen for the user.
         const choose = new Option("Choose a team", ""); choose.disabled = true;
         pick.add(choose, 0); pick.value = "";
       }
+      takeTheList();
     } catch (error) {
       if (version !== importVersion) return;
       if (error.message === "key") show_unlock("Enter the setup key printed in the installer console.");
       else takeTheID("The installer could not read the list of teams. Enter the team's numeric ID instead.");
     } finally {
+      clearTimeout(timer);
       if (version === importVersion) { importing = false; updateControls(); }
     }
   };

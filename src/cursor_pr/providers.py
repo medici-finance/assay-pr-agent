@@ -107,6 +107,8 @@ def team_command(args, key, directory, timeout=30):
         run = subprocess.run([executable, "team", *args, "--format", "json"], cwd=directory, env=env,
                              timeout=timeout, capture_output=True, check=True, stdin=subprocess.DEVNULL)
         return json.loads(run.stdout)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Cursor did not answer in time. Check the network access and try again.") from None
     except (ValueError, OSError, subprocess.SubprocessError):
         raise ValueError("Cursor could not verify team membership. Check the key and network access.") from None
 
