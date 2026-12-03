@@ -177,8 +177,14 @@ def source(environ=None):
     return value
 
 
+# The key under which settings() keeps one read of the list's file for both settings.
+_TEXT = object()
+
+
 def _file_text(environ):
     """The text of the list's file (FILE, or the checkout's .env), or None when the default file is absent."""
+    if type(environ) is dict and _TEXT in environ:  # os.environ takes string keys only
+        return environ[_TEXT]
     named = environ.get(FILE)
     if named is not None and not Path(named).is_absolute():
         raise TrustError(f"{FILE} must be an absolute path")
@@ -218,6 +224,17 @@ def loop_accounts(environ=None):
     if not value.strip():
         raise TrustError(f"{LOOPS} is empty")
     return parse(value, LOOPS)
+
+
+def settings(environ=None):
+    """The trusted submitters (as load()) and the loop accounts (as loop_accounts()) from one read of
+    the list's file, so an operator replacing the file between two reads cannot mix an old list with new
+    loop accounts. TrustError as either function raises it."""
+    environ = os.environ if environ is None else environ
+    one = dict(environ)
+    if NAME not in environ:  # both come from the file: read it once
+        one[_TEXT] = _file_text(environ)
+    return load(one), loop_accounts(one)
 
 
 def load(environ=None):

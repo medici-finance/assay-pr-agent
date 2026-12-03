@@ -1,7 +1,7 @@
 """Say whether an agent loop may act on an account or a GitHub issue or pull request.
 
 Usage: python3 ci/trusted.py check <login@github.com|id:numeric-id@installation>
-       python3 ci/trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX]
+       python3 ci/trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX [--require-admission]]
        python3 ci/trusted.py digest <file.json>
        python3 ci/trusted.py validate <dotenv file>
 
@@ -24,7 +24,11 @@ the digest of the title and body, and `author trusted: yes` when the author is o
 `author trusted: no, admitted` when a trusted person admitted the item. An admission grants
 automation, never a merge. A loop reads the item first, then passes what it read with
 `--expect-head` and `--expect-digest`; the answer is then 0 only if that is what was accepted, so
-an edit or a push between the read and the check, re-admitted or not, is refused. `validate` reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a
+an edit or a push between the read and the check, re-admitted or not, is refused. With
+`--require-admission` (which needs `--expect-digest`) the author's standing counts for nothing: the
+item passes only on a trusted person's admission after its last change, so for an issue a loop or a
+shared account opened the admission is bound to the text read, and any edit after it, by that
+account included, lapses it. `validate` reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a
 usable list; it never prints an entry. `digest` prints
 the digest of a file holding the item's JSON as `gh issue view N --json title,body` or `gh pr view
 N --json title,body,headRefOid` prints it: sha256 of the UTF-8 JSON array [title, body], written
@@ -124,7 +128,8 @@ EDITS = """query($owner: String!, $name: String!, $number: Int!, $endCursor: Str
   }
 }"""
 USAGE = ("usage: trusted.py check <login@github.com|id:N@installation> | "
-         "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX] | trusted.py digest <file.json> | "
+         "trusted.py item <owner/repo#N> [--expect-head SHA] [--expect-digest HEX [--require-admission]] | "
+         "trusted.py digest <file.json> | "
          "trusted.py validate <dotenv file>")
 
 
@@ -141,12 +146,17 @@ def instant(value):
         raise Undecided("GitHub returned a time this script does not recognise") from None
 
 
-def trusted_list():
-    entries = trusted.load()
+def configuration(environ=None):
+    """The list and the loop accounts, from one read of where they are kept, checked the same way for
+    every command, validate included."""
+    entries, loops = trusted.settings(environ)
     if entries is None:
         raise trusted.TrustError(f"no trusted list is configured: set {trusted.NAME} in the environment, "
                                  f"in the file {trusted.FILE} names, or in the .env at the repository root")
-    return entries
+    if any(e.installation != HOST for e in loops):
+        # The checker judges github.com only: a loop account named elsewhere would silently do nothing.
+        raise trusted.TrustError(f"{trusted.LOOPS} names an account off {HOST}, which this check never applies")
+    return entries, loops
 
 
 def gh(args, what):
@@ -288,7 +298,7 @@ def at(head):
     return "" if head is None else f"; act only on head {head}"
 
 
-def decide(entries, address, loops=frozenset()):
+def decide(entries, address, loops=frozenset(), admission=False):
     match = ITEM.fullmatch(address)
     if not match:
         raise ValueError("name an item as owner/repo#number")
@@ -321,8 +331,9 @@ def decide(entries, address, loops=frozenset()):
     loop_issue = not pull and account_id(author) in loop_ids
     timeline = events(owner, name, number, pull)
     history = lambda: editors(owner, name, number, "pullRequest" if pull else "issue")  # noqa: E731
-    # A loop account's edit is not a person's: it counts as an edit by someone off the list.
-    if (not loop_issue and account_id(author) in ids and own
+    # A loop account's edit is not a person's: it counts as an edit by someone off the list. With
+    # `admission` (--require-admission) the author's standing counts for nothing: only an admission does.
+    if (not admission and not loop_issue and account_id(author) in ids and own
             and not edited_by_others(node, timeline, admitters, history)):
         if account_id(author) in loop_ids:
             return (True, f"{address}: the {kind} author {login} is a loop account{at(head)}",
@@ -375,9 +386,9 @@ def digest(title, body):
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def item(entries, address, expect_head=None, expect_digest=None, loops=frozenset()):
+def item(entries, address, expect_head=None, expect_digest=None, loops=frozenset(), admission=False):
     """decide(), bound to the snapshot it judged: the head and the digest of the title and body."""
-    allowed, why, node = decide(entries, address, loops)
+    allowed, why, node = decide(entries, address, loops, admission)
     if not allowed:
         return False, why
     # The item, its events, comments and reviews are separate reads. An edit or push between the
@@ -423,6 +434,10 @@ def options(argv):
     expected = {}
     rest = argv[3:]
     while rest:
+        if rest[0] == "--require-admission" and rest[0] not in expected:
+            expected[rest[0]] = True
+            rest = rest[1:]
+            continue
         if len(rest) < 2 or rest[0] not in ("--expect-head", "--expect-digest") or rest[0] in expected:
             return None
         expected[rest[0]] = rest[1]
@@ -430,7 +445,11 @@ def options(argv):
     head, text = expected.get("--expect-head"), expected.get("--expect-digest")
     if (head is not None and not FULL_SHA.fullmatch(head)) or (text is not None and not DIGEST.fullmatch(text)):
         return None
-    return argv[2], head, text
+    admission = expected.get("--require-admission", False)
+    if admission and text is None:
+        # An admission is bound to the text it admitted only through the digest of what was read.
+        return None
+    return argv[2], head, text, admission
 
 
 def main(argv):
@@ -445,15 +464,11 @@ def main(argv):
         if argv[1] == "validate":
             # The reviewer's own reader, on the file as it is: a recipe that copies the list elsewhere
             # validates it first, so a duplicate or a malformed entry stops it.
-            environ = {trusted.FILE: str(Path(argv[2]).resolve())}
-            entries, loops = trusted.load(environ), trusted.loop_accounts(environ)
+            entries, loops = configuration({trusted.FILE: str(Path(argv[2]).resolve())})
             print(f"valid: {len(entries)} entries, {len(loops)} loop account{'' if len(loops) == 1 else 's'}")
             return 0
-        entries, loops = trusted_list(), trusted.loop_accounts()
-        if any(e.installation != HOST for e in loops):
-            # The checker judges github.com only: a loop account named elsewhere would silently do nothing.
-            raise trusted.TrustError(f"{trusted.LOOPS} names an account off {HOST}, which this check never applies")
-        allowed, why = check(entries, argv[2], loops) if argv[1] == "check" else item(entries, *parsed, loops=loops)
+        entries, loops = configuration()
+        allowed, why = check(entries, argv[2], loops) if argv[1] == "check" else item(entries, *parsed[:3], loops=loops, admission=parsed[3])
     except (trusted.TrustError, Undecided, ValueError) as err:
         print(f"trusted: {err}", file=sys.stderr)
         return 2
