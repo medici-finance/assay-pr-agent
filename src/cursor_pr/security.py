@@ -59,11 +59,13 @@ def read_policy(root, checkout, base, deadline_seconds=review_rules.READ_SECONDS
     """The trust-boundary file at the trusted base commit, and a report of how the read ended.
 
     The state is "available", "absent" (the base has no such file), "not-a-file", "too-large",
-    "not-text", "empty", "base-unavailable" or "timed-out". No ref, worktree or head is ever read.
+    "not-text", "empty", "base-unnamed" (the caller gave no commit), "base-unavailable" (a commit
+    no checkout holds) or "timed-out". No ref, worktree or head is ever read.
     """
-    report = {"path": POLICY_FILE, "base": base or None, "state": "base-unavailable"}
+    report = {"path": POLICY_FILE, "base": base or None, "state": "base-unnamed"}
     if not valid_sha(base):
         return None, report
+    report["state"] = "base-unavailable"
     deadline = time.monotonic() + deadline_seconds
     phases = review_rules.read_phases(tuple(dict.fromkeys((root, checkout))), deadline,
                                       review_rules.lazy_fetch_option_supported())
@@ -430,7 +432,8 @@ POLICY_LINES = {
     "too-large": "Trust boundary: {path} on the target is over the {limit:,}-byte limit and was not read.",
     "not-text": "Trust boundary: {path} on the target is not UTF-8 text and was not read.",
     "empty": "Trust boundary: {path} on the target is empty.",
-    "base-unavailable": "Trust boundary: the target commit could not be read.",
+    "base-unnamed": "Trust boundary: the forge reported no target commit for the change.",
+    "base-unavailable": "Trust boundary: the target commit {base} could not be read.",
     "timed-out": "Trust boundary: reading the target commit timed out.",
     "not-read": "Trust boundary: not read.",
 }

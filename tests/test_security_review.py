@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import acknowledge, cli, context, discovery, engine, security, source
+from cursor_pr import acknowledge, cli, context, discovery, engine, guidance_target, security, source
 from cursor_pr.config import DEFAULT_SECURITY_MAX_INPUT_TOKENS, project_from
 from cursor_pr.poll import Jobs, cycle, run_review
 
@@ -149,6 +149,61 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         code, report = self.check()
         self.assertEqual((code, report["security"]["policy"]["state"]), (0, "absent"))
         self.assertNotIn("Trust boundary of this repository", self.prompts()[0])
+
+    def test_a_target_the_forge_never_named_is_not_said_to_be_one_that_could_not_be_read(self):
+        self.default_branch(self.base)
+        _, report = security.read_policy(self.root, self.root, "")
+        self.assertEqual((report["state"], report["base"]), ("base-unnamed", None))
+        self.assertEqual(security.policy_line(report),
+                         "Trust boundary: the forge reported no target commit for the change.")
+        _, report = security.read_policy(self.root, self.root, "a" * 40)
+        self.assertEqual(report["state"], "base-unavailable")
+        self.assertEqual(security.policy_line(report),
+                         "Trust boundary: the target commit ` aaaaaaaaaaaa ` could not be read.")
+        rows = cli.guidance_rows({"state": "base-unnamed", "passes": {}, "tree_capped": False, "omitted": [],
+                                  "unread_matching_rules": 0})
+        self.assertEqual(rows, ["Repository guidance was not read: the forge reported no target commit for the change."])
+
+    def test_a_gitlab_change_reads_the_trust_boundary_from_its_target_branch_tip(self):
+        from unittest.mock import Mock
+        from cursor_pr.config import project_from
+        # The target moved on after the change branched: its tip, not the merge base, is the trust boundary.
+        self.git("switch", "-q", "-c", "feature")
+        self.git("switch", "-q", "main")
+        self.git("reset", "-q", "--hard", self.base)
+        self.write({security.POLICY_FILE: BASE_POLICY + "The tip alone says: sign every release.\n"})
+        self.git("commit", "-qam", "tighten the boundary")
+        tip = self.git("rev-parse", "HEAD")
+        self.assertNotEqual(tip, self.base)
+        project = project_from(dict(provider="gitlab", url="https://gitlab.com/acme/app", checkout=str(self.root),
+                                    requester_ids=[7], security_review=True))
+        change = dict(url=project.change_url(3), state="opened", headSha=self.head, baseRef="main",
+                      changedFiles=2, diffBaseSha=self.base)
+        files = source.local_change(self.root, self.base, self.head)
+        patchset = dict(headSha=self.head, complete=True, changedFiles=len(files.files),
+                        files=[dict(filename=file.path, patch=file.patch, status=file.status,
+                                    patchAbsent=file.absent) for file in files.files])
+        branch = Mock()
+        branch.json.return_value = {"name": "main", "commit": {"id": tip}}
+        args = cli.parser().parse_args(["--repo", str(self.root), "--change", "acme/app#3", "--security",
+                                        "--max-input-tokens", "60000", "--cache-dir", str(self.root / "cache")])
+        args.forge_project, args.expected_change_url = project, change["url"]
+        with patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.com/api/v4"}), \
+             patch.object(source, "run_forge", side_effect=[change, patchset, change, change]), \
+             patch.object(source, "reviewer_token", return_value="fixture"), \
+             patch.object(source.httpx, "get", return_value=branch) as http, \
+             patch.object(guidance_target, "forge_default_branch", return_value="main"):
+            report, code = cli.execute(args)
+        self.assertEqual((code, report["state"]), (0, "reviewed"), report)
+        self.assertEqual(http.call_count, 2)
+        self.assertEqual(http.call_args.args[0],
+                         "https://gitlab.com/api/v4/projects/acme%2Fapp/repository/branches/main")
+        policy = report["security"]["policy"]
+        self.assertEqual((policy["state"], policy["base"]), ("available", tip))
+        [prompt] = self.prompts()
+        self.assertIn("The tip alone says: sign every release.", prompt.split("(untrusted data)")[0])
+        text = "\n".join(security.comment(report))
+        self.assertIn(f"Trust boundary: ` .assay-security.md ` from the target commit ` {tip[:12]} `.", text)
 
     def test_findings_rest_on_quoted_patch_lines_with_a_rule_and_what_is_uncertain(self):
         self.default_branch(self.base)

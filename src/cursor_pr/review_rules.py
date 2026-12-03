@@ -195,13 +195,14 @@ def first_read(steps, attempt):
 
 def load(root, checkout, base, paths):
     """Resolve the trusted commit before any rule lookup. There is no ref or worktree fallback."""
-    report = {"base": base or None, "state": "base-unavailable", "files": [], "omitted": [],
+    report = {"base": base or None, "state": "base-unnamed", "files": [], "omitted": [],
               "unread_matching_rules": 0, "tree_capped": False, "timed_out": False, "passes": {}}
     if not paths:
         report["state"] = "no-review-scope"
         return [], report
     if not valid_sha(base):
         return [], report
+    report["state"] = "base-unavailable"
     # Probed once, before the lookup's own time budget starts.
     local_only_supported = lazy_fetch_option_supported()
     deadline = time.monotonic() + READ_SECONDS

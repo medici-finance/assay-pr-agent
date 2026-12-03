@@ -656,7 +656,8 @@ GUIDANCE_UNAVAILABLE = {
     "not-default-branch": "Repository guidance not applied: the change does not target the default branch.",
     "default-branch-unknown": "Repository guidance not applied: the default branch could not be determined.",
     "timed-out": "Repository guidance was not read: the lookup ran out of time.",
-    "base-unavailable": "Repository guidance was not read: the target commit could not be resolved or listed."}
+    "base-unavailable": "Repository guidance was not read: the target commit could not be resolved or listed.",
+    "base-unnamed": "Repository guidance was not read: the forge reported no target commit for the change."}
 
 
 def verification_floor(plans, files, cap, model):

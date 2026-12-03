@@ -9,7 +9,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 
@@ -136,10 +136,17 @@ class TierTests(unittest.TestCase):
                                             "--cache-dir", str(self.root.parent / provider)])
             args.forge_project = project
             args.expected_change_url = change["url"]
+            # A merge request names no target tip: GitLab's comes from its branch, GitHub's from the change.
+            branch = Mock()
+            branch.json.return_value = {"name": "main", "commit": {"id": target}}
             with patch.object(source, "run_forge", side_effect=[change, patchset, change]), \
+                 patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.com/api/v4"}), \
+                 patch.object(source, "reviewer_token", return_value="fixture"), \
+                 patch.object(source.httpx, "get", return_value=branch) as http, \
                  patch.object(guidance_target, "forge_default_branch", return_value="main") as default:
                 report, code = cli.execute(args)
             default.assert_called_once_with(project)
+            self.assertEqual(http.call_count, 2 if provider == "gitlab" else 0)
             self.assertEqual(code, 0)
             results.append(report)
         self.assertEqual([kind for kind, _ in self.prompts()], ["review", "verification"] * 3)
@@ -214,7 +221,8 @@ class TierTests(unittest.TestCase):
                                         for row in rows))
 
     def test_summary_says_when_guidance_could_not_be_read(self):
-        for state, reason in (("timed-out", "ran out of time"), ("base-unavailable", "could not be resolved or listed")):
+        for state, reason in (("timed-out", "ran out of time"), ("base-unavailable", "could not be resolved or listed"),
+                              ("base-unnamed", "the forge reported no target commit")):
             rows = cli.guidance_rows({"state": state, "passes": {}, "tree_capped": False, "omitted": [],
                                       "unread_matching_rules": 0})
             self.assertEqual(len(rows), 1)
