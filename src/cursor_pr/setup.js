@@ -83,7 +83,9 @@ function field(item, project) {
   const box = find(".editor"), toggle = find(".change"), submit = find(".save"), drop = find(".remove");
   const cancel = find(".cancel"), problem = find(".error");
   const text = find(".input"), area = find(".multi"), pick = find(".choice"), disk = find(".file");
-  const masked = item.kind === "secret", control = item.choices ? pick : item.multiline || item.kind === "json" ? area : text;
+  const masked = item.kind === "secret";
+  // A row with teams (the Cursor billing team) lists them when it is opened, so the page itself loads without asking.
+  let control = item.choices || item.teams ? pick : item.multiline || item.kind === "json" ? area : text;
   node.firstElementChild.dataset.key = key;
   find(".label").textContent = item.label;
   find(".value").textContent = masked ? {stored: "Stored", none: "Not set", env: "From the container environment"}[item.state] || item.value
@@ -109,8 +111,34 @@ function field(item, project) {
   toggle.onclick = () => {
     lockOtherRows(true);
     toggle.hidden = true; box.hidden = false; problem.textContent = "";
-    if (!masked) control.value = item.value;
+    if (item.teams) loadTeams();
+    else if (!masked) control.value = item.value;
     control.focus();
+  };
+  const takeTheID = why => {  // The list could not be read: the row takes the team's numeric ID.
+    pick.hidden = true; text.hidden = false; control = text; find(".help").textContent = why;
+    text.value = item.value; control.focus();
+  };
+  const loadTeams = async () => {
+    const version = ++importVersion; importing = true; updateControls();
+    pick.replaceChildren(new Option("Reading the teams from Cursor…", ""));
+    try {
+      const listed = await (await api("GET", undefined, item.teams)).json();
+      if (version !== importVersion) return;
+      if (!listed.choices) return takeTheID(listed.reason);
+      pick.replaceChildren(...listed.choices.map(([value, name]) => new Option(name, value)));
+      pick.value = item.value;
+      if (pick.value !== item.value) {  // Nothing saved that the list shows: nothing is chosen for the user.
+        const choose = new Option("Choose a team", ""); choose.disabled = true;
+        pick.add(choose, 0); pick.value = "";
+      }
+    } catch (error) {
+      if (version !== importVersion) return;
+      if (error.message === "key") show_unlock("Enter the setup key printed in the installer console.");
+      else takeTheID("The installer could not read the list of teams. Enter the team's numeric ID instead.");
+    } finally {
+      if (version === importVersion) { importing = false; updateControls(); }
+    }
   };
   cancel.onclick = () => {
     importVersion++;

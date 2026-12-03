@@ -324,10 +324,18 @@ def serve(state, *, force_login=False):
             if self.path in assets:
                 name, mime = assets[self.path]
                 return self.reply(200, Path(__file__).with_name(name).read_bytes(), mime + "; charset=utf-8")
-            if self.path != "/step":
+            if url.path not in ("/step", "/teams"):
                 return self.reply(403)
             if not self.unlocked():
                 return self.reply(401)
+            if url.path == "/teams":
+                # The settings page's Cursor team row asks for the account's teams when it is opened.
+                with session.cv:
+                    showing = session.view["status"] == "settings"
+                if not showing:
+                    return self.reply(409)
+                choices, reason = settings.team_choices(state)
+                return self.reply(200, json.dumps({"choices": choices, "reason": reason}).encode())
             session.reread(state)
             with session.cv:
                 view = session.view.copy()
