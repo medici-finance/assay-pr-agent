@@ -473,6 +473,10 @@ class MarkerTests(Offline):
             ack.settle({self.gh.key: self.gh})
         self.assertEqual([call.args[:3] for call in thanks.call_args_list], [(self.gh, 3, 81), (self.gh, 3, 83)])
         self.assertEqual(jobs.unfinished_acknowledgements(), [(self.gh.key, 3, 84, "failed")])  # Its notice waits for its next try.
+        with closing(sqlite3.connect(self.state / "requests.sqlite3")) as db, db:
+            db.execute("UPDATE acknowledgements SET retry_at=? WHERE comment=84", (time.time() + 3600,))
+        # Nothing of a failed request is fetched for a thumbs-up it does not owe.
+        self.assertEqual(jobs.unfinished_acknowledgements(time.time()), [])
 
     def sql_columns(self, table):
         with closing(sqlite3.connect(self.state / "requests.sqlite3")) as db:
@@ -1100,6 +1104,22 @@ class NoticeTests(Offline):
         self.assertIn("Gave up on the removal of the queued marker", logged.output[-1])
         thanks.assert_called_once_with(self.gh, 3, 81, unittest.mock.ANY)  # Beside the marker that stayed.
         self.assertIsNone(jobs.owed(job))
+
+    def test_a_thumbs_up_the_forge_never_takes_is_given_up_and_the_record_goes(self):
+        jobs = Jobs(self.state)
+        job = (self.gh.key, 3, 81)
+        jobs.enqueue(*job, acknowledge=True)
+        jobs.next()
+        jobs.finish(job, "reviewed")
+        now = [1_800_000_000.0]
+        self.start(patch.object(acknowledge.time, "time", side_effect=lambda: now[0]))
+        ack = Acknowledgement(jobs, self.state)
+        with patch.object(acknowledge, "remove"), patch.object(acknowledge, "thank", side_effect=httpx.ConnectError("down")) as thanks, \
+                self.assertLogs("cursor_pr.acknowledge", level="WARNING") as logged:
+            self.hours(jobs, ack, now)
+        self.assertEqual(thanks.call_count, acknowledge.TRIES)
+        self.assertIn("Gave up on the thumbs-up of acme/github#3 comment 81 after 12 tries", logged.output[-1])
+        self.assertEqual((jobs.owed(job), jobs.unfinished_acknowledgements()), (None, []))
 
     def test_removal_given_up_leaves_a_notice_that_was_never_tried_still_owed(self):
         jobs = Jobs(self.state)
