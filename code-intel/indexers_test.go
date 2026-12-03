@@ -70,6 +70,13 @@ var testTools = Tools{Node: "/opt/node/bin", ScipPython: "/opt/scip-python", Sci
 
 func planFor(t *testing.T, lang, dir string, files ...string) ([]step, string) {
 	t.Helper()
+	steps, src, _ := planIn(t, lang, dir, files...)
+	return steps, src
+}
+
+// planIn is planFor, and also returns the job's work directory.
+func planIn(t *testing.T, lang, dir string, files ...string) ([]step, string, string) {
+	t.Helper()
 	src, work := t.TempDir(), t.TempDir()
 	write(t, src, files...)
 	steps, err := plan(Unit{lang, dir}, testTools, Limits{Timeout: time.Minute, MemoryMB: 512, MaxJavaFiles: 10},
@@ -77,7 +84,7 @@ func planFor(t *testing.T, lang, dir string, files ...string) ([]step, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return steps, src
+	return steps, src, work
 }
 
 func TestPlansInheritNothing(t *testing.T) {
@@ -122,13 +129,14 @@ func TestPythonPlanRunsNeitherPipNorGit(t *testing.T) {
 func TestGoPlanIsOffline(t *testing.T) {
 	// GOWORK=off, GOPROXY=off and an empty module cache are relied on beyond isolation: with
 	// them a module loads another module of the head only through its own go.mod or its
-	// vendor tree, so the modules a definition by name of the head's symbol may be in are
-	// those go.mod metadata lists (answerByModule).
-	steps, _ := planFor(t, "go", "svc", "svc/go.mod")
+	// vendor tree, so a definition by name of the head's symbol may be only in a module whose
+	// go.mod names its module, or that may be it (answerByModule).
+	steps, _, work := planIn(t, "go", "svc", "svc/go.mod")
 	env := envMap(steps[0].env)
-	// The job's own module cache, beside its output, which the worker creates empty.
-	if out := steps[0].argv[slices.Index(steps[0].argv, "--output")+1]; env["GOMODCACHE"] != filepath.Join(filepath.Dir(out), "gomodcache") {
-		t.Errorf("GOMODCACHE=%q, output %q", env["GOMODCACHE"], out)
+	// The module cache is in the job's work directory, which the worker makes fresh for each
+	// unit and removes after it.
+	if env["GOMODCACHE"] != filepath.Join(work, "gomodcache") {
+		t.Errorf("GOMODCACHE=%q, work %q", env["GOMODCACHE"], work)
 	}
 	for k, v := range map[string]string{"GOPROXY": "off", "GOTOOLCHAIN": "local", "CGO_ENABLED": "0", "GOWORK": "off",
 		"GOFLAGS": "-mod=mod"} {
