@@ -60,8 +60,7 @@ class MarkerTests(Offline):
                                 side_effect=lambda **opts: client(transport=httpx.MockTransport(self.respond), **opts)))
         self.calls = []
         self.refuse = {}
-        self.eyes = [dict(id=11, user=dict(id=OTHER), content="eyes"),
-                     dict(id=13, user=dict(id=ME), content="heart", comment=80)]  # The reviewer's, on another comment.
+        self.eyes = [dict(id=11, user=dict(id=OTHER), content="eyes"), dict(id=13, user=dict(id=ME), content="heart")]
         self.awards = [dict(id=21, name="hourglass", user=dict(id=OTHER)), dict(id=23, name="fire", user=dict(id=ME))]
         self.thanks = defaultdict(list)  # Each comment's own awards, by comment.
         self.ids = iter(range(101, 100000))  # Reaction and award IDs never repeat, as on a forge.
@@ -71,14 +70,14 @@ class MarkerTests(Offline):
         self.calls.append((request.method, str(request.url), request.headers, request.content))
         url = str(request.url)
         status = self.refuse.get((request.method, url.split("?")[0]))
-        if status and request.method != "DELETE":  # A refused removal is answered below, once its target is known.
+        if status:
             return httpx.Response(status, json=dict(message="details the log must not quote"), request=request)
         github = "api.github.com" in url
         if url.endswith("/user"):
             # A GitHub App installation token cannot read the account it acts as.
             return httpx.Response(403 if github else 200, json=self.account, request=request)
         given = json.loads(request.content or b"{}")
-        comment = int(url.split("/comments/")[1].split("/")[0]) if github else None  # An account reacts once per comment.
+        comment = int(url.split("/comments/")[1].split("/")[0]) if github else None
         if github:
             rows, field, wanted, same = self.eyes, "content", given.get("content"), lambda row: row.get("comment", 81) == comment
         elif "/notes/" in url:
@@ -88,20 +87,15 @@ class MarkerTests(Offline):
         shown = [row for row in rows if same(row)]
         if request.method == "GET":
             return httpx.Response(200, json=[row for row in shown if not wanted or row[field] == wanted], request=request)
-        # An account reacts once: GitHub answers 200 with the one reaction it has on that comment,
-        # whatever its kind, GitLab 409 for an award of the same name.
-        if request.method == "POST" and (mine := [row for row in shown if row["user"]["id"] == ME and (github or row[field] == wanted)]):
+        if request.method == "POST" and (mine := [row for row in shown if row["user"]["id"] == ME and row[field] == wanted]):
+            # An account reacts once with a content: GitHub answers 200 with the reaction it has of
+            # that content, 201 for another kind (GitHub, "Create reaction for an issue comment"); GitLab 409.
             return httpx.Response(200 if github else 409, json=mine[0], request=request)
         if request.method == "POST":
             rows.append(dict(id=next(self.ids), user=dict(id=ME), **{field: wanted}, **({"comment": comment} if github else {})))
             return httpx.Response(200 if github else 201, json=rows[-1], request=request)
         self.assertRegex(url, r"/(reactions|award_emoji)/[0-9]+$")  # Deleted by ID, never by a search.
-        gone = int(url.rsplit("/", 1)[1])
-        if status:  # Refused. As gone, the forge has no such reaction or award any more, and drops it.
-            if status in (404, 410):
-                rows[:] = [row for row in rows if row["id"] != gone]
-            return httpx.Response(status, json=dict(message="details the log must not quote"), request=request)
-        rows[:] = [row for row in rows if row["id"] != gone]
+        rows[:] = [row for row in rows if row["id"] != int(url.rsplit("/", 1)[1])]
         return httpx.Response(204, request=request)
 
     def sent(self):
@@ -133,8 +127,8 @@ class MarkerTests(Offline):
             ("POST", GITHUB)])  # The command is done: the comment gets a thumbs-up in its place.
         self.assertEqual(self.calls[-1][3], b'{"content":"+1"}')
         self.check_headers("github")
-        self.assertEqual([(row["content"], row.get("comment", 81), row["user"]["id"]) for row in self.eyes],
-                         [("eyes", 81, OTHER), ("heart", 80, ME), ("+1", 81, ME)])  # Comment 80's heart is left alone.
+        self.assertEqual([(row["content"], row["user"]["id"]) for row in self.eyes],
+                         [("eyes", OTHER), ("heart", ME), ("+1", ME)])
         self.assertIsNone(ack.jobs.acknowledgement((self.gh.key, 3, 81)))
 
     def test_gitlab_marker_uses_the_merge_request_award(self):
@@ -266,9 +260,9 @@ class MarkerTests(Offline):
         self.refuse = {("POST", GITHUB): 403}
         with self.assertLogs("cursor_pr.acknowledge", level="WARNING") as logged:
             ack.finished(self.gh, 3, 81, "reviewed")
-        self.assertEqual([line.split(": ", 1)[1] for line in logged.output], ["HTTP 403", "the marker may still be there"])
+        self.assertEqual([line.split(": ", 1)[1] for line in logged.output], ["HTTP 403", "HTTP 403"])
         self.assertIn("may be left in place", logged.output[0])
-        self.assertIn("The thumbs-up on acme/github#3 comment 81 is left out", logged.output[1])  # Not tried: it would be refused too.
+        self.assertIn("The thumbs-up on acme/github#3 comment 81 may be left out", logged.output[1])
         self.assertIsNone(ack.jobs.acknowledgement(job))  # Final: not tried again.
 
     def test_reaction_github_wrote_when_asked_is_removed_even_when_the_time_is_up(self):
@@ -314,7 +308,7 @@ class MarkerTests(Offline):
         self.assertEqual((owed["cleared"], owed["cleared_tries"]), (0, 1))
         self.assertEqual((owed["thanked"], owed["thanked_tries"]), (0, 0))  # Nothing of the thumbs-up was started.
         # The removal waits its minute, and the thumbs-up it left no time for waits with it.
-        self.assertIn((*job, "reviewed"), ack.jobs.unfinished_acknowledgements(acknowledge.time.time()))
+        self.assertNotIn((*job, "reviewed"), ack.jobs.unfinished_acknowledgements(time.time()))
         self.calls.clear()
         later = owed["cleared_retry_at"] + 1
         with patch.object(acknowledge.time, "monotonic", side_effect=lambda: clock[0] + 120), \
@@ -331,8 +325,7 @@ class MarkerTests(Offline):
         self.eyes.append(dict(id=30, user=dict(id=ME), content="+1", comment=81))
         self.thanks[81].append(dict(id=31, name="thumbsup", user=dict(id=ME)))
         ack.finished(self.gh, 3, 81, "reviewed")  # Asked for, to learn whether it is there: answered with it.
-        # The removal's lookup is answered with the thumbs-up, which is no marker and stays; then the thumbs-up.
-        self.assertEqual([call[1] for call in self.sent()[-2:]], [GITHUB, GITHUB])
+        self.assertEqual(self.sent()[-2:], [("DELETE", GITHUB + "/101"), ("POST", GITHUB)])
         ack.finished(self.gl, 3, 81, "partial")
         self.assertEqual(self.sent()[-2:], [("GET", "https://gitlab.com/api/v4/user"),
                                             ("GET", NOTE + "?per_page=100&page=1")])
@@ -396,12 +389,12 @@ class MarkerTests(Offline):
         self.calls.clear()
         ack.finished(self.gh, 3, 81, "undecided")
         self.assertEqual(self.sent(), [("POST", GITHUB), ("DELETE", GITHUB + "/101")])
-        self.assertEqual([row["content"] for row in self.eyes if row.get("comment", 81) == 81], ["eyes"])
+        self.assertEqual([row["content"] for row in self.eyes], ["eyes", "heart"])
         self.assertIsNone(ack.jobs.acknowledgement(job))  # With no thumbs-up owed, its record is gone.
         self.assertEqual(ack.jobs.unfinished_acknowledgements(), [])
 
     def test_the_thumbs_up_waits_for_the_marker_to_be_gone(self):
-        # The thumbs-up takes the marker's place, so it is not put up while the marker may stay.
+        # It takes the marker's place, so it is not put beside a marker still on the comment.
         ack = self.ack()
         job = self.gh.key, 3, 81
         ack.queued(self.gh, 3, 81)
@@ -410,10 +403,12 @@ class MarkerTests(Offline):
         with self.assertLogs("cursor_pr.acknowledge", level="WARNING") as logged:
             ack.finished(self.gh, 3, 81, "reviewed")
         self.assertEqual(self.sent()[-2:], [("POST", GITHUB), ("DELETE", GITHUB + "/101")])  # No thumbs-up yet.
-        self.assertEqual([row["content"] for row in self.eyes if row.get("comment", 81) == 81], ["eyes", "eyes"])
+        self.assertEqual([row["content"] for row in self.eyes], ["eyes", "heart", "eyes"])
         self.assertEqual(len(logged.output), 1)
         owed = ack.jobs.owed(job)
         self.assertEqual([owed[name] for name in ("cleared", "cleared_tries", "thanked", "thanked_tries")], [0, 1, 0, 0])
+        # Nothing of the request is due before the removal's next try.
+        self.assertNotIn((*job, "reviewed"), ack.jobs.unfinished_acknowledgements(owed["cleared_retry_at"] - 1))
         self.refuse = {}
         self.calls.clear()
         with patch.object(acknowledge.time, "time", return_value=owed["cleared_retry_at"] + 1):
@@ -452,25 +447,24 @@ class MarkerTests(Offline):
                 status TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, head TEXT NOT NULL DEFAULT '', prepared TEXT,
                 PRIMARY KEY(project, number, comment))""")
             db.executemany("INSERT INTO requests (project, number, comment, status) VALUES (?,?,?,?)",
-                           [(self.gh.key, 3, 83, "reviewed"), (self.gh.key, 3, 81, "reviewed"), (self.gh.key, 3, 82, "failed")])
+                           [(self.gh.key, 3, 81, "reviewed"), (self.gh.key, 3, 82, "failed"), (self.gh.key, 3, 83, "reviewed")])
             db.execute("""CREATE TABLE acknowledgements (project TEXT NOT NULL, number INTEGER NOT NULL,
                 comment INTEGER NOT NULL, notice_sent INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0,
                 retry_at REAL NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0,
                 notice_tries INTEGER NOT NULL DEFAULT 0, notice_retry_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY(project, number, comment))""")
             db.executemany("INSERT INTO acknowledgements (project, number, comment, tries, cleared) VALUES (?,?,?,?,?)",
-                           [(self.gh.key, 3, 83, 1, 1), (self.gh.key, 3, 81, 2, 0), (self.gh.key, 3, 82, 1, 1)])
-        # 81 and 82 owe their removal still; 83, the first row, owes its thumbs-up only.
+                           [(self.gh.key, 3, 81, 2, 0), (self.gh.key, 3, 82, 1, 1), (self.gh.key, 3, 83, 1, 1)])
+            # 81 owes its removal still; 82 and 83 had theirs removed, the first with a review that failed.
         jobs = Jobs(self.state)
         self.assertEqual([row[1] for row in self.sql_columns("acknowledgements")][-3:], ["thanked", "thanked_tries", "thanked_retry_at"])
         owed = jobs.owed((self.gh.key, 3, 81))
         self.assertEqual([owed[name] for name in ("cleared", "cleared_tries", "thanked", "thanked_tries", "thanked_retry_at")],
                          [0, 2, 0, 0, 0])  # Answered: it owes the thumbs-up too, due at once.
         self.assertEqual(jobs.owed((self.gh.key, 3, 82))["thanked"], 0)  # Failed: nothing of the kind is owed.
-        self.assertEqual(jobs.owed((self.gh.key, 3, 83))["cleared"], 1)
-        # The notice first, then a marker still to be removed, and only then a thumbs-up, whatever the row's age.
+        # The notice first, then the marker still to be removed, then the thumbs-up of the older request.
         self.assertEqual([row[2] for row in jobs.unfinished_acknowledgements(time.time())], [82, 81, 83])
-        with patch.object(acknowledge, "notify"), patch.object(acknowledge, "remove", return_value=False), patch.object(acknowledge, "thank") as thanks:
+        with patch.object(acknowledge, "notify"), patch.object(acknowledge, "remove"), patch.object(acknowledge, "thank") as thanks:
             ack = Acknowledgement(jobs, self.state)
             ack.settle({self.gh.key: self.gh})
         self.assertEqual([call.args[:3] for call in thanks.call_args_list], [(self.gh, 3, 81), (self.gh, 3, 83)])
@@ -574,12 +568,10 @@ class MarkerTests(Offline):
         self.assertEqual(ack.jobs.unfinished_acknowledgements(acknowledge.time.time()), [])  # Neither is due at once.
 
     def test_removal_refused_for_good_is_not_owed_any_longer_and_says_what_may_be_left(self):
-        left_out = "the marker may still be there"  # A thumbs-up is not tried beside a marker that may stay.
-        cases = [(self.gh, {("DELETE", GITHUB + "/101"): 403}, ["HTTP 403", left_out]),
-                 (self.gh, {("DELETE", GITHUB + "/101"): 301}, ["HTTP 301", left_out]),
+        cases = [(self.gh, {("DELETE", GITHUB + "/101"): 403}, ["HTTP 403"]), (self.gh, {("DELETE", GITHUB + "/101"): 301}, ["HTTP 301"]),
                  (self.gh, {("DELETE", GITHUB + "/101"): 404}, []), (self.gl, {("GET", GITLAB): 404}, []),
-                 # The account read is refused: the removal says so once, and the thumbs-up is left out.
-                 (self.gl, {("GET", "https://gitlab.com/api/v4/user"): 403}, ["HTTP 403", left_out])]
+                 # The account read is refused, so the removal and the thumbs-up each say so once.
+                 (self.gl, {("GET", "https://gitlab.com/api/v4/user"): 403}, ["HTTP 403", "HTTP 403"])]
         for project, refuse, lines in cases:
             with self.subTest(refuse=refuse):
                 self.state = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -596,7 +588,7 @@ class MarkerTests(Offline):
                     logging.getLogger("cursor_pr.acknowledge").warning("end of what was logged")
                     ack.finished(project, 3, 81, "reviewed")
                 self.assertEqual([line.split(": ", 1)[1] for line in logged.output[1:]], lines)
-                if lines:  # Two lines when the thumbs-up is left out: the second says it is that.
+                if lines:  # Two lines when the thumbs-up was refused too: the second says it is that.
                     self.assertEqual("thumbs-up" in logged.output[-1], len(lines) == 2)
                 self.assertIsNone(ack.jobs.acknowledgement(job))
                 self.refuse = {}
@@ -608,7 +600,7 @@ class MarkerTests(Offline):
                 self.assertLogs("cursor_pr.acknowledge", level="WARNING"):
             ack.finished(self.gh, 3, 81, "failed")  # The marker goes; the notice fails.
             self.assertEqual(self.sent(), [("POST", GITHUB), ("POST", GITHUB), ("DELETE", GITHUB + "/101")])
-            self.assertEqual([row["content"] for row in self.eyes if row["user"]["id"] == ME and row.get("comment", 81) == 81], [])
+            self.assertEqual([row["content"] for row in self.eyes if row["user"]["id"] == ME], ["heart"])
             self.assertEqual(ack.jobs.acknowledgement((self.gh.key, 3, 81)), (0, 1))
             ack.finished(self.gh, 3, 81, "failed")  # Only the notice is tried again: no reaction is asked for.
         self.assertEqual(len(self.sent()), 3)
@@ -726,7 +718,7 @@ class MarkerTests(Offline):
         self.assertIsNone(Jobs(self.state).acknowledgement((self.gh.key, 3, 82)))  # Only at the upgrade.
         jobs.next()
         jobs.finish((self.gh.key, 3, 81), "failed")
-        with patch.object(acknowledge, "notify") as notify, patch.object(acknowledge, "remove", return_value=False):
+        with patch.object(acknowledge, "notify") as notify, patch.object(acknowledge, "remove"):
             Acknowledgement(jobs, self.state).finished(self.gh, 3, 81, "failed")
         self.assertEqual(notify.call_args.args[:4], (self.gh, 3, 81, self.state))
 
@@ -762,7 +754,7 @@ class MarkerTests(Offline):
                 ack.jobs.finish(job, "reviewed")
             # The reviewer's own marker is there to be removed, beside everyone else's.
             self.eyes[:] = [dict(id=11, user=dict(id=OTHER), content="eyes"),
-                            dict(id=12, user=dict(id=ME), content="eyes"), dict(id=13, user=dict(id=ME), content="heart", comment=80)]
+                            dict(id=12, user=dict(id=ME), content="eyes"), dict(id=13, user=dict(id=ME), content="heart")]
             self.awards[:] = [dict(id=21, name="hourglass", user=dict(id=OTHER)),
                               dict(id=22, name="hourglass", user=dict(id=ME)), dict(id=23, name="fire", user=dict(id=ME))]
             ack.finished(project, number, comment, "reviewed")
@@ -835,7 +827,7 @@ class NoticeTests(Offline):
         jobs.enqueue(self.gh.key, 3, 81, tier="regular", acknowledge=True)
         ack = Acknowledgement(jobs, self.state)
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha="a" * 40)), \
-                patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove", return_value=False):
+                patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove"):
             ack.finished(self.gh, 3, 81, "failed")
         body = post.call_args.args[3]
         self.assertTrue(body.startswith("The request " + self.gh.change_url(3) + "#issuecomment-81 "), body)
@@ -844,7 +836,7 @@ class NoticeTests(Offline):
         # Nor a /help request, which is no review, a review request.
         jobs.enqueue(self.gh.key, 3, 82, tier="help", acknowledge=True)
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha="a" * 40)), \
-                patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove", return_value=False):
+                patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove"):
             ack.finished(self.gh, 3, 82, "failed")
         body = post.call_args.args[3]
         self.assertNotIn("review", body.replace(self.gh.change_url(3), ""), body)
@@ -857,7 +849,7 @@ class NoticeTests(Offline):
         ack = Acknowledgement(jobs, self.state)
         head = "a" * 40
         with patch.object(acknowledge, "run_forge", return_value=dict(headSha=head)) as read, \
-                patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove", return_value=False), \
+                patch.object(acknowledge, "post_comment") as post, patch.object(acknowledge, "remove"), \
                 patch.object(acknowledge, "thank"):  # Every other status here was answered, and is thanked.
             ack.finished(self.gh, 3, 81, "failed")
             jobs.enqueue(self.gh.key, 3, 82, acknowledge=True)
@@ -1045,7 +1037,7 @@ class NoticeTests(Offline):
         jobs = Jobs(self.state)
         self.assertIsNone(jobs.next())
         ack = Acknowledgement(jobs, self.state)
-        with patch.object(acknowledge, "remove", return_value=False) as remove, patch.object(acknowledge, "notify") as notify, \
+        with patch.object(acknowledge, "remove") as remove, patch.object(acknowledge, "notify") as notify, \
                 patch.object(acknowledge, "thank") as thank:
             ack.settle(self.projects)
         self.assertEqual([call.args[:3] for call in remove.call_args_list], [(self.gh, 3, 82), (self.gh, 3, 81)])
@@ -1076,29 +1068,7 @@ class NoticeTests(Offline):
                 cycle(projects, self.state, jobs, since, ack=ack)
         self.assertEqual(tried[:8], [0, 60, 180, 420, 900, 1860, 3780, 7380])  # 1, 2, 4, 8, 16, 32 and then 60 minutes.
         self.assertEqual(len(tried), acknowledge.TRIES)
-        self.assertIn("Gave up on the removal of the queued marker of acme/github#3 comment 81 after 12 tries", logged.output[-2])
-        self.assertIn("The thumbs-up on acme/github#3 comment 81 is left out", logged.output[-1])
-        self.assertIsNone(jobs.acknowledgement(job))
-
-    def test_a_thumbs_up_is_left_out_once_the_removal_of_its_marker_is_given_up(self):
-        jobs = Jobs(self.state)
-        job = (self.gh.key, 3, 81)
-        jobs.enqueue(*job, acknowledge=True)
-        jobs.next()
-        jobs.finish(job, "reviewed")
-        now = [1_800_000_000.0]
-        self.start(patch.object(acknowledge.time, "time", side_effect=lambda: now[0]))
-        ack = Acknowledgement(jobs, self.state)
-        # With the marker still on the comment GitHub would answer the thumbs-up with it: it is not asked for.
-        with patch.object(acknowledge, "remove", side_effect=httpx.ConnectError("down")) as remove, \
-                patch.object(acknowledge, "thank", wraps=acknowledge.thank) as thank, \
-                self.assertLogs("cursor_pr.acknowledge", level="WARNING") as logged:
-            ack.finished(self.gh, 3, 81, "reviewed")
-            self.hours(jobs, ack, now)
-        self.assertEqual(remove.call_count, acknowledge.TRIES)
-        thank.assert_not_called()
-        self.assertIn("Gave up on the removal of the queued marker", logged.output[-2])
-        self.assertIn("The thumbs-up on acme/github#3 comment 81 is left out: the marker may still be there", logged.output[-1])
+        self.assertIn("Gave up on the removal of the queued marker of acme/github#3 comment 81 after 12 tries", logged.output[-1])
         self.assertIsNone(jobs.acknowledgement(job))
 
     def hours(self, jobs, ack, now, cycles=600):
@@ -1107,6 +1077,25 @@ class NoticeTests(Offline):
             for _ in range(cycles):
                 now[0] += 60
                 cycle(projects, self.state, jobs, since, ack=ack)
+
+    def test_a_removal_that_is_given_up_does_not_hold_the_thumbs_up_back(self):
+        jobs = Jobs(self.state)
+        job = (self.gh.key, 3, 81)
+        jobs.enqueue(*job, acknowledge=True)
+        jobs.next()
+        jobs.finish(job, "reviewed")
+        now = [1_800_000_000.0]
+        self.start(patch.object(acknowledge.time, "time", side_effect=lambda: now[0]))
+        ack = Acknowledgement(jobs, self.state)
+        # The removal never gets through. The request was answered all the same.
+        with patch.object(acknowledge, "remove", side_effect=httpx.ConnectError("down")) as remove, \
+                patch.object(acknowledge, "thank") as thanks, \
+                self.assertLogs("cursor_pr.acknowledge", level="WARNING") as logged:
+            self.hours(jobs, ack, now)
+        self.assertEqual(remove.call_count, acknowledge.TRIES)
+        self.assertIn("Gave up on the removal of the queued marker", logged.output[-1])
+        thanks.assert_called_once_with(self.gh, 3, 81, unittest.mock.ANY)  # Beside the marker that stayed.
+        self.assertIsNone(jobs.owed(job))
 
     def test_removal_given_up_leaves_a_notice_that_was_never_tried_still_owed(self):
         jobs = Jobs(self.state)
@@ -1140,7 +1129,7 @@ class NoticeTests(Offline):
         now = [1_800_000_000.0]
         self.start(patch.object(acknowledge.time, "time", side_effect=lambda: now[0]))
         ack = Acknowledgement(jobs, self.state)
-        with patch.object(acknowledge, "remove", return_value=False) as remove, \
+        with patch.object(acknowledge, "remove") as remove, \
                 patch.object(acknowledge, "run_forge", side_effect=subprocess.TimeoutExpired("change", 5)) as read, \
                 self.assertLogs("cursor_pr.acknowledge", level="WARNING") as logged:
             self.hours(jobs, ack, now)
@@ -1169,7 +1158,7 @@ class NoticeTests(Offline):
              patch("cursor_pr.poll.providers.cursor_account", side_effect=lambda: nullcontext()), \
              patch("cursor_pr.poll.forge_credentials", side_effect=lambda *args: nullcontext()), \
              patch("cursor_pr.poll.poll_project") as polled, patch("cursor_pr.poll.logging.basicConfig"), \
-             patch.object(acknowledge, "remove", return_value=False), patch.object(acknowledge, "notify") as notify, \
+             patch.object(acknowledge, "remove"), patch.object(acknowledge, "notify") as notify, \
              self.assertLogs("cursor_pr.poll", level="WARNING"):
             main()
         self.assertEqual([call.args[:4] for call in notify.call_args_list], [(self.gh, 3, 81, self.state.resolve())])

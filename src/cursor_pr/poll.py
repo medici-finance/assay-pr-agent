@@ -571,7 +571,7 @@ class Jobs:
                 USING (project, number, comment) WHERE status NOT IN ('queued','started')
                 AND (?1 IS NULL OR (cleared=0 AND retry_at <= ?1)
                      OR (status='failed' AND notice_sent=0 AND notice_retry_at <= ?1)
-                     OR (status NOT IN ({UNANSWERED}) AND thanked=0 AND thanked_retry_at <= ?1))
+                     OR (status NOT IN ({UNANSWERED}) AND cleared=1 AND thanked=0 AND thanked_retry_at <= ?1))
                 ORDER BY status='failed' AND notice_sent=0 DESC, cleared, requests.rowid""".format(
                         UNANSWERED=self.UNANSWERED),
                 (now,)).fetchall()

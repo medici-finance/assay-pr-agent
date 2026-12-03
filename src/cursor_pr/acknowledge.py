@@ -209,20 +209,11 @@ def react(project, markers, headers, deadline=None, content=MARK["github"][0]):
 
 
 def reaction_id(response, content=MARK["github"][0]):
-    """The ID of the account's reaction of the given kind, from the answer that names it."""
-    row = own_reaction(response)
-    if row["content"] != content:
+    response.raise_for_status()  # GitHub answers 200 when this account has already reacted with that content.
+    row = response.json()
+    if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1 or row.get("content") != content:
         raise ReviewError("The forge did not identify the reviewer's reaction")
     return row["id"]
-
-
-def own_reaction(response):
-    """The reaction the answer names: the account's one on that comment, whatever its kind."""
-    response.raise_for_status()  # GitHub answers 200 with the one it has there, not only of the kind asked for.
-    row = response.json()
-    if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1 or type(row.get("content")) is not str:
-        raise ReviewError("The forge did not identify the reviewer's reaction")
-    return row
 
 
 def add(project, number, comment, deadline=None):
@@ -259,8 +250,7 @@ def remove(project, number, comment, deadline=None, said=False):
     in the answer to creating it, which returns the existing one, so the reaction is asked for and
     then deleted. An answer that is final ends it: there is nothing of ours left, or nothing this
     credential may remove any longer, which gets a log line unless `said`: the same refusal was
-    then logged already, when the request was to be marked. Returns whether the marker may have
-    stayed: the thumbs-up that takes its place is then left out.
+    then logged already, when the request was to be marked.
     """
     root, markers, headers = reviewer(project, number, comment)
     try:
@@ -271,10 +261,8 @@ def remove(project, number, comment, deadline=None, said=False):
             if refused(response):
                 # Refused when the request was to be marked too, this credential has no reaction
                 # there. Refused only now, one written earlier may stay.
-                return False if said else left_in_place(project, number, comment, response)
-            row = own_reaction(response)
-            # Another reaction of the account's there is no marker, the thumbs-up least of all: it stays.
-            ident = row["id"] if row["content"] == MARK["github"][0] else None
+                return None if said else left_in_place(project, number, comment, response)
+            ident = reaction_id(response)
     except httpx.HTTPStatusError as err:
         if not refused(err.response):
             raise
@@ -288,17 +276,14 @@ def remove(project, number, comment, deadline=None, said=False):
         if not refused(response):
             response.raise_for_status()
         else:
-            return left_in_place(project, number, comment, response)
-    return False
+            left_in_place(project, number, comment, response)
 
 
 def left_in_place(project, number, comment, response):
-    """Say whether a final answer other than gone with its comment or merge request may leave a marker behind."""
+    # Gone with its comment or merge request: nothing to say. Anything else final may leave a marker behind.
     if response.status_code not in (404, 410):
         log.warning("The queued marker on %s#%d comment %d may be left in place: HTTP %d",
                     project.slug, number, comment, response.status_code)
-        return True
-    return False
 
 
 def legacy_command(tier):
@@ -372,15 +357,13 @@ class Acknowledgement:
         if deadline is None:
             deadline = time.monotonic() + FINISH_SECONDS
 
-        left_out = []  # The removal refused for good or given up: the thumbs-up is left out, it takes the marker's place.
-
         def clear():
             if project.provider == "gitlab" and self.jobs.pending(project.key, number):
                 # GitLab's marker stays while another request is waiting; its last request clears it.
                 # Each of them gets a record for that, also one queued by a version that kept none.
                 self.jobs.acknowledge_pending(project.key, number)
-            elif remove(project, number, comment, deadline, said):
-                left_out.append(True)
+            else:
+                remove(project, number, comment, deadline, said)
 
         def thumbs_up():
             try:
@@ -410,8 +393,8 @@ class Acknowledgement:
         # both were given up together. The thumbs-up, which only a request that was answered owes,
         # comes last the same way: one the removal leaves no time for is not a try, and the removal
         # is not made again for it. It also waits for the removal: it takes the marker's place, and
-        # is not put beside a marker a later cycle may still take away, nor beside one that a removal
-        # given up or refused for good may have left there.
+        # is not put beside a marker that says the request is still queued. A removal that is given
+        # up does not hold it back: the request was answered.
         parts = (("notice_sent", report_failure, "report the failed review on", None, "failure notice", status == "failed"),
                  ("cleared", clear, "clear the queued marker on", comment, "removal of the queued marker", True),
                  ("thanked", thumbs_up, "give a thumbs-up to", comment, "thumbs-up", status not in UNANSWERED))
@@ -419,12 +402,6 @@ class Acknowledgement:
             if owed[part] or not wanted:
                 continue
             if part == "thanked" and not owed["cleared"]:  # Read now: the removal above may have done it.
-                continue
-            if part == "thanked" and left_out:
-                log.warning("The thumbs-up on %s#%d comment %d is left out: the marker may still be there",
-                            project.slug, number, comment)
-                self.jobs.record_acknowledgement(job, part)
-                owed[part] = 1
                 continue
             if due is not None and owed[part + "_retry_at"] > due:
                 continue
@@ -435,8 +412,6 @@ class Acknowledgement:
                     self.jobs.retry_acknowledgement(job, part, time.time() + min(RETRY_SECONDS * 2 ** (tries - 1), RETRY_CAP_SECONDS))
                     continue
                 log.warning("Gave up on the %s of %s#%d comment %d after %d tries", name, project.slug, number, comment, tries)
-                if part == "cleared":
-                    left_out.append(True)
             if done is not None:
                 self.jobs.record_acknowledgement(job, part)
                 owed[part] = 1
