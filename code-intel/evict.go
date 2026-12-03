@@ -27,11 +27,13 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
+	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -154,6 +156,173 @@ func (s *Store) TipSeq(repo string) int64 {
 		return 0
 	}
 	return seq
+}
+
+// tipIntentsDir holds the warm requests that named a head that already had a state (indexed,
+// queued or running): the API adds one there, the worker records it as the tip once the head is
+// indexed (ApplyTipIntents). So the API never rewrites a queue entry to carry a tip, which the
+// worker in the other container may be rewriting or removing at the same moment. (A review's
+// promotion of a warm entry is the one rewrite left, and keeps the entry's tip.)
+func (s *Store) tipIntentsDir() string { return filepath.Join(s.root, "tip-intents") }
+
+// notes lists the notes whose names start with prefix, in name order. Listed, not globbed: the
+// store root's own name is never read as a pattern.
+func (s *Store) notes(prefix string) []string {
+	entries, err := os.ReadDir(s.tipIntentsDir())
+	if err != nil {
+		return nil
+	}
+	var paths []string
+	for _, e := range entries {
+		if name := e.Name(); strings.HasPrefix(name, prefix) && strings.HasSuffix(name, ".json") {
+			paths = append(paths, filepath.Join(s.tipIntentsDir(), name))
+		}
+	}
+	return paths
+}
+
+// tipIntentMaxAge is how long an intent waits for its head to be indexed: one for a head that
+// failed, or whose queue entry was lost, goes after it.
+const tipIntentMaxAge = 24 * time.Hour
+
+type tipIntent struct {
+	Repo string `json:"repo"`
+	SHA  string `json:"sha"`
+	Tip  int64  `json:"tip"`
+}
+
+// NoteTip is the API's side: a warm request with sequence number seq named sha, which already
+// has a state. It adds a record of its own, never rewriting one, then removes its head's records
+// of lower sequence, which the new one replaces. Records for other heads stay: the newer head
+// may never be indexed, and an older one already indexed must still become the tip until a
+// newer one is recorded. The worker removes those (ApplyTipIntents). Pending notes are bounded as
+// the queue is (limit; 0 for none): at the bound a note for a head with none is refused
+// (errQueueFull), as a full queue refuses an entry; a head that already has a note gets its newer
+// one in its place. Nothing is pruned: no note is removed to make room.
+func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
+	if !fullSHA.MatchString(sha) || seq <= 0 {
+		return errors.New("not a full commit id and sequence")
+	}
+	dir := s.tipIntentsDir()
+	prefix := repoID(repo) + "-"
+	// Zero-padded, so the names of one repository sort by sequence.
+	name := fmt.Sprintf("%s%020d-%s.json", prefix, seq, sha)
+	if limit > 0 {
+		replaces := false
+		for _, p := range s.notes(prefix) {
+			if strings.HasSuffix(filepath.Base(p), "-"+sha+".json") {
+				replaces = true
+				break
+			}
+		}
+		if !replaces && len(s.notes("")) >= limit {
+			return errQueueFull
+		}
+	}
+	b, _ := json.Marshal(tipIntent{Repo: repo, SHA: sha, Tip: seq})
+	if err := writeAtomic(filepath.Join(dir, name), b); err != nil {
+		return err
+	}
+	for _, p := range s.notes(prefix) {
+		if base := filepath.Base(p); strings.HasSuffix(base, "-"+sha+".json") && base < name {
+			os.Remove(p)
+		}
+	}
+	return nil
+}
+
+// TipFloor is the number a new warm request for repo must stay above: the highest of its pending
+// notes and its recorded tip. The notes are read first. The worker records a note's tip before
+// it removes the note, so a note applied while this runs is seen by one read or the other.
+func (s *Store) TipFloor(repo string) int64 {
+	noted := s.NotedSeq(repo)
+	if s.betweenTipReads != nil {
+		s.betweenTipReads()
+	}
+	return max(noted, s.TipSeq(repo))
+}
+
+// NotedSeq is the highest sequence number of repo's pending notes, 0 for none: the API numbers
+// a new warm request above it, so an API restarted with its clock behind does not leave an older
+// note to decide the tip.
+func (s *Store) NotedSeq(repo string) int64 {
+	var top int64
+	for _, p := range s.notes(repoID(repo) + "-") {
+		f := strings.SplitN(strings.TrimPrefix(filepath.Base(p), repoID(repo)+"-"), "-", 2)
+		if n, err := strconv.ParseInt(f[0], 10, 64); err == nil && n > top {
+			top = n
+		}
+	}
+	return top
+}
+
+// ApplyTipIntents is the worker's side, between requests: each noted head now indexed is
+// recorded as its repository's tip (RecordTip, so the sequence decides, not the order) and its
+// record removed. A record numbered at or below the recorded tip is removed: it can no longer
+// become the tip. A record whose head is still queued or running waits for it, however long
+// that takes. Any other record older than
+// tipIntentMaxAge (its head failed, its entry was lost, or the tip could not be written all that
+// time) is removed, and so is one that cannot be read.
+func (s *Store) ApplyTipIntents(now time.Time) {
+	paths := s.notes("")
+	// Failures logged for notes gone since (applied, replaced or expired) are forgotten.
+	s.tipMu.Lock()
+	for p := range s.tipLogged {
+		if !slices.Contains(paths, p) {
+			delete(s.tipLogged, p)
+		}
+	}
+	s.tipMu.Unlock()
+	for _, p := range paths {
+		info, err := os.Stat(p)
+		if err != nil {
+			continue // removed meanwhile
+		}
+		old := now.Sub(info.ModTime()) > tipIntentMaxAge
+		b, err := os.ReadFile(p)
+		if err != nil {
+			if old {
+				os.Remove(p)
+			}
+			continue
+		}
+		var in tipIntent
+		if json.Unmarshal(b, &in) != nil || !fullSHA.MatchString(in.SHA) || in.Tip <= 0 {
+			os.Remove(p)
+			continue
+		}
+		if in.Tip <= s.TipSeq(in.Repo) {
+			// A newer tip is recorded: this one can no longer become it.
+			os.Remove(p)
+			continue
+		}
+		st, err := s.Status(in.Repo, in.SHA)
+		switch {
+		case err == nil && st.State == StateReady:
+			if err := s.RecordTip(in.Repo, in.SHA, in.Tip); err != nil && !old {
+				// Once per note: it is retried on every pass.
+				s.tipMu.Lock()
+				if !s.tipLogged[p] {
+					if s.tipLogged == nil {
+						s.tipLogged = map[string]bool{}
+					}
+					s.tipLogged[p] = true
+					log.Printf("recording the tip of %s: %v (retried until it works or for a day)", in.Repo, err)
+				}
+				s.tipMu.Unlock()
+				continue
+			}
+			os.Remove(p)
+			s.tipMu.Lock()
+			delete(s.tipLogged, p)
+			s.tipMu.Unlock()
+		case err != nil:
+			// The head may still be queued or running: the note waits, however old.
+		case st.State == StateQueued || st.State == StateRunning:
+		case old:
+			os.Remove(p)
+		}
+	}
 }
 
 // recordedTip is the head RecordTip last recorded for a repository's index directory, as a ref

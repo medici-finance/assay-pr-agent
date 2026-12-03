@@ -1259,7 +1259,9 @@ class RepositoryIndexTest(unittest.TestCase):
         first_insert = next(n for n, sql in enumerate(statements) if sql.startswith("INSERT INTO files"))
         begin = max(n for n, sql in enumerate(statements[:first_insert]) if sql == "BEGIN IMMEDIATE")
         waits = [int(s.split("=")[1]) for s in statements[:begin] if s.startswith("PRAGMA busy_timeout")]
-        self.assertEqual(waits[-1], 400_000)  # 1000 s less the 600 s spent, not the wait set at connect
+        # 1000 s less the 600 s spent, not the wait set at connect. Within 1 ms, because the clock base is a
+        # real float and int() truncates, so 400.0 can come out as 399.9999... s.
+        self.assertLessEqual(abs(waits[-1] - 400_000), 1, waits)
 
     def test_a_build_racing_another_revival_still_publishes_the_blob_once(self):
         oid = self.retire_with_postings("def payable(): pass\n")
