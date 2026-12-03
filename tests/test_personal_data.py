@@ -546,6 +546,18 @@ class FallbackTests(unittest.TestCase):
             self.assertIn(Path(tmp), opened)
             self.assertIn(path, opened)
 
+    def test_an_entry_an_earlier_build_left_unreadable_is_written_again(self):
+        # The earlier build wrote entries without a sync; a crash could leave one empty under its name.
+        capped = report(finding(1))["findings"]
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "summary.left-out.d"
+            cli.add_left_out(path, [capped[0]])
+            entry = next(path.glob("*.json"))
+            entry.write_text("")
+            self.assertIsNone(cli.recorded_left_out(path, capped))
+            cli.add_left_out(path, [capped[0]])
+            self.assertEqual(cli.recorded_left_out(path, capped), [capped[0]])
+
     def test_a_record_that_cannot_be_synced_takes_no_entry(self):
         # The sync fails: the publication fails with nothing posted, and no entry is left behind for it.
         capped = report(finding(1))["findings"]

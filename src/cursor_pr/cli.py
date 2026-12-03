@@ -1757,9 +1757,9 @@ def add_left_out(path, left_out):
     # The record itself survives a crash too, even when an earlier attempt or another writer made it and could
     # not sync it, or has not yet.
     sync_directory(path.parent)
-    if entry.is_file():  # Written whole before (a rename puts it there); its name may not be synced yet.
+    if list(entry_ids(entry)) == ids:  # Written whole before; its name may not be synced yet.
         sync_directory(path)
-    else:
+    else:  # Missing, or left unreadable by an earlier build's write that was never synced.
         durable_private_file(entry, json.dumps(ids))
 
 
