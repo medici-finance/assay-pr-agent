@@ -1334,6 +1334,55 @@ func TestASkippedCandidateIsTakenWhenNoLaterOneIs(t *testing.T) {
 	}
 }
 
+// A reclaim reads each candidate's use once per pass: the candidates are ordered as listed, and
+// a busy one is passed over without the rest being read and ordered again. Reading them again
+// before each take grew with the square of the busy candidates, under the reclaim lock.
+func TestAReclaimReadsEachCandidatesUseOncePerPass(t *testing.T) {
+	bare, _, _ := remoteRepo(t)
+	a := Repo{Name: repoName, Remote: "file://" + bare}
+	f, _ := testFetcher(t, a)
+	f.repos = Repos{a.Name: a}
+	const busy = 40
+	var dirs []string
+	for i := 0; i < busy; i++ {
+		r := Repo{Name: fmt.Sprintf("b%02d", i), Remote: "file://" + bare}
+		f.repos[r.Name] = r
+		f.locks[r.Name] = make(chan struct{}, 1)
+		f.locks[r.Name] <- struct{}{} // its fetch runs
+		dirs = append(dirs, madeClone(t, ClonePath(f.root, r, false)))
+	}
+	c := Repo{Name: "c", Remote: "file://" + bare}
+	f.repos[c.Name] = c
+	f.locks[c.Name] = make(chan struct{}, 1)
+	cDir := madeClone(t, ClonePath(f.root, c, false))
+	dirs = append(dirs, cDir) // listed last: the most recently used, so tried last
+	for i, d := range dirs {
+		at := time.Now().Add(-time.Duration(len(dirs)-i) * time.Minute)
+		if err := os.Chtimes(d, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.minFree = 1 << 20
+	f.free = fullWhile(cDir)
+	var reads atomic.Int32
+	prev := lstat
+	lstat = func(p string) (fs.FileInfo, error) {
+		reads.Add(1)
+		return os.Lstat(p)
+	}
+	defer func() { lstat = prev }()
+	took := false
+	if r := f.reclaim(context.Background(), ClonePath(f.root, a, false), &took); r != reclaimOut {
+		t.Fatalf("the reclaim answered %v", r)
+	}
+	if !took {
+		t.Fatal("the idle clone was not taken")
+	}
+	if n := reads.Load(); n > 2*int32(len(dirs)) {
+		t.Fatalf("%d reads of the candidates' uses for %d candidates: more than two each", n, len(dirs))
+	}
+}
+
 // A reclaim whose request is already gone (a fetch that timed out) takes nothing and, with the
 // volume still inside its reserve, says it stopped for the request (reclaimCanceled), not that
 // there was nothing to take: the caller then keeps its own clone.
@@ -1383,9 +1432,10 @@ func TestAGoneRequestKeepsItsOwnClone(t *testing.T) {
 	}
 }
 
-// When both candidates are used after the listing, the one used less recently is still the one
-// taken: their uses are compared as they are now, not against the listing.
-func TestAReclaimComparesTheCandidatesUsesAsTheyAreNow(t *testing.T) {
+// The candidates are ordered as listed, once per pass; the order is not read again for each
+// take. A candidate used after the listing is judged by the use read again under its lock
+// against the next candidate's as listed: one still older than that is taken, used since or not.
+func TestAReclaimTakesTheListedLeastRecentlyUsedThoughUsedSince(t *testing.T) {
 	bare, mainSHA, prSHA := remoteRepo(t)
 	a := Repo{Name: repoName, Remote: "file://" + bare}
 	b := Repo{Name: "b", Remote: "file://" + bare}
@@ -1406,19 +1456,18 @@ func TestAReclaimComparesTheCandidatesUsesAsTheyAreNow(t *testing.T) {
 	f.free = fullWhile(bDir, cDir)
 	used := false
 	f.beforeTake = func() {
-		if !used { // both are used after the listing, b first
+		if !used { // b is used after the listing, still before c's use
 			used = true
-			now := time.Now()
-			os.Chtimes(bDir, now.Add(-10*time.Second), now.Add(-10*time.Second))
-			os.Chtimes(cDir, now, now)
+			since := time.Now().Add(-90 * time.Minute)
+			os.Chtimes(bDir, since, since)
 		}
 	}
 	f.Ensure(context.Background(), a, prSHA)
 	if _, err := os.Stat(cDir); err != nil {
-		t.Fatalf("the clone used most recently was taken: %v", err)
+		t.Fatalf("the clone used more recently as listed was taken: %v", err)
 	}
 	if _, err := os.Stat(bDir); !errors.Is(err, fs.ErrNotExist) {
-		t.Fatalf("the clone used less recently was kept: %v", err)
+		t.Fatalf("the clone listed least recently used was kept: %v", err)
 	}
 }
 

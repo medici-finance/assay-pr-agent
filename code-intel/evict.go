@@ -200,9 +200,11 @@ type tipIntent struct {
 // of lower sequence, which the new one replaces. Records for other heads stay: the newer head
 // may never be indexed, and an older one already indexed must still become the tip until a
 // newer one is recorded. The worker removes those (ApplyTipIntents). Pending notes are bounded as
-// the queue is (limit; 0 for none): at the bound a note for a head with none is refused
-// (errQueueFull), as a full queue refuses an entry; a head whose note holds a place gets its newer
-// one in that place. Nothing is pruned: no note is removed to make room.
+// the queue is (limit; 0 for none), every note on disk counted as it is: one for a head that
+// failed or has no state may become the tip again once the head is queued, and one a newer tip
+// has passed goes on the worker's next pass. At the bound a note for a head with none is refused
+// (errQueueFull), as a full queue refuses an entry; a head with a note gets its newer one in that
+// place, so the count on disk does not grow. Nothing is pruned: no note is removed to make room.
 func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	if !fullSHA.MatchString(sha) || seq <= 0 {
 		return errors.New("not a full commit id and sequence")
@@ -213,16 +215,15 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 	name := fmt.Sprintf("%s%020d-%s.json", prefix, seq, sha)
 	// Fewer notes than the bound on disk is room, read no further.
 	if limit > 0 && len(s.notes("")) >= limit {
-		// Past the bound only in the place of a note of this head that holds one itself.
+		// Past the bound only in the place of a note of this head.
 		replaces := false
-		tips := map[string]int64{}
 		for _, p := range s.notes(prefix) {
-			if strings.HasSuffix(filepath.Base(p), "-"+sha+".json") && s.noteCounts(p, tips) {
+			if strings.HasSuffix(filepath.Base(p), "-"+sha+".json") {
 				replaces = true
 				break
 			}
 		}
-		if !replaces && s.liveNotes(limit) >= limit {
+		if !replaces {
 			return errQueueFull
 		}
 	}
@@ -236,48 +237,6 @@ func (s *Store) NoteTip(repo, sha string, seq int64, limit int) error {
 		}
 	}
 	return nil
-}
-
-// liveNotes counts the pending notes that can still become a tip: above their repository's
-// recorded tip, for a head indexed, queued or running. The rest (a head that failed or has no
-// state, a note a newer tip has passed) only wait for the worker to drop them, and hold no place
-// under the bound. It reads them only when there are limit notes at all, and stops at limit.
-func (s *Store) liveNotes(limit int) int {
-	all := s.notes("")
-	if len(all) < limit {
-		return len(all)
-	}
-	n := 0
-	tips := map[string]int64{} // each repository's recorded tip, read once
-	for _, p := range all {
-		if n >= limit {
-			break
-		}
-		if s.noteCounts(p, tips) {
-			n++
-		}
-	}
-	return n
-}
-
-// noteCounts says whether the note at p holds a place under the bound (see liveNotes). tips
-// caches each repository's recorded tip across calls.
-func (s *Store) noteCounts(p string, tips map[string]int64) bool {
-	b, err := os.ReadFile(p)
-	var in tipIntent
-	if err != nil || json.Unmarshal(b, &in) != nil {
-		return false
-	}
-	tip, ok := tips[in.Repo]
-	if !ok {
-		tip = s.TipSeq(in.Repo)
-		tips[in.Repo] = tip
-	}
-	if in.Tip <= tip {
-		return false
-	}
-	st, err := s.Status(in.Repo, in.SHA)
-	return err == nil && (st.State == StateReady || st.State == StateQueued || st.State == StateRunning)
 }
 
 // TipFloor is the number a new warm request for repo must stay above: the highest of its pending

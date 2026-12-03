@@ -571,10 +571,12 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		f.dropClone(c.dir)
 		f.logf("removed the clone %s of no configured repository, for the clones volume's reserve", filepath.Base(c.dir))
 	}
-	// Least recently used first, by each candidate's use as it is now: the uses are read again
-	// before each take, and the one chosen is read once more under its repository's lock (which a
-	// request holds to mark a clone used). One used meanwhile, now more recently than the next,
-	// goes back among the rest; on its next turn it is taken without that check, so this ends.
+	// Least recently used first, by each candidate's use as listed, once per pass. The one
+	// chosen is read once more under its repository's lock (which a request holds to mark a clone
+	// used): one used meanwhile, now more recently than the next candidate as listed, goes back
+	// among the rest; on its next turn it is taken without that check, so this ends. A busy
+	// candidate (its repository's fetch runs, or a snapshot is read from it) is passed over: each
+	// candidate is visited at most twice, however many there are.
 	remaining := inUse
 	deferred := map[string]bool{}
 	for len(remaining) > 0 && !stopped && !*took { // one per request: then none would be taken
@@ -585,12 +587,6 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		if state() != reclaimInside {
 			break // the last answer below sees a fetch that runs meanwhile too
 		}
-		for i := range remaining {
-			if info, err := os.Lstat(remaining[i].dir); err == nil {
-				remaining[i].used = info.ModTime()
-			}
-		}
-		sort.SliceStable(remaining, func(i, j int) bool { return remaining[i].used.Before(remaining[j].used) })
 		c := remaining[0]
 		remaining = remaining[1:]
 		if f.beforeTake != nil {
@@ -600,8 +596,11 @@ func (f *Fetcher) reclaim(ctx context.Context, keep string, took *bool) reclaimR
 		if c.repo == owner[keep] {
 			dropped, unsure = f.dropUnread(c.dir, true) // the requester's lock, held already
 		} else {
-			var next time.Time // the next candidate's use; none for the last, or a second turn
-			if len(remaining) > 0 && !deferred[c.dir] {
+			// The next candidate's use as listed: none for the last or for a second turn. A deferred
+			// candidate goes to the end of the list, so once the first left is one, all are: each
+			// is then taken without the check.
+			var next time.Time
+			if len(remaining) > 0 && !deferred[c.dir] && !deferred[remaining[0].dir] {
 				next = remaining[0].used
 			}
 			dropped, unsure, newer = f.dropIdle(c.repo, c.dir, next)
@@ -671,11 +670,14 @@ func (f *Fetcher) cloneOwners() map[string]string {
 // the volume is ever removed.
 var cloneName = regexp.MustCompile(`^[0-9a-f]{32}(-sha256)?\.git$`)
 
+// lstat reads a clone's use, its modification time; tests count the reads.
+var lstat = os.Lstat
+
 // otherClones lists the clones other than keep, those of no configured repository apart from the
 // rest, each least recently used first.
 func (f *Fetcher) otherClones(keep string, owner map[string]string) (retired, inUse []cloneDir) {
 	for _, dir := range cloneDirs(f.root) {
-		info, err := os.Lstat(dir)
+		info, err := lstat(dir)
 		if dir == keep || err != nil || !info.IsDir() {
 			continue
 		}
@@ -716,7 +718,8 @@ func (f *Fetcher) fetchesRunning() int {
 // free) and no snapshot is read from the clone; it never waits for either.
 //
 // Its use is read again under the lock, which a request holds to mark a clone used: one used
-// since reclaim last read it, now more recently than next (the next candidate, if any), is kept.
+// since reclaim listed the candidates, now more recently than next (the next candidate as
+// listed, if any), is kept.
 func (f *Fetcher) dropIdle(repo, dir string, next time.Time) (dropped, unsure, newer bool) {
 	lock, ok := f.locks[repo]
 	if !ok {
@@ -727,7 +730,7 @@ func (f *Fetcher) dropIdle(repo, dir string, next time.Time) (dropped, unsure, n
 	default:
 		return false, false, false
 	}
-	info, err := os.Lstat(dir)
+	info, err := lstat(dir)
 	if err != nil {
 		<-lock
 		return false, false, false

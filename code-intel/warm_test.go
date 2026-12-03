@@ -699,24 +699,63 @@ func TestANoteBeyondTheBoundIsRefused(t *testing.T) {
 	}
 }
 
-// Notes that can no longer become a tip hold no place under the bound: one whose head failed or
-// has no state (it waits only to expire), and one at or below the recorded tip.
-func TestStaleNotesDoNotFillTheBound(t *testing.T) {
+// Every note on disk holds a place under the bound, counted as it is. A failed head's note
+// may count again once a review queues the head: with a bound of one it refuses another head's
+// note, before and after the head is queued again, and the place is free once the worker has
+// recorded the tip and dropped the note.
+func TestAFailedHeadsNoteHoldsItsPlace(t *testing.T) {
 	store := testStore(t)
-	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Attempts: maxAttempts, Updated: time.Now()})
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now()})
 	if err := store.NoteTip(repoName, sha1, 1, 1); err != nil {
 		t.Fatal(err)
 	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateFailed, Attempts: 1, Updated: time.Now()})
 	store.WriteStatus(Status{Repo: repoName, SHA: sha2, State: StateReady, Updated: time.Now()})
-	if err := store.NoteTip(repoName, sha2, 2, 1); err != nil {
-		t.Fatalf("a failed head's note filled the bound: %v", err)
+	if err := store.NoteTip(repoName, sha2, 2, 1); !errors.Is(err, errQueueFull) {
+		t.Fatalf("a failed head's note held no place: %v", err)
 	}
-	if err := store.RecordTip(repoName, sha2, 2); err != nil {
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateQueued, Updated: time.Now()})
+	if err := store.NoteTip(repoName, sha2, 2, 1); !errors.Is(err, errQueueFull) {
+		t.Fatalf("a queued head's note counted beside another: %v", err)
+	}
+	if n := noted(t, store); len(n) != 1 || n[0].SHA != sha1 { // the refused note was not written
+		t.Fatalf("notes: %+v", n)
+	}
+	store.WriteStatus(Status{Repo: repoName, SHA: sha1, State: StateReady, Updated: time.Now()})
+	store.ApplyTipIntents(time.Now()) // the worker records sha1's tip and drops its note
+	if err := store.NoteTip(repoName, sha2, 3, 1); err != nil {
+		t.Fatalf("a place was not freed with the note: %v", err)
+	}
+	if n := noted(t, store); len(n) != 1 || n[0].SHA != sha2 {
+		t.Fatalf("notes: %+v", n)
+	}
+}
+
+// A note a newer tip has passed holds its place until the worker's pass drops it: a head's
+// newer note goes in its place (the count on disk does not grow), another head's waits.
+func TestAPassedNoteHoldsItsPlaceUntilTheWorkerDropsIt(t *testing.T) {
+	store := testStore(t)
+	for _, sha := range []string{sha1, sha2} {
+		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Updated: time.Now()})
+	}
+	if err := store.NoteTip(repoName, sha1, 5, 1); err != nil {
 		t.Fatal(err)
 	}
-	store.WriteStatus(Status{Repo: repoName, SHA: sha3, State: StateReady, Updated: time.Now()})
-	if err := store.NoteTip(repoName, sha3, 3, 1); err != nil {
-		t.Fatalf("a note at the recorded tip filled the bound: %v", err)
+	if err := store.RecordTip(repoName, sha1, 5); err != nil { // applied; the note not yet removed
+		t.Fatal(err)
+	}
+	if err := store.NoteTip(repoName, sha2, 6, 1); !errors.Is(err, errQueueFull) {
+		t.Fatalf("an applied note still on disk held no place: %v", err)
+	}
+	if err := store.NoteTip(repoName, sha1, 7, 1); err != nil {
+		t.Fatalf("a head's newer note in its older one's place: %v", err)
+	}
+	if n := noted(t, store); len(n) != 1 || n[0].Tip != 7 {
+		t.Fatalf("notes: %+v", n)
+	}
+	store.ApplyTipIntents(time.Now()) // the worker records 7 and drops the note
+	if err := store.NoteTip(repoName, sha2, 8, 1); err != nil {
+		t.Fatalf("the dropped note's place was not free: %v", err)
 	}
 }
 
@@ -746,28 +785,6 @@ func TestANoteWhoseStatusStaysUnreadableGoesInTheEnd(t *testing.T) {
 	store.ApplyTipIntents(time.Now().Add(7*tipIntentMaxAge + time.Minute))
 	if n := noted(t, store); len(n) != 0 {
 		t.Fatalf("noted: %+v", n)
-	}
-}
-
-// A head's newer note goes past the bound in its older one's place only while that older one
-// holds a place: one already applied (at or below the recorded tip) frees its place, and the
-// head's next note is counted as a new one.
-func TestANoteReplacesOnlyANoteThatCounts(t *testing.T) {
-	store := testStore(t)
-	for _, sha := range []string{sha1, sha2} {
-		store.WriteStatus(Status{Repo: repoName, SHA: sha, State: StateReady, Updated: time.Now()})
-	}
-	if err := store.NoteTip(repoName, sha1, 5, 1); err != nil {
-		t.Fatal(err)
-	}
-	if err := store.RecordTip(repoName, sha1, 5); err != nil { // applied; the note not yet removed
-		t.Fatal(err)
-	}
-	if err := store.NoteTip(repoName, sha2, 6, 1); err != nil {
-		t.Fatalf("an applied note held its place: %v", err)
-	}
-	if err := store.NoteTip(repoName, sha1, 7, 1); !errors.Is(err, errQueueFull) {
-		t.Fatalf("a note in an applied one's place went past the bound: %v", err)
 	}
 }
 
