@@ -491,6 +491,15 @@ class SettingsTests(unittest.TestCase):
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_AUTH_MODE": "login", "REVIEW_LOGIN_PROFILE": "a" * 32})
         with patch.object(settings, "login_env", side_effect=PermissionError("unreadable sign-in home")):
             self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        # A saved setup that cannot be read, or is gone while the page is open, still gets the row's reason.
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        bundle = setup.active_bundle(self.state)
+        (bundle / "settings.json").write_text("{not json")
+        settings._listed.clear()
+        self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        self.assertEqual(settings._listed, {})  # Nothing was read of the setup, so nothing is kept.
+        shutil.rmtree(bundle)
+        self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
 
     def test_the_team_list_is_read_by_one_ask_at_a_time(self):
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
@@ -1273,6 +1282,13 @@ class SettingsSessionTests(unittest.TestCase):
             shown(*waiting[0])  # The settings show: the route answers.
             self.assertEqual(request("POST", "/teams", "{}")[0], 200)
             self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+
+    def test_the_teams_route_answers_a_reason_for_an_unexpected_failure(self):
+        with self.settings_page(patch.object(settings, "team_choices", side_effect=RuntimeError("fixture-private-detail"))) as (request, command):
+            self.assertEqual(request("POST", "/login", json.dumps({"key": "fixture-setup-key"}))[0], 200)
+            status, body = request("POST", "/teams", "{}")
+            self.assertEqual((status, json.loads(body)), (200, {"choices": None, "reason": settings.TEAM_UNLISTED}))
+            self.assertNotIn("fixture-private-detail", body.decode())
 
     def test_the_allowed_hosts_are_the_bound_port_and_bare_names_only_on_port_80(self):
         self.assertEqual(web_setup.allowed_hosts(8765), {"127.0.0.1:8765", "localhost:8765"})

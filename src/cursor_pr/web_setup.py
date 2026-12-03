@@ -367,7 +367,10 @@ def serve(state, *, force_login=False):
                     showing = session.view["status"] == "settings"
                 if not showing:
                     return self.reply(409)
-                choices, reason = settings.team_choices(state)
+                try:
+                    choices, reason = settings.team_choices(state)
+                except Exception:  # Like a save, never echo an unexpected failure's details.
+                    choices, reason = None, settings.TEAM_UNLISTED
                 return self.reply(200, json.dumps({"choices": choices, "reason": reason}).encode())
             if url.path == "/setting":
                 return self.change(data)

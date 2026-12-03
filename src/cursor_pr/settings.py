@@ -225,6 +225,7 @@ def team_choices(state):
 
 
 def _team_choices(state):
+    saved = None  # The saved setup once read; an answer about an unreadable one is not kept.
     try:
         with setup.locked(state, fcntl.LOCK_SH):
             bundle = setup.active_bundle(state)
@@ -253,8 +254,9 @@ def _team_choices(state):
         choices = [("", "Automatic: personal scope, or the only team")] if len(teams) <= 1 else []
         choices += [(team_id, f"{team['name']} ({team_id})") for team_id, team in teams.items()]
         answer = (choices, None)
-    _listed.clear()  # One saved setup is listed at a time.
-    _listed[tuple(saved)] = (time.monotonic(), *answer)
+    if saved is not None:
+        _listed.clear()  # One saved setup is listed at a time.
+        _listed[tuple(saved)] = (time.monotonic(), *answer)
     return answer
 
 
