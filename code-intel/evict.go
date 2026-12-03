@@ -244,13 +244,22 @@ func (s *Store) liveNotes(limit int) int {
 		return len(all)
 	}
 	n := 0
+	tips := map[string]int64{} // each repository's recorded tip, read once
 	for _, p := range all {
 		if n >= limit {
 			break
 		}
 		b, err := os.ReadFile(p)
 		var in tipIntent
-		if err != nil || json.Unmarshal(b, &in) != nil || in.Tip <= s.TipSeq(in.Repo) {
+		if err != nil || json.Unmarshal(b, &in) != nil {
+			continue
+		}
+		tip, ok := tips[in.Repo]
+		if !ok {
+			tip = s.TipSeq(in.Repo)
+			tips[in.Repo] = tip
+		}
+		if in.Tip <= tip {
 			continue
 		}
 		if st, err := s.Status(in.Repo, in.SHA); err == nil &&

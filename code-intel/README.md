@@ -306,8 +306,9 @@ Eviction fails closed. These heads are always kept:
   dropped once its head is neither, including an indexed head whose tip still cannot be written (a full store volume, say);
   a note that cannot be parsed is dropped at once. Pending notes are bounded like the queue
   (`MaxQueue`), counting only notes that can still become a tip (above the recorded tip, for a
-  head indexed, queued or running): one for a failed head, a head with no state, or one a newer
-  tip has passed holds no place. At the bound a note for a head with none is refused and the
+  head indexed, queued or running): one for a failed head, a head with no state or a status
+  that cannot be read, one that cannot be read itself, or one a newer tip has passed holds no
+  place. At the bound a note for a head with none is refused and the
   warm request is answered 429, as a full queue refuses an entry; a head that already has a note
   gets its newer one in its place. No note is removed to make room.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
