@@ -31,8 +31,31 @@ type Worker struct {
 	// only, when set, restricts indexing to these languages (the local index command).
 	only map[string]bool
 	logf func(string, ...any)
+	// remote takes the snapshot of a repository with a remote from the fetch service, which
+	// keeps code-intel's clones in a pod of its own (fetchserve.go).
+	remote func(ctx context.Context, repo Repo, sha, dir string, lim SnapshotLimits) (Snapshot, error)
 	// free is the share of the index volume left free (freeShare when nil); tests replace it.
 	free func() (float64, error)
+	// evict is the index volume's eviction policy; tips reads a checkout's ref tips for it.
+	evict     EvictPolicy
+	tips      func(context.Context, string) (map[string]bool, error)
+	lastEvict time.Time
+}
+
+// maybeEvict runs an eviction pass when one is due. Called only between requests. With both rules
+// off, the pass only puts back what a stopped pass left pending.
+func (w *Worker) maybeEvict(ctx context.Context, now time.Time) {
+	if !w.lastEvict.IsZero() && now.Sub(w.lastEvict) < evictEvery {
+		return
+	}
+	w.lastEvict = now
+	evicted, err := w.store.Evict(ctx, w.evict, w.repos, w.tips, now)
+	if err != nil {
+		w.logf("eviction: %v", err)
+	}
+	if len(evicted) > 0 {
+		w.logf("evicted %d heads: %s", len(evicted), strings.Join(evicted, ", "))
+	}
 }
 
 // Index builds the indexes of one head into its head directory and returns its status.
@@ -74,10 +97,17 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 	if err := os.Mkdir(src, 0o750); err != nil {
 		return fail(err)
 	}
-	snap, err := TakeSnapshot(ctx, repo.Checkout, req.SHA, src, job, w.snapshot)
+	snap, err := w.takeSnapshot(ctx, repo, req.SHA, src, job)
 	st.Snapshot = &snap
 	if err != nil {
-		return fail(fmt.Errorf("snapshot: %w", err))
+		// A fetch service that is starting, restarting, busy or cut off is not the commit's
+		// fault: that does not use up one of the head's attempts. A fetch or snapshot that ran
+		// and failed does. On shutdown Loop gives the attempt back itself.
+		if errors.Is(err, ErrFetchUnavailable) && ctx.Err() == nil {
+			st.Attempts--
+			st.Unavailable = true
+		}
+		return fail(err)
 	}
 	var over []Unit
 	units, err := Detect(ctx, src, &over, func(lang string) bool {
@@ -115,8 +145,16 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 			os.Remove(f)
 		}
 	}
-	var total int64
-	occurrences := 0
+	// Budgets. The API loads a head's units together when they fit MaxOutput and MaxOccurrences,
+	// and otherwise each Go module on its own and the other units together (api.go). So each Go
+	// module has a budget of its own and the other units share one; MaxHead bounds the whole head
+	// on the index volume.
+	type budget struct {
+		bytes       int64
+		occurrences int
+	}
+	budgets := map[string]*budget{}
+	var headBytes int64
 	for i, u := range units {
 		if ctx.Err() != nil {
 			// Out of time: the units already indexed stand, the rest are recorded as timed out.
@@ -130,21 +168,41 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		tool, _ := w.store.toolset.Tool(u.Language)
 		work := filepath.Join(job, fmt.Sprintf("unit-%d", i))
 		out := filepath.Join(head, u.OutputName())
-		if total >= w.limits.MaxOutput || occurrences >= MaxOccurrences {
-			// Nothing left of the head's budget: running the indexer could only be thrown away.
+		group := ""
+		if u.Language == "go" {
+			group = u.Label()
+		}
+		b := budgets[group]
+		if b == nil {
+			b = &budget{}
+			budgets[group] = b
+		}
+		left := w.limits.MaxOutput - b.bytes
+		if w.limits.MaxHead > 0 {
+			left = min(left, w.limits.MaxHead-headBytes)
+		}
+		if left <= 0 || b.occurrences >= MaxOccurrences {
+			// Nothing left of the budget: running the indexer could only be thrown away.
 			st.Indexers = append(st.Indexers, IndexerRun{Language: u.Label(), Indexer: tool.Name, Version: tool.Version,
 				State: "failed", Error: "the head's size budget was spent by earlier units"})
 			continue
 		}
-		// The API loads a head's indexes together: each unit gets what the others left.
-		res := w.runUnit(ctx, u, tool, req, src, work, out, w.limits.MaxOutput-total, MaxOccurrences-occurrences)
-		total += res.Bytes
-		occurrences += res.occurrences
+		// Units loaded together share a budget: each gets what the others left.
+		res := w.runUnit(ctx, u, tool, req, src, work, out, left, MaxOccurrences-b.occurrences)
+		b.bytes += res.Bytes
+		b.occurrences += res.Occurrences
+		headBytes += res.Bytes
+		if u.Language == "go" && res.State == "ok" {
+			var anyOther bool
+			res.Module, res.Requires, anyOther = goModFile(filepath.Join(src, filepath.FromSlash(u.Dir), "go.mod"))
+			res.RequiresAny = &anyOther
+		}
 		st.Indexers = append(st.Indexers, res)
 		os.RemoveAll(work)
 		w.logf("%s@%s %s:%s %s in %.1fs (%d documents, %d bytes, peak %d MiB)%s", req.Repo, req.SHA[:12],
 			u.Language, u.Dir, res.State, res.Seconds, res.Documents, res.Bytes, res.PeakRSS>>20, suffix(res.Error))
 	}
+	forgetSharedModulePaths(st.Indexers)
 	st.State, st.Updated = StateFailed, time.Now().UTC()
 	for _, r := range st.Indexers {
 		if r.State == "ok" {
@@ -155,6 +213,27 @@ func (w *Worker) Index(ctx context.Context, req Request) Status {
 		st.Error = "no language this service indexes"
 	}
 	return st
+}
+
+// takeSnapshot writes the tree of sha into src. A repository with a remote is read from the
+// fetch service only; a failed fetch fails the head and never falls back to another copy of the
+// repository. Only the local index command names a checkout.
+func (w *Worker) takeSnapshot(ctx context.Context, repo Repo, sha, src, job string) (Snapshot, error) {
+	if repo.Remote == "" {
+		snap, err := TakeSnapshot(ctx, repo.Checkout, sha, src, job, w.snapshot)
+		if err != nil {
+			return snap, fmt.Errorf("snapshot: %w", err)
+		}
+		return snap, nil
+	}
+	if w.remote == nil {
+		return Snapshot{}, errors.New("fetch: no fetch service is configured")
+	}
+	snap, err := w.remote(ctx, repo, sha, src, w.snapshot)
+	if err != nil {
+		return snap, fmt.Errorf("fetch: %w", err)
+	}
+	return snap, nil
 }
 
 func suffix(s string) string {
@@ -212,8 +291,8 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 	}
 	if info.Size() > budget {
 		os.Remove(tmp)
-		res.State, res.Error = "failed", fmt.Sprintf("index of %d bytes is over what is left of the head's %d byte limit",
-			info.Size(), w.limits.MaxOutput)
+		res.State, res.Error = "failed", fmt.Sprintf("index of %d bytes is over the %d bytes left of its budget",
+			info.Size(), budget)
 		return res
 	}
 	occurrences := 0
@@ -246,7 +325,7 @@ func (w *Worker) runUnit(ctx context.Context, u Unit, tool Tool, req Request, sr
 		return res
 	}
 	// Only a published index counts against the head's budgets.
-	res.State, res.Bytes, res.File, res.occurrences = "ok", info.Size(), filepath.Base(out), occurrences
+	res.State, res.Bytes, res.File, res.Occurrences = "ok", info.Size(), filepath.Base(out), occurrences
 	return res
 }
 
@@ -292,6 +371,10 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 		}
 	}
 	for ctx.Err() == nil {
+		// The tips warm requests noted for heads now indexed, before eviction judges them.
+		w.store.ApplyTipIntents(time.Now())
+		// Between requests, so no head is being indexed; a due pass runs under load too.
+		w.maybeEvict(ctx, time.Now())
 		req, path, ok := w.store.Next()
 		if !ok {
 			select {
@@ -306,7 +389,12 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			st.State == StateFailed && req.Requested.Before(st.Updated)) {
 			// Already indexed, or failed since it was asked for: a leftover entry (one a promotion
 			// rewrote just as the run ended, say) must not rebuild it. A failed head is asked for
-			// again only by a new request, which the API admits after failedRetry.
+			// again only by a new request, which the API admits after failedRetry. An entry a warm
+			// request queued for a head already indexed (before such requests were noted under
+			// tip-intents) only records the tip.
+			if st.State == StateReady {
+				w.recordTip(req)
+			}
 			removeOrWait(ctx, path, poll)
 			continue
 		}
@@ -352,7 +440,20 @@ func (w *Worker) Loop(ctx context.Context, poll time.Duration) {
 			}
 			continue
 		}
+		if st.State == StateReady {
+			w.recordTip(req)
+		}
 		removeOrWait(ctx, path, poll)
+	}
+}
+
+// recordTip records a head just found indexed as its repository's tip, when a warm request named
+// it.
+func (w *Worker) recordTip(req Request) {
+	if req.Tip > 0 {
+		if err := w.store.RecordTip(req.Repo, req.SHA, req.Tip); err != nil {
+			log.Printf("recording the tip of %s: %v", req.Repo, err)
+		}
 	}
 }
 

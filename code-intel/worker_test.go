@@ -16,6 +16,11 @@ func TestMain(m *testing.M) {
 	if name := filepath.Base(os.Args[0]); strings.HasPrefix(name, "stub-") {
 		os.Exit(stubIndexer(strings.TrimPrefix(name, "stub-"), os.Args[1:]))
 	}
+	// Started by TestTheApiRefreshesAMarkItDoesNotOwn, which alone passes this exact first argument;
+	// nothing in the environment can turn a normal run into the helper.
+	if len(os.Args) == 3 && os.Args[1] == markHelperArg {
+		os.Exit(markAsAnotherUser(os.Args[2]))
+	}
 	os.Exit(m.Run())
 }
 
@@ -284,5 +289,85 @@ func TestExitedWithCode(t *testing.T) {
 	err2 := exec.Command("/bin/sh", "-c", "kill -9 $$").Run()
 	if !exitedWithCode(err1) || exitedWithCode(err2) || exitedWithCode(nil) {
 		t.Fatalf("%v %v", err1, err2)
+	}
+}
+
+// goRepo commits two Go modules, a and b, where b requires a, plus a Python file.
+func goRepo(t *testing.T) (string, string) {
+	t.Helper()
+	dir, _ := gitRepo(t)
+	write := func(rel, body string) {
+		os.MkdirAll(filepath.Dir(filepath.Join(dir, rel)), 0o750)
+		if err := os.WriteFile(filepath.Join(dir, rel), []byte(body), 0o640); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("a/go.mod", "module example.com/a // the library\n\ngo 1.22\n")
+	write("a/a.go", "package a\n")
+	write("b/go.mod", "module \"example.com/b\"\n\ngo 1.22\n\nrequire (\n\texample.com/a v0.0.0 // indirect\n\tgopkg.in/yaml.v3 v3.0.1\n)\n\nrequire example.com/c v1.0.0\n\nreplace (\n\texample.com/a => ../a\n)\n")
+	write("b/b.go", "package b\n")
+	for _, args := range [][]string{{"add", "-A"}, {"commit", "-q", "-m", "go"}} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(gitEnv(t.TempDir()), "GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@e", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@e")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v %s", args, err, out)
+		}
+	}
+	cmd := exec.Command("git", "rev-parse", "HEAD")
+	cmd.Dir = dir
+	out, err := cmd.Output()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return dir, strings.TrimSpace(string(out))
+}
+
+func TestEachGoModuleHasABudgetOfItsOwn(t *testing.T) {
+	repo, sha := goRepo(t)
+	stub := stubTool(t, "ok")
+	w, _ := testWorker(t, repo, Tools{ScipPython: stub, ScipGo: stub}, 10*time.Second)
+	// The stub's index embeds its directory, so its size is read from a first run. Then: room
+	// for one index per budget, not two.
+	var one int64
+	for _, r := range w.Index(context.Background(), Request{Repo: repoName, SHA: sha}).Indexers {
+		one = max(one, r.Bytes)
+	}
+	w.limits.MaxOutput = one + one/2
+	st := w.Index(context.Background(), Request{Repo: repoName, SHA: sha})
+	runs := map[string]IndexerRun{}
+	for _, r := range st.Indexers {
+		runs[r.Language] = r
+	}
+	for _, label := range []string{"python", "go:a", "go:b"} {
+		if runs[label].State != "ok" || runs[label].Occurrences != 1 {
+			t.Fatalf("%s: %+v", label, runs[label])
+		}
+	}
+	// requires_any is recorded for every module, false included: a status without it is one
+	// written before it existed.
+	for _, label := range []string{"go:a", "go:b"} {
+		if r := runs[label].RequiresAny; r == nil || *r {
+			t.Fatalf("%s requires_any: %v", label, r)
+		}
+	}
+	if runs["go:a"].Module != "example.com/a" || len(runs["go:a"].Requires) != 0 {
+		t.Fatalf("go:a: %+v", runs["go:a"])
+	}
+	if b := runs["go:b"]; b.Module != "example.com/b" ||
+		strings.Join(b.Requires, ",") != "example.com/a,gopkg.in/yaml.v3,example.com/c" {
+		t.Fatalf("go:b: %+v", b)
+	}
+	// The head as a whole is still bounded on the index volume.
+	w.limits.MaxHead = one + one/2
+	st = w.Index(context.Background(), Request{Repo: repoName, SHA: sha})
+	ok := 0
+	for _, r := range st.Indexers {
+		if r.State == "ok" {
+			ok++
+		}
+	}
+	if ok != 1 {
+		t.Fatalf("%d units indexed past the head's limit: %+v", ok, st.Indexers)
 	}
 }

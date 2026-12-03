@@ -11,7 +11,7 @@ import httpx
 from . import severity
 from .receipt import attribution as footer_line
 from .gitlab_tls import client_options
-from .scanners import fence, safe_path
+from .scanners import fence, redact, safe_path
 from .source import ReviewError, check_publication, reviewer_token, withheld_identifiers
 
 log = logging.getLogger(__name__)
@@ -79,13 +79,15 @@ def annotation_rows(findings, withheld):
     rows = []
     for f in sorted(findings, key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
-        if not (f.get("anchored", True) and safe_path(f["path"]) and type(line) is int and line > 0
+        # An annotation carries the real path, which cannot be redacted: a path redaction would change gets none.
+        if not (f.get("anchored", True) and safe_path(f["path"]) and redact(f["path"], withheld) == f["path"]
+                and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
             continue
         label = severity.label(f, withheld=withheld)
         rows.append({"path": f["path"], "start_line": line, "end_line": end if type(end) is int and end >= line else line,
                      "annotation_level": ANNOTATION_LEVELS.get(severity.value(f), "warning"),
-                     "message": f"{label}{fence(title, 255)}. {fence(message, 700)}"})
+                     "message": f"{label}{fence(redact(title, withheld), 255)}. {fence(redact(message, withheld), 700)}"})
     # GitHub renders annotations as Markdown, so each untrusted value sits in its own code span.
     return rows
 
@@ -94,7 +96,8 @@ def annotations(value, *, withheld=()):
     """Model annotations ranked and capped as they always were; policy findings take only the slots left over.
     Only the findings within the cap: the ones past it are in the review comment, the JSON report and SARIF, and
     as annotations they could take the check run past what the forge helper publishes."""
-    rows = annotation_rows([f for f in value["findings"] if not f.get("beyond_cap")], withheld)[:ANNOTATIONS]
+    rows = annotation_rows([f for f in value["findings"] if not f.get("beyond_cap") and not f.get("refused")],
+                           withheld)[:ANNOTATIONS]
     spare = ANNOTATIONS - len(rows)
     return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 

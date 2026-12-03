@@ -2,13 +2,16 @@ package main
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -80,24 +83,160 @@ func (f kubeFunc) Post(ctx context.Context, path string, in, out any) error {
 	return f(ctx, path, in, out)
 }
 
-// answerByToken authenticates every token as the user "user-<token>" and allows the users of
-// tokens that start with "good".
+// answerByToken authenticates a token that starts with "good" as the reviewer, the one caller
+// the service accepts, and allows it; its UID is the token, so the access review can tell the
+// tokens apart. Every other token is the user "user-<token>", who is not the caller.
 func answerByToken(in, out any) {
 	switch v := in.(type) {
 	case *tokenReview:
 		o := out.(*tokenReview)
 		o.Status.Authenticated, o.Status.Audiences = true, []string{"code-intel"}
-		o.Status.User.Username = "user-" + v.Spec.Token
+		o.Status.User.Username, o.Status.User.UID = "user-"+v.Spec.Token, v.Spec.Token
+		if strings.HasPrefix(v.Spec.Token, "good") {
+			o.Status.User.Username = reviewer
+		}
 	case *subjectAccessReview:
-		out.(*subjectAccessReview).Status.Allowed = strings.HasPrefix(v.Spec.User, "user-good")
+		out.(*subjectAccessReview).Status.Allowed = v.Spec.User == reviewer && strings.HasPrefix(v.Spec.UID, "good")
 	}
 }
 
 const reviewer = "system:serviceaccount:pr-agent:pr-agent"
 
 func newAuth(k *stubKube) *KubeAuthorizer {
-	return &KubeAuthorizer{API: k, Audience: "code-intel", Namespace: "code-intel", Allow: 30 * time.Second,
-		Deny: 5 * time.Second, MaxCached: 8}
+	return &KubeAuthorizer{API: k, Audience: "code-intel", Namespace: "code-intel", Caller: reviewer,
+		Allow: 30 * time.Second, Deny: 5 * time.Second, MaxCached: 8}
+}
+
+// The access review passes any subject with wildcard rights (cluster-admin, a controller), and a
+// pod can ask for a token of any audience for its own ServiceAccount. So only the one configured
+// ServiceAccount is a caller, and the access review is not asked for anyone else.
+func TestAuthorizeRefusesEveryOtherSubjectWhateverRBACGrants(t *testing.T) {
+	for _, username := range []string{
+		"system:serviceaccount:kube-system:generic-garbage-collector", // wildcard rights in most clusters
+		"system:serviceaccount:pr-agent:code-intel",                   // another account of the namespace
+		"system:serviceaccount:other:pr-agent",                        // the same name in another namespace
+		"system:serviceaccount:pr-agent:pr-agent-2",
+		"system:serviceaccount:pr-agent:pr-agent:x",
+		"system:admin", "kubernetes-admin", "pr-agent",
+		reviewer + " ", " " + reviewer, "System:serviceaccount:pr-agent:pr-agent",
+	} {
+		k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: username, allowed: true}
+		d, reason := newAuth(k).Authorize(context.Background(), "tok", "get", "github.com/o/r")
+		if d != Forbidden {
+			t.Errorf("%q: got %v (%s), want Forbidden", username, d, reason)
+		}
+		if len(k.calls) != 1 || !strings.HasSuffix(k.calls[0], "/tokenreviews") {
+			t.Errorf("%q: the access review was asked: %v", username, k.calls)
+		}
+	}
+}
+
+// A refusal for not being the caller is reused like any other refusal: a stream of requests with
+// another account's token costs one token review per Deny period, not one each.
+func TestAuthorizeCachesTheRefusalOfAnotherSubject(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: "system:serviceaccount:x:y", allowed: true}
+	a := newAuth(k)
+	now := time.Unix(1000, 0)
+	a.now = func() time.Time { return now }
+	for i := 0; i < 3; i++ {
+		if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+			t.Fatalf("got %v, want Forbidden", d)
+		}
+	}
+	if len(k.calls) != 1 {
+		t.Fatalf("reviewed again within the Deny period: %v", k.calls)
+	}
+	now = now.Add(6 * time.Second)
+	a.Authorize(context.Background(), "tok", "get", "r")
+	if len(k.calls) != 2 {
+		t.Fatalf("a refusal outlived the Deny period: %v", k.calls)
+	}
+}
+
+// The service does not start without its audience, its namespace and the one account that may
+// call: there is no default caller, and nothing a setting could widen it to.
+func TestAuthSettings(t *testing.T) {
+	env := map[string]string{"CODE_INTEL_AUDIENCE": "aud", "CODE_INTEL_NAMESPACE": "pr-agent", "CODE_INTEL_CALLER_SERVICEACCOUNT": "pr-agent"}
+	get := func(name string) string { return env[name] }
+	if audience, namespace, caller, err := authSettings(get); err != nil || audience != "aud" || namespace != "pr-agent" || caller != reviewer {
+		t.Fatalf("%q %q %q %v", audience, namespace, caller, err)
+	}
+	for name, value := range map[string]string{
+		"CODE_INTEL_AUDIENCE": "", "CODE_INTEL_NAMESPACE": "", "CODE_INTEL_CALLER_SERVICEACCOUNT": "",
+	} {
+		was := env[name]
+		env[name] = value
+		if _, _, caller, err := authSettings(get); err == nil || caller != "" {
+			t.Errorf("without %s: caller %q, error %v", name, caller, err)
+		}
+		env[name] = was
+	}
+	for _, value := range []string{"*", "pr-agent,indexer", "system:serviceaccount:pr-agent:pr-agent", "pr-agent "} {
+		env["CODE_INTEL_CALLER_SERVICEACCOUNT"] = value
+		if _, _, caller, err := authSettings(get); err == nil || caller != "" || !strings.Contains(err.Error(), "CODE_INTEL_CALLER_SERVICEACCOUNT") {
+			t.Errorf("%q: caller %q, error %v", value, caller, err)
+		}
+	}
+}
+
+// An install from before the caller setting existed has no such variable. With a newer image the
+// service stops at start, and the one line it logs must say which setting is missing, what to
+// put in it and where: an operator who only changed the image digest has nothing else to go on.
+func TestAStartWithoutTheCallerSettingSaysWhatToSet(t *testing.T) {
+	env := map[string]string{"CODE_INTEL_AUDIENCE": "aud", "CODE_INTEL_NAMESPACE": "pr-agent"}
+	get := func(name string) string { return env[name] }
+	_, _, _, err := authSettings(get)
+	const missing = "CODE_INTEL_CALLER_SERVICEACCOUNT is not set: set it on the api container to the name of the one " +
+		"ServiceAccount of this namespace that may call the service (pr-agent in k8s/code-intel/deployment.yaml)"
+	if err == nil || err.Error() != missing {
+		t.Fatalf("got %v\nwant %s", err, missing)
+	}
+	// A value that is not an account's name is another message, which quotes it.
+	env["CODE_INTEL_CALLER_SERVICEACCOUNT"] = "system:serviceaccount:pr-agent:pr-agent"
+	_, _, _, err = authSettings(get)
+	const invalid = `CODE_INTEL_CALLER_SERVICEACCOUNT must be the name of the one ServiceAccount that may call, got "system:serviceaccount:pr-agent:pr-agent"`
+	if err == nil || err.Error() != invalid {
+		t.Fatalf("got %v\nwant %s", err, invalid)
+	}
+	// The older two settings keep their message.
+	delete(env, "CODE_INTEL_AUDIENCE")
+	if _, _, _, err = authSettings(get); err == nil || err.Error() != "CODE_INTEL_AUDIENCE and CODE_INTEL_NAMESPACE are required" {
+		t.Fatalf("got %v", err)
+	}
+}
+
+// Without a caller set nobody is one, the reviewer included.
+func TestAuthorizeWithNoCallerSetRefusesEveryone(t *testing.T) {
+	k := &stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true}
+	a := newAuth(k)
+	a.Caller = ""
+	if d, _ := a.Authorize(context.Background(), "tok", "get", "r"); d != Forbidden {
+		t.Fatalf("got %v, want Forbidden", d)
+	}
+	if len(k.calls) != 1 {
+		t.Fatalf("the access review was asked: %v", k.calls)
+	}
+}
+
+// The caller is named by its ServiceAccount alone and is always of the service's own namespace:
+// no setting can name a user, a group or an account elsewhere.
+func TestCallerUsername(t *testing.T) {
+	if got, err := callerUsername("pr-agent", "pr-agent"); err != nil || got != reviewer {
+		t.Fatalf("%q %v", got, err)
+	}
+	if got, err := callerUsername("ns-1", "reviewer.v2"); err != nil || got != "system:serviceaccount:ns-1:reviewer.v2" {
+		t.Fatalf("%q %v", got, err)
+	}
+	for _, c := range [][2]string{
+		{"pr-agent", ""}, {"", "pr-agent"}, {"pr-agent", "pr-agent:x"}, {"pr-agent", "system:serviceaccount:pr-agent:pr-agent"},
+		{"pr-agent", "*"}, {"pr-agent", "pr agent"}, {"pr-agent", "Pr-Agent"}, {"pr-agent", "-pr-agent"}, {"pr-agent", "pr-agent."},
+		{"pr:agent", "pr-agent"}, {"pr.agent", "pr-agent"}, {"pr-agent", "pr-agent\n"}, {"pr-agent", strings.Repeat("a", 254)},
+		{strings.Repeat("a", 64), "pr-agent"},
+	} {
+		if got, err := callerUsername(c[0], c[1]); err == nil {
+			t.Errorf("namespace %q, account %q: accepted as %q", c[0], c[1], got)
+		}
+	}
 }
 
 func TestAuthorizeAllowsTheReviewer(t *testing.T) {
@@ -128,7 +267,8 @@ func TestAuthorizeRefusals(t *testing.T) {
 		"other audience":     {stubKube{authenticated: true, audiences: []string{"https://kubernetes.default.svc"}, username: reviewer, allowed: true}, "tok", Unauthenticated},
 		"no audiences":       {stubKube{authenticated: true, username: reviewer, allowed: true}, "tok", Unauthenticated},
 		"no user":            {stubKube{authenticated: true, audiences: []string{"code-intel"}, allowed: true}, "tok", Unauthenticated},
-		"not allowed":        {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: "system:serviceaccount:x:y"}, "tok", Forbidden},
+		"not allowed":        {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer}, "tok", Forbidden},
+		"another subject":    {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: "system:serviceaccount:x:y", allowed: true}, "tok", Forbidden},
 		"denied":             {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, allowed: true, denied: true}, "tok", Forbidden},
 		"token review down":  {stubKube{tokenErr: errors.New("HTTP 500")}, "tok", Unavailable},
 		"access review down": {stubKube{authenticated: true, audiences: []string{"code-intel"}, username: reviewer, sarErr: errors.New("timeout")}, "tok", Unavailable},
@@ -684,13 +824,70 @@ func TestARequestNeverWaitsOnAnotherRequestsReview(t *testing.T) {
 
 func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 	// Many requests at once over more keys than the caches hold, with the clock moving so that
-	// entries expire meanwhile: every answer is the one for that request's own token.
+	// entries expire meanwhile: every answer is the one for that request's own token and
+	// repository.
+	//
+	// Every allowed token is the one caller, so an allow's reason does not say whose it is. What
+	// tells the allowed tokens apart here is what each may ask about: token good<n> may ask about
+	// repository r<n> and no other. An allow for one token and its repository that is served to
+	// another token, or for another repository, is then the wrong answer.
+	//
+	// Two requests that are both allowed get the same answer, so one served the other's cached
+	// allow shows in neither. Two checks look for that. An allow must have had an access review
+	// of that token and repository at some time before: that catches it the first time only.
+	// And the caches themselves are read: whatever they hold must sit under the key of one of
+	// the requests made here and be that request's own answer. The table below works the key
+	// out as Authorize does, the hash of verb, repository and token, on purpose: change one
+	// and the other must follow. An entry that sits under a key of the table and came from
+	// another allowed request looks like that key's own, so the one-at-a-time test below
+	// (TestAnAllowedTokenIsReviewedForItself) counts the reviews instead.
 	var ticks atomic.Int64
+	var reviewed sync.Map // "<token> <repository>" of every access review asked
 	a := newAuth(nil)
 	a.MaxCached = 4
+	type answer struct {
+		request  string // "<token> asking about <repository>"
+		decision Decision
+		who      string // an allow's reason, and what a refusal's starts with
+	}
+	requests := map[[32]byte]answer{}
+	for n := 0; n < 6; n++ {
+		good, bad, own, next := "good"+strconv.Itoa(n), "bad"+strconv.Itoa(n), "r"+strconv.Itoa(n), "r"+strconv.Itoa((n+1)%6)
+		requests[sha256.Sum256([]byte("get\x00"+own+"\x00"+good))] = answer{good + " asking about " + own, Allowed, reviewer}
+		requests[sha256.Sum256([]byte("get\x00"+next+"\x00"+good))] = answer{good + " asking about " + next, Forbidden, reviewer}
+		requests[sha256.Sum256([]byte("get\x00"+own+"\x00"+bad))] = answer{bad + " asking about " + own, Forbidden, "user-" + bad}
+	}
+	word := map[Decision]string{Allowed: "an allow", Forbidden: "a refusal", Unauthenticated: "a 401", Unavailable: "an outage"}
+	misplaced := func() string {
+		a.mu.Lock()
+		defer a.mu.Unlock()
+		for name, c := range map[string]*cache{"allows": &a.allows, "refusals": &a.refusals} {
+			for key, element := range c.byKey {
+				held := element.Value.(cached)
+				what := fmt.Sprintf("the cache of %s holds %s (%q)", name, word[held.decision], held.reason)
+				want, known := requests[key]
+				switch {
+				case !known:
+					return what + " under a key that is the key of no request made here"
+				case held.key != key:
+					return what + " whose own key is not the key it is stored under, which is the key of " + want.request
+				case held.decision != want.decision || (held.decision == Allowed && held.reason != want.who) ||
+					(held.decision == Forbidden && !strings.HasPrefix(held.reason, want.who+" ")):
+					return fmt.Sprintf("%s under the key of %s, whose answer is %s for %s", what, want.request, word[want.decision], want.who)
+				}
+			}
+		}
+		return ""
+	}
 	a.API = kubeFunc(func(_ context.Context, _ string, in, out any) error {
 		runtime.Gosched() // so that reviews overlap, on one processor too
 		answerByToken(in, out)
+		if asked, ok := in.(*subjectAccessReview); ok {
+			token, repo := asked.Spec.UID, asked.Spec.ResourceAttributes.Name
+			reviewed.Store(token+" "+repo, true)
+			answer := out.(*subjectAccessReview)
+			answer.Status.Allowed = answer.Status.Allowed && repo == "r"+strings.TrimPrefix(token, "good")
+		}
 		return nil
 	})
 	a.now = func() time.Time { return time.Unix(1000, 0).Add(time.Duration(ticks.Add(1)) * 50 * time.Millisecond) }
@@ -700,19 +897,43 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for i := 0; i < 300; i++ {
-				token, want := "good"+strconv.Itoa((g+i)%6), Allowed
-				if i%2 == 1 {
-					token, want = "bad"+strconv.Itoa((g+i)%6), Forbidden
+				// Three kinds of request: a token asking about its own repository, allowed; the
+				// same token asking about the next token's repository, refused by the access
+				// review; and another user, refused before it. An allow carries the caller's name
+				// and a refusal starts with the refused user's.
+				n := (g + i) % 6
+				token, repo, want, who := "good"+strconv.Itoa(n), "r"+strconv.Itoa(n), Allowed, reviewer
+				switch i % 3 {
+				case 1:
+					repo, want = "r"+strconv.Itoa((n+1)%6), Forbidden
+				case 2:
+					token, want = "bad"+strconv.Itoa(n), Forbidden
+					who = "user-" + token
 				}
-				d, reason := a.Authorize(context.Background(), token, "get", "r")
-				if d != want || (d == Allowed && reason != "user-"+token) {
-					t.Errorf("%s: %v %q", token, d, reason)
+				d, reason := a.Authorize(context.Background(), token, "get", repo)
+				if d != want || (d == Allowed && reason != who) || (d == Forbidden && !strings.HasPrefix(reason, who+" ")) {
+					t.Errorf("%s asking about %s: %v %q", token, repo, d, reason)
+					return
+				}
+				if _, asked := reviewed.Load(token + " " + repo); d == Allowed && !asked {
+					t.Errorf("%s asking about %s: allowed, and no access review was asked about it", token, repo)
+					return
+				}
+				if wrong := misplaced(); wrong != "" {
+					t.Errorf("after %s asked about %s: %s", token, repo, wrong)
 					return
 				}
 			}
 		}()
 	}
 	wg.Wait()
+	// Another user is refused before the access review: none was asked about a bad token.
+	reviewed.Range(func(key, _ any) bool {
+		if strings.HasPrefix(key.(string), "bad") {
+			t.Errorf("an access review was asked about %s", key)
+		}
+		return true
+	})
 	for name, c := range map[string]*cache{"allows": &a.allows, "refusals": &a.refusals} {
 		if n := c.order.Len(); n > 4 || n != len(c.byKey) {
 			t.Errorf("%s: %d in order, %d by key, limit 4", name, n, len(c.byKey))
@@ -720,6 +941,59 @@ func TestRequestsAtTheSameTimeEachGetTheirOwnKeysDecision(t *testing.T) {
 	}
 	if a.flights != nil {
 		t.Errorf("%d flights kept with no review under way", len(a.flights))
+	}
+}
+
+// Every allowed token is the one caller and gets the same answer, so a request that is served
+// another token's cached allow looks right. The reviews show it: a token's first request must
+// ask Kubernetes about that very token, however many other tokens' allows for the same
+// repository are cached, and its second must ask nothing. One request at a time, on a clock
+// that stands still.
+//
+// The tokens are long and alike, as real ones are: they share all but their last byte, and two
+// of them differ only in the case of that letter. They all ask about one repository, as the
+// reviewer's tokens do from one hour to the next.
+func TestAnAllowedTokenIsReviewedForItself(t *testing.T) {
+	const alike = "good-Made-Up-Token-of-One-ServiceAccount-in-Mixed-Case-number-"
+	tokens := []string{alike + "0", alike + "1", alike + "2", alike + "3", alike + "q", alike + "Q"}
+	var asked []string // "<token> <repository>" of each access review, in the order asked
+	a := newAuth(nil)
+	a.MaxCached = 16 // every allow below stays cached
+	a.now = func() time.Time { return time.Unix(1000, 0) }
+	a.API = kubeFunc(func(_ context.Context, _ string, in, out any) error {
+		answerByToken(in, out)
+		if review, ok := in.(*subjectAccessReview); ok {
+			asked = append(asked, review.Spec.UID+" "+review.Spec.ResourceAttributes.Name)
+		}
+		return nil
+	})
+	var want []string
+	for n, token := range tokens {
+		if d, reason := a.Authorize(context.Background(), token, "get", "r"); d != Allowed || reason != reviewer {
+			t.Fatalf("token %d: %v %q", n, d, reason)
+		}
+		if want = append(want, token+" r"); !slices.Equal(asked, want) {
+			t.Fatalf("token %d asking for the first time: %d access reviews, the last about %q; want %d, the last about itself",
+				n, len(asked), asked[max(len(asked)-1, 0):], len(want))
+		}
+	}
+	// Asked again, each is answered from its own entry.
+	for n, token := range tokens {
+		if d, _ := a.Authorize(context.Background(), token, "get", "r"); d != Allowed || len(asked) != len(tokens) {
+			t.Fatalf("token %d asked again: %v after %d access reviews, want an allow and still %d", n, d, len(asked), len(tokens))
+		}
+	}
+	// A token asking about another repository is another question, and no other token's allow
+	// for its own repository answers it.
+	for n, token := range tokens {
+		repo := "r" + strconv.Itoa(n)
+		if d, _ := a.Authorize(context.Background(), token, "get", repo); d != Allowed {
+			t.Fatalf("token %d asking about %s: %v", n, repo, d)
+		}
+		if want = append(want, token+" "+repo); !slices.Equal(asked, want) {
+			t.Fatalf("token %d asking about %s for the first time: %d access reviews, the last about %q; want %d, the last about itself",
+				n, repo, len(asked), asked[max(len(asked)-1, 0):], len(want))
+		}
 	}
 }
 
@@ -761,7 +1035,7 @@ func TestAPermissionChangeUnderRequestsAtTheSameTimeLeavesNoOlderAnswerCached(t 
 					}
 					var reviewed atomic.Bool
 					wasGiven := given.Load()
-					d, _ := a.Authorize(context.WithValue(context.Background(), reviewedKey{}, &reviewed), "tok", "get", "r")
+					d, _ := a.Authorize(context.WithValue(context.Background(), reviewedKey{}, &reviewed), "good", "get", "r")
 					switch {
 					case reviewed.Load() && d == after:
 						given.Store(true)
@@ -773,6 +1047,9 @@ func TestAPermissionChangeUnderRequestsAtTheSameTimeLeavesNoOlderAnswerCached(t 
 			}()
 		}
 		wg.Wait()
+		if !given.Load() {
+			t.Fatalf("round %d: no access review gave the answer after the change, so nothing was tested", round)
+		}
 		if a.flights != nil {
 			t.Fatalf("%d flights kept with no review under way", len(a.flights))
 		}

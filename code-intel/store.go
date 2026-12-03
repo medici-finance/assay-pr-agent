@@ -90,16 +90,23 @@ var (
 	fullSHA = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
 )
 
-// Repo is one repository the service may index, by the name callers use.
+// Repo is one repository the service may index, by the name callers use. Its commits come
+// from code-intel's own clone of Remote (fetch.go); only the local index command, for the
+// comparison script, reads a Checkout instead.
 type Repo struct {
 	Name     string `json:"name"`
-	Checkout string `json:"checkout"`
+	Checkout string `json:"checkout,omitempty"`
+	Remote   string `json:"remote,omitempty"`
+	// Token names the key of the fetch credentials Secret that holds a read-only token for a
+	// private repository. A public one has none.
+	Token string `json:"token,omitempty"`
 }
 
 type Repos map[string]Repo
 
-// LoadRepos reads {"repos": [{"name": ..., "checkout": ...}]}. Callers can only name a
-// repository listed here; they never pass a path.
+// LoadRepos reads {"repos": [{"name": ..., "remote": ..., "token": ...}]}. Callers can only
+// name a repository listed here; they never pass a path. A "checkout" is refused: nothing mounts
+// one any more, and a leftover entry from before must stop the service, not fail every head.
 func LoadRepos(path string) (Repos, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -113,8 +120,17 @@ func LoadRepos(path string) (Repos, error) {
 	}
 	out := Repos{}
 	for _, r := range raw.Repos {
-		if r.Name == "" || len(r.Name) > 256 || !filepath.IsAbs(r.Checkout) {
-			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and an absolute checkout", path)
+		if r.Name == "" || len(r.Name) > 256 || r.Remote == "" {
+			return nil, fmt.Errorf("repos %s: each entry needs a name (at most 256 bytes) and a remote", path)
+		}
+		if r.Checkout != "" {
+			return nil, fmt.Errorf("repos %s: %q: \"checkout\" is no longer read; name the repository's https \"remote\" (code-intel/README.md, upgrading)", path, r.Name)
+		}
+		if err := validRemote(r.Remote); err != nil {
+			return nil, fmt.Errorf("repos %s: %q: %w", path, r.Name, err)
+		}
+		if r.Token != "" && !credentialName.MatchString(r.Token) {
+			return nil, fmt.Errorf("repos %s: %q: a token names a key of the fetch credentials, for a remote", path, r.Name)
 		}
 		if _, dup := out[r.Name]; dup {
 			return nil, fmt.Errorf("repos %s: %q is listed twice", path, r.Name)
@@ -147,9 +163,21 @@ type IndexerRun struct {
 	Documents int     `json:"documents,omitempty"`
 	// PeakRSS is the child's maximum resident set in bytes, where the platform reports it.
 	PeakRSS int64 `json:"peak_rss,omitempty"`
-	// occurrences counts the index's occurrences, for the head's budget; not stored.
-	occurrences int
-	Error       string `json:"error,omitempty"`
+	// Occurrences counts the index's occurrences, for the load budgets.
+	Occurrences int `json:"occurrences,omitempty"`
+	// Module and Requires are a Go module's path and the module paths its go.mod requires, so
+	// the API can tell which modules of a head loaded module by module may refer to a symbol.
+	// Requires is ["*"] when go.mod requires more than maxRequires modules, or any required
+	// path is empty, does not decode or is longer than maxModulePath. RequiresAny is set when
+	// the go directive is missing, does not parse, or is before 1.17: such a go.mod need not
+	// list every module it imports from, so the module may require others beside those listed
+	// in Requires. It is false when Requires is ["*"], or when the go.mod could not be read
+	// (both already taken to require anything). The worker records it for every indexed Go
+	// module; nil is a status written before it existed, which says nothing either way.
+	Module      string   `json:"module,omitempty"`
+	Requires    []string `json:"requires,omitempty"`
+	RequiresAny *bool    `json:"requires_any,omitempty"`
+	Error       string   `json:"error,omitempty"`
 }
 
 type Status struct {
@@ -159,10 +187,13 @@ type Status struct {
 	State   string    `json:"state"`
 	Updated time.Time `json:"updated"`
 	// Attempts counts the runs of this head, including one the worker died in.
-	Attempts int          `json:"attempts,omitempty"`
-	Snapshot *Snapshot    `json:"snapshot,omitempty"`
-	Indexers []IndexerRun `json:"indexers,omitempty"`
-	Error    string       `json:"error,omitempty"`
+	Attempts int `json:"attempts,omitempty"`
+	// Unavailable marks a failure that was not the commit's (the fetch service or the forge
+	// could not serve it), which spent no attempt: a warm request may retry it after failedRetry.
+	Unavailable bool         `json:"unavailable,omitempty"`
+	Snapshot    *Snapshot    `json:"snapshot,omitempty"`
+	Indexers    []IndexerRun `json:"indexers,omitempty"`
+	Error       string       `json:"error,omitempty"`
 }
 
 type Request struct {
@@ -172,6 +203,10 @@ type Request struct {
 	// Warm marks a request made ahead of a review (on push, nightly) rather than by one: it waits
 	// behind every review-time request and holds at most half the queue.
 	Warm bool `json:"warm,omitempty"`
+	// Tip, when set, is the sequence number of the latest warm request that named this head as
+	// its repository's default-branch head. It is apart from Warm, the queue's priority: a review
+	// that promotes the entry keeps it. The worker records the head as the tip once it is indexed.
+	Tip int64 `json:"tip,omitempty"`
 }
 
 type Store struct {
@@ -180,6 +215,14 @@ type Store struct {
 	// lastRepo is the repository Next returned last.
 	mu       sync.Mutex
 	lastRepo string
+	// tipMu orders the worker's tip writes (RecordTip), and guards tipLogged.
+	tipMu sync.Mutex
+	// tipLogged holds the notes whose failure to record is already logged.
+	tipLogged map[string]bool
+	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
+	beforeRename func(dir, to string)
+	// betweenTipReads, when set, runs between TipFloor's two reads (tests).
+	betweenTipReads func()
 }
 
 func repoID(name string) string {
@@ -221,7 +264,25 @@ func (s *Store) WriteStatus(st Status) error {
 	if err != nil {
 		return err
 	}
-	return writeAtomic(filepath.Join(s.HeadDir(st.Repo, st.SHA), "status.json"), b)
+	if err := writeAtomic(filepath.Join(s.HeadDir(st.Repo, st.SHA), "status.json"), b); err != nil {
+		return err
+	}
+	if st.State == StateReady {
+		// The use mark comes with a ready status, so marking the head later needs no new file. If it
+		// cannot be made, eviction keeps the head until it has one. It is group-writable whatever the
+		// umask, so an api running as another user of the volume's group can refresh it.
+		path := filepath.Join(s.HeadDir(st.Repo, st.SHA), usedMarker)
+		if f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|os.O_EXCL, markerMode); err == nil {
+			f.Chmod(markerMode) // before it can be seen by name with the umask's mode
+			f.Close()
+			when := st.Updated
+			if when.IsZero() {
+				when = time.Now()
+			}
+			os.Chtimes(path, when, when)
+		}
+	}
+	return nil
 }
 
 // Status reports a head's state: its status file, else queued if a request waits, else
@@ -272,7 +333,7 @@ func (s *Store) Enqueue(repo, sha string, limit, repos int, now time.Time) error
 	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
 		return s.Promote(repo, sha)
 	}
-	return s.enqueue(repo, sha, limit, repos, now, false)
+	return s.enqueue(repo, sha, limit, repos, now, false, 0)
 }
 
 // Promote makes a warm entry waiting for the head a review-time one, keeping its place. With
@@ -301,11 +362,18 @@ func (s *Store) Promote(repo, sha string) error {
 // the repository's share is full. A review-time request takes a warm entry's place when it
 // needs one, so warming never stands in a review's way.
 func (s *Store) EnqueueWarm(repo, sha string, limit, repos int, now time.Time) error {
-	path := s.queuePath(repo, sha)
-	if _, err := os.Stat(path); err == nil {
+	return s.EnqueueTip(repo, sha, 0, limit, repos, now)
+}
+
+// EnqueueTip is EnqueueWarm for a warm request admitted with sequence number tip: the entry
+// carries it, so the worker records the head as the repository's tip once it is indexed. An
+// entry already there is left as it is: only the worker and a promotion, which keeps the tip,
+// rewrite an entry.
+func (s *Store) EnqueueTip(repo, sha string, tip int64, limit, repos int, now time.Time) error {
+	if _, err := os.Stat(s.queuePath(repo, sha)); err == nil {
 		return nil
 	}
-	return s.enqueue(repo, sha, limit, repos, now, true)
+	return s.enqueue(repo, sha, limit, repos, now, true, tip)
 }
 
 type queueEntry struct {
@@ -349,7 +417,7 @@ func (s *Store) running(e queueEntry) bool {
 // writeEntry writes a queue entry; tests replace it.
 var writeEntry = writeAtomic
 
-func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm bool) error {
+func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm bool, tip int64) error {
 	path := s.queuePath(repo, sha)
 	dir := filepath.Dir(path)
 	names, err := os.ReadDir(dir)
@@ -421,7 +489,7 @@ func (s *Store) enqueue(repo, sha string, limit, repos int, now time.Time, warm 
 			return errQueueFull
 		}
 	}
-	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC(), Warm: warm})
+	b, _ := json.Marshal(Request{Repo: repo, SHA: sha, Requested: now.UTC(), Warm: warm, Tip: tip})
 	// The replacement first: a failed write keeps the entry it would have superseded.
 	if err := writeEntry(path, b); err != nil {
 		return err

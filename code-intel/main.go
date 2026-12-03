@@ -5,6 +5,8 @@
 //	code-intel serve    the HTTP API (authenticated through Kubernetes TokenReview and
 //	                    SubjectAccessReview); it reads indexes and queues index requests
 //	code-intel worker   the indexing worker: snapshots a commit and runs the indexers
+//	code-intel fetch    the fetch service, in its own pod: keeps code-intel's own clones and
+//	                    streams the worker a snapshot of the commit it asks for
 //	code-intel index    one local index run, for the comparison script (no HTTP, no auth)
 //	code-intel query    local queries from JSON lines on stdin, for the comparison script
 package main
@@ -17,6 +19,7 @@ import (
 	"flag"
 	"fmt"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -60,6 +63,19 @@ func envInt(name string, def int) (int, error) {
 	return n, nil
 }
 
+// envLimit reads a whole number from 0 (off) to max.
+func envLimit(name string, def, max int) (int, error) {
+	v := os.Getenv(name)
+	if v == "" {
+		return def, nil
+	}
+	n, err := strconv.Atoi(v)
+	if err != nil || n < 0 || n > max {
+		return 0, fmt.Errorf("%s must be a whole number from 0 to %d, got %q", name, max, v)
+	}
+	return n, nil
+}
+
 func openStore(data string) (*Store, error) {
 	ts, err := LoadToolset(env("CODE_INTEL_TOOLSET", "/opt/code-intel/toolset.json"))
 	if err != nil {
@@ -99,23 +115,35 @@ func newWorker(store *Store, repos Repos) (*Worker, error) {
 	collect(err)
 	javaFiles, err := envInt("CODE_INTEL_MAX_JAVA_FILES", 20000)
 	collect(err)
+	// Heads unused this many days are evicted, and the least recently used while the index tree
+	// is over its budget. Either set to 0 turns that rule off.
+	days, err := envLimit("CODE_INTEL_EVICT_AFTER_DAYS", 14, 3650)
+	collect(err)
+	gib, err := envLimit("CODE_INTEL_MAX_INDEX_GIB", 16, 1<<20)
+	collect(err)
 	if err := errors.Join(errs...); err != nil {
 		return nil, err
 	}
 	return &Worker{
 		store: store, repos: repos, tools: toolsFromEnv(),
-		limits:   Limits{Timeout: timeout, MemoryMB: mem, MaxOutput: MaxIndexBytes, MaxJavaFiles: javaFiles},
+		limits: Limits{Timeout: timeout, MemoryMB: mem, MaxOutput: MaxIndexBytes, MaxHead: MaxHeadBytes,
+			MaxJavaFiles: javaFiles},
 		snapshot: DefaultSnapshotLimits,
 		scratch:  absolute(env("CODE_INTEL_SCRATCH", "/scratch")),
 		total:    total,
 		logf:     log.Printf,
+		evict: EvictPolicy{MaxAge: time.Duration(days) * 24 * time.Hour, MaxBytes: int64(gib) << 30,
+			Recent: time.Hour},
+		tips: func(ctx context.Context, checkout string) (map[string]bool, error) {
+			return RefTips(ctx, checkout, absolute(env("CODE_INTEL_SCRATCH", "/scratch")))
+		},
 	}, nil
 }
 
 func main() {
 	log.SetFlags(log.LstdFlags | log.LUTC)
 	if len(os.Args) < 2 {
-		fmt.Fprintln(os.Stderr, "usage: code-intel serve|worker|index|query")
+		fmt.Fprintln(os.Stderr, "usage: code-intel serve|worker|fetch|index|query")
 		os.Exit(2)
 	}
 	var err error
@@ -124,6 +152,8 @@ func main() {
 		err = serve()
 	case "worker":
 		err = worker()
+	case "fetch":
+		err = fetcher()
 	case "index":
 		err = indexLocal(os.Args[2:])
 	case "query":
@@ -146,9 +176,9 @@ func serve() error {
 	if err != nil {
 		return err
 	}
-	audience, namespace := os.Getenv("CODE_INTEL_AUDIENCE"), os.Getenv("CODE_INTEL_NAMESPACE")
-	if audience == "" || namespace == "" {
-		return errors.New("CODE_INTEL_AUDIENCE and CODE_INTEL_NAMESPACE are required")
+	audience, namespace, caller, err := authSettings(os.Getenv)
+	if err != nil {
+		return err
 	}
 	kube, err := NewInCluster()
 	if err != nil {
@@ -166,7 +196,12 @@ func serve() error {
 	if cfg.MaxLoaded, err = envInt("CODE_INTEL_MAX_LOADED", cfg.MaxLoaded); err != nil {
 		return err
 	}
-	auth := &KubeAuthorizer{API: kube, Audience: audience, Namespace: namespace,
+	resident, err := envInt("CODE_INTEL_MAX_RESIDENT_MB", int(cfg.MaxResident>>20))
+	if err != nil {
+		return err
+	}
+	cfg.MaxResident = int64(resident) << 20
+	auth := &KubeAuthorizer{API: kube, Audience: audience, Namespace: namespace, Caller: caller,
 		Allow: 30 * time.Second, Deny: 5 * time.Second, MaxCached: 1024}
 	api := NewAPI(cfg, store, repos, auth)
 	addr := env("CODE_INTEL_LISTEN", ":8080")
@@ -207,11 +242,89 @@ func worker() error {
 	if err != nil {
 		return err
 	}
+	fetchTimeout, err := envSeconds("CODE_INTEL_FETCH_TIMEOUT_SECONDS", 600)
+	if err != nil {
+		return err
+	}
+	fetchURL, err := fetchServiceURL()
+	if err != nil {
+		return err
+	}
+	// Waiting covers a fetch of the same repository already running, then this one, then
+	// streaming the snapshot (each bounded by the fetch timeout in the fetch service), plus the
+	// checks after each fetch and listing the tree.
+	client := &SnapshotClient{URL: fetchURL, AuthFile: env("CODE_INTEL_FETCH_AUTH", defaultFetchAuth),
+		Wait: 3*fetchTimeout + 2*time.Minute}
+	w.remote = client.Snapshot
+	if msg := fetchWaitWarning(w.total, client.Wait, w.limits.Timeout); msg != "" {
+		log.Print(msg)
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
 	defer stop()
 	log.Printf("worker started (toolset %s)", store.toolset.ID())
 	w.Loop(ctx, 2*time.Second)
 	return nil
+}
+
+// fetchWaitWarning says when the per-commit deadline does not cover the wait for the fetch
+// service and one indexer's timeout after it: a fetch that runs that long leaves the head to end
+// at the deadline instead, which spends its attempt where the fetch's own timeout would not.
+func fetchWaitWarning(total, wait, index time.Duration) string {
+	if total >= wait+index {
+		return ""
+	}
+	return fmt.Sprintf("warning: CODE_INTEL_REQUEST_TIMEOUT_SECONDS (%s) does not cover the wait for the fetch service "+
+		"(%s: three CODE_INTEL_FETCH_TIMEOUT_SECONDS plus two minutes) and CODE_INTEL_INDEX_TIMEOUT_SECONDS (%s): "+
+		"a slow fetch will spend the head's attempts", total, wait, index)
+}
+
+// defaultFetchAuth is the shared secret the worker and the fetch service hold, and the api
+// container does not.
+const defaultFetchAuth = "/etc/code-intel-fetch-auth/secret"
+
+// fetchServiceURL is CODE_INTEL_FETCH_URL, or else the code-intel-fetch Service's address from
+// the variables Kubernetes sets for it: the worker's pod has no DNS, so it cannot look the
+// name up.
+func fetchServiceURL() (string, error) {
+	if u := os.Getenv("CODE_INTEL_FETCH_URL"); u != "" {
+		return u, nil
+	}
+	host, port := os.Getenv("CODE_INTEL_FETCH_SERVICE_HOST"), os.Getenv("CODE_INTEL_FETCH_SERVICE_PORT")
+	if host == "" || port == "" {
+		return "", errors.New("no address for the fetch service: the code-intel-fetch Service did not exist when this pod " +
+			"started, or service links are off. Apply k8s/code-intel, then restart the code-intel Deployment")
+	}
+	return "http://" + net.JoinHostPort(host, port), nil
+}
+
+// fetcher is `code-intel fetch`, the fetch service in its own pod: it alone writes the clones,
+// reads the forge credentials and reaches the forge.
+func fetcher() error {
+	repos, err := LoadRepos(env("CODE_INTEL_REPOS", "/etc/code-intel/repos.json"))
+	if err != nil {
+		return err
+	}
+	timeout, err := envSeconds("CODE_INTEL_FETCH_TIMEOUT_SECONDS", 600)
+	if err != nil {
+		return err
+	}
+	auth := env("CODE_INTEL_FETCH_AUTH", defaultFetchAuth)
+	if _, err := readSecret(auth); err != nil {
+		return fmt.Errorf("%s: %w", auth, err)
+	}
+	// git's HOME: empty and private to this process. Nothing is read from it.
+	home, err := os.MkdirTemp("", "git-home-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(home)
+	f := NewFetcher(absolute(env("CODE_INTEL_CLONES", "/clones")), os.Getenv("CODE_INTEL_FETCH_CREDENTIALS"), home,
+		timeout, repos)
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGTERM, os.Interrupt)
+	defer stop()
+	// Streaming one snapshot gets as long as one fetch.
+	s := NewFetchServer(f, repos, auth, DefaultSnapshotLimits, timeout)
+	return serveFetch(ctx, env("CODE_INTEL_FETCH_LISTEN", ":8081"), s)
 }
 
 // indexLocal indexes one commit of a local checkout into a data directory and prints the
@@ -303,14 +416,23 @@ func queryLocal(args []string) error {
 		}
 	}
 	out := json.NewEncoder(os.Stdout)
-	start := time.Now()
-	head, _, status, err := api.head(context.Background(), *name, *sha)
-	load := map[string]any{"load_ms": float64(time.Since(start).Microseconds()) / 1000, "status": status}
-	if head != nil {
-		load["documents"], load["declared_external"] = len(head.docs), len(head.external)
-	}
-	if err != nil {
-		load["error"] = err.Error()
+	load := map[string]any{}
+	if st, err := store.Status(*name, *sha); err == nil && api.byModule(st) {
+		// Too large to load whole: each query loads the modules it needs, as the service does.
+		load["status"], load["by_module"] = "", true
+	} else {
+		// The heap the loaded head keeps, measured, beside the estimate the service budgets by.
+		before := liveHeapBytes()
+		start := time.Now()
+		head, _, status, err := api.head(context.Background(), *name, *sha)
+		load["load_ms"], load["status"] = float64(time.Since(start).Microseconds())/1000, status
+		if head != nil {
+			load["documents"], load["declared_external"] = len(head.docs), len(head.external)
+			load["resident_bytes"], load["live_heap_bytes"] = head.Resident(), liveHeapBytes()-before
+		}
+		if err != nil {
+			load["error"] = err.Error()
+		}
 	}
 	out.Encode(load)
 	in := bufio.NewScanner(os.Stdin)

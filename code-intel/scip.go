@@ -354,7 +354,12 @@ func DecodeIndex(ctx context.Context, b []byte) (*Index, error) {
 
 // DecodeIndexLimit stops with an error once the index holds more than limit occurrences.
 func DecodeIndexLimit(ctx context.Context, b []byte, limit int) (*Index, error) {
-	in := interner{}
+	return decodeIndex(ctx, b, limit, interner{})
+}
+
+// decodeIndex decodes with the interner given: the indexes of one load share one, so a symbol
+// that several of them use is held once, as residentBytes counts it.
+func decodeIndex(ctx context.Context, b []byte, limit int, in interner) (*Index, error) {
 	ix := &Index{}
 	r := reader{b: b}
 	for !r.done() {

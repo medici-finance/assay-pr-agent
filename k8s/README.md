@@ -202,10 +202,17 @@ kubectl -n pr-agent exec deploy/pr-agent -c reviewer -- curl -s \
 definition, references and enclosing queries for one commit of a configured repository. It is a
 spike for evaluation. It is not listed in `k8s/kustomization.yaml`, and the reviewer does not call it. Pin
 an image published to `ghcr.io/medici-finance/assay-pr-agent-code-intel` (or one you built) by
-digest on both `image:` lines of `deployment.yaml`, set the API server address in `network.yaml`, then:
+digest on both `image:` lines of `deployment.yaml` and the one in `fetch.yaml`, set the API
+server address in `network.yaml`, create the shared secret the worker presents to the fetch
+service, then apply. The `pr-agent` namespace must exist first (apply `pr-agent.yaml`): the
+secret needs it, and without it the apply creates only its one cluster-wide object, a
+ClusterRoleBinding, for which it needs cluster-wide rights.
 
 ```sh
+kubectl -n pr-agent create secret generic code-intel-fetch-auth \
+  --from-literal=secret="$(openssl rand -hex 32)"
 kubectl apply -k k8s/code-intel
+kubectl -n pr-agent rollout status deploy/code-intel-fetch
 kubectl -n pr-agent rollout status deploy/code-intel
 ```
 
@@ -228,31 +235,263 @@ kubectl -n pr-agent rollout status deploy/code-intel
   `system:auth-delegator` only. Its token is a projected volume mounted into the `api`
   container only; `automountServiceAccountToken` is off for the pod.
 - **Callers.** A request must carry a projected token with the audience
-  `code-intel.assay.medici-finance.dev`. The service checks it with a TokenReview, then asks a
-  SubjectAccessReview whether the caller may `get` or `create` `indexes` in the
+  `code-intel.assay.medici-finance.dev`. The service checks it with a TokenReview, accepts
+  only the `pr-agent` ServiceAccount of its namespace (`CODE_INTEL_CALLER_SERVICEACCOUNT`), then
+  asks a SubjectAccessReview whether it may `get` or `create` `indexes` in the
   `code-intel.assay.medici-finance.dev` group, named after the repository. The
-  `code-intel-client` Role grants that to the `pr-agent` ServiceAccount only.
+  `code-intel-client` Role grants that to the `pr-agent` ServiceAccount only, for the
+  repositories its `resourceNames` list: add a repository there when you add it to
+  `code-intel-repos`.
   `reviewer-client.yaml`, not applied by the Kustomization, is the patch that runs the
   reviewer pod as `pr-agent` and mounts such a token into the `reviewer` and `sync` containers;
   the `sync` container then asks for each head it syncs to be indexed ahead of review.
+- **Admission (opt-in).** By default nothing keeps the `pr-agent` ServiceAccount to the
+  reviewer: whoever may create a pod or a token in the namespace can call the service as it.
+  `opt-in/admission.yaml`, which the Kustomization does not apply, holds three
+  ValidatingAdmissionPolicies that pin the account to the `pr-agent` Deployment. See "Pinning the
+  account" below before you apply it.
 - **Warming.** The `code-intel-warm` CronJob (`warm.yaml`, applied on its own, not by the
   Kustomization) asks nightly, as `pr-agent`, for
   each managed project's synced head to be indexed ahead of review. Warm requests wait behind
   review-time ones and hold at most half the queue ([details](../code-intel/README.md#warming-indexes)).
-- **Network.** Ingress only from the `pr-agent` pods and the `code-intel-warm` run, on 8080. Egress only to the API server,
-  for the reviews; the address is cluster-specific and the file ships a documentation address
-  (`192.0.2.1`), so until you replace it every request is refused with 503. On Cilium a
-  `CiliumNetworkPolicy` with `toEntities: [kube-apiserver]` says the same without an address.
-  `pr-agent-to-code-intel` adds the reviewer's one egress rule, like `pr-agent-to-laya`, and
-  `code-intel-warm` lets the nightly run reach cluster DNS and code-intel only.
-- **Volumes.** The `worker` container mounts `pr-agent-repos` read-only (so the pod is
-  scheduled on the reviewer's node: the volume is ReadWriteOnce) and writes indexes to its own
-  `code-intel-indexes` volume. `code-intel-repos` lists the repositories callers may name.
-- **Limits.** `api`: 1 CPU, 3Gi, up to 2 heads decoded in memory plus one load, `GOMEMLIMIT` 2400MiB, at most
-  160 MiB of index per head. `worker`: 2 CPU, 4Gi, one
-  indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume.
-- Both containers run as UID 65532 with a read-only root filesystem, no capabilities and the
+- **Network.** The `code-intel` pod: ingress only from the `pr-agent` pods and the
+  `code-intel-warm` run, on 8080; egress only to the API server, for the reviews, and to the
+  `code-intel-fetch` pods on 8081. No DNS and no internet. The API server's address is
+  cluster-specific and the file ships a documentation address (`192.0.2.1`), so until you
+  replace it every request is refused with 503. On Cilium a `CiliumNetworkPolicy` with
+  `toEntities: [kube-apiserver]` and `toEndpoints` for the `code-intel-fetch` pods says the same
+  without an address. The `code-intel-fetch` pod is the only code-intel pod with internet
+  egress: ingress only from the `code-intel` pod on 8081; egress to DNS and to public addresses
+  on 443 (private ranges excluded). The hosts it needs are the hosts of the `"remote"` URLs in
+  `code-intel-repos` and nothing else (for GitHub, `github.com`); on Cilium write that rule as
+  `toFQDNs` with those names, plus a DNS rule to kube-dns. `pr-agent-to-code-intel` adds the
+  reviewer's one egress rule, like `pr-agent-to-laya`, and `code-intel-warm` lets the nightly
+  run reach cluster DNS and code-intel only. A CNI that applies egress policy before Service
+  DNAT needs an extra rule for the `code-intel-fetch` Service IP, as for laya.
+- **Volumes.** No code-intel pod mounts a volume of the reviewer's, and none follows the
+  reviewer to its node. The `code-intel-fetch` pod keeps code-intel's own bare clones on the
+  `code-intel-clones` volume and streams the worker a snapshot of the commit it asks for; the
+  `code-intel` pod writes indexes to `code-intel-indexes`. `code-intel-repos` lists the
+  repositories callers may name and the `https` remote of each.
+- **Fetch secrets.** `code-intel-fetch-auth` (required) holds the secret the worker presents to
+  the fetch service; the `worker` container and the fetch pod mount it, the `api` container does
+  not. For a private repository, put a read-only token in the optional
+  `code-intel-fetch-credentials` Secret, one key per token, and name the key as `"token"` in
+  `code-intel-repos`. Only the fetch pod mounts it.
+  The worker reaches the fetch service over plain HTTP inside the namespace, behind the
+  NetworkPolicy, as the reviewer reaches code-intel; TLS for both links is tracked in #244.
+- **Upgrading from a deployment that mounted the reviewer's repos volume.** Earlier manifests
+  mounted `pr-agent-repos` read-only into the `worker` container and pinned the pod to the
+  reviewer's node with a `podAffinity` on `app.kubernetes.io/name: pr-agent`. Both are gone from
+  `deployment.yaml`; if you keep your own copy, drop the `repos` volume and its `/repos` mount
+  and the `affinity` block. Then:
+  1. Replace each `"checkout"` in `code-intel-repos` with the repository's `https` `"remote"`
+     (no credentials in the URL), and add `"token"` for a private one. A leftover `"checkout"`
+     stops the service at start, with a message pointing here.
+  2. Create `code-intel-fetch-auth` (above) and, for private repositories,
+     `code-intel-fetch-credentials`.
+  3. Apply `k8s/code-intel` again. It adds the `code-intel-fetch` ServiceAccount, Deployment
+     and Service (`fetch.yaml`), the `code-intel-clones` volume (`storage.yaml`) and the
+     `code-intel-fetch` NetworkPolicy, and puts the `code-intel` pod's egress back to the API
+     server plus the fetch service. Indexes are kept; the default-branch one is a tip for
+     eviction again once a sync after the upgrade has warmed it. If the `code-intel` pod started before the
+     `code-intel-fetch` Service existed, its worker exits asking for a restart:
+     `kubectl -n pr-agent rollout restart deploy/code-intel`. The same restart is needed after the
+     `code-intel-fetch` Service is deleted and created again: the worker keeps the address it
+     started with. Create `code-intel-fetch-auth` before applying: the `code-intel` pod does not
+     start without it.
+- **Limits.** `api`: 1 CPU, 3Gi, heads decoded in memory up to 1024 MiB of estimated heap
+  (`CODE_INTEL_MAX_RESIDENT_MB`) plus one load, `GOMEMLIMIT` 2400MiB, at most 160 MiB of index
+  loaded at once (a larger head is loaded Go module by Go module). `worker`: 2 CPU, 4Gi, one
+  indexer at a time, 900 s per indexer and 3600 s per commit, an 8Gi scratch volume. `fetch`:
+  1 CPU, 1Gi, one fetch per repository at a time, 600 s per fetch and as long again to stream
+  its snapshot.
+- All containers, in both pods, run as UID 65532 with a read-only root filesystem, no capabilities and the
   `RuntimeDefault` seccomp profile, within the namespace's `restricted` Pod Security level.
+
+**Upgrading an install from before #274.** The `api` container now needs
+`CODE_INTEL_CALLER_SERVICEACCOUNT` (`pr-agent` in `deployment.yaml`), and does not start without
+it. Change the manifests before, or together with, the image: applying this directory at the
+commit the image was built from does both. If you keep your own copy of the Deployment, add the
+variable to the `api` container's `env` first, and only then change the image digests (the two
+in `deployment.yaml` and the one in `fetch.yaml`). An install from before the separate fetch pod
+also needs the steps under "Upgrading from a deployment that mounted the reviewer's repos
+volume" above. An
+older image ignores the variable, so adding it early is safe. With a new image and no variable
+the `api` container restarts in a loop (`CrashLoopBackOff`) and the service is down;
+`kubectl -n pr-agent logs deploy/code-intel -c api` ends with
+`CODE_INTEL_CALLER_SERVICEACCOUNT is not set: ...`.
+
+Applying this directory at the new commit changes one more thing for an existing install. It
+limits the `code-intel-client` Role to the repositories in its `resourceNames`, and the shipped
+list names this repository only: list yours there, as in `code-intel-repos`, or the reviewer
+answers 403 for them. If you only add the variable to your own Deployment, your Role keeps
+working as it is. The admission policies are not part of the apply: they are opt-in ("Pinning
+the account" below), and until you apply them `kubectl create token pr-agent` works as before.
+
+The reviewer cannot call the service until it runs as the `pr-agent` ServiceAccount. That is
+`reviewer-client.yaml`, which the Kustomization does not apply:
+
+```sh
+kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client.yaml
+kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
+```
+
+This restarts the reviewer. If you have already applied the admission policies below, this
+rollout is the first one they judge: make it under watch as that section says.
+To take the patch off again:
+
+```sh
+kubectl -n pr-agent patch deploy pr-agent --patch-file k8s/code-intel/reviewer-client-remove.yaml
+```
+
+Applying `pr-agent.yaml` again does not do that: the account stays. If the cluster is reconciled
+from Git, list `reviewer-client.yaml` as a patch there instead of running `kubectl patch`. To take
+it off, drop that entry and, once that is reconciled, run the `kubectl patch` with
+`reviewer-client-remove.yaml` above once: dropping the entry alone leaves the account on, and so
+does listing `reviewer-client-remove.yaml` in its place.
+
+The removal patch puts the reviewer back on the namespace's default account, as `pr-agent.yaml`
+ships it. If the reviewer ran as an account of its own before the client patch, copy the file and
+write that account's name in place of both `null`s, and patch with the copy: one request then
+takes the patch off and sets your account back. Reconciled from Git, set your account in the
+Deployment there in the same change that drops the patch entry, and run the copy, not the
+original, once that is reconciled.
+
+**Pinning the account (opt-in).** `k8s/code-intel/opt-in/admission.yaml` lets only the pods of
+the `pr-agent` Deployment run as the `pr-agent` ServiceAccount, only that Deployment's ReplicaSets
+name it, and only a kubelet ask for its token, for a pod. A pod made by hand and
+`kubectl create token pr-agent` are refused; a Job or another Deployment that names the account
+is accepted and gets no pod, which shows in its events. That includes the nightly warming CronJob
+(`warm.yaml`), which runs as the account: use one or the other. It needs Kubernetes 1.30 or
+later and cluster-wide rights, and the namespace, the account and the Deployment's name are
+written out in the file.
+
+It is opt-in because the policies name the usernames your control plane's controllers act
+under. Where those differ, the policies refuse the reviewer's own ReplicaSet or pod, and the
+reviewer's Deployment is `Recreate`, so its old pod is already gone. They accept
+`system:serviceaccount:kube-system:replicaset-controller` and `...:deployment-controller` (a
+control plane run with per-controller credentials, as kubeadm's is) and
+`system:kube-controller-manager`. Look before you apply:
+
+```sh
+kubectl -n kube-system get serviceaccount replicaset-controller deployment-controller
+```
+
+Both listed suggests the controllers have accounts of their own, the first form, but the accounts
+stay once created and do not show which name the controllers use today. If they are not listed,
+or to be sure, read the name from the API server's audit log, where you have
+one: the `user.username` of a `create` of `replicasets` and of `pods` made by a controller. A
+name of neither form goes into the two lists in the file before you apply it; if you cannot find
+the name out, leave the component off. The token rule names the kubelet too: it accepts a
+`system:node:` user of the group `system:nodes`, as kubelets are named where the API server runs
+the `Node` authorizer (`--authorization-mode` includes `Node`; kubeadm's does). Where kubelets
+act under another name, the reviewer's new pod never gets its token and does not start, and the
+running pod's token is not renewed either: its code-intel calls start failing within the hour. Neither
+check is proof. Apply `reviewer-client.yaml` (above) first, so that the restart below is a
+rollout the policies judge, and if you applied `warm.yaml`, delete it
+(`kubectl -n pr-agent delete -f k8s/code-intel/warm.yaml`): its pods would be refused. The reviewer's next rollout is,
+so make it under watch:
+
+```sh
+kubectl apply -f k8s/code-intel/opt-in/admission.yaml
+kubectl -n pr-agent create token pr-agent >/dev/null
+kubectl -n pr-agent rollout restart deploy/pr-agent
+kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
+kubectl -n pr-agent get events --field-selector type=Warning --sort-by=.lastTimestamp
+```
+
+The second line is expected to fail, with `ValidatingAdmissionPolicy
+'pr-agent-serviceaccount-tokens' ... denied request: A token of the pr-agent ServiceAccount is
+issued only to a kubelet, for a pod (this request came from ...).` Run these one at a time. The policies take a second or
+two to take effect: repeat the second line until it is refused, and only then restart, or the
+new pod can be admitted before the policies hold and the rollout proves nothing. Only a refusal
+that names `pr-agent-serviceaccount-tokens` counts: any other error, such as a 403 from RBAC
+because you may not create tokens there, says nothing about the policies. Each API server loads
+the policies on its own, and a reply speaks only for the server that gave it: with several API
+servers, wait until the line has been refused several times in a row over half a minute. That
+still speaks only for the servers you reached, and the controllers may use another one (on
+kubeadm each controller manager talks to its own node's): the watched rollout is good evidence,
+not proof. Run the last
+line in a second terminal while the status waits, and again until the rollout ends. The restart only
+tests anything once the reviewer runs as the account (`reviewer-client.yaml`, above). Its old pod
+is stopped first, which can take its 30-second grace period, and nothing is admitted or refused
+before it is gone. If a policy then refuses the new one, the reviewer has no running pod until
+you act: do not wait for the timeout, the last line shows the refusal as soon as the old pod has
+gone, as an event that names a `pr-agent-serviceaccount-` policy and includes
+`(this request came from <name>)`. Back out first (below) to bring the reviewer back, and only
+then work out the name. A name may go into the file only from two events: a
+`FailedCreate` on the reviewer's newest ReplicaSet, for the pod the ReplicaSet controller was
+refused (the name goes into the pods list), and a `ReplicaSetCreateError` on the `pr-agent`
+Deployment, for the ReplicaSet the Deployment controller was refused (the name goes into the
+replicasets list). And only when the name is that controller's: its own account in `kube-system`
+or the controller manager's. Whoever may create events in `pr-agent` can write such an event, so
+confirm the name in the API server's audit log, or against how your controller manager is run,
+before you write it in. A name from any other event, of a person, an add-on or a node, would let
+that identity past the policies. A token refusal of a kubelet cannot be fixed by a name: the
+rule asks for a `system:node:` user in the group `system:nodes`. A kubelet refused under another
+name does not act in that form, and one refused under such a name lacks the group or asked for
+something other than a pod; either way, leave the policies off. Events are listed by their last time, oldest first, so look at the last ones: an event from
+an earlier try can still be listed, and an event without that time sorts to the top. Anyone who
+may read events in `pr-agent` sees these names. To back out:
+
+```sh
+kubectl delete -f k8s/code-intel/opt-in/admission.yaml
+kubectl -n pr-agent create token pr-agent >/dev/null
+kubectl -n pr-agent rollout restart deploy/pr-agent
+kubectl -n pr-agent rollout status deploy/pr-agent --timeout=2m
+```
+
+Run these one at a time. The delete takes a second or two to take effect, as the apply does:
+repeat the second line until it succeeds, and only then restart (with several API servers,
+until it has succeeded several times in a row over half a minute). The restart itself is always
+accepted, but the ReplicaSet or pod it leads to is refused while the policies still hold, as
+before, and the controller that was refused (the ReplicaSet controller for a pod, the Deployment
+controller for a ReplicaSet) waits longer before each new try, so the reviewer can then stay down
+for a minute or more. Do not leave out the restart when the reviewer has no running pod: the
+ReplicaSet controller does try a refused pod again by itself, 22 seconds after a minute of
+refusals on a test cluster and later the longer it was refused, but the Deployment controller
+gives up on a refused ReplicaSet after a few minutes of tries, and the reviewer then stays at no
+pod until something changes the Deployment. When the reviewer is running (you are backing out for
+another reason), stop after the second line: there is nothing to restart. If you deleted the
+warming CronJob to apply the policies, apply it again now
+(`kubectl -n pr-agent apply -f k8s/code-intel/warm.yaml`).
+
+If you may not create tokens in `pr-agent`, the second line fails with a 403 from RBAC, with or
+without the policies, so it can tell you nothing: do not wait on it. Check that the bindings are
+gone instead, with `kubectl get validatingadmissionpolicybinding
+pr-agent-serviceaccount-pods pr-agent-serviceaccount-replicasets pr-agent-serviceaccount-tokens`,
+which then answers `NotFound` for all three; wait half a minute more, which is usually enough for
+every API server to drop them but not guaranteed, and restart, as above only when the reviewer
+has no running pod. The restart itself is always accepted: a refusal shows as before, in the
+events and as `rollout status` timing out, and then restart again a little later. If you may not
+read the bindings either (they are cluster-wide), check that the delete printed `deleted` for all
+six objects, wait a minute, and restart on the same terms. When you apply without token rights, the bindings listed say
+only that the objects exist, not that the API servers enforce them: you have no check of your
+own that they refuse, so ask someone who may create tokens to run the second line for you, or
+accept that a watched rollout made too early can pass without being judged.
+
+Whoever may change the `pr-agent` Deployment, its ReplicaSets or its pods, or
+exec into or debug its pods, is not stopped by the policies, and a ReplicaSet, a pod or a token
+from before they were applied is not looked at again (such a ReplicaSet still gets new pods).
+They trust the username a request carries, so whoever may impersonate a kubelet or one of the
+controllers passes them. Nor do they look at Secrets: whoever may create a Secret in `pr-agent` can still have a
+long-lived token of the account written into one (type `kubernetes.io/service-account-token`).
+Such a token carries no audience of its own, so code-intel refuses it unless the API server's
+`--api-audiences` lists the service's audience, but the API server accepts it as `pr-agent`.
+And whoever may create a pod in `pr-agent` can still give it the `code-intel` Service's labels,
+and be sent the reviewer's requests, token included: the token crosses the pod network over plain
+HTTP (code-intel/README.md, known gaps).
+
+To remove the service, take the client patch off the reviewer first (without the account its
+next pod would not start), and `kubectl -n pr-agent delete -f k8s/code-intel/warm.yaml --ignore-not-found`
+if you applied the warming CronJob (without the account its pods would not start either), then `kubectl delete -k k8s/code-intel`, which also deletes the index
+and clones volumes, then the Secrets you created by hand
+(`kubectl -n pr-agent delete secret code-intel-fetch-auth code-intel-fetch-credentials
+--ignore-not-found`), and `kubectl delete -f k8s/code-intel/opt-in/admission.yaml` if you applied it. Deleting
+the namespace alone leaves the cluster-wide objects behind, the ClusterRoleBinding and, if you
+applied them, the six admission objects: `kubectl delete -k k8s/code-intel --ignore-not-found`
+and the same `delete -f` clear them.
 
 ## Isolated reviewer and shepherd
 
