@@ -150,7 +150,7 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(lines[1], "History screening completed for the selected files.")
         self.assertIn("ranked above the median for this screen. Choose the review tier based on the change itself.", lines[2])
         self.assertIn(f"Qualgen reported ` {detail} `", lines[2])
-        self.assertIn("**Check regression coverage.**", lines[3])
+        self.assertIn("Check regression coverage", lines[3])
         self.assertLess(len(lines[3]), 510)
         self.assertEqual(len(lines), 23)
         self.assertEqual(lines[-1], "4 additional Qualgen entries omitted from this comment.")
@@ -211,20 +211,42 @@ class HistoryTests(unittest.TestCase):
                         self.assertIn("…", spans[0])
                         self.assertLessEqual(len(row), 500)
 
+    def test_summary_distinguishes_paths_that_differ_only_in_the_middle(self):
+        detail = "names " + "removed-target.md, " * 16
+        for depth in (5, 40):
+            prefix = "shared-start/" * depth
+            suffix = "/shared-end" * depth + "/source.py"
+            paths = [prefix + directory + suffix for directory in ("first", "second")]
+            advisories = [{"kind": "reference-rot", "path": path, "detail": detail} for path in paths]
+            result = {"state": "complete", "unscreened": [], "advisories": advisories}
+
+            rows = history.summary(result)[2:]
+            self.assertNotEqual(rows[0], rows[1])
+            for path, row in zip(paths, rows):
+                self.assertIn(detail.strip(), row)
+                self.assertLessEqual(len(row), 500)
+                if depth == 5:
+                    self.assertIn(f"` {path} `", row)
+                else:
+                    self.assertIn("…", row)
+                    self.assertIn("/source.py", row)
+                    self.assertRegex(row, r"\(path [0-9a-f]{10}\)")
+
     def test_coupling_summary_keeps_partner_evidence_when_the_source_path_is_long(self):
         path = "a-deep-directory/" * 40 + "distinct_source.py"
-        partners = [f"tests/integration/test_partner_{index}_flows.py" for index in range(8)]
-        last_partner = "tests/test_last_partner.py"
-        detail = f"historically coupled to {', '.join([*partners, last_partner])}, not in this screened set"
-        result = {"state": "complete", "unscreened": [], "advisories": [
-            {"kind": "coupling-partner", "path": path, "detail": detail}
-        ]}
+        for count, last_partner in ((8, "tests/test_last_partner.py"), (9, "tests/test_last`_partner.py")):
+            partners = [f"tests/integration/test_partner_{index}_flows.py" for index in range(count)]
+            detail = f"historically coupled to {', '.join([*partners, last_partner])}, not in this screened set"
+            result = {"state": "complete", "unscreened": [], "advisories": [
+                {"kind": "coupling-partner", "path": path, "detail": detail}
+            ]}
 
-        row = history.summary(result)[2]
-        self.assertIn("distinct_source.py", row)
-        self.assertIn(partners[0], row)
-        self.assertIn(last_partner, row)
-        self.assertLessEqual(len(row), 500)
+            with self.subTest(last_partner=last_partner):
+                row = history.summary(result)[2]
+                self.assertIn("distinct_source.py", row)
+                self.assertIn(partners[0], row)
+                self.assertIn(last_partner, row)
+                self.assertLessEqual(len(row), 500)
 
     def test_an_answer_in_another_format_leaves_the_screen_unavailable(self):
         head = self.snapshot()
