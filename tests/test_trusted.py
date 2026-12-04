@@ -31,10 +31,11 @@ def trusted_script_digest(script, meta):
 # A push, `git push` or `git-push`: `git` as its own word, then its own options only up to `push` (each with a value, quoted or not,
 # space-separated, glued or after `=`), then what follows `push` up to the end of its own command: the code
 # span, a newline that does not continue the line, a shell operator or a comment, none taken from inside a
-# quoted word. What comes after belongs to another command, and what comes before, past an operator or a
+# quoted word. A comment starts where a word does: a `#` inside a word, as a ref name may hold, is a character. What comes after belongs to another command, and what comes before, past an operator or a
 # subcommand's argument, to another command too. A line continued with a backslash is part of the command.
 # (`\x22` and `\x27` are the two quote characters.)
-PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?[^\s\x22\x27`\n&#|;]*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?[^\s\x22\x27`\n&#|;]*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\\\n|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&;|#])*)")
+NOT_WORD = r"(?<![\s&;|])#"  # a "#" that continues a word: the shell starts a comment only where a word does
+PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\\\n|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&;#]|" + NOT_WORD + r")*)")
 CONFIG = re.compile(r"(?<![\w-])-c")
 REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
 
@@ -628,6 +629,14 @@ class RecipeTests(unittest.TestCase):
                           ('git -c x="a && b" push --force <remote>', "--force")])
         self.assertEqual([what for _, what in history_dropping_pushes("then `git -C 'd#1' push --force <remote>`")],
                          ["--force"])
+        # A "#" inside a word is the word's, as the shell reads it: a ref name may hold one, and what
+        # follows it is the push's. A comment starts only where a word does.
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git push <remote> refs/heads/release#1 --force`")],
+                         ["--force"])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C d#1 push --prune <remote>`")],
+                         ["--prune"])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> refs/heads/release#1` and stop"), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> #--force` and stop"), [])
         self.assertEqual(history_dropping_pushes('then `git commit -m "then push --force"` and stop'), [])
         self.assertEqual([what for _, what in history_dropping_pushes("then `git-push --force <remote>` and stop")],
                          ["--force"])
