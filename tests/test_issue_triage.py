@@ -146,6 +146,40 @@ class IssueTriageTests(unittest.TestCase):
         self.assertEqual([candidate[1] for candidate in candidates], [42, 43, 44, 45])
         self.assertGreater(scan.since, SINCE + timedelta(seconds=2))
 
+    def test_edits_that_add_older_comments_keep_progress_when_pages_overlap(self):
+        rows = []
+        for comment in range(40, 47):
+            created = (ACTIVATION - timedelta(days=1) if comment < 42
+                       else SINCE + timedelta(seconds=comment - 42))
+            stamp = issue_triage.forge_time(created)
+            rows.append(note(id=comment, html_url=f"https://github.com/org/repo/issues/12#issuecomment-{comment}",
+                             created_at=stamp, updated_at=stamp))
+
+        def respond(request):
+            params = request.url.params
+            matches = [row for row in rows if row["updated_at"] > params["since"]]
+            ordered = sorted(matches, key=lambda row: (row[params["sort"] + "_at"], row["id"]))
+            size = int(params["per_page"])
+            start = (int(params["page"]) - 1) * size
+            return httpx.Response(200, json=ordered[start:start + size])
+
+        async def discover():
+            scan = issue_triage.Scan(ACTIVATION, SINCE + timedelta(minutes=1), size=2)
+            async with httpx.AsyncClient(base_url=issue_triage.API, transport=httpx.MockTransport(respond)) as client:
+                first, scan = await issue_triage.discover(client, PROJECT, scan, ACTIVATION)
+                rows[0]["updated_at"] = issue_triage.forge_time(SINCE + timedelta(seconds=10))
+                second, scan = await issue_triage.discover(client, PROJECT, scan, ACTIVATION)
+                self.assertEqual((scan.page, scan.anchor, scan.since), (3, 44, ACTIVATION))
+                rows[1]["updated_at"] = issue_triage.forge_time(SINCE + timedelta(seconds=11))
+                third, scan = await issue_triage.discover(client, PROJECT, scan, ACTIVATION)
+                last, scan = await issue_triage.discover(client, PROJECT, scan, ACTIVATION)
+            return first + second + third + last, scan
+
+        candidates, scan = asyncio.run(discover())
+        # Overlap repeats eligible rows, which save_scan deduplicates by comment ID.
+        self.assertEqual([candidate[1] for candidate in candidates], [42, 43, 43, 44, 44, 45, 46])
+        self.assertGreater(scan.since, SINCE + timedelta(seconds=4))
+
     def test_deleting_a_consumed_comment_rewinds_before_an_unread_command_is_skipped(self):
         requests = []
         rows = [note(id=i, html_url=f"https://github.com/org/repo/issues/12#issuecomment-{i}")

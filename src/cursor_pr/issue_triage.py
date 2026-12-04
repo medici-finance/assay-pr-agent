@@ -161,9 +161,12 @@ async def discover(client, project, scan, activated):
     anchor = requester_access.object_id(rows[-1]) if full else None
     after = max(activated, scan.since)
     candidates = [candidate for note in rows if (candidate := request(project, note, after)) is not None]
-    if scan.page > 1:
-        # Check the single row just before the offset, after reading the candidate page.
-        # If it moved, keep the time boundary and revisit the scan from page one.
+    # Edits can add older comments before the offset. Finding the saved anchor on this
+    # page proves the page overlaps the completed prefix. Saved request IDs deduplicate it.
+    overlaps = scan.anchor is not None and any(requester_access.object_id(row) == scan.anchor for row in rows)
+    if scan.page > 1 and not overlaps:
+        # If the page does not overlap, the row directly before it must still be the anchor.
+        # Otherwise keep the time boundary and revisit the scan from page one.
         del rows  # Only the bounded request tuples need to coexist with the second page.
         previous = await comment_page(client, project, scan, page=scan.offset, size=1)
         if scan.anchor is None or not previous or requester_access.object_id(previous[0]) != scan.anchor:
