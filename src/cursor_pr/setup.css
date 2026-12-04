@@ -184,6 +184,10 @@ textarea {
   margin-top: 1rem;
 }
 
+.setting .refresh {
+  margin-top: 1rem;
+}
+
 .setting .import {
   margin: 1rem 0;
   color: var(--green);

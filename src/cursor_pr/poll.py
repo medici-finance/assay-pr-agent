@@ -164,10 +164,13 @@ class Jobs:
                 notice_sent INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0,
                 retry_at REAL NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0,
                 notice_tries INTEGER NOT NULL DEFAULT 0, notice_retry_at REAL NOT NULL DEFAULT 0,
+                thanked INTEGER NOT NULL DEFAULT 0, thanked_tries INTEGER NOT NULL DEFAULT 0,
+                thanked_retry_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY(project, number, comment))""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(acknowledgements)")}
             for column, kind in (("tries", "INTEGER"), ("retry_at", "REAL"), ("cleared", "INTEGER"),
-                                 ("notice_tries", "INTEGER"), ("notice_retry_at", "REAL")):
+                                 ("notice_tries", "INTEGER"), ("notice_retry_at", "REAL"),
+                                 ("thanked", "INTEGER"), ("thanked_tries", "INTEGER"), ("thanked_retry_at", "REAL")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE acknowledgements ADD COLUMN {column} {kind} NOT NULL DEFAULT 0")
             db.execute(self.TIERS)
@@ -550,26 +553,39 @@ class Jobs:
                            (project, number, comments, newest, min(previous[2] * 2, cap) if quiet else interval, now))
                 self.read[project, number] = time.monotonic()
 
-    # What a finished request owes the forge is two things, each with its own tries and its own time
-    # of the next one: the marker's removal (cleared, tries, retry_at) and, after a failure, the
-    # notice (notice_sent, notice_tries, notice_retry_at).
-    PARTS = {"cleared": ("tries", "retry_at"), "notice_sent": ("notice_tries", "notice_retry_at")}
+    # What a finished request owes the forge is up to three things, each with its own tries and its
+    # own time of the next one: the marker's removal (cleared, tries, retry_at), the thumbs-up that
+    # replaces it on a request that was answered (thanked, thanked_tries, thanked_retry_at), and after
+    # a failure the notice (notice_sent, notice_tries, notice_retry_at).
+    PARTS = {"cleared": ("tries", "retry_at"), "notice_sent": ("notice_tries", "notice_retry_at"),
+             "thanked": ("thanked_tries", "thanked_retry_at")}
+    # The requests that were not answered, and so owe no thumbs-up, as SQL literals for the queries below.
+    UNANSWERED = ",".join("'%s'" % status for status in acknowledge.UNANSWERED)
 
     def unfinished_acknowledgements(self, now=None):
-        """Finished requests that still owe the forge something; with a time, only those with a part due by then."""
+        """Finished requests that still owe the forge something; with a time, only those with a part due by then.
+        A failure notice still due comes first, so that a pass over many thumbs-ups cannot put it off, then a
+        request whose marker is still to be removed: a thumbs-up ahead of it would cost the removal its time."""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""SELECT project, number, comment, status FROM requests JOIN acknowledgements
                 USING (project, number, comment) WHERE status NOT IN ('queued','started')
                 AND (?1 IS NULL OR (cleared=0 AND retry_at <= ?1)
-                     OR (status='failed' AND notice_sent=0 AND notice_retry_at <= ?1))""", (now,)).fetchall()
+                     OR (status='failed' AND notice_sent=0 AND notice_retry_at <= ?1)
+                     OR (status NOT IN ({UNANSWERED}) AND cleared=1 AND thanked=0 AND thanked_retry_at <= ?1))
+                ORDER BY status='failed' AND notice_sent=0 AND (?1 IS NULL OR notice_retry_at <= ?1) DESC,
+                         cleared, requests.rowid""".format(
+                        UNANSWERED=self.UNANSWERED),
+                (now,)).fetchall()
 
     def owed(self, job):
         """The request's record as a dict of each part, its tries and its next time, or None when it has none."""
         with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute("""SELECT cleared, tries, retry_at, notice_sent, notice_tries, notice_retry_at
+            row = db.execute("""SELECT cleared, tries, retry_at, notice_sent, notice_tries, notice_retry_at,
+                thanked, thanked_tries, thanked_retry_at
                 FROM acknowledgements WHERE project=? AND number=? AND comment=?""", job).fetchone()
         return row and dict(zip(("cleared", "cleared_tries", "cleared_retry_at",
-                                 "notice_sent", "notice_sent_tries", "notice_sent_retry_at"), row))
+                                 "notice_sent", "notice_sent_tries", "notice_sent_retry_at",
+                                 "thanked", "thanked_tries", "thanked_retry_at"), row))
 
     def retry_acknowledgement(self, job, part, at):
         tries, retry_at = self.PARTS[part]
@@ -583,7 +599,10 @@ class Jobs:
         assert part in self.PARTS
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute(f"UPDATE acknowledgements SET {part}=1 WHERE project=? AND number=? AND comment=?", job)
-            db.execute("""DELETE FROM acknowledgements WHERE project=?1 AND number=?2 AND comment=?3 AND cleared=1
+            # A request that was not answered owes no thumbs-up, so that column's 0 must not keep its record.
+            db.execute(f"""DELETE FROM acknowledgements WHERE project=?1 AND number=?2 AND comment=?3 AND cleared=1
+                AND (thanked=1 OR EXISTS (SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=?3
+                                          AND status IN ({self.UNANSWERED})))
                 AND (notice_sent=1 OR EXISTS (SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=?3
                                               AND status NOT IN ('queued','started','failed')))""", job)
 

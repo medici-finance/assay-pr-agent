@@ -56,7 +56,8 @@ COMMANDS = {"/review": "default", "/review-regular": "regular", "/review-mid": "
 # What the /help comment says of each kind. The facts are the README's: keep the two in step.
 HELP = {
     "default": "Uses the project's default depth (regular for projects with no default).",
-    "regular": "Reviews the patch and scanner evidence in one model call within the configured token limit.",
+    "regular": "Reviews the patch and scanner evidence in one model call within the configured token limit, "
+               "asking for up to REVIEW_MAX_FINDINGS findings (12 by default).",
     "mid": "Reviews more context and verifies findings at 2 times the regular limit, in up to 2 model calls.",
     "max": "Adds a deep pass over changed files, tests and earlier comments, then verifies findings. "
            "Up to 3 calls at 10 times the regular limit.",

@@ -7,10 +7,16 @@ that exercise them, then configuration and documentation. Lockfiles, generated c
 licence texts are folded into one step that is counted, not ordered. Every changed line of every
 patch the forge sent is in exactly one step, and a file without a patch is named as such.
 
+The plan is made from a `StoryInput`: the change's files and patches bound to its base and head commits,
+with the review's coverage of the change and the checks it ran at the head, under one version. The same
+input gives the same plan.
+
 The walkthrough says where to start reading. It is not a review and never changes one: no finding,
 state, exit code, check or line comment depends on it.
 """
 from collections import Counter
+import copy
+from dataclasses import dataclass
 import fcntl
 import hashlib
 import io
@@ -29,6 +35,7 @@ from .scanners import fence, withheld
 from .source import ReviewError, hunks as parsed, run, valid_sha
 
 VERSION = "walkthrough-1"
+INPUT_VERSION = 1
 MODES = ("off", "auto", "always")
 TITLE = "Suggested reading order"
 # The kinds a step is ordered by, in reading order. Every other kind is folded or follows these.
@@ -329,6 +336,8 @@ def reader(checkout, head, base="", base_roots=()):
                         pass
         return out
 
+    # The reads are bound to these commits: a plan whose input names another head is refused.
+    read.head, read.base = head, base
     return read
 
 
@@ -426,13 +435,101 @@ def symbols(lines):
     return names
 
 
-def plan(files, head="", base="", read=None):
-    """The deterministic walkthrough of a change: steps in reading order, and its line accounting.
+@dataclass(frozen=True)
+class StoryInput:
+    """What a walkthrough is made from: the change and what the review knows of it, under one version.
+
+    `files` are the change's files with their patches. `head` is the commit the input is bound to: a plan
+    whose input names another head than the one its whole files are read at is refused. `base` names the
+    change's base commit as the forge reports it, the target branch's tip, or nothing when none was read.
+    It is recorded, not checked, and it is not the commit the patch was made against: whole files are read
+    at the patch's own base commit, which differs once the target has moved on. `base` is not always a SHA.
+    `coverage` is the review's coverage of the change in its report's groups, each a sorted list of paths:
+    `shown` (the files its passes showed, whose count the report keeps as `coverage.reviewed`), `degraded`
+    (skipped for the token budget), `failed` (a pass failed on them), `not_reviewable` (no text to show) and
+    `omitted` (outside the review). `evidence` holds the checks the review ran at the head, one row each
+    (tool, file, state, finding count and, where it could not check, the reason), under `checks`: at most
+    KEPT_CHECKS of them, with those left out counted in `omitted`. The review packet carries no test
+    results, so `tests` is there and empty, never absent. Both are recorded on the walkthrough as they were
+    read, the check rows sorted and at most `KEPT_CHECKS` of them kept, and change no step.
+    """
+    version: int
+    head: str
+    base: str
+    files: tuple
+    coverage: dict
+    evidence: dict
+
+
+EMPTY_COVERAGE = {"shown": [], "degraded": [], "failed": [], "not_reviewable": [], "omitted": []}
+# Static checks come from CI-reported tool and path pairs, which a large change can hold thousands of.
+KEPT_CHECKS = 500
+
+
+def coverage_of(report, shown=()):
+    """The review's coverage of the change from its report, in the report's own groups, each a sorted list.
+
+    `shown` is the files its passes showed: the report keeps only their count, so the review hands them over."""
+    return {"shown": sorted(shown), "failed": sorted(report.get("failed_coverage") or ()),
+            **{key: sorted(report.get(key) or ()) for key in ("degraded", "not_reviewable", "omitted")}}
+
+
+def evidence_of(report):
+    """The checks the review ran at the head, from its report: `checks` and `static_checks`, one compact row each.
+
+    The packet carries no test results, so `tests` is there and empty. Where a check could not run, its
+    reason is kept; its findings are counted, not copied: the report has them. A row that is not a dict
+    is skipped, and the rows are sorted by their tool and path as text, so a malformed one drops no
+    walkthrough. At most KEPT_CHECKS rows are kept; the rest are counted in `omitted`.
+    """
+    rows = []
+    for check in [*(report.get("checks") or ()), *(report.get("static_checks") or ())]:
+        if not isinstance(check, dict):
+            continue
+        # A count only of a list: anything else says nothing.
+        findings = check.get("findings")
+        row = {"tool": check.get("tool"), "path": check.get("path"), "state": check.get("state"),
+               "findings": len(findings) if isinstance(findings, list) else 0}
+        for key in ("source", "reason"):
+            if check.get(key):
+                row[key] = check[key]
+        rows.append(row)
+    rows.sort(key=lambda row: (str(row["tool"] or ""), str(row["path"] or ""), str(row.get("source") or ""), str(row.get("state") or "")))
+    return {"checks": rows[:KEPT_CHECKS], "omitted": len(rows[KEPT_CHECKS:]), "tests": []}
+
+
+def story_input(files, head, base="", *, coverage=None, evidence=None):
+    """The versioned input of a plan: the change's `files`, the `head` it is bound to and the `base` the
+    change reports (its target's tip, not necessarily the patch's base commit), with the review's
+    `coverage` and `evidence` as `coverage_of` and `evidence_of` read them from its report, or both empty
+    when the plan is made outside a review. The same arguments give the same input. Both are copied as the
+    input is made, so a list the report still holds cannot change an input after it is built."""
+    return StoryInput(INPUT_VERSION, head, base, tuple(files),
+                      copy.deepcopy(coverage) if coverage is not None else coverage_of({}),
+                      copy.deepcopy(evidence) if evidence is not None else evidence_of({}))
+
+
+def plan(packet, read=None):
+    """The deterministic walkthrough of a change from its story input: steps in reading order, and its
+    line accounting.
+
+    The input's version must be the one this build reads, its head a commit, and, when `read` is one of
+    `reader`'s, the head it reads at: anything else is refused with `ValueError`, as a plan that cannot place
+    every line is, and the review goes on without a walkthrough. The input's coverage and evidence are
+    recorded on the walkthrough as they were read: the check rows sorted by tool and path, and
+    at most `KEPT_CHECKS` of them kept.
 
     `read(side, paths)` returns `{path: text}` for changed Python files read whole at the head
     (`"head"`) or at the patch's base commit (`"base"`), to tell their strings from their code. A side it
     does not return is read from its hunks alone. It is asked once per side, so the plan depends on the
     patch and those files only. If it fails, `Unread` is raised: no walkthrough is made from fewer files."""
+    if packet.version != INPUT_VERSION:
+        raise ValueError(f"Unsupported story input version: {packet.version}")
+    if not valid_sha(packet.head):
+        raise ValueError("The story input is bound to no head commit")
+    if read is not None and getattr(read, "head", packet.head) != packet.head:
+        raise ValueError("The story input's head is not the head its files are read at")
+    files, head, base = packet.files, packet.head, packet.base
     steps, folded, unavailable, unchanged, texts, shown, definers = [], [], [], [], {}, {}, {}
     # Each patch is parsed once, for its atoms and its string flags alike. Kept by position: a type change
     # can send a deleted and an added patch for one path.
@@ -501,8 +598,9 @@ def plan(files, head="", base="", read=None):
     # Grouped files are listed by path, so the forge's file order never changes the comment.
     for group in (folded, unavailable, unchanged):
         group.sort(key=lambda row: row["path"])
-    return {"version": VERSION, "head": head, "base": base, "steps": ordered, "folded": folded,
-            "unavailable": unavailable, "unchanged": unchanged, "lines": accounted, "files": len(files),
+    return {"version": VERSION, "input_version": packet.version, "head": head, "base": base, "steps": ordered,
+            "folded": folded, "unavailable": unavailable, "unchanged": unchanged, "lines": accounted,
+            "files": len(files), "coverage": copy.deepcopy(packet.coverage), "evidence": copy.deepcopy(packet.evidence),
             # Worth showing unasked: at least two files to read, and one of them builds on another.
             "meaningful": len(read_paths) >= 2 and edges > 0}
 

@@ -26,7 +26,10 @@ FINDINGS_SETTINGS = {"regular": "REVIEW_MAX_FINDINGS", "mid": "REVIEW_MAX_FINDIN
 REQUESTER_POLICIES = ("allowlist", "forge-write")
 # When the first regular review of a change carries a suggested reading order (see walkthrough.py).
 WALKTHROUGH_MODES = ("off", "auto", "always")
-DEFAULT_MAX_FINDINGS = 6
+# What each tier asks for when neither the environment nor the saved setup names a cap. Regular reads one
+# prompt and reports once, so its cap is what bounds its recall: it asks for twelve. Mid and max keep six,
+# and a max review's two passes each ask for the mid cap.
+DEFAULT_MAX_FINDINGS = {"regular": 12, "mid": 6, "max": 6}
 MAX_FINDINGS_LIMIT = 12
 # The bound of every interval setting: one year of seconds. A longer wait overflows the timers that
 # sleep on it, and the poll schedule stores it in SQLite.

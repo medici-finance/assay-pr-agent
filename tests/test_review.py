@@ -384,20 +384,28 @@ class ReviewTest(unittest.TestCase):
         return project, [detail, files, detail]
 
     def test_forge_read_and_post_arguments(self):
+        from unittest.mock import Mock
+        branch = Mock()
+        branch.json.return_value = {"name": "main", "commit": {"id": "b" * 40}}
         for provider in ("github", "gitlab"):
             project, reads = self.forge_fixture(provider)
             with patch.object(cli, "load_config", return_value={project.key: project}), \
                  patch.object(cli, "forge_credentials"), \
+                 patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.com/api/v4"}), \
                  patch.object(source, "run_forge", side_effect=reads) as read, \
+                 patch.object(source, "reviewer_token", return_value="fixture"), \
+                 patch.object(source.httpx, "get", return_value=branch) as http, \
                  patch.object(cli, "post_comment") as post:
                 code, result = self.check("--change", "org/repo#1", "--post")
-                self.assertEqual(code, 0, result)
-                self.assertEqual(result["source"], project.change_url(1))
-                self.assertEqual([call.args[0] for call in read.call_args_list],
-                                 ["change", "change-files", "change-with-description"])
-                self.assertTrue(all(call.args[1] == project and call.kwargs["numbers"] == [1]
-                                    for call in read.call_args_list))
-                self.assertEqual(post.call_args.args[:3], (project, 1, self.head))
+            self.assertEqual(code, 0, result)
+            self.assertEqual(result["source"], project.change_url(1))
+            self.assertEqual([call.args[0] for call in read.call_args_list],
+                             ["change", "change-files", "change-with-description"])
+            self.assertTrue(all(call.args[1] == project and call.kwargs["numbers"] == [1]
+                                for call in read.call_args_list))
+            self.assertEqual(post.call_args.args[:3], (project, 1, self.head))
+            # Only a merge request needs its target branch read for the base commit.
+            self.assertEqual(http.call_count, 2 if provider == "gitlab" else 0)
 
     def test_forge_summary_includes_sibling_contract_evidence_without_model_context(self):
         project, (first, files, last) = self.forge_fixture("github")
@@ -459,6 +467,67 @@ class ReviewTest(unittest.TestCase):
         with patch.object(source, "run_forge", side_effect=[first, files, moved]):
             with self.assertRaisesRegex(source.ReviewError, "Change moved during the forge read"):
                 source.forge_change("org/repo#1", project=project, with_description=True)
+
+    def test_gitlab_base_is_the_target_branch_tip_read_around_the_other_reads(self):
+        from unittest.mock import Mock
+        tip, merge_base = "c" * 40, "d" * 40
+        for provider in ("github", "gitlab"):
+            project, (first, files, last) = self.forge_fixture(provider)
+            # A merge request reports its merge base as baseSha; GitHub's base is the target tip.
+            reported = tip if provider == "github" else merge_base
+            first = dict(first, baseRef="release/stable", baseSha=reported, diffBaseSha=merge_base)
+            last = dict(last, baseRef="release/stable", baseSha=reported, diffBaseSha=merge_base)
+            branch = Mock()
+            branch.json.return_value = {"name": "release/stable", "commit": {"id": tip}}
+            reads, events = [first, files, last, last], []
+
+            def forge_read(verb, *args, **kwargs):
+                events.append(verb)
+                return reads.pop(0)
+
+            def branch_read(*args, **kwargs):
+                events.append("branch")
+                return branch
+
+            with self.subTest(provider=provider), \
+                 patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.com/api/v4"}), \
+                 patch.object(source, "run_forge", side_effect=forge_read), \
+                 patch.object(source, "reviewer_token", return_value="fixture"), \
+                 patch.object(source.httpx, "get", side_effect=branch_read) as http:
+                change = source.forge_change("org/repo#1", project=project, with_description=True)
+                self.assertEqual((change.base, change.base_ref, change.patch_base),
+                                 (tip, "release/stable", merge_base))
+                if provider == "github":
+                    self.assertEqual(events, ["change", "change-files", "change-with-description"])
+                    self.assertEqual(http.call_count, 0)
+                    continue
+                # The merge request names no target tip: the branch is read before the files and after
+                # the last merge request read, and only a tip both reads give is used.
+                self.assertEqual(events, ["change", "branch", "change-files", "change-with-description", "branch"])
+                self.assertEqual(http.call_count, 2)
+                self.assertEqual(http.call_args.args[0],
+                                 "https://gitlab.com/api/v4/projects/org%2Frepo/repository/branches/release%2Fstable")
+                self.assertEqual(http.call_args.kwargs["headers"], {"PRIVATE-TOKEN": "fixture"})
+                self.assertFalse(http.call_args.kwargs["follow_redirects"])
+                moved = Mock()
+                moved.json.return_value = {"name": "release/stable", "commit": {"id": "e" * 40}}
+                for later in (moved, source.httpx.ConnectError("down")):
+                    with self.subTest(later=later), \
+                         patch.object(source, "run_forge", side_effect=[first, files, last, last]), \
+                         patch.object(source.httpx, "get", side_effect=[branch, later]):
+                        change = source.forge_change("org/repo#1", project=project, with_description=True)
+                    # A tip that moved during the read, or a branch that could not be read, is no
+                    # evidence; the merge base the forge reported still is.
+                    self.assertEqual((change.base, change.patch_base, change.head), ("", merge_base, self.head))
+        # A merge request that names no target branch has no target commit: its merge base is not one.
+        project, (first, files, last) = self.forge_fixture("gitlab")
+        first = dict(first, baseRef=None, baseSha="d" * 40, diffBaseSha="d" * 40)
+        last = dict(last, baseRef=None, baseSha="d" * 40, diffBaseSha="d" * 40)
+        with patch.object(source, "run_forge", side_effect=[first, files, last]), \
+             patch.object(source.httpx, "get") as http:
+            change = source.forge_change("org/repo#1", project=project)
+        self.assertEqual((change.base, change.base_ref, change.patch_base), ("", "", "d" * 40))
+        self.assertEqual(http.call_count, 0)
 
     def test_force_push_rebuilds_the_diff_before_posting_inline(self):
         from cursor_pr import inline, poll

@@ -1,4 +1,5 @@
 """Recompute the two historical baselines from their compact, public assignment ledgers."""
+from collections import Counter
 import csv
 import hashlib
 import json
@@ -40,6 +41,37 @@ def verify(actual, expected, label):
         raise ValueError(f"{label}: calculated {actual}, expected {expected}")
 
 
+def verify_recorded(records, field, expected):
+    """Check a count column whose cell is blank where the receipt recorded no such field.
+
+    The published total sums the recorded cells, so it must match exactly, and the blank cells must be
+    the published count of receipts without the field. A blank is never read as zero."""
+    recorded = sum(bool(row[field]) for row in records)  # A recorded zero is a recorded value.
+    known = sum(int(row[field]) for row in records if row[field])
+    if expected["total"] is None:
+        if recorded:
+            raise ValueError(f"{field}: recorded on {recorded} receipts, expected on none")
+    else:
+        verify(known, expected["total"], field)
+    verify(len(records) - recorded, expected["without"], f"{field} without the field")
+
+
+def verify_dropped(records, accounting):
+    """Every dropped-reason column is published, every published reason has its column, and the reasons
+    on a row add up to its dropped count."""
+    columns = sorted(column for column in records[0] if column.startswith("dropped_"))
+    if columns != sorted("dropped_" + reason.replace(" ", "_") for reason in accounting["dropped_by_reason"]):
+        raise ValueError(f"dropped reasons: ledger {columns}, expected {sorted(accounting['dropped_by_reason'])}")
+    for reason, counts in accounting["dropped_by_reason"].items():
+        verify_recorded(records, "dropped_" + reason.replace(" ", "_"), counts)
+    for row in records:
+        reasons = sum(int(row[column] or 0) for column in columns)
+        if row["dropped"]:
+            verify(reasons, int(row["dropped"]), "dropped by reason")
+        elif reasons:
+            raise ValueError("a dropped reason is recorded where the receipt has no dropped list")
+
+
 def regular():
     path = ROOT / "reviewbench-219/results"
     summary = json.loads((path / "results.json").read_bytes())
@@ -72,7 +104,28 @@ def regular():
             macro_f1 = 2 * macro_p * macro_r / (macro_p + macro_r) if macro_p + macro_r else 0
             for key, value in (("precision", macro_p), ("recall", macro_r), ("f1", macro_f1)):
                 verify(value, scores["macro"][key], f"{tier}/{severity}/macro/{key}")
-        print(f"{tier}: 219 PRs, {published['grounded']['all']['micro']['f1']:.2%} grounded F1")
+        # Strict precision counts an unmatched finding as a false positive: TP over all findings. Both
+        # precisions and the unmatched count come from the same ledger cells.
+        accounting = published["accounting"]
+        findings, tp = total(selected, "findings"), published["grounded"]["all"]["matchedTP"]
+        verify(accounting["findings"], findings, "accounting findings")
+        verify(accounting["matchedTP"], tp, "accounting TP")
+        verify(total(selected, "unmatched"), findings - published["grounded"]["all"]["matched"], "unmatched = findings − matched")
+        verify(accounting["unmatched"], total(selected, "unmatched"), "unmatched")
+        verify(accounting["strict_precision"], tp / findings, f"{tier}/strict precision")
+        for column, expected in (("dropped", accounting["dropped"]), ("omitted", accounting["omitted"]),
+                                 ("degraded_files", accounting["degraded_files"]), ("unverified", accounting["unverified"]),
+                                 ("unlabelled", accounting["unlabelled"]),
+                                 ("cap_omitted", accounting["cap_omitted"]),
+                                 ("verification_before", accounting["verification"]["verification_before"]),
+                                 ("verification_after", accounting["verification"]["verification_after"])):
+            verify_recorded(selected, column, expected)
+        if dict(Counter(row["verification_state"] for row in selected)) != accounting["verification"]["states"]:
+            raise ValueError(f"{tier}/verification states: ledger {dict(Counter(row['verification_state'] for row in selected))}, "
+                             f"expected {accounting['verification']['states']}")
+        verify_dropped(selected, accounting)
+        print(f"{tier}: 219 PRs, {published['grounded']['all']['micro']['f1']:.2%} grounded F1, "
+              f"grounded P {published['grounded']['all']['micro']['precision']:.1%} / strict P {accounting['strict_precision']:.1%}")
     identity = hashlib.sha256("\n".join(sorted(cohorts[0])).encode()).hexdigest()
     if identity != "2244922973e75c87a0b5401f5ed5a9f16a7ad11898a6d359932129d47da83486":
         raise ValueError("regular ledger differs from the frozen case identifiers")

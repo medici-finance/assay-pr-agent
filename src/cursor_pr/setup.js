@@ -31,9 +31,9 @@ quit.onclick = async () => {
   }
 };
 // The installer console prints a random setup key; it is kept in a session cookie.
-async function api(method, data, path = "/step") {
+async function api(method, data, path = "/step", signal) {
   const res = await fetch(path, {method, headers: {"Content-Type": "application/json"},
-    body: data === undefined ? undefined : JSON.stringify(data), cache: "no-store"});
+    body: data === undefined ? undefined : JSON.stringify(data), cache: "no-store", signal});
   if (res.status === 401) throw Error("key");
   if (!res.ok) {
     const error = Error("The installer refused the request. Open http://127.0.0.1:8765/ in this browser and try again.");
@@ -81,9 +81,12 @@ function field(item, project) {
   const node = row.cloneNode(true), find = selector => node.querySelector(selector);
   const key = (project ? project.url + " " : "") + item.name;
   const box = find(".editor"), toggle = find(".change"), submit = find(".save"), drop = find(".remove");
-  const cancel = find(".cancel"), problem = find(".error");
+  const cancel = find(".cancel"), problem = find(".error"), help = find(".help");   // Found now: the fragment empties once the row is in the page.
   const text = find(".input"), area = find(".multi"), pick = find(".choice"), disk = find(".file");
-  const masked = item.kind === "secret", control = item.choices ? pick : item.multiline || item.kind === "json" ? area : text;
+  const refresh = find(".refresh");  // Shown for a row with teams: it asks for the list again, past the minute it is kept.
+  const masked = item.kind === "secret";
+  // A row with teams (the Cursor billing team) lists them when it is opened, so the page itself loads without asking.
+  let control = item.choices || item.teams ? pick : item.multiline || item.kind === "json" ? area : text;
   node.firstElementChild.dataset.key = key;
   find(".label").textContent = item.label;
   find(".value").textContent = masked ? {stored: "Stored", none: "Not set", env: "From the container environment"}[item.state] || item.value
@@ -96,6 +99,8 @@ function field(item, project) {
   area.classList.toggle("clear", item.kind === "json");
   text.type = masked ? "password" : "text";
   find(".import").hidden = !masked;
+  refresh.hidden = !item.teams;
+  refresh.onclick = () => loadTeams(true);
   drop.hidden = !(item.optional && ["stored", "mounted"].includes(item.state));
   toggle.hidden = item.locked || item.wizard;
   const lockOtherRows = locked => {
@@ -103,14 +108,56 @@ function field(item, project) {
   };
   let importVersion = 0, importing = false, saving = false;
   const updateControls = () => {
-    submit.disabled = drop.disabled = control.disabled = importing || saving;
+    submit.disabled = drop.disabled = control.disabled = refresh.disabled = importing || saving;
     cancel.disabled = disk.disabled = saving;
   };
   toggle.onclick = () => {
     lockOtherRows(true);
     toggle.hidden = true; box.hidden = false; problem.textContent = "";
-    if (!masked) control.value = item.value;
-    control.focus();
+    if (item.teams) loadTeams();  // It places the focus once the row can take it.
+    else {
+      if (!masked) control.value = item.value;
+      control.focus();
+    }
+  };
+  const takeTheID = (why, value) => {  // The list could not be read: the row takes the team's numeric ID.
+    pick.hidden = true; text.hidden = false; control = text; help.textContent = why;
+    text.value = value;  // The saved team on opening; what the row held before a refresh, kept.
+  };
+  const takeTheList = () => {  // The list can be read again: the row offers it, with its own help.
+    pick.hidden = false; text.hidden = true; control = pick; help.textContent = item.help;
+  };
+  const loadTeams = async again => {  // again: the operator pressed Refresh the list, so the installer asks Cursor now.
+    const version = ++importVersion; importing = true; updateControls();
+    // What the row shows now: the saved team on opening, or the operator's unsaved choice or typed ID before a
+    // refresh. The placeholder is no choice: nothing is held for it.
+    const held = again ? (control.value === "choose" ? "" : control.value) : item.value;
+    pick.replaceChildren(new Option("Reading the teams from Cursor…", ""));
+    // The installer stops asking Cursor after ten seconds; the page stops waiting a little after that.
+    const waiter = new AbortController(), timer = setTimeout(() => waiter.abort(), 15000);
+    try {
+      const listed = await (await api("POST", again ? {refresh: true} : {}, item.teams, waiter.signal)).json();  // A POST passes the installer's same-origin check.
+      if (version !== importVersion) return;
+      if (!listed.choices) return takeTheID(listed.reason, held);
+      pick.replaceChildren(...listed.choices.map(([value, name]) => new Option(name, value)));
+      if (listed.choices.some(([value]) => value === held)) pick.value = held;
+      else {  // Nothing held that the list shows: nothing is chosen for the user. The placeholder's value is not
+        // the blank of the automatic choice, so a Save without a choice is refused rather than saving a team.
+        const choose = new Option("Choose a team", "choose"); choose.disabled = true;
+        pick.add(choose, 0); pick.value = "choose";
+      }
+      takeTheList();
+    } catch (error) {
+      if (version !== importVersion) return;
+      if (error.message === "key") show_unlock("Enter the setup key printed in the installer console.");
+      else takeTheID("The installer could not read the list of teams. Enter the team's numeric ID instead.", held);
+    } finally {
+      clearTimeout(timer);
+      if (version === importVersion) {  // The row is still open: its editor takes the focus.
+        importing = false; updateControls();
+        if (!box.hidden) control.focus();
+      }
+    }
   };
   cancel.onclick = () => {
     importVersion++;

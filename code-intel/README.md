@@ -138,14 +138,52 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   two minutes is dropped sooner. git and its helpers run in their own process group, killed at
   the deadline, and `index-pack` runs one thread. A fetch is refused, or killed, when it would
   leave less than 1 GiB free on the clones volume. When a fetch finds the volume inside that
-  reserve, is killed for eating into it, or leaves it there, that repository's clone is removed
-  whole (removing needs no free space) and the head is answered as a full volume, uncharged; the
-  next request clones again. So the volume does not stay full: the cost, once it is near the
-  reserve, is a repository cloned again from scratch. A peer that stops sending its request, or stops
+  reserve, or leaves it there, other clones make room first. A name is no proof of ownership: each
+  clone the service makes carries a `code-intel-clone` marker file, and its work in progress
+  (clones being made or removed) lives in the volume's `.code-intel/` directory, which the service
+  makes with a marker of its own; one it did not make is left alone, and no clone is made until
+  it is removed. Nothing else on the volume is removed or swept; a clone made before the marker
+  existed is removed only by its own repository's requests, never to make room for another's, and one left
+  by a repository since dropped stays until removed by hand. What the previous version left at
+  the volume's top when a pod stopped mid-way is removed once, at start: a directory named
+  exactly as it named them (`.drop-<UnixNano in base 36>`, `.init-<decimal uint32>`), not a
+  symbolic link, owned by the service's user. Anything else of those prefixes stays. The service
+  logs what it leaves alone at start (one may be what keeps the volume in its reserve), and any
+  `.code-intel-new-*` it began but did not finish making (it holds at most an empty marker file
+  and is safe to remove). Before rolling back to a version without `.code-intel/`, remove
+  `.code-intel/` by hand: that version never looks inside it, so a clone a stopped pod was
+  removing there would stay. Marked clones of no repository
+  `repos.json` still names (a repository dropped from it, or one whose remote changed) go, oldest
+  first, until the volume is out of the reserve. If it is still inside, one request takes at
+  most one clone in use: the least recently used idle, marked clone of another repository, or the
+  requester's own clone of the other object format. The candidates are tried as listed, least
+  recently used first, each judged by its use read again under its repository's lock, the
+  requester's own clone too: one used since the listing goes back, and none is taken over a clone
+  known to be older. A candidate whose repository is busy (below) is passed over and the next
+  one is tried, which may have been used more recently than it: the room is taken now rather than
+  left for a clone that cannot be. It takes none while another fetch is
+  writing its pack or has yet to clear a failed one's (which may be all that holds the volume
+  in the reserve; a fetch that begins or ends as a clone is taken is seen, and the free space
+  is read again with the take), none whose
+  repository's fetch runs or that a snapshot is being streamed from, and nothing once the
+  volume's free space cannot be read, or once the request is gone (its caller hung up or its
+  deadline passed); a request whose reclaim stopped so, with candidates not yet tried and the volume
+  still in its reserve, keeps its own clone and ends with its context's error, uncharged (a
+  fetch that worked keeps its answer; one whose reclaim had tried every candidate is a
+  reclaim not enough, below). A request does not wait for another request's
+  reclaim: if it cannot tell, or another fetch is writing its pack, it keeps its clone, and is
+  answered as a full volume, uncharged (a fetch that worked keeps its answer). If the reclaim is not enough, or the fetch was killed for
+  eating into the reserve (then every marked clone of no configured repository goes too, but no clone
+  in use: a repository that does not fit beside the others needs a larger volume), that
+  repository's own clone is removed whole (removing needs no free space; a clone a snapshot is
+  still being streamed from waits for the next request) and the head is answered as a full
+  volume, uncharged; the next request clones again. So the volume does not stay full: the cost, once it is near the reserve, is a repository cloned again from
+  scratch. A peer that stops sending its request, or stops
   reading the snapshot, loses its connection after 30 s, and the service serves at most four
   requests at once. The locks and partial packs a killed fetch
-  leaves are removed before the next fetch of that repository, and in every clone when the
-  service starts (after an out-of-memory kill, say). The worker waits at most three times the
+  leaves are removed before the next fetch of that repository, and when the service starts
+  (after an out-of-memory kill, say) in every clone that is its own: marked, or a configured
+  repository's. The worker waits at most three times the
   timeout plus two minutes (set the same timeout in both pods), within its per-commit deadline
   (`CODE_INTEL_REQUEST_TIMEOUT_SECONDS`). The fetch stops when the worker hangs up. The worker
   indexes one head at a time, so a slow fetch holds up the queue for that long.
@@ -158,7 +196,8 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   off mid-stream, a repository it is not configured for or has another remote for, a wrong or
   missing shared secret, a missing forge credential, a full clones volume, or a check of the
   fetched commit or a listing of its tree that could not run. A head that keeps failing this way is retried every ten
-  minutes for as long as the cause lasts. A stream that ends early is caught by the entry count the service sends after the last entry. A
+  minutes for as long as the cause lasts: a fetch that never fits within its timeout is
+  retried this way too, holding the worker for the whole timeout each time. A stream that ends early is caught by the entry count the service sends after the last entry. A
   commit whose fetch kills the fetch pod (out of memory) looks like a restart, so it is retried
   every ten minutes without spending attempts; give the pod more memory, or drop the repository.
   Every pack goes through `index-pack`, which moves it into place whole, so a killed fetch never
@@ -180,7 +219,9 @@ serves none by id (`unadvertised object`) fails every head alike, uncharged and 
   commits fetched, and each fetch adds a pack, which slows object lookups once there are
   thousands. The last commit fetched is kept as a ref, so the next fetch receives only the
   objects that commit lacks. Each commit fetched also stays in the clone's `shallow` list, which
-  every later fetch sends to the forge. A clone left by a changed remote is not removed.
+  every later fetch sends to the forge. A clone left by a changed remote, or by a repository
+  dropped from `repos.json`, stays until the volume reaches its reserve (above) if it carries
+  the service's marker; one made before this version has none and stays until removed by hand.
   Deleting a clone's directory, or the volume, resets it: the next request clones again.
 - **Large repositories.** The first fetch of a repository brings its whole tree. One of several
   GB may need a longer `CODE_INTEL_FETCH_TIMEOUT_SECONDS` and more memory for the fetch pod
@@ -244,7 +285,10 @@ status write, or the last time the api container served a query from it or answe
 an index request for it. The api marks a head each time, at most once a minute. The worker makes
 each mark group-writable, and an api that does not own a mark sets it to the current time, which
 needs only write permission: the two containers may run as different users that share the
-volume's group (`fsGroup`).
+volume's group (`fsGroup`). A mark made before marks were group-writable is widened only by the
+pass that reads it, so run the worker for one pass before moving the containers to different users.
+If you split them in the same rollout instead, a head the api used but could not mark may be
+removed on that first pass: it answers `not_indexed` until it is indexed again.
 
 Eviction fails closed. These heads are always kept:
 
@@ -261,8 +305,22 @@ Eviction fails closed. These heads are always kept:
   Only the worker writes it. Each warm request is numbered when it is admitted, the number rides
   on the head's queue entry (a review that moves the entry ahead keeps it), and a tip is replaced
   only by one with a higher number, so runs that end out of order cannot move it back. A warm
-  request for a head already indexed queues it only to be recorded; when the
-  queue has no room for that entry, the tip waits for the next warm request.
+  request for a head that is already indexed, queued or running (for a review or an older warm
+  request) is noted under `tip-intents/` with its own number instead, for the worker to record
+  once the head is indexed; the api never rewrites a queue entry to carry a tip. A note stays
+  until a tip with its number or a higher one is recorded, so a newer head that is never indexed
+  does not cost an older indexed one its tip. A note waits while its head is queued or running,
+  or while its head's status cannot be read (until a week after it was written, then dropped and
+  logged). One older than a day is dropped once its head is neither, including an indexed head
+  whose tip still cannot be written (a full store volume, say); a note that cannot be parsed is
+  dropped at once. Pending notes are bounded like the queue (`MaxQueue`), every note on disk
+  counted as it is: one for a head that failed or has no state holds its place until the worker
+  drops it (it may become the tip again if the head is queued once more), and so does one a newer
+  tip has passed until the worker's next pass. At the bound a note for a head with none is
+  refused: a warm request for a head that is not the recorded tip, whose note is what would make
+  it the tip, is answered 429, as a full queue refuses an entry, while one for the recorded
+  tip's head, which asks for nothing new, is answered 200 with its status and no note written. A
+  head with a note gets its newer one in that place. No note is removed to make room.
   Before the first, no head is kept for this; a tip record that cannot be read keeps every head
   of the repository;
 - a head used in the last hour. A query or an index request marks its head before it reads the
@@ -285,11 +343,17 @@ the api still holds it in memory, until a new index request indexes it again. Wh
 heads alone exceed the budget, nothing more is removed and the worker logs it, as it logs a head
 it failed to remove, a directory it cannot list and a use mark it cannot make. A directory it
 cannot list also makes the size rule wait, since the bytes under it cannot be counted. What a deletion
-leaves behind still counts toward the budget until a later pass deletes it, and while that
-leftover cannot be deleted the size rule waits, from the failed deletion on, as it does for
-unreadable refs, and the worker logs that the trash holds it over budget. Whenever the size rule
-waits, for trash, unreadable refs or a directory it cannot list, the worker still logs that the
-tree is over budget and why. Ref tips
+leaves behind stays in the trash until a later pass deletes it. No removal can give those bytes
+back, so the size rule never takes a head for them: it weighs the live heads alone against the
+budget, and a small remnant does not stop it. A deletion that fails stops the size rule for the
+rest of that pass, and while the trash earlier passes left holds more than 1% of the budget, more
+than 16 entries, or anything that cannot be listed or measured, the rule waits. Deletions that keep
+failing therefore take at most one head a pass out of service through the size rule, and at most
+about 16 before the rule waits, fewer when what they leave holds 1% of the budget. When the trash
+takes the volume over the budget, the worker logs that. Whenever the tree is over budget, because
+of trash, protected heads, or unreadable refs or a directory the size rule waits for, the worker
+logs it and why, and says when the figure is an estimate because some bytes could not be counted.
+When what it could count fits but some could not be counted, it logs that it cannot tell. Ref tips
 are found by peeling every ref through any chain of tags. A tag of a tree or a blob names no head
 and is skipped. A ref whose object is missing, a detached HEAD that cannot be read, and any warning
 Git prints while listing or peeling the refs (it skips a ref it cannot read), count as unreadable
@@ -302,8 +366,16 @@ is made for it, so a full volume can still be evicted. If the worker stops in be
 the pending head back where it came from, whether or not its status can still be read, and
 finishes only the deletions that were confirmed. This recovery runs even while both rules are off.
 A pending head whose place now holds a ready head of the same commit is removed; one whose place
-holds anything else is kept and reported. The trash directory an earlier version used is drained
-the same way.
+holds anything else is kept and reported, and as trash past its share of the budget it holds the
+size rule until an operator removes it. A pass only ever moves a directory, so a link or a file
+under a pending name is never put back: it stays in the trash and is reported, and it never makes
+the size rule wait (a file's bytes still show when the worker logs the tree over budget). The trash
+directory an earlier version used is drained the same way, except
+that an entry there whose `head` is a link or a file is kept with whatever sits beside it: those
+files, and a file at `head` itself, count as trash, and past the trash's share of the budget they
+hold the size rule until an operator removes the entry. An earlier version never reads the
+`indexes/evicting-*` names, so after a rollback, what a stopped pass left there is neither put
+back nor deleted: it takes room, unserved, until this version runs again.
 
 Files whose names hold a control character are left out of the snapshot (a newline could
 split a name into extra javac arguments in the `@argfile`).
@@ -485,17 +557,19 @@ together. A head under that is loaded whole, as before. With a head loaded modul
 - `references` searches the defining module and every module whose `go.mod` requires it, and
   merges their answers in path order. The worker records each module's path and the modules
   its `go.mod` requires or replaces in the head's status (at most 64 per module, each at most
-  512 bytes; past that, or for a require that does not decode, a module is taken to require
-  anything; a `go.mod` whose `go` directive is missing or before 1.17, which need not list
+  512 bytes; past that, for a require that does not decode, or when the `go.mod` cannot be
+  read, a module is taken to require anything; a `go.mod` whose `go` directive is missing or before 1.17, which need not list
   every module it imports from, is taken to require what it lists and any dependency
   (recorded beside the modules it names, which stay named; a module of the head it must
   still name with a `replace`; a head indexed before this was recorded searches a module
   whose path is unknown whatever it lists, as it did then); a module path over 512 bytes, one that does not
   decode, or one two modules declare, is treated as unknown, so the module may define
-  anything). A module taken to require anything is searched too, after those that name the
-  module, and so is one whose path is unknown when the symbol is of the head's own modules
-  (scip-go gives them the commit as their version) and no module has the symbol's module
-  path, or when its requires could not be read. References to a dependency no `go.mod` names
+  anything). A module taken to require anything is searched too, and so is one whose path is
+  unknown when the symbol is of the head's own modules (scip-go gives them the commit as their
+  version) and no module has the symbol's module path, or when it records no requires (a head
+  indexed before an unreadable `go.mod` was recorded as requiring anything records it so). All
+  of these are listed in the status's order: metadata decides which modules are searched, never
+  in what order (a `references` search takes those already loaded early, below). References to a dependency no `go.mod` names
   (one that only such modules may require) search the asking module and those, and list the other
   modules in `incomplete`. References to the standard library search the asking module only,
   and list the others: any module may use it, so it would load them all (a module of the head
@@ -507,25 +581,48 @@ together. A head under that is loaded whole, as before. With a head loaded modul
   `references` search), and lists the rest in `incomplete`. When one or more of those use the
   symbol and none defines it, the answer is `ok` with no results, as when the asking module
   uses a symbol it neither defines nor declares. A dependency's or the standard
-  library's definition is answered by the asking module; a module whose path is unknown is
-  not loaded to look for its definition, but listed;
-- a `references` search searches the asking module, then the defining one, then the others,
-  while together they fit half the cache by their estimated heap and by its entries
-  (`CODE_INTEL_MAX_LOADED`), leaving the rest to the
-  head's other queries (a module loaded before counts at its measured estimate, one never
-  loaded at 1.5 times its index size, so the first search that loads it may overshoot once).
-  A module already loaded is always searched, as using it loads and evicts nothing; its heap
-  and its entry still count toward what a later load must fit beside.
-  The first module that would not fit, and every later one not loaded already, is listed in
-  `incomplete` (otherwise each retry would evict what the last one loaded, and time out); a
-  module loaded already after it is still searched;
+  library's definition is answered by the asking module (or, asked by name, as below); a
+  module whose path is unknown is not loaded to look for its definition, but listed (unless,
+  asked by name when the asking module does not know the symbol, its `go.mod` names the
+  symbol's module: it is then searched, as below);
+- a search fits half the cache by its modules' estimated heap and by its entries
+  (`CODE_INTEL_MAX_LOADED`), leaving the rest to the head's other queries (a module loaded
+  before counts at its measured estimate, one never loaded at 1.5 times its index size, so the
+  first search that loads it may overshoot once). A module not loaded when its turn comes is
+  loaded only if it still fits; one that does not is skipped and listed in `incomplete`, and
+  the search goes on with the next, so a module too large to load never keeps a later one that
+  fits from being searched (the budget is still spent in turn). A `references` search takes
+  the asking module, then the defining one (weighed beside the asking module alone), then
+  every module already loaded (using them loads nothing; their heap counts toward what a load
+  must fit beside), then the others in the status's order. So the cache can decide which of two
+  modules that do not both fit is searched. Before its first load, a search makes the modules it
+  may use that are loaded, and then the asking module, the most recently used, so its loads
+  evict other entries first, and the asking module last of those (a
+  load is weighed against the heap counted so far, so beside large loaded modules still to
+  come it can evict one, which is loaded again at its turn only if it fits);
 - a query by symbol starts from the module that defines it, or else the first one that may
   require it (it names it, is taken to require anything, or its path is unknown), or else (the
   standard library, or a dependency no `go.mod` names) the first module, as before modules
   metadata was recorded: that metadata only adds modules to search after the starting one,
   and never moves the start. `references` searches the others that may refer to it too. A
-  `definition` lists them in `incomplete` unless the starting module knows the symbol (or one
-  whose path is unknown defines it) and no module that could define it was left unsearched.
+  `definition` by name then searches the modules whose `go.mod` names the symbol's module,
+  within the same budget, in the status's order whatever the cache holds. For a dependency's
+  symbol it does so only when neither the starting module nor a module searched for its
+  definition knows the symbol, and stops at the first that knows it, which answers. For a
+  symbol of the head's own modules it does so unless one searched defines it, goes on past any
+  that only uses it (the starting module included), and stops only at one that defines it; if
+  none does, the first that uses it answers (`ok` with no results);
+- `incomplete` is worked out in one place, the same for every query: the modules metadata
+  cannot rule out for it, less those it searched. For `references`, those are the search set
+  above (and, when no `go.mod` names the symbol's module, every module). For a `definition`,
+  those that may define the symbol: none when the asking module defines it or is its module;
+  the symbol's module when one has its path; else the modules whose path is unknown and,
+  asked by name, every module that may refer to it (one may define even a dependency's
+  symbol, through a local replace; for a dependency no `go.mod` names, every module, but for
+  a symbol of the head's own modules only one that names its module, or may be it, can define
+  it: modules are indexed with `GOWORK=off` and `GOPROXY=off`, so a `go.work` alone resolves no
+  import of another module of the head). One rule narrows that: when the asking module knows a
+  dependency's symbol it answers, as before, and only modules whose path is unknown are left.
 
 On medici-finance/assay (30 Go modules, 236 MB of index), every one of 19,172 cross-module
 references falls inside that search set, and 80 sampled `definition` and `references`

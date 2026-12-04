@@ -19,10 +19,12 @@ def envelope(count):
 
 
 class FindingsCapTests(unittest.TestCase):
-    anchors = {"app.py": set(range(1, 11))}
+    # Every line a finding of one more than the default cap cites.
+    anchors = {"app.py": set(range(1, engine.MAX_FINDINGS + 2))}
 
     def test_an_answer_past_the_cap_keeps_every_finding_up_to_the_safety_limit(self):
-        for count in (6, 7):
+        # The default cap and one past it: with a cap of twelve, six and seven would not be past it.
+        for count in (engine.MAX_FINDINGS, engine.MAX_FINDINGS + 1):
             with self.subTest(count=count):
                 answer = engine.parse_answer(envelope(count), self.anchors)
                 self.assertEqual([f["line"] for f in answer["findings"]], list(range(1, count + 1)))
@@ -34,7 +36,8 @@ class FindingsCapTests(unittest.TestCase):
         self.assertEqual(answer["dropped"], [{"path": "app.py", "line": limit + 1, "reason": "over the finding limit"}])
 
     def test_the_prompt_advertises_the_cap_the_parser_enforces(self):
-        self.assertEqual(cli.DEFAULT_MAX_FINDINGS, engine.MAX_FINDINGS)  # The CLI's default is the engine's.
+        # The CLI's default for the default tier is the engine's; mid and max have their own (#314).
+        self.assertEqual(cli.DEFAULT_MAX_FINDINGS["regular"], engine.MAX_FINDINGS)
         # The default, and a configured cap: the model is asked for at most as many findings as are kept.
         for options, cap in (({}, engine.MAX_FINDINGS), ({"max_findings": 3}, 3)):
             with self.subTest(cap=cap):
@@ -847,10 +850,10 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual(len(sent), 2)
         self.assertIn("A second finding.", sent[1])
 
-    def test_a_finding_past_the_cap_naming_a_withheld_identifier_is_counted_not_posted(self):
+    def test_a_finding_past_the_cap_naming_a_withheld_identifier_is_posted_with_the_name_redacted(self):
         report = self.report(6, 3)
         report["findings"][7]["message"] = "The Acme-Internal token leaks."
-        self.assertIsNone(cli.more_row(report["findings"][7], ["acme-internal"]))
+        self.assertIn("The [withheld] token leaks.", cli.more_row(report["findings"][7], ["acme-internal"]))
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "acme-internal"}), \
                 patch.object(cli, "post_comment") as post, patch.object(cli, "check_publication"):
             project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
@@ -858,7 +861,8 @@ class MoreFindingsTests(unittest.TestCase):
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
         joined = "".join(call.args[3] for call in post.call_args_list)
         self.assertNotIn("Acme-Internal", joined)
-        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", joined)
+        self.assertNotIn("left out", joined)
+        self.assertIn("The [withheld] token leaks.", joined)
 
     def test_a_security_review_shows_findings_past_its_cap(self):
         rows = [{"file": "app.py", "line": n, "end_line": n, "relevant_code": f"line {n}", "severity": "high",
@@ -912,16 +916,26 @@ class MoreFindingsTests(unittest.TestCase):
         for n in range(1, 7):
             self.assertIn(f"` Finding {n} `", summary)
 
-    def test_a_finding_past_the_cap_with_text_the_forge_refuses_is_counted_not_posted(self):
+    def test_a_finding_past_the_cap_with_text_the_forge_refuses_is_posted_with_the_span_redacted(self):
         report = self.report(6, 3)
         report["findings"][7]["message"] = "Mail admin@example.com for access."
         bodies = self.posts(report)
         joined = "".join(bodies)
         self.assertNotIn("admin@example.com", joined)
-        self.assertIn("1 more finding past the cap left out: they could not be cleared for publication.", bodies[0])
-        self.assertIn("<details><summary>More findings: 2 past the 6-finding cap</summary>", bodies[0])
-        for n in (7, 9):
+        self.assertNotIn("left out", bodies[0])
+        self.assertIn("<details><summary>More findings: 3 past the 6-finding cap</summary>", bodies[0])
+        self.assertIn("Mail [withheld] for access.", joined)
+        for n in (7, 8, 9):
             self.assertEqual(joined.count(f"` Finding {n} `"), 1, n)
+
+    def test_a_finding_past_the_cap_whose_path_has_an_address_shape_is_posted_with_it_redacted(self):
+        report = self.report(6, 3)
+        report["findings"][7]["path"] = "docs/admin@example.com.md"
+        bodies = self.posts(report)
+        joined = "".join(bodies)
+        self.assertNotIn("admin@example.com", joined)
+        self.assertNotIn("left out", bodies[0])
+        self.assertIn("- ` docs/[withheld] `:8 — [Medium] ` Finding 8 `", joined)
 
     def test_a_follow_up_that_fails_leaves_the_summary_published(self):
         report = self.report(6, 40, message="m" * 900)

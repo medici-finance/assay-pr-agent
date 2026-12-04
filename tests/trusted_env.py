@@ -19,9 +19,13 @@ def isolate(case, directory):
     env = patch.dict(os.environ)
     env.start()
     case.addCleanup(env.stop)
-    for name in (trusted.NAME, trusted.FILE):
+    for name in (trusted.NAME, trusted.FILE, trusted.LOOPS):
         os.environ.pop(name, None)
     # A missing default file means no list; a named file that is missing would mean nobody trusted.
     default = patch("cursor_pr.trusted.DEFAULT_FILE", Path(directory) / "no-trusted-list.env")
     default.start()
     case.addCleanup(default.stop)
+    # No marker armed by another test's poller start.
+    armed = patch.dict("cursor_pr.trusted._armed", {"marker": None})
+    armed.start()
+    case.addCleanup(armed.stop)

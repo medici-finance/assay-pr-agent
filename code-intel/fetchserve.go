@@ -74,8 +74,9 @@ type FetchServer struct {
 	// sending or reading loses its connection, and its slot, after this long.
 	stall time.Duration
 	logf  func(string, ...any)
-	// ensure brings the commit into the clone: the Fetcher's Ensure; tests replace it.
-	ensure func(context.Context, Repo, string) error
+	// ensure brings the commit into the clone and holds a read lease on it until release is
+	// called: the Fetcher's EnsureLeased; tests replace it.
+	ensure func(context.Context, Repo, string) (release func(), err error)
 }
 
 // maxFetchClients bounds the requests served at once; the worker makes one at a time.
@@ -83,7 +84,7 @@ const maxFetchClients = 4
 
 func NewFetchServer(f *Fetcher, repos Repos, authFile string, lim SnapshotLimits, stream time.Duration) *FetchServer {
 	return &FetchServer{f: f, repos: repos, authFile: authFile, lim: lim, stream: stream,
-		slots: make(chan struct{}, maxFetchClients), stall: 30 * time.Second, logf: log.Printf, ensure: f.Ensure}
+		slots: make(chan struct{}, maxFetchClients), stall: 30 * time.Second, logf: log.Printf, ensure: f.EnsureLeased}
 }
 
 func (s *FetchServer) Handler() http.Handler {
@@ -168,7 +169,8 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 	}
 	// The request's context ends when the worker hangs up: the fetch stops with it.
 	ctx := r.Context()
-	if err := s.ensure(ctx, repo, req.SHA); err != nil {
+	release, err := s.ensure(ctx, repo, req.SHA)
+	if err != nil {
 		if ctx.Err() != nil {
 			// The worker hung up, or the service is stopping: nothing to answer.
 			panic(http.ErrAbortHandler)
@@ -182,6 +184,8 @@ func (s *FetchServer) snapshot(w http.ResponseWriter, r *http.Request) {
 		refuse(w, http.StatusServiceUnavailable, true, err.Error())
 		return
 	}
+	// Held until the snapshot is sent: no other request's fetch removes the clone under it.
+	defer release()
 	dir := ClonePath(s.f.root, repo, len(req.SHA) == 64)
 	entries, err := snapshotEntries(ctx, dir, req.SHA, s.f.home, s.lim)
 	if err != nil {
@@ -244,7 +248,7 @@ func serveFetch(ctx context.Context, addr string, s *FetchServer) error {
 	}
 	// Nothing is fetching yet: what a fetch service killed part way (out of memory, say) left in
 	// any clone goes now, not only when its own repository is next asked for.
-	clearAllLeftovers(s.f.root)
+	s.f.clearAllLeftovers()
 	srv := s.httpServer(addr)
 	// Stopping ends every request's context, so a running fetch is killed rather than waited for.
 	srv.BaseContext = func(net.Listener) context.Context { return ctx }

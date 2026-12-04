@@ -286,6 +286,198 @@ time.sleep(60)
             with patch.object(verify_results, "ROOT", root), self.assertRaises(ValueError):
                 verify_results.security()
 
+    def test_both_precisions_and_the_accounting_come_from_the_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "reviewbench-219/results"
+            shutil.copytree(verify_results.ROOT / "reviewbench-219/results", dest)
+            cases = dest / "assignments.csv"
+            scores = dest / "results.json"
+
+            def edit(name, change):
+                """Change one published value or ledger cell and expect the recomputation to refuse it."""
+                directory = root / name / "reviewbench-219/results"
+                shutil.copytree(verify_results.ROOT / "reviewbench-219/results", directory)
+                change(directory)
+                with patch.object(verify_results, "ROOT", root / name), self.assertRaises(ValueError):
+                    verify_results.regular()
+
+            def strict_as_grounded(directory):
+                body = json.loads((directory / "results.json").read_bytes())
+                tier = body["tiers"]["max"]
+                tier["accounting"]["strict_precision"] = tier["grounded"]["all"]["micro"]["precision"]
+                (directory / "results.json").write_text(json.dumps(body))
+
+            def one_more_dropped(directory):
+                path = directory / "assignments.csv"
+                with path.open(newline="") as stream:
+                    reader = csv.DictReader(stream)
+                    fields, rows = reader.fieldnames, list(reader)
+                row = next(row for row in rows if row["dropped"] == "0")
+                row["dropped"] = "1"
+                row["dropped_cited_line_outside_the_reviewed_patch"] = "1"
+                with path.open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fields, lineterminator="\n")
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+            def cap_on_a_receipt_without_the_field(directory):
+                path = directory / "assignments.csv"
+                with path.open(newline="") as stream:
+                    reader = csv.DictReader(stream)
+                    fields, rows = reader.fieldnames, list(reader)
+                next(row for row in rows if row["tier"] == "regular")["cap_omitted"] = "5"
+                with path.open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fields, lineterminator="\n")
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+            def renamed_reason(directory):
+                path = directory / "assignments.csv"
+                path.write_text(path.read_text().replace("dropped_quoted_code_does_not_match_the_cited_lines",
+                                                         "dropped_some_other_reason", 1))
+
+            def unverified_state(directory):
+                path = directory / "assignments.csv"
+                path.write_text(path.read_text().replace(",filtered,", ",not-needed,", 1))
+
+            # The committed ledger passes, and its strict precision is TP over findings, below grounded.
+            with patch.object(verify_results, "ROOT", root):
+                verify_results.regular()
+            body = json.loads(scores.read_bytes())
+            for tier in body["tiers"].values():
+                accounting = tier["accounting"]
+                self.assertAlmostEqual(accounting["strict_precision"], accounting["matchedTP"] / accounting["findings"])
+                self.assertLess(accounting["strict_precision"], tier["grounded"]["all"]["micro"]["precision"])
+                # Unmatched findings are those the judge matched to no reference; strict precision's
+                # false positives also include matches to negative references.
+                self.assertEqual(accounting["findings"] - tier["grounded"]["all"]["matched"], accounting["unmatched"])
+            for name, change in (("strict", strict_as_grounded), ("dropped", one_more_dropped),
+                                 ("cap", cap_on_a_receipt_without_the_field), ("reason", renamed_reason),
+                                 ("state", unverified_state)):
+                shutil.rmtree(root / name, ignore_errors=True)
+                edit(name, change)
+
+    def test_status_leaves_a_missing_receipt_field_blank_and_says_so(self):
+        """A synthetic run: regular receipts say nothing about dropped or omitted findings or verification,
+        and one max receipt says everything. The ledger blanks what is missing, the summary counts the
+        gaps, and the self-check refuses a summary or a ledger that disagrees with the other."""
+        import runpy
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            cases = [{"nwo": f"owner/repo{index}", "pr_number": index + 1, "head": f"{index + 1:040x}", "base": "0" * 40}
+                     for index in range(219)]
+            (run / "manifest.json").write_text(json.dumps(cases))
+            reasons = ["cited line outside the reviewed patch", "quoted code does not match the cited lines"]
+            for tier in ("regular", "max"):
+                for kind in ("grounded", "receipts", "findings"):
+                    (run / tier / kind).mkdir(parents=True)
+                for index, case in enumerate(cases):
+                    key = f"owner_repo{index}_{index + 1}-{case['head'][:8]}"
+                    full = tier == "max" and index == 1
+                    findings = [{"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m",
+                                 "verification_status": "unverified"} for _ in range(2)] if full else []
+                    if tier == "regular" and index == 0:
+                        findings = [{"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m",
+                                     "verification_status": "unverified"},
+                                    {"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m"}]
+                    receipt = {"state": "degraded" if full else "reviewed", "delivered": tier,
+                               "benchmark": {"elapsed_seconds": 1.0, "assay_commit": "14d0db62bfb9"},
+                               "model_invocations": 1,
+                               "model_usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1},
+                               "findings": findings, "degraded": ["b.py"] if full else []}
+                    if tier == "max":
+                        # Every max receipt records the lists; one PR also records each count.
+                        receipt.update(dropped=[], omitted=[], verification={"state": "not-needed"})
+                    if full:
+                        receipt.update(dropped=[{"path": "a.py", "line": 1, "reason": reason} for reason in reasons],
+                                       omitted=["c.png"], verification={"state": "filtered", "before": 5, "after": 3},
+                                       omitted_findings=1)
+                    (run / tier / "receipts" / f"{key}.json").write_text(json.dumps(receipt))
+                    (run / tier / "findings" / f"{key}.json").write_text(json.dumps({"findings": findings}))
+                    strata = {severity: {"goldenTP": 4, "coveredTP": int(full), "matched": 2 * int(full),
+                                         "matchedTP": int(full)} for severity in ("all", "high", "medium", "low")}
+                    (run / tier / "grounded" / f"{key}.json").write_text(json.dumps(
+                        {"findings": len(findings), "unmatched": 0, "strata": strata}))
+            with patch.object(sys, "argv", ["status.py", str(run)]):
+                namespace = runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+            with (run / "assignments.csv").open(newline="") as stream:
+                ledger = {(row["tier"], row["case"]): row for row in csv.DictReader(stream)}
+            first = ledger["regular", "owner_repo1_2-00000000"]
+            second = ledger["max", "owner_repo1_2-00000000"]
+            blank = ("dropped", "omitted", "omitted_files", "verification_state", "verification_before",
+                     "verification_after", "cap_omitted", "dropped_cited_line_outside_the_reviewed_patch")
+            for column in blank:
+                self.assertEqual(first[column], "", column)
+            self.assertEqual([second[column] for column in ("dropped", "dropped_cited_line_outside_the_reviewed_patch",
+                             "dropped_quoted_code_does_not_match_the_cited_lines", "omitted", "omitted_files", "degraded_files",
+                             "verification_state", "verification_before", "verification_after", "unverified", "unlabelled", "cap_omitted")],
+                             ["2", "1", "1", "1", "c.png", "1", "filtered", "5", "3", "2", "0", "1"])
+            # The same PR on the other tier recorded the list but no row of the second reason: zero, not blank.
+            self.assertEqual(ledger["max", "owner_repo0_1-00000000"]["dropped_quoted_code_does_not_match_the_cited_lines"], "0")
+            # A recorded zero is a recorded value: the verifier refuses a summary that says no receipt has the field.
+            column = "dropped_quoted_code_does_not_match_the_cited_lines"
+            max_rows = [row for row in csv.DictReader((run / "assignments.csv").open(newline="")) if row["tier"] == "max"]
+            with self.assertRaises(ValueError):
+                verify_results.verify_recorded(max_rows, column, {"total": None, "without": 219})
+            summary = json.loads((run / "results.json").read_bytes())
+            nothing = {"total": None, "without": 219}
+            regular, max_ = (summary["tiers"][tier]["accounting"] for tier in ("regular", "max"))
+            self.assertEqual((regular["dropped"], regular["omitted"], regular["cap_omitted"], regular["dropped_by_reason"][reasons[0]]),
+                             (nothing,) * 4)
+            self.assertEqual(regular["verification"]["verification_after"], nothing)
+            self.assertEqual(regular["unverified"], {"total": 1, "without": 0})
+            self.assertEqual(regular["unlabelled"], {"total": 1, "without": 0})
+            self.assertNotIn("removed", regular["verification"])
+            self.assertEqual(regular["degraded_files"], {"total": 0, "without": 0})
+            self.assertEqual(regular["verification"]["states"], {"": 219})
+            for key, expected in (("dropped", {"total": 2, "without": 0}), ("omitted", {"total": 1, "without": 0}),
+                                  ("cap_omitted", {"total": 1, "without": 218})):
+                self.assertEqual(max_[key], expected, key)
+            self.assertEqual(max_["dropped_by_reason"][reasons[1]], {"total": 1, "without": 0})
+            self.assertEqual(max_["verification"]["verification_after"], {"total": 3, "without": 218})
+            self.assertEqual(max_["unverified"], {"total": 2, "without": 0})
+            self.assertEqual(max_["unlabelled"], {"total": 0, "without": 0})
+            self.assertAlmostEqual(max_["strict_precision"], 1 / 2)
+            report = (run / "results.md").read_text()
+            self.assertIn("| 5 → 3 on 1 PRs (218 PRs with no verification pass) | 2 | 1 (218 PRs without the field) |", report)
+            self.assertIn("| max | 2 | 1 | 0 | 50.0% | 50.0% | 2 | 1 | 1 "
+                          "| 5 → 3 on 1 PRs (218 PRs with no verification pass) | 2 | 1 (218 PRs without the field) |", report)
+            self.assertIn("| cited line outside the reviewed patch | — | 1 |", report)
+            self.assertIn("| quoted code does not match the cited lines | — | 1 |", report)
+            self.assertIn("On max, 3 kept by verification less 1 omitted by the cap is the 2 findings scored, and every PR "
+                          "carries that count, so the 218 receipts without the field omitted none.", report)
+            # Regular's receipts carry no verification state: the row says so and does not read the blank
+            # as a pass that did not run, where max's rows name a state. Its one unverified finding is the
+            # review model's own label, and its one finding without a status is counted apart.
+            self.assertIn("| regular | 2 | 0 | 0 | — | 0.0% | — | — | 0 | — (219 PRs without the field) | 1 (self-labelled; 1 unlabelled) | — |", report)
+            # One PR whose cap count does not close against what verification kept and what was scored
+            # withdraws the claim for the whole tier.
+            receipt = run / "max/receipts/owner_repo1_2-00000000.json"
+            body = json.loads(receipt.read_text())
+            body["omitted_findings"] = 5
+            receipt.write_text(json.dumps(body))
+            with patch.object(sys, "argv", ["status.py", str(run)]):
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+            report = (run / "results.md").read_text()
+            self.assertIn("3 kept by verification, 2 findings scored and 5 cap omissions recorded on 1 receipts; the counts do not "
+                          "close on 1 PRs, so a receipt without the field cannot be read as having omitted none.", report)
+            self.assertNotIn("omitted none.", report.split("do not close")[0])
+            check, summary, reasons_ = namespace["check"], namespace["summary"], namespace["reasons"]
+            summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.9
+            with self.assertRaises(ValueError):
+                check(summary, reasons_)
+            # Back to the value the ledger gives, so the next failure can only be the ledger's own edit.
+            summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.0
+            path = run / "assignments.csv"
+            before = path.read_text()
+            tampered = before.replace("max,owner_repo1_2-00000000,degraded,max,1.0,1,2,0,10,0,1,",
+                                      "max,owner_repo1_2-00000000,degraded,max,1.0,1,3,0,10,0,1,", 1)
+            self.assertNotEqual(tampered, before)
+            path.write_text(tampered)
+            with self.assertRaises(ValueError):
+                check(summary, reasons_)
+
     def test_mirror_timeout_falls_back_to_the_original_repository(self):
         import run
         urls = []

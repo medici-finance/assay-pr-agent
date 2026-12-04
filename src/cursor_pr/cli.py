@@ -28,7 +28,7 @@ from .setup import (locked, apply_saved_setup, load_provider_key, max_findings, 
 from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_SECURITY_MAX_INPUT_TOKENS,
                      DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
                      MAX_FINDINGS_LIMIT, load_config, project_from)
-from .credentials import forge_credentials, private_file
+from .credentials import durable_private_file, forge_credentials, private_file
 from .artifacts import forge_go_report
 from .checks import blob, go_report, model_proofs, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
@@ -39,7 +39,7 @@ from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_finding
                      render_sections, review, token_counts, tokens, visible_advisories)
 from .source import (AutomaticIneligible, ForgeCommentError, ReviewError, automatic_git_change, automatic_snapshot,
                      ci_refs, classify_absent, commit, forge_change, local_change, open_change, post_comment,
-                     check_publication, publication_keys as source_publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
+                     check_publication, posted_marker as source_posted_marker, publication_keys as source_publication_keys, receipt_state, replacement_receipt, valid_sha, withheld_identifiers)
 from . import auto_delta, buildinfo, failures, guidance_target, more_findings, native_rerun, security, visual, walkthrough, f1
 
 
@@ -466,19 +466,26 @@ def total_usage(passes):
     return totals or None
 
 
-def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withheld=()):
-    # Fence displayed text after clipping so the shortened value stays literal.
-    path = issue["path"]
+def row_head(issue, *, compact=False, shorten_path=False, withheld=()):
+    """A finding's row up to its message: path, line, severity and title."""
+    # Fence displayed text after clipping so the shortened value stays literal. The path is the change author's
+    # and is redacted like the model's text, whole before it is abbreviated: a file named with an address shape
+    # must neither make the helper refuse the summary nor hide the finding.
+    path = scanners.redact(issue["path"], withheld)
     if shorten_path and len(path) > 80:
-        tag = hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]
+        tag = hashlib.sha256(path.encode("utf-8")).hexdigest()[:12]  # Of the path as shown: no digest of a redacted span.
         path = f"…/{path[-80:]} [{tag}]"
     status = issue.get("verification_status")
     prefix = {"confirmed": "Confirmed ", "unverified": "Unverified "}.get(status, "")
-    title_text = prefix + issue["title"]
-    title = fence(title_text, 60 if compact else None)
-    message = fence(issue["message"], COMPACT_FINDING_MESSAGE if compact else clip)
+    # Redacted whole, before clipping: a refused span cut at the limit would no longer match.
+    title = fence(scanners.redact(prefix + issue["title"], withheld), 60 if compact else None)
+    return f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. "
+
+
+def finding_line(issue, *, compact=False, shorten_path=False, clip=None, withheld=()):
+    message = fence(scanners.redact(issue["message"], withheld), COMPACT_FINDING_MESSAGE if compact else clip)
     earlier = issue.get("carried_from")
-    return (f"- {fence(path)}:{issue['line']} — {severity.label(issue, withheld=withheld)}{title}. {message}"
+    return (row_head(issue, compact=compact, shorten_path=shorten_path, withheld=withheld) + message
             + (" (shortened)" if clip else "")
             + (f" (from the review of `{auto_delta.short(earlier)}`, file unchanged since)" if earlier else ""))
 
@@ -610,9 +617,12 @@ def fit_section(rows, allowance, label):
     return fitted if size_of(fitted) <= allowance else ""
 
 
+TIER_SHORTENED = "Some review details were shortened to fit the forge comment."
+
+
 def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
     """Keep finding summaries and coverage before spending space on optional evidence."""
-    body = comment_text(header + ["Some review details were shortened to fit the forge comment."])
+    body = comment_text(header + [TIER_SHORTENED])  # The rows follow it: publish counts on that.
     end = comment_text(footer)
     space = FORGE_COMMENT_BYTES - len((body + end).encode("utf-8"))
 
@@ -1212,10 +1222,14 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                            "they could not be cleared for publication.")
     # Only the findings within the cap: the section is the one place a finding past the cap appears in the
     # summary, and only with the rows the forge helper accepted (see screen_past_cap).
-    verification = [verification_line(issue, position) for position, issue in enumerate(capped, 1)
-                    if "verification_summary" in issue]
+    checked = [(issue, verification_line(issue, position)) for position, issue in enumerate(capped, 1)
+               if "verification_summary" in issue]
+    verification = [line for _, line in checked]
     # Keep the counts even when the comment needs to shorten its evidence.
-    dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
+    # F1's report splits why a finding was not tied; the comment keeps the one label it has always shown. Its
+    # mapping has no fallback, so a regular review's own reasons are counted as they are.
+    dropped_counts = Counter(f1.comment_reason(item["reason"]) if tier == "f1" else item["reason"]
+                             for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
         header.append(f"Dropped {count} model finding{'s' if count > 1 else ''}: {reason}.")
     if explain_dropped:
@@ -1309,23 +1323,37 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         footer = receipt.footer(lines, report.get("receipt") if attribution else None)
         header = top + (past_header if attribution else
                         [line for line in [past_cap_digest(report).rstrip("\n")] if line])
-        text = comment_text(intro + coverage + extra + header + findings + body + outside + footer)
+        # Each entry is one line of the comment (comment_text), so the rows within the cap start right after
+        # the lines before them, in every form below, and nothing later is inserted ahead of them.
+        lead = comment_text(intro + coverage + extra + header)
+        text = lead + comment_text(findings + body + outside + footer)
+        first = lead.count("\n")
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
             before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
             after = comment_text(body + outside + footer)
             rows = bounded_findings(capped, FORGE_COMMENT_BYTES - size_of(before + after), withheld)
             if rows is not None:
-                text = before + "".join(rows) + after
+                text, first = before + "".join(rows) + after, before.count("\n")
         if size_of(text) > FORGE_COMMENT_BYTES:
             text = fit_tier_comment(intro + header, capped, coverage, extra_coverage, outside, body, footer,
                                     coverage_label=coverage_label, withheld=withheld)
+            first = comment_text(intro + header + [TIER_SHORTENED]).count("\n")
+        if attribution:  # The published rendering: where its rows are, for a summary the helper refuses.
+            layout.clear()
+            layout["rows"] = [(issue, first + index) for index, issue in enumerate(capped)]
         # Verification details use spare bytes after the original comment has been fitted.
         spare = FORGE_COMMENT_BYTES - size_of(text)
         label = "verification rows"
         ending = comment_text(footer)
         if verification and spare >= size_of(omission_notice(len(verification), label)):
-            text = text.removesuffix(ending) + fit_comment_rows(verification, spare, label) + ending
+            start = text.removesuffix(ending).count("\n")
+            shown = fit_comment_rows(verification, spare, label)
+            text = text.removesuffix(ending) + shown + ending
+            if attribution:  # Whole rows in order, then perhaps a count: each is told apart within its block.
+                block = shown.split("\n")
+                layout["details"] = [(issue, start + block.index(comment_text([line]).rstrip("\n")))
+                                     for issue, line in checked if comment_text([line]).rstrip("\n") in block]
         # Pre-existing advisories come next, from what is left: they never shorten a finding or verification row.
         # Each section keeps its order, so an item never shows without the heading that qualifies it.
         # The count is of lines (heading, items and omission reasons), not of advisories.
@@ -1346,17 +1374,117 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                                                held=held if attribution else None)
         return text.removesuffix(ending) + more_findings.text(section) + reading + ending
 
-    # Ledger counts stay out of the comment: the ledger records this review only after the post.
-    text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
-    if size_of(text) > FORGE_COMMENT_BYTES:
-        raise ReviewError("Review exceeded the forge comment limit")
-    if recovery is not None:
-        options["recovery"] = recovery
-    # Kept whenever there are findings past the cap, accepted or not, so the record is always this summary's.
-    mine = [key for key, _ in items[:held.get("shown", 0)]]
-    if past_cap:
-        options["keep"] = json.dumps(mine)
-    recorded = post_comment(project, int(number), head, text, state, **options)
+    def render_summary():
+        # Ledger counts stay out of the comment: the ledger records this review only after the post.
+        text, options = render_publication(format_comment, report, FORGE_COMMENT_BYTES)
+        if size_of(text) > FORGE_COMMENT_BYTES:
+            raise ReviewError("Review exceeded the forge comment limit")
+        if recovery is not None:
+            options["recovery"] = recovery
+        # Kept whenever there are findings past the cap, accepted or not, so the record is always this summary's.
+        mine = [key for key, _ in items[:held.get("shown", 0)]]
+        if past_cap:
+            options["keep"] = json.dumps(mine)
+        attempted.update(text=text, options=options, mine=mine)
+
+    attempted, layout = {}, {}
+
+    def post_without(err, left_out, *, screened):
+        """Post the refused summary without the rows of `left_out`, every other line exactly as it was rendered
+        and screened: laid out again, the room they leave could show text the helper was never asked about.
+        It keeps the refused summary's retry keys, so a later run that clears those findings finds it posted;
+        which findings it left out is recorded apart (left_out_record)."""
+        text = without_rows(attempted["text"], layout, left_out)
+        if size_of(text) > FORGE_COMMENT_BYTES:
+            raise err or ReviewError("Review exceeded the forge comment limit")
+        options, mine = dict(attempted["options"]), attempted["mine"]
+        options.setdefault("dedupe_body", attempted["text"])
+        for issue in left_out:
+            issue["refused"] = True  # Left out of the line comments and check-run annotations as well.
+        if screened and recovery is not None and recovery[0] is not None and recovery[0].is_symlink() \
+                and not recovery[0].exists():
+            # The refused attempt linked the replacement receipt to its own body's marker, which was never written.
+            # A link to a marker that exists records a summary that was posted: it is kept.
+            recovery[0].unlink(missing_ok=True)
+        # Recorded durably before the post, and only ever added to: a replay that skips the posted summary reads
+        # them, and a replacement's recovery can take the summary as posted from its receipt alone. A run that
+        # fails, or runs beside another, never takes back what a posted summary left out. An entry stays even when
+        # its post then fails: the findings stay out of line comments and annotations at this head, the safe side.
+        # A replay of known omissions (screened is False: its findings were read from the summary's own record in
+        # this run, and the summary is posted already) writes only to a record that does not already leave them
+        # out. That write is its best effort: one that fails is logged, and the replay goes on with what it knows.
+        # A new refusal is not posted without its records.
+        if project is not None and state is not None:
+            for path in (summary_paths()[0], left_out_record(project, int(number), head, state, capped)):
+                if not (screened or path is not None
+                        and set(map(finding_id, left_out)) - set(recorded_ids(path) or ())):
+                    continue
+                try:
+                    add_left_out(path, left_out)
+                except OSError as error:
+                    if screened:
+                        for issue in left_out:
+                            issue.pop("refused", None)
+                        raise ReviewError("The findings left out of the summary could not be recorded "
+                                          f"({type(error).__name__})") from error
+                    print("cursor-review: the findings a posted summary left out could not be recorded again "
+                          f"({type(error).__name__}); a replay that skips that summary may not know them",
+                          file=sys.stderr)
+        try:
+            recorded = post_comment(project, int(number), head, text, state, **options)
+        except BaseException:
+            for issue in left_out:  # Nothing was published: the report keeps no mark of a summary that never was.
+                issue.pop("refused", None)
+            raise
+        return recorded, text, options, mine
+
+    def summary_paths():
+        """This summary's own left-out record, beside its receipt, and its receipt's markers (fitted, legacy)."""
+        options = attempted["options"]
+        keys = source_publication_keys(project, int(number), head, attempted["text"],
+                                       options.get("dedupe_body"), options.get("legacy_dedupe_body"))
+        directory = state / "publications"
+        return directory / (keys[0] + LEFT_OUT), keys, directory
+
+    def posted_before():
+        """Whether this very summary was posted earlier, as post_comment tells it: only then are the findings its
+        own record names left out without asking. Another summary with the same findings asks about each row."""
+        if project is None or state is None:
+            return False
+        _, keys, directory = summary_paths()
+        if source_posted_marker(directory / (keys[0] + ".posted"), keys[0], keys[0])[0]:
+            return True
+        return (len(keys) == 2 and keys[0] != keys[1]
+                and source_posted_marker(directory / (keys[1] + ".posted"), keys[0], keys[1])[0])
+
+    render_summary()
+    try:
+        if known := (recorded_left_out(summary_paths()[0], capped) if posted_before() else None):
+            # Posted already, without these: the same summary is checked again, with no new asks.
+            recorded, text, options, mine = post_without(None, known, screened=False)
+        else:
+            text, options, mine = attempted["text"], attempted["options"], attempted["mine"]
+            recorded = post_comment(project, int(number), head, text, state, **options)
+    except ForgeCommentError as err:
+        # Refused, even without the findings an earlier run left out (the helper's rules can change): every row
+        # is asked about again, as with no record. The summary posted earlier is kept by its keys either way.
+        # Redaction mirrors only part of the helper's rules. When it refuses the summary for its content anyway,
+        # the findings within the cap it refuses are left out and counted, and the rest is posted.
+        lines = attempted.get("text", "").split("\n")
+        # Each row is asked about with its verification line, which the retry leaves out with it.
+        details = {id(issue): lines[index] for issue, index in layout.get("details", ())}
+        rows = [(issue, "\n".join([lines[index], *([details[id(issue)]] if id(issue) in details else [])]))
+                for issue, index in layout.get("rows", ())]
+        left_out = refused_within_cap(err, project, int(number), head, rows)
+        if known:  # Those recorded stay out: the summary posted earlier left them out.
+            if all(any(issue is out for out in known) for issue in left_out):
+                raise  # Nothing new explains the refusal: leaving out the same findings again cannot clear it.
+            left_out = [issue for issue in capped if any(issue is out for out in [*known, *left_out])]
+        if not left_out:
+            raise
+        if before_post is not None:
+            before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
+        recorded, text, options, mine = post_without(err, left_out, screened=True)
     record = follow_up_record(project, int(number), head, state, text, options) if past_cap else None
     # A released-build body is matched against every finding past the cap, whatever this run's screening.
     every = [(finding_id(issue), row) for issue in past_cap
@@ -1411,13 +1539,24 @@ def screen_past_cap(project, number, head, report, withheld=()):
                 issue["refused"] = True  # The local check refused it: left out everywhere as well.
             else:
                 pending.append((issue, row))
-    state = {"asks": 0, "stopped": False, "until": time.monotonic() + SCREEN_BUDGET_SECONDS}
 
     def refuse(group, why):
         for issue, _ in group:
             issue["refused"] = True
         print(f"cursor-review: {len(group)} finding{'s' if len(group) > 1 else ''} past the cap left out: {why}",
               file=sys.stderr)
+
+    return screen_rows(project, number, head, pending, refuse)
+
+
+REFUSED_BY_HELPER = "the forge helper refused it"
+
+
+def screen_rows(project, number, head, pending, refuse, refusal=None):
+    """Ask the forge helper about the (finding, row) pairs of `pending`, and call `refuse(group, why)` with those
+    it refuses or could not be asked about. Returns how many asks were made. Any error from an ask counts as a
+    refusal, unless `refusal(error)` is given and says it is not one: the rows are then not asked about."""
+    state = {"asks": 0, "stopped": False, "until": time.monotonic() + SCREEN_BUDGET_SECONDS}
 
     def screen(group):
         left = state["until"] - time.monotonic()
@@ -1433,10 +1572,13 @@ def screen_past_cap(project, number, head, report, withheld=()):
             state["stopped"] = True  # No answer: asking again would only spend the review's time.
             refuse(group, "the forge helper did not answer")
             return
-        except Exception:  # noqa: BLE001  A refusal, or an error the helper reported: the rows must not go out.
-            pass
+        except Exception as error:  # noqa: BLE001  A refusal, or an error the helper reported: the rows must not go out.
+            if refusal is not None and not refusal(error):
+                state["stopped"] = True
+                refuse(group, "the forge helper could not be asked")
+                return
         if len(group) == 1:
-            refuse(group, "the forge helper refused it")
+            refuse(group, REFUSED_BY_HELPER)
             return
         half = len(group) // 2
         screen(group[:half])
@@ -1454,6 +1596,53 @@ def screen_past_cap(project, number, head, report, withheld=()):
     if group:
         screen(group)
     return state["asks"]
+
+
+LEFT_OUT_ROW = "- Finding left out: it could not be cleared for publication."
+
+
+def without_rows(text, layout, left_out):
+    """`text` with the row of each finding in `left_out` replaced by a fixed line, which keeps the positions the
+    verification lines name, those findings' verification lines dropped, and one line counting them before the
+    first row. `layout` holds where the rendering of `text` put each row and verification line: nothing is
+    found by searching the text."""
+    lines = text.split("\n")
+    out = [index for issue, index in layout["rows"] if any(issue is gone for gone in left_out)]
+    details = {index for issue, index in layout.get("details", ()) if any(issue is gone for gone in left_out)}
+    for index in out:
+        lines[index] = LEFT_OUT_ROW
+    lines = [line for index, line in enumerate(lines) if index not in details]
+    count = len(left_out)
+    lines.insert(layout["rows"][0][1], f"{count} finding{'s' if count > 1 else ''} left out: "
+                                       f"{'they' if count > 1 else 'it'} could not be cleared for publication.")
+    return "\n".join(lines)
+
+
+def refused_within_cap(err, project, number, head, rows):
+    """The findings within the cap whose rows the forge helper refuses, after it refused a summary for its
+    personal-data scan, asked about each finding's row as that summary held it. Empty when the refusal was another,
+    when no finding explains it, or when any row could not be asked about: a finding the helper never refused is
+    not left out, and the summary then cannot be posted."""
+    if (project is None or not rows or not isinstance(err, ForgeCommentError)
+            or not failures.PERSONAL_DATA_REFUSAL.search(str(err))):
+        return []
+    refused, unasked = [], []
+
+    def refuse(group, why):
+        (refused if why == REFUSED_BY_HELPER else unasked).extend(issue for issue, _ in group)
+
+    # Only a personal-data refusal names a row: any other error of an ask, another content rule included, leaves
+    # its rows not asked about, and the publication fails as before.
+    screen_rows(project, number, head, rows, refuse,
+                refusal=lambda error: bool(failures.PERSONAL_DATA_REFUSAL.search(str(error))))
+    if unasked:
+        print(f"cursor-review: the summary was refused and {len(unasked)} of its findings could not be screened",
+              file=sys.stderr)
+        return []
+    if refused:
+        print(f"cursor-review: {len(refused)} finding{'s' if len(refused) > 1 else ''} left out of the summary: "
+              f"{REFUSED_BY_HELPER}", file=sys.stderr)
+    return refused
 
 
 def finding_id(issue):
@@ -1520,6 +1709,87 @@ def legacy_section_ids(body, items):
             held[row] -= 1
             shown.add(key)
     return shown
+
+
+def left_out_record(project, number, head, state, capped):
+    """Where the findings within the cap that any summary of these findings left out are recorded together: by
+    the change, its head and those findings, so a replay that skips the posted summary reads it without
+    rendering it (mark_left_out). Each summary also keeps its own record, beside its receipt."""
+    if project is None or state is None or not capped:
+        return None
+    key = hashlib.sha256(json.dumps([project.key, number, head, sorted(finding_id(issue) for issue in capped)])
+                         .encode()).hexdigest()
+    return state / "publications" / (key + LEFT_OUT)
+
+
+# A left-out record is a directory of entries, one for each set of findings a write left out, named by that set:
+# a write only adds its own entry and never reads, so writers running at once never lose one another's.
+LEFT_OUT = ".left-out.d"
+
+
+def entry_ids(path):
+    """The finding identities one entry holds, or ()."""
+    try:
+        ids = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    return ids if isinstance(ids, list) and all(isinstance(value, str) for value in ids) else ()
+
+
+def recorded_ids(path):
+    """Every finding identity the record at `path` holds, from all its entries, or None. Every entry counts once
+    written, even when the post it was written for then failed. The single file an earlier build of this record
+    kept, at the same name without the directory suffix, counts as one entry."""
+    if path is None:
+        return None
+    try:
+        entries = [entry for entry in path.iterdir() if entry.suffix == ".json"]
+    except OSError:
+        entries = []
+    ids = {value for entry in [*entries, path.with_name(path.name.removesuffix(".d"))]
+           for value in entry_ids(entry)}
+    return sorted(ids) or None
+
+
+def sync_directory(path):
+    """Make the entries of the directory `path` survive a crash."""
+    descriptor = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
+def add_left_out(path, left_out):
+    """Add a durable entry for the findings in `left_out` to the record at `path`, named by them and never read
+    first. An entry already there is not written again. Raises OSError."""
+    ids = sorted({finding_id(issue) for issue in left_out})
+    entry = path / (hashlib.sha256(json.dumps(ids).encode()).hexdigest()[:32] + ".json")
+    path.mkdir(mode=0o700, exist_ok=True)
+    # The record itself survives a crash too, even when an earlier attempt or another writer made it and could
+    # not sync it, or has not yet.
+    sync_directory(path.parent)
+    if list(entry_ids(entry)) == ids:  # Written whole before; its name may not be synced yet.
+        sync_directory(path)
+    else:  # Missing, or left unreadable by an earlier build's write that was never synced.
+        durable_private_file(entry, json.dumps(ids))
+
+
+def recorded_left_out(path, capped):
+    """The findings of `capped` the record at `path` names. A summary's own record can also name a finding that
+    rendered the same row in an earlier run; it stands for nothing here."""
+    ids = set(recorded_ids(path) or ())
+    return [issue for issue in capped if finding_id(issue) in ids] or None
+
+
+def mark_left_out(address, head, report, *, project=None, state=None):
+    """Mark the findings the posted summary left out, for a replay that does not post it again: they stay out of
+    its line comments and check-run annotations."""
+    capped = [issue for issue in report.get("findings", ()) if not issue.get("beyond_cap")]
+    state = state if state is not None else state_dir()  # As publish reads it.
+    for issue in recorded_left_out(left_out_record(project, int(address.rsplit("#", 1)[1]), head, state, capped),
+                                   capped) or ():
+        issue["refused"] = True
 
 
 def follow_up_record(project, number, head, state, summary, options):
@@ -1628,7 +1898,8 @@ def post_follow_ups(project, number, head, state, heading, shown_ids, items, cap
 
 def more_row(issue, withheld):
     """One finding past the cap, whole when it fits a follow-up comment with room to spare, or None when it
-    holds text the forge helper refuses: that would make it refuse the whole comment the row is in."""
+    holds text the forge helper refuses: that would make it refuse the whole comment the row is in. Its path, title
+    and message are redacted as within the cap, so only text redaction does not mirror can."""
     if issue.get("refused"):
         return None
     row = comment_text([finding_line(issue, withheld=withheld)])
@@ -2001,8 +2272,9 @@ def parser():
                         f"{DEFAULT_VISUAL_MAX_INPUT_TOKENS} or REVIEW_VISUAL_MAX_INPUT_TOKENS with --visual; "
                         f"{DEFAULT_SECURITY_MAX_INPUT_TOKENS} or REVIEW_SECURITY_MAX_INPUT_TOKENS with --security)")
     p.add_argument("--max-findings", type=findings_option,
-                   help=f"Findings cap of the requested tier, 1 to {MAX_FINDINGS_LIMIT} (default {DEFAULT_MAX_FINDINGS}, or the "
-                        "saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
+                   help=f"Findings cap of the requested tier, 1 to {MAX_FINDINGS_LIMIT} (default "
+                        + ", ".join(f"{cap} for {tier}" for tier, cap in DEFAULT_MAX_FINDINGS.items())
+                        + ", or the saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
     p.add_argument("--tier", choices=list(TIERS),
                    help="Review depth: mid and max add context beyond the patch at 2 and 10 times the token limit "
                         "(defaults to the configured project depth, or regular)")
@@ -2543,10 +2815,11 @@ def execute_review(args, verification_resources):
         if row["estimated_input_tokens"] < ceiling:
             try:
                 # An explicit --path is the review's scope: evidence reads no file outside it, as context does not.
+                # The whole change still reaches it as patch text, for the removed lines a moved callback left.
                 snippets = edit_evidence.select(checkout, patch_base, change.head, args.cache_dir, files, locations,
                                                 base_checkout=base_checkout,
                                                 overlay={path: lines for path, (_, lines) in rendered.items()},
-                                                allowed=selected if args.path else None)
+                                                allowed=selected if args.path else None, removed_from=all_files)
                 amended, size, regular_evidence = edit_evidence.attach(
                     prompt, row["estimated_input_tokens"], ceiling, args.model, snippets)
             except Exception as err:  # noqa: BLE001 - evidence is optional; the review goes on with the patch alone.
@@ -2579,6 +2852,9 @@ def execute_review(args, verification_resources):
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
+    if static:
+        # Before the walkthrough, which records the checks the review ran at the head as its evidence.
+        report["static_checks"] = [static[key] for key in sorted(static)]
     offer_walkthrough(args, report, all_files, change, (checkout, patch_base, base_checkout))
     # The change's own claims, checked the same way: from the diff and description alone, as advisories.
     try:
@@ -2610,8 +2886,6 @@ def execute_review(args, verification_resources):
             decisive=report["estimated_input_tokens"])
         if lane_row is not None:
             report["estimated_input_tokens"] += report["pre_existing_model_advisories"]["estimated_input_tokens"]
-    if static:
-        report["static_checks"] = [static[key] for key in sorted(static)]
     if settings is not None:
         report["setting_references"] = settings
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
@@ -2816,6 +3090,9 @@ def execute_review(args, verification_resources):
     failed_coverage = sorted(planned_paths - coverage.keys())
     counts["failed"] = len(failed_coverage)
     report.update(degraded=degraded, failed_coverage=failed_coverage)
+    if "walkthrough" in report:
+        # The coverage the walkthrough carries is settled only now, with the passes over: it was made before them.
+        report["walkthrough"]["coverage"] = walkthrough.coverage_of(report, coverage.keys())
     if has_text and not completed:
         return dict(report, state="model-unavailable", error=last_error), 2
     if report["delivered"] == "max":
@@ -2856,6 +3133,10 @@ def offer_walkthrough(args, report, files, change, checkouts=None):
     failure here leaves the review as it would have been without the setting. `checkouts` is the review's
     checkout, the patch's base commit and the base checkout: changed Python files are read whole at the
     head and at that base commit, never by a branch name.
+
+    The plan is made from a `walkthrough.StoryInput` bound to the change's head and recording its base that carries the
+    review's coverage and the checks it ran at the head, both read from the report as it stands here. The
+    passes have not run yet, so the coverage settles after them, where the report's does.
     """
     args.walkthrough_first = False
     project = getattr(args, "forge_project", None)
@@ -2875,7 +3156,10 @@ def offer_walkthrough(args, report, files, change, checkouts=None):
         if checkouts:
             checkout, patch_base, base_checkout = checkouts
             read = walkthrough.reader(checkout, change.head, patch_base, (base_checkout,))
-        plan = walkthrough.plan(files, change.head, change.base or "", read)
+        packet = walkthrough.story_input(files, change.head, change.base or "",
+                                         coverage=walkthrough.coverage_of(report),
+                                         evidence=walkthrough.evidence_of(report))
+        plan = walkthrough.plan(packet, read)
         if walkthrough.decide(mode, plan, first, change.head):
             report["walkthrough"] = dict(plan, mode=mode)
     except walkthrough.Unread as err:
@@ -3274,6 +3558,9 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
                 return failed_publication(args, dict(
                     report, publication="failed", publication_error=str(err) or type(err).__name__,
                     publication_failure_stage="forge" if isinstance(err, ForgeCommentError) else "summary"), err), 2
+        elif "findings" in report:
+            mark_left_out(args.change, report["head"], report, project=getattr(args, "forge_project", None),
+                          state=getattr(args, "forge_state", None))
         report["publication"] = "posted-or-already-present"
         if (("walkthrough" in report or getattr(args, "walkthrough_first", False))
                 and report.get("state") in WALKTHROUGH_STATES and report.get("tier") == "regular"):

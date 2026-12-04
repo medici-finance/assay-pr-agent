@@ -171,8 +171,9 @@ type IndexerRun struct {
 	// path is empty, does not decode or is longer than maxModulePath. RequiresAny is set when
 	// the go directive is missing, does not parse, or is before 1.17: such a go.mod need not
 	// list every module it imports from, so the module may require others beside those listed
-	// in Requires. It is false when Requires is ["*"], or when the go.mod could not be read
-	// (both already taken to require anything). The worker records it for every indexed Go
+	// in Requires. It is false when Requires is ["*"], which is also what a go.mod that could
+	// not be read records (both already taken to require anything); a status written before
+	// that recorded no requires for it, which the API still reads as requiring anything. The worker records it for every indexed Go
 	// module; nil is a status written before it existed, which says nothing either way.
 	Module      string   `json:"module,omitempty"`
 	Requires    []string `json:"requires,omitempty"`
@@ -215,10 +216,19 @@ type Store struct {
 	// lastRepo is the repository Next returned last.
 	mu       sync.Mutex
 	lastRepo string
-	// tipMu orders the worker's tip writes (RecordTip).
+	// tipMu orders the worker's tip writes (RecordTip), and guards tipLogged.
 	tipMu sync.Mutex
+	// noteMu makes NoteTip's count of the pending notes and its write one step, as the queue's
+	// mutex does an entry's: warm requests served together cannot each pass the bound.
+	noteMu sync.Mutex
+	// tipLogged holds the notes whose failure to record is already logged.
+	tipLogged map[string]bool
 	// beforeRename, when set, runs between eviction's last check of a head and its rename (tests).
 	beforeRename func(dir, to string)
+	// betweenTipReads, when set, runs between TipFloor's two reads (tests).
+	betweenTipReads func()
+	// betweenNoteSteps, when set, runs between NoteTip's count and its write, under noteMu (tests).
+	betweenNoteSteps func()
 }
 
 func repoID(name string) string {
