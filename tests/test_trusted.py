@@ -32,10 +32,12 @@ def trusted_script_digest(script, meta):
 # space-separated, glued or after `=`), then what follows `push` up to the end of its own command: the code
 # span, a newline that does not continue the line, a shell operator or a comment, none taken from inside a
 # quoted word. A comment starts where a word does: a `#` inside a word, as a ref name may hold, is a character. What comes after belongs to another command, and what comes before, past an operator or a
-# subcommand's argument, to another command too. A line continued with a backslash is part of the command.
+# subcommand's argument, to another command too. A line continued with a backslash is part of the command: the
+# shell removes both characters before it reads the line, so the guard removes them first too, and a word that
+# resumes after one is still that word (so its `#` is still the word's).
 # (`\x22` and `\x27` are the two quote characters.)
 NOT_WORD = r"(?<![\s&;|])#"  # a "#" that continues a word: the shell starts a comment only where a word does
-PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\\\n|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&;#]|" + NOT_WORD + r")*)")
+PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&|;#]|" + NOT_WORD + r")*)")
 CONFIG = re.compile(r"(?<![\w-])-c")
 REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
 
@@ -48,8 +50,9 @@ def history_dropping_pushes(text):
     git's own options too (`git -C <repo> push`). A `-c` before the push is refused as well: a configuration
     given there (`remote.<name>.mirror`) can drop history as much as an option after it can."""
     found = []
+    text = text.replace("\\\n", "")  # a continued line is one line, as the shell reads it
     for match in PUSH.finditer(text):
-        if CONFIG.search(match[0][:match.start(1)]):
+        if CONFIG.search(match[0][:match.start(1) - match.start()]):  # git's own options, not what follows push
             found.append((match[0], "-c"))
         for option in re.findall(r"(?:(?<=\s)|(?<=[\"']))(-\S*)", match[1]):
             found.append((match[0], option.strip("\"'")))
@@ -650,6 +653,22 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(history_dropping_pushes("then `git \\\n push --force <remote>` and stop")[0][1], "--force")
         self.assertEqual(history_dropping_pushes("then `git push \\\n --force <remote>` and stop")[0][1],
                          "--force")
+        # A word that resumes after the continuation is still one word, so its "#" is not a comment.
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes("then `git push <remote> refs/heads/release\
+#1 --force` and stop")],
+                         ["--force"])
+        # What follows a pipe is another command's, as after any other operator.
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> | tee -a push.log` and stop"), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> 2>&1 | grep -c x` and stop"), [])
+        # Far into a document, only what comes before the push is read as git's own options: an option
+        # after the push is its own and is not reported a second time as a configuration.
+        self.assertEqual([what for _, what in history_dropping_pushes(("some text\n" * 400) +
+                          "then `git push <remote> -o -c.something=x HEAD:<branch>` and stop")],
+                         ["-o", "-c.something=x"])
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes(("some text\n" * 400) + "then `git -c x=y push -f <remote>`")],
+                         ["-c", "-f"])
         # A plain push, and the one allowed form once its lease is cut out, carry nothing.
         self.assertEqual(history_dropping_pushes("then run `git push <remote> HEAD:<branch>` and stop"), [])
         allowed = ("git merge-base --is-ancestor <checked head> HEAD && git push "
