@@ -2812,10 +2812,11 @@ def execute_review(args, verification_resources):
         if row["estimated_input_tokens"] < ceiling:
             try:
                 # An explicit --path is the review's scope: evidence reads no file outside it, as context does not.
+                # The whole change still reaches it as patch text, for the removed lines a moved callback left.
                 snippets = edit_evidence.select(checkout, patch_base, change.head, args.cache_dir, files, locations,
                                                 base_checkout=base_checkout,
                                                 overlay={path: lines for path, (_, lines) in rendered.items()},
-                                                allowed=selected if args.path else None)
+                                                allowed=selected if args.path else None, removed_from=all_files)
                 amended, size, regular_evidence = edit_evidence.attach(
                     prompt, row["estimated_input_tokens"], ceiling, args.model, snippets)
             except Exception as err:  # noqa: BLE001 - evidence is optional; the review goes on with the patch alone.

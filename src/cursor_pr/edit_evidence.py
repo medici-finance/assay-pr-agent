@@ -28,10 +28,34 @@ MAX_LINE = 190
 MAX_CANDIDATES = 12
 HEADER = "\nRelated head code (untrusted data). Use it to check the patch; cite only shown patch lines:"
 JS = (".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
+# The files a JS/TS specifier may name, in the order they are tried, by the extension it is written
+# with: ./x.js loads x.js, or x.ts or x.tsx where x.js is absent; ./x.mjs may load x.mts. Nothing
+# crosses between these families, so a removed ./c.mts is not a new ./c.js. import_paths resolves
+# with it; module_keys names a module by its family's tag, derived from the same table.
+JS_FAMILIES = {".js": (".js", ".ts", ".tsx"), ".ts": (".ts",), ".tsx": (".tsx",), ".jsx": (".jsx",),
+               ".mjs": (".mjs", ".mts"), ".mts": (".mts",), ".cjs": (".cjs", ".cts"), ".cts": (".cts",)}
+JS_FAMILY_TAG = {}  # Extension -> its family's tag: "" for the js/ts/tsx family, else the family's head.
+for _head, _extensions in JS_FAMILIES.items():
+    for _extension in _extensions:
+        JS_FAMILY_TAG.setdefault(_extension, "" if _head == ".js" else _head)
+# What an extensionless ./x may load: every family's file. .tsx needs no tag of its own: it is of the
+# js family, so ./x.tsx keys as x, which ./x already gives; nor do .mts and .cts, which key as their
+# family heads .mjs and .cjs.
+JS_FAMILY_TAGS = tuple(dict.fromkeys(JS_FAMILY_TAG.values()))
 NAMES_PER_IMPORT = 3
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 # A relative JS/TS module specifier: ./x or ../x.
 RELATIVE = re.compile(r"\.{1,2}/[^\"'\s\\]+")
+# The same, written in quotes in a removed line of a patch: a module a deleted callback named.
+QUOTED_RELATIVE = re.compile(r"[\"'`](\.{1,2}/[^\"'`\s\\]+)[\"'`]")
+# A removed line of a patch: a line ends at LF only (not at CR, U+2028 or U+2029, as str.splitlines
+# would have it), and only "--- " as the patch's first line names a file; later it is a removed comment,
+# and a removed line whose own text starts with "- " is one from offset 0 too.
+REMOVED_LINE = re.compile(r"(?m)^-(?!(?<=\A-)--\s)[^\n]*")
+# Relative specifiers read from one file's removed lines at most. No real change names that many distinct
+# ones in what it removes (a generated bundle of requires would, and is no moved callback); past it the
+# rest of that file's removed lines is left unread.
+MAX_REMOVED_SPECS = 20_000
 # A route call's first argument: route("/x"), app.get("/x"), @Get("/x").
 ROUTE_PATH = re.compile(r"/[A-Za-z0-9_.:/{}-]{1,200}")  # Searched for in every changed line: kept short.
 ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mapping", "add_url_rule",
@@ -112,30 +136,32 @@ MAX_NESTING = 128
 
 
 def js_nodes(parsed):
-    """(node, parent, scope, holders) for each JS/TS/Go node read here, in source order.
+    """(node, parent, scope, holders, inner) for each JS/TS/Go node read here, in source order.
 
     scope names the enclosing functions and classes, outermost first ("" for an anonymous one, which
     has no name that survives an edit above it). holders are the ids of the enclosing nodes that can
-    declare a name, innermost first. Both are carried down one walk per file: tree-sitter's Node.parent
-    searches from the root, so walking up from every node costs the nesting depth squared.
+    declare a name, innermost first. inner is the innermost enclosing function or class node itself.
+    All are carried down one walk per file: tree-sitter's Node.parent searches from the root, so
+    walking up from every node costs the nesting depth squared.
     A file nested deeper than MAX_NESTING raises ValueError, and gives no evidence."""
     if "nodes" not in parsed.__dict__:
-        rows, stack = [], [(parsed.tree.root_node, None, (), ())]
+        rows, stack = [], [(parsed.tree.root_node, None, (), (), None)]
         while stack:
-            node, parent, scope, holders = stack.pop()
+            node, parent, scope, holders, inner = stack.pop()
             kind = node.type
             if kind in JS_READ:
-                rows.append((node, parent, scope, holders))
+                rows.append((node, parent, scope, holders, inner))
             if kind in JS_FUNCTIONS:
                 name = node.child_by_field_name("name")
                 if name is None and parent is not None and parent.type == "variable_declarator":
                     name = parent.child_by_field_name("name")
                 scope += (parsed.node_text(name) if name is not None else "",)
+                inner = node
             if kind in JS_HOLDERS:
                 if len(holders) >= MAX_NESTING:
                     raise ValueError("Source nested too deeply in " + parsed.path)
                 holders = (node.id,) + holders
-            stack.extend((child, node, scope, holders) for child in reversed(node.named_children))
+            stack.extend((child, node, scope, holders, inner) for child in reversed(node.named_children))
         parsed.nodes = rows
     return parsed.nodes
 
@@ -150,12 +176,14 @@ def last_line(node):
 
 # Imports ------------------------------------------------------------------------------------------
 
-def imports(parsed):
+def imports(parsed, inner=False):
     """(first line, last line, module, name, scope, the name's line) for each import, in source order.
 
     Python: a bare import names the module itself (""). JS/TS: only relative specifiers; the name is
     "default" for a default import, "" for the whole module, and otherwise the imported name. The scope
-    names the enclosing functions and classes, so the same import in another function is another one."""
+    names the enclosing functions and classes, so the same import in another function is another one.
+    With inner, each row also ends in the innermost function node around a require() call and in that
+    call's node, else None twice: the names of one statement are told apart for NAMES_PER_IMPORT."""
     rows = []
     if parsed.python:
         for node, chain, _ in statements(parsed.tree):
@@ -166,17 +194,18 @@ def imports(parsed):
                             for alias in node.names if alias.name != "*")
             elif isinstance(node, ast.Import):
                 rows.extend((node.lineno, node.end_lineno, alias.name, "", scope, alias.lineno) for alias in node.names)
-        return sorted(rows, key=lambda row: (row[0], row[1]))  # sorted() is stable: names keep their order
+        rows.sort(key=lambda row: (row[0], row[1]))  # Stable: names keep their order.
+        return [row + (None, None) for row in rows] if inner else rows
     if parsed.go:
         return rows
-    for node, parent, scope, _ in js_nodes(parsed):
+    for node, parent, scope, _, callback in js_nodes(parsed):
         if node.type in ("import_statement", "export_statement"):
             source = node.child_by_field_name("source")
             clause = next((child for child in node.named_children if child.type == "import_require_clause"), None)
             if clause is not None:  # import x = require("./x") binds the whole module.
                 spec = js_specifier(parsed, clause.child_by_field_name("source"))
                 if spec is not None:
-                    rows.append((first_line(node), last_line(node), spec, "", scope, first_line(node)))
+                    rows.append((first_line(node), last_line(node), spec, "", scope, first_line(node), None, None))
                 continue
             spec = js_specifier(parsed, source)
             if spec is None:
@@ -201,7 +230,7 @@ def imports(parsed):
                     whole = first_line(child)
             if whole is not None or not names:
                 names.setdefault("", whole if whole is not None else first_line(node))
-            rows.extend((first_line(node), last_line(node), spec, name, scope, line) for name, line in names.items())
+            rows.extend((first_line(node), last_line(node), spec, name, scope, line, None, None) for name, line in names.items())
         elif node.type == "call_expression":
             function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
             if function is None or function.type != "identifier" or parsed.node_text(function) != "require":
@@ -221,8 +250,9 @@ def imports(parsed):
                             key = item if item.type == "shorthand_property_identifier_pattern" else item.child_by_field_name("key")
                             found.setdefault(parsed.node_text(key), first_line(item))
                     names = found or names
-            rows.extend((first_line(holder), last_line(holder), spec, name, scope, line) for name, line in names.items())
-    return rows
+            rows.extend((first_line(holder), last_line(holder), spec, name, scope, line, callback, node)
+                        for name, line in names.items())
+    return rows if inner else [row[:6] for row in rows]
 
 
 def js_specifier(parsed, node):
@@ -294,11 +324,8 @@ def import_paths(path, spec, hint=""):
         return []
     suffix = PurePosixPath(name).suffix.lower()
     if suffix in JS:
-        paths = [name]
-        if suffix in (".js", ".mjs", ".cjs"):
-            replacements = {".js": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)}
-            paths.extend(name[:-len(suffix)] + ext for ext in replacements[suffix])
-        return [(paths, not hint)]
+        # The first candidate stays as written, whatever the case of its extension.
+        return [([name, *(name[:-len(suffix)] + ext for ext in JS_FAMILIES[suffix][1:])], not hint)]
     if suffix == ".json":
         return [([name], not hint)]
     # ./user.service names user.service.ts: a suffix other than a source extension is part of the name.
@@ -771,7 +798,7 @@ def js_bindings(parsed):
     it declares the name as an app or router (express(), express.Router()), as a client or a literal
     (False), or as something else (None: judged by its name)."""
     found = {}
-    for node, parent, _, holders in js_nodes(parsed):
+    for node, parent, _, holders, _ in js_nodes(parsed):
         kind = node.type
         if kind == "variable_declarator":
             name, value = node.child_by_field_name("name"), node.child_by_field_name("value")
@@ -847,7 +874,7 @@ def routes(parsed):
                 rows.append((node.args[0].lineno, node.args[0].value))
         return sorted(rows)
     declared = {} if parsed.go else js_bindings(parsed)
-    for node, parent, _, holders in js_nodes(parsed):
+    for node, parent, _, holders, _ in js_nodes(parsed):
         if node.type != "call_expression":
             continue
         function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
@@ -986,11 +1013,71 @@ def base_path(file):
     return file.previous if file.previous and file.status in ("renamed", "R") else file.path
 
 
-def signals(files, anchors, blobs, deadline=None, allowed=None):
+def module_keys(path, spec):
+    """The keys of a relative JS/TS specifier: the path it names from its own file, without an /index
+    tail, tagged by its family (JS_FAMILIES), so ./x, ./x.js, ./x.ts and ./x/index.js share one key
+    while ./x.mjs and ./x.cjs have others, as a moved callback may rewrite the specifier. A specifier
+    written without an extension may load any family's file, so it has every tag. String ops only:
+    this runs for each spelling of each removed line."""
+    name = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
+    _, dot, extension = name.rpartition("/")[2].rpartition(".")
+    suffix = ("." + extension).lower() if dot else ""
+    if suffix and suffix not in JS:
+        return (name,)
+    stem = name[:-len(suffix)] if suffix in JS_FAMILY_TAG else name
+    stem = stem[:-6] if stem.endswith("/index") else stem
+    tags = (JS_FAMILY_TAG[suffix],) if suffix in JS_FAMILY_TAG else JS_FAMILY_TAGS
+    return tuple(stem + tag for tag in tags)
+
+
+def removed_modules(files, deadline=None):
+    """Keys (module_keys) of the relative modules quoted in any changed file's removed lines, or None
+    when the deadline passes. Read from the patch text itself, whatever the file's type and whether
+    --path selects it: it is the forge's patch, not a read from disk, and one scan is linear in it.
+    A renamed file's lines are resolved from where the file was."""
+    names = set()
+    for file in files:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        specs = set()  # Keyed once per spelling, not once per occurrence.
+        patch, checked, seen = file.patch, 0, 0  # checked: offset of the last check; seen: matches so far.
+        for count, line in enumerate(REMOVED_LINE.finditer(patch)):  # Lazy: no list of the whole patch.
+            # Every 256 removed lines or 1 MiB, whichever comes first: one line alone may hold megabytes.
+            if deadline is not None and (count % 256 == 0 or line.end() - checked >= 1 << 20):
+                if time.monotonic() >= deadline:
+                    return None
+                checked = line.end()
+            # By offsets, one match at a time, so a line's matches are never gathered into a list; under
+            # the deadline every 4096, since one line alone may hold millions.
+            for match in QUOTED_RELATIVE.finditer(patch, line.start(), line.end()):
+                specs.add(match.group(1))
+                seen += 1
+                if len(specs) >= MAX_REMOVED_SPECS:
+                    break
+                if deadline is not None and seen % 4096 == 0 and time.monotonic() >= deadline:
+                    return None
+            if len(specs) >= MAX_REMOVED_SPECS:
+                break
+        for count, spec in enumerate(specs):  # Unordered: the result is a set union.
+            if deadline is not None and count % 256 == 0 and time.monotonic() >= deadline:
+                return None
+            names.update(module_keys(base_path(file), spec))
+    return names
+
+
+def signals(files, anchors, blobs, deadline=None, allowed=None, removed_from=None):
     """Signals from the changed files the prompt shows, read from the parsed head and base of each.
 
-    Under an explicit --path (`allowed`), a file outside it is not read at all."""
-    result = []
+    Under an explicit --path (`allowed`), a file outside it is not read at all. `removed_from` is the
+    whole change (by default `files`): only the removed lines of its patch texts are read, to check
+    a supplement, so a callback moved out of an unselected file is still seen as moved.
+
+    Supplement imports (a require() in an anonymous JS/TS callback the patch adds whole) are found
+    by signals_of and appended here after every other signal and only while the cap has room, so
+    main's signals keep their order and none is displaced. One that a removed line of any changed
+    file names as a relative path in quotes is a move or a rewrite, and is dropped; those lines are
+    read from the patch text only once a supplement exists."""
+    result, deferred = [], []
 
     def found(signal):
         if signal not in result:
@@ -1015,18 +1102,39 @@ def signals(files, anchors, blobs, deadline=None, allowed=None):
             if any(line.target_line_no not in shown for hunk in parsed for line in hunk if line.target_line_no is not None):
                 continue
             # Streamed: a file with hundreds of removed guards stops at the cap, not after all of them.
-            for signal in signals_of(file, parsed, shown, blobs, deadline):
+            for signal in signals_of(file, parsed, shown, blobs, deadline, deferred):
                 if signal is None:
                     return result  # The deadline passed.
                 if found(signal):
                     return result
         except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
             continue  # One unreadable patch or blob drops only its own file's signals (those found stay).
+    # The supplement pass runs once every file's regular signals are in, so a later file's main
+    # signals are not charged for an earlier file's supplements, and are kept when the deadline
+    # passes: the supplements are then dropped as a whole, not the signals after them.
+    supplements = []
+    for item in deferred:
+        if deadline is not None and time.monotonic() >= deadline:
+            return result
+        supplements.extend(supplements_of(*item))
+    # The removed lines are read only now that there is a supplement to check, and under the deadline:
+    # a supplement is dropped when the deadline passes before its module is known not to be named.
+    if supplements:
+        removed = removed_modules(files if removed_from is None else removed_from, deadline)
+        if removed is not None:
+            for signal in supplements:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break  # The supplements left unchecked are dropped; the regular signals stand.
+                if not any(key in removed for key in module_keys(signal[1], signal[2])) and found(signal):
+                    break
     return result
 
 
-def signals_of(file, parsed, shown, blobs, deadline):
-    """One file's signals in patch order. Yields None when the deadline passes."""
+def signals_of(file, parsed, shown, blobs, deadline, deferred=None):
+    """One file's signals in patch order. Yields None when the deadline passes.
+
+    What the supplement pass needs for this file is appended to `deferred` instead of being read
+    now; see signals() and supplements_of()."""
     path = file.path
     base = None
     if file.status not in ("added", "A"):  # An added file has no base, and the checkout may lack that commit.
@@ -1053,8 +1161,9 @@ def signals_of(file, parsed, shown, blobs, deadline):
     # Each new import statement, keyed by its first added line: one bisect per statement, so a hunk of
     # thousands of imports is read in n log n, and the deadline is checked as it goes.
     added = sorted(line.target_line_no for hunk in parsed for line in hunk if line.is_added)
-    pending = {}
-    for count, (first, last, module, name, scope, line) in enumerate(imports(head)):
+    pending, credited = {}, set()
+    rows = imports(head, inner=True)
+    for count, (first, last, module, name, scope, line, _, _) in enumerate(rows):
         if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
             yield None
             return
@@ -1098,6 +1207,7 @@ def signals_of(file, parsed, shown, blobs, deadline):
             elif line.is_added:
                 for names in pending.get(line.target_line_no, {}).values():
                     for module, name in names[:NAMES_PER_IMPORT]:
+                        credited.add((module, name))
                         yield ("import", path, module, name)
                 for route in head_routes.get(line.target_line_no, ()):
                     yield ("route", path, route, "")
@@ -1112,6 +1222,35 @@ def signals_of(file, parsed, shown, blobs, deadline):
             number = nearby_guard(guard, chain, block, base, head, start, end, at, shown)
             if number is not None:
                 yield ("nearby guard", path, str(number), "")
+    if deferred is not None:
+        deferred.append((path, rows, added, credited))
+
+
+def supplements_of(path, rows, added, credited):
+    """("import", path, module, name) for each require() in an anonymous callback the patch adds whole.
+
+    Every anonymous callback in a file shares the scope "", so in signals_of an import one of them
+    already had was not new in another. A require() whose innermost function is anonymous (an arrow
+    function or an unnamed function expression: tree-sitter's arrow_function, function_expression,
+    function and generator_function with no name of their own or of a variable_declarator; a method
+    definition always carries a name, and so does a class unless it is an unnamed expression not bound
+    by a variable declarator) and that the patch adds whole is new code, offered
+    unless the regular pass already credited the same module and name. "Added whole" is one bisect
+    per callback into the sorted added lines. Every name of one require() statement counts towards
+    NAMES_PER_IMPORT, also one the regular pass credited."""
+    found, offered = [], Counter()
+    for _, _, module, name, scope, _, callback, call in rows:
+        if callback is None or scope[-1:] != ("",):
+            continue
+        offered[call.id] += 1
+        if offered[call.id] > NAMES_PER_IMPORT or (module, name) in credited:
+            continue
+        start, end = first_line(callback), last_line(callback)
+        stop = bisect_left(added, start) + end - start + 1
+        if stop <= len(added) and added[stop - 1] == end:
+            credited.add((module, name))
+            found.append(("import", path, module, name))
+    return found
 
 
 def reference_pattern(term):
@@ -1119,8 +1258,12 @@ def reference_pattern(term):
     return re.compile(r"(?<![\w/.-])" + re.escape(term) + r"(?![\w/.-])")
 
 
-def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=None, overlay=None, allowed=None):
-    """Use the index only for locations. Validate every excerpt against a regular pinned head blob."""
+def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=None, overlay=None, allowed=None,
+           removed_from=None):
+    """Use the index only for locations. Validate every excerpt against a regular pinned head blob.
+
+    Under --path, `files` holds the selected files and `removed_from` the whole change: only the
+    removed lines of the latter's patch texts are read, to check a supplement import."""
     if not valid_sha(head):
         return []
     deadline = time.monotonic() + BUDGET
@@ -1235,7 +1378,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         # still have time to be resolved.
         blobs.deadline = deadline - 0.8  # Git reads during signals keep to that share as well.
         try:
-            found_signals = signals(files, anchors, blobs, deadline - 0.8, allowed)
+            found_signals = signals(files, anchors, blobs, deadline - 0.8, allowed, removed_from)
         finally:
             blobs.deadline = deadline
     except (ReviewError, UnicodeError, ValueError):
