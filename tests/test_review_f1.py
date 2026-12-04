@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cursor_pr import cli, discovery, f1, f1_navigator, poll, settings, setup
+from cursor_pr import buildinfo, cli, discovery, f1, f1_navigator, poll, settings, setup
 
 
 # A subscription CLI double. Drive the shipped navigator over stdio and inspect real Git
@@ -78,7 +78,7 @@ Dropped 2 model findings: not tied to a changed hunk.
 Receipt: 2 model calls. No input-token budget; the CLI reported 200 input and 40 cache read and 14 output tokens.
 Coverage: opened diffs for 1 of 1 changed paths. Findings: 1 model and 0 static; 4 dropped; 0 without a quote to check. Checks: 0 of 0 complete.
 
-Review by [Assay PR Agent](https://pr-agent.assay.guide/) ` dev ` · Codex CLI ` gpt-6.2-sol `.
+Review by [Assay PR Agent](https://pr-agent.assay.guide/) ` <version> ` · Codex CLI ` gpt-6.2-sol `.
 """
 
 class F1Tests(unittest.TestCase):
@@ -169,7 +169,11 @@ class F1Tests(unittest.TestCase):
             {"path": "notes.md", "line": 1, "end_line": 1, "title": "Regression", "reason": "not tied"}])
         with patch.object(cli, "post_comment") as posted:
             cli.publish("acme/repo#1", report["head"], report)
+        # The footer names this build's version: `dev` in a checkout, `dev@<commit>` in an image built for a
+        # pull request, a tag in a release image.
         text = posted.call_args.args[3].replace(report["head"], "<head>")
+        self.assertIn(f"` {buildinfo.version()} `", text)
+        text = text.replace(f"` {buildinfo.version()} `", "` <version> `")
         self.assertEqual(text, MAIN_COMMENT)
         self.assertEqual(f1.comment_reason("shape budget spent"), "not tied to a changed hunk")
 
