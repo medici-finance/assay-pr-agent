@@ -18,6 +18,7 @@ log = logging.getLogger(__name__)
 API = "https://api.github.com"
 # Powers of two let an oversized page be retried at the same offset with a smaller page.
 PAGE_SIZE = 64
+COMMENT_ORDER = "created"
 PAGES_PER_TURN = 3
 DISCOVERY_SECONDS = 15
 REPORT_SECONDS = 20
@@ -31,7 +32,7 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS issue_triage_cursor (
         project TEXT PRIMARY KEY, since TEXT NOT NULL, policy TEXT NOT NULL, activated TEXT,
         scan_start TEXT, page INTEGER NOT NULL DEFAULT 1, page_size INTEGER NOT NULL DEFAULT 64,
-        retry_after TEXT
+        retry_after TEXT, sort_order TEXT NOT NULL DEFAULT 'created'
     )""",
     """CREATE TABLE IF NOT EXISTS issue_triage_requests (
         project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
@@ -121,9 +122,11 @@ def github(project, operation, *args, seconds):
 
 async def discover(client, project, scan, activated):
     """Read one page of the current ascending scan and return its durable continuation."""
+    # GitHub's since filter uses updated_at even in creation order: editing a matching row
+    # keeps it in the query without moving its position ahead of or behind the persisted offset.
     rows = await requester_access.get(client, f"{repo_path(project)}/issues/comments", limit=LIST_BYTES,
                                       response_type=list, params={"per_page": scan.size, "page": scan.page,
-                                      "sort": "updated", "direction": "asc", "since": forge_time(scan.since)})
+                                      "sort": COMMENT_ORDER, "direction": "asc", "since": forge_time(scan.since)})
     if len(rows) > scan.size:
         raise ValueError("Invalid GitHub comment page")
     after = max(activated, scan.since)
@@ -238,14 +241,21 @@ def reconcile(path, projects):
             db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN retry_after TEXT")
             db.execute("UPDATE issue_triage_cursor SET since=?, activated=?", (activated, activated))
             db.execute("UPDATE issue_triage_requests SET consumed=1 WHERE consumed=0")
+        if "sort_order" not in columns:
+            db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN sort_order TEXT NOT NULL DEFAULT 'updated'")
+        # A saved offset under the old ordering cannot be used under the new one. Keep its time
+        # boundary and recorded requests so the interrupted scan can safely restart at page one.
+        db.execute("""UPDATE issue_triage_cursor SET sort_order=?, scan_start=NULL, page=1, retry_after=NULL
+            WHERE sort_order<>?""", (COMMENT_ORDER, COMMENT_ORDER))
         policies = dict(db.execute("SELECT project, policy FROM issue_triage_cursor"))
         for key, previous in policies.items():
             if projects.get(key) != previous:
                 db.execute("UPDATE issue_triage_requests SET consumed=1 WHERE project=? AND consumed=0", (key,))
                 db.execute("DELETE FROM issue_triage_cursor WHERE project=?", (key,))
         db.executemany("""INSERT OR IGNORE INTO issue_triage_cursor
-            (project, since, policy, activated, page_size) VALUES (?, ?, ?, ?, ?)""",
-                       ((key, activated, policy, activated, PAGE_SIZE) for key, policy in projects.items()))
+            (project, since, policy, activated, page_size, sort_order) VALUES (?, ?, ?, ?, ?, ?)""",
+                       ((key, activated, policy, activated, PAGE_SIZE, COMMENT_ORDER)
+                        for key, policy in projects.items()))
 
 
 def process(path, project, setup_changed):
