@@ -52,12 +52,13 @@ def _read_push_arguments(text, start):
     inside, the depth of the `$(…)` substitutions around it, and a backslash before a character, which makes that
     character the word's (`\&`, `\|`, `\#`). At depth zero outside quotes `&`, `|`, `;`, a newline and a `#` that
     starts a word end the command; a backtick ends the code span, unless the quote it is inside closes later on
-    the line. A substitution is read too, because what it prints is the push's argument. A word is reported in
-    pieces, cut where a quote, a substitution or a variable starts or stops, and joined as well, in case a
-    substitution sits inside an option. A refspec that starts a piece is refused wherever it stands: what
-    precedes it, a variable or a substitution, may print nothing, and then it deletes. What follows a
-    variable is a piece for that rule, and for an option only when it is one as written: a long option or a
-    short one, as `$x-d`, but not a suffix such as `$branch-backup`.
+    the line. A word is reported in pieces, cut where a quote, a substitution or a variable starts or stops,
+    and joined as well, in case a quote sits inside an option. A refspec that starts a piece is refused
+    wherever it stands, inside a substitution too: what precedes it, a variable or a substitution, may print
+    nothing, and then it deletes. An option is one as written, outside a substitution: the words inside one
+    are its own command's, as `tr -d`, so `-d` there is not the push's. After a variable an option counts
+    only when it is one as written, a long option or a short one, as `$x-d`, and not a suffix such as
+    `$branch-backup`. A variable is not one inside single quotes.
     Anything it cannot place it reads on, to the end of the code span: in a document the maintainers write, a
     false refusal costs one edit and a missed `--force` costs a history rewrite.
     Returns where the command ends, what it found, and where a search for the next push should resume: after the
