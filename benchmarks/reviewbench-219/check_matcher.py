@@ -3,6 +3,7 @@ import fcntl
 import hashlib
 import json
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -41,13 +42,24 @@ with tempfile.TemporaryDirectory() as tmp:
         write_candidate(tier, "A synthetic test finding")
     fixture = run / "judge_call.py"
     (run / "judge-source").symlink_to(source, target_is_directory=True)
-    command = [sys.executable, str(Path(__file__).with_name("judge.py").resolve()), str(run), "--first"]
-    def judge(answer, failed=False, updates=None):
+    scripts = Path(__file__).resolve().parent
+    tools = run / "tools"
+    tools.mkdir()
+    for name in ("judge.py", "procgroup.py"):
+        shutil.copyfile(scripts / name, tools / name)
+    verifications = run / "verifications.log"
+    (tools / "review_output.py").write_text("import runpy\nfrom pathlib import Path\n"
+                                           f"with Path({str(verifications)!r}).open('a') as log:\n"
+                                           "    print('verified', file=log)\n"
+                                           f"runpy.run_path({str(scripts / 'review_output.py')!r}, run_name='__main__')\n")
+    command = [sys.executable, str(tools / "judge.py"), str(run), "--first"]
+    def judge(answer, failed=False, updates=None, remove=None):
         result = json.dumps({"answer": answer, "failed": failed, "usage": {"input_tokens": 100, "output_tokens": 10}})
         writes = "".join(f"Path({str(path)!r}).write_bytes({raw!r})\n" for path, raw in (updates or {}).items())
         fixture.write_text("import sys\nfrom pathlib import Path\n"
                            "assert 'Obsolete fixture finding' not in sys.stdin.read()\n"
-                           + writes + f"print({result!r})\n")
+                           + writes + (f"Path({str(remove)!r}).unlink(missing_ok=True)\n" if remove else "")
+                           + f"print({result!r})\n")
         return subprocess.run(command, cwd=source, capture_output=True)
     if judge("invalid response").returncode == 0 or len(list((run / "judge-attempts").glob("*.json"))) != 1:
         raise AssertionError("invalid metered reply must have its own receipt and fail scoring")
@@ -69,6 +81,10 @@ with tempfile.TemporaryDirectory() as tmp:
     if not accepted or attempts != accepted + 2:
         raise AssertionError("identical tier prompts must reuse accepted answers")
     candidate_file = run / "regular/findings" / (key + ".json")
+    candidate_file.unlink()
+    resumed = judge(good)
+    if resumed.returncode or len(list((run / "judge-attempts").glob("*.json"))) != attempts:
+        raise AssertionError("a legacy run can resume with only its saved score")
     write_candidate("regular", "A changed synthetic finding")
     completed = judge(good)
     if completed.returncode:
@@ -92,9 +108,12 @@ with tempfile.TemporaryDirectory() as tmp:
     if len(list((run / "judge-attempts").glob("*.json"))) != attempts:
         raise AssertionError("rejecting the invalid receipt must not call the judge")
     write_candidate("regular", "Verified pinned reviewer", pin=pin)
+    previous_verifications = len(verifications.read_text().splitlines())
     completed = judge(good)
     if completed.returncode:
         raise RuntimeError(completed.stderr.decode()[-500:])
+    if len(verifications.read_text().splitlines()) - previous_verifications != 2:
+        raise AssertionError("unchanged pinned artifacts must reuse verification on the next scan")
     attempts = len(list((run / "judge-attempts").glob("*.json")))
     scored = judge(good)
     if scored.returncode:
@@ -106,4 +125,11 @@ with tempfile.TemporaryDirectory() as tmp:
         raise AssertionError("a saved score cannot be reused without its pinned receipt")
     if len(list((run / "judge-attempts").glob("*.json"))) != attempts:
         raise AssertionError("reusing or rejecting saved scores must not call the judge")
-    print(f"Validated {accepted} shared answer(s), fresh candidate scoring, and pin verification before judgment or reuse")
+    write_candidate("regular", "Verified pinned reviewer", pin=pin)
+    candidate = json.loads(candidate_file.read_bytes())
+    receipt = run / "regular" / "attempts" / key / (candidate["receipt_attempt"] + ".json")
+    write_candidate("max", "New later-tier fixture finding", pin=pin)
+    rejected = judge(good, remove=receipt)
+    if rejected.returncode == 0 or b"reviewer receipt attempt is missing" not in rejected.stderr:
+        raise AssertionError("deleting a receipt during an active scan must invalidate cached verification")
+    print(f"Validated {accepted} shared answer(s), score-only resume, and bounded verification with invalidation")

@@ -145,7 +145,7 @@ for tier in tiers:
         for key in sorted(candidates[tier]):
             raw_candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
             snapshot = (receipts[tier][key], receipt_hashes[tier][key]) if key in receipt_hashes[tier] else None
-            receipts[tier][key] = verify_candidate(root / tier, key, raw_candidate, pin, snapshot)
+            receipts[tier][key], _, _ = verify_candidate(root / tier, key, raw_candidate, pin, snapshot)
             if key in scores[tier]:
                 scored_hash = scores[tier][key].get("candidate_sha256")
                 if not isinstance(scored_hash, str) or not re.fullmatch("[a-f0-9]{64}", scored_hash):

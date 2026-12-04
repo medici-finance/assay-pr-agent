@@ -66,15 +66,16 @@ def verify_receipt_pin(receipt, pin):
 def candidate_receipt(directory, key, candidate, legacy_receipt):
     receipt_hash = candidate.get("receipt_sha256")
     if "receipt_attempt" not in candidate:
+        path = directory / "receipts" / (key + ".json")
         if legacy_receipt is None:
             try:
-                raw = (directory / "receipts" / (key + ".json")).read_bytes()
+                raw = path.read_bytes()
             except FileNotFoundError:
                 raise ValueError("reviewer receipt is missing") from None
             legacy_receipt = (json.loads(raw), digest(raw))
         receipt, recorded_hash = legacy_receipt
         if recorded_hash == receipt_hash:
-            return receipt
+            return receipt, path
     else:
         attempt = candidate["receipt_attempt"]
         if not isinstance(attempt, str) or not re.fullmatch("[a-f0-9]{32}", attempt):
@@ -85,13 +86,13 @@ def candidate_receipt(directory, key, candidate, legacy_receipt):
         except FileNotFoundError:
             raise ValueError("reviewer receipt attempt is missing") from None
         if digest(raw) == receipt_hash:
-            return json.loads(raw)
+            return json.loads(raw), path
     raise ValueError("score, candidate, and reviewer receipt do not match")
 
 
 def verify_candidate(directory, key, raw, pin, legacy_receipt=None):
     candidate = json.loads(raw)
-    receipt = candidate_receipt(directory, key, candidate, legacy_receipt)
+    receipt, path = candidate_receipt(directory, key, candidate, legacy_receipt)
     verify_receipt_pin(receipt, pin)
     tier = directory.name
     agent = agent_name(tier, receipt["benchmark"]["model"])
@@ -99,7 +100,7 @@ def verify_candidate(directory, key, raw, pin, legacy_receipt=None):
     if (not scoreable(receipt) or receipt["benchmark"]["requested_tier"] != tier or candidate.get("agent") != agent
             or json.dumps(candidate.get("findings"), sort_keys=True) != json.dumps(expected_findings, sort_keys=True)):
         raise ValueError("candidate findings differ from the normalized reviewer receipt")
-    return receipt
+    return receipt, path, candidate["receipt_sha256"]
 
 
 def record_review(directory, key, report, pr, agent):
@@ -125,7 +126,9 @@ def record_review(directory, key, report, pr, agent):
 if __name__ == "__main__":
     root, tier, key = sys.argv[1:]
     root = Path(root)
-    pin = json.loads((root / "assay-pin.json").read_bytes())
+    raw_pin = (root / "assay-pin.json").read_bytes()
+    pin = json.loads(raw_pin)
     raw = sys.stdin.buffer.read()
-    verify_candidate(root / tier, key, raw, pin)
-    print(digest(raw))
+    _, receipt_path, receipt_hash = verify_candidate(root / tier, key, raw, pin)
+    print(json.dumps(dict(candidateHash=digest(raw), pinHash=digest(raw_pin),
+                          receiptPath=str(receipt_path), receiptHash=receipt_hash)))

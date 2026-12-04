@@ -92,27 +92,44 @@ if (process.argv.includes("--check")) {
 const lockFd = Number(process.env.ASSAY_MATCH_LOCK_FD);
 if (!Number.isInteger(lockFd) || fs.fstatSync(lockFd).ino !== fs.statSync(path.join(root, "judge.lock")).ino)
   throw Error("Start grading through judge.py so only one matcher can spend on this run");
-const pinned = readIfPresent(path.join(root,"assay-pin.json")) !== null;
+const pinPath=path.join(root,"assay-pin.json");
+const pinned=readIfPresent(pinPath)!==null;
 const validator = process.env.ASSAY_MATCH_VALIDATOR;
 if (pinned && !validator) throw Error("Run pinned grading through the current judge.py");
+type Verification = {candidateHash:string; pinHash:string; receiptPath:string; receiptHash:string};
+const verifications=new Map<string,Verification>();
+function bytesMatch(file:string,hash:string):boolean {
+  const raw=readIfPresent(file);
+  return raw!==null && digest(raw)===hash;
+}
+function verifyPinned(tier:string,key:string,raw:Buffer,candidateHash:string) {
+  const id=tier+"/"+key;
+  const prior=verifications.get(id);
+  // The verifier identifies the exact receipt and pin bytes it accepted.
+  if (prior?.candidateHash===candidateHash && bytesMatch(pinPath,prior.pinHash)
+      && bytesMatch(prior.receiptPath,prior.receiptHash)) return;
+  const result=spawnSync("python3",[validator!,root,tier,key],{input:raw,encoding:"utf8",stdio:["pipe","pipe","inherit"]});
+  if (result.status!==0) throw Error("Candidate verification failed for "+tier+" "+key);
+  const verified:Verification=JSON.parse(result.stdout);
+  if (verified.candidateHash!==candidateHash) throw Error("Candidate verification failed for "+tier+" "+key);
+  verifications.set(id,verified);
+}
 for(;;){
   let missing=false;
   let graded=false;
   // Read each candidate on its own turn; an earlier judge call can take a while.
   for (const {tier,key} of tasks) {
     const dir=path.join(root,tier);
+    const scorePath=path.join(dir,"grounded",key+".json");
     const raw=readIfPresent(path.join(dir,"findings",key+".json"));
     if (raw===null) {
+      if (!pinned && fs.existsSync(scorePath)) continue;
       missing=true;
       continue;
     }
     const candidateHash=digest(raw);
-    if (pinned) {
-      const verified=spawnSync("python3",[validator!,root,tier,key],{input:raw,encoding:"utf8",stdio:["pipe","pipe","inherit"]});
-      if (verified.status!==0 || verified.stdout.trim()!==candidateHash)
-        throw Error("Candidate verification failed for "+tier+" "+key);
-    }
-    const saved=readIfPresent(path.join(dir,"grounded",key+".json"));
+    if (pinned) verifyPinned(tier,key,raw,candidateHash);
+    const saved=readIfPresent(scorePath);
     if (saved!==null && JSON.parse(saved.toString("utf8")).candidate_sha256===candidateHash) continue;
     await grade(tier,key,raw,candidateHash);
     console.log("Scored",tier,key);
