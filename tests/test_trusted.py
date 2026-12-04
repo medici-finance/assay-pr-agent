@@ -43,6 +43,8 @@ SUB = "\x01"  # in a word being read: a substitution opened or closed here
 VAR = "\x02"  # in a word being read: a variable starts here, or its name ended
 SHORT = re.compile(r"-[A-Za-z]{1,3}")  # a short option, or a bundle of them
 SPECIAL = "@#?*-$!"  # a parameter's whole name, as `$?`: a digit is one too, and is a name's character
+NAME = re.compile(r"\$\{[^{}]*\}|\$[\w@#?*!-]+")  # a variable, as written
+PRINTS = ("echo", "printf")  # commands that print their own words: what they hold is the push's argument
 
 
 def _read_push_arguments(text, start):
@@ -55,18 +57,21 @@ def _read_push_arguments(text, start):
     starts a word end the command; a backtick ends the code span, unless the quote it is inside closes later on
     the line. A word is reported in pieces, cut where a quote, a substitution or a variable starts or stops,
     and joined as well, in case a quote sits inside an option. A refspec that starts a piece is refused
-    wherever it stands, inside a substitution too: what precedes it, a variable or a substitution, may print
-    nothing, and then it deletes. An option is one as written, outside a substitution: the words inside one
-    are its own command's, as `tr -d`, so `-d` there is not the push's. After a variable an option counts
-    only when it is one as written, a long option or a short one, as `$x-d`, and not a suffix such as
+    wherever it stands, inside a substitution too, when nothing that stays precedes it in the word: what
+    precedes it, a variable or a substitution, may print nothing, and then it deletes; after `HEAD:` it is
+    a tag's own name, as `v$version+build`. An option is one as written, outside a substitution: the words
+    inside one are its own command's, as `tr -d`, so `-d` there is not the push's, unless the command
+    prints them, as `echo` or `printf` do. After a variable an option counts only when it is one as
+    written, a long option or a short one, as `$x-d`, and not a suffix such as
     `$branch-backup`. A braced name is read to its `}`, so `"${a}:refs/heads/main"` deletes when `$a`
     is empty, and `"${a[@]}:refs/heads/main"` when the array is; so is a parameter's one-character name, as
     `$?`. A variable is not one inside single quotes.
     Anything it cannot place it reads on, to the end of the code span: in a document the maintainers write, a
     false refusal costs one edit and a missed `--force` costs a history rewrite.
     Returns where the command ends, what it found, and where a search for the next push should resume: after the
-    command, or after the first backtick the scan read past, which may have ended the span a later push on the
-    line is written in."""
+    command, after the first backtick the scan read past, which may have ended the span a later push on the
+    line is written in, or just inside the first substitution written outside quotes, where a push of its own
+    may stand."""
     depth = 0  # the `$(…` the command is inside
     quote = ""  # the quote the command is inside, if any
     quotes = []  # the quote each `$(…` was opened in
@@ -77,9 +82,22 @@ def _read_push_arguments(text, start):
     variable = False  # the character read before was a variable's: `$` or a character of its name
     braced = False  # the variable's name is in braces, as `${branch}`
     brace = -2  # where a braced name closed
+    prints = False  # the command inside the outermost substitution prints its words, as `echo` does
+    first = False  # the word being read starts the command inside the outermost substitution
+    inner = None  # the first substitution written outside quotes, where a push of its own may stand
     i = start
 
+    def read_command():
+        """The word just read names the command inside the substitution: does it print what follows it?
+        A word that is empty, as the space after `||`, is not the command's name yet."""
+        nonlocal prints, first
+        name = "".join(word).replace(TEXT, "").replace(SUB, "")
+        if first and name:
+            prints, first = name in PRINTS, False
+
     def end_word():
+        if depth == 1:
+            read_command()
         nonlocal at_word_start
         pieces = []  # a word's pieces, each with what stands before it in the word: "", a variable or a substitution
         for quoted in "".join(word).split(TEXT):
@@ -87,15 +105,18 @@ def _read_push_arguments(text, start):
             for n, group in enumerate(groups):
                 for m, piece in enumerate(group.split(VAR)):
                     if piece:
-                        inside = depth or n < len(groups) - 1  # read inside a substitution, or one closes after it
+                        inside = depth and not prints or n < len(groups) - 1  # inside a substitution, or one closes after it
                         pieces.append((piece, "s" if inside else "v" if m else ""))
         shown = [piece for piece, _ in pieces]
-        for piece, before in [*pieces, *([("".join(shown), "")] if len(shown) > 1 else [])]:
+        literal = ""  # what stands before a piece in the word and stays, whatever the variables print
+        for piece, before in [*pieces, *([("".join(shown), "joined")] if len(shown) > 1 else [])]:
             # an option as written is one; after a variable only a long or a short one, not a suffix such as
             # `-backup`; after a substitution never one, since a helper's flag is not the push's
             option = before != "s" and (before != "v" or piece.startswith("--") or SHORT.fullmatch(piece))
-            if piece and (piece[0] in "+:" or piece[0] == "-" and option):
+            if piece[0] in "+:" and (not literal or before == "joined") or piece[0] == "-" and (option or before == "joined"):
                 found.append(piece)  # an option, or a refspec that forces or deletes
+            if before != "s" and before != "joined":  # what a substitution prints is not known; a variable is cut out
+                literal += NAME.sub("", piece)
         word.clear()
         at_word_start = True
 
@@ -130,6 +151,9 @@ def _read_push_arguments(text, start):
         if char == "$" and text[i:i + 2] == "$(" and quote != "'":
             quotes.append(quote)
             quote = ""
+            if not depth:  # the outermost substitution: its command's words are read next
+                first = True
+                inner = i if inner is None and not quotes[0] else inner
             depth += 1
             variable = False  # a substitution is not a variable; what it prints is read as shown
             word.append(SUB)  # what a substitution prints is not what the document shows beside it
@@ -168,10 +192,21 @@ def _read_push_arguments(text, start):
             continue
         if depth:
             if char == ")":
+                if depth == 1:  # the outermost substitution closes: what it printed is cut from what follows
+                    read_command()  # `$(echo)` and `$(printf --force)` end before a word does
+                    if prints:
+                        end_word()  # it printed its words: they are read as the push's own argument
+                    else:
+                        word.append(SUB)
+                    prints = False
+                else:
+                    word.append(SUB)
                 depth -= 1
                 quote = quotes.pop()
-                word.append(SUB)
                 at_word_start = False
+            elif char in ";|&\n":
+                end_word()  # another command starts inside the substitution after this one's last word
+                prints, first = False, depth == 1
             elif char.isspace():
                 end_word()
             else:
@@ -197,7 +232,8 @@ def _read_push_arguments(text, start):
     end_word()
     if quote or depth:  # left open: the words above cannot be trusted, so the span is read again, coarsely
         found = re.findall(r"(?:(?<=\s)|(?<=[\"']))[-+:]\S*", text[start:i])
-    return i, found, past
+    resume = min(x for x in (i, None if past is None else past + 1, None if inner is None else inner + 2) if x is not None)
+    return i, found, resume
 
 
 def history_dropping_pushes(text):
@@ -211,13 +247,13 @@ def history_dropping_pushes(text):
     text = text.replace("\\\n", "")  # a continued line is one line, as the shell reads it
     position = 0
     while match := PUSH.search(text, position):
-        end, whats, past = _read_push_arguments(text, match.end())
+        end, whats, position = _read_push_arguments(text, match.end())
         command = text[match.start():end]
         if CONFIG.search(match[0]):  # git's own options, not what follows push
             found.append((command, "-c"))
         found.extend((command, what) for what in whats)
-        # A push quoted inside this one's argument is not a push of its own; a push in a later code span is.
-        position = past + 1 if past is not None else end
+        # A push quoted inside this one's argument is not a push of its own; a push in a later code span, or
+        # inside a substitution of this one, is: the search resumes where either can start.
     return found
 
 
@@ -834,11 +870,18 @@ class RecipeTests(unittest.TestCase):
             "then `git push $(remote || echo origin) --force <branch>` and stop")], ["--force"])
         self.assertEqual([what for _, what in history_dropping_pushes(
             'then `git push "$(remote || echo origin)" --force` and stop')], ["--force"])
-        # A substitution's own command is not the push's: its flags are a helper's, as `tr -d`, and what the
-        # substitution prints cannot be known. So inside one only a refspec is refused, never an option.
-        self.assertEqual(history_dropping_pushes('then `git push <remote> "$(echo --force)" <branch>` and stop'), [])
+        # A substitution's own command is not the push's: its flags are a helper's, as `tr -d`. What a
+        # substitution prints is read only when its command prints its words, as `echo` and `printf` do.
+        for body in ('"$(echo --force)"', '$(printf %s --force)', '$(remote || echo --force)', '$(x; echo --force)'):
+            self.assertEqual([what for _, what in history_dropping_pushes(f"then `git push <remote> {body} <b>` and stop")],
+                             ["--force"], body)
+        self.assertEqual(history_dropping_pushes("then `git push <remote> $(cat $(echo --force)) <branch>` and stop"), [])
         self.assertEqual([what for _, what in history_dropping_pushes(
             "then `git push $(printf '%s' origin | tr -d '\n') --dry-run` and stop")], ["--dry-run"])
+        # A push inside a substitution is a push of its own; one inside a quoted string is not.
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            "then `git push origin $(printf %s main; git push --force backup main)` and stop")], ["--force"])
+        self.assertEqual(history_dropping_pushes('then `git push origin "$(x; git push --force)"` and stop'), [])
         self.assertEqual([what for _, what in history_dropping_pushes(
             "then `git push <remote> $(git rev-parse HEAD):refs/heads/main` and stop")], [":refs/heads/main"])
         # `$'...'` and `$"..."` quote as `'...'` and `"..."` do, so what they hold is the word.
@@ -888,6 +931,10 @@ class RecipeTests(unittest.TestCase):
         # What follows a variable is a piece only for a refspec: a suffix is not an option of its own.
         self.assertEqual(history_dropping_pushes(
             'then `git push <remote> "HEAD:refs/heads/$branch-backup"` and stop'), [])
+        # What follows a variable is a refspec only when nothing that stays precedes it: a tag's own `+` is not.
+        self.assertEqual(history_dropping_pushes("then `git push origin HEAD:refs/tags/v$version+build` and stop"), [])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git push origin $version+build` and stop")],
+                         ["+build"])
         # … but a short or long option glued after a variable is still one, if the variable prints nothing.
         for body in ("$x-d", "$x-fd", "$x--force", '"$x-d"', "$@-f", '"${x}--force"'):
             self.assertTrue(history_dropping_pushes(f"then `git push <remote> {body} <branch>` and stop"), body)
