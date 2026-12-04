@@ -210,8 +210,13 @@ for t in tiers:
     verification=a["verification"]
     verified=(f"{verification['verification_before']['total']} → {verification['verification_after']['total']} on {verification['states'].get('filtered',0)} PRs"
               if verification["verification_before"]["total"] is not None else "—")
-    if verification["states"].get("filtered",0)!=len(paired):
-        verified+=f" ({len(paired)-verification['states'].get('filtered',0)} PRs with no verification pass)"
+    passed,without=verification["states"].get("filtered",0),verification["states"].get("",0)
+    if without==len(paired)-passed and without:
+        verified+=f" ({without} PRs without the field)"  # A blank state is not read as a pass that did not run.
+    elif without:
+        verified+=f" ({len(paired)-passed-without} PRs with no verification pass, {without} without the field)"
+    elif passed!=len(paired):
+        verified+=f" ({len(paired)-passed} PRs with no verification pass)"
     unverified=counted(a["unverified"])
     if a["unverified"]["total"] and not verification["states"].get("filtered"):
         unverified+=f" (self-labelled; {a['unlabelled']['total']} unlabelled)"

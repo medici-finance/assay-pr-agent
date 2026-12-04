@@ -441,9 +441,10 @@ time.sleep(60)
             self.assertIn("| quoted code does not match the cited lines | — | 1 |", report)
             self.assertIn("On max, 3 kept by verification less 1 omitted by the cap is the 2 findings scored, and every PR "
                           "carries that count, so the 218 receipts without the field omitted none.", report)
-            # Regular ran no verification pass: its one unverified finding is the review model's own label,
-            # and its one finding without a status is counted apart.
-            self.assertIn("| regular | 2 | 0 | 0 | — | 0.0% | — | — | 0 | — (219 PRs with no verification pass) | 1 (self-labelled; 1 unlabelled) | — |", report)
+            # Regular's receipts carry no verification state: the row says so and does not read the blank
+            # as a pass that did not run, where max's rows name a state. Its one unverified finding is the
+            # review model's own label, and its one finding without a status is counted apart.
+            self.assertIn("| regular | 2 | 0 | 0 | — | 0.0% | — | — | 0 | — (219 PRs without the field) | 1 (self-labelled; 1 unlabelled) | — |", report)
             # One PR whose cap count does not close against what verification kept and what was scored
             # withdraws the claim for the whole tier.
             receipt = run / "max/receipts/owner_repo1_2-00000000.json"
