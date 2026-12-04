@@ -462,7 +462,10 @@ class SettingsTests(unittest.TestCase):
     def test_the_team_list_is_read_once_per_saved_setup_within_a_minute(self):
         teams = [{"id": 2, "name": "Engineering", "isSelectable": True}]
         self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
-        with patch.object(providers, "team_command", return_value={"teams": teams}) as command:
+        # At this timestamp, subtracting the start from its deadline rounds down.
+        read_at = 32.12500000000001
+        with patch.object(settings.time, "monotonic", return_value=read_at), \
+                patch.object(providers, "team_command", return_value={"teams": teams}) as command:
             self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team"), ("2", "Engineering (2)")], None))
             command.side_effect = ValueError("Cursor CLI is missing")  # A second ask inside the minute reuses the first.
             self.assertEqual(settings.team_choices(self.state)[0][1], ("2", "Engineering (2)"))
@@ -472,7 +475,7 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing"))  # A failed listing stands too.
             self.assertEqual(len(command.call_args_list), 2)
         with patch.object(providers, "team_command", return_value={"teams": teams}) as command, \
-                patch.object(settings.time, "monotonic", return_value=settings._listed[next(iter(settings._listed))][0] + settings.TEAM_LIST_MEMO_SECONDS):
+                patch.object(settings.time, "monotonic", return_value=read_at + settings.TEAM_LIST_MEMO_SECONDS):
             self.assertEqual(settings.team_choices(self.state)[0][0], ("", "Automatic: personal scope, or the only team"))
             self.assertEqual(len(command.call_args_list), 1)
 
