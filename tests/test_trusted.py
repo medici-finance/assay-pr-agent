@@ -35,9 +35,11 @@ def trusted_script_digest(script, meta):
 # subcommand's argument, to another command too. A line continued with a backslash is part of the command: the
 # shell removes both characters before it reads the line, so the guard removes them first too, and a word that
 # resumes after one is still that word (so its `#` is still the word's).
+# A backslash before a character makes that character the word's (`\&`, `\|`, `\#`), so an escaped one is never an
+# operator or a comment.
 # (`\x22` and `\x27` are the two quote characters.)
 NOT_WORD = r"(?<![\s&;|])#"  # a "#" that continues a word: the shell starts a comment only where a word does
-PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&|;#]|" + NOT_WORD + r")*)")
+PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\\.|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&|;#]|" + NOT_WORD + r")*)")
 CONFIG = re.compile(r"(?<![\w-])-c")
 REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
 
@@ -659,6 +661,13 @@ class RecipeTests(unittest.TestCase):
 #1 --force` and stop")],
                          ["--force"])
         # What follows a pipe is another command's, as after any other operator.
+        # An escaped character is the word's, not an operator: a ref name holding `\\&` is still one word.
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            "then `git push <remote> refs/heads/release\\&1 --force` and stop")], ["--force"])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C d\\&1 push --prune <remote>`")],
+                         ["--prune"])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\& echo done` and stop"), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\; echo done` and stop"), [])
         self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> | tee -a push.log` and stop"), [])
         self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> 2>&1 | grep -c x` and stop"), [])
         # Far into a document, only what comes before the push is read as git's own options: an option
