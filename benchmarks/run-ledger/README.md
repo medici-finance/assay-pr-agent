@@ -4,8 +4,8 @@ These CSV snapshots support comparisons and charting without a provider login. E
 
 | File | Contents |
 |---|---|
-| [runs.csv](runs.csv) | Experiment arms, exact cohorts, scores, input and output usage, calls and paired deltas |
-| [experiment-timeline.csv](experiment-timeline.csv) | Time, reviewer family, experiment, budget, tokens and quality for plotting |
+| [runs.csv](runs.csv) | Experiment arms, exact cohorts, scores, input and output usage, calls and paired deltas. `strict_precision_pct` is TP over all findings, with every unmatched finding a false positive; it is filled only for the arms whose strict precision the ReviewBench results publish |
+| [experiment-timeline.csv](experiment-timeline.csv) | Time, reviewer family, experiment, budget, tokens and quality for plotting, with `strict_precision_pct` where the ReviewBench results publish it |
 
 Two larger files are published as assets of the [benchmark ledger release](https://github.com/medici-finance/assay-pr-agent/releases/tag/benchmark-ledgers-2026-12-01) rather than kept in the repository. They use the same run IDs. The rigs and `verify_results.py` do not read them.
 
