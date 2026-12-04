@@ -102,7 +102,7 @@ class IssueTriageTests(unittest.TestCase):
             return asyncio.run(discover())
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "PAGE_SIZE", 2), \
-             patch.object(issue_triage, "PAGES_PER_TURN", 1), patch.object(issue_triage, "github", side_effect=github), \
+             patch.object(issue_triage, "PAGE_READS_PER_TURN", 2), patch.object(issue_triage, "github", side_effect=github), \
              patch.object(issue_triage.triage, "report_issue", return_value=None), \
              patch.object(issue_triage, "now", return_value=ACTIVATION) as clock:
             state = Path(tmp)
@@ -115,7 +115,7 @@ class IssueTriageTests(unittest.TestCase):
                 self.assertEqual(saved, (ACTIVATION.isoformat(), ACTIVATION.isoformat(), 1))
                 self.assertEqual(db.execute("SELECT comment FROM issue_triage_requests ORDER BY comment").fetchall(),
                                  [(i,) for i in range(42, 47)])
-        self.assertEqual(requests, [1, 2, 3])
+        self.assertEqual(requests, [1, 2, 1, 3, 2])
         self.assertEqual(published, [42, 43, 44])
 
     def test_editing_a_seen_comment_does_not_skip_the_first_unread_command(self):
@@ -145,6 +145,47 @@ class IssueTriageTests(unittest.TestCase):
         self.assertEqual([candidate[1] for candidate in candidates], [42, 43, 44, 45])
         self.assertGreater(scan.since, SINCE + timedelta(seconds=2))
 
+    def test_deleting_a_consumed_comment_rewinds_before_an_unread_command_is_skipped(self):
+        requests = []
+        rows = [note(id=i, html_url=f"https://github.com/org/repo/issues/12#issuecomment-{i}")
+                for i in range(42, 46)]
+
+        def respond(request):
+            page = int(request.url.params["page"])
+            requests.append(page)
+            start = (page - 1) * 2
+            return httpx.Response(200, json=rows[start:start + 2])
+
+        def github(project, operation, *args, seconds):
+            async def discover():
+                async with httpx.AsyncClient(base_url=issue_triage.API, transport=httpx.MockTransport(respond)) as client:
+                    return await operation(client, project, *args)
+            return asyncio.run(discover())
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "PAGE_SIZE", 2), \
+             patch.object(issue_triage, "PAGE_READS_PER_TURN", 2), \
+             patch.object(issue_triage, "now", return_value=ACTIVATION), \
+             patch.object(issue_triage, "github", side_effect=github):
+            path = Path(tmp) / "queue.sqlite3"
+            issue_triage.reconcile(path, {PROJECT.key: "policy"})
+            issue_triage.process(path, PROJECT, lambda: True)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT page, anchor FROM issue_triage_cursor").fetchone(), (2, 43))
+                db.execute("UPDATE issue_triage_requests SET consumed=1 WHERE comment=42")
+            rows.pop(0)
+            issue_triage.process(path, PROJECT, lambda: True)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT since, page, anchor FROM issue_triage_cursor").fetchone(),
+                                 (ACTIVATION.isoformat(), 1, None))
+                self.assertEqual(db.execute("SELECT comment FROM issue_triage_requests ORDER BY comment").fetchall(),
+                                 [(42,), (43,)])
+            for _ in range(2):
+                issue_triage.process(path, PROJECT, lambda: True)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT comment, consumed FROM issue_triage_requests ORDER BY comment")
+                                 .fetchall(), [(42, 1), (43, 0), (44, 0), (45, 0)])
+        self.assertEqual(requests, [1, 2, 1, 1, 2, 1])
+
     def test_oversized_page_retries_at_same_offset_and_keeps_success_if_later_page_times_out(self):
         requests = []
 
@@ -155,7 +196,8 @@ class IssueTriageTests(unittest.TestCase):
                 return httpx.Response(200, content=b" " * 1001)
             if page == 4:
                 raise httpx.ReadTimeout("stalled")
-            return httpx.Response(200, json=[note(), {"body": "another comment"}])
+            rows = [{"id": 40}, {"id": 41}] if page == 2 else [note(), {"id": 43}]
+            return httpx.Response(200, json=rows)
 
         def github(project, operation, *args, seconds):
             async def discover():
@@ -164,20 +206,22 @@ class IssueTriageTests(unittest.TestCase):
 
             return asyncio.run(discover())
 
-        scan = issue_triage.Scan(ACTIVATION, SINCE, page=2, size=4)
+        scan = issue_triage.Scan(ACTIVATION, SINCE, page=2, size=4, anchor=41)
         with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "LIST_BYTES", 1000), \
+             patch.object(issue_triage, "PAGE_READS_PER_TURN", 6), \
              patch.object(issue_triage, "github", side_effect=github):
             path = Path(tmp) / "queue.sqlite3"
             issue_triage.reconcile(path, {PROJECT.key: "policy"})
             with sqlite3.connect(path) as db, self.assertLogs("cursor_pr.issue_triage"):
                 checkpoint = issue_triage.scan_comments(db, PROJECT, scan, ACTIVATION)
-                self.assertEqual(db.execute("SELECT page, page_size FROM issue_triage_cursor").fetchone(), (4, 2))
+                self.assertEqual(db.execute("SELECT page, page_size, anchor FROM issue_triage_cursor").fetchone(),
+                                 (4, 2, 43))
                 self.assertEqual(db.execute("SELECT comment FROM issue_triage_requests").fetchall(), [(42,)])
-        self.assertEqual(requests, [(4, 2), (2, 3), (2, 4)])
+        self.assertEqual(requests, [(4, 2), (2, 3), (2, 2), (2, 4)])
         self.assertEqual((checkpoint.page, checkpoint.size), (4, 2))
 
     def test_oversized_singleton_pauses_without_skipping_the_page(self):
-        initial = issue_triage.Scan(ACTIVATION, SINCE, page=8, size=1)
+        initial = issue_triage.Scan(ACTIVATION, SINCE, page=8, size=1, anchor=42)
         with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "now", return_value=SINCE), \
              patch.object(issue_triage, "github", side_effect=issue_triage.requester_access.ResponseTooLarge) as read:
             path = Path(tmp) / "queue.sqlite3"
@@ -287,8 +331,10 @@ class IssueTriageTests(unittest.TestCase):
                                  (SINCE.isoformat(), SINCE.isoformat(), 1))
                 self.assertEqual(db.execute("SELECT consumed FROM issue_triage_requests").fetchone(), (1,))
 
-    def test_upgrading_an_interrupted_scan_restarts_its_order_at_page_one(self):
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_upgrading_an_interrupted_scan_rewinds_and_keeps_the_cooldown(self):
+        cooldown = (SINCE + timedelta(minutes=1)).isoformat()
+        with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "now", return_value=SINCE), \
+             patch.object(issue_triage, "github") as read:
             path = Path(tmp) / "queue.sqlite3"
             with sqlite3.connect(path) as db:
                 db.execute("""CREATE TABLE issue_triage_cursor (
@@ -297,16 +343,18 @@ class IssueTriageTests(unittest.TestCase):
                 )""")
                 db.execute("INSERT INTO issue_triage_cursor VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                            (PROJECT.key, SINCE.isoformat(), "policy", ACTIVATION.isoformat(),
-                            SINCE.isoformat(), 4, 16, SINCE.isoformat()))
+                            SINCE.isoformat(), 4, 16, cooldown))
                 db.execute(issue_triage.SCHEMA[1])
                 db.execute("""INSERT INTO issue_triage_requests (project, number, comment, author, created)
                     VALUES (?, ?, ?, ?, ?)""", (PROJECT.key, 12, 42, 7, STAMP))
             issue_triage.reconcile(path, {PROJECT.key: "policy"})
             with sqlite3.connect(path) as db:
                 self.assertEqual(db.execute("""SELECT since, activated, scan_start, page, page_size, retry_after,
-                    sort_order FROM issue_triage_cursor""").fetchone(),
-                                 (SINCE.isoformat(), ACTIVATION.isoformat(), None, 1, 16, None, "created"))
+                    sort_order, anchor FROM issue_triage_cursor""").fetchone(),
+                                 (SINCE.isoformat(), ACTIVATION.isoformat(), None, 1, 16, cooldown, "created", None))
                 self.assertEqual(db.execute("SELECT consumed FROM issue_triage_requests").fetchone(), (0,))
+            issue_triage.process(path, PROJECT, lambda: True)
+            read.assert_not_called()
 
     def test_history_pruning_respects_the_scan_boundary_and_keeps_pending_rows(self):
         next_stamp = issue_triage.forge_time(SINCE + timedelta(seconds=1))

@@ -19,7 +19,7 @@ API = "https://api.github.com"
 # Powers of two let an oversized page be retried at the same offset with a smaller page.
 PAGE_SIZE = 64
 COMMENT_ORDER = "created"
-PAGES_PER_TURN = 3
+PAGE_READS_PER_TURN = 3
 DISCOVERY_SECONDS = 15
 REPORT_SECONDS = 20
 CHECKPOINT_OVERLAP = timedelta(seconds=15)
@@ -32,7 +32,7 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS issue_triage_cursor (
         project TEXT PRIMARY KEY, since TEXT NOT NULL, policy TEXT NOT NULL, activated TEXT,
         scan_start TEXT, page INTEGER NOT NULL DEFAULT 1, page_size INTEGER NOT NULL DEFAULT 64,
-        retry_after TEXT, sort_order TEXT NOT NULL DEFAULT 'created'
+        retry_after TEXT, sort_order TEXT NOT NULL DEFAULT 'created', anchor INTEGER
     )""",
     """CREATE TABLE IF NOT EXISTS issue_triage_requests (
         project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
@@ -55,9 +55,11 @@ class Scan:
     page: int = 1
     size: int = PAGE_SIZE
     retry_after: datetime | None = None
+    anchor: int | None = None
 
     def smaller_page(self):
         size = self.size // 2
+        # The absolute offset stays the same, so the preceding row is still the anchor.
         offset = (self.page - 1) * self.size
         return replace(self, page=offset // size + 1, size=size)
 
@@ -120,21 +122,38 @@ def github(project, operation, *args, seconds):
     return asyncio.run(call())
 
 
-async def discover(client, project, scan, activated):
-    """Read one page of the current ascending scan and return its durable continuation."""
+async def comment_page(client, project, scan, page):
     # GitHub's since filter uses updated_at even in creation order: editing a matching row
     # keeps it in the query without moving its position ahead of or behind the persisted offset.
     rows = await requester_access.get(client, f"{repo_path(project)}/issues/comments", limit=LIST_BYTES,
-                                      response_type=list, params={"per_page": scan.size, "page": scan.page,
+                                      response_type=list, params={"per_page": scan.size, "page": page,
                                       "sort": COMMENT_ORDER, "direction": "asc", "since": forge_time(scan.since)})
     if len(rows) > scan.size:
         raise ValueError("Invalid GitHub comment page")
+    return rows
+
+
+async def discover(client, project, scan, activated):
+    """Read and validate a page before recording its requests or moving the checkpoint."""
+    rows = await comment_page(client, project, scan, scan.page)
+    full = len(rows) == scan.size
+    anchor = requester_access.object_id(rows[-1]) if full else None
     after = max(activated, scan.since)
     candidates = [candidate for note in rows if (candidate := request(project, note, after)) is not None]
-    if len(rows) == scan.size:
+    if scan.page > 1:
+        # Check after reading the candidate page. If a deletion moved rows across the saved
+        # offset, keep the time boundary and revisit the scan from page one.
+        del rows  # Only the bounded request tuples need to coexist with the second page.
+        previous = await comment_page(client, project, scan, scan.page - 1)
+        if (scan.anchor is None or len(previous) != scan.size
+                or requester_access.object_id(previous[-1]) != scan.anchor):
+            return [], Scan(scan.since, None, size=scan.size)
+    if full:
         # Continue the same query even if every record has one timestamp. Finish before moving
         # the time boundary, and overlap the start of the scan so later updates are encountered again.
-        return candidates, replace(scan, page=scan.page + 1, retry_after=None)
+        if anchor is None or anchor >= 2**63:
+            raise ValueError("Invalid GitHub comment page boundary")
+        return candidates, replace(scan, page=scan.page + 1, retry_after=None, anchor=anchor)
     return candidates, Scan(max(scan.since, scan.started - CHECKPOINT_OVERLAP), None, size=scan.size)
 
 
@@ -142,10 +161,10 @@ def save_scan(db, key, scan, candidates=()):
     with db:
         db.executemany("""INSERT OR IGNORE INTO issue_triage_requests (project, number, comment, author, created)
             VALUES (?, ?, ?, ?, ?)""", ((key, *job) for job in candidates))
-        db.execute("""UPDATE issue_triage_cursor SET since=?, scan_start=?, page=?, page_size=?, retry_after=?
+        db.execute("""UPDATE issue_triage_cursor SET since=?, scan_start=?, page=?, page_size=?, retry_after=?, anchor=?
             WHERE project=?""", (scan.since.isoformat(), scan.started.isoformat() if scan.started is not None else None,
                                   scan.page, scan.size,
-                                  scan.retry_after.isoformat() if scan.retry_after is not None else None, key))
+                                  scan.retry_after.isoformat() if scan.retry_after is not None else None, scan.anchor, key))
 
 
 def scan_comments(db, project, scan, activated):
@@ -154,10 +173,13 @@ def scan_comments(db, project, scan, activated):
     if scan.started is None:
         scan = replace(scan, started=now())
     deadline = time.monotonic() + DISCOVERY_SECONDS
-    for _ in range(PAGES_PER_TURN):
+    reads = PAGE_READS_PER_TURN
+    while reads:
         remaining = deadline - time.monotonic()
-        if remaining < 1:
+        cost = 2 if scan.page > 1 else 1
+        if remaining < 1 or reads < cost:
             break
+        reads -= cost
         try:
             candidates, scan = github(project, discover, scan, activated, seconds=remaining)
         except requester_access.ResponseTooLarge:
@@ -243,10 +265,12 @@ def reconcile(path, projects):
             db.execute("UPDATE issue_triage_requests SET consumed=1 WHERE consumed=0")
         if "sort_order" not in columns:
             db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN sort_order TEXT NOT NULL DEFAULT 'updated'")
-        # A saved offset under the old ordering cannot be used under the new one. Keep its time
-        # boundary and recorded requests so the interrupted scan can safely restart at page one.
-        db.execute("""UPDATE issue_triage_cursor SET sort_order=?, scan_start=NULL, page=1, retry_after=NULL
-            WHERE sort_order<>?""", (COMMENT_ORDER, COMMENT_ORDER))
+        if "anchor" not in columns:
+            db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN anchor INTEGER")
+        # A saved offset needs an anchor and the same ordering. Keep the time boundary,
+        # recorded requests and any retry cooldown when rewinding an interrupted scan.
+        db.execute("""UPDATE issue_triage_cursor SET sort_order=?, scan_start=NULL, page=1, anchor=NULL
+            WHERE sort_order<>? OR (page>1 AND anchor IS NULL)""", (COMMENT_ORDER, COMMENT_ORDER))
         policies = dict(db.execute("SELECT project, policy FROM issue_triage_cursor"))
         for key, previous in policies.items():
             if projects.get(key) != previous:
@@ -261,11 +285,11 @@ def reconcile(path, projects):
 def process(path, project, setup_changed):
     try:
         with closing(sqlite3.connect(path)) as db:
-            since, activated, started, page, size, retry_after = db.execute("""SELECT since, activated, scan_start,
-                page, page_size, retry_after FROM issue_triage_cursor WHERE project=?""", (project.key,)).fetchone()
+            since, activated, started, page, size, retry_after, anchor = db.execute("""SELECT since, activated,
+                scan_start, page, page_size, retry_after, anchor FROM issue_triage_cursor WHERE project=?""", (project.key,)).fetchone()
             activation = datetime.fromisoformat(activated)
             scan = Scan(datetime.fromisoformat(since), datetime.fromisoformat(started) if started else None,
-                        page, size, datetime.fromisoformat(retry_after) if retry_after else None)
+                        page, size, datetime.fromisoformat(retry_after) if retry_after else None, anchor)
             scan = scan_comments(db, project, scan, activation)
             with db:
                 # A completed scan never admits a comment at or before its next boundary, even if a
