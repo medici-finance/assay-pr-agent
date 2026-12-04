@@ -246,7 +246,7 @@ def advisory_row(advisory):
     coupled = kind == "coupling-partner" and bool(quoted_detail)
     evidence_reserve = len(quoted_detail)
     if not coupled and len(quoted_path) <= room:
-        # Keep a short detail intact, or reserve enough space for the start of a longer one.
+        # Keep a short detail intact, or reserve enough space for an excerpt.
         evidence_reserve = min(COMPACT_EXCERPT_CHARS, evidence_reserve)
     path_room = max(COMPACT_EXCERPT_CHARS, room - evidence_reserve)
     if len(quoted_path) > path_room:
@@ -255,12 +255,13 @@ def advisory_row(advisory):
 
     evidence_room = room - len(quoted_path)
     if len(quoted_detail) > evidence_room:
-        if coupled:
-            # A terminal run larger than the tail budget would crowd out the partner names.
+        keep_ends = kind in ("coupling-partner", "reference-rot")
+        if keep_ends:
+            # A terminal run larger than the tail budget would crowd out the reported names.
             without_ticks = detail.rstrip("`")
             if len(detail) - len(without_ticks) > evidence_room // 2:
                 detail = without_ticks + "…"
-        quoted_detail = fenced_excerpt(detail, evidence_room, keep_ends=coupled)
+        quoted_detail = fenced_excerpt(detail, evidence_room, keep_ends=keep_ends)
     return lead + quoted_path + (separator + quoted_detail if quoted_detail else "")
 
 

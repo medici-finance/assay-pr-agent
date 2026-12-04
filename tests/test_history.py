@@ -245,6 +245,24 @@ class HistoryTests(unittest.TestCase):
         self.assertLessEqual(len(row), 500)
         self.assertEqual(result["advisories"][0]["detail"], detail)
 
+    def test_reference_rot_summary_keeps_late_targets_in_long_evidence(self):
+        first = "docs/[stale-guide](missing.md)"
+        last = "docs/removed-`last-reference.md"
+        detail = f"names {first}, " + "docs/another-removed-reference.md, " * 20 + last
+        advisory = {"kind": "reference-rot", "path": "guide.md", "detail": detail}
+        result = {"state": "complete", "unscreened": [], "advisories": [advisory]}
+
+        row = history.summary(result)[2]
+        tokens = [child for token in MarkdownIt("commonmark").parse(row) for child in (token.children or ())]
+        spans = [child.content for child in tokens if child.type == "code_inline"]
+        self.assertEqual(len(spans), 2)
+        self.assertIn(first, spans[1])
+        self.assertTrue(spans[1].endswith(last), spans[1])
+        self.assertIn("…", spans[1])
+        self.assertFalse(any(child.type == "link_open" for child in tokens))
+        self.assertLessEqual(len(row), 500)
+        self.assertEqual(result["advisories"][0]["detail"], detail)
+
     def test_coupling_summary_keeps_partner_evidence_when_the_source_path_is_long(self):
         path = "a-deep-directory/" * 40 + "distinct_source.py"
         for count, last_partner in ((8, "tests/test_last_partner.py"), (9, "tests/test_last`_partner.py")):
