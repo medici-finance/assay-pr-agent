@@ -39,23 +39,34 @@ HTML_CODE = re.compile(r"<code(?:\s[^>]*)?>(.*?)</code\s*>", re.IGNORECASE | re.
 # Recognize literal subcommands. With options before the subcommand, flag ambiguous examples conservatively.
 PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n]*?[ \t]+)?['"]?push\b)""")
 
-# Outside code, require a history-changing option or refspec on the same line.
+# Outside code, require a literal history-changing option, config, or refspec on the same line.
 # A URL or conventional remote may stand alone. A custom name requires a separate ref
 # so a phrase such as "git push with --force" is not classified as a recipe.
 PROSE_GIT_VALUE = r"""(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\s'"`;&|]+)"""
 PROSE_GIT_GLOBAL = rf"(?:-[Cc][ \t]*|--(?:git-dir|work-tree)(?:=|[ \t]+)){PROSE_GIT_VALUE}"
 PROSE_REMOTE = r"""(?:origin|upstream|<remote>|(?:https?://|ssh://|[\w.-]+@[\w.-]+:)[^\s<>'"]+)"""
+PROSE_REMOTE_NAME = r"[\w][\w.-]*"
 PROSE_REF = r"(?:[\w./@][\w./@:-]*|<(?:branch|ref)>)"
+# These literal switches take no value, so the next word is still a push argument.
+PROSE_LEADING_PUSH_OPTIONS = (
+    r"(?:[ \t]+(?:--(?:all|atomic|follow-tags|porcelain|quiet|set-upstream|tags|verbose)|-[quv]+))*"
+)
 PROSE_PUSH_FLAGS = ("force", "force-with-lease", "force-if-includes", "delete", "mirror", "prune")
 # Treat abbreviated spellings conservatively, with a boundary at the end of each flag.
 PROSE_PUSH_FLAG_PREFIXES = "|".join(sorted({
     flag[:length] for flag in PROSE_PUSH_FLAGS for length in range(2, len(flag) + 1)
 }))
 PROSE_PUSH = re.compile(
-    rf"(?<![\w.-])(git(?:-push|(?:[ \t]+{PROSE_GIT_GLOBAL})*[ \t]+push))"
-    rf"(?:[ \t]+{PROSE_REMOTE}(?:[ \t]+{PROSE_REF})?|[ \t]+[\w][\w.-]*[ \t]+{PROSE_REF})?"
+    r"(?<![\w.-])git(?:"
+    # One literal mirror setting for the same named remote that the push selects.
+    rf"""[ \t]+-c[ \t]*(?P<quote>['"]?)(?i:remote)\.(?P<remote>{PROSE_REMOTE_NAME})"""
+    r"\.(?i:mirror=(?:true|yes|on|1))(?P=quote)[ \t]+push"
+    rf"{PROSE_LEADING_PUSH_OPTIONS}[ \t]+(?P=remote)(?=$|\s|[.,:;!?)](?:\s|$))"
+    rf"|(?:-push|(?:[ \t]+{PROSE_GIT_GLOBAL})*[ \t]+push){PROSE_LEADING_PUSH_OPTIONS}"
+    rf"(?:[ \t]+{PROSE_REMOTE}(?:[ \t]+{PROSE_REF})?|[ \t]+{PROSE_REMOTE_NAME}[ \t]+{PROSE_REF})?"
     rf"""[ \t]+['"]?(?:--(?:{PROSE_PUSH_FLAG_PREFIXES})(?![\w-])"""
     r"|-[A-Za-z]*[fd][A-Za-z]*(?![\w-])|[+:][\w./<])"
+    r")"
 )
 
 
@@ -76,7 +87,7 @@ def documented_push_recipes(section):
                 else:
                     unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
             prose = INLINE_CODE.sub(" ", HTML_CODE.sub(" ", token.content))
-            unexpected.extend(PROSE_PUSH.findall(prose))
+            unexpected.extend(match.group() for match in PROSE_PUSH.finditer(prose))
     return count, unexpected
 
 
@@ -706,7 +717,10 @@ class RecipeTests(unittest.TestCase):
                      "Run git -C 'work tree' -c core.pager=cat push origin --force.",
                      "Run git --git-dir=.git --work-tree . push upstream topic --dele.",
                      "Run git push --force-with-l upstream topic.",
-                     "Run git push --mirr origin."):
+                     "Run git push --mirr origin.",
+                     "Run git push --all --force origin.",
+                     "Run git -c remote.origin.mirror=true push origin.",
+                     "Run git -c 'remote.staging.mirror=ON' push --verbose staging."):
             with self.subTest(text=text):
                 count, unexpected = documented_push_recipes(f"{allowed}\n\n{text}")
                 self.assertEqual(count, 1)
@@ -717,6 +731,10 @@ class RecipeTests(unittest.TestCase):
                      "Never use git -C repo push with --dele.",
                      "Run git -C repo log --grep push --mirr.",
                      "Run git push --forceful logging checks.",
+                     "Run git push --all origin.",
+                     "Run git -c remote.origin.mirror=true push upstream.",
+                     "Run git -c remote.origin.mirror=false push origin.",
+                     "Run git -c remote.origin.mirror=true -c remote.origin.mirror=false push origin.",
                      "The term \\`git push\\` describes publishing a branch."):
             with self.subTest(text=text):
                 self.assertEqual(documented_push_recipes(f"{allowed}\n\n{text}"), (1, []))
