@@ -39,6 +39,15 @@ HTML_CODE = re.compile(r"<code(?:\s[^>]*)?>(.*?)</code\s*>", re.IGNORECASE | re.
 # Recognize literal subcommands. With options before the subcommand, flag ambiguous examples conservatively.
 PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n]*?[ \t]+)?['"]?push\b)""")
 
+# Outside code, require a history-changing option or refspec on the same line.
+# A conventional remote may precede an option, but prose such as "push with --force" is not a recipe.
+PROSE_PUSH = re.compile(
+    r"(?<![\w.-])(git(?:-push|[ \t]+push))"
+    r"(?:[ \t]+(?:origin|upstream|<remote>)(?:[ \t]+[\w./@][\w./@:-]*)?)?"
+    r"""[ \t]+['"]?(?:--(?:force(?:-with-lease|-if-includes)?|delete|mirror|prune)(?![\w-])"""
+    r"|-[A-Za-z]*[fd][A-Za-z]*(?![\w-])|[+:][\w./<])"
+)
+
 
 def documented_push_recipes(section):
     """Count the exact inline recipe and flag other code examples that name a Git push."""
@@ -56,6 +65,8 @@ def documented_push_recipes(section):
                     count += 1
                 else:
                     unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
+            prose = INLINE_CODE.sub(" ", HTML_CODE.sub(" ", token.content))
+            unexpected.extend(PROSE_PUSH.findall(prose))
     return count, unexpected
 
 
@@ -672,6 +683,22 @@ class RecipeTests(unittest.TestCase):
                                 (f"~~~sh\n{quoted} origin topic\n~~~", quoted)):
             with self.subTest(block=block):
                 self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, [expected]))
+
+    def test_literal_history_changing_push_in_prose_needs_review(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        for text in ("Run git push --force upstream topic.",
+                     "Run git-push upstream topic --delete.",
+                     "Run git push upstream +HEAD:topic."):
+            with self.subTest(text=text):
+                count, unexpected = documented_push_recipes(f"{allowed}\n\n{text}")
+                self.assertEqual(count, 1)
+                self.assertEqual(len(unexpected), 1)
+        for text in ("A git push updates the remote branch.",
+                     "Run git push upstream topic.",
+                     "Never use git push with --force.",
+                     "The term \\`git push\\` describes publishing a branch."):
+            with self.subTest(text=text):
+                self.assertEqual(documented_push_recipes(f"{allowed}\n\n{text}"), (1, []))
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
