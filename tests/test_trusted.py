@@ -31,7 +31,8 @@ def trusted_script_digest(script, meta):
 CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git push "
                        "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
 FENCED_CODE = re.compile(
-    r"^ {0,3}(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
+    r"^ {0,3}(?P<fence>(?P<marker>(?P<backtick>`)|~)(?P=marker){2,})"
+    r"(?(backtick)[^`\n]*|[^\n]*)\n"
     r"(?P<block>.*?)(?:^ {0,3}(?P=fence)(?P=marker)*[ \t]*$|\Z)",
     re.MULTILINE | re.DOTALL,
 )
@@ -39,7 +40,7 @@ QUOTE_PREFIX = r" {0,3}>[ \t]?"
 BLOCKQUOTE = re.compile(rf"^(?:{QUOTE_PREFIX}[^\n]*(?:\n|\Z))+", re.MULTILINE)
 CODE_INDENT = r"(?: {4}| {0,3}\t)"
 INDENTED_CODE = re.compile(rf"(?:\A|\n[ \t]*\n)(?P<block>{CODE_INDENT}[^\n]*(?:\n{CODE_INDENT}[^\n]*)*)")
-INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
+INLINE_CODE = re.compile(r"(?<![\\`])(?:\\\\)*(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
 # This is a documentation convention. Flag literal mentions in code even when shell syntax could make them inert.
 PUSH_EXAMPLE = re.compile(r"\bgit(?:-push\b|[ \t]+[^\n`]*?\bpush\b)")
 
@@ -660,6 +661,8 @@ class RecipeTests(unittest.TestCase):
                 self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, ["git push"]))
         self.assertEqual(documented_push_recipes(f"> ```sh\n> {example}\n\n{allowed}"), (1, ["git push"]))
         self.assertEqual(documented_push_recipes(f"    ```sh\n    git status\n\n{allowed}"), (1, []))
+        self.assertEqual(documented_push_recipes(f"```git status```\n\n{allowed}"), (1, []))
+        self.assertEqual(documented_push_recipes(f"{allowed}. A literal \\`git push\\` mention."), (1, []))
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
