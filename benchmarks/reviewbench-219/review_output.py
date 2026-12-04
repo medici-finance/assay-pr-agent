@@ -19,18 +19,20 @@ def json_bytes(data):
 
 def write_atomic(path, raw, *, immutable=False):
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary = path.parent / (".review-" + uuid.uuid4().hex)
+    # Writers to the same immutable attempt must claim the same staging name.
+    name = "." + path.name + ".pending" if immutable else ".review-" + uuid.uuid4().hex
+    temporary = path.with_name(name)
     # Exclusive creation has regular file permissions, filtered by the directory and operator umask.
     stream = temporary.open("xb")
     try:
         with stream:
+            if immutable and os.path.lexists(path):
+                raise FileExistsError(path)
             stream.write(raw)
-        if immutable:
-            os.link(temporary, path)
-        else:
-            os.replace(temporary, path)
-    finally:
+        os.replace(temporary, path)
+    except BaseException:
         temporary.unlink(missing_ok=True)
+        raise
 
 
 def agent_name(tier, model):

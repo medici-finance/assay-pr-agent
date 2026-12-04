@@ -139,20 +139,25 @@ except FileNotFoundError:
 pin = json.loads(raw_pin) if raw_pin is not None else {"commit": legacy, "tag": None}
 
 for tier in tiers:
-    if raw_pin is not None:
-        if set(scores[tier]) - candidates[tier]:
-            raise ValueError("score has no published candidate")
-        for key in sorted(candidates[tier]):
-            raw_candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
+    if raw_pin is not None and set(scores[tier]) - candidates[tier]:
+        raise ValueError("score has no published candidate")
+    for key in sorted(candidates[tier]):
+        score = scores[tier].get(key)
+        has_hash = score is not None and "candidate_sha256" in score
+        if raw_pin is None and not has_hash:
+            continue
+        raw_candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
+        if raw_pin is not None:
             snapshot = (receipts[tier][key], receipt_hashes[tier][key]) if key in receipt_hashes[tier] else None
             receipts[tier][key], _, _ = verify_candidate(root / tier, key, raw_candidate, pin, snapshot)
-            if key in scores[tier]:
-                scored_hash = scores[tier][key].get("candidate_sha256")
-                if not isinstance(scored_hash, str) or not re.fullmatch("[a-f0-9]{64}", scored_hash):
-                    raise ValueError("invalid score candidate hash")
-                if scored_hash != digest(raw_candidate):
-                    # A replacement candidate needs a fresh judgment even if the earlier score still exists.
-                    del scores[tier][key]
+        if score is not None:
+            scored_hash = score.get("candidate_sha256")
+            if not isinstance(scored_hash, str) or not re.fullmatch("[a-f0-9]{64}", scored_hash):
+                raise ValueError("invalid score candidate hash")
+            if scored_hash != digest(raw_candidate):
+                # A replacement candidate needs a fresh judgment even if the earlier score still exists.
+                del scores[tier][key]
+    if raw_pin is not None:
         for key in sorted(expected - candidates[tier]):
             failed = last_failed_attempt(tier, key)
             if failed is not None:

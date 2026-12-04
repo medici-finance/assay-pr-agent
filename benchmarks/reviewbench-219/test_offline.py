@@ -1,4 +1,5 @@
 import csv
+import errno
 import hashlib
 import json
 import os
@@ -379,6 +380,20 @@ write_atomic(root / "attempt.json", b"{}", immutable=True)
                      for name in ("plain.json", "candidate.json", "attempt.json")}
             self.assertEqual(modes, {0o640})
 
+    def test_immutable_attempt_publication_works_without_hardlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            report = {"state": "reviewed", "findings": []}
+            with patch.object(review_output.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "hardlinks unavailable")):
+                self.assertEqual(record_review(directory, "case", report, {}, "agent"), 0)
+            candidate = json.loads((directory / "findings/case.json").read_bytes())
+            receipt = directory / "attempts/case" / (candidate["receipt_attempt"] + ".json")
+            published = receipt.read_bytes()
+            self.assertEqual(hashlib.sha256(published).hexdigest(), candidate["receipt_sha256"])
+            with self.assertRaises(FileExistsError):
+                review_output.write_atomic(receipt, b"replacement", immutable=True)
+            self.assertEqual(receipt.read_bytes(), published)
+
     def test_failed_or_interrupted_rerun_keeps_the_published_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)
@@ -629,6 +644,24 @@ write_atomic(root / "attempt.json", b"{}", immutable=True)
             path.write_text(tampered)
             with self.assertRaises(ValueError):
                 check(summary, reasons_)
+
+            # The historical run has no pin, but a recorded candidate hash still binds the score.
+            candidate_path = run / "regular/findings/owner_repo0_1-00000000.json"
+            score_path = run / "regular/grounded/owner_repo0_1-00000000.json"
+            candidate_raw = candidate_path.read_bytes()
+            score = json.loads(score_path.read_bytes())
+            score["candidate_sha256"] = hashlib.sha256(candidate_raw).hexdigest()
+            score_path.write_text(json.dumps(score))
+            with patch.object(sys, "argv", ["status.py", str(run)]):
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+                self.assertEqual(json.loads((run / "results.json").read_bytes())["paired_scored"], 219)
+                candidate = json.loads(candidate_raw)
+                candidate["findings"][0]["message"] = "Replacement fixture"
+                candidate_path.write_text(json.dumps(candidate))
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+            stale_summary = json.loads((run / "results.json").read_bytes())
+            self.assertEqual(stale_summary["paired_scored"], 218)
+            self.assertEqual(stale_summary["tiers"]["regular"]["awaiting_judgment"], 1)
 
     def test_mirror_timeout_falls_back_to_the_original_repository(self):
         import run
