@@ -348,6 +348,14 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         mismatch = ["quoted code does not match the cited lines"]
         self.assertEqual(dropped(context, "+value", line=2, end=2), mismatch)
         self.assertEqual([(f["line"], f["end_line"]) for f in checked(added, "+value", 2, 2)["findings"]], [(2, 2)])
+        # A copied line number keeps its marker: "2 +value" for a context line is the same quote as
+        # "+value", and for an added line it is the patch's evidence.
+        self.assertEqual(dropped(context, "2 +value", line=2, end=2), mismatch)
+        self.assertEqual(dropped(context, "2 +value\n3 +other", line=2, end=3), mismatch)
+        self.assertEqual([(f["line"], f["end_line"]) for f in checked(added, "2 +value\n3 +other", 2, 3)["findings"]],
+                         [(2, 3)])
+        self.assertEqual([(f["line"], f["end_line"]) for f in checked(context, "2  value\n3 +other", 2, 3)["findings"]],
+                         [(2, 3)])
         # One row's marker is shown and the other's is not: the quote is not the patch's evidence.
         self.assertEqual(dropped(marked("@@ -1,1 +1,2 @@\n a\n+b\n"), "+ a\n+ b", end=2), mismatch)
         # A plain mapping of lines says no line is added, and the base lines of a deleted file are

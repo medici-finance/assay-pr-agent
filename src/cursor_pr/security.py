@@ -339,6 +339,23 @@ def numbered_row(row, base):
     return copied[2] if copied else row
 
 
+def numbered_rows(rows, base):
+    """The quote's rows with a copied line number dropped and the marker the prompt shows after it
+    kept, as "+" on a head line's code ("4 +code" is "+code", "4  code" is "code"), so that a
+    copied "+" is still held to the lines that are added. A deleted file's base rows lose their
+    number, since a base line is never marked."""
+    kept = []
+    for row in rows:
+        bare = row.lstrip(" \t")
+        copied = engine.SHOWN.fullmatch(bare)
+        if copied and not base:
+            marker = "+" if bare[copied.start(2) - 1] == "+" else ""  # the character before the code
+            kept.append(marker + copied[2])
+        else:
+            kept.append(numbered_row(row, base))
+    return kept
+
+
 def quote_rows(code):
     """The quote's rows as written, without an elision or a hunk marker, and whether it had either."""
     rows, elided, marker = [], False, False
@@ -433,7 +450,7 @@ def quoted_lines(code, lines, start, end, budget=None, base=False):
     if elided or marker:
         return None, False
     added = getattr(lines, "added", frozenset())
-    readings = [*quote_readings(rows, added), *quote_readings([numbered_row(row, base) for row in rows], added)]
+    readings = [*quote_readings(rows, added), *quote_readings(numbered_rows(rows, base), added)]
     if end - start + 1 < min((len(reading) for reading in readings), default=0):
         return None, False
     window = {number: folded(value) for number, value in plain.items()}
@@ -480,7 +497,7 @@ def quote_mismatch(why, code, lines, start, end, base=False):
         return why
     rows, elided, marker = quote_rows(code)
     added = getattr(lines, "added", frozenset())
-    readings = [*quote_readings(rows, added), *quote_readings([numbered_row(row, base) for row in rows], added)]
+    readings = [*quote_readings(rows, added), *quote_readings(numbered_rows(rows, base), added)]
     why.update(quote_rows=len(readings[0]) if readings else 0, cited_lines=end - start + 1, elided=elided,
                hunk_marker=marker)
     budget, cited = engine.EvidenceBudget(), []
