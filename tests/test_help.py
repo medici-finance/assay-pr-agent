@@ -28,6 +28,18 @@ class HelpTextTests(unittest.TestCase):
         with patch.dict(discovery.COMMANDS, {"/review-huge": "huge"}), self.assertRaises(KeyError):
             discovery.help_text()
 
+    def test_regular_names_its_default_cap(self):
+        # #314: the help names regular's cap, which is twelve by default where mid and max keep six.
+        row = next(line for line in discovery.help_text().splitlines() if line.startswith("- `/review-regular`: "))
+        self.assertIn("asking for up to REVIEW_MAX_FINDINGS findings (12 by default)", row)
+        for tier in ("mid", "max"):
+            self.assertNotIn("12 by default", next(line for line in discovery.help_text().splitlines()
+                                                   if line.startswith(f"- `/review-{tier}`: ")))
+        helped = cli.parser().format_help()
+        self.assertIn("Findings cap of the requested tier, 1 to 12 (default 12 for regular, 6 for mid, 6 for max, "
+                      "or the saved REVIEW_MAX_FINDINGS, REVIEW_MAX_FINDINGS_MID, REVIEW_MAX_FINDINGS_MAX setting for that tier)",
+                      " ".join(helped.split()))
+
     def test_disabled_f1_is_not_advertised(self):
         with patch.dict(os.environ, {"REVIEW_F1_ENABLED": "0"}):
             self.assertNotIn("/review-f1", discovery.help_text())

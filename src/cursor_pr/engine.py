@@ -30,7 +30,9 @@ from .vendor.tokens import encoding
 VERSION = "3"
 RUBRIC = Path(__file__).with_name("vendor").joinpath("pr_review_prompt.system.txt").read_text(encoding="utf-8")
 RUBRIC_ID = hashlib.sha256(RUBRIC.encode("utf-8")).hexdigest()
-MAX_FINDINGS = DEFAULT_MAX_FINDINGS
+# The cap of a call that names none: the default tier's, so that a default regular review is still the
+# plain call. Every review pass passes its own tier's cap to the prompt and to the parser.
+MAX_FINDINGS = DEFAULT_MAX_FINDINGS["regular"]
 EVIDENCE_WORK_LIMIT = 250_000
 DROPPED_PATH_CHARS = 32_768
 REJECTION_DETAILS = 5

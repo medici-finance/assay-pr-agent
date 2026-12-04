@@ -969,6 +969,27 @@ class TierTests(unittest.TestCase):
         # A max review's first pass is the mid prompt, under the mid cap, and reuses the cached mid answer.
         self.assertEqual(report["passes"][0]["state"], "cached")
 
+    def test_regular_asks_for_twelve_by_default_and_mid_and_max_keep_six(self):
+        # #314: regular reads one prompt, so its cap is what bounds its recall. Mid and max keep six.
+        for tier, cap in (("regular", 12), ("mid", 6), ("max", 6)):
+            with self.subTest(tier=tier):
+                code, report = self.check("--tier", tier, "--estimate")
+                self.assertEqual((code, report["max_findings"]), (0, cap))
+        rows = [finding(42, f"Finding {index}") for index in range(1, 13)]
+        self.answers(review=answer(*rows))
+        code, report = self.check()
+        self.assertEqual((code, report["state"], report["max_findings"]), (0, "reviewed", 12))
+        self.assertIn("A concise list (0-12 issues)", self.prompts()[0][1])
+        self.assertEqual([f["title"] for f in report["findings"]], [row["issue_header"] for row in rows])
+        # Twelve is the cap, so every finding keeps its place and its line comment.
+        self.assertEqual([bool(row.get("beyond_cap")) for row in report["findings"]], [False] * 12)
+        self.assertEqual(len(cli.inline.comments(report)[0]), 12)
+        # The option overrides the tier's cap for one run: a new prompt, so not the cached answer.
+        code, report = self.check("--max-findings", "3")
+        self.assertEqual((code, report["state"], report["max_findings"], report["cache_hit"]), (0, "reviewed", 3, False))
+        self.assertIn("A concise list (0-3 issues)", self.prompts()[-1][1])
+        self.assertEqual([bool(row.get("beyond_cap")) for row in report["findings"]], [False] * 3 + [True] * 9)
+        self.assertEqual(len(cli.inline.comments(report)[0]), 3)
     def test_severity_ranks_model_output_before_the_pass_cap(self):
         rows = [finding(41, "Minor") | {"severity": "low"},
                 finding(42, "Serious") | {"severity": "high"},
@@ -1481,7 +1502,8 @@ class TierTests(unittest.TestCase):
     def test_tier_falls_back_to_the_one_below_and_says_so(self):
         change = cli.local_change(self.root, "main", self.head)
         files = sorted(change.files, key=lambda f: f.path)
-        patch_size = engine.tokens(engine.pack(files, [], max_findings=cli.DEFAULT_MAX_FINDINGS)[0])
+        # The first prompt of a mid review asks for the mid cap.
+        patch_size = engine.tokens(engine.pack(files, [], max_findings=cli.DEFAULT_MAX_FINDINGS["mid"])[0])
         # The first-pass allowance leaves room for the patch, with too little left for context.
         tight = (patch_size + 60) * 4 // 7
         code, report = self.check("--tier", "mid", "--max-input-tokens", str(tight))

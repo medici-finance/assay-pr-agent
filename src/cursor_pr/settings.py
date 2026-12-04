@@ -32,7 +32,7 @@ FIELDS = (
      "default": str(DEFAULT_VISUAL_MAX_INPUT_TOKENS)},
     # A max review asks each of its two passes for the mid cap and reports up to the max cap.
     *({"name": FINDINGS_SETTINGS[tier], "section": "Timing and limits", "label": label,
-       "help": f"{text} From 1 to {MAX_FINDINGS_LIMIT}.", "default": str(DEFAULT_MAX_FINDINGS)}
+       "help": f"{text} From 1 to {MAX_FINDINGS_LIMIT}.", "default": str(DEFAULT_MAX_FINDINGS[tier])}
       for tier, label, text in (
           ("regular", "Findings per review", "The most findings /review asks the model for and reports."),
           ("mid", "Findings per mid review", "The most findings /review-mid asks the model for and reports. "

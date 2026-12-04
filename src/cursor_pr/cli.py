@@ -2269,8 +2269,9 @@ def parser():
                         f"{DEFAULT_VISUAL_MAX_INPUT_TOKENS} or REVIEW_VISUAL_MAX_INPUT_TOKENS with --visual; "
                         f"{DEFAULT_SECURITY_MAX_INPUT_TOKENS} or REVIEW_SECURITY_MAX_INPUT_TOKENS with --security)")
     p.add_argument("--max-findings", type=findings_option,
-                   help=f"Findings cap of the requested tier, 1 to {MAX_FINDINGS_LIMIT} (default {DEFAULT_MAX_FINDINGS}, or the "
-                        "saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
+                   help=f"Findings cap of the requested tier, 1 to {MAX_FINDINGS_LIMIT} (default "
+                        + ", ".join(f"{cap} for {tier}" for tier, cap in DEFAULT_MAX_FINDINGS.items())
+                        + ", or the saved " + ", ".join(FINDINGS_SETTINGS.values()) + " setting for that tier)")
     p.add_argument("--tier", choices=list(TIERS),
                    help="Review depth: mid and max add context beyond the patch at 2 and 10 times the token limit "
                         "(defaults to the configured project depth, or regular)")
