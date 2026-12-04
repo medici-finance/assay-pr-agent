@@ -1,11 +1,13 @@
 """Resolve a local release tag once and verify the Assay package used by a benchmark."""
 import argparse
 import hashlib
+import importlib.machinery
 import importlib.util
 import json
 from pathlib import Path
 import re
 import subprocess
+import sys
 
 
 def git(repo, *args):
@@ -41,20 +43,34 @@ def load_pin(path):
 
 
 def verify_tree(repo, pin):
-    if dict(pin, tag=None) != make_pin(repo, pin["commit"], None):
-        raise ValueError("saved pin differs from its Git tree")
+    if pin != make_pin(repo, pin["commit"], pin["tag"]):
+        raise ValueError("saved pin differs from its Git tree or release tag")
 
 
 def verify_package(pin):
+    if "cursor_pr" in sys.modules:
+        raise ValueError("Assay package already imported before verification")
     spec = importlib.util.find_spec("cursor_pr")
     if spec is None or not spec.origin:
         raise ValueError("Assay package unavailable")
-    package = Path(spec.origin).resolve().parent
+    origin = Path(spec.origin)
+    package = origin.parent
+    if (type(spec.loader) is not importlib.machinery.SourceFileLoader
+            or spec.loader.name != "cursor_pr" or spec.loader.path != spec.origin
+            or origin.name != "__init__.py" or package.name != "cursor_pr"
+            or list(spec.submodule_search_locations or ()) != [str(package)]):
+        raise ValueError("Assay package has unexpected import paths or loader")
+    if package.absolute() != package.resolve():
+        raise ValueError("Assay package directory uses a symlink")
     actual = {}
     for path in package.rglob("*"):
         relative = path.relative_to(package)
-        if "__pycache__" in relative.parts or not path.is_file():
+        if path.is_symlink():
+            raise ValueError(f"Assay package contains symlink {relative}")
+        if "__pycache__" in relative.parts or path.is_dir():
             continue
+        if not path.is_file():
+            raise ValueError(f"Assay package contains non-regular file {relative}")
         data = path.read_bytes()
         actual[relative.as_posix()] = hashlib.sha1(b"blob " + str(len(data)).encode() + b"\0" + data).hexdigest()
     if actual != pin["blobs"]:

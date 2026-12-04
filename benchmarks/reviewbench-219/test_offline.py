@@ -1,4 +1,5 @@
 import csv
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,7 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
 from unittest.mock import patch
 
 import procgroup
@@ -357,6 +359,50 @@ time.sleep(60)
                                  ("state", unverified_state)):
                 shutil.rmtree(root / name, ignore_errors=True)
                 edit(name, change)
+
+    def test_status_authenticates_the_same_receipt_bytes_it_uses(self):
+        import runpy
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp).resolve()
+            commit, tag = "1" * 40, "v1"
+            (run / "assay-pin.json").write_text(json.dumps({"commit": commit, "tag": tag}))
+            cases = [{"nwo": f"owner/repo{index}", "pr_number": index + 1, "head": f"{index + 1:040x}"}
+                     for index in range(219)]
+            (run / "manifest.json").write_text(json.dumps(cases))
+            receipt = {"state": "reviewed", "findings": [],
+                       "benchmark": {"assay_commit": commit, "assay_tag": tag, "elapsed_seconds": 1}}
+            receipt_raw = json.dumps(receipt).encode()
+            candidate_raw = json.dumps({"receipt_sha256": hashlib.sha256(receipt_raw).hexdigest()}).encode()
+            strata = {severity: dict(goldenTP=1, coveredTP=0, matched=0, matchedTP=0)
+                      for severity in ("all", "high", "medium", "low")}
+            score_raw = json.dumps({"findings": 0, "unmatched": 0, "strata": strata,
+                                    "candidate_sha256": hashlib.sha256(candidate_raw).hexdigest()}).encode()
+            authenticated = set()
+            for tier in ("regular", "max"):
+                for kind, raw in (("receipts", receipt_raw), ("findings", candidate_raw), ("grounded", score_raw)):
+                    artifact = run / tier / kind / "owner_repo0_1-00000000.json"
+                    artifact.parent.mkdir(parents=True)
+                    artifact.write_bytes(raw)
+                    if kind in {"receipts", "findings"}:
+                        authenticated.add(artifact)
+            reads = Counter()
+            read_bytes, read_text = Path.read_bytes, Path.read_text
+            def count_bytes(path):
+                if path in authenticated:
+                    reads[path] += 1
+                return read_bytes(path)
+            def count_text(path, *args, **kwargs):
+                if path in authenticated:
+                    reads[path] += 1
+                return read_text(path, *args, **kwargs)
+            status = str(Path(__file__).with_name("status.py"))
+            with patch.object(sys, "argv", [status, str(run)]):
+                with patch.object(Path, "read_bytes", count_bytes), patch.object(Path, "read_text", count_text):
+                    runpy.run_path(status, run_name="status")
+                self.assertEqual(reads, Counter({path: 1 for path in authenticated}))
+                (run / "regular/receipts/owner_repo0_1-00000000.json").write_bytes(receipt_raw + b"\n")
+                with self.assertRaisesRegex(ValueError, "score, candidate, and reviewer receipt do not match"):
+                    runpy.run_path(status, run_name="status")
 
     def test_status_leaves_a_missing_receipt_field_blank_and_says_so(self):
         """A synthetic run: regular receipts say nothing about dropped or omitted findings or verification,

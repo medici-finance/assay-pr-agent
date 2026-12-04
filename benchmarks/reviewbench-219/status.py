@@ -19,6 +19,15 @@ tiers=("regular","max")
 severities=("all","high","medium","low")
 def rows(tier,kind):
     return {p.stem:json.loads(p.read_text()) for p in (root/tier/kind).glob("*.json")}
+def digest(raw):
+    return hashlib.sha256(raw).hexdigest()
+def receipt_rows(tier):
+    receipts, hashes = {}, {}
+    for path in (root/tier/"receipts").glob("*.json"):
+        raw = path.read_bytes()
+        receipts[path.stem] = json.loads(raw)
+        hashes[path.stem] = digest(raw)
+    return receipts, hashes
 def ratio(n,d):
     return n/d if d else None
 def harmonic(p,r):
@@ -107,7 +116,9 @@ def check(summary,reasons):
         agree(a["verification"]["states"],dict(Counter(row["verification_state"] for row in selected)),f"{t}/verification states")
 
 scores={t:rows(t,"grounded") for t in tiers}
-receipts={t:rows(t,"receipts") for t in tiers}
+receipts, receipt_hashes = {}, {}
+for tier in tiers:
+    receipts[tier], receipt_hashes[tier] = receipt_rows(tier)
 candidates={t:{p.stem for p in (root/t/"findings").glob("*.json")} for t in tiers}
 paired=sorted(set(scores["regular"]) & set(scores["max"]))
 manifest=json.loads((root/"manifest.json").read_text())
@@ -115,17 +126,18 @@ expected={f"{p['nwo'].replace('/','_')}_{p['pr_number']}-{p['head'][:8]}" for p 
 assert len(expected)==219 and set(paired)<=expected
 legacy = "14d0db62bfb9"
 pin_path = root / "assay-pin.json"
-pin = json.loads(pin_path.read_bytes()) if pin_path.exists() else {"commit": legacy, "tag": None}
-def file_hash(path):
-    return hashlib.sha256(path.read_bytes()).hexdigest()
+try:
+    raw_pin = pin_path.read_bytes()
+except FileNotFoundError:
+    raw_pin = None
+pin = json.loads(raw_pin) if raw_pin is not None else {"commit": legacy, "tag": None}
 
 for tier in tiers:
-    if pin_path.exists():
+    if raw_pin is not None:
         for key, score in scores[tier].items():
-            candidate = root / tier / "findings" / (key + ".json")
-            receipt_path = root / tier / "receipts" / (key + ".json")
-            if (score.get("candidate_sha256") != file_hash(candidate)
-                    or json.loads(candidate.read_bytes()).get("receipt_sha256") != file_hash(receipt_path)):
+            candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
+            if (key not in receipt_hashes[tier] or score.get("candidate_sha256") != digest(candidate)
+                    or json.loads(candidate).get("receipt_sha256") != receipt_hashes[tier][key]):
                 raise ValueError("score, candidate, and reviewer receipt do not match")
     for receipt in receipts[tier].values():
         meta = receipt["benchmark"]

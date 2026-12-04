@@ -1,5 +1,6 @@
 """Run with python3 check_matcher.py PREPARED_RUN after prepare.sh. Uses a stub judge."""
 import fcntl
+import hashlib
 import json
 from pathlib import Path
 import subprocess
@@ -45,4 +46,13 @@ with tempfile.TemporaryDirectory() as tmp:
     attempts = len(list((run / "judge-attempts").glob("*.json")))
     if not accepted or attempts != accepted + 2:
         raise AssertionError("identical tier prompts must reuse accepted answers")
-    print(f"Validated {accepted} shared answer(s) and separate receipts for malformed and failed turns")
+    candidate_file = run / "regular/findings" / (key + ".json")
+    candidate["findings"][0]["message"] = "A changed synthetic finding"
+    candidate_file.write_text(json.dumps(candidate))
+    completed = judge(good)
+    if completed.returncode:
+        raise RuntimeError(completed.stderr.decode()[-500:])
+    score = json.loads((run / "regular/grounded" / (key + ".json")).read_bytes())
+    if score["candidate_sha256"] != hashlib.sha256(candidate_file.read_bytes()).hexdigest():
+        raise AssertionError("a changed candidate must replace its stale score")
+    print(f"Validated {accepted} shared answer(s), separate failed-turn receipts and stale-score replacement")

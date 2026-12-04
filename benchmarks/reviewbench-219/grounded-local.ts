@@ -12,6 +12,15 @@ const root=process.argv[2], sanity=process.argv.includes("--first");
 const manifest=JSON.parse(fs.readFileSync(path.join(root,"manifest.json"),"utf8"));
 const pause=(ms:number)=>new Promise(ok=>setTimeout(ok,ms));
 const read=(p:string)=>JSON.parse(fs.readFileSync(p,"utf8"));
+const digest=(raw:Buffer)=>crypto.createHash("sha256").update(raw).digest("hex");
+function readIfPresent(p:string):Buffer|null {
+  try {
+    return fs.readFileSync(p);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
+    throw error;
+  }
+}
 function save(p:string,data:any) {
   fs.mkdirSync(path.dirname(p),{recursive:true});
   fs.writeFileSync(p+".pending",JSON.stringify(data,null,2)+"\n");
@@ -37,11 +46,9 @@ async function ask(prompt:string):Promise<any> {
   if (result.failed) throw Error("Codex judge failed; see attempt receipt");
   return { ...result, cache };
 }
-async function grade(tier:string,key:string) {
+async function grade(tier:string,key:string,raw:Buffer,candidate_sha256:string) {
   const dir=path.join(root,tier);
-  const raw = fs.readFileSync(path.join(dir,"findings",key+".json"));
   const candidate = JSON.parse(raw.toString("utf8"));
-  const candidate_sha256 = crypto.createHash("sha256").update(raw).digest("hex");
   const golden=read(path.join("golden",key+".json"));
   if(candidateIdentityProblem(candidate.pr,golden.pr)||prKey(candidate.pr)!==key) throw Error("PR identity mismatch");
   const cf=candidate.findings, gf=golden.findings;
@@ -86,9 +93,21 @@ const lockFd = Number(process.env.ASSAY_MATCH_LOCK_FD);
 if (!Number.isInteger(lockFd) || fs.fstatSync(lockFd).ino !== fs.statSync(path.join(root, "judge.lock")).ino)
   throw Error("Start grading through judge.py so only one matcher can spend on this run");
 for(;;){
-  const left=tasks.filter(t=>!fs.existsSync(path.join(root,t.tier,"grounded",t.key+".json")));
-  if(!left.length) break;
-  const ready=left.filter(t=>fs.existsSync(path.join(root,t.tier,"findings",t.key+".json")));
+  let missing=false;
+  const ready=[];
+  for (const task of tasks) {
+    const dir=path.join(root,task.tier);
+    const raw=readIfPresent(path.join(dir,"findings",task.key+".json"));
+    if (raw===null) {
+      missing=true;
+      continue;
+    }
+    const candidateHash=digest(raw);
+    const saved=readIfPresent(path.join(dir,"grounded",task.key+".json"));
+    if (saved!==null && JSON.parse(saved.toString("utf8")).candidate_sha256===candidateHash) continue;
+    ready.push({...task,raw,candidateHash});
+  }
+  if (!missing && !ready.length) break;
   if (!ready.length) {
     if (!process.argv.includes("--follow")) throw Error("Missing reviews; finish run.py or use --follow");
     await pause(10000);
@@ -96,7 +115,7 @@ for(;;){
   }
   // Serialize grading so two equivalent prompts share the accepted answer and receipt.
   for (const t of ready) {
-    await grade(t.tier, t.key);
+    await grade(t.tier,t.key,t.raw,t.candidateHash);
     console.log("Scored", t.tier, t.key);
   }
 }
