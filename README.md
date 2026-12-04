@@ -840,8 +840,11 @@ This is the first cut. It does not read timeline cross-references. It finds link
 #### Request triage on a GitHub issue
 
 Set `"issue_triage": true` and list the human `requester_ids` in the project's `REVIEW_PROJECTS` entry
-or `projects.json`. Give the installed reviewer GitHub App **Issues** write permission and accept
-the updated permissions on its installation. The existing poller handles this opt-in command.
+or `projects.json`. Set the project's `visibility` to `"public"` for a public repository or
+`"internal"` for an internal repository. The default is `"private"`. The poller sends a reply
+only when the repository's current visibility is at most as broad as the configured value.
+Give the installed reviewer GitHub App **Issues** write permission and accept the updated
+permissions on its installation. The existing poller handles this opt-in command.
 On an open, unlocked issue, an allowlisted account can post a new comment containing only
 `/triage`. The bot replies with a short advisory report and uses no model. It checks the current
 comment, issue and repository visibility before sending the reply. This command supports GitHub
