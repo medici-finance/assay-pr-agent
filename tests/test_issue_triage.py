@@ -222,9 +222,9 @@ class IssueTriageTests(unittest.TestCase):
         self.assertEqual(requests, [(4, 2), (2, 3), (1, 4), (2, 4)])
         self.assertEqual((checkpoint.offset, checkpoint.size), (6, 1))
 
-    def test_fast_resumed_scan_advances_three_pages_with_singleton_boundary_reads(self):
+    def test_fast_resumed_scan_recovers_page_size_without_moving_its_offset(self):
         requests = []
-        rows = [{"id": i} for i in range(42, 54)]
+        rows = [{"id": i} for i in range(42, 58)]
 
         def respond(request):
             page, size = int(request.url.params["page"]), int(request.url.params["per_page"])
@@ -244,8 +244,8 @@ class IssueTriageTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 scan = issue_triage.Scan(ACTIVATION, SINCE, page=2, size=2, anchor=43)
                 result = issue_triage.scan_comments(db, PROJECT, scan, ACTIVATION)
-        self.assertEqual(requests, [(2, 2), (1, 2), (2, 3), (1, 4), (2, 4), (1, 6)])
-        self.assertEqual((result.page, result.anchor), (5, 49))
+        self.assertEqual(requests, [(2, 2), (1, 2), (4, 2), (1, 4), (8, 2), (1, 8)])
+        self.assertEqual((result.page, result.size, result.offset, result.anchor), (2, 16, 16, 57))
 
     def test_slow_success_preserves_its_requests_and_shrinks_the_next_page(self):
         scan = issue_triage.Scan(ACTIVATION, SINCE, page=2, size=4, anchor=41)

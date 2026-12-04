@@ -67,6 +67,12 @@ class Scan:
         # The absolute offset stays the same, so the preceding row is still the anchor.
         return replace(self, page=self.offset // size + 1, size=size)
 
+    def recover_page_size(self):
+        size = self.size * 2
+        if size > PAGE_SIZE or self.offset % size:
+            return self
+        return replace(self, page=self.offset // size + 1, size=size)
+
 
 def forge_time(stamp):
     return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -157,7 +163,7 @@ async def discover(client, project, scan, activated):
         if anchor is None or anchor >= 2**63:
             raise ValueError("Invalid GitHub comment page boundary")
         return candidates, replace(scan, page=scan.page + 1, retry_after=None, anchor=anchor)
-    return candidates, Scan(max(scan.since, scan.started - CHECKPOINT_OVERLAP), None, size=scan.size)
+    return candidates, Scan(max(scan.since, scan.started - CHECKPOINT_OVERLAP), None)
 
 
 def save_scan(db, key, scan, candidates=()):
@@ -198,8 +204,13 @@ def scan_comments(db, project, scan, activated):
         except ERRORS as err:
             log.warning("Issue triage discovery failed for %s (%s)", project.key, type(err).__name__)
             break
-        if scan.page > 1 and scan.size > 1 and time.monotonic() - started >= requester_access.REQUEST_SECONDS:
-            scan = scan.smaller_page()
+        if scan.page > 1:
+            elapsed = time.monotonic() - started
+            if elapsed >= requester_access.REQUEST_SECONDS:
+                if scan.size > 1:
+                    scan = scan.smaller_page()
+            else:
+                scan = scan.recover_page_size()
         save_scan(db, project.key, scan, candidates)
         if scan.page == 1:
             break
