@@ -162,11 +162,16 @@ class F1Tests(unittest.TestCase):
         (profile / "untied").touch()
         code, report = self.call()
         self.assertEqual((code, report["state"]), (0, "reviewed"), report)
-        self.assertEqual(len(report["dropped"]), 4)
+        # Each pass cites a line the head does not have, and a file the change does not touch.
+        self.assertEqual(report["dropped"], 2 * [
+            {"path": "x.py", "line": 1, "end_line": 99, "title": "Regression",
+             "reason": "invalid head anchor or message"},
+            {"path": "notes.md", "line": 1, "end_line": 1, "title": "Regression", "reason": "not tied"}])
         with patch.object(cli, "post_comment") as posted:
             cli.publish("acme/repo#1", report["head"], report)
         text = posted.call_args.args[3].replace(report["head"], "<head>")
         self.assertEqual(text, MAIN_COMMENT)
+        self.assertEqual(f1.comment_reason("shape budget spent"), "not tied to a changed hunk")
 
     def test_failed_second_pass_keeps_first_findings_and_both_costs(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
@@ -356,6 +361,7 @@ class F1Tests(unittest.TestCase):
             def item(path, line, cause_path, cause_line):
                 return dict(file=path, start_line=line, end_line=line, message=f"{path}:{line}", severity="high",
                             changed_file=cause_path, changed_line=cause_line)
+            wide = dict(item("x.py", 5, "x.py", 10), end_line=6)
             findings, dropped = f1.validated([
                 item("x.py", 3, "x.py", 3),          # in a changed hunk
                 item("y.py", 1, "x.py", 18),         # unchanged callee, linked to a changed line
@@ -364,10 +370,18 @@ class F1Tests(unittest.TestCase):
                 item("y.py", 1, "x.py", 10),         # link to an unchanged line
                 item("y.py", 1, "nope.py", 1),       # link outside the change
                 item("y.py", 1, "x.py", 5),          # link to a context line of a hunk
+                wide,                                # an unchanged range of a changed file
             ], nav)
             self.assertEqual([f["message"] for f in findings], ["x.py:3", "y.py:1"])
-            self.assertEqual(len(dropped), 5)
-            self.assertTrue(all("not tied" in d["reason"] for d in dropped))
+            # A row names the finding it dropped: where it cited, and that nothing tied it.
+            self.assertEqual(dropped, [
+                {"path": "y.py", "line": 1, "end_line": 1, "title": "Regression", "reason": "not tied"},
+                {"path": "x.py", "line": 10, "end_line": 10, "title": "Regression", "reason": "not tied"},
+                {"path": "y.py", "line": 1, "end_line": 1, "title": "Regression", "reason": "not tied"},
+                {"path": "y.py", "line": 1, "end_line": 1, "title": "Regression", "reason": "not tied"},
+                {"path": "y.py", "line": 1, "end_line": 1, "title": "Regression", "reason": "not tied"},
+                {"path": "x.py", "line": 5, "end_line": 6, "title": "Regression", "reason": "not tied"},
+            ])
         self.assertIn("changed_line", f1.SCHEMA["properties"]["findings"]["items"]["required"])
 
     def test_coverage_requires_every_changed_line_of_a_diff(self):
@@ -489,7 +503,12 @@ class F1Tests(unittest.TestCase):
                         changed_file="x.py", changed_line=3)
             findings, dropped = f1.validated([good, dict(good, message=None), {"file": "x.py"}, "text"], nav)
             self.assertEqual(len(findings), 1)
-            self.assertEqual(len(dropped), 3)
+            # A row holds what the item held in the right type, and nothing else.
+            self.assertEqual(dropped, [
+                {"path": "x.py", "line": 3, "end_line": 3, "title": "Regression", "reason": "malformed finding"},
+                {"path": "x.py", "line": None, "end_line": None, "title": "Regression", "reason": "malformed finding"},
+                {"path": "", "line": None, "end_line": None, "title": None, "reason": "malformed finding"},
+            ])
 
     def test_mode_only_diff_needs_its_whole_patch(self):
         self.git("checkout", "--", "x.py")
@@ -607,7 +626,9 @@ class F1Tests(unittest.TestCase):
             item = dict(file="x.py", start_line=3, end_line=3, message="m", severity="high",
                         changed_file="x.py", changed_line=3)
             with patch.object(nav, "call", side_effect=subprocess.TimeoutExpired("git", 45)):
-                self.assertEqual(f1.validated([item], nav), ([], [{"reason": "invalid head anchor or message"}]))
+                self.assertEqual(f1.validated([item], nav), ([], [{"path": "x.py", "line": 3, "end_line": 3,
+                                                                   "title": "Regression",
+                                                                   "reason": "invalid head anchor or message"}]))
         self.assertEqual(f1.usage_sum([{"input_tokens": 5, "cached_input_tokens": None}, {"input_tokens": 7,
                                        "cached_input_tokens": 2}]), {"input_tokens": 12, "cached_input_tokens": 2})
 
@@ -1061,6 +1082,75 @@ class F1Tests(unittest.TestCase):
             self.call()
         self.assertEqual(len(budgets), 2)
         self.assertLess(budgets[1], 0.1)
+
+    def test_a_dropped_row_says_whether_the_budget_or_git_stopped_its_check(self):
+        with contextlib.closing(self.two_file_change()) as nav:
+            item = dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
+                        changed_file="x.py", changed_line=3)
+            row = {"path": "y.py", "line": 1, "end_line": 1, "title": "Regression"}
+            nav.shapes.clear()
+            # Refused before it started: nothing is left of the budget.
+            with patch.object(nav, "patch_shape", side_effect=AssertionError("a shape was computed")):
+                self.assertEqual(f1.validated([item], nav, {"seconds": 0}), ([], [dict(row, reason="shape budget spent")]))
+            # Refused before it finished: the diff used all the time the budget had left.
+            def outrun(path, seconds=None):
+                budget["seconds"] = 0
+                raise f1_navigator.InputError("Git could not finish reading this frozen diff.")
+            budget = {"seconds": 100}
+            with patch.object(nav, "patch_shape", outrun):
+                self.assertEqual(f1.validated([item], nav, budget), ([], [dict(row, reason="shape budget spent")]))
+            # A diff Git could not read at all is not the budget's doing, even with none left.
+            def failed(path, seconds=None):
+                budget["seconds"] = 0
+                nav.shape_failures.add(path)
+                raise f1_navigator.InputError("Git could not finish reading this frozen diff.")
+            budget = {"seconds": 100}
+            with patch.object(nav, "patch_shape", failed):
+                self.assertEqual(f1.validated([item], nav, budget), ([], [dict(row, reason="shape unavailable")]))
+            nav.shape_failures.clear()
+            budget = {"seconds": 100}
+            with patch.object(nav, "patch_shape", side_effect=f1_navigator.InputError("Git is unavailable")):
+                self.assertEqual(f1.validated([item], nav, budget), ([], [dict(row, reason="shape unavailable")]))
+                self.assertLess(budget["seconds"], 100)
+            # Once the cause's shape is known, a spent budget for the anchor no longer drops the finding.
+            nav.patch_shape("x.py")
+            self.assertEqual(len(f1.validated([item], nav, {"seconds": 0})[0]), 1)
+
+    def test_a_cause_that_is_not_a_shown_path_is_its_own_reason(self):
+        with contextlib.closing(self.two_file_change()) as nav:
+            bad = dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
+                       changed_file="dir\\file.py", changed_line=1)
+            self.assertEqual(f1.validated([bad], nav), ([], [{"path": "y.py", "line": 1, "end_line": 1,
+                                                             "title": "Regression", "reason": "invalid changed_file"}]))
+            # The anchor is still checked apart: one that ties keeps the finding.
+            self.assertEqual(len(f1.validated([dict(bad, file="x.py", start_line=3, end_line=3)], nav)[0]), 1)
+
+    def test_a_diff_over_the_row_cap_is_its_own_reason(self):
+        self.git("checkout", "--", "x.py")
+        (self.repo / "many.txt").write_text("".join(f"old {n}\n" for n in range(20)))
+        self.git("add", ".")
+        self.git("commit", "-qm", "many")
+        base = self.git("rev-parse", "HEAD")
+        (self.repo / "many.txt").write_text("".join(f"new {n}\n" for n in range(20)))
+        self.git("commit", "-qam", "rewrite")
+        with contextlib.closing(f1_navigator.Navigator(self.repo, base, self.git("rev-parse", "HEAD"),
+                                                      str(self.root))) as nav:
+            def item(path="many.txt", cause="many.txt"):
+                return dict(file=path, start_line=1, end_line=1, message="m", severity="high",
+                            changed_file=cause, changed_line=1)
+            row = {"path": "many.txt", "line": 1, "end_line": 1, "title": "Regression"}
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 10):
+                # No pass was served any line of the diff, so the cap leaves nothing to tie the finding to.
+                self.assertEqual(f1.validated([item()], nav), ([], [dict(row, reason="diff too large to check")]))
+                self.assertEqual(nav.too_large, {"many.txt"})
+                # A finding on x.py, which this change does not touch, names the capped diff as its cause.
+                self.assertEqual(f1.validated([item("x.py")], nav), ([], [dict(row, path="x.py",
+                                                                              reason="diff too large to check")]))
+            # Under a cap the diff fits, every line is changed and the finding is kept.
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 50):
+                nav.too_large.clear()
+                nav.shape_failures.clear()
+                self.assertEqual(len(f1.validated([item()], nav)[0]), 1)
 
     def test_a_shape_with_too_many_changed_rows_is_a_cached_failure(self):
         self.git("checkout", "--", "x.py")

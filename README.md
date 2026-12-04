@@ -695,7 +695,13 @@ The reviewer uses the configured Codex model, defaulting to `gpt-6.2-sol`, with 
 Contracts independently read the diff and search base and head through a read-only Git navigator. The output combines
 their findings, validates cited ranges against the frozen head, and removes exact duplicates. Each finding must
 cover an added head line, or one next to a removal, within an anchor of at most 40 lines, or name such a line, a deleted, binary, or mode- or type-changed file (with line 0) as its cause, so a
-pre-existing defect found by search in unchanged code is dropped. The navigator diffs and searches text as text whatever its
+pre-existing defect found by search in unchanged code is dropped. Each row of the JSON report's `dropped` names the
+finding's path, lines and title, and why it went: `not tied` when every check answered and none tied it;
+`shape budget spent`, `diff too large to check` or `shape unavailable` when its diff could not be checked for
+the budget below, the row cap or a Git failure; `invalid changed_file` when its cause names no path as the tools
+show them; `invalid head anchor or message` or `malformed finding` when the finding itself is unusable. The posted
+comment counts the first five as `not tied to a changed hunk`, as before.
+The navigator diffs and searches text as text whatever its
 Git attributes say, so a change cannot mark its own files `-diff` or binary to hide their diffs or search matches;
 only content with a NUL byte in its first 8,000 bytes is treated as binary, the same test for diff, search and read. A file
 name that is not valid UTF-8, or that holds a backslash, is shown escaped (`\xe9` for such a byte, `\\` for a

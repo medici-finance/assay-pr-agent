@@ -26,6 +26,16 @@ ANCHOR_TIE_LINES = 40
 # unread and cannot be cited by line.
 REPLAY_SECONDS = 600
 PASS_SECONDS = 3600
+# Why a finding was dropped, as its row in the JSON report says. A finding whose every check answered is not
+# tied; a check that could not answer names what stopped it. The posted comment shows these four under the one
+# label it always has (COMMENT_LABEL): its text is a retry key, and the split is read from the report.
+NOT_TIED = "not tied"
+BUDGET_SPENT = "shape budget spent"
+CAP_REACHED = "diff too large to check"
+SHAPE_UNAVAILABLE = "shape unavailable"
+INVALID_CAUSE = "invalid changed_file"
+COMMENT_LABEL = "not tied to a changed hunk"
+COMMENT_REASON = dict.fromkeys((NOT_TIED, BUDGET_SPENT, CAP_REACHED, SHAPE_UNAVAILABLE, INVALID_CAUSE), COMMENT_LABEL)
 SKILLS = {
     "general": """# General regression review
 
@@ -103,6 +113,10 @@ def inspect_events(stream, row):
     row["model_usage"] = turns[0]
 
 
+class ShapeBudgetSpent(f1_navigator.InputError):
+    """A shape was refused for want of the shared shape budget: before it started, or before it finished."""
+
+
 def shape(navigator, path, budget=None):
     """A path's patch shape, drawing on the shared shape budget when one is given. Once the budget is
     spent, a shape not already known is unavailable and the path cannot be cited by line."""
@@ -110,11 +124,17 @@ def shape(navigator, path, budget=None):
         return navigator.patch_shape(path)
     remaining = min(budget["seconds"], f1_navigator.SHAPE_SECONDS)
     if remaining <= 0:
-        raise f1_navigator.InputError("The shape budget for this review is spent.")
+        raise ShapeBudgetSpent("The shape budget for this review is spent.")
     started = time.monotonic()
     try:
         return navigator.patch_shape(path, seconds=f1_navigator.SHAPE_SECONDS
                                      if remaining >= f1_navigator.SHAPE_SECONDS - 1 else remaining)
+    except f1_navigator.InputError:
+        # A diff that used all the time the budget had left was refused for want of budget, as one refused
+        # before it started was. A diff Git could not read at all has cached its failure, and is not that.
+        if path not in navigator.shape_failures and budget["seconds"] <= time.monotonic() - started:
+            raise ShapeBudgetSpent("The shape budget for this review is spent.") from None
+        raise
     finally:
         budget["seconds"] -= time.monotonic() - started
 
@@ -155,6 +175,33 @@ def in_change(navigator, path, start, end, budget=None):
     return served is not None and served.between(start, end)
 
 
+def dropped_row(item, reason):
+    """The row of a dropped finding: why, and where the finding cited as far as the item holds it. The title
+    is the one every F1 finding carries."""
+    row = {"path": "", "line": None, "end_line": None, "title": None}
+    if isinstance(item, dict):
+        row.update(path=item["file"] if isinstance(item.get("file"), str) else "",
+                   line=item.get("start_line") if type(item.get("start_line")) is int else None,
+                   end_line=item.get("end_line") if type(item.get("end_line")) is int else None,
+                   title="Regression")
+    return dict(row, reason=reason)
+
+
+def refusal(navigator, path, error):
+    """Why a tie check over path could not answer: a shape refused for want of budget or for the cap on a
+    diff's rows, or a diff Git could not shape at all."""
+    if isinstance(error, ShapeBudgetSpent):
+        return BUDGET_SPENT
+    if path in navigator.too_large:
+        return CAP_REACHED
+    return SHAPE_UNAVAILABLE
+
+
+def comment_reason(reason):
+    """The reason as the posted comment shows it."""
+    return COMMENT_REASON.get(reason, reason)
+
+
 def validated(items, navigator, budget=None):
     # Unchanged lines may be the anchor (a caller's regression can surface in an unchanged callee),
     # but a finding must overlap a changed hunk itself or name the changed head line behind it.
@@ -171,7 +218,7 @@ def validated(items, navigator, budget=None):
             if not isinstance(name, str):
                 raise TypeError
         except (KeyError, TypeError, AttributeError, ValueError):
-            dropped.append({"reason": "malformed finding"})
+            dropped.append(dropped_row(item, "malformed finding"))
             continue
         try:
             if type(start) is not int or type(end) is not int or not 1 <= start <= end or not message:
@@ -181,25 +228,36 @@ def validated(items, navigator, budget=None):
                 raise ValueError
             path = navigator.real(name)
         except (ValueError, OSError, subprocess.SubprocessError):
-            dropped.append({"reason": "invalid head anchor or message"})
+            dropped.append(dropped_row(item, "invalid head anchor or message"))
             continue
         # The cause and the anchor are checked apart: a lookup that fails for one, such as a shape the
-        # spent budget can no longer compute, does not hide what the other already proves.
-        tied = False
+        # spent budget can no longer compute, does not hide what the other already proves. A check that
+        # could not answer leaves its reason in refused, for the row of a finding that nothing tied.
+        tied, refused, checked = False, None, []
         try:
-            # A deletion or a file-mode change has no head line: naming the file is the link.
             cause_file = navigator.real(cause_name)
-            tied = (in_change(navigator, cause_file, cause, cause, budget) or
-                    (type(cause) is int and cause == 0 and file_level(navigator, cause_file, budget)))
-        except (ValueError, OSError, subprocess.SubprocessError):
-            pass
+        except f1_navigator.InputError:
+            # A changed_file that is not a name the tools show cites no line of the change.
+            cause_file, refused = None, INVALID_CAUSE
+        if cause_file is not None:
+            checked.append(cause_file)
+            try:
+                # A deletion or a file-mode change has no head line: naming the file is the link.
+                tied = (in_change(navigator, cause_file, cause, cause, budget) or
+                        (type(cause) is int and cause == 0 and file_level(navigator, cause_file, budget)))
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                refused = refusal(navigator, cause_file, error)
         if not tied and end - start < ANCHOR_TIE_LINES:
+            checked.append(path)
             try:
                 tied = in_change(navigator, path, start, end, budget)
-            except (ValueError, OSError, subprocess.SubprocessError):
-                pass
+            except (ValueError, OSError, subprocess.SubprocessError) as error:
+                refused = refused or refusal(navigator, path, error)
         if not tied:
-            dropped.append({"reason": "not tied to a changed hunk"})
+            # A diff over the row cap answers only from the lines a pass was served; a finding that names
+            # none of them is dropped for the cap, not by the tie rule.
+            capped = navigator.too_large.intersection(checked)
+            dropped.append(dropped_row(item, refused or (CAP_REACHED if capped else NOT_TIED)))
             continue
         shown = navigator.shown(path)
         findings.append(dict(path=shown, line=start, end_line=end, message=message, title="Regression",
