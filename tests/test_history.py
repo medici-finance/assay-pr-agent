@@ -154,6 +154,23 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(lines[-1], "4 additional Qualgen entries omitted from this comment.")
         self.assertEqual(result["advisories"][1]["detail"], "x" * 600)
 
+    def test_coupling_summary_keeps_the_last_partner_when_the_action_would_clip_it(self):
+        partners = [f"tests/integration/test_partner_{index}_flows.py" for index in range(8)]
+        partners.append("tests/test_last_partner.py")
+        detail = f"historically coupled to {', '.join(partners)}, not in this screened set — check that partner too"
+        advisory = {"kind": "coupling-partner", "path": "history.py", "detail": detail}
+        result = {"state": "complete", "unscreened": [], "advisories": [advisory]}
+
+        row = history.summary(result)[2]
+        self.assertEqual(row, f"- Check related files: ` history.py: {detail} `")
+        self.assertLessEqual(len(row), 500)
+        self.assertEqual(result["advisories"][0]["detail"], detail)
+
+        advisory["detail"] += " " + "`" * 500
+        row = history.summary(result)[2]
+        self.assertIn(partners[-1], row)
+        self.assertLessEqual(len(row), 500)
+
     def test_an_answer_in_another_format_leaves_the_screen_unavailable(self):
         head = self.snapshot()
         entry = dict(path="partner.py", could_not_screen=False, advisories=[{"kind": "coupling-partner", "detail": "PRIVATE-MARKER"}])

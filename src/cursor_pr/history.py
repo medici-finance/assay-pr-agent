@@ -236,7 +236,19 @@ def summary(result):
             detail = f"{kind} — {detail}" if detail else kind
         if detail and (room := 500 - len(row) - len(" Qualgen reported .")) > 0:
             evidence = fence(detail, room)
-            if evidence:
+            if kind == "coupling-partner" and len(evidence) > room:
+                # Keep the partner list ahead of the longer explanation when space is tight.
+                prefix = f"- {title}: "
+                compact = f"{advisory['path'][:120]}: {detail}"
+                space = 500 - len(prefix)
+                limit = space - len("`  `")
+                evidence = fence(compact, limit)
+                if len(evidence) > space:
+                    # A longer code fence also takes space. Each extra backtick costs at most two fence characters.
+                    marks = len(evidence.partition(" ")[0])
+                    evidence = fence(compact, max(limit - 2 * (marks - 1), limit // 3))
+                row = prefix + evidence
+            elif evidence:
                 row += f" Qualgen reported {evidence}."
         lines.append(row)
     if len(advisories) > 20:
