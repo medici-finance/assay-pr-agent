@@ -31,10 +31,12 @@ def trusted_script_digest(script, meta):
 CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git push "
                        "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
 FENCED_CODE = re.compile(
-    r"^[ \t]*(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
-    r"(?P<block>.*?)^[ \t]*(?P=fence)(?P=marker)*[ \t]*$",
+    r"^ {0,3}(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
+    r"(?P<block>.*?)(?:^ {0,3}(?P=fence)(?P=marker)*[ \t]*$|\Z)",
     re.MULTILINE | re.DOTALL,
 )
+QUOTE_PREFIX = r" {0,3}>[ \t]?"
+BLOCKQUOTE = re.compile(rf"^(?:{QUOTE_PREFIX}[^\n]*(?:\n|\Z))+", re.MULTILINE)
 CODE_INDENT = r"(?: {4}| {0,3}\t)"
 INDENTED_CODE = re.compile(rf"(?:\A|\n[ \t]*\n)(?P<block>{CODE_INDENT}[^\n]*(?:\n{CODE_INDENT}[^\n]*)*)")
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
@@ -54,7 +56,15 @@ def documented_push_recipes(section):
         unexpected.extend(PUSH_EXAMPLE.findall(block.replace("\\\n", "")))
         return "\n\n"
 
-    prose = INDENTED_CODE.sub(check_block, FENCED_CODE.sub(check_block, section))
+    def check_blocks(fragment):
+        return INDENTED_CODE.sub(check_block, FENCED_CODE.sub(check_block, fragment))
+
+    def check_quote(match):
+        quote = re.sub(rf"^(?:{QUOTE_PREFIX})+", "", match[0], flags=re.MULTILINE)
+        # An unclosed fence in a quote ends with the quote's own content.
+        return "\n\n" + check_blocks(quote) + "\n\n"
+
+    prose = BLOCKQUOTE.sub(check_quote, check_blocks(section))
     for paragraph in re.split(r"\n[ \t]*\n", prose):
         for ticks, span in INLINE_CODE.findall(paragraph):
             if ticks == "`" and span == CHECKED_PUSH_RECIPE:
@@ -639,6 +649,17 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(len(unexpected), 1)
         examples = "    git status\n\n    git push <remote> HEAD:<branch>"
         self.assertEqual(documented_push_recipes(f"{allowed}\n\n{examples}"), (1, ["git push"]))
+
+    def test_push_examples_in_unclosed_or_blockquoted_fences(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        example = "git push <remote> HEAD:<branch>"
+        for block in (f"```sh\n{example}", f"> ```sh\n> {example}\n> ```",
+                      "> ```sh\n> gi\\\n> t push <remote> HEAD:<branch>\n> ```",
+                      f"> > ~~~sh\n> > {example}\n> > ~~~"):
+            with self.subTest(block=block):
+                self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, ["git push"]))
+        self.assertEqual(documented_push_recipes(f"> ```sh\n> {example}\n\n{allowed}"), (1, ["git push"]))
+        self.assertEqual(documented_push_recipes(f"    ```sh\n    git status\n\n{allowed}"), (1, []))
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
