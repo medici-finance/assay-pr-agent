@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from markdown_it import MarkdownIt
+
 from cursor_pr import trusted
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle
@@ -30,19 +32,11 @@ def trusted_script_digest(script, meta):
 
 CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git push "
                        "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
-FENCED_CODE = re.compile(
-    r"^ {0,3}(?P<fence>(?P<marker>(?P<backtick>`)|~)(?P=marker){2,})"
-    r"(?(backtick)[^`\n]*|[^\n]*)\n"
-    r"(?P<block>.*?)(?:^ {0,3}(?P=fence)(?P=marker)*[ \t]*$|\Z)",
-    re.MULTILINE | re.DOTALL,
-)
-QUOTE_PREFIX = r" {0,3}>[ \t]?"
-BLOCKQUOTE = re.compile(rf"^(?:{QUOTE_PREFIX}[^\n]*(?:\n|\Z))+", re.MULTILINE)
-CODE_INDENT = r"(?: {4}| {0,3}\t)"
-INDENTED_CODE = re.compile(rf"(?:\A|\n[ \t]*\n)(?P<block>{CODE_INDENT}[^\n]*(?:\n{CODE_INDENT}[^\n]*)*)")
+# Keep inline source unnormalized so the exact recipe and shell continuations remain visible.
+PUSH_MARKDOWN = MarkdownIt("commonmark").disable("inline")
 INLINE_CODE = re.compile(r"(?<![\\`])(?:\\\\)*(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
-# This is a documentation convention. Flag literal mentions in code even when shell syntax could make them inert.
-PUSH_EXAMPLE = re.compile(r"\bgit(?:-push\b|[ \t]+[^\n`]*?\bpush\b)")
+# Recognize literal subcommands. With options before the subcommand, flag ambiguous examples conservatively.
+PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n`]*?[ \t]+)?['"]?push\b)""")
 
 
 def documented_push_recipes(section):
@@ -50,28 +44,15 @@ def documented_push_recipes(section):
     count = 0
     unexpected = []
 
-    def check_block(match):
-        block = match["block"]
-        if match.re is INDENTED_CODE:
-            block = re.sub(rf"^{CODE_INDENT}", "", block, flags=re.MULTILINE)
-        unexpected.extend(PUSH_EXAMPLE.findall(block.replace("\\\n", "")))
-        return "\n\n"
-
-    def check_blocks(fragment):
-        return INDENTED_CODE.sub(check_block, FENCED_CODE.sub(check_block, fragment))
-
-    def check_quote(match):
-        quote = re.sub(rf"^(?:{QUOTE_PREFIX})+", "", match[0], flags=re.MULTILINE)
-        # An unclosed fence in a quote ends with the quote's own content.
-        return "\n\n" + check_blocks(quote) + "\n\n"
-
-    prose = BLOCKQUOTE.sub(check_quote, check_blocks(section))
-    for paragraph in re.split(r"\n[ \t]*\n", prose):
-        for ticks, span in INLINE_CODE.findall(paragraph):
-            if ticks == "`" and span == CHECKED_PUSH_RECIPE:
-                count += 1
-            else:
-                unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
+    for token in PUSH_MARKDOWN.parse(section):
+        if token.type in ("fence", "code_block"):
+            unexpected.extend(PUSH_EXAMPLE.findall(token.content.replace("\\\n", "")))
+        elif token.type == "inline":
+            for ticks, span in INLINE_CODE.findall(token.content):
+                if ticks == "`" and span == CHECKED_PUSH_RECIPE:
+                    count += 1
+                else:
+                    unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
     return count, unexpected
 
 
@@ -663,6 +644,22 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(documented_push_recipes(f"    ```sh\n    git status\n\n{allowed}"), (1, []))
         self.assertEqual(documented_push_recipes(f"```git status```\n\n{allowed}"), (1, []))
         self.assertEqual(documented_push_recipes(f"{allowed}. A literal \\`git push\\` mention."), (1, []))
+
+    def test_push_examples_in_list_fences(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        command = "git push <remote> HEAD:<branch>"
+        for block in (f"- ~~~sh\n  {command}\n  ~~~",
+                      f"- Example\n\n  ~~~sh\n  {command}\n  ~~~",
+                      f"10. Example\n\n    ```sh\n    {command}\n    ```",
+                      f"- Example\n  - Nested\n\n    ~~~sh\n    {command}\n    ~~~"):
+            with self.subTest(block=block):
+                self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, ["git push"]))
+
+    def test_push_in_an_argument_to_a_literal_non_push_subcommand_is_ignored(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        for example in ('git commit -m "prepare the next push"', 'git log --grep="push"'):
+            with self.subTest(example=example):
+                self.assertEqual(documented_push_recipes(f"{allowed}. See `{example}`."), (1, []))
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
