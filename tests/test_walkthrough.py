@@ -727,7 +727,7 @@ class StoryInputTests(unittest.TestCase):
             "evidence": {"checks": [{"tool": "osv-scanner", "path": "uv.lock", "source": "ci", "state": "could-not-check",
                                      "findings": 0, "reason": "stale report"},
                                     {"tool": "shellcheck", "path": "deploy.sh", "state": "complete", "findings": 2}],
-                         "tests": []}})
+                         "omitted": 0, "tests": []}})
         # The same review gives the same input, whatever order its groups and checks came in.
         shuffled = dict(self.REPORT, omitted=["docs/gone.md"], failed_coverage=["uv.lock"],
                         static_checks=list(reversed(self.REPORT["static_checks"])))
@@ -739,10 +739,11 @@ class StoryInputTests(unittest.TestCase):
         self.assertEqual(walkthrough.coverage_of(self.REPORT), {"shown": [], "degraded": ["README.md"], "failed": ["uv.lock"],
                                                                "not_reviewable": ["img.png"], "omitted": ["docs/gone.md"]})
         self.assertEqual(walkthrough.coverage_of({}), walkthrough.EMPTY_COVERAGE)
-        self.assertEqual(walkthrough.evidence_of({}), {"checks": [], "tests": []})
+        self.assertEqual(walkthrough.evidence_of({}), {"checks": [], "omitted": 0, "tests": []})
         # Without a review the input carries both, empty: never absent.
         packet = walkthrough.story_input(CHANGE, HEAD)
-        self.assertEqual((packet.coverage, packet.evidence), (walkthrough.EMPTY_COVERAGE, {"checks": [], "tests": []}))
+        self.assertEqual((packet.coverage, packet.evidence),
+                         (walkthrough.EMPTY_COVERAGE, {"checks": [], "omitted": 0, "tests": []}))
         self.assertEqual(packet, walkthrough.story_input(CHANGE, HEAD))
         self.assertEqual(packet.files, tuple(CHANGE))
 
@@ -768,14 +769,29 @@ class StoryInputTests(unittest.TestCase):
         self.assertEqual(walkthrough.story_input(CHANGE, HEAD).coverage, walkthrough.EMPTY_COVERAGE)
         self.assertEqual(walkthrough.EMPTY_COVERAGE, {"shown": [], "degraded": [], "failed": [], "not_reviewable": [], "omitted": []})
 
-    def test_a_check_whose_findings_are_not_a_list_counts_nothing_and_drops_no_walkthrough(self):
+    def test_a_malformed_check_row_counts_nothing_and_drops_no_walkthrough(self):
+        # Findings that are not a list, a row that is not a dict, and a tool or path that is not text.
         report = {"checks": [{"tool": "shellcheck", "path": "deploy.sh", "state": "complete", "findings": 3},
-                             {"tool": "go-analysis", "state": "could-not-check"}]}
-        self.assertEqual(walkthrough.evidence_of(report)["checks"],
-                         [{"tool": "go-analysis", "path": None, "state": "could-not-check", "findings": 0},
-                          {"tool": "shellcheck", "path": "deploy.sh", "state": "complete", "findings": 0}])
-        self.assertIn("coverage", planned(CHANGE, HEAD, coverage=walkthrough.coverage_of(report),
-                                          evidence=walkthrough.evidence_of(report)))
+                             {"tool": "go-analysis", "state": "could-not-check"}, "not a row", None,
+                             {"tool": 7, "path": ["x"], "state": "complete", "findings": []}],
+                  "static_checks": ["not a row", None]}
+        evidence = walkthrough.evidence_of(report)
+        self.assertEqual(evidence, {"checks": [{"tool": 7, "path": ["x"], "state": "complete", "findings": 0},
+                                                {"tool": "go-analysis", "path": None, "state": "could-not-check", "findings": 0},
+                                                {"tool": "shellcheck", "path": "deploy.sh", "state": "complete", "findings": 0}],
+                                    "omitted": 0, "tests": []})
+        plan = planned(CHANGE, HEAD, coverage=walkthrough.coverage_of(report), evidence=evidence)
+        self.assertEqual((plan["evidence"], [row["path"] for row in plan["steps"]][0]),
+                         (evidence, "src/app/old.py"))
+
+    def test_at_most_500_check_rows_are_kept_and_the_rest_counted(self):
+        rows = [{"tool": "tool", "path": f"src/file{n:04}.py", "state": "complete", "findings": []} for n in range(600)]
+        evidence = walkthrough.evidence_of({"static_checks": rows})
+        self.assertEqual((len(evidence["checks"]), evidence["omitted"]), (walkthrough.KEPT_CHECKS, 100))
+        # Kept in the sorted order, so which rows survive does not depend on the report's.
+        self.assertEqual([row["path"] for row in evidence["checks"]][:2], ["src/file0000.py", "src/file0001.py"])
+        self.assertEqual(evidence["checks"][-1]["path"], f"src/file{walkthrough.KEPT_CHECKS - 1:04}.py")
+        self.assertEqual(evidence["tests"], [])
 
     def test_an_input_bound_to_no_head_to_another_head_than_its_files_are_read_at_or_to_no_known_version_is_refused(self):
         with self.assertRaisesRegex(ValueError, "no head"):
@@ -794,7 +810,7 @@ class StoryInputTests(unittest.TestCase):
     def test_the_plan_records_the_coverage_and_evidence_and_changes_no_step(self):
         bare = planned(CHANGE)
         self.assertEqual((bare["coverage"], bare["evidence"], bare["input_version"]),
-                         (walkthrough.EMPTY_COVERAGE, {"checks": [], "tests": []}, 1))
+                         (walkthrough.EMPTY_COVERAGE, {"checks": [], "omitted": 0, "tests": []}, 1))
         given = planned(CHANGE, HEAD, "", coverage=walkthrough.coverage_of(self.REPORT, ["src/app/store.py"]),
                      evidence=walkthrough.evidence_of(self.REPORT))
         self.assertEqual(given["coverage"], {"shown": ["src/app/store.py"], "degraded": ["README.md"], "failed": ["uv.lock"],
@@ -1045,7 +1061,7 @@ class RequestTests(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.row = dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp.name)
 
-    def review(self, mode, head=HEAD, files=CHANGE, *extra, checks=()):
+    def review(self, mode, head=HEAD, files=CHANGE, *extra, checks=(), failure=False):
         # A cache of its own per review: a cached answer changes the receipt line.
         self.runs = getattr(self, "runs", 0) + 1
         args = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--repo", str(self.tmp),
@@ -1060,7 +1076,8 @@ class RequestTests(unittest.TestCase):
                 patch.object(cli.drift, "forge", return_value={"state": "could-not-check", "behind": None,
                                                                "both": [], "references": []}), \
                 patch.object(cli, "scan_files", return_value=list(checks)), patch.object(engine, "started", 0), \
-                patch.object(engine, "invoke", return_value=answer) as model, \
+                patch.object(engine, "invoke", **({"side_effect": engine.ModelFailure("No answer")} if failure
+                                                  else {"return_value": answer})) as model, \
                 patch.object(cli, "post_comment", side_effect=lambda *a, **k: posts.append(a[3])), \
                 patch.object(cli.forge_status, "outcome", return_value="skipped"), \
                 patch.object(cli.inline, "outcome", return_value={}):
@@ -1111,13 +1128,28 @@ class RequestTests(unittest.TestCase):
         # The review's own static check of the lockfile is there too, by tool and path, ahead of the local one.
         rows = entry["evidence"]["checks"]
         self.assertEqual([(row["tool"], row["path"]) for row in rows], [("osv-scanner", "uv.lock"), ("shellcheck", "deploy.sh")])
-        self.assertEqual((rows[1], entry["evidence"]["tests"]), (dict(check, findings=0), []))
+        self.assertEqual((rows[1], entry["evidence"]["tests"], entry["evidence"]["omitted"]),
+                         (dict(check, findings=0), [], 0))
         # Settled after the passes: every file with a text patch was shown, the binary one without a patch
         # is outside the review, and the deleted file, absent from this checkout, could not be read there.
         self.assertEqual(entry["coverage"], {"shown": ["README.md", "src/app/api.py", "src/app/store.py",
                                                         "tests/test_store.py", "uv.lock"],
                                             "degraded": [], "failed": [], "not_reviewable": ["src/app/old.py"],
                                             "omitted": ["img.png"]})
+
+    def test_the_walkthrough_s_coverage_is_settled_after_the_passes_not_before_them(self):
+        # A pass that fails leaves every path it planned (the lockfile with them, only counted) failed and
+        # degraded, and those groups are the report's only once the passes are over: a coverage recorded
+        # before them would hold neither.
+        failed, _, posts, calls = self.review("always", failure=True)
+        self.assertEqual((failed["state"], calls), ("model-unavailable", 1))
+        coverage = failed["walkthrough"]["coverage"]
+        self.assertEqual(coverage["failed"], ["README.md", "src/app/api.py", "src/app/store.py", "tests/test_store.py",
+                                              "uv.lock"])
+        self.assertEqual(coverage["degraded"], coverage["failed"])
+        self.assertEqual((coverage["shown"], coverage["not_reviewable"], coverage["omitted"]),
+                         ([], ["src/app/old.py"], ["img.png"]))
+        self.assertNotIn("Suggested reading order", posts[0])
 
     def test_files_that_could_not_be_read_leave_the_offer_for_the_next_review(self):
         def reader(*args):

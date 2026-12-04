@@ -439,14 +439,18 @@ def symbols(lines):
 class StoryInput:
     """What a walkthrough is made from: the change and what the review knows of it, under one version.
 
-    `files` are the change's files with their patches, `head` and `base` the commits they are bound to.
+    `files` are the change's files with their patches. `head` is the commit the input is bound to: a plan
+    whose input names another head than the one its whole files are read at is refused. `base` only names
+    the commit the patch was made against, as the change reports it, and is recorded, not checked: the
+    whole files are read at the patch's own base commit, which can differ, and `base` is not always a SHA.
     `coverage` is the review's coverage of the change in its report's groups, each a sorted list of paths:
     `shown` (the files its passes showed, whose count the report keeps as `coverage.reviewed`), `degraded`
     (skipped for the token budget), `failed` (a pass failed on them), `not_reviewable` (no text to show) and
     `omitted` (outside the review). `evidence` holds the checks the review ran at the head, one row each
-    (tool, file, state, finding count and, where it could not check, the reason), under `checks`. The
-    review packet carries no test results, so `tests` is there and empty, never absent. Both are recorded
-    on the walkthrough as they came and change no step.
+    (tool, file, state, finding count and, where it could not check, the reason), under `checks`: at most
+    KEPT_CHECKS of them, with those left out counted in `omitted`. The review packet carries no test
+    results, so `tests` is there and empty, never absent. Both are recorded on the walkthrough as they
+    came and change no step.
     """
     version: int
     head: str
@@ -457,7 +461,8 @@ class StoryInput:
 
 
 EMPTY_COVERAGE = {"shown": [], "degraded": [], "failed": [], "not_reviewable": [], "omitted": []}
-EMPTY_EVIDENCE = {"checks": [], "tests": []}
+# Static checks come from CI-reported tool and path pairs, which a large change can hold thousands of.
+KEPT_CHECKS = 500
 
 
 def coverage_of(report, shown=()):
@@ -472,11 +477,15 @@ def evidence_of(report):
     """The checks the review ran at the head, from its report: `checks` and `static_checks`, one compact row each.
 
     The packet carries no test results, so `tests` is there and empty. Where a check could not run, its
-    reason is kept; its findings are counted, not copied: the report has them.
+    reason is kept; its findings are counted, not copied: the report has them. A row that is not a dict
+    is skipped, and the rows are sorted by their tool and path as text, so a malformed one drops no
+    walkthrough. At most KEPT_CHECKS rows are kept; the rest are counted in `omitted`.
     """
     rows = []
     for check in [*report.get("checks", ()), *report.get("static_checks", ())]:
-        # A count only of a list: a malformed row says nothing and drops no walkthrough.
+        if not isinstance(check, dict):
+            continue
+        # A count only of a list: anything else says nothing.
         findings = check.get("findings")
         row = {"tool": check.get("tool"), "path": check.get("path"), "state": check.get("state"),
                "findings": len(findings) if isinstance(findings, list) else 0}
@@ -484,18 +493,18 @@ def evidence_of(report):
             if check.get(key):
                 row[key] = check[key]
         rows.append(row)
-    rows.sort(key=lambda row: (row["tool"] or "", row["path"] or "", row.get("source") or ""))
-    return {"checks": rows, "tests": []}
+    rows.sort(key=lambda row: (str(row["tool"] or ""), str(row["path"] or ""), str(row.get("source") or "")))
+    return {"checks": rows[:KEPT_CHECKS], "omitted": len(rows[KEPT_CHECKS:]), "tests": []}
 
 
 def story_input(files, head, base="", *, coverage=None, evidence=None):
-    """The versioned input of a plan: the change's `files` bound to `head` and `base`, with the review's
-    `coverage` and `evidence` as `coverage_of` and `evidence_of` read them from its report, or neither,
-    when the plan is made outside a review. The same arguments give the same input. Both are copied in
-    whole, so nothing that later changes the report or the empty defaults changes the input."""
+    """The versioned input of a plan: the change's `files`, the `head` it is bound to and the `base` the
+    patch was made against, with the review's `coverage` and `evidence` as `coverage_of` and `evidence_of`
+    read them from its report, or both empty when the plan is made outside a review. The same arguments
+    give the same input. The empty groups are made fresh each time; the plan copies both in whole."""
     return StoryInput(INPUT_VERSION, head, base, tuple(files),
-                      copy.deepcopy(coverage if coverage is not None else EMPTY_COVERAGE),
-                      copy.deepcopy(evidence if evidence is not None else EMPTY_EVIDENCE))
+                      coverage if coverage is not None else coverage_of({}),
+                      evidence if evidence is not None else evidence_of({}))
 
 
 def plan(packet, read=None):
