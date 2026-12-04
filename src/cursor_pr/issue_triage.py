@@ -2,6 +2,7 @@
 import asyncio
 from bisect import bisect_right
 from contextlib import closing
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 import json
 import logging
@@ -15,26 +16,53 @@ from . import requester_access, source, triage
 
 log = logging.getLogger(__name__)
 API = "https://api.github.com"
-PAGE_SIZE = 100
+# Powers of two let an oversized page be retried at the same offset with a smaller page.
+PAGE_SIZE = 64
 PAGES_PER_TURN = 3
 DISCOVERY_SECONDS = 15
 REPORT_SECONDS = 20
 CHECKPOINT_OVERLAP = timedelta(seconds=15)
+OVERSIZE_BACKOFF = timedelta(minutes=1)
+PRUNE_LIMIT = 256
 # A GitHub list page includes comment bodies. Keep the response bounded separately from the page count.
 LIST_BYTES = 8 * 1024 * 1024
 VISIBILITY = {"private": 0, "internal": 1, "public": 2}
 SCHEMA = (
     """CREATE TABLE IF NOT EXISTS issue_triage_cursor (
-        project TEXT PRIMARY KEY, since TEXT NOT NULL, policy TEXT NOT NULL
+        project TEXT PRIMARY KEY, since TEXT NOT NULL, policy TEXT NOT NULL, activated TEXT,
+        scan_start TEXT, page INTEGER NOT NULL DEFAULT 1, page_size INTEGER NOT NULL DEFAULT 64,
+        retry_after TEXT
     )""",
     """CREATE TABLE IF NOT EXISTS issue_triage_requests (
         project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
         author INTEGER NOT NULL, created TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
         consumed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project, comment)
     )""",
+    """CREATE INDEX IF NOT EXISTS issue_triage_ready ON issue_triage_requests (project, attempts, comment)
+        WHERE consumed=0 AND attempts<3""",
+    """CREATE INDEX IF NOT EXISTS issue_triage_terminal ON issue_triage_requests (project, created, comment)
+        WHERE consumed=1 OR attempts>=3""",
 )
 ERRORS = (httpx.HTTPError, source.ReviewError, triage.TriageError, OSError, ValueError, KeyError,
           TypeError, AttributeError, RecursionError, subprocess.SubprocessError)
+
+
+@dataclass(frozen=True)
+class Scan:
+    since: datetime
+    started: datetime | None
+    page: int = 1
+    size: int = PAGE_SIZE
+    retry_after: datetime | None = None
+
+    def smaller_page(self):
+        size = self.size // 2
+        offset = (self.page - 1) * self.size
+        return replace(self, page=offset // size + 1, size=size)
+
+
+def forge_time(stamp):
+    return stamp.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def repo_path(project):
@@ -44,14 +72,17 @@ def repo_path(project):
 def timestamp(value):
     if not isinstance(value, str) or len(value) != 20 or not value.endswith("Z"):
         raise ValueError("Invalid GitHub timestamp")
-    return datetime.fromisoformat(value)
+    result = datetime.fromisoformat(value)
+    if forge_time(result) != value:
+        raise ValueError("Invalid GitHub timestamp")
+    return result
 
 
 def now():
     return datetime.now(timezone.utc).replace(microsecond=0)
 
 
-def request(project, note, since):
+def request(project, note, after):
     if not isinstance(note, dict) or not isinstance(note.get("body"), str) or note["body"].strip() != "/triage":
         return None
     user = note.get("user")
@@ -66,7 +97,7 @@ def request(project, note, since):
             or not requester_access.same_url(note.get("html_url"), f"{project.url}/issues/{number}#issuecomment-{comment}")):
         return None
     try:
-        if timestamp(note.get("created_at")) < since:
+        if timestamp(note.get("created_at")) <= after:
             return None
     except ValueError:
         return None
@@ -88,26 +119,62 @@ def github(project, operation, *args, seconds):
     return asyncio.run(call())
 
 
-async def discover(client, project, since):
-    """Read oldest updates first. Overlap the final second of capped reads so timestamp ties survive."""
-    started = now()
-    candidates = []
-    for page in range(1, PAGES_PER_TURN + 1):
-        rows = await requester_access.get(client, f"{repo_path(project)}/issues/comments", limit=LIST_BYTES,
-                                          response_type=list, params={"per_page": PAGE_SIZE, "page": page,
-                                          "sort": "updated", "direction": "asc",
-                                          "since": since.strftime("%Y-%m-%dT%H:%M:%SZ")})
-        if len(rows) > PAGE_SIZE:
-            raise ValueError("Invalid GitHub comment page")
-        candidates.extend(candidate for note in rows if (candidate := request(project, note, since)) is not None)
-        if len(rows) < PAGE_SIZE:
-            return candidates, max(since, started - CHECKPOINT_OVERLAP)
-    if not isinstance(rows[-1], dict):
-        raise ValueError("Invalid GitHub comment row")
-    next_since = timestamp(rows[-1].get("updated_at")) - timedelta(seconds=1)
-    if next_since <= since:
-        log.warning("Issue triage comment listing reached its page limit for %s", project.key)
-    return candidates, max(since, min(started, next_since))
+async def discover(client, project, scan, activated):
+    """Read one page of the current ascending scan and return its durable continuation."""
+    rows = await requester_access.get(client, f"{repo_path(project)}/issues/comments", limit=LIST_BYTES,
+                                      response_type=list, params={"per_page": scan.size, "page": scan.page,
+                                      "sort": "updated", "direction": "asc", "since": forge_time(scan.since)})
+    if len(rows) > scan.size:
+        raise ValueError("Invalid GitHub comment page")
+    after = max(activated, scan.since)
+    candidates = [candidate for note in rows if (candidate := request(project, note, after)) is not None]
+    if len(rows) == scan.size:
+        # Continue the same query even if every record has one timestamp. Finish before moving
+        # the time boundary, and overlap the start of the scan so later updates are encountered again.
+        return candidates, replace(scan, page=scan.page + 1, retry_after=None)
+    return candidates, Scan(max(scan.since, scan.started - CHECKPOINT_OVERLAP), None, size=scan.size)
+
+
+def save_scan(db, key, scan, candidates=()):
+    with db:
+        db.executemany("""INSERT OR IGNORE INTO issue_triage_requests (project, number, comment, author, created)
+            VALUES (?, ?, ?, ?, ?)""", ((key, *job) for job in candidates))
+        db.execute("""UPDATE issue_triage_cursor SET since=?, scan_start=?, page=?, page_size=?, retry_after=?
+            WHERE project=?""", (scan.since.isoformat(), scan.started.isoformat() if scan.started is not None else None,
+                                  scan.page, scan.size,
+                                  scan.retry_after.isoformat() if scan.retry_after is not None else None, key))
+
+
+def scan_comments(db, project, scan, activated):
+    if scan.retry_after is not None and now() < scan.retry_after:
+        return scan
+    if scan.started is None:
+        scan = replace(scan, started=now())
+    deadline = time.monotonic() + DISCOVERY_SECONDS
+    for _ in range(PAGES_PER_TURN):
+        remaining = deadline - time.monotonic()
+        if remaining < 1:
+            break
+        try:
+            candidates, scan = github(project, discover, scan, activated, seconds=remaining)
+        except requester_access.ResponseTooLarge:
+            if scan.size > 1:
+                scan = scan.smaller_page()
+                save_scan(db, project.key, scan)
+                continue
+            # No further reduction is possible, and the row may hold a valid request. Keep the
+            # position with a cooldown instead of skipping unknown data or polling it every cycle.
+            scan = replace(scan, retry_after=now() + OVERSIZE_BACKOFF)
+            save_scan(db, project.key, scan)
+            log.warning("Issue triage singleton comment page exceeded its byte limit for %s", project.key)
+            break
+        except ERRORS as err:
+            log.warning("Issue triage discovery failed for %s (%s)", project.key, type(err).__name__)
+            break
+        save_scan(db, project.key, scan, candidates)
+        if scan.page == 1:
+            break
+    return scan
 
 
 def summary(number, report):
@@ -124,8 +191,8 @@ def summary(number, report):
             f"{incomplete}\n\nThis report is advisory.")
 
 
-async def publish(client, project, job, body, claim, setup_changed):
-    number, comment, _, created = job
+async def publish(client, project, job, body, claim, setup_changed, activated):
+    number, comment, *_ = job
     repo = repo_path(project)
     expected = f"{project.url}/issues/{number}"
     issue = await requester_access.get(client, f"{repo}/issues/{number}", limit=LIST_BYTES, missing_ok=True)
@@ -140,7 +207,7 @@ async def publish(client, project, job, body, claim, setup_changed):
             or VISIBILITY.get(metadata["visibility"], 3) > VISIBILITY[project.visibility]):
         return False
     note = await requester_access.get(client, f"{repo}/issues/comments/{comment}", missing_ok=True)
-    if request(project, note, timestamp(created)) != job:
+    if request(project, note, activated) != job:
         return False
     if setup_changed() or not claim():
         return None
@@ -156,29 +223,47 @@ def reconcile(path, projects):
     with closing(sqlite3.connect(path)) as db, db:
         if not projects and db.execute("SELECT 1 FROM sqlite_master WHERE name='issue_triage_cursor'").fetchone() is None:
             return
+        db.execute("BEGIN IMMEDIATE")
         for statement in SCHEMA:
             db.execute(statement)
+        columns = {row[1] for row in db.execute("PRAGMA table_info(issue_triage_cursor)")}
+        activated = now().isoformat()
+        if "activated" not in columns:
+            # The old cursor overwrote its original activation time. Treat the upgrade as a new
+            # activation rather than trusting unsent comments with an unknown eligibility boundary.
+            db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN activated TEXT")
+            db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN scan_start TEXT")
+            db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN page INTEGER NOT NULL DEFAULT 1")
+            db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN page_size INTEGER NOT NULL DEFAULT 64")
+            db.execute("ALTER TABLE issue_triage_cursor ADD COLUMN retry_after TEXT")
+            db.execute("UPDATE issue_triage_cursor SET since=?, activated=?", (activated, activated))
+            db.execute("UPDATE issue_triage_requests SET consumed=1 WHERE consumed=0")
         policies = dict(db.execute("SELECT project, policy FROM issue_triage_cursor"))
         for key, previous in policies.items():
             if projects.get(key) != previous:
                 db.execute("UPDATE issue_triage_requests SET consumed=1 WHERE project=? AND consumed=0", (key,))
                 db.execute("DELETE FROM issue_triage_cursor WHERE project=?", (key,))
-        db.executemany("INSERT OR IGNORE INTO issue_triage_cursor VALUES (?, ?, ?)",
-                       ((key, now().isoformat(), policy) for key, policy in projects.items()))
+        db.executemany("""INSERT OR IGNORE INTO issue_triage_cursor
+            (project, since, policy, activated, page_size) VALUES (?, ?, ?, ?, ?)""",
+                       ((key, activated, policy, activated, PAGE_SIZE) for key, policy in projects.items()))
 
 
 def process(path, project, setup_changed):
     try:
         with closing(sqlite3.connect(path)) as db:
-            since, = db.execute("SELECT since FROM issue_triage_cursor WHERE project=?", (project.key,)).fetchone()
-            try:
-                candidates, checkpoint = github(project, discover, datetime.fromisoformat(since), seconds=DISCOVERY_SECONDS)
-                with db:
-                    db.executemany("""INSERT OR IGNORE INTO issue_triage_requests (project, number, comment, author, created)
-                        VALUES (?, ?, ?, ?, ?)""", ((project.key, *job) for job in candidates))
-                    db.execute("UPDATE issue_triage_cursor SET since=? WHERE project=?", (checkpoint.isoformat(), project.key))
-            except ERRORS as err:
-                log.warning("Issue triage discovery failed for %s (%s)", project.key, type(err).__name__)
+            since, activated, started, page, size, retry_after = db.execute("""SELECT since, activated, scan_start,
+                page, page_size, retry_after FROM issue_triage_cursor WHERE project=?""", (project.key,)).fetchone()
+            activation = datetime.fromisoformat(activated)
+            scan = Scan(datetime.fromisoformat(since), datetime.fromisoformat(started) if started else None,
+                        page, size, datetime.fromisoformat(retry_after) if retry_after else None)
+            scan = scan_comments(db, project, scan, activation)
+            with db:
+                # A completed scan never admits a comment at or before its next boundary, even if a
+                # stale forge response returns it. Keep queued rows and prune only terminal history.
+                db.execute("""DELETE FROM issue_triage_requests WHERE project=? AND comment IN (
+                    SELECT comment FROM issue_triage_requests WHERE project=? AND (consumed=1 OR attempts>=3)
+                    AND created<=? ORDER BY created, comment LIMIT ?
+                )""", (project.key, project.key, forge_time(scan.since), PRUNE_LIMIT))
             job = db.execute("""SELECT number, comment, author, created FROM issue_triage_requests
                 WHERE project=? AND consumed=0 AND attempts<3 ORDER BY attempts, comment LIMIT 1""",
                              (project.key,)).fetchone()
@@ -203,7 +288,7 @@ def process(path, project, setup_changed):
                 if setup_changed():
                     return
                 if author in project.requesters:
-                    result = github(project, publish, job, summary(number, report), claim, setup_changed,
+                    result = github(project, publish, job, summary(number, report), claim, setup_changed, activation,
                                     seconds=requester_access.REQUEST_SECONDS)
                     if result is not False:
                         return
@@ -221,7 +306,7 @@ def run(projects, jobs, setup_changed):
     """Only one project's discovery and one issue report can delay the next review cycle."""
     enabled = {key: json.dumps([p.visibility, sorted(p.requesters)]) for key, p in projects.items()
                if p.issue_triage and p.provider == "github" and p.url == "https://github.com/" + p.slug}
-    if setup_changed():
+    if enabled and setup_changed():
         return
     if enabled != jobs.issue_triage_configuration:
         try:

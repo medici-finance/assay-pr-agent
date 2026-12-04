@@ -846,11 +846,13 @@ On an open, unlocked issue, an allowlisted account can post a new comment contai
 `/triage`. The bot replies with a short advisory report and uses no model. It checks the current
 comment, issue and repository visibility before sending the reply. This command supports GitHub
 issues. For this command, only the configured numeric IDs authorize requests, regardless of the
-review requester policy. The poller ignores comments predating activation. Disabling triage or
-changing the requester allowlist discards pending commands once the poller observes the change.
+review requester policy. A command must be created in a later UTC second than activation.
+Disabling triage or changing the requester allowlist discards pending commands once the
+poller observes the change.
 The operator CLI above provides the detailed report on GitHub and GitLab. The poller checks one
-enabled project and handles at most one triage request per cycle. If a reply fails to appear,
-posting a new command starts a new request.
+enabled project and handles at most one triage request per cycle. It resumes larger comment
+listings on later cycles and requests fewer comments per page if a response exceeds its byte
+limit. If a reply fails to appear, posting a new command starts a new request.
 
 ### Static analysis
 
