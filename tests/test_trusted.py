@@ -31,8 +31,9 @@ def trusted_script_digest(script, meta):
 CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git push "
                        "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
 CODE_EXAMPLE = re.compile(
-    r"^[ \t]*(`{3,}|~{3,})[^\n]*\n(.*?)^[ \t]*\1[ \t]*$|"
-    r"(?<!`)(`+)(?!`)([^\n]*?)\3(?!`)",
+    r"^[ \t]*(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
+    r"(?P<block>.*?)^[ \t]*(?P=fence)(?P=marker)*[ \t]*$|"
+    r"(?<!`)(?P<ticks>`+)(?!`)(?P<span>.*?)(?P=ticks)(?!`)",
     re.MULTILINE | re.DOTALL,
 )
 PUSH_EXAMPLE = re.compile(r"\bgit(?:-push\b|[ \t]+[^\n`]*?\bpush\b)")
@@ -43,11 +44,11 @@ def documented_push_recipes(section):
     count = 0
     unexpected = []
     for match in CODE_EXAMPLE.finditer(section):
-        fence, block, ticks, span = match.groups()
-        if ticks == "`" and span == CHECKED_PUSH_RECIPE:
+        span = match["span"]
+        if match["ticks"] == "`" and span == CHECKED_PUSH_RECIPE:
             count += 1
         else:
-            code = block if fence is not None else span
+            code = match["block"] if span is None else span.replace("\n", " ")
             unexpected.extend(PUSH_EXAMPLE.findall(code.replace("\\\n", "")))
     return count, unexpected
 
@@ -597,6 +598,16 @@ class RecipeTests(unittest.TestCase):
             with self.subTest(example=example):
                 section = f"{allowed}\n\n```sh\n{example}\n```"
                 count, unexpected = documented_push_recipes(section)
+                self.assertEqual(count, 1)
+                self.assertEqual(len(unexpected), 1)
+
+    def test_push_examples_with_longer_closing_fences_or_multiline_spans(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        for example in ("```sh\ngit push <remote> HEAD:<branch>\n````",
+                        "~~~sh\ngit push <remote> HEAD:<branch>\n~~~~",
+                        "`git\n push <remote> HEAD:<branch>`"):
+            with self.subTest(example=example):
+                count, unexpected = documented_push_recipes(f"{allowed}\n\n{example}")
                 self.assertEqual(count, 1)
                 self.assertEqual(len(unexpected), 1)
 
