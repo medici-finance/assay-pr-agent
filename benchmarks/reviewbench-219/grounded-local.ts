@@ -130,7 +130,10 @@ for(;;){
     const candidateHash=digest(raw);
     if (pinned) verifyPinned(tier,key,raw,candidateHash);
     const saved=readIfPresent(scorePath);
-    if (saved!==null && JSON.parse(saved.toString("utf8")).candidate_sha256===candidateHash) continue;
+    if (saved!==null) {
+      const savedHash=JSON.parse(saved.toString("utf8")).candidate_sha256;
+      if (savedHash===candidateHash || (!pinned && savedHash===undefined)) continue;
+    }
     await grade(tier,key,raw,candidateHash);
     console.log("Scored",tier,key);
     graded=true;

@@ -85,6 +85,18 @@ with tempfile.TemporaryDirectory() as tmp:
     resumed = judge(good)
     if resumed.returncode or len(list((run / "judge-attempts").glob("*.json"))) != attempts:
         raise AssertionError("a legacy run can resume with only its saved score")
+    score_file = run / "regular/grounded" / (key + ".json")
+    original_score = score_file.read_bytes()
+    historical_score = json.loads(original_score)
+    del historical_score["candidate_sha256"]
+    hashless_score = json.dumps(historical_score).encode()
+    score_file.write_bytes(hashless_score)
+    write_candidate("regular", "Fixture finding alongside a legacy score without a hash")
+    resumed = judge(good)
+    if (resumed.returncode or score_file.read_bytes() != hashless_score
+            or len(list((run / "judge-attempts").glob("*.json"))) != attempts):
+        raise AssertionError("an unpinned hashless score must be reused without invoking the judge")
+    score_file.write_bytes(original_score)
     write_candidate("regular", "A changed synthetic finding")
     completed = judge(good)
     if completed.returncode:
