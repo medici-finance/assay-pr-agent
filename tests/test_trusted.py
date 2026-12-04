@@ -30,12 +30,12 @@ def trusted_script_digest(script, meta):
 
 CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git push "
                        "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
-CODE_EXAMPLE = re.compile(
+FENCED_CODE = re.compile(
     r"^[ \t]*(?P<fence>(?P<marker>`|~)(?P=marker){2,})[^\n]*\n"
-    r"(?P<block>.*?)^[ \t]*(?P=fence)(?P=marker)*[ \t]*$|"
-    r"(?<!`)(?P<ticks>`+)(?!`)(?P<span>.*?)(?P=ticks)(?!`)",
+    r"(?P<block>.*?)^[ \t]*(?P=fence)(?P=marker)*[ \t]*$",
     re.MULTILINE | re.DOTALL,
 )
+INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
 PUSH_EXAMPLE = re.compile(r"\bgit(?:-push\b|[ \t]+[^\n`]*?\bpush\b)")
 
 
@@ -43,13 +43,18 @@ def documented_push_recipes(section):
     """Count the exact inline recipe and flag other code examples that name a Git push."""
     count = 0
     unexpected = []
-    for match in CODE_EXAMPLE.finditer(section):
-        span = match["span"]
-        if match["ticks"] == "`" and span == CHECKED_PUSH_RECIPE:
-            count += 1
-        else:
-            code = match["block"] if span is None else span.replace("\n", " ")
-            unexpected.extend(PUSH_EXAMPLE.findall(code.replace("\\\n", "")))
+
+    def check_fence(match):
+        unexpected.extend(PUSH_EXAMPLE.findall(match["block"].replace("\\\n", "")))
+        return "\n\n"
+
+    prose = FENCED_CODE.sub(check_fence, section)
+    for paragraph in re.split(r"\n[ \t]*\n", prose):
+        for ticks, span in INLINE_CODE.findall(paragraph):
+            if ticks == "`" and span == CHECKED_PUSH_RECIPE:
+                count += 1
+            else:
+                unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\n", " ")))
     return count, unexpected
 
 
@@ -605,7 +610,8 @@ class RecipeTests(unittest.TestCase):
         allowed = f"`{CHECKED_PUSH_RECIPE}`"
         for example in ("```sh\ngit push <remote> HEAD:<branch>\n````",
                         "~~~sh\ngit push <remote> HEAD:<branch>\n~~~~",
-                        "`git\n push <remote> HEAD:<branch>`"):
+                        "`git\n push <remote> HEAD:<branch>`",
+                        "An unmatched ` tick.\n\n```sh\ngit push <remote> HEAD:<branch>\n```"):
             with self.subTest(example=example):
                 count, unexpected = documented_push_recipes(f"{allowed}\n\n{example}")
                 self.assertEqual(count, 1)
