@@ -1,5 +1,5 @@
 {
-  "updated": "2026-12-03 20:47 CST",
+  "updated": "2026-12-03 22:22 CST",
   "public_prs": 219,
   "paired_scored": 219,
   "reviewer_model": "Codex GPT-6.2 Sol",
@@ -131,11 +131,14 @@
           },
           "states": {
             "not-needed": 219
-          },
-          "removed": null
+          }
         },
         "unverified": {
           "total": 36,
+          "without": 0
+        },
+        "unlabelled": {
+          "total": 330,
           "without": 0
         },
         "cap_omitted": {
@@ -270,11 +273,14 @@
           "states": {
             "filtered": 211,
             "not-needed": 8
-          },
-          "removed": 48
+          }
         },
         "unverified": {
           "total": 618,
+          "without": 0
+        },
+        "unlabelled": {
+          "total": 0,
           "without": 0
         },
         "cap_omitted": {

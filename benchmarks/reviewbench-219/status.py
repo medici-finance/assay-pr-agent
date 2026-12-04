@@ -34,6 +34,8 @@ def accounted(receipt):
     check=receipt.get("verification")
     check=check if isinstance(check,dict) else {}
     omitted=receipt.get("omitted")
+    findings=receipt.get("findings")
+    labelled=isinstance(findings,list)
     return {"dropped":length(dropped),
             "dropped_by_reason":dict(Counter(row["reason"] for row in dropped)) if isinstance(dropped,list) else None,
             "omitted":length(omitted),"omitted_files":None if not isinstance(omitted,list) else ";".join(omitted),
@@ -42,8 +44,10 @@ def accounted(receipt):
             "verification_state":check.get("state") if isinstance(check.get("state"),str) else "",
             "verification_before":check.get("before"),
             "verification_after":check.get("after"),
-            "unverified":None if not isinstance(receipt.get("findings"),list)
-            else sum(finding.get("verification_status")=="unverified" for finding in receipt["findings"]),
+            # A status is the verifier's where a verification pass ran and the review model's own label
+            # where none did; findings without one are counted apart.
+            "unverified":sum(finding.get("verification_status")=="unverified" for finding in findings) if labelled else None,
+            "unlabelled":sum("verification_status" not in finding for finding in findings) if labelled else None,
             "cap_omitted":receipt.get("omitted_findings")}
 def total(values):
     """The sum of what the receipts recorded, and how many of them recorded nothing."""
@@ -83,9 +87,9 @@ def check(summary,reasons):
         agree(a["strict_precision"],ratio(a["matchedTP"],a["findings"]),f"{t}/strict precision")
         agree(grounded["micro"]["recall"],ratio(grounded["coveredTP"],grounded["goldenTP"]),f"{t}/recall")
         sums={column:sum(int(row[column]) for row in selected if row[column]) for column in
-              ("dropped","omitted","degraded_files","unverified","cap_omitted","verification_before","verification_after")}
+              ("dropped","omitted","degraded_files","unverified","unlabelled","cap_omitted","verification_before","verification_after")}
         for column,expected in (("dropped",a["dropped"]),("omitted",a["omitted"]),("degraded_files",a["degraded_files"]),
-                                ("unverified",a["unverified"]),("cap_omitted",a["cap_omitted"]),
+                                ("unverified",a["unverified"]),("unlabelled",a["unlabelled"]),("cap_omitted",a["cap_omitted"]),
                                 ("verification_before",a["verification"]["verification_before"]),
                                 ("verification_after",a["verification"]["verification_after"])):
             recorded=[row for row in selected if row[column]]
@@ -155,7 +159,7 @@ reasons=sorted(reasons)
 columns=["tier","case","state","delivered","seconds","calls","findings","unmatched","input_tokens","cached_input_tokens","output_tokens"]
 columns+=[f"{severity}_{c}" for severity in severities for c in ("goldenTP","coveredTP","matched","matchedTP")]
 columns+=["dropped",*[f"dropped_{reason.replace(' ','_')}" for reason in reasons],
-          "omitted","omitted_files","degraded_files","verification_state","verification_before","verification_after","unverified","cap_omitted"]
+          "omitted","omitted_files","degraded_files","verification_state","verification_before","verification_after","unverified","unlabelled","cap_omitted"]
 def cell(row,column):
     if column.startswith("dropped_"):
         # A receipt with a dropped list and no row of this reason dropped none for it; one without the list
@@ -168,8 +172,6 @@ for t in tiers:
     published=summary["tiers"][t]
     verification={key:total([row[key] for row in selected]) for key in ("verification_before","verification_after")}
     verification["states"]=dict(Counter(row["verification_state"] for row in selected))
-    verification["removed"]=(verification["verification_before"]["total"]-verification["verification_after"]["total"]
-                             if verification["verification_before"]["total"] is not None else None)
     published["accounting"]={"findings":published["paired_findings"],"matchedTP":published["grounded"]["all"]["matchedTP"],
         "unmatched":sum(row["unmatched"] for row in selected),
         "strict_precision":ratio(published["grounded"]["all"]["matchedTP"],published["paired_findings"]),
@@ -178,6 +180,7 @@ for t in tiers:
                                           for row in selected]) for reason in reasons},
         "omitted":total([row["omitted"] for row in selected]),"degraded_files":total([row["degraded_files"] for row in selected]),
         "verification":verification,"unverified":total([row["unverified"] for row in selected]),
+        "unlabelled":total([row["unlabelled"] for row in selected]),
         "cap_omitted":total([row["cap_omitted"] for row in selected])}
 for severity in ("high","all","medium","low"):
     for t in tiers:
@@ -194,20 +197,20 @@ closure=(f" On max, {after} kept by verification less {omitted} omitted by the c
          if after is not None and omitted is not None and after-omitted==cap["findings"] else
          f" On max, {after} kept by verification, {cap['findings']} findings scored and {omitted} cap omissions recorded on {len(paired)-cap['cap_omitted']['without']} receipts; the three do not close.")
 lines+=["","## What the pipeline did to the findings","",
-        "Read from the per-PR receipts and summed per tier; the per-PR cells are in `assignments.csv`. A receipt without a field is counted as such, never as zero. Degraded files are reviewable files that the token limit or a failed pass left out of a review that ran; omitted files are outside the review’s coverage. Verification runs on the max tier only: `before` is the finding count ahead of the verification pass and `after` what it kept. Unverified findings stayed without a confirmation. Cap omissions are the findings the tier’s finding limit removed after verification; a receipt records them only when its limit removed something."+closure,"",
+        "Read from the per-PR receipts and summed per tier; the per-PR cells are in `assignments.csv`. A receipt without a field is counted as such, never as zero. Degraded files are reviewable files that the token limit or a failed pass left out of a review that ran; omitted files are outside the review’s coverage. Verification runs on the max tier only: `before` is the finding count ahead of the verification pass and `after` what it kept. Unverified findings stayed without a confirmation; where no verification pass ran, that is the review model’s own label, and the findings without a status are counted apart. Cap omissions are the findings the tier’s finding limit removed after verification; a receipt records them only when its limit removed something."+closure,"",
         "| Tier | Findings | TP | Unmatched | Grounded precision | Strict precision | Dropped | Omitted files | Degraded files | Verification before → after | Unverified findings | Cap omissions |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|"]
 for t in tiers:
     a=summary["tiers"][t]["accounting"]
     verification=a["verification"]
     verified=(f"{verification['verification_before']['total']} → {verification['verification_after']['total']} on {verification['states'].get('filtered',0)} PRs"
-              if verification["removed"] is not None else "—")
+              if verification["verification_before"]["total"] is not None else "—")
     if verification["states"].get("filtered",0)!=len(paired):
         verified+=f" ({len(paired)-verification['states'].get('filtered',0)} PRs not verified)"
-    lines.append(f"| {t} | {a['findings']} | {a['matchedTP']} | {a['unmatched']} | {percent(summary['tiers'][t]['grounded']['all']['micro']['precision'])} | {percent(a['strict_precision'])} | {counted(a['dropped'])} | {counted(a['omitted'])} | {counted(a['degraded_files'])} | {verified} | {counted(a['unverified'])} | {counted(a['cap_omitted'])} |")
-unlabelled=[t for t in tiers if not summary["tiers"][t]["accounting"]["verification"]["states"].get("filtered")]
-if any(summary["tiers"][t]["accounting"]["unverified"]["total"] for t in unlabelled):
-    lines+=["",f"On {' and '.join(unlabelled)} no verification pass ran, so its unverified findings carry the label the review model gave them itself."]
+    unverified=counted(a["unverified"])
+    if a["unverified"]["total"] and not verification["states"].get("filtered"):
+        unverified+=f" (self-labelled; {a['unlabelled']['total']} unlabelled)"
+    lines.append(f"| {t} | {a['findings']} | {a['matchedTP']} | {a['unmatched']} | {percent(summary['tiers'][t]['grounded']['all']['micro']['precision'])} | {percent(a['strict_precision'])} | {counted(a['dropped'])} | {counted(a['omitted'])} | {counted(a['degraded_files'])} | {verified} | {unverified} | {counted(a['cap_omitted'])} |")
 lines+=["","| Dropped by reason | regular | max |","|---|---:|---:|"]
 lines+=[f"| {reason} | "+" | ".join(counted(summary["tiers"][t]["accounting"]["dropped_by_reason"][reason]) for t in tiers)+" |" for reason in reasons]
 lines+=["","A dropped row names its reason only; the receipts do not say whether a dropped finding would have matched a reference.","",

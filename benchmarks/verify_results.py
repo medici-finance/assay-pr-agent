@@ -115,6 +115,7 @@ def regular():
         verify(accounting["strict_precision"], tp / findings, f"{tier}/strict precision")
         for column, expected in (("dropped", accounting["dropped"]), ("omitted", accounting["omitted"]),
                                  ("degraded_files", accounting["degraded_files"]), ("unverified", accounting["unverified"]),
+                                 ("unlabelled", accounting["unlabelled"]),
                                  ("cap_omitted", accounting["cap_omitted"]),
                                  ("verification_before", accounting["verification"]["verification_before"]),
                                  ("verification_after", accounting["verification"]["verification_after"])):

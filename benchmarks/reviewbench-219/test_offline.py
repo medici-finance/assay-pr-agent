@@ -377,6 +377,10 @@ time.sleep(60)
                     full = tier == "max" and index == 1
                     findings = [{"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m",
                                  "verification_status": "unverified"} for _ in range(2)] if full else []
+                    if tier == "regular" and index == 0:
+                        findings = [{"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m",
+                                     "verification_status": "unverified"},
+                                    {"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m"}]
                     receipt = {"state": "degraded" if full else "reviewed", "delivered": tier,
                                "benchmark": {"elapsed_seconds": 1.0}, "model_invocations": 1,
                                "model_usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1},
@@ -406,8 +410,8 @@ time.sleep(60)
                 self.assertEqual(first[column], "", column)
             self.assertEqual([second[column] for column in ("dropped", "dropped_cited_line_outside_the_reviewed_patch",
                              "dropped_quoted_code_does_not_match_the_cited_lines", "omitted", "omitted_files", "degraded_files",
-                             "verification_state", "verification_before", "verification_after", "unverified", "cap_omitted")],
-                             ["2", "1", "1", "1", "c.png", "1", "filtered", "5", "3", "2", "1"])
+                             "verification_state", "verification_before", "verification_after", "unverified", "unlabelled", "cap_omitted")],
+                             ["2", "1", "1", "1", "c.png", "1", "filtered", "5", "3", "2", "0", "1"])
             # The same PR on the other tier recorded the list but no row of the second reason: zero, not blank.
             self.assertEqual(ledger["max", "owner_repo0_1-00000000"]["dropped_quoted_code_does_not_match_the_cited_lines"], "0")
             summary = json.loads((run / "results.json").read_bytes())
@@ -416,8 +420,9 @@ time.sleep(60)
             self.assertEqual((regular["dropped"], regular["omitted"], regular["cap_omitted"], regular["dropped_by_reason"][reasons[0]]),
                              (nothing,) * 4)
             self.assertEqual(regular["verification"]["verification_after"], nothing)
-            self.assertIsNone(regular["verification"]["removed"])
-            self.assertEqual(regular["unverified"], {"total": 0, "without": 0})
+            self.assertEqual(regular["unverified"], {"total": 1, "without": 0})
+            self.assertEqual(regular["unlabelled"], {"total": 1, "without": 0})
+            self.assertNotIn("removed", regular["verification"])
             self.assertEqual(regular["degraded_files"], {"total": 0, "without": 0})
             self.assertEqual(regular["verification"]["states"], {"": 219})
             for key, expected in (("dropped", {"total": 2, "without": 0}), ("omitted", {"total": 1, "without": 0}),
@@ -425,18 +430,20 @@ time.sleep(60)
                 self.assertEqual(max_[key], expected, key)
             self.assertEqual(max_["dropped_by_reason"][reasons[1]], {"total": 1, "without": 0})
             self.assertEqual(max_["verification"]["verification_after"], {"total": 3, "without": 218})
-            self.assertEqual(max_["verification"]["removed"], 2)
             self.assertEqual(max_["unverified"], {"total": 2, "without": 0})
+            self.assertEqual(max_["unlabelled"], {"total": 0, "without": 0})
             self.assertAlmostEqual(max_["strict_precision"], 1 / 2)
             report = (run / "results.md").read_text()
-            self.assertIn("| regular | 0 | 0 | 0 | — | — | — | — | 0 | — (219 PRs not verified) | 0 | — |", report)
+            self.assertIn("| 5 → 3 on 1 PRs (218 PRs not verified) | 2 | 1 (218 PRs without the field) |", report)
             self.assertIn("| max | 2 | 1 | 0 | 50.0% | 50.0% | 2 | 1 | 1 "
                           "| 5 → 3 on 1 PRs (218 PRs not verified) | 2 | 1 (218 PRs without the field) |", report)
             self.assertIn("| cited line outside the reviewed patch | — | 1 |", report)
             self.assertIn("| quoted code does not match the cited lines | — | 1 |", report)
             self.assertIn("On max, 3 kept by verification less 1 omitted by the cap is the 2 findings scored, "
                           "so the 218 receipts without the field omitted none.", report)
-            self.assertNotIn("no verification pass ran", report)
+            # Regular ran no verification pass: its one unverified finding is the review model's own label,
+            # and its one finding without a status is counted apart.
+            self.assertIn("| regular | 2 | 0 | 0 | — | 0.0% | — | — | 0 | — (219 PRs not verified) | 1 (self-labelled; 1 unlabelled) | — |", report)
             check, summary, reasons_ = namespace["check"], namespace["summary"], namespace["reasons"]
             summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.9
             with self.assertRaises(ValueError):
