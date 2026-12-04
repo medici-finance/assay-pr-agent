@@ -95,4 +95,15 @@ with tempfile.TemporaryDirectory() as tmp:
     completed = judge(good)
     if completed.returncode:
         raise RuntimeError(completed.stderr.decode()[-500:])
-    print(f"Validated {accepted} shared answer(s), fresh candidate scoring, and pre-judge pin verification")
+    attempts = len(list((run / "judge-attempts").glob("*.json")))
+    scored = judge(good)
+    if scored.returncode:
+        raise RuntimeError(scored.stderr.decode()[-500:])
+    candidate = json.loads(candidate_file.read_bytes())
+    (run / "regular" / "attempts" / key / (candidate["receipt_attempt"] + ".json")).unlink()
+    rejected = judge(good)
+    if rejected.returncode == 0 or b"reviewer receipt attempt is missing" not in rejected.stderr:
+        raise AssertionError("a saved score cannot be reused without its pinned receipt")
+    if len(list((run / "judge-attempts").glob("*.json"))) != attempts:
+        raise AssertionError("reusing or rejecting saved scores must not call the judge")
+    print(f"Validated {accepted} shared answer(s), fresh candidate scoring, and pin verification before judgment or reuse")

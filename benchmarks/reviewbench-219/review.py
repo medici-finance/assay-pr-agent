@@ -19,7 +19,8 @@ sys.dont_write_bytecode = True
 
 root = Path(__file__).resolve().parent
 pin = load_pin(root / "assay-pin.json")
-verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
+if pin["tag"] is not None:
+    verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
 commit = verify_package(pin)
 from cursor_pr import bench, cli, engine
 index, tier, repo = sys.argv[1:]

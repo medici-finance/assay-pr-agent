@@ -107,13 +107,13 @@ for(;;){
       continue;
     }
     const candidateHash=digest(raw);
-    const saved=readIfPresent(path.join(dir,"grounded",key+".json"));
-    if (saved!==null && JSON.parse(saved.toString("utf8")).candidate_sha256===candidateHash) continue;
     if (pinned) {
       const verified=spawnSync("python3",[validator!,root,tier,key],{input:raw,encoding:"utf8",stdio:["pipe","pipe","inherit"]});
       if (verified.status!==0 || verified.stdout.trim()!==candidateHash)
         throw Error("Candidate verification failed for "+tier+" "+key);
     }
+    const saved=readIfPresent(path.join(dir,"grounded",key+".json"));
+    if (saved!==null && JSON.parse(saved.toString("utf8")).candidate_sha256===candidateHash) continue;
     await grade(tier,key,raw,candidateHash);
     console.log("Scored",tier,key);
     graded=true;
