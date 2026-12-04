@@ -40,10 +40,13 @@ HTML_CODE = re.compile(r"<code(?:\s[^>]*)?>(.*?)</code\s*>", re.IGNORECASE | re.
 PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n]*?[ \t]+)?['"]?push\b)""")
 
 # Outside code, require a history-changing option or refspec on the same line.
-# A conventional remote may precede an option, but prose such as "push with --force" is not a recipe.
+# A URL or conventional remote may stand alone. A custom name requires a separate ref
+# so a phrase such as "git push with --force" is not classified as a recipe.
+PROSE_REMOTE = r"""(?:origin|upstream|<remote>|(?:https?://|ssh://|[\w.-]+@[\w.-]+:)[^\s<>'"]+)"""
+PROSE_REF = r"(?:[\w./@][\w./@:-]*|<(?:branch|ref)>)"
 PROSE_PUSH = re.compile(
     r"(?<![\w.-])(git(?:-push|[ \t]+push))"
-    r"(?:[ \t]+(?:origin|upstream|<remote>)(?:[ \t]+[\w./@][\w./@:-]*)?)?"
+    rf"(?:[ \t]+{PROSE_REMOTE}(?:[ \t]+{PROSE_REF})?|[ \t]+[\w][\w.-]*[ \t]+{PROSE_REF})?"
     r"""[ \t]+['"]?(?:--(?:force(?:-with-lease|-if-includes)?|delete|mirror|prune)(?![\w-])"""
     r"|-[A-Za-z]*[fd][A-Za-z]*(?![\w-])|[+:][\w./<])"
 )
@@ -688,7 +691,11 @@ class RecipeTests(unittest.TestCase):
         allowed = f"`{CHECKED_PUSH_RECIPE}`"
         for text in ("Run git push --force upstream topic.",
                      "Run git-push upstream topic --delete.",
-                     "Run git push upstream +HEAD:topic."):
+                     "Run git push upstream +HEAD:topic.",
+                     "Run git push https://example.com/team/project.git --force topic.",
+                     "Run git push ssh://git@example.com/team/project.git topic --force.",
+                     "Run git push git@example.com:team/project.git --force topic.",
+                     "Run git push staging topic --force."):
             with self.subTest(text=text):
                 count, unexpected = documented_push_recipes(f"{allowed}\n\n{text}")
                 self.assertEqual(count, 1)
