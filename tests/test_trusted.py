@@ -36,7 +36,7 @@ CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git 
 PUSH_MARKDOWN = MarkdownIt("commonmark").disable("inline")
 INLINE_CODE = re.compile(r"(?<![\\`])(?:\\\\)*(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
 # Recognize literal subcommands. With options before the subcommand, flag ambiguous examples conservatively.
-PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n`]*?[ \t]+)?['"]?push\b)""")
+PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n]*?[ \t]+)?['"]?push\b)""")
 
 
 def documented_push_recipes(section):
@@ -45,7 +45,7 @@ def documented_push_recipes(section):
     unexpected = []
 
     for token in PUSH_MARKDOWN.parse(section):
-        if token.type in ("fence", "code_block"):
+        if token.type in ("fence", "code_block", "html_block"):
             unexpected.extend(PUSH_EXAMPLE.findall(token.content.replace("\\\n", "")))
         elif token.type == "inline":
             for ticks, span in INLINE_CODE.findall(token.content):
@@ -660,6 +660,14 @@ class RecipeTests(unittest.TestCase):
         for example in ('git commit -m "prepare the next push"', 'git log --grep="push"'):
             with self.subTest(example=example):
                 self.assertEqual(documented_push_recipes(f"{allowed}. See `{example}`."), (1, []))
+
+    def test_push_examples_in_raw_html_or_with_backticks_in_option_values(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        quoted = "git -C 'work`tree' push"
+        for block, expected in (("<pre><code>git push origin topic</code></pre>", "git push"),
+                                (f"~~~sh\n{quoted} origin topic\n~~~", quoted)):
+            with self.subTest(block=block):
+                self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, [expected]))
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
