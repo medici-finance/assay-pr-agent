@@ -14,7 +14,7 @@ from statistics import mean, median
 import sys
 from zoneinfo import ZoneInfo
 
-from review_output import agent_name, candidate_findings, digest, scoreable
+from review_output import digest, scoreable, verify_candidate, verify_receipt_pin
 
 root=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parent
 tiers=("regular","max")
@@ -28,23 +28,6 @@ def receipt_rows(tier):
         receipts[path.stem] = json.loads(raw)
         hashes[path.stem] = digest(raw)
     return receipts, hashes
-def candidate_receipt(tier, key, candidate, receipts, hashes):
-    receipt_hash = candidate.get("receipt_sha256")
-    if "receipt_attempt" not in candidate:
-        if key in hashes and hashes[key] == receipt_hash:
-            return receipts[key]
-    else:
-        attempt = candidate["receipt_attempt"]
-        if not isinstance(attempt, str) or not re.fullmatch("[a-f0-9]{32}", attempt):
-            raise ValueError("invalid reviewer receipt attempt ID")
-        path = root / tier / "attempts" / key / (attempt + ".json")
-        try:
-            raw = path.read_bytes()
-        except FileNotFoundError:
-            raise ValueError("reviewer receipt attempt is missing") from None
-        if digest(raw) == receipt_hash:
-            return json.loads(raw)
-    raise ValueError("score, candidate, and reviewer receipt do not match")
 def last_failed_attempt(tier, key):
     paths = (root / tier / "attempts" / key).glob("*.json")
     for path in sorted(paths, key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True):
@@ -161,14 +144,8 @@ for tier in tiers:
             raise ValueError("score has no published candidate")
         for key in sorted(candidates[tier]):
             raw_candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
-            candidate = json.loads(raw_candidate)
-            receipt = candidate_receipt(tier, key, candidate, receipts[tier], receipt_hashes[tier])
-            agent = agent_name(tier, receipt["benchmark"]["model"])
-            expected_findings = candidate_findings(receipt["findings"], agent)
-            if (not scoreable(receipt) or receipt["benchmark"]["requested_tier"] != tier or candidate.get("agent") != agent
-                    or json.dumps(candidate.get("findings"), sort_keys=True) != json.dumps(expected_findings, sort_keys=True)):
-                raise ValueError("candidate findings differ from the normalized reviewer receipt")
-            receipts[tier][key] = receipt
+            snapshot = (receipts[tier][key], receipt_hashes[tier][key]) if key in receipt_hashes[tier] else None
+            receipts[tier][key] = verify_candidate(root / tier, key, raw_candidate, pin, snapshot)
             if key in scores[tier]:
                 scored_hash = scores[tier][key].get("candidate_sha256")
                 if not isinstance(scored_hash, str) or not re.fullmatch("[a-f0-9]{64}", scored_hash):
@@ -183,9 +160,7 @@ for tier in tiers:
                     raise ValueError("failed reviewer receipt belongs to another tier")
                 receipts[tier][key] = failed
     for receipt in receipts[tier].values():
-        meta = receipt["benchmark"]
-        if meta["assay_commit"] != pin["commit"] or meta.get("assay_tag") != pin["tag"]:
-            raise ValueError("review receipt differs from run's Assay pin")
+        verify_receipt_pin(receipt, pin)
 paired=sorted(set(scores["regular"]) & set(scores["max"]))
 assert set(paired)<=expected
 stamp=datetime.now(ZoneInfo("America/Chicago")).strftime("%Y-%m-%d %H:%M %Z")

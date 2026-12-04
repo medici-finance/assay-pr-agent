@@ -3,6 +3,9 @@
 import hashlib
 import json
 import os
+from pathlib import Path
+import re
+import sys
 import uuid
 
 
@@ -54,6 +57,51 @@ def scoreable(report):
             or (state == "over-budget" and not report["findings"] and report.get("model_invocations") == 0))
 
 
+def verify_receipt_pin(receipt, pin):
+    meta = receipt["benchmark"]
+    if meta["assay_commit"] != pin["commit"] or meta.get("assay_tag") != pin["tag"]:
+        raise ValueError("review receipt differs from run's Assay pin")
+
+
+def candidate_receipt(directory, key, candidate, legacy_receipt):
+    receipt_hash = candidate.get("receipt_sha256")
+    if "receipt_attempt" not in candidate:
+        if legacy_receipt is None:
+            try:
+                raw = (directory / "receipts" / (key + ".json")).read_bytes()
+            except FileNotFoundError:
+                raise ValueError("reviewer receipt is missing") from None
+            legacy_receipt = (json.loads(raw), digest(raw))
+        receipt, recorded_hash = legacy_receipt
+        if recorded_hash == receipt_hash:
+            return receipt
+    else:
+        attempt = candidate["receipt_attempt"]
+        if not isinstance(attempt, str) or not re.fullmatch("[a-f0-9]{32}", attempt):
+            raise ValueError("invalid reviewer receipt attempt ID")
+        path = directory / "attempts" / key / (attempt + ".json")
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raise ValueError("reviewer receipt attempt is missing") from None
+        if digest(raw) == receipt_hash:
+            return json.loads(raw)
+    raise ValueError("score, candidate, and reviewer receipt do not match")
+
+
+def verify_candidate(directory, key, raw, pin, legacy_receipt=None):
+    candidate = json.loads(raw)
+    receipt = candidate_receipt(directory, key, candidate, legacy_receipt)
+    verify_receipt_pin(receipt, pin)
+    tier = directory.name
+    agent = agent_name(tier, receipt["benchmark"]["model"])
+    expected_findings = candidate_findings(receipt["findings"], agent)
+    if (not scoreable(receipt) or receipt["benchmark"]["requested_tier"] != tier or candidate.get("agent") != agent
+            or json.dumps(candidate.get("findings"), sort_keys=True) != json.dumps(expected_findings, sort_keys=True)):
+        raise ValueError("candidate findings differ from the normalized reviewer receipt")
+    return receipt
+
+
 def record_review(directory, key, report, pr, agent):
     """Save every attempt and publish findings only for scoreable review outcomes."""
     raw = json_bytes(report)
@@ -72,3 +120,12 @@ def record_review(directory, key, report, pr, agent):
         # The candidate is committed and can be scored using its attempt receipt.
         pass
     return len(findings)
+
+
+if __name__ == "__main__":
+    root, tier, key = sys.argv[1:]
+    root = Path(root)
+    pin = json.loads((root / "assay-pin.json").read_bytes())
+    raw = sys.stdin.buffer.read()
+    verify_candidate(root / tier, key, raw, pin)
+    print(digest(raw))

@@ -29,7 +29,8 @@ def main():
         # reason, including a kill aimed at Node alone, the whole group is stopped before the lock
         # is released, so no orphaned judge call spends subscription usage without a receipt.
         code = procgroup.run(command, cwd=root / "judge-source", pass_fds=(lock.fileno(),),
-                             env=dict(os.environ, ASSAY_MATCH_LOCK_FD=str(lock.fileno())))
+                             env=dict(os.environ, ASSAY_MATCH_LOCK_FD=str(lock.fileno()),
+                                      ASSAY_MATCH_VALIDATOR=str(Path(__file__).with_name("review_output.py").resolve())))
     raise SystemExit(code if code >= 0 else 128 - code)
 
 

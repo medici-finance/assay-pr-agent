@@ -6,6 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import uuid
 
 from review_output import agent_name, candidate_findings
 
@@ -16,16 +17,24 @@ gold = json.loads((source / "golden" / (key + ".json")).read_bytes())
 with tempfile.TemporaryDirectory() as tmp:
     run = Path(tmp)
     (run / "manifest.json").write_text(json.dumps([case]))
-    def artifacts(tier, message):
+    def artifacts(tier, message, pin=None, *, legacy=False):
         agent = agent_name(tier, "fixture-model")
         findings = [dict(path=gold["findings"][0]["file"], line=1, title="Fixture", message=message)]
-        receipt = json.dumps({"findings": findings}).encode()
+        report = dict(state="reviewed", findings=findings)
+        if pin is not None:
+            report["benchmark"] = dict(assay_commit=pin["commit"], assay_tag=pin["tag"],
+                                       requested_tier=tier, model="fixture-model")
+        receipt = json.dumps(report).encode()
         candidate = dict(pr=gold["pr"], receipt_sha256=hashlib.sha256(receipt).hexdigest(),
                          agent=agent, findings=candidate_findings(findings, agent))
-        return {run / tier / "receipts" / (key + ".json"): receipt,
-                run / tier / "findings" / (key + ".json"): json.dumps(candidate).encode()}
-    def write_candidate(tier, message):
-        for path, raw in artifacts(tier, message).items():
+        directory = run / tier
+        receipt_path = directory / "receipts" / (key + ".json")
+        if pin is not None and not legacy:
+            candidate["receipt_attempt"] = uuid.uuid4().hex
+            receipt_path = directory / "attempts" / key / (candidate["receipt_attempt"] + ".json")
+        return {receipt_path: receipt, directory / "findings" / (key + ".json"): json.dumps(candidate).encode()}
+    def write_candidate(tier, message, **options):
+        for path, raw in artifacts(tier, message, **options).items():
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(raw)
     for tier in ("regular", "max"):
@@ -72,4 +81,18 @@ with tempfile.TemporaryDirectory() as tmp:
     completed = judge(good, updates=artifacts("max", "Latest fixture finding"))
     if completed.returncode:
         raise RuntimeError(completed.stderr.decode()[-500:])
-    print(f"Validated {accepted} shared answer(s), failed-turn receipts, and fresh candidate scoring")
+    pin = dict(commit="a" * 40, tag="v1")
+    (run / "assay-pin.json").write_text(json.dumps(pin))
+    write_candidate("regular", "Wrong pinned reviewer", pin=dict(pin, commit="b" * 40))
+    write_candidate("max", "Verified historical receipt", pin=pin, legacy=True)
+    attempts = len(list((run / "judge-attempts").glob("*.json")))
+    rejected = judge(good)
+    if rejected.returncode == 0 or b"review receipt differs from run's Assay pin" not in rejected.stderr:
+        raise AssertionError("a receipt for another pin must be rejected")
+    if len(list((run / "judge-attempts").glob("*.json"))) != attempts:
+        raise AssertionError("rejecting the invalid receipt must not call the judge")
+    write_candidate("regular", "Verified pinned reviewer", pin=pin)
+    completed = judge(good)
+    if completed.returncode:
+        raise RuntimeError(completed.stderr.decode()[-500:])
+    print(f"Validated {accepted} shared answer(s), fresh candidate scoring, and pre-judge pin verification")

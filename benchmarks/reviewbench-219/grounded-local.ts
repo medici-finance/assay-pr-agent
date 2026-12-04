@@ -1,7 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
-import {spawn} from "node:child_process";
+import {spawn, spawnSync} from "node:child_process";
 import {MATCHER_SYSTEM_PROMPT, parseMatcherResponse} from "./scripts/eval/matcher.ts";
 import {renderMatcherFinding, renderJudgeSystemPrompt} from "./scripts/eval/prompt-format.ts";
 import {candidateIdentityProblem} from "./scripts/eval/input-validation.ts";
@@ -92,6 +92,9 @@ if (process.argv.includes("--check")) {
 const lockFd = Number(process.env.ASSAY_MATCH_LOCK_FD);
 if (!Number.isInteger(lockFd) || fs.fstatSync(lockFd).ino !== fs.statSync(path.join(root, "judge.lock")).ino)
   throw Error("Start grading through judge.py so only one matcher can spend on this run");
+const pinned = readIfPresent(path.join(root,"assay-pin.json")) !== null;
+const validator = process.env.ASSAY_MATCH_VALIDATOR;
+if (pinned && !validator) throw Error("Run pinned grading through the current judge.py");
 for(;;){
   let missing=false;
   let graded=false;
@@ -106,6 +109,11 @@ for(;;){
     const candidateHash=digest(raw);
     const saved=readIfPresent(path.join(dir,"grounded",key+".json"));
     if (saved!==null && JSON.parse(saved.toString("utf8")).candidate_sha256===candidateHash) continue;
+    if (pinned) {
+      const verified=spawnSync("python3",[validator!,root,tier,key],{input:raw,encoding:"utf8",stdio:["pipe","pipe","inherit"]});
+      if (verified.status!==0 || verified.stdout.trim()!==candidateHash)
+        throw Error("Candidate verification failed for "+tier+" "+key);
+    }
     await grade(tier,key,raw,candidateHash);
     console.log("Scored",tier,key);
     graded=true;
