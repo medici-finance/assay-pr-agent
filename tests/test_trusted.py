@@ -58,7 +58,8 @@ def _read_push_arguments(text, start):
     starts a word end the command; a backtick ends the code span, unless the quote it is inside closes later on
     the line. A word is reported in pieces, cut where a quote, a substitution or a variable starts or stops,
     and joined as well, in case a quote sits inside an option. A refspec that starts a piece is refused
-    wherever it stands, inside a substitution too, when nothing that stays precedes it in the word: what
+    wherever it stands, when nothing that stays precedes it in the word and it is not a word of a command
+    inside a substitution, as `test -n :label` has: what
     precedes it, a variable or a substitution, may print nothing, and then it deletes; after `HEAD:` it is
     a tag's own name, as `v$version+build`. An option is one as written, outside a substitution: the words
     inside one are its own command's, as `tr -d`, so `-d` there is not the push's, unless the command
@@ -124,7 +125,9 @@ def _read_push_arguments(text, start):
             # precedes it, not a suffix such as `-backup` nor a ref's own `-f`; after a substitution never one,
             # since a helper's flag is not the push's
             option = before != "s" and (before != "v" or not literal and (piece.startswith("--") or SHORT.fullmatch(piece)))
-            if piece[0] in "+:" and (not literal or before == "joined") or piece[0] == "-" and (option or before == "joined"):
+            # a refspec is one anywhere but inside a substitution's own command, where `:` may be `test`'s operand
+            refspec = piece[0] in "+:" and before != "s" and (not literal or before == "joined")
+            if refspec or piece[0] == "-" and (option or before == "joined"):
                 found.append(piece)  # an option, or a refspec that forces or deletes
             if before != "s" and before != "joined":  # what a substitution prints is not known; a variable is cut out
                 literal += NAME.sub("", piece)
@@ -900,6 +903,10 @@ class RecipeTests(unittest.TestCase):
         # A bare `:` pushes the matching branches; a ref's own `-f` after a literal is not an option.
         self.assertEqual(history_dropping_pushes("then `git push origin :` and stop"), [])
         self.assertEqual([what for _, what in history_dropping_pushes("then `git push origin +:` and stop")], ["+:"])
+        # A `:` that is a word of a command inside a substitution is not a refspec; what a printing one prints is.
+        self.assertEqual(history_dropping_pushes("then `git push origin $(true; test -n :label && echo main)` and stop"), [])
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            "then `git push origin $(echo :refs/heads/main)` and stop")], [":refs/heads/main"])
         self.assertEqual(history_dropping_pushes("then `git push origin HEAD:refs/heads/release-$branch-f` and stop"), [])
         self.assertEqual([what for _, what in history_dropping_pushes("then `git push origin $branch-f` and stop")], ["-f"])
         self.assertEqual([what for _, what in history_dropping_pushes(
