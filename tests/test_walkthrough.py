@@ -746,6 +746,37 @@ class StoryInputTests(unittest.TestCase):
         self.assertEqual(packet, walkthrough.story_input(CHANGE, HEAD))
         self.assertEqual(packet.files, tuple(CHANGE))
 
+    def test_the_coverage_and_evidence_are_copied_in_whole_so_nothing_later_changes_them(self):
+        # Neither the defaults nor a plan's record share a list with the report or with another input.
+        given = {"shown": ["src/app/store.py"], "degraded": [], "failed": [], "not_reviewable": [], "omitted": []}
+        checks = {"checks": [{"tool": "shellcheck", "path": "deploy.sh", "state": "complete", "findings": 1}], "tests": []}
+        packet = walkthrough.story_input(CHANGE, HEAD, coverage=given, evidence=checks)
+        bare = walkthrough.story_input(CHANGE, HEAD)
+        first = walkthrough.plan(packet)
+        second = walkthrough.plan(packet)
+        given["shown"].append("README.md")
+        checks["checks"][0]["findings"] = 5
+        packet.coverage["failed"].append("uv.lock")
+        packet.evidence["checks"].append({"tool": "x"})
+        first["coverage"]["omitted"].append("docs/x.md")
+        first["evidence"]["tests"].append("a test")
+        bare.coverage["degraded"].append("README.md")
+        self.assertEqual(second["coverage"]["shown"], ["src/app/store.py"])
+        self.assertEqual((second["coverage"]["failed"], second["evidence"]["checks"][0]["findings"], second["evidence"]["tests"]),
+                         ([], 1, []))
+        self.assertEqual((bare.coverage["degraded"], bare.evidence["checks"]), (["README.md"], []))
+        self.assertEqual(walkthrough.story_input(CHANGE, HEAD).coverage, walkthrough.EMPTY_COVERAGE)
+        self.assertEqual(walkthrough.EMPTY_COVERAGE, {"shown": [], "degraded": [], "failed": [], "not_reviewable": [], "omitted": []})
+
+    def test_a_check_whose_findings_are_not_a_list_counts_nothing_and_drops_no_walkthrough(self):
+        report = {"checks": [{"tool": "shellcheck", "path": "deploy.sh", "state": "complete", "findings": 3},
+                             {"tool": "go-analysis", "state": "could-not-check"}]}
+        self.assertEqual(walkthrough.evidence_of(report)["checks"],
+                         [{"tool": "go-analysis", "path": None, "state": "could-not-check", "findings": 0},
+                          {"tool": "shellcheck", "path": "deploy.sh", "state": "complete", "findings": 0}])
+        self.assertIn("coverage", planned(CHANGE, HEAD, coverage=walkthrough.coverage_of(report),
+                                          evidence=walkthrough.evidence_of(report)))
+
     def test_an_input_bound_to_no_head_to_another_head_than_its_files_are_read_at_or_to_no_known_version_is_refused(self):
         with self.assertRaisesRegex(ValueError, "no head"):
             walkthrough.plan(walkthrough.story_input(CHANGE, ""))

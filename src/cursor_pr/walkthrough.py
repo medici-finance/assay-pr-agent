@@ -15,6 +15,7 @@ The walkthrough says where to start reading. It is not a review and never change
 state, exit code, check or line comment depends on it.
 """
 from collections import Counter
+import copy
 from dataclasses import dataclass
 import fcntl
 import hashlib
@@ -475,8 +476,10 @@ def evidence_of(report):
     """
     rows = []
     for check in [*report.get("checks", ()), *report.get("static_checks", ())]:
+        # A count only of a list: a malformed row says nothing and drops no walkthrough.
+        findings = check.get("findings")
         row = {"tool": check.get("tool"), "path": check.get("path"), "state": check.get("state"),
-               "findings": len(check.get("findings") or ())}
+               "findings": len(findings) if isinstance(findings, list) else 0}
         for key in ("source", "reason"):
             if check.get(key):
                 row[key] = check[key]
@@ -488,10 +491,11 @@ def evidence_of(report):
 def story_input(files, head, base="", *, coverage=None, evidence=None):
     """The versioned input of a plan: the change's `files` bound to `head` and `base`, with the review's
     `coverage` and `evidence` as `coverage_of` and `evidence_of` read them from its report, or neither,
-    when the plan is made outside a review. The same arguments give the same input."""
+    when the plan is made outside a review. The same arguments give the same input. Both are copied in
+    whole, so nothing that later changes the report or the empty defaults changes the input."""
     return StoryInput(INPUT_VERSION, head, base, tuple(files),
-                      dict(coverage if coverage is not None else EMPTY_COVERAGE),
-                      dict(evidence if evidence is not None else EMPTY_EVIDENCE))
+                      copy.deepcopy(coverage if coverage is not None else EMPTY_COVERAGE),
+                      copy.deepcopy(evidence if evidence is not None else EMPTY_EVIDENCE))
 
 
 def plan(packet, read=None):
@@ -501,7 +505,7 @@ def plan(packet, read=None):
     The input's version must be the one this build reads, its head a commit, and, when `read` is one of
     `reader`'s, the head it reads at: anything else is refused with `ValueError`, as a plan that cannot place
     every line is, and the review goes on without a walkthrough. The input's coverage and evidence are
-    recorded on the walkthrough as they came.
+    recorded on the walkthrough as they came, copied in whole.
 
     `read(side, paths)` returns `{path: text}` for changed Python files read whole at the head
     (`"head"`) or at the patch's base commit (`"base"`), to tell their strings from their code. A side it
@@ -584,7 +588,7 @@ def plan(packet, read=None):
         group.sort(key=lambda row: row["path"])
     return {"version": VERSION, "input_version": packet.version, "head": head, "base": base, "steps": ordered,
             "folded": folded, "unavailable": unavailable, "unchanged": unchanged, "lines": accounted,
-            "files": len(files), "coverage": dict(packet.coverage), "evidence": dict(packet.evidence),
+            "files": len(files), "coverage": copy.deepcopy(packet.coverage), "evidence": copy.deepcopy(packet.evidence),
             # Worth showing unasked: at least two files to read, and one of them builds on another.
             "meaningful": len(read_paths) >= 2 and edges > 0}
 
