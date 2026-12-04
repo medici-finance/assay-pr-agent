@@ -766,6 +766,17 @@ class StoryInputTests(unittest.TestCase):
         self.assertEqual((second["coverage"]["failed"], second["evidence"]["checks"][0]["findings"], second["evidence"]["tests"]),
                          ([], 1, []))
         self.assertEqual((bare.coverage["degraded"], bare.evidence["checks"]), (["README.md"], []))
+
+    def test_an_input_is_a_snapshot_of_the_coverage_and_evidence_it_was_built_with(self):
+        # The report's lists can change between the input being built and the plan being made; the input cannot.
+        given = {"shown": ["src/app/store.py"], "degraded": [], "failed": [], "not_reviewable": [], "omitted": []}
+        checks = {"checks": [{"tool": "shellcheck", "path": "deploy.sh", "state": "complete", "findings": 1}], "tests": []}
+        packet = walkthrough.story_input(CHANGE, HEAD, coverage=given, evidence=checks)
+        given["shown"].append("README.md")
+        checks["checks"][0]["findings"] = 5
+        plan = walkthrough.plan(packet)
+        self.assertEqual((plan["coverage"]["shown"], plan["evidence"]["checks"][0]["findings"]),
+                         (["src/app/store.py"], 1))
         self.assertEqual(walkthrough.story_input(CHANGE, HEAD).coverage, walkthrough.EMPTY_COVERAGE)
         self.assertEqual(walkthrough.EMPTY_COVERAGE, {"shown": [], "degraded": [], "failed": [], "not_reviewable": [], "omitted": []})
 

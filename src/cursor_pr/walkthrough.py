@@ -440,9 +440,10 @@ class StoryInput:
     """What a walkthrough is made from: the change and what the review knows of it, under one version.
 
     `files` are the change's files with their patches. `head` is the commit the input is bound to: a plan
-    whose input names another head than the one its whole files are read at is refused. `base` only names
-    the commit the patch was made against, as the change reports it, and is recorded, not checked: the
-    whole files are read at the patch's own base commit, which can differ, and `base` is not always a SHA.
+    whose input names another head than the one its whole files are read at is refused. `base` names the
+    change's base commit as the forge reports it, the target branch's tip, or nothing when none was read.
+    It is recorded, not checked, and it is not the commit the patch was made against: whole files are read
+    at the patch's own base commit, which differs once the target has moved on. `base` is not always a SHA.
     `coverage` is the review's coverage of the change in its report's groups, each a sorted list of paths:
     `shown` (the files its passes showed, whose count the report keeps as `coverage.reviewed`), `degraded`
     (skipped for the token budget), `failed` (a pass failed on them), `not_reviewable` (no text to show) and
@@ -499,12 +500,13 @@ def evidence_of(report):
 
 def story_input(files, head, base="", *, coverage=None, evidence=None):
     """The versioned input of a plan: the change's `files`, the `head` it is bound to and the `base` the
-    patch was made against, with the review's `coverage` and `evidence` as `coverage_of` and `evidence_of`
-    read them from its report, or both empty when the plan is made outside a review. The same arguments
-    give the same input. The empty groups are made fresh each time; the plan copies both in whole."""
+    change reports (its target's tip, not necessarily the patch's base commit), with the review's
+    `coverage` and `evidence` as `coverage_of` and `evidence_of` read them from its report, or both empty
+    when the plan is made outside a review. The same arguments give the same input. Both are copied as the
+    input is made, so a list the report still holds cannot change an input after it is built."""
     return StoryInput(INPUT_VERSION, head, base, tuple(files),
-                      coverage if coverage is not None else coverage_of({}),
-                      evidence if evidence is not None else evidence_of({}))
+                      copy.deepcopy(coverage) if coverage is not None else coverage_of({}),
+                      copy.deepcopy(evidence) if evidence is not None else evidence_of({}))
 
 
 def plan(packet, read=None):
