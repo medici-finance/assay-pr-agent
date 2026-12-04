@@ -29,19 +29,89 @@ def trusted_script_digest(script, meta):
 
 
 # A push, `git push` or `git-push`: `git` as its own word, then its own options only up to `push` (each with a value, quoted or not,
-# space-separated, glued or after `=`), then what follows `push` up to the end of its own command: the code
-# span, a newline that does not continue the line, a shell operator or a comment, none taken from inside a
-# quoted word. A comment starts where a word does: a `#` inside a word, as a ref name may hold, is a character. What comes after belongs to another command, and what comes before, past an operator or a
-# subcommand's argument, to another command too. A line continued with a backslash is part of the command: the
-# shell removes both characters before it reads the line, so the guard removes them first too, and a word that
-# resumes after one is still that word (so its `#` is still the word's).
-# A backslash before a character makes that character the word's (`\&`, `\|`, `\#`), so an escaped one is never an
-# operator or a comment.
+# space-separated, glued or after `=`). What follows `push` is read by `_read_push_arguments`, a character-by-character scanner,
+# because no expression can follow a shell's quoting and substitutions far enough that a missed `--force` is worth the risk.
+# A line continued with a backslash is one line, as the shell reads it, so both characters are removed before anything is read.
 # (`\x22` and `\x27` are the two quote characters.)
 NOT_WORD = r"(?<![\s&;|])#"  # a "#" that continues a word: the shell starts a comment only where a word does
-PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\\.|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&|;#]|" + NOT_WORD + r")*)")
+PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))")
 CONFIG = re.compile(r"(?<![\w-])-c")
-REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
+
+
+def _read_push_arguments(text, start):
+    r"""What follows `push` in `text` from `start`, read as the shell reads it.
+
+    Returns where the push's own command ends and, in order, every option in it (a word that starts with `-`,
+    quoted or not) and every refspec (a word that starts with `+` or `:`). The scanner follows the quote it is
+    inside, the depth of the `$(…)` substitutions around it, and a backslash before a character, which makes that
+    character the word's (`\&`, `\|`, `\#`). At depth zero outside quotes `&`, `|`, `;`, a newline and a `#` that
+    starts a word end the command; a backtick ends the code span. Anything it cannot place it reads on, to the end
+    of the code span: in a document the maintainers write, a false refusal costs one edit and a missed `--force`
+    costs a history rewrite."""
+    depth = 0  # the `$(…` the command is inside
+    quote = ""  # the quote the command is inside, if any
+    quotes = []  # the quote each `$(…` was opened in
+    word = ""  # the word being read, without its quotes and escapes
+    at_word_start = True
+    found = []
+    i = start
+
+    def end_word():
+        nonlocal word, at_word_start
+        if word.startswith(("-", "+", ":")):
+            found.append(word)
+        word = ""
+        at_word_start = True
+
+    while i < len(text):
+        char = text[i]
+        if char == "`":
+            break
+        if char == "\\" and i + 1 < len(text):
+            word += text[i + 1]
+            at_word_start = False
+            i += 2
+            continue
+        if char == "$" and text[i:i + 2] == "$(" and quote != "'":
+            quotes.append(quote)
+            quote = ""
+            depth += 1
+            at_word_start = False
+            i += 2
+            continue
+        if quote:
+            if char == quote:
+                quote = ""
+            else:
+                word += char
+            at_word_start = False
+            i += 1
+            continue
+        if char in "'\"":
+            quote = char
+            at_word_start = False
+            i += 1
+            continue
+        if depth:
+            if char == ")":
+                depth -= 1
+                quote = quotes.pop()
+                at_word_start = False
+            i += 1
+            continue
+        if char in "&|;\n" or (char == "#" and at_word_start):
+            break
+        if char.isspace():
+            end_word()
+            i += 1
+            continue
+        word += char
+        at_word_start = False
+        i += 1
+    end_word()
+    if quote or depth:  # left open: the words above cannot be trusted, so the span is read again, coarsely
+        found = re.findall(r"(?:(?<=\s)|(?<=[\"']))[-+:]\S*", text[start:i])
+    return i, found
 
 
 def history_dropping_pushes(text):
@@ -53,13 +123,14 @@ def history_dropping_pushes(text):
     given there (`remote.<name>.mirror`) can drop history as much as an option after it can."""
     found = []
     text = text.replace("\\\n", "")  # a continued line is one line, as the shell reads it
-    for match in PUSH.finditer(text):
-        if CONFIG.search(match[0][:match.start(1) - match.start()]):  # git's own options, not what follows push
-            found.append((match[0], "-c"))
-        for option in re.findall(r"(?:(?<=\s)|(?<=[\"']))(-\S*)", match[1]):
-            found.append((match[0], option.strip("\"'")))
-        for refspec in REFSPEC.findall(match[1]):
-            found.append((match[0], refspec.strip()))
+    position = 0
+    while match := PUSH.search(text, position):
+        end, whats = _read_push_arguments(text, match.end())
+        command = text[match.start():end]
+        if CONFIG.search(match[0]):  # git's own options, not what follows push
+            found.append((command, "-c"))
+        found.extend((command, what) for what in whats)
+        position = end  # a push quoted inside this one's argument is not a push of its own
     return found
 
 
@@ -670,6 +741,21 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\; echo done` and stop"), [])
         self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> | tee -a push.log` and stop"), [])
         self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> 2>&1 | grep -c x` and stop"), [])
+        # A command substitution is read as the shell reads it, quoted or not: an operator inside it does not end
+        # the push's command, so an option after it is still the push's.
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            "then `git push $(remote || echo origin) --force <branch>` and stop")], ["--force"])
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            'then `git push "$(remote || echo origin)" --force` and stop')], ["--force"])
+        # A quote or a substitution left open is read to the end of the code span, and read again coarsely
+        # there: what it may hide is still refused.
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes('then `git push <remote> "unterminated --force` and stop')], ["--force"])
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes('then `git push <remote> "$(unterminated --force` and stop')], ["--force"])
+        # A push quoted inside another command's argument is that command's string, not a push of its own.
+        self.assertEqual(history_dropping_pushes('then `git push <remote> -o "git push --force"` and stop'),
+                         [('git push <remote> -o "git push --force"', "-o")])
         # Far into a document, only what comes before the push is read as git's own options: an option
         # after the push is its own and is not reported a second time as a configuration.
         self.assertEqual([what for _, what in history_dropping_pushes(("some text\n" * 400) +
