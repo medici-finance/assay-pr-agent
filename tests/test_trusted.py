@@ -30,14 +30,26 @@ def trusted_script_digest(script, meta):
 
 CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git push "
                        "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
-PUSH_EXAMPLE = re.compile(r"\bgit(?:-push\b|(?:[ \t]+-[^`\n;&|]*)?[ \t]+push\b)")
+CODE_EXAMPLE = re.compile(
+    r"^[ \t]*(`{3,}|~{3,})[^\n]*\n(.*?)^[ \t]*\1[ \t]*$|"
+    r"(?<!`)(`+)(?!`)([^\n]*?)\3(?!`)",
+    re.MULTILINE | re.DOTALL,
+)
+PUSH_EXAMPLE = re.compile(r"\bgit(?:-push\b|[ \t]+[^\n`]*?\bpush\b)")
 
 
 def documented_push_recipes(section):
-    """Count the exact inline recipe and flag other literal Git push examples for review."""
-    recipe = rf"(?<!`)`{re.escape(CHECKED_PUSH_RECIPE)}`(?!`)"
-    remaining, count = re.subn(recipe, "", section)
-    return count, PUSH_EXAMPLE.findall(remaining.replace("\\\n", ""))
+    """Count the exact inline recipe and flag other code examples that name a Git push."""
+    count = 0
+    unexpected = []
+    for match in CODE_EXAMPLE.finditer(section):
+        fence, block, ticks, span = match.groups()
+        if ticks == "`" and span == CHECKED_PUSH_RECIPE:
+            count += 1
+        else:
+            code = block if fence is not None else span
+            unexpected.extend(PUSH_EXAMPLE.findall(code.replace("\\\n", "")))
+    return count, unexpected
 
 
 def load_script():
@@ -568,15 +580,19 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(documented_push_recipes(allowed), (1, []))
         self.assertEqual(documented_push_recipes("No push recipe."), (0, []))
         self.assertEqual(documented_push_recipes(f"{allowed} {allowed}"), (2, []))
+        self.assertEqual(documented_push_recipes(f"{allowed} The git push step follows the check."), (1, []))
         changed = allowed.replace("HEAD:<branch>", "HEAD:<other branch>")
-        self.assertEqual(documented_push_recipes(changed), (0, ["git push"]))
         extended = f"`{CHECKED_PUSH_RECIPE} && echo done`"
-        self.assertEqual(documented_push_recipes(extended), (0, ["git push"]))
+        for example in (changed, extended):
+            count, unexpected = documented_push_recipes(example)
+            self.assertEqual(count, 0)
+            self.assertEqual(len(unexpected), 1)
 
     def test_any_other_literal_push_example_needs_review(self):
         allowed = f"then run `{CHECKED_PUSH_RECIPE}`."
         for example in ("git push <remote> HEAD:<branch>",
                         "git -C <repo> push <remote> HEAD:<branch>",
+                        "git -c 'core.pager=cat;cat' push <remote> HEAD:<branch>",
                         "git-push <remote> HEAD:<branch>"):
             with self.subTest(example=example):
                 section = f"{allowed}\n\n```sh\n{example}\n```"
