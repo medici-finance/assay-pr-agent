@@ -1,5 +1,5 @@
 {
-  "updated": "2026-11-30 15:51 CST",
+  "updated": "2026-12-03 20:47 CST",
   "public_prs": 219,
   "paired_scored": 219,
   "reviewer_model": "Codex GPT-6.2 Sol",
@@ -92,6 +92,56 @@
             "f1": 0.10380021486466881
           }
         }
+      },
+      "accounting": {
+        "findings": 366,
+        "matchedTP": 139,
+        "unmatched": 193,
+        "strict_precision": 0.3797814207650273,
+        "dropped": {
+          "total": 2,
+          "without": 2
+        },
+        "dropped_by_reason": {
+          "cited line outside the reviewed patch": {
+            "total": 2,
+            "without": 2
+          },
+          "quoted code does not match the cited lines": {
+            "total": 0,
+            "without": 2
+          }
+        },
+        "omitted": {
+          "total": 3,
+          "without": 0
+        },
+        "degraded_files": {
+          "total": 4222,
+          "without": 0
+        },
+        "verification": {
+          "verification_before": {
+            "total": null,
+            "without": 219
+          },
+          "verification_after": {
+            "total": null,
+            "without": 219
+          },
+          "states": {
+            "not-needed": 219
+          },
+          "removed": null
+        },
+        "unverified": {
+          "total": 36,
+          "without": 0
+        },
+        "cap_omitted": {
+          "total": null,
+          "without": 219
+        }
       }
     },
     "max": {
@@ -179,6 +229,57 @@
             "recall": 0.10362955694770111,
             "f1": 0.17937611319007063
           }
+        }
+      },
+      "accounting": {
+        "findings": 961,
+        "matchedTP": 355,
+        "unmatched": 533,
+        "strict_precision": 0.36940686784599375,
+        "dropped": {
+          "total": 11,
+          "without": 0
+        },
+        "dropped_by_reason": {
+          "cited line outside the reviewed patch": {
+            "total": 4,
+            "without": 0
+          },
+          "quoted code does not match the cited lines": {
+            "total": 7,
+            "without": 0
+          }
+        },
+        "omitted": {
+          "total": 3,
+          "without": 0
+        },
+        "degraded_files": {
+          "total": 2025,
+          "without": 0
+        },
+        "verification": {
+          "verification_before": {
+            "total": 1295,
+            "without": 8
+          },
+          "verification_after": {
+            "total": 1247,
+            "without": 8
+          },
+          "states": {
+            "filtered": 211,
+            "not-needed": 8
+          },
+          "removed": 48
+        },
+        "unverified": {
+          "total": 618,
+          "without": 0
+        },
+        "cap_omitted": {
+          "total": 286,
+          "without": 128
         }
       }
     }
