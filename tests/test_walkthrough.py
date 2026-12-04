@@ -797,7 +797,6 @@ class StoryInputTests(unittest.TestCase):
         kept = [row["state"] for row in evidence["checks"] if row["tool"] == "t"]
         self.assertEqual((len(evidence["checks"]), evidence["omitted"], kept), (500, 1, ["complete"]))
 
-
     def test_at_most_500_check_rows_are_kept_and_the_rest_counted(self):
         rows = [{"tool": "tool", "path": f"src/file{n:04}.py", "state": "complete", "findings": []} for n in range(600)]
         evidence = walkthrough.evidence_of({"static_checks": rows})

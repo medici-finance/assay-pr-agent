@@ -449,8 +449,8 @@ class StoryInput:
     `omitted` (outside the review). `evidence` holds the checks the review ran at the head, one row each
     (tool, file, state, finding count and, where it could not check, the reason), under `checks`: at most
     KEPT_CHECKS of them, with those left out counted in `omitted`. The review packet carries no test
-    results, so `tests` is there and empty, never absent. Both are recorded on the walkthrough as they
-    came and change no step.
+    results, so `tests` is there and empty, never absent. Both are recorded on the walkthrough as they were
+    read, the check rows sorted and at most `KEPT_CHECKS` of them kept, and change no step.
     """
     version: int
     head: str
