@@ -1378,9 +1378,9 @@ class EditEvidenceTest(unittest.TestCase):
         seen = []
         real = edit_evidence.signals
 
-        def spy(files, anchors, blobs, deadline=None, allowed=None):
+        def spy(files, anchors, blobs, deadline=None, allowed=None, removed_from=None):
             seen.append((blobs.deadline, deadline))
-            return real(files, anchors, blobs, deadline, allowed)
+            return real(files, anchors, blobs, deadline, allowed, removed_from)
         with patch.object(edit_evidence, "signals", side_effect=spy):
             edit_evidence.select(self.repo, base, head, self.repo/"cache", files, anchors)
         self.assertEqual(len(seen), 1)
@@ -2159,6 +2159,71 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual([signal[2:] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))],
                          [("./config", "")])
         self.assertEqual(edit_evidence.module_key("a/b.js", "./c/index.ts"), "a/c")
+        self.assertEqual(edit_evidence.module_keys("a/b.js", "./c"), ("a/c", "a/c.jsx", "a/c.mjs", "a/c.cjs"))
+        # A source extension means its family only: a removed ./c.mts hides no new ./c.js, while a
+        # removed ./c.js hides a new ./c.ts, which ./c.js may have loaded.
+        for removed_spec, new_spec, dropped in (("./c.mts", "./c.js", False), ("./c.js", "./c.ts", True),
+                                                ("./c.cjs", "./c.mjs", False)):
+            with self.subTest(removed=removed_spec, new=new_spec):
+                # An older callback already required the new specifier, so the regular pass skips it.
+                older = first + self.callback("seed", new_spec)
+                base = self.commit({**config, "app.js": older, "gone.js": f'const c = require("{removed_spec}");\n'})
+                head = self.commit({**config, "app.js": older + self.callback("b", new_spec), "gone.js": ""})
+                found = edit_evidence.signals(*self.changed(base, head))
+                self.assertEqual([signal[2:] for signal in found], [] if dropped else [(new_spec, "")])
+        # --- names a file only as the first line of a patch; later, it is a removed SQL or Lua comment.
+        header = "--- a/x.js\n+++ b/x.js\n@@ -1,2 +1,2 @@\n context\n--- \"./config\" is gone\n+x\n"
+        self.assertIn("config", edit_evidence.removed_modules([source.File("x.sql", header, "modified")]))
+        self.assertEqual(edit_evidence.removed_modules([source.File("x.sql", "--- \"./config\" is gone\n@@ -1 +1 @@\n-x\n+y\n", "modified")]),
+                         set())
+
+    def test_under_a_path_the_removed_lines_of_an_unselected_file_still_drop_a_supplement(self):
+        first, second = self.callback("a"), self.callback("b")
+        base = self.commit({"config.js": "export const a = 1;\n", "app.js": first, "NOTES.md": "Kept `./config`.\n"})
+        head = self.commit({"app.js": first + second, "NOTES.md": "Kept.\n"})
+        files, anchors, blobs = self.changed(base, head)
+        selected = [f for f in files if f.path == "app.js"]  # What cli.py hands select() under --path.
+        # The whole change, passed as removed_from, is what the removed lines are read from; given
+        # the selected files alone, the moved callback would get its supplement.
+        self.assertEqual(edit_evidence.signals(selected, anchors, blobs, allowed={"app.js"}), [("import", "app.js", "./config", "")])
+        self.assertEqual(edit_evidence.signals(selected, anchors, blobs, allowed={"app.js"}, removed_from=files), [])
+        self.assertEqual(self.evidence(base, head), [])  # Whole change: the same removed line, the same answer.
+        args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head, "--path", "app.js",
+                                        "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
+        with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model:
+            report, code = cli.execute(args)
+        self.assertEqual((code, report["omitted"]), (2, ["NOTES.md"]))  # An omitted file, as under any --path.
+        self.assertNotIn("Import target", model.call_args.args[0])
+        self.assertNotIn("regular_evidence_excerpts", report)
+
+    def test_the_deadline_is_checked_inside_a_long_patch_and_between_files_of_the_supplement_pass(self):
+        first, second = self.callback("a"), self.callback("b")
+        base = self.commit({"config.js": "export const a = 1;\n", "app.js": first, "use.py": "import before\n"})
+        head = self.commit({"app.js": first + second, "use.py": "from lib import calculate\n"})
+        files, anchors, blobs = self.changed(base, head)
+        big_patch = source.File("big.sql", "@@ -1,5000 +1 @@\n" + "".join(f"-load('./m{i}.js');\n" for i in range(5000))
+                                + "+select 1;\n", "modified")
+        # Inside one file: every 256 removed lines, not only between files.
+        ticks = iter(range(10**6))
+        clock = Mock()
+        clock.monotonic = Mock(side_effect=lambda: next(ticks))
+        with patch.object(edit_evidence, "time", clock):
+            self.assertIsNone(edit_evidence.removed_modules([big_patch], deadline=3))
+        self.assertLess(clock.monotonic.call_count, 6)  # The file start, then at lines 0, 256, 512 and 768.
+        self.assertEqual(len(edit_evidence.removed_modules([big_patch])), 5000)
+        # Between files of the supplement pass, through a real crossing: once the first file's
+        # supplements are read the clock has passed the deadline, so the pass stops there and the
+        # supplements are dropped as a whole, while every file's regular signals, later ones too, stand.
+        files = [source.File("z.js", first, "modified"), *files]
+        clock, read = Mock(monotonic=lambda: 1 if read else 0), []
+        real = edit_evidence.supplements_of
+        def crossing(*item):
+            read.append(item[0])
+            return real(*item)
+        with patch.object(edit_evidence, "time", clock), patch.object(edit_evidence, "supplements_of", crossing):
+            found = edit_evidence.signals(files, anchors, blobs, deadline=0.5)
+        self.assertEqual(read, ["app.js"])
+        self.assertEqual(found, [("import", "use.py", "lib", "calculate")])
 
     def test_a_require_added_whole_at_top_level_or_in_a_named_function_is_not_a_supplement(self):
         first = self.callback("a")
@@ -2176,11 +2241,11 @@ class EditEvidenceTest(unittest.TestCase):
         # Read on its own, app.js gives both requires as main's regular signals: a named function is
         # another scope, and so is the top level. Neither is offered as a supplement.
         file = next(f for f in files if f.path == "app.js")
-        supplements = []
+        deferred = []
         self.assertEqual([signal for signal in edit_evidence.signals_of(file, edit_evidence.hunks(file), anchors["app.js"],
-                                                                       blobs, None, supplements) if signal is not None],
+                                                                       blobs, None, deferred) if signal is not None],
                          [("import", "app.js", "./config", ""), ("import", "app.js", "./other", "")])
-        self.assertEqual(supplements, [])
+        self.assertEqual(edit_evidence.supplements_of(*deferred[0]), [])
 
     def test_a_supplement_offers_no_more_names_of_one_statement_than_a_regular_import(self):
         first = 'describe("a", () => {\n  const c = require("./config");\n});\n'
@@ -2225,8 +2290,9 @@ class EditEvidenceTest(unittest.TestCase):
             found = edit_evidence.signals(files, anchors, blobs)
             elapsed = edit_evidence.time.monotonic() - started
         self.assertEqual(found, [("import", "app.js", f"./m{i}", "") for i in range(edit_evidence.MAX_SIGNALS)])
-        # One bisect per require() in the file, old callback or new: the old ones are skipped by no
-        # bisect, only by the added-whole check, since a known import may still be a new callback's.
+        # One bisect per require() in the file. Each of the 2 * size callbacks takes one: the old ones
+        # too, since an import the base knows in this scope may still be a new callback's, so only the
+        # added-whole check, not a lookup, sets an old callback apart.
         self.assertEqual(searched.call_count, 2 * size)
         self.assertLess(elapsed, 5)  # Loose: a guard against a quadratic walk, not a measurement.
 
