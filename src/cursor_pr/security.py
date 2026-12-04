@@ -392,13 +392,13 @@ def exact_quote(code, lines, start, end, values=None):
 def quoted_lines(code, lines, start, end, budget=None, base=False):
     """The shown lines a quote holds and whether the check ran out of its work budget, as
     (lines, False), (None, False) when the patch does not hold the quote, or (None, True) when the
-    quote was not checked to the end. An exact quote of the cited lines comes first. Then the same
-    characters in the same rows are accepted whatever the whitespace runs, a copied diff marker or
-    line number, and a citation that sits at most QUOTE_OFFSET lines from the lines quoted, when
-    those are the only nearby lines that hold the quote: the finding then cites the lines it
-    quotes. A quote that elides, marks a hunk, or holds fewer or more rows of code than it cites is
-    not the patch's evidence. Every line the check reads is charged to the budget, the exact check's
-    too."""
+    quote was not checked to the end. An exact quote of the cited lines comes first, then the same
+    characters in the same rows whatever the whitespace runs, a copied diff marker or line number,
+    at the cited lines before any neighbour is read. Last, a citation that sits at most QUOTE_OFFSET
+    lines from the lines quoted is accepted when those are the only nearby lines that hold the
+    quote: the finding then cites the lines it quotes. A quote that elides, marks a hunk, or holds
+    fewer or more rows of code than it cites is not the patch's evidence. Every line the check reads
+    is charged to the budget, the exact check's too."""
     if not isinstance(code, str) or not lines or type(start) is not int or type(end) is not int:
         return None, False
     budget = budget if budget is not None else engine.EvidenceBudget()
@@ -433,19 +433,25 @@ def quoted_lines(code, lines, start, end, budget=None, base=False):
     if end - start + 1 < min(len(quote) for quote in variants if quote):
         return None, False
     window = {number: folded(value) for number, value in plain.items()}
+    if not budget.spend(len(code)):
+        return None, True
+    held = set()
+    # The cited lines are tried first, on their own: a quote that differs from them in its whitespace
+    # only, or by a copied marker, is theirs, and a long neighbour cannot cost it its check.
+    for quote in variants:
+        if quote and all(number in window for number in range(start, end + 1)) and \
+                quote == [window[number] for number in range(start, end + 1) if window[number]]:
+            return (start, end), False
     for number in range(start - QUOTE_OFFSET, end + QUOTE_OFFSET + 1):
         if number in lines and number not in plain:
             value = shown(lines, number)
             if not budget.spend(len(value)):
                 return None, True
             window[number] = folded(value)
-    if not budget.spend(len(code)):
-        return None, True
-    held = set()
     for quote in variants:
         if not quote:
             continue  # A quote of blank rows alone cites no code.
-        for step in (0, 1, -1, 2, -2):
+        for step in (1, -1, 2, -2):
             first, last = start + step, end + step
             span = range(first, last + 1)
             if all(number in window for number in span) and quote == [window[number] for number in span if window[number]]:

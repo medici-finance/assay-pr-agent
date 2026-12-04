@@ -376,9 +376,15 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         # A short exact quote beside a line longer than the budget is kept: no neighbour is read for it.
         beside = {1: "a\n", 2: "x" * (engine.EVIDENCE_WORK_LIMIT + 1) + "\n"}
         self.assertEqual(security.quoted_lines("a", beside, 1, 1), ((1, 1), False))
-        # The same quote differing in whitespace only needs its neighbours, and is unchecked when one
-        # of them is past the budget.
-        self.assertEqual(security.quoted_lines("  a", beside, 1, 1), (None, True))
+        # The same quote differing in whitespace only is the cited line's before any neighbour is read:
+        # a long neighbour costs it neither its check nor its place.
+        self.assertEqual(security.quoted_lines("  a", beside, 1, 1), ((1, 1), False))
+        spent = engine.EvidenceBudget()
+        self.assertEqual(security.quoted_lines("  a", beside, 1, 1, spent), ((1, 1), False))
+        self.assertEqual(spent.remaining, engine.EVIDENCE_WORK_LIMIT - 4)  # The line and the quote, nothing more.
+        # A quote that is a neighbour's still moves to it, and one that is nowhere is refused.
+        self.assertEqual(security.quoted_lines(" b", {1: "a\n", 2: "b\n", 3: "c\n"}, 1, 1), ((2, 2), False))
+        self.assertEqual(security.quoted_lines(" d", {1: "a\n", 2: "b\n", 3: "c\n"}, 1, 1), (None, False))
         # A quote of one row that cites a whole file is refused after a few lines, not read to the budget's end.
         many = {number: "x\n" for number in range(1, 2000)}
         spent = engine.EvidenceBudget()
