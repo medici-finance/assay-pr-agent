@@ -1142,6 +1142,12 @@ class F1Tests(unittest.TestCase):
             # It costs the row, not the pass.
             for cause in ([], 123, None, "dir\\\ud800"):
                 self.assertEqual(f1.validated([dict(bad, changed_file=cause)], nav), ([], [row]), repr(cause))
+            # An anchor check that cannot answer is what stopped the tie, so it is the row's reason.
+            with patch.object(nav, "patch_shape", side_effect=f1_navigator.InputError("Git is unavailable")):
+                budget = {"seconds": 100}
+                self.assertEqual(f1.validated([dict(bad, file="x.py", start_line=3, end_line=3)], nav, budget),
+                                 ([], [{"path": "x.py", "line": 3, "end_line": 3, "title": "Regression",
+                                        "reason": "shape unavailable"}]))
             # The anchor is still checked apart: one that ties keeps the finding.
             self.assertEqual(len(f1.validated([dict(bad, file="x.py", start_line=3, end_line=3)], nav)[0]), 1)
             self.assertEqual(len(f1.validated([dict(bad, file="x.py", start_line=3, end_line=3, changed_file=[])],
@@ -1199,6 +1205,9 @@ class F1Tests(unittest.TestCase):
                 # A finding on x.py, which this change does not touch, names the capped diff as its cause.
                 self.assertEqual(f1.validated([item("x.py")], nav), ([], [dict(row, path="x.py",
                                                                               reason="diff too large to check")]))
+                # A line the tools did not give is answered without the diff, so the cap is not what stopped it.
+                self.assertEqual(f1.validated([dict(item("x.py"), changed_line=line) for line in (-1, None)], nav)[1],
+                                 [dict(row, path="x.py", reason="not tied")] * 2)
             # Under a cap the diff fits, every line is changed and the finding is kept.
             with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 50):
                 nav.too_large.clear()

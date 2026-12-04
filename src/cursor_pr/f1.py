@@ -257,7 +257,9 @@ def validated(items, navigator, budget=None):
                 # The same failures main's tie check let pass: a backslash the tools did not write, or text
                 # that is not UTF-8, names no path either.
                 cause_file, refused = None, INVALID_CAUSE
-        if cause_file is not None:
+        # A line the tools did not give is answered without the diff, so a cap on that diff is not what
+        # stopped the check; a line number, or a whole-file cause (0), consults it.
+        if cause_file is not None and type(cause) is int and cause >= 0:
             checked.append(cause_file)
             try:
                 # A deletion or a file-mode change has no head line: naming the file is the link.
@@ -270,7 +272,8 @@ def validated(items, navigator, budget=None):
             try:
                 tied = in_change(navigator, path, start, end, budget)
             except (ValueError, OSError, subprocess.SubprocessError) as error:
-                refused = refused or refusal(navigator, path, error)
+                # What stopped a check outranks what the finding's own changed_file lacks: the anchor may have tied it.
+                refused = refusal(navigator, path, error) or refused
         if not tied:
             # A diff over the row cap answers only from the lines a pass was served; a finding that names
             # none of them is dropped for the cap, not by the tie rule.
