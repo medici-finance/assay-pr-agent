@@ -305,6 +305,10 @@ def at(head):
     return "" if head is None else f"; act only on head {head}"
 
 
+# How many distinct digests or commits a refusal names before it counts the rest.
+NAMED = 3
+
+
 def found_admits(commands, text=None, head=None):
     """The /admit commands a trusted person posted since the last change, and why each admits nothing.
     They are named by what they name: a plain /admit, a digest (an issue's text) or a commit ID. A pull
@@ -314,18 +318,20 @@ def found_admits(commands, text=None, head=None):
     plain = any(command[1] is None for _, command in commands)
     digests = sorted({command[1] for _, command in commands if command[1] is not None and len(command[1]) == 64})
     commits = sorted({command[1] for _, command in commands if command[1] is not None and len(command[1]) == 40})
+    # The first few of each are named and the rest counted: a refusal stays short whatever was posted.
+    named = lambda values: ", ".join(values[:NAMED]) + (f" and {len(values) - NAMED} more" if len(values) > NAMED else "")
     if plain:
         posted.append("a plain `/admit`")
         why.append("a plain `/admit` comment " + ("records no commit, so it cannot say which commit it admits" if head
                   else "names no text, so it cannot say which text the person read"))
     if digests:
         posted.append("`/admit <digest>`")
-        why.append(f"`/admit <digest>` names {', '.join(digests)}, an issue's text digest and not a commit ID" if head
-                   else f"`/admit <digest>` names {', '.join(digests)}, not the digest {text} of its current text")
+        why.append(f"`/admit <digest>` names {named(digests)}, an issue's text digest and not a commit ID" if head
+                   else f"`/admit <digest>` names {named(digests)}, not the digest {text} of its current text")
     if commits:
         posted.append("`/admit <commit ID>`")
-        why.append(f"`/admit <commit ID>` names {', '.join(commits)}, not the head {head}" if head
-                   else f"`/admit <commit ID>` names {', '.join(commits)}, a commit, which admits nothing on an issue")
+        why.append(f"`/admit <commit ID>` names {named(commits)}, not the head {head}" if head
+                   else f"`/admit <commit ID>` names {named(commits)}, a commit, which admits nothing on an issue")
     return " and ".join(", ".join(posted).rsplit(", ", 1)), "; ".join(why)
 
 

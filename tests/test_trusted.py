@@ -28,13 +28,13 @@ def trusted_script_digest(script, meta):
     return script.digest(meta.get("title"), meta.get("body"))
 
 
-# A push: `git` as its own word, then its own options only up to `push` (each with a value, quoted or not,
+# A push, `git push` or `git-push`: `git` as its own word, then its own options only up to `push` (each with a value, quoted or not,
 # space-separated, glued or after `=`), then what follows `push` up to the end of its own command: the code
 # span, a newline that does not continue the line, a shell operator or a comment, none taken from inside a
 # quoted word. What comes after belongs to another command, and what comes before, past an operator or a
 # subcommand's argument, to another command too. A line continued with a backslash is part of the command.
 # (`\x22` and `\x27` are the two quote characters.)
-PUSH = re.compile(r"(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?[^\s\x22\x27`\n&#|;]*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?[^\s\x22\x27`\n&#|;]*|\s*\\\n)*\s+push\b((?:\\\n|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&;|#])*)")
+PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?[^\s\x22\x27`\n&#|;]*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?[^\s\x22\x27`\n&#|;]*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\\\n|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&;|#])*)")
 CONFIG = re.compile(r"(?<![\w-])-c")
 REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
 
@@ -629,6 +629,8 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual([what for _, what in history_dropping_pushes("then `git -C 'd#1' push --force <remote>`")],
                          ["--force"])
         self.assertEqual(history_dropping_pushes('then `git commit -m "then push --force"` and stop'), [])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git-push --force <remote>` and stop")],
+                         ["--force"])
         # A push is not blamed for the command before it, nor is `git` read inside another word.
         self.assertEqual(history_dropping_pushes(
             "then `git -c x=y fetch <url> && git push <remote> HEAD:<branch>`"), [])
@@ -1216,6 +1218,20 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertNotIn("no trusted person has posted", output)
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}")]
         self.assertEqual(self.item()[0], 0)
+
+    def test_a_refusal_names_the_first_few_of_each_kind_and_counts_the_rest(self):
+        # However many /admit <digest> a trusted account posts since the last change, the refusal stays short.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.issue()
+        text = self.read(Path(tmp.name) / "item.json")
+        stale = ["abcd" + f"{n:060x}" for n in range(1, 6)]
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {digest}") for digest in stale]
+        code, output = self.run_script("item", "acme/api#5", "--expect-digest", text, "--require-admission")
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"`/admit <digest>` names {stale[0]}, {stale[1]}, {stale[2]} and 2 more, not the digest {text} of",
+                      output)
+        self.assertNotIn(stale[3], output)
 
     def test_require_admission_on_a_pull_request_needs_the_expected_head(self):
         # Review of 1ecc1990 (low): --require-admission without --expect-digest is refused as usage, but on a
