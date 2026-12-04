@@ -208,14 +208,15 @@ ACTIONS = {
 ADVISORY_ROW_CHARS = 500
 
 
-def fenced_excerpt(value, room, *, keep_tail=0):
+def fenced_excerpt(value, room, *, keep_tail=0, keep_ends=False):
     """Fit a code span in the available space, including its Markdown delimiters."""
     text = " ".join(value.splitlines())
     limit = room - len("`  `")
     while limit > 0:
         excerpt = text[:limit]
-        if keep_tail and len(text) > limit:
-            tail = min(keep_tail, limit - 1)
+        if (keep_tail or keep_ends) and len(text) > limit:
+            # Rebalance on each pass so a wider code fence cannot consume the prefix.
+            tail = (limit - 1) // 2 if keep_ends else min(keep_tail, limit - 1)
             excerpt = text[:limit - tail - 1] + "…" + text[len(text) - tail:]
         rendered = fence(excerpt)
         if len(rendered) <= room:
@@ -244,7 +245,7 @@ def advisory_row(advisory):
         separator = " — "
         room = ADVISORY_ROW_CHARS - len(lead) - len(separator)
         path_room = max(64, room - len(quoted_detail))
-        quoted_path = fenced_excerpt(path, path_room, keep_tail=path_room)
+        quoted_path = fenced_excerpt(path, path_room, keep_ends=True)
         evidence_room = room - len(quoted_path)
         if len(quoted_detail) > evidence_room:
             ends = fenced_excerpt(detail, evidence_room, keep_tail=evidence_room // 3)
@@ -253,7 +254,7 @@ def advisory_row(advisory):
             quoted_detail = max((ends, start), key=lambda span: len(span) - 2 * len(span.partition(" ")[0]))
         return lead + quoted_path + separator + quoted_detail
 
-    quoted_path = fenced_excerpt(path, 124, keep_tail=124)
+    quoted_path = fenced_excerpt(path, 124, keep_ends=True)
     row = f"- **{title}.** {action.format(path=quoted_path)}"
     room = ADVISORY_ROW_CHARS - len(row) - len(" Qualgen reported .")
     quoted_detail = fenced_excerpt(detail, room)

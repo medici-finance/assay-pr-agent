@@ -189,9 +189,27 @@ class HistoryTests(unittest.TestCase):
                         self.assertIn(f"` {path} `", row)
                     else:
                         self.assertIn(f"/{Path(path).name} `", row)
-                        self.assertIn("` …", row)
+                        self.assertIn("` a-deep-directory/", row)
+                        self.assertIn("…", row)
                     self.assertIn("names gone.md", row)
                     self.assertLessEqual(len(row), 500)
+
+    def test_summary_distinguishes_long_paths_with_a_shared_tail(self):
+        for kind, detail in (("reference-rot", "names gone.md"), ("coupling-partner", COUPLED * 5)):
+            for marks in ("", "`" * 90):
+                tail = "a-deep-directory/" * 40 + (marks + "/" if marks else "") + "same.py"
+                roots = ("first/", "second/")
+                advisories = [{"kind": kind, "path": root + tail, "detail": detail} for root in roots]
+                result = {"state": "complete", "unscreened": [], "advisories": advisories}
+
+                for root, row in zip(roots, history.summary(result)[2:]):
+                    with self.subTest(kind=kind, root=root, backticks=bool(marks)):
+                        spans = [child.content for token in MarkdownIt("commonmark").parse(row)
+                                 for child in (token.children or ()) if child.type == "code_inline"]
+                        self.assertTrue(spans[0].startswith(root), spans[0])
+                        self.assertTrue(spans[0].endswith("/same.py"), spans[0])
+                        self.assertIn("…", spans[0])
+                        self.assertLessEqual(len(row), 500)
 
     def test_coupling_summary_keeps_partner_evidence_when_the_source_path_is_long(self):
         path = "a-deep-directory/" * 40 + "distinct_source.py"
