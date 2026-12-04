@@ -128,8 +128,9 @@ class ShapeBudgetSpent(f1_navigator.InputError):
 
 def shape(navigator, path, budget=None):
     """A path's patch shape, drawing on the shared shape budget when one is given. Once the budget is
-    spent, a shape not already known is unavailable and the path cannot be cited by line."""
-    if budget is None or path in navigator.shapes:
+    spent, a shape not already known is unavailable and the path cannot be cited by line. A diff Git
+    could not read before is still that, with none of the budget left: its failure is not the budget's."""
+    if budget is None or path in navigator.shapes or path in navigator.shape_failures:
         return navigator.patch_shape(path)
     remaining = min(budget["seconds"], f1_navigator.SHAPE_SECONDS)
     if remaining <= 0:

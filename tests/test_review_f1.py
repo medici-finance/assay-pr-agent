@@ -1119,6 +1119,10 @@ class F1Tests(unittest.TestCase):
             budget = {"seconds": 100}
             with patch.object(nav, "patch_shape", failed):
                 self.assertEqual(f1.validated([item], nav, budget), ([], [dict(row, reason="shape unavailable")]))
+            # A later finding that cites the path once the budget is spent is told the same.
+            spent = {"seconds": 0}
+            self.assertEqual(f1.validated([item], nav, spent), ([], [dict(row, reason="shape unavailable")]))
+            self.assertEqual(spent, {"seconds": 0})  # Nothing was spent on a diff Git had already failed on.
             nav.shape_failures.clear()
             budget = {"seconds": 100}
             with patch.object(nav, "patch_shape", side_effect=f1_navigator.InputError("Git is unavailable")):
