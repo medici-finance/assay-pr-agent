@@ -223,6 +223,29 @@ class RegularCommentSizeTests(unittest.TestCase):
 
 
 class UpperBoundCommentTests(unittest.TestCase):
+    def test_overflowing_comment_keeps_model_rows_and_summarizes_policy_details(self):
+        wide = "\U0001F600"  # Four UTF-8 bytes per character, including in paths.
+        directory = "/".join([wide * 40] * 3)
+        findings = [dict(path=f"{directory}/example.py", line=n, end_line=n, title=wide * 80,
+                         message=wide * 200, severity="low") for n in range(1, 13)]
+        policy = [dict(path=f"{n}/{directory}/AGENTS.md", line=1, title="Review policy file changed",
+                       message="This change adds or edits lines in it.", severity="medium" if n != 7 else "high")
+                  for n in range(1, 8)]
+        report = dict(provider="cursor", state="reviewed", tier="regular", findings=findings,
+                      max_findings=12, checks=[], omitted=[], policy_findings=policy,
+                      max_input_tokens=6000, estimated_input_tokens=4200, model_invocations=1)
+        report["receipt"] = cli.receipt.build(report)
+        original = json.dumps(report)
+        with patch.object(cli, "post_comment") as post:
+            cli.publish("org/repo#1", "a" * 40, report)
+        self.assertEqual(json.dumps(report), original)
+        comment = post.call_args.args[3]
+        self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
+        self.assertEqual(comment.count("[Low] "), 12)
+        self.assertIn("Review policy findings: 7", comment)
+        self.assertIn("1 high, 6 medium", comment)
+        self.assertRegex(comment, r"[1-7] review policy finding details omitted from this comment\.")
+
     def test_comment_posts_at_the_largest_cap_with_worst_case_text_in_every_tier(self):
         wide = "\U0001F600"  # Four UTF-8 bytes per character.
         cap = cli.MAX_FINDINGS_LIMIT

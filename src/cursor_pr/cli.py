@@ -620,8 +620,22 @@ def fit_section(rows, allowance, label):
 TIER_SHORTENED = "Some review details were shortened to fit the forge comment."
 
 
-def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld):
-    """Keep finding summaries and coverage before spending space on optional evidence."""
+def fit_policy_rows(rows, findings, allowance, withheld):
+    """Keep the policy signal and fit whole detail rows in the remaining space."""
+    full = comment_text(rows)
+    if size_of(full) <= allowance:
+        return full
+    levels = ", ".join(f"{count} {level}" for level, count in severity.counts(findings).items() if count)
+    summary = severity.display(f" Severity totals are {levels}.", withheld)
+    heading = comment_text([rows[0] + summary])
+    details = rows[1:POLICY_ROWS + 1]
+    return heading + fit_comment_rows(details, allowance - size_of(heading), "review policy finding details",
+                                      already_omitted=len(findings) - len(details))
+
+
+def fit_tier_comment(header, findings, coverage, extra_coverage, outside, details, footer, *, coverage_label, withheld,
+                     policy_at, policy, policy_findings):
+    """Keep finding summaries, the policy signal, and coverage counts before fitting details."""
     body = comment_text(header + [TIER_SHORTENED])  # The rows follow it: publish counts on that.
     end = comment_text(footer)
     space = FORGE_COMMENT_BYTES - len((body + end).encode("utf-8"))
@@ -637,6 +651,12 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
     outside_label = "files outside review coverage"
     evidence_notice = len(omission_notice(len(details), evidence_label).encode("utf-8"))
     outside_notice = len(omission_notice(len(outside), outside_label).encode("utf-8"))
+    if policy:
+        coverage_notice = size_of(omission_notice(len(coverage) + extra_coverage, coverage_label))
+        allowance = space - coverage_notice - outside_notice - evidence_notice
+        policy_text = fit_policy_rows(policy, policy_findings, allowance, withheld)
+        body = comment_text(header[:policy_at]) + policy_text + comment_text(header[policy_at:] + [TIER_SHORTENED])
+        space -= size_of(policy_text)
     skipped = fit_comment_rows(coverage, space - evidence_notice - outside_notice,
                                coverage_label, already_omitted=extra_coverage)
     space -= len(skipped.encode("utf-8"))
@@ -649,7 +669,7 @@ def fit_tier_comment(header, findings, coverage, extra_coverage, outside, detail
             model[index] = full
             space -= cost
     evidence = fit_comment_rows(details, space, evidence_label)
-    return body + "".join(model) + skipped + outside_text + evidence + end
+    return body + "".join(model) + skipped + outside_text + evidence + end, body.count("\n")
 
 
 GUIDANCE_UNAVAILABLE = {
@@ -1202,7 +1222,9 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         before_post()  # Screening took time since the last eligibility check: an automatic review checks again.
     if severity_summary := severity.summary(report, withheld=withheld):
         header.append(severity_summary)
-    header.extend(policy_rows(report, withheld=withheld))
+    policy_at = len(header)
+    policy = policy_rows(report, withheld=withheld)
+    policy_findings = report.get("policy_findings") or []
     # Findings past the cap follow the others, under "More findings" and in follow-up comments.
     # Named apart from the other locals: format_comment reads them only when it runs.
     capped = [issue for issue in report["findings"] if not issue.get("beyond_cap")]
@@ -1323,22 +1345,25 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
         footer = receipt.footer(lines, report.get("receipt") if attribution else None)
         header = top + (past_header if attribution else
                         [line for line in [past_cap_digest(report).rstrip("\n")] if line])
+        full_header = header[:policy_at] + policy + header[policy_at:]
         # Each entry is one line of the comment (comment_text), so the rows within the cap start right after
         # the lines before them, in every form below, and nothing later is inserted ahead of them.
-        lead = comment_text(intro + coverage + extra + header)
+        lead = comment_text(intro + coverage + extra + full_header)
         text = lead + comment_text(findings + body + outside + footer)
         first = lead.count("\n")
         # The forge helper refuses a body over 16 KiB: shorten rather than lose the whole comment.
         if tier == "regular" and findings and size_of(text) > FORGE_COMMENT_BYTES:
-            before = comment_text(intro + coverage + extra + header + ["Some findings were shortened to fit the forge comment."])
+            before = comment_text(intro + coverage + extra + full_header
+                                  + ["Some findings were shortened to fit the forge comment."])
             after = comment_text(body + outside + footer)
             rows = bounded_findings(capped, FORGE_COMMENT_BYTES - size_of(before + after), withheld)
             if rows is not None:
                 text, first = before + "".join(rows) + after, before.count("\n")
         if size_of(text) > FORGE_COMMENT_BYTES:
-            text = fit_tier_comment(intro + header, capped, coverage, extra_coverage, outside, body, footer,
-                                    coverage_label=coverage_label, withheld=withheld)
-            first = comment_text(intro + header + [TIER_SHORTENED]).count("\n")
+            text, first = fit_tier_comment(intro + header, capped, coverage, extra_coverage, outside, body, footer,
+                                           coverage_label=coverage_label, withheld=withheld,
+                                           policy_at=len(intro) + policy_at, policy=policy,
+                                           policy_findings=policy_findings)
         if attribution:  # The published rendering: where its rows are, for a summary the helper refuses.
             layout.clear()
             layout["rows"] = [(issue, first + index) for index, issue in enumerate(capped)]
