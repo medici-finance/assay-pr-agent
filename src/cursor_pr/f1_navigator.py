@@ -5,6 +5,7 @@ import bisect
 import functools
 import itertools
 import codecs
+from collections import defaultdict
 from contextlib import closing, contextmanager
 import json
 import os
@@ -632,6 +633,12 @@ def main():
         serve(nav, sys.stdin.buffer, sys.stdout, args.diff_log)
 
 
+class DiffProgress:
+    def __init__(self):
+        self.rows = {}
+        self.completed = 0
+
+
 def credit(progress, changed, rows, column):
     """Record the bytes of changed rows one diff page delivered; return whether every row is whole.
 
@@ -642,10 +649,12 @@ def credit(progress, changed, rows, column):
     if not changed:
         return any(nonempty for _, _, nonempty in rows)
     for line, end, _ in rows:
-        if line not in changed or progress.get(line) is True:
+        if line not in changed:
+            continue
+        ranges = progress.rows.get(line, ())
+        if ranges is True:
             continue
         end = float("inf") if end is None else end
-        ranges = progress.get(line, [])
         if end >= column:
             ranges = sorted([*ranges, (column, end)])
         merged = []
@@ -654,8 +663,12 @@ def credit(progress, changed, rows, column):
                 merged[-1] = (merged[-1][0], max(merged[-1][1], stop))
             else:
                 merged.append((start, stop))
-        progress[line] = True if merged and merged[0] == (1, float("inf")) else merged
-    return sum(value is True for value in progress.values()) == len(changed)
+        if merged and merged[0] == (1, float("inf")):
+            progress.rows[line] = True
+            progress.completed += 1
+        else:
+            progress.rows[line] = merged
+    return progress.completed == len(changed)
 
 
 def served(nav, path, receipt):
@@ -675,7 +688,8 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
     and to record which paths the pass read at all.
 
     Served lines are kept for this pass alone: a finding may cite only what its own pass received."""
-    complete, touched, progress = set(), set(), {}
+    complete, touched = set(), set()
+    progress = defaultdict(DiffProgress)
     nav.served_heads = {}
     deadline = time.monotonic() + seconds
     for receipt in receipts:
@@ -701,7 +715,7 @@ def coverage(nav, receipts, seconds=SHAPE_SECONDS):
             changed = nav.patch_shape(path, seconds=budget)[0]
         except (ValueError, OSError, subprocess.SubprocessError):
             continue
-        if credit(progress.setdefault(path, {}), changed, rows, column):
+        if credit(progress[path], changed, rows, column):
             complete.add(path)
     return complete, touched
 
