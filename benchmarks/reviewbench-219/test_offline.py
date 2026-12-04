@@ -362,6 +362,23 @@ time.sleep(60)
                 shutil.rmtree(root / name, ignore_errors=True)
                 edit(name, change)
 
+    def test_atomic_artifacts_follow_regular_file_creation_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            code = """import sys
+from pathlib import Path
+from review_output import write_atomic
+root = Path(sys.argv[1])
+(root / "plain.json").write_bytes(b"{}")
+write_atomic(root / "candidate.json", b"{}")
+write_atomic(root / "attempt.json", b"{}", immutable=True)
+"""
+            subprocess.run([sys.executable, "-c", code, str(directory)], check=True, umask=0o027,
+                           cwd=Path(review_output.__file__).parent)
+            modes = {(directory / name).stat().st_mode & 0o777
+                     for name in ("plain.json", "candidate.json", "attempt.json")}
+            self.assertEqual(modes, {0o640})
+
     def test_failed_or_interrupted_rerun_keeps_the_published_candidate(self):
         with tempfile.TemporaryDirectory() as tmp:
             directory = Path(tmp)

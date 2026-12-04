@@ -3,8 +3,6 @@
 import hashlib
 import json
 import os
-from pathlib import Path
-import tempfile
 import uuid
 
 
@@ -18,8 +16,9 @@ def json_bytes(data):
 
 def write_atomic(path, raw, *, immutable=False):
     path.parent.mkdir(parents=True, exist_ok=True)
-    stream = tempfile.NamedTemporaryFile(dir=path.parent, delete=False)
-    temporary = Path(stream.name)
+    temporary = path.parent / (".review-" + uuid.uuid4().hex)
+    # Exclusive creation has regular file permissions, filtered by the directory and operator umask.
+    stream = temporary.open("xb")
     try:
         with stream:
             stream.write(raw)

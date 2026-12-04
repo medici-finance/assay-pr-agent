@@ -14,6 +14,7 @@ from unittest.mock import patch
 
 import pilot_log
 from pilot_log import assignment_usage, reviewer_receipt, totals, validate_judge
+import rig
 import sol_judge
 
 
@@ -227,6 +228,33 @@ class FrozenRosterJudge(unittest.TestCase):
 
 
 class SandboxCheckBinding(unittest.TestCase):
+    def test_explicit_untagged_pin_requires_runtime_verification(self):
+        _, meta = pilot()
+        check = dict(backend="assay-sol62", harness="codex", execution={"image_id": IMAGE_ID})
+        commit = "a" * 40
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            roster, pin_file = root / "roster.json", root / "pin.json"
+            roster.touch()
+            for tag, image in ((None, rig.IMAGE), ("v1", "assay-secprbench:" + commit)):
+                pin = dict(tag=tag, commit=commit)
+                pin_file.write_text(json.dumps(pin))
+                out = root / (tag or "untagged")
+                argv = ["rig.py", "--roster", str(roster), "--out", str(out), "--pin", str(pin_file)]
+                with patch.object(sys, "argv", argv), patch.object(rig, "freeze", return_value=({}, {})):
+                    rig.main()
+                harness = json.loads((out / "basic.yaml").read_bytes())["harness"]
+                self.assertEqual(harness["image"], image)
+                self.assertEqual(harness["command"][-2:], ["--expected-revision", commit])
+                with self.assertRaisesRegex(ValueError, "frozen harness"):
+                    pilot_log.bind_configuration(meta, check, pin)
+                pinned = dict(meta, harness_spec=dict(meta["harness_spec"], command=harness["command"]))
+                pilot_log.bind_configuration(pinned, check, pin)
+            pin_file.write_text("null")
+            with self.assertRaisesRegex(ValueError, "invalid Assay commit"):
+                rig.read_pin(pin_file)
+        pilot_log.bind_configuration(meta, check)
+
     def publish(self, manifest=None, check=None):
         """Run pilot_log's publication gate on a completed pilot with no assignments to export."""
         roster, base = pilot()

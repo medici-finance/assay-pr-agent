@@ -65,6 +65,8 @@ bench="$envdir/bin/secprbench"
 
 For the live pilot, install Docker, npm and Codex CLI, then sign in with a ChatGPT subscription. Run as a nonroot host user. Build the sandbox helper, proxy and reviewer (local Docker tags) and fetch development repositories. SecPRBench snapshots the frozen commit for each assignment. Set `SECPRBENCH_CODEX_AUTH_FILE` if the subscription credentials are outside the default location.
 
+Preparation passes an explicit pin to the harness even for an untagged historical revision. The container verifies its installed reviewer against that pin before running a review. Use the matching build below, since an older historical image may lack an embedded pin. Invoking the rig and publisher without `--pin` retains the original historical configuration.
+
 ```sh
 "$rig/build-helpers.sh" "$host"
 "$rig/build-image.sh" --from-pin "$work/assay-pin.json"
