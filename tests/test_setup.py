@@ -176,14 +176,21 @@ class InteractiveSetupTests(unittest.TestCase):
     def test_max_findings_prefers_env_then_saved_setup_then_default_for_each_tier(self):
         for name in ("REVIEW_MAX_FINDINGS", "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX"):
             os.environ.pop(name, None)
-        self.assertEqual(setup.max_findings(self.state), {"regular": 6, "mid": 6, "max": 6})
+        # #314: regular's default is twelve; mid and max keep six.
+        self.assertEqual(setup.max_findings(self.state), {"regular": 12, "mid": 6, "max": 6})
         self.configure(self.project("gitlab")+["owner:13","","5000","","","","","api-key","paste","paste"],["ck","pat"])
-        self.assertEqual(setup.max_findings(self.state), {"regular": 6, "mid": 6, "max": 6})
+        self.assertEqual(setup.max_findings(self.state), {"regular": 12, "mid": 6, "max": 6})
         path = self.state/"setup/settings.json"
         document = json.loads(path.read_text())
         document["settings"].update(REVIEW_MAX_FINDINGS="4", REVIEW_MAX_FINDINGS_MID="8", REVIEW_MAX_FINDINGS_MAX="12")
         path.write_text(json.dumps(document))
         self.assertEqual(setup.max_findings(self.state), {"regular": 4, "mid": 8, "max": 12})
+        # A stored cap wins over the default, even one equal to the default regular used to have.
+        document["settings"].update(REVIEW_MAX_FINDINGS="6", REVIEW_MAX_FINDINGS_MAX="6")
+        path.write_text(json.dumps(document))
+        self.assertEqual(setup.max_findings(self.state), {"regular": 6, "mid": 8, "max": 6})
+        document["settings"].update(REVIEW_MAX_FINDINGS="4", REVIEW_MAX_FINDINGS_MAX="12")
+        path.write_text(json.dumps(document))
         os.environ["REVIEW_MAX_FINDINGS_MID"] = "+3"
         self.assertEqual(setup.max_findings(self.state), {"regular": 4, "mid": 3, "max": 12})
         for bad in ("0", "13", "bad", "-1"):

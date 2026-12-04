@@ -176,7 +176,7 @@ def max_findings(state, *, tier=None, override=None):
     """Resolve the caps used by one request, or check every tier at poller startup."""
     requested = FINDINGS_SETTINGS if tier is None else (("mid", "max") if tier == "max" else (tier,))
     return {name: override if name == tier and override is not None else
-            saved_integer(state, FINDINGS_SETTINGS[name], DEFAULT_MAX_FINDINGS, MAX_FINDINGS_LIMIT)
+            saved_integer(state, FINDINGS_SETTINGS[name], DEFAULT_MAX_FINDINGS[name], MAX_FINDINGS_LIMIT)
             for name in requested}
 
 

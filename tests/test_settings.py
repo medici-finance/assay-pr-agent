@@ -963,9 +963,10 @@ class SettingsTests(unittest.TestCase):
     def test_findings_caps_are_edited_per_tier_within_the_bound(self):
         self.seed()
         view = settings.view(self.state)
-        for name in ("REVIEW_MAX_FINDINGS", "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX"):
+        # #314: the regular cap defaults to twelve; mid and max keep six.
+        for name, default in (("REVIEW_MAX_FINDINGS", "12"), ("REVIEW_MAX_FINDINGS_MID", "6"), ("REVIEW_MAX_FINDINGS_MAX", "6")):
             row = item(view, name)
-            self.assertEqual((row["kind"], row["source"], row["value"], row["locked"]), ("number", "default", "6", False))
+            self.assertEqual((row["kind"], row["source"], row["value"], row["locked"]), ("number", "default", default, False))
         # The max row says what it bounds: its passes ask for the mid cap.
         self.assertIn("/review-max asks for this many too", item(view, "REVIEW_MAX_FINDINGS_MID")["help"])
         self.assertIn("each of which asks for the mid cap", item(view, "REVIEW_MAX_FINDINGS_MAX")["help"])
@@ -975,7 +976,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((saved["REVIEW_MAX_FINDINGS_MID"], saved["REVIEW_MAX_FINDINGS_MAX"]), ("9", "12"))
         self.assertNotIn("REVIEW_MAX_FINDINGS", saved)
         self.assertEqual((item(settings.view(self.state), "REVIEW_MAX_FINDINGS_MID")["source"]), "saved")
-        self.assertEqual(setup.max_findings(self.state), {"regular": 6, "mid": 9, "max": 12})
+        self.assertEqual(setup.max_findings(self.state), {"regular": 12, "mid": 9, "max": 12})
         for value, saved in (("00009", "9"), ("012", "12"), ("0" * 5000 + "7", "7")):
             settings.save(self.state, {"name": "REVIEW_MAX_FINDINGS", "value": value})
             self.assertEqual(self.document()["settings"]["REVIEW_MAX_FINDINGS"], saved)

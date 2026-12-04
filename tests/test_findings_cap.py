@@ -19,10 +19,12 @@ def envelope(count):
 
 
 class FindingsCapTests(unittest.TestCase):
-    anchors = {"app.py": set(range(1, 11))}
+    # Every line a finding of one more than the default cap cites.
+    anchors = {"app.py": set(range(1, engine.MAX_FINDINGS + 2))}
 
     def test_an_answer_past_the_cap_keeps_every_finding_up_to_the_safety_limit(self):
-        for count in (6, 7):
+        # The default cap and one past it: with a cap of twelve, six and seven would not be past it.
+        for count in (engine.MAX_FINDINGS, engine.MAX_FINDINGS + 1):
             with self.subTest(count=count):
                 answer = engine.parse_answer(envelope(count), self.anchors)
                 self.assertEqual([f["line"] for f in answer["findings"]], list(range(1, count + 1)))
@@ -34,7 +36,8 @@ class FindingsCapTests(unittest.TestCase):
         self.assertEqual(answer["dropped"], [{"path": "app.py", "line": limit + 1, "reason": "over the finding limit"}])
 
     def test_the_prompt_advertises_the_cap_the_parser_enforces(self):
-        self.assertEqual(cli.DEFAULT_MAX_FINDINGS, engine.MAX_FINDINGS)  # The CLI's default is the engine's.
+        # The CLI's default for the default tier is the engine's; mid and max have their own (#314).
+        self.assertEqual(cli.DEFAULT_MAX_FINDINGS["regular"], engine.MAX_FINDINGS)
         # The default, and a configured cap: the model is asked for at most as many findings as are kept.
         for options, cap in (({}, engine.MAX_FINDINGS), ({"max_findings": 3}, 3)):
             with self.subTest(cap=cap):
