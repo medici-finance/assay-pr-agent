@@ -523,6 +523,35 @@ class IssueTriageTests(unittest.TestCase):
         self.assertEqual(sends, [(PROJECT.key, 42), (other.key, 44), (PROJECT.key, 43)])
         self.assertEqual((report.call_count, scan.call_count), (3, 4))
 
+    def test_due_older_reply_keeps_its_place_ahead_of_new_requests(self):
+        sent = []
+        newer_stamp = issue_triage.forge_time(SINCE + timedelta(seconds=1))
+
+        def github(project, operation, job, body, claim, setup_changed, activated, *, seconds):
+            self.assertTrue(claim())
+            sent.append(job[1])
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "now", return_value=ACTIVATION), \
+             patch.object(issue_triage.time, "time", return_value=1022) as clock, \
+             patch.object(issue_triage, "github", side_effect=github), \
+             patch.object(issue_triage.triage, "report_issue", return_value=None) as report, \
+             patch.object(issue_triage, "scan_comments", side_effect=lambda _, __, scan, ___: scan):
+            path = Path(tmp) / "queue.sqlite3"
+            issue_triage.reconcile(path, {PROJECT.key: "policy"})
+            with sqlite3.connect(path) as db:
+                db.executemany("""INSERT INTO issue_triage_requests (project, number, comment, author, created,
+                    attempts, retry_at) VALUES (?, 12, ?, 7, ?, ?, ?)""",
+                               [(PROJECT.key, 43, STAMP, 1, 1023), (PROJECT.key, 44, STAMP, 0, 0),
+                                (PROJECT.key, 42, newer_stamp, 0, 0)])
+            issue_triage.process(path, PROJECT, lambda: False)
+            self.assertEqual(sent, [])
+            report.assert_not_called()
+            clock.return_value = 1023
+            for _ in range(3):
+                issue_triage.process(path, PROJECT, lambda: False)
+        self.assertEqual(sent, [43, 44, 42])
+
     def test_lost_post_response_is_never_replayed_after_restart(self):
         sends = []
         row = (12, 42, 7, STAMP)

@@ -42,7 +42,7 @@ SCHEMA = (
         author INTEGER NOT NULL, created TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
         consumed INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(project, comment)
     )""",
-    """CREATE INDEX IF NOT EXISTS issue_triage_ready ON issue_triage_requests (project, attempts, comment)
+    """CREATE INDEX IF NOT EXISTS issue_triage_ready_by_creation ON issue_triage_requests (project, created, comment)
         WHERE consumed=0 AND attempts<3""",
     """CREATE INDEX IF NOT EXISTS issue_triage_terminal ON issue_triage_requests (project, created, comment)
         WHERE consumed=1 OR attempts>=3""",
@@ -304,6 +304,7 @@ def reconcile(path, projects):
         db.execute("BEGIN IMMEDIATE")
         for statement in SCHEMA:
             db.execute(statement)
+        db.execute("DROP INDEX IF EXISTS issue_triage_ready")  # Replaced by the creation-ordered index.
         request_columns = {row[1] for row in db.execute("PRAGMA table_info(issue_triage_requests)")}
         if "retry_at" not in request_columns:
             db.execute("ALTER TABLE issue_triage_requests ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
@@ -359,7 +360,7 @@ def process(path, project, setup_changed):
                 )""", (project.key, project.key, forge_time(scan.since), reply_now, PRUNE_LIMIT))
             job = db.execute(f"""SELECT number, comment, author, created FROM issue_triage_requests
                 WHERE project=?1 AND consumed=0 AND attempts<3 AND NOT EXISTS ({REPLY_COOLDOWN})
-                ORDER BY attempts, comment LIMIT 1""", (project.key, reply_now)).fetchone()
+                ORDER BY created, comment LIMIT 1""", (project.key, reply_now)).fetchone()
             if job is None or setup_changed():
                 return
             number, comment, author, _ = job
