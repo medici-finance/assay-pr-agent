@@ -256,7 +256,7 @@ def _team_choices(state, refresh=False, asked=None):
         memo = _listed.get(tuple(saved))
         if memo and refresh and (asked is None or memo[0] < asked):
             memo = None  # Asked again: only a listing that ran meanwhile stands.
-        if memo and time.monotonic() - memo[0] < TEAM_LIST_MEMO_SECONDS:
+        if memo and time.monotonic() < memo[0] + TEAM_LIST_MEMO_SECONDS:
             return memo[1], memo[2]
         with ExitStack() as stack:
             if home is None:  # An API key: the list is read in a configuration of this call's own.
