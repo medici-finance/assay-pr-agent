@@ -482,6 +482,47 @@ class IssueTriageTests(unittest.TestCase):
                 with sqlite3.connect(state / "requests.sqlite3") as db:
                     self.assertEqual(db.execute("SELECT attempts, consumed FROM issue_triage_requests").fetchone(), final)
 
+    def test_project_reply_cooldown_survives_restart_and_defers_terminal_pruning(self):
+        other = replace(PROJECT, slug="org/other", url="https://github.com/org/other")
+        projects = {p.key: 'policy' for p in (PROJECT, other)}
+        sends = []
+
+        def github(project, operation, job, body, claim, setup_changed, activated, *, seconds):
+            self.assertTrue(claim())
+            sends.append((project.key, job[1]))
+            if job[1] == 42:
+                raise issue_triage.ReplyRateLimited(1023)
+            return True
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "now", return_value=ACTIVATION), \
+             patch.object(issue_triage.time, "time", return_value=1000) as clock, \
+             patch.object(issue_triage, "github", side_effect=github), \
+             patch.object(issue_triage.triage, "report_issue", return_value=None) as report, \
+             patch.object(issue_triage, "scan_comments", side_effect=lambda _, __, scan, ___: replace(scan, since=SINCE)) as scan, \
+             self.assertLogs("cursor_pr.issue_triage"):
+            path = Path(tmp) / "queue.sqlite3"
+            issue_triage.reconcile(path, projects)
+            with sqlite3.connect(path) as db:
+                db.executemany("""INSERT INTO issue_triage_requests (project, number, comment, author, created, attempts)
+                    VALUES (?, 12, ?, 7, ?, ?)""", [(PROJECT.key, 42, STAMP, 2), (PROJECT.key, 43, STAMP, 2),
+                                                    (other.key, 44, STAMP, 0)])
+            issue_triage.process(path, PROJECT, lambda: False)
+            issue_triage.reconcile(path, projects)
+            clock.return_value = 1022
+            issue_triage.process(path, PROJECT, lambda: False)
+            with sqlite3.connect(path) as db:
+                self.assertEqual(db.execute("SELECT attempts, retry_at FROM issue_triage_requests WHERE comment=42")
+                                 .fetchone(), (3, 1023))
+            self.assertEqual(sends, [(PROJECT.key, 42)])
+            issue_triage.process(path, other, lambda: False)
+            self.assertEqual(sends, [(PROJECT.key, 42), (other.key, 44)])
+            clock.return_value = 1023
+            issue_triage.process(path, PROJECT, lambda: False)
+            with sqlite3.connect(path) as db:
+                self.assertIsNone(db.execute("SELECT 1 FROM issue_triage_requests WHERE comment=42").fetchone())
+        self.assertEqual(sends, [(PROJECT.key, 42), (other.key, 44), (PROJECT.key, 43)])
+        self.assertEqual((report.call_count, scan.call_count), (3, 4))
+
     def test_lost_post_response_is_never_replayed_after_restart(self):
         sends = []
         row = (12, 42, 7, STAMP)

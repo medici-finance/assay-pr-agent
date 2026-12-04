@@ -49,6 +49,8 @@ SCHEMA = (
 )
 ERRORS = (httpx.HTTPError, source.ReviewError, triage.TriageError, OSError, ValueError, KeyError,
           TypeError, AttributeError, RecursionError, subprocess.SubprocessError)
+# A confirmed refusal pauses replies for the project even if its request is consumed or out of tries.
+REPLY_COOLDOWN = "SELECT 1 FROM issue_triage_requests WHERE project=?1 AND retry_at>0 AND retry_at>?2"
 
 
 class ReplyRateLimited(Exception):
@@ -305,6 +307,8 @@ def reconcile(path, projects):
         request_columns = {row[1] for row in db.execute("PRAGMA table_info(issue_triage_requests)")}
         if "retry_at" not in request_columns:
             db.execute("ALTER TABLE issue_triage_requests ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
+        db.execute("""CREATE INDEX IF NOT EXISTS issue_triage_cooldowns ON issue_triage_requests (project, retry_at)
+            WHERE retry_at>0""")
         columns = {row[1] for row in db.execute("PRAGMA table_info(issue_triage_cursor)")}
         activated = now().isoformat()
         if "activated" not in columns:
@@ -345,16 +349,17 @@ def process(path, project, setup_changed):
             scan = Scan(datetime.fromisoformat(since), datetime.fromisoformat(started) if started else None,
                         page, size, datetime.fromisoformat(retry_after) if retry_after else None, anchor)
             scan = scan_comments(db, project, scan, activation)
+            reply_now = time.time()
             with db:
                 # A completed scan never admits a comment at or before its next boundary, even if a
-                # stale forge response returns it. Keep queued rows and prune only terminal history.
+                # stale forge response returns it. Keep queued rows and terminal rows with live cooldowns.
                 db.execute("""DELETE FROM issue_triage_requests WHERE project=? AND comment IN (
                     SELECT comment FROM issue_triage_requests WHERE project=? AND (consumed=1 OR attempts>=3)
-                    AND created<=? ORDER BY created, comment LIMIT ?
-                )""", (project.key, project.key, forge_time(scan.since), PRUNE_LIMIT))
-            job = db.execute("""SELECT number, comment, author, created FROM issue_triage_requests
-                WHERE project=? AND consumed=0 AND attempts<3 AND retry_at<=? ORDER BY attempts, comment LIMIT 1""",
-                             (project.key, time.time())).fetchone()
+                    AND created<=? AND retry_at<=? ORDER BY created, comment LIMIT ?
+                )""", (project.key, project.key, forge_time(scan.since), reply_now, PRUNE_LIMIT))
+            job = db.execute(f"""SELECT number, comment, author, created FROM issue_triage_requests
+                WHERE project=?1 AND consumed=0 AND attempts<3 AND NOT EXISTS ({REPLY_COOLDOWN})
+                ORDER BY attempts, comment LIMIT 1""", (project.key, reply_now)).fetchone()
             if job is None or setup_changed():
                 return
             number, comment, author, _ = job
@@ -369,9 +374,9 @@ def process(path, project, setup_changed):
 
             def claim():
                 with db:
-                    return db.execute("""UPDATE issue_triage_requests SET consumed=1
-                        WHERE project=? AND comment=? AND consumed=0 AND attempts<3 AND retry_at<=?""",
-                                      (project.key, comment, time.time())).rowcount == 1
+                    return db.execute(f"""UPDATE issue_triage_requests SET consumed=1
+                        WHERE project=?1 AND comment=?3 AND consumed=0 AND attempts<3
+                        AND NOT EXISTS ({REPLY_COOLDOWN})""", (project.key, time.time(), comment)).rowcount == 1
 
             try:
                 if setup_changed():
