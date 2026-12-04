@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from markdown_it import MarkdownIt
+
 from cursor_pr import history
 
 COUPLED = "historically coupled to beta.py, gamma.py, not in this screened set — check that partner too"
@@ -162,13 +164,48 @@ class HistoryTests(unittest.TestCase):
         result = {"state": "complete", "unscreened": [], "advisories": [advisory]}
 
         row = history.summary(result)[2]
-        self.assertEqual(row, f"- Check related files: ` history.py: {detail} `")
+        self.assertEqual(row, f"- Check related files: ` history.py ` — ` {detail} `")
         self.assertLessEqual(len(row), 500)
         self.assertEqual(result["advisories"][0]["detail"], detail)
 
         advisory["detail"] += " " + "`" * 500
         row = history.summary(result)[2]
-        self.assertIn(partners[-1], row)
+        spans = [child.content for token in MarkdownIt("commonmark").parse(row)
+                 for child in (token.children or ()) if child.type == "code_inline"]
+        self.assertEqual(len(spans), 2)
+        self.assertIn(partners[-1], spans[1])
+        self.assertLessEqual(len(row), 500)
+
+    def test_summary_distinguishes_long_paths(self):
+        for depth in (9, 40):
+            common = "a-deep-directory/" * depth
+            paths = [common + name for name in ("first.py", "second.py")]
+            advices = [{"kind": "reference-rot", "path": path, "detail": "names gone.md"} for path in paths]
+            result = {"state": "complete", "unscreened": [], "advisories": advices}
+
+            for path, row in zip(paths, history.summary(result)[2:]):
+                with self.subTest(path=path):
+                    if depth == 9:
+                        self.assertIn(f"` {path} `", row)
+                    else:
+                        self.assertIn(f"/{Path(path).name} `", row)
+                        self.assertIn("` …", row)
+                    self.assertIn("names gone.md", row)
+                    self.assertLessEqual(len(row), 500)
+
+    def test_coupling_summary_keeps_partner_evidence_when_the_source_path_is_long(self):
+        path = "a-deep-directory/" * 40 + "distinct_source.py"
+        partners = [f"tests/integration/test_partner_{index}_flows.py" for index in range(8)]
+        last_partner = "tests/test_last_partner.py"
+        detail = f"historically coupled to {', '.join([*partners, last_partner])}, not in this screened set"
+        result = {"state": "complete", "unscreened": [], "advisories": [
+            {"kind": "coupling-partner", "path": path, "detail": detail}
+        ]}
+
+        row = history.summary(result)[2]
+        self.assertIn("distinct_source.py", row)
+        self.assertIn(partners[0], row)
+        self.assertIn(last_partner, row)
         self.assertLessEqual(len(row), 500)
 
     def test_an_answer_in_another_format_leaves_the_screen_unavailable(self):

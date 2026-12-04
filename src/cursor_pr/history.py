@@ -205,6 +205,61 @@ ACTIONS = {
 }
 
 
+ADVISORY_ROW_CHARS = 500
+
+
+def fenced_excerpt(value, room, *, keep_tail=0):
+    """Fit a code span in the available space, including its Markdown delimiters."""
+    text = " ".join(value.splitlines())
+    limit = room - len("`  `")
+    while limit > 0:
+        excerpt = text[:limit]
+        if keep_tail and len(text) > limit:
+            tail = min(keep_tail, limit - 1)
+            excerpt = text[:limit - tail - 1] + "…" + text[len(text) - tail:]
+        rendered = fence(excerpt)
+        if len(rendered) <= room:
+            return rendered
+        # Shorter text can need fewer backticks. A third of the space also fits if every character is a backtick.
+        marks = len(rendered.partition(" ")[0])
+        limit = max(room - 2 * marks - 2, (room - len("`  `")) // 3)
+    return ""
+
+
+def advisory_row(advisory):
+    kind, path, detail = advisory["kind"], advisory["path"], advisory["detail"]
+    title, action = ACTIONS.get(kind, ("Review this history notice", "Check how this notice applies to {path}."))
+    if kind not in ACTIONS:
+        detail = f"{kind} — {detail}" if detail else kind
+    quoted_path = fence(path, ADVISORY_ROW_CHARS)
+    quoted_detail = fence(detail, ADVISORY_ROW_CHARS)
+    row = f"- **{title}.** {action.format(path=quoted_path)}"
+    evidence = f" Qualgen reported {quoted_detail}." if quoted_detail else ""
+    if len(row) + len(evidence) <= ADVISORY_ROW_CHARS:
+        return row + evidence
+
+    if kind == "coupling-partner" and quoted_detail:
+        # Spend space on the partner list before the full source path or the longer instruction.
+        lead = f"- {title}: "
+        separator = " — "
+        room = ADVISORY_ROW_CHARS - len(lead) - len(separator)
+        path_room = max(64, room - len(quoted_detail))
+        quoted_path = fenced_excerpt(path, path_room, keep_tail=path_room)
+        evidence_room = room - len(quoted_path)
+        if len(quoted_detail) > evidence_room:
+            ends = fenced_excerpt(detail, evidence_room, keep_tail=evidence_room // 3)
+            start = fenced_excerpt(detail, evidence_room)
+            # Keep both ends when possible without sacrificing evidence to a longer code fence.
+            quoted_detail = max((ends, start), key=lambda span: len(span) - 2 * len(span.partition(" ")[0]))
+        return lead + quoted_path + separator + quoted_detail
+
+    quoted_path = fenced_excerpt(path, 124, keep_tail=124)
+    row = f"- **{title}.** {action.format(path=quoted_path)}"
+    room = ADVISORY_ROW_CHARS - len(row) - len(" Qualgen reported .")
+    quoted_detail = fenced_excerpt(detail, room)
+    return row + (f" Qualgen reported {quoted_detail}." if quoted_detail else "")
+
+
 def summary(result):
     head = result.get("history_head", "")[:12]
     heading = f"Qualgen history advisories (mined commit {head})" if head else "Qualgen history advisories"
@@ -227,30 +282,7 @@ def summary(result):
     lines = [heading, coverage]
     # Leave room in the forge comment for scanner and model findings. Only the report
     # carries unbounded detail and the individual names of files without coverage.
-    for advisory in advisories[:20]:
-        kind, detail = advisory["kind"], advisory["detail"]
-        title, action = ACTIONS.get(kind, ("Review this history notice", "Check how this notice applies to {path}."))
-        path = fence(advisory["path"], 120)
-        row = f"- **{title}.** {action.format(path=path)}"
-        if kind not in ACTIONS:
-            detail = f"{kind} — {detail}" if detail else kind
-        if detail and (room := 500 - len(row) - len(" Qualgen reported .")) > 0:
-            evidence = fence(detail, room)
-            if kind == "coupling-partner" and len(evidence) > room:
-                # Keep the partner list ahead of the longer explanation when space is tight.
-                prefix = f"- {title}: "
-                compact = f"{advisory['path'][:120]}: {detail}"
-                space = 500 - len(prefix)
-                limit = space - len("`  `")
-                evidence = fence(compact, limit)
-                if len(evidence) > space:
-                    # A longer code fence also takes space. Each extra backtick costs at most two fence characters.
-                    marks = len(evidence.partition(" ")[0])
-                    evidence = fence(compact, max(limit - 2 * (marks - 1), limit // 3))
-                row = prefix + evidence
-            elif evidence:
-                row += f" Qualgen reported {evidence}."
-        lines.append(row)
+    lines.extend(advisory_row(advisory) for advisory in advisories[:20])
     if len(advisories) > 20:
         lines.append(f"{len(advisories) - 20} additional Qualgen entries omitted from this comment.")
     return lines
