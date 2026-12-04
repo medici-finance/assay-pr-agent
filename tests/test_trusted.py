@@ -35,6 +35,7 @@ CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git 
 # Keep inline source unnormalized so the exact recipe and shell continuations remain visible.
 PUSH_MARKDOWN = MarkdownIt("commonmark").disable("inline")
 INLINE_CODE = re.compile(r"(?<![\\`])(?:\\\\)*(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
+HTML_CODE = re.compile(r"<code(?:\s[^>]*)?>(.*?)</code\s*>", re.IGNORECASE | re.DOTALL)
 # Recognize literal subcommands. With options before the subcommand, flag ambiguous examples conservatively.
 PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n]*?[ \t]+)?['"]?push\b)""")
 
@@ -48,6 +49,8 @@ def documented_push_recipes(section):
         if token.type in ("fence", "code_block", "html_block"):
             unexpected.extend(PUSH_EXAMPLE.findall(token.content.replace("\\\n", "")))
         elif token.type == "inline":
+            for span in HTML_CODE.findall(token.content):
+                unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
             for ticks, span in INLINE_CODE.findall(token.content):
                 if ticks == "`" and span == CHECKED_PUSH_RECIPE:
                     count += 1
@@ -665,6 +668,7 @@ class RecipeTests(unittest.TestCase):
         allowed = f"`{CHECKED_PUSH_RECIPE}`"
         quoted = "git -C 'work`tree' push"
         for block, expected in (("<pre><code>git push origin topic</code></pre>", "git push"),
+                                ("Run <code>git push origin topic</code> once.", "git push"),
                                 (f"~~~sh\n{quoted} origin topic\n~~~", quoted)):
             with self.subTest(block=block):
                 self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, [expected]))
