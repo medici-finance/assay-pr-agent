@@ -35,6 +35,12 @@ SHELL = {"file": "run.py", "line": 4, "end_line": 4, "relevant_code": "    subpr
          "uncertain": "Whether callers validate the ref first."}
 
 
+
+def marked(patch, path="a.py"):
+    """The anchors of one file's patch, which say which lines the prompt marks "+"."""
+    return {path: engine.render_sections([source.File(path, patch, "modified")])[path][1]}
+
+
 class Repository:
     """A Git repository with a base and a head commit, and a provider CLI that records each prompt."""
 
@@ -324,9 +330,30 @@ class SecurityReviewTests(Repository, unittest.TestCase):
                                                                  relevant_code=quote)])), anchors)
             self.assertEqual([(f["line"], f["end_line"]) for f in result["findings"]], [(1, end)])
             self.assertEqual(result["dropped"], [])
-        kept({"a.py": {1: "a\n", 2: "\n", 3: "b\n"}}, "+ a\n+\n+ b", 3)  # "+" alone is a blank added line.
-        kept({"a.py": {1: "a\n", 2: "b\n"}}, "+a\nb", 2)  # The marker on one row only.
-        kept({"a.py": {1: "a\n", 2: "b\n"}}, "a\n+ b", 2)
+        kept(marked("@@ -0,0 +1,3 @@\n+a\n+\n+b\n"), "+ a\n+\n+ b", 3)  # "+" alone is a blank added line.
+        kept(marked("@@ -1,1 +1,2 @@\n+a\n b\n"), "+a\nb", 2)  # The marker on one row only.
+        kept(marked("@@ -1,1 +1,2 @@\n a\n+b\n"), "a\n+ b", 2)
+        # The prompt marks an added line "+" and no other: a copied "+" is forgiven at an added line
+        # only, so a quote that adds a unary operator to a context line is not the patch's evidence.
+        def checked(anchors, quote, line, end):
+            return security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="R", line=line, end_line=end,
+                                                             relevant_code=quote)])), anchors)
+
+        def dropped(anchors, quote, line=1, end=1):
+            result = checked(anchors, quote, line, end)
+            self.assertEqual(result["findings"], [])
+            return [row["reason"] for row in result["dropped"]]
+        context = marked("@@ -1,2 +1,3 @@\n def f():\n value\n+other\n")  # Line 2 is unchanged context.
+        added = marked("@@ -1,1 +1,3 @@\n def f():\n+value\n+other\n")
+        mismatch = ["quoted code does not match the cited lines"]
+        self.assertEqual(dropped(context, "+value", line=2, end=2), mismatch)
+        self.assertEqual([(f["line"], f["end_line"]) for f in checked(added, "+value", 2, 2)["findings"]], [(2, 2)])
+        # One row's marker is shown and the other's is not: the quote is not the patch's evidence.
+        self.assertEqual(dropped(marked("@@ -1,1 +1,2 @@\n a\n+b\n"), "+ a\n+ b", end=2), mismatch)
+        # A plain mapping of lines says no line is added, and the base lines of a deleted file are
+        # never marked: a copied "+" matches neither.
+        self.assertEqual(security.quoted_lines("+a", {1: "a\n"}, 1, 1), (None, False))
+        self.assertEqual(security.quoted_lines("+a", {1: "a\n"}, 1, 1, base=True), (None, False))
         # A whitespace character that is not a space or a tab is a character of the code.
         refused = {"a.py": {1: "x = \"a\u00a0b\"\n"}}
         [dropped] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="U", line=1, end_line=1,
@@ -404,7 +431,7 @@ class SecurityReviewTests(Repository, unittest.TestCase):
                                        indents)["findings"]
         self.assertEqual((kept["line"], kept["end_line"]), (2, 2))
         # One reading matches the cited line and another a neighbour: the cited line wins.
-        plus = {"a.md": {4: "x\n", 5: "+x\n"}}
+        plus = marked("@@ -3,0 +4,2 @@\n+x\n++x\n", "a.md")
         for quote in ("4 +x", "+x"):  # Read as written the second quote is the neighbour's line.
             [kept] = security.parse_answer(envelope(answer([dict(SHELL, file="a.md", line=4, end_line=4,
                                                                  relevant_code=quote)])), plus)["findings"]
@@ -458,7 +485,7 @@ class SecurityReviewTests(Repository, unittest.TestCase):
             self.assertEqual((marker["elided"], marker["hunk_marker"]), (False, True))
         # A quote copied with its markers and one wrong row: the row described is the wrong one, under
         # the reading that gets furthest, and the search says whether the file holds that row.
-        pair = {"a.py": {1: "a\n", 2: "x\n"}}
+        pair = marked("@@ -0,0 +1,2 @@\n+a\n+x\n")
         for quote, found in (("+ a\n+ b", None), ("+ a\n+ a", 1)):
             [copied] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", rule="C", line=1, end_line=2,
                                                                   relevant_code=quote)])), pair)["dropped"]
