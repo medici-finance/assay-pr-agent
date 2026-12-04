@@ -27,15 +27,21 @@ ANCHOR_TIE_LINES = 40
 REPLAY_SECONDS = 600
 PASS_SECONDS = 3600
 # Why a finding was dropped, as its row in the JSON report says. A finding whose every check answered is not
-# tied; a check that could not answer names what stopped it. The posted comment shows these four under the one
-# label it always has (COMMENT_LABEL): its text is a retry key, and the split is read from the report.
+# tied; a check that could not answer names what stopped it; a finding that is itself unusable says so. The posted
+# comment shows the first five under the one label it always has (COMMENT_LABEL), and the last two as they are:
+# its text is a retry key, and the split is read from the report. Every reason validated can emit is a key of
+# COMMENT_REASON; comment_reason does not fall back, so a reason missing here fails rather than posts new text.
 NOT_TIED = "not tied"
 BUDGET_SPENT = "shape budget spent"
 CAP_REACHED = "diff too large to check"
 SHAPE_UNAVAILABLE = "shape unavailable"
 INVALID_CAUSE = "invalid changed_file"
+MALFORMED = "malformed finding"
+UNUSABLE_ANCHOR = "invalid head anchor or message"
 COMMENT_LABEL = "not tied to a changed hunk"
-COMMENT_REASON = dict.fromkeys((NOT_TIED, BUDGET_SPENT, CAP_REACHED, SHAPE_UNAVAILABLE, INVALID_CAUSE), COMMENT_LABEL)
+COMMENT_REASON = {NOT_TIED: COMMENT_LABEL, BUDGET_SPENT: COMMENT_LABEL, CAP_REACHED: COMMENT_LABEL,
+                  SHAPE_UNAVAILABLE: COMMENT_LABEL, INVALID_CAUSE: COMMENT_LABEL,
+                  MALFORMED: MALFORMED, UNUSABLE_ANCHOR: UNUSABLE_ANCHOR}
 SKILLS = {
     "general": """# General regression review
 
@@ -198,8 +204,8 @@ def refusal(navigator, path, error):
 
 
 def comment_reason(reason):
-    """The reason as the posted comment shows it."""
-    return COMMENT_REASON.get(reason, reason)
+    """The reason as the posted comment shows it: one label for each way a check could not tie an F1 finding."""
+    return COMMENT_REASON[reason]
 
 
 def validated(items, navigator, budget=None):
@@ -218,7 +224,7 @@ def validated(items, navigator, budget=None):
             if not isinstance(name, str):
                 raise TypeError
         except (KeyError, TypeError, AttributeError, ValueError):
-            dropped.append(dropped_row(item, "malformed finding"))
+            dropped.append(dropped_row(item, MALFORMED))
             continue
         try:
             if type(start) is not int or type(end) is not int or not 1 <= start <= end or not message:
@@ -228,17 +234,23 @@ def validated(items, navigator, budget=None):
                 raise ValueError
             path = navigator.real(name)
         except (ValueError, OSError, subprocess.SubprocessError):
-            dropped.append(dropped_row(item, "invalid head anchor or message"))
+            dropped.append(dropped_row(item, UNUSABLE_ANCHOR))
             continue
         # The cause and the anchor are checked apart: a lookup that fails for one, such as a shape the
         # spent budget can no longer compute, does not hide what the other already proves. A check that
         # could not answer leaves its reason in refused, for the row of a finding that nothing tied.
         tied, refused, checked = False, None, []
-        try:
-            cause_file = navigator.real(cause_name)
-        except f1_navigator.InputError:
-            # A changed_file that is not a name the tools show cites no line of the change.
+        if not isinstance(cause_name, str):
+            # A changed_file that is not a name the tools show, whether it is not a string or not a path as
+            # the tools write one, cites no line of the change. It costs the row, never the pass.
             cause_file, refused = None, INVALID_CAUSE
+        else:
+            try:
+                cause_file = navigator.real(cause_name)
+            except (ValueError, OSError, subprocess.SubprocessError):
+                # The same failures main's tie check let pass: a backslash the tools did not write, or text
+                # that is not UTF-8, names no path either.
+                cause_file, refused = None, INVALID_CAUSE
         if cause_file is not None:
             checked.append(cause_file)
             try:

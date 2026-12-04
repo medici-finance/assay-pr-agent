@@ -173,6 +173,18 @@ class F1Tests(unittest.TestCase):
         self.assertEqual(text, MAIN_COMMENT)
         self.assertEqual(f1.comment_reason("shape budget spent"), "not tied to a changed hunk")
 
+    def test_explain_dropped_is_refused_with_f1(self):
+        """No F1 rerun explains rejections, so no F1 reason ever reaches the diagnostic rows: the comment's
+        label comes from its counts alone. The parser refuses the pair before F1's own option checks."""
+        os.environ.update(REVIEW_F1_ENABLED="1", REVIEW_MAX_INPUT_TOKENS="1")
+        err = io.StringIO()
+        with patch("sys.argv", ["cursor-review", "--f1", "--explain-dropped"]), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as stopped:
+                cli.main()
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertIn("not allowed with argument --f1", err.getvalue())
+        self.assertNotIn("f1", cli.DROPPED_COMMANDS)
+
     def test_failed_second_pass_keeps_first_findings_and_both_costs(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         profile = self.root / "login/codex"
@@ -1120,10 +1132,43 @@ class F1Tests(unittest.TestCase):
         with contextlib.closing(self.two_file_change()) as nav:
             bad = dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
                        changed_file="dir\\file.py", changed_line=1)
-            self.assertEqual(f1.validated([bad], nav), ([], [{"path": "y.py", "line": 1, "end_line": 1,
-                                                             "title": "Regression", "reason": "invalid changed_file"}]))
+            row = {"path": "y.py", "line": 1, "end_line": 1, "title": "Regression", "reason": "invalid changed_file"}
+            self.assertEqual(f1.validated([bad], nav), ([], [row]))
+            # A cause that is not a string at all, or not text a path can be read from, names no path either.
+            # It costs the row, not the pass.
+            for cause in ([], 123, None, "dir\\\ud800"):
+                self.assertEqual(f1.validated([dict(bad, changed_file=cause)], nav), ([], [row]), repr(cause))
             # The anchor is still checked apart: one that ties keeps the finding.
             self.assertEqual(len(f1.validated([dict(bad, file="x.py", start_line=3, end_line=3)], nav)[0]), 1)
+            self.assertEqual(len(f1.validated([dict(bad, file="x.py", start_line=3, end_line=3, changed_file=[])],
+                                              nav)[0]), 1)
+
+    def test_every_reason_a_dropped_row_can_carry_is_a_key_of_the_comment_mapping(self):
+        """validated emits no reason the comment cannot name, and each reason reaches its row."""
+        def reasons(findings, nav, budget=None):
+            return {row["reason"] for row in f1.validated(findings, nav, budget)[1]}
+        with contextlib.closing(self.two_file_change()) as nav:
+            def item(**changes):
+                return dict(dict(file="y.py", start_line=1, end_line=1, message="m", severity="high",
+                                 changed_file="y.py", changed_line=1), **changes)
+            named = item(file="x.py", changed_file="x.py", changed_line=3)
+            seen = (reasons(["not a finding"], nav)                                   # not an item
+                    | reasons([item(start_line=5, end_line=4)], nav)                   # an unusable anchor
+                    | reasons([item()], nav)                                          # every check answered, none tied
+                    | reasons([item(changed_file=[])], nav)                            # no path as the cause
+                    | reasons([named], nav, {"seconds": 0}))                           # nothing left of the budget
+            with patch.object(nav, "patch_shape", side_effect=f1_navigator.InputError("Git is unavailable")):
+                seen |= reasons([named], nav)                                         # Git could not shape it
+            with patch.object(f1_navigator, "MAX_SHAPE_ROWS", 1):
+                nav.shapes.clear()
+                seen |= reasons([named], nav)                                         # over the row cap
+            self.assertEqual(seen, set(f1.COMMENT_REASON))
+            self.assertEqual({f1.comment_reason(reason) for reason in seen},
+                             {f1.COMMENT_LABEL, "malformed finding", "invalid head anchor or message"})
+            # The split reasons stay apart in the report: the label is only what the comment shows.
+            self.assertEqual(len(seen), 7)
+            with self.assertRaises(KeyError):
+                f1.comment_reason("a reason no check emits")
 
     def test_a_diff_over_the_row_cap_is_its_own_reason(self):
         self.git("checkout", "--", "x.py")
