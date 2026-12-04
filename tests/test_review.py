@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from markdown_it import MarkdownIt
+
 from cursor_pr import checks, cli, engine, source
 
 
@@ -58,6 +60,41 @@ class ReviewTest(unittest.TestCase):
         with patch("sys.argv",argv),contextlib.redirect_stdout(out):
             code = cli.main()
         return code,json.loads(out.getvalue())
+
+    def test_published_qualgen_actions_and_coverage_keep_repository_text_literal(self):
+        path = "src/[@owner]`draft`.py"
+        detail = "often changed alongside **notes** @maintainer\n[cited evidence](https://example.test)"
+        advisory = {"path": path, "kind": "coupling-partner", "detail": detail}
+        mined = "a" * 40
+        result = {"state": "partial", "history_head": mined, "advisories": [advisory],
+                  "unscreened": ["new.py", "generated.py"]}
+        with patch.object(cli.history, "screen", return_value=result):
+            code, report = self.check("--base", self.base, "--estimate", "--qualgen-store", str(self.root))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["qualgen"], result)
+
+        def publish(history_result):
+            with patch.object(cli, "post_comment") as post:
+                cli.publish("example/repo#1", self.head, dict(report, qualgen=history_result))
+            return MarkdownIt("commonmark").render(post.call_args.args[3])
+
+        comment = publish(result)
+        self.assertIn("mined commit " + mined[:12], comment)
+        self.assertEqual(comment.count("History screening was partial."), 1)
+        self.assertIn("could not screen 2 selected files", comment)
+        self.assertNotIn("generated.py", comment)
+        self.assertIn("<strong>Check related files.</strong>", comment)
+        self.assertIn(f"<code>{path}</code>", comment)
+        self.assertIn(f"<code>{' '.join(detail.splitlines())}</code>", comment)
+        self.assertNotIn('<a href="https://example.test">', comment)
+        self.assertEqual(report["qualgen"], result)
+
+        unavailable = dict(result, state="unavailable", advisories=[], unscreened=[])
+        comment = publish(unavailable)
+        self.assertIn("Qualgen history unavailable for this review.", comment)
+        self.assertIn("mined commit " + mined[:12], comment)
+        clean = dict(unavailable, state="complete")
+        self.assertIn("History screening completed with no advisories", publish(clean))
 
     def test_budget_and_reuse(self):
         args = ["--base",self.base]

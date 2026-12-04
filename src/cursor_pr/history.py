@@ -194,20 +194,51 @@ def screen(repo, store, paths, head):
     return result
 
 
+# The upstream detail is evidence, including any advice it happens to contain. The action
+# comes from the kind alone, so a change in Qualgen's wording does not change our advice.
+ACTIONS = {
+    "stronger-tier": ("Examine this change more closely",
+                      "{path} ranked above the median for this screen. Choose the review tier based on the change itself."),
+    "add-coverage": ("Check regression coverage", "Check whether tests cover the affected behavior in {path}."),
+    "coupling-partner": ("Check related files", "Check whether this change affects files that often changed with {path}."),
+    "reference-rot": ("Check broken references", "Check the reported references in {path} and update any stale targets."),
+}
+
+
 def summary(result):
-    if result["state"] == "unavailable":
-        return ["Qualgen history unavailable for this review." +
-                (" The installed Qualgen does not answer in the format this reviewer reads."
-                 if result.get("reason") == UNSUPPORTED else "")]
-    rows = [f"- {a['path']} — {a['kind']}: {a['detail']}" for a in result["advisories"]]
-    rows.extend(f"- {p} — insufficient history or unable to screen" for p in result["unscreened"])
     head = result.get("history_head", "")[:12]
-    lines = [f"Qualgen history advisories (baseline {head})" if head else "Qualgen history advisories"]
-    if not rows:
-        return lines + ["No historical advisories for the selected files."]
-    # Leave room in the forge comment for scanner and model findings.
-    for row in rows[:20]:
-        lines.append(f"- {fence(row[2:], 500)}")
-    if len(rows) > 20:
-        lines.append(f"{len(rows) - 20} additional Qualgen entries omitted from this comment.")
+    heading = f"Qualgen history advisories (mined commit {head})" if head else "Qualgen history advisories"
+    if result["state"] == "unavailable":
+        note = "Qualgen history unavailable for this review."
+        if result.get("reason") == UNSUPPORTED:
+            note += " The installed Qualgen does not answer in the format this reviewer reads."
+        return [heading, note] if head else [note]
+
+    advisories = result["advisories"]
+    if result["state"] == "partial":
+        missing = len(result["unscreened"])
+        noun = "file" if missing == 1 else "files"
+        coverage = f"History screening was partial. Qualgen could not screen {missing} selected {noun}."
+    elif advisories:
+        coverage = "History screening completed for the selected files."
+    else:
+        coverage = "History screening completed with no advisories for the selected files."
+
+    lines = [heading, coverage]
+    # Leave room in the forge comment for scanner and model findings. Only the report
+    # carries unbounded detail and the individual names of files without coverage.
+    for advisory in advisories[:20]:
+        kind, detail = advisory["kind"], advisory["detail"]
+        title, action = ACTIONS.get(kind, ("Review this history notice", "Check how this notice applies to {path}."))
+        path = fence(advisory["path"], 120)
+        row = f"- **{title}.** {action.format(path=path)}"
+        if kind not in ACTIONS:
+            detail = f"{kind} — {detail}" if detail else kind
+        if detail and (room := 500 - len(row) - len(" Qualgen reported .")) > 0:
+            evidence = fence(detail, room)
+            if evidence:
+                row += f" Qualgen reported {evidence}."
+        lines.append(row)
+    if len(advisories) > 20:
+        lines.append(f"{len(advisories) - 20} additional Qualgen entries omitted from this comment.")
     return lines

@@ -114,7 +114,14 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(result["advisories"], [
             dict(coupled, path="-source[1].py"), dict(rot, path="-source[1].py"), dict(rot, path="gone[1].py"),
             {"path": "partner.py", "kind": "kind-of-a-later-release", "detail": "shown as it is"}])
-        self.assertEqual(history.summary(result)[-1], "- ` gone[1].py — insufficient history or unable to screen `")
+        lines = history.summary(result)
+        self.assertEqual(lines[1], "History screening was partial. Qualgen could not screen 1 selected file.")
+        self.assertTrue(lines[2].startswith("- **Check related files.**"))
+        self.assertIn(COUPLED, lines[2])
+        self.assertIn("**Check broken references.**", lines[3])
+        self.assertIn("**Review this history notice.**", lines[5])
+        self.assertIn("` kind-of-a-later-release — shown as it is `", lines[5])
+        self.assertEqual(len(lines), 6)
         # reference-rot was read from the checkout, which is at another commit than the one reviewed.
         with patch.object(history, "qualgen", return_value=self.answer("b" * 40, *files)):
             elsewhere = history.screen(self.repo, self.store, paths, head)
@@ -130,7 +137,22 @@ class HistoryTests(unittest.TestCase):
         with patch.object(history, "qualgen", return_value=self.answer(head, dict(path="partner.py", could_not_screen=False, advisories=[]))):
             quiet = history.screen(self.repo, self.store, {"partner.py"}, head)
         self.assertEqual((quiet["state"], quiet["unscreened"]), ("complete", []))
-        self.assertEqual(history.summary(quiet)[-1], "No historical advisories for the selected files.")
+        self.assertEqual(history.summary(quiet)[-1], "History screening completed with no advisories for the selected files.")
+
+    def test_summary_limits_rows_and_evidence_and_explains_the_hotspot(self):
+        detail = "hotspot percentile 0.70 (above the median) — use a stronger execution tier on this change"
+        hotspot = {"kind": "stronger-tier", "path": "hot.py", "detail": detail}
+        coverage = {"kind": "add-coverage", "path": "src.py", "detail": "x" * 600}
+        result = {"state": "complete", "unscreened": [], "advisories": [hotspot, *[coverage] * 23]}
+        lines = history.summary(result)
+        self.assertEqual(lines[1], "History screening completed for the selected files.")
+        self.assertIn("ranked above the median for this screen. Choose the review tier based on the change itself.", lines[2])
+        self.assertIn(f"Qualgen reported ` {detail} `", lines[2])
+        self.assertIn("**Check regression coverage.**", lines[3])
+        self.assertLess(len(lines[3]), 510)
+        self.assertEqual(len(lines), 23)
+        self.assertEqual(lines[-1], "4 additional Qualgen entries omitted from this comment.")
+        self.assertEqual(result["advisories"][1]["detail"], "x" * 600)
 
     def test_an_answer_in_another_format_leaves_the_screen_unavailable(self):
         head = self.snapshot()
@@ -159,7 +181,7 @@ class HistoryTests(unittest.TestCase):
                 # None of it is used: not the entries that would have been readable either.
                 self.assertEqual(result, {"state": "unavailable", "advisories": [], "unscreened": [], "history_head": head,
                                           "reason": "unsupported-format"})
-                self.assertEqual(history.summary(result), [
+                self.assertEqual(history.summary(result), [f"Qualgen history advisories (mined commit {head[:12]})",
                     "Qualgen history unavailable for this review. The installed Qualgen does not answer in the format this reviewer reads."])
                 # One warning, and neither it nor the summary repeats what Qualgen printed.
                 self.assertEqual(len(logs.output), 1)
@@ -182,7 +204,8 @@ class HistoryTests(unittest.TestCase):
                     self.assertNoLogs(history.log, level="WARNING"):
                 result = history.screen(self.repo, self.store, {"partner.py"}, head)
             self.assertEqual(result, {"state": "unavailable", "advisories": [], "unscreened": [], "history_head": head})
-        self.assertEqual(history.summary(result), ["Qualgen history unavailable for this review."])
+        self.assertEqual(history.summary(result), [f"Qualgen history advisories (mined commit {head[:12]})",
+                                                   "Qualgen history unavailable for this review."])
 
     def test_only_an_entry_for_exactly_the_path_asked_about_counts(self):
         head = self.snapshot()
