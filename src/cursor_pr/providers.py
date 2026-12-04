@@ -94,7 +94,8 @@ def provider(value=None):
     return name
 
 
-def team_command(args, key, directory):
+def team_command(args, key, directory, timeout=30):
+    """One `cursor-agent team` command. `timeout` bounds the wait, in seconds."""
     executable = shutil.which("cursor-agent") or shutil.which("agent")
     if not executable:
         raise ValueError("Cursor CLI is missing")
@@ -104,14 +105,16 @@ def team_command(args, key, directory):
         env["CURSOR_API_KEY"] = key
     try:
         run = subprocess.run([executable, "team", *args, "--format", "json"], cwd=directory, env=env,
-                             timeout=30, capture_output=True, check=True, stdin=subprocess.DEVNULL)
+                             timeout=timeout, capture_output=True, check=True, stdin=subprocess.DEVNULL)
         return json.loads(run.stdout)
+    except subprocess.TimeoutExpired:
+        raise ValueError("Cursor did not answer in time. Check the network access and try again.") from None
     except (ValueError, OSError, subprocess.SubprocessError):
         raise ValueError("Cursor could not verify team membership. Check the key and network access.") from None
 
 
-def memberships(key, directory):
-    data = team_command(["list"], key, directory)
+def memberships(key, directory, timeout=30):
+    data = team_command(["list"], key, directory, timeout=timeout)
     if not isinstance(data, dict) or not isinstance(data.get("teams"), list):
         raise ValueError("Cursor returned an unknown team list")
     teams = {}
