@@ -18,7 +18,7 @@ import httpx
 from unidiff import PatchSet
 
 from .credentials import SECRET_INPUTS, durable_private_file, private_file, validate_token
-from .gitlab_tls import client_options
+from .gitlab_tls import client_options, local_url
 from .providers import KEYS
 from . import trusted
 
@@ -453,26 +453,36 @@ def open_change(address, expected_url, project, *, automatic=False):
     return numbers, first
 
 
+def target_tip(project, branch):
+    """The commit a GitLab target branch's head is at, or None when the branch read gives no commit.
+
+    A merge request names its merge base but not its target's tip, which GitHub's base does.
+    The read goes where the forge helper's do: the configured instance, or its validating loopback.
+    """
+    base = os.getenv("GITLAB_API_BASE", "").rstrip("/")
+    if base != project.url.removesuffix("/" + project.slug) + "/api/v4":
+        raise ReviewError("GITLAB_API_BASE must match the project's HTTPS instance /api/v4")
+    url = f"{base}/projects/{quote(project.slug, safe='')}/repository/branches/{quote(branch, safe='')}"
+    if "REVIEW_GITLAB_LOCAL_CA" in os.environ:
+        url = local_url(url)
+    token = reviewer_token(project.provider, project.slug, project.checkout)
+    try:
+        response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=10,
+                             **client_options())
+        response.raise_for_status()
+        row = response.json()
+        return row["commit"]["id"] if row.get("name") == branch else None
+    except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
 def automatic_snapshot(address, expected_url, project, expected_head):
     numbers, context = open_change(address, expected_url, project, automatic=True)
     if context["headSha"] != expected_head or not eligible_automatic_context(project, numbers[0], context):
         raise AutomaticIneligible("Automatic review eligibility or source head changed")
     target = context.get("baseSha")
     if project.provider == "gitlab":
-        base = os.getenv("GITLAB_API_BASE", "").rstrip("/")
-        if base != project.url.removesuffix("/" + project.slug) + "/api/v4":
-            raise ReviewError("GITLAB_API_BASE must match the project's HTTPS instance /api/v4")
-        branch = context["baseRef"]
-        url = f"{base}/projects/{quote(project.slug, safe='')}/repository/branches/{quote(branch, safe='')}"
-        token = reviewer_token(project.provider, project.slug, project.checkout)
-        try:
-            response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=10,
-                                 **client_options())
-            response.raise_for_status()
-            row = response.json()
-            target = row["commit"]["id"] if row.get("name") == branch else None
-        except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as err:
-            raise ReviewError("Could not read the automatic review target branch") from err
+        target = target_tip(project, context["baseRef"])
         # The MR and its target branch require separate reads. Confirm the MR was still
         # eligible for that exact comparison after the branch lookup.
         _, current = open_change(address, expected_url, project, automatic=True)
@@ -488,6 +498,12 @@ def automatic_snapshot(address, expected_url, project, expected_head):
 def forge_change(address, expected_url=None, *, project=None, with_description=False):
     numbers, first = open_change(address, expected_url, project)
     head = first["headSha"]
+    base_ref = first.get("baseRef")
+    # GitHub's base is the target tip, read with the change. A merge request names only its merge
+    # base, so its target branch is read here before the files and again after the last read of the
+    # change, and kept only when both reads give one commit, as the head is bracketed.
+    branch_read = project.provider == "gitlab" and isinstance(base_ref, str) and bool(base_ref)
+    tip = target_tip(project, base_ref) if branch_read else None
     result = run_forge("change-files", project, numbers=numbers)
     if result.get("headSha") != head:
         raise ReviewError("Forge files do not match the reviewed head")
@@ -515,13 +531,17 @@ def forge_change(address, expected_url=None, *, project=None, with_description=F
             raise ReviewError("Missing patch coverage")
         files.append(File(row["filename"], row.get("patch", ""), row.get("status", ""),
                           row["patchAbsent"], row.get("previousFilename", "")))
-    base_ref = first.get("baseRef")
     # The description is context, not evidence, so it is read once and never bracketed like the head.
     title = bounded_text(last.get("title"), TITLE_LIMIT)
     description = bounded_text(last.get("body"), DESCRIPTION_LIMIT)
     truncated = last.get("descriptionTruncated") is True or any(text.endswith(TRUNCATED) for text in (title, description))
     # Evidence from the old side is usable only when both reads agree around the patch fetch.
-    base = first.get("baseSha") if first.get("baseSha") == last.get("baseSha") else None
+    # A merge request reports its merge base as baseSha. Its base is the target tip read above, or
+    # nothing when the branch was not read or moved: the merge base is not the target.
+    if project.provider == "gitlab":
+        base = tip if tip and tip == target_tip(project, base_ref) else None
+    else:
+        base = first.get("baseSha") if first.get("baseSha") == last.get("baseSha") else None
     patch_base = first.get("diffBaseSha") if first.get("diffBaseSha") == last.get("diffBaseSha") else None
     return Change(head, files, first.get("url") or address, base=base if valid_sha(base) else "",
                   base_ref=base_ref if isinstance(base_ref, str) else "", title=title, description=description,
