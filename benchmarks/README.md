@@ -1,6 +1,6 @@
 # External code-review benchmarks
 
-Run `python3 benchmarks/verify_results.py` from a fresh checkout to recompute both published baselines from assignment-level counts, ReviewBench's strict precision beside its grounded one, the dropped, omitted and verification counts, and to compare their metered usage with the saved totals. This uses the Python standard library and makes no model calls.
+Run `python3 benchmarks/verify_results.py` from a fresh checkout to recompute both published baselines from the committed assignment-level counts (the receipts stay in the run directory of the recorded run), ReviewBench's strict precision beside its grounded one, the dropped, omitted and verification counts, and to compare their metered usage with the saved totals. This uses the Python standard library and makes no model calls.
 
 | Rig | Frozen experiment | Live reproduction |
 |---|---|---|

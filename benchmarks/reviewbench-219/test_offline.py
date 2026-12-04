@@ -434,16 +434,28 @@ time.sleep(60)
             self.assertEqual(max_["unlabelled"], {"total": 0, "without": 0})
             self.assertAlmostEqual(max_["strict_precision"], 1 / 2)
             report = (run / "results.md").read_text()
-            self.assertIn("| 5 → 3 on 1 PRs (218 PRs not verified) | 2 | 1 (218 PRs without the field) |", report)
+            self.assertIn("| 5 → 3 on 1 PRs (218 PRs with no verification pass) | 2 | 1 (218 PRs without the field) |", report)
             self.assertIn("| max | 2 | 1 | 0 | 50.0% | 50.0% | 2 | 1 | 1 "
-                          "| 5 → 3 on 1 PRs (218 PRs not verified) | 2 | 1 (218 PRs without the field) |", report)
+                          "| 5 → 3 on 1 PRs (218 PRs with no verification pass) | 2 | 1 (218 PRs without the field) |", report)
             self.assertIn("| cited line outside the reviewed patch | — | 1 |", report)
             self.assertIn("| quoted code does not match the cited lines | — | 1 |", report)
-            self.assertIn("On max, 3 kept by verification less 1 omitted by the cap is the 2 findings scored, "
-                          "so the 218 receipts without the field omitted none.", report)
+            self.assertIn("On max, 3 kept by verification less 1 omitted by the cap is the 2 findings scored, and every PR "
+                          "carries that count, so the 218 receipts without the field omitted none.", report)
             # Regular ran no verification pass: its one unverified finding is the review model's own label,
             # and its one finding without a status is counted apart.
-            self.assertIn("| regular | 2 | 0 | 0 | — | 0.0% | — | — | 0 | — (219 PRs not verified) | 1 (self-labelled; 1 unlabelled) | — |", report)
+            self.assertIn("| regular | 2 | 0 | 0 | — | 0.0% | — | — | 0 | — (219 PRs with no verification pass) | 1 (self-labelled; 1 unlabelled) | — |", report)
+            # One PR whose cap count does not close against what verification kept and what was scored
+            # withdraws the claim for the whole tier.
+            receipt = run / "max/receipts/owner_repo1_2-00000000.json"
+            body = json.loads(receipt.read_text())
+            body["omitted_findings"] = 5
+            receipt.write_text(json.dumps(body))
+            with patch.object(sys, "argv", ["status.py", str(run)]):
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+            report = (run / "results.md").read_text()
+            self.assertIn("3 kept by verification, 2 findings scored and 5 cap omissions recorded on 1 receipts; the counts do not "
+                          "close on 1 PRs, so a receipt without the field cannot be read as having omitted none.", report)
+            self.assertNotIn("omitted none.", report.split("do not close")[0])
             check, summary, reasons_ = namespace["check"], namespace["summary"], namespace["reasons"]
             summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.9
             with self.assertRaises(ValueError):

@@ -191,11 +191,16 @@ for severity in ("high","all","medium","low"):
 lines+=["","## Grounded scores","",f"These figures pool findings across the same {len(paired)} paired PRs. Grounded recall counts the reference defects Assay identified. Grounded precision uses findings the judge matched to a human-reviewed reference, so an unmatched finding leaves its denominator. Strict precision counts every unmatched finding as a false positive: TP over all findings. It is defined over all findings, so the severity rows have none. Unmatched findings are reported per PR in each PR’s results.",""]+scorelines
 cap=summary["tiers"]["max"]["accounting"]
 after,omitted=cap["verification"]["verification_after"]["total"],cap["cap_omitted"]["total"]
-# The cap acts after verification and before scoring, so when the three counts close, a receipt without the
-# cap field omitted nothing. Said only when they do close.
-closure=(f" On max, {after} kept by verification less {omitted} omitted by the cap is the {cap['findings']} findings scored, so the {cap['cap_omitted']['without']} receipts without the field omitted none."
-         if after is not None and omitted is not None and after-omitted==cap["findings"] else
-         f" On max, {after} kept by verification, {cap['findings']} findings scored and {omitted} cap omissions recorded on {len(paired)-cap['cap_omitted']['without']} receipts; the three do not close.")
+# The cap acts after verification and before scoring. A receipt without the cap field omitted nothing only
+# if every PR carries that count itself: what verification kept, less what the cap removed, is what was
+# scored (a PR with no verification pass kept nothing to omit). Said only when each PR does.
+def closes(row):
+    kept,removed,scored=row["verification_after"],row["cap_omitted"] or 0,row["findings"]
+    return kept-removed==scored if kept is not None else scored==0 and row["cap_omitted"] is None
+broken=[row["case"] for row in ledger if row["tier"]=="max" and not closes(row)]
+closure=(f" On max, {after} kept by verification less {omitted} omitted by the cap is the {cap['findings']} findings scored, and every PR carries that count, so the {cap['cap_omitted']['without']} receipts without the field omitted none."
+         if not broken and after is not None and omitted is not None and after-omitted==cap["findings"] else
+         f" On max, {after} kept by verification, {cap['findings']} findings scored and {omitted} cap omissions recorded on {len(paired)-cap['cap_omitted']['without']} receipts; the counts do not close on {len(broken)} PRs, so a receipt without the field cannot be read as having omitted none.")
 lines+=["","## What the pipeline did to the findings","",
         "Read from the per-PR receipts and summed per tier; the per-PR cells are in `assignments.csv`. A receipt without a field is counted as such, never as zero. Degraded files are reviewable files that the token limit or a failed pass left out of a review that ran; omitted files are outside the review’s coverage. Verification runs on the max tier only: `before` is the finding count ahead of the verification pass and `after` what it kept. Unverified findings stayed without a confirmation; where no verification pass ran, that is the review model’s own label, and the findings without a status are counted apart. Cap omissions are the findings the tier’s finding limit removed after verification; a receipt records them only when its limit removed something."+closure,"",
         "| Tier | Findings | TP | Unmatched | Grounded precision | Strict precision | Dropped | Omitted files | Degraded files | Verification before → after | Unverified findings | Cap omissions |",
@@ -206,7 +211,7 @@ for t in tiers:
     verified=(f"{verification['verification_before']['total']} → {verification['verification_after']['total']} on {verification['states'].get('filtered',0)} PRs"
               if verification["verification_before"]["total"] is not None else "—")
     if verification["states"].get("filtered",0)!=len(paired):
-        verified+=f" ({len(paired)-verification['states'].get('filtered',0)} PRs not verified)"
+        verified+=f" ({len(paired)-verification['states'].get('filtered',0)} PRs with no verification pass)"
     unverified=counted(a["unverified"])
     if a["unverified"]["total"] and not verification["states"].get("filtered"):
         unverified+=f" (self-labelled; {a['unlabelled']['total']} unlabelled)"

@@ -1,6 +1,6 @@
 # Assay on ReviewBench
 
-Updated 2026-12-03 22:22 CST. Both tiers have grounded scores on **219 of 219 PRs**.
+Updated 2026-12-03 22:37 CST. Both tiers have grounded scores on **219 of 219 PRs**.
 
 Assay regular and max use Codex GPT-6.2 Sol through the ChatGPT subscription. Both tiers see the same frozen pull requests and run with fresh caches. The separate, tool-free matching judge also uses Codex GPT-6.2 Sol.
 
@@ -26,12 +26,12 @@ These figures pool findings across the same 219 paired PRs. Grounded recall coun
 
 ## What the pipeline did to the findings
 
-Read from the per-PR receipts and summed per tier; the per-PR cells are in `assignments.csv`. A receipt without a field is counted as such, never as zero. Degraded files are reviewable files that the token limit or a failed pass left out of a review that ran; omitted files are outside the review’s coverage. Verification runs on the max tier only: `before` is the finding count ahead of the verification pass and `after` what it kept. Unverified findings stayed without a confirmation; where no verification pass ran, that is the review model’s own label, and the findings without a status are counted apart. Cap omissions are the findings the tier’s finding limit removed after verification; a receipt records them only when its limit removed something. On max, 1247 kept by verification less 286 omitted by the cap is the 961 findings scored, so the 128 receipts without the field omitted none.
+Read from the per-PR receipts and summed per tier; the per-PR cells are in `assignments.csv`. A receipt without a field is counted as such, never as zero. Degraded files are reviewable files that the token limit or a failed pass left out of a review that ran; omitted files are outside the review’s coverage. Verification runs on the max tier only: `before` is the finding count ahead of the verification pass and `after` what it kept. Unverified findings stayed without a confirmation; where no verification pass ran, that is the review model’s own label, and the findings without a status are counted apart. Cap omissions are the findings the tier’s finding limit removed after verification; a receipt records them only when its limit removed something. On max, 1247 kept by verification less 286 omitted by the cap is the 961 findings scored, and every PR carries that count, so the 128 receipts without the field omitted none.
 
 | Tier | Findings | TP | Unmatched | Grounded precision | Strict precision | Dropped | Omitted files | Degraded files | Verification before → after | Unverified findings | Cap omissions |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|---:|
-| regular | 366 | 139 | 193 | 80.3% | 38.0% | 2 (2 PRs without the field) | 3 | 4222 | — (219 PRs not verified) | 36 (self-labelled; 330 unlabelled) | — |
-| max | 961 | 355 | 533 | 82.9% | 36.9% | 11 | 3 | 2025 | 1295 → 1247 on 211 PRs (8 PRs not verified) | 618 | 286 (128 PRs without the field) |
+| regular | 366 | 139 | 193 | 80.3% | 38.0% | 2 (2 PRs without the field) | 3 | 4222 | — (219 PRs with no verification pass) | 36 (self-labelled; 330 unlabelled) | — |
+| max | 961 | 355 | 533 | 82.9% | 36.9% | 11 | 3 | 2025 | 1295 → 1247 on 211 PRs (8 PRs with no verification pass) | 618 | 286 (128 PRs without the field) |
 
 | Dropped by reason | regular | max |
 |---|---:|---:|
