@@ -94,28 +94,25 @@ if (!Number.isInteger(lockFd) || fs.fstatSync(lockFd).ino !== fs.statSync(path.j
   throw Error("Start grading through judge.py so only one matcher can spend on this run");
 for(;;){
   let missing=false;
-  const ready=[];
-  for (const task of tasks) {
-    const dir=path.join(root,task.tier);
-    const raw=readIfPresent(path.join(dir,"findings",task.key+".json"));
+  let graded=false;
+  // Read each candidate on its own turn; an earlier judge call can take a while.
+  for (const {tier,key} of tasks) {
+    const dir=path.join(root,tier);
+    const raw=readIfPresent(path.join(dir,"findings",key+".json"));
     if (raw===null) {
       missing=true;
       continue;
     }
     const candidateHash=digest(raw);
-    const saved=readIfPresent(path.join(dir,"grounded",task.key+".json"));
+    const saved=readIfPresent(path.join(dir,"grounded",key+".json"));
     if (saved!==null && JSON.parse(saved.toString("utf8")).candidate_sha256===candidateHash) continue;
-    ready.push({...task,raw,candidateHash});
+    await grade(tier,key,raw,candidateHash);
+    console.log("Scored",tier,key);
+    graded=true;
   }
-  if (!missing && !ready.length) break;
-  if (!ready.length) {
-    if (!process.argv.includes("--follow")) throw Error("Missing reviews; finish run.py or use --follow");
-    await pause(10000);
-    continue;
-  }
-  // Serialize grading so two equivalent prompts share the accepted answer and receipt.
-  for (const t of ready) {
-    await grade(t.tier,t.key,t.raw,t.candidateHash);
-    console.log("Scored", t.tier, t.key);
-  }
+  // An earlier candidate may have changed while a later one was graded.
+  if (graded) continue;
+  if (!missing) break;
+  if (!process.argv.includes("--follow")) throw Error("Missing reviews; finish run.py or use --follow");
+  await pause(10000);
 }

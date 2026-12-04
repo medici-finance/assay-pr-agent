@@ -14,6 +14,8 @@ from statistics import mean, median
 import sys
 from zoneinfo import ZoneInfo
 
+from review_output import agent_name, candidate_findings
+
 root=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parent
 tiers=("regular","max")
 severities=("all","high","medium","low")
@@ -135,10 +137,17 @@ pin = json.loads(raw_pin) if raw_pin is not None else {"commit": legacy, "tag": 
 for tier in tiers:
     if raw_pin is not None:
         for key, score in scores[tier].items():
-            candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
-            if (key not in receipt_hashes[tier] or score.get("candidate_sha256") != digest(candidate)
-                    or json.loads(candidate).get("receipt_sha256") != receipt_hashes[tier][key]):
+            raw_candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
+            candidate = json.loads(raw_candidate)
+            if (key not in receipt_hashes[tier] or score.get("candidate_sha256") != digest(raw_candidate)
+                    or candidate.get("receipt_sha256") != receipt_hashes[tier][key]):
                 raise ValueError("score, candidate, and reviewer receipt do not match")
+            receipt = receipts[tier][key]
+            agent = agent_name(tier, receipt["benchmark"]["model"])
+            expected_findings = candidate_findings(receipt["findings"], agent)
+            if (receipt["benchmark"]["requested_tier"] != tier or candidate.get("agent") != agent
+                    or json.dumps(candidate.get("findings"), sort_keys=True) != json.dumps(expected_findings, sort_keys=True)):
+                raise ValueError("candidate findings differ from the normalized reviewer receipt")
     for receipt in receipts[tier].values():
         meta = receipt["benchmark"]
         if meta["assay_commit"] != pin["commit"] or meta.get("assay_tag") != pin["tag"]:

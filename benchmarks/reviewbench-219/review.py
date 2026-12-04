@@ -12,6 +12,7 @@ import uuid
 from unittest.mock import patch
 
 from assay_pin import load_pin, verify_package, verify_tree
+from review_output import agent_name, candidate_findings
 # A restored source tree can share mtimes with stale bytecode from a different revision.
 _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
@@ -27,7 +28,7 @@ index, tier, repo = sys.argv[1:]
 assert tier in ("regular", "max")
 case = json.loads((root / "manifest.json").read_text())[int(index)]
 model = "gpt-6.2-sol"
-agent = "assay-" + tier + "-" + model
+agent = agent_name(tier, model)
 key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
 
 # Use the installed Codex CLI's normal ChatGPT login discovery. Its child
@@ -66,7 +67,6 @@ budget_abstention = status == "over-budget" and not report["findings"] and repor
 if not budget_abstention and status not in {"reviewed", "partial", "degraded", "empty"}:
     print(f"{key} {tier}: {status}: {str(report.get('error',''))[:350]}", file=sys.stderr)
     sys.exit(2)
-findings = [{"file": r["path"], "start_line": r["line"], "end_line": r.get("end_line") or r["line"],
-             "message": r["title"] + ". " + r["message"], "producer": agent} for r in report["findings"]]
+findings = candidate_findings(report["findings"], agent)
 save(root / tier / "findings" / (key + ".json"), {"receipt_sha256": receipt_hash, "pr": {k:case[k] for k in ("repo","base","head")} | {"pr_number":int(case["pr_number"])}, "agent":agent, "findings":findings})
 print(f"{key} {tier}: {status}, {len(findings)} findings", flush=True)

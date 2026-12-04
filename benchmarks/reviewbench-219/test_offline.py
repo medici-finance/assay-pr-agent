@@ -15,6 +15,7 @@ from unittest.mock import patch
 
 import procgroup
 from quota import read_quota
+from review_output import agent_name, candidate_findings
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import verify_results
 
@@ -369,16 +370,21 @@ time.sleep(60)
             cases = [{"nwo": f"owner/repo{index}", "pr_number": index + 1, "head": f"{index + 1:040x}"}
                      for index in range(219)]
             (run / "manifest.json").write_text(json.dumps(cases))
-            receipt = {"state": "reviewed", "findings": [],
-                       "benchmark": {"assay_commit": commit, "assay_tag": tag, "elapsed_seconds": 1}}
-            receipt_raw = json.dumps(receipt).encode()
-            candidate_raw = json.dumps({"receipt_sha256": hashlib.sha256(receipt_raw).hexdigest()}).encode()
+            finding = {"path": "sample.py", "line": 1, "title": "Fixture", "message": "Example finding"}
             strata = {severity: dict(goldenTP=1, coveredTP=0, matched=0, matchedTP=0)
                       for severity in ("all", "high", "medium", "low")}
-            score_raw = json.dumps({"findings": 0, "unmatched": 0, "strata": strata,
-                                    "candidate_sha256": hashlib.sha256(candidate_raw).hexdigest()}).encode()
             authenticated = set()
             for tier in ("regular", "max"):
+                model = "fixture-model"
+                agent = agent_name(tier, model)
+                receipt = {"state": "reviewed", "findings": [finding],
+                           "benchmark": {"assay_commit": commit, "assay_tag": tag, "elapsed_seconds": 1,
+                                         "model": model, "requested_tier": tier}}
+                receipt_raw = json.dumps(receipt).encode()
+                candidate_raw = json.dumps({"receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+                                            "agent": agent, "findings": candidate_findings([finding], agent)}).encode()
+                score_raw = json.dumps({"findings": 1, "unmatched": 1, "strata": strata,
+                                        "candidate_sha256": hashlib.sha256(candidate_raw).hexdigest()}).encode()
                 for kind, raw in (("receipts", receipt_raw), ("findings", candidate_raw), ("grounded", score_raw)):
                     artifact = run / tier / kind / "owner_repo0_1-00000000.json"
                     artifact.parent.mkdir(parents=True)
@@ -400,8 +406,22 @@ time.sleep(60)
                 with patch.object(Path, "read_bytes", count_bytes), patch.object(Path, "read_text", count_text):
                     runpy.run_path(status, run_name="status")
                 self.assertEqual(reads, Counter({path: 1 for path in authenticated}))
-                (run / "regular/receipts/owner_repo0_1-00000000.json").write_bytes(receipt_raw + b"\n")
+                receipt_path = run / "regular/receipts/owner_repo0_1-00000000.json"
+                original_receipt = receipt_path.read_bytes()
+                receipt_path.write_bytes(original_receipt + b"\n")
                 with self.assertRaisesRegex(ValueError, "score, candidate, and reviewer receipt do not match"):
+                    runpy.run_path(status, run_name="status")
+                receipt_path.write_bytes(original_receipt)
+                candidate_path = run / "regular/findings/owner_repo0_1-00000000.json"
+                score_path = run / "regular/grounded/owner_repo0_1-00000000.json"
+                candidate = json.loads(candidate_path.read_bytes())
+                candidate["findings"][0]["message"] = "Changed fixture"
+                candidate_raw = json.dumps(candidate).encode()
+                candidate_path.write_bytes(candidate_raw)
+                score = json.loads(score_path.read_bytes())
+                score["candidate_sha256"] = hashlib.sha256(candidate_raw).hexdigest()
+                score_path.write_text(json.dumps(score))
+                with self.assertRaisesRegex(ValueError, "candidate findings differ"):
                     runpy.run_path(status, run_name="status")
 
     def test_status_leaves_a_missing_receipt_field_blank_and_says_so(self):
