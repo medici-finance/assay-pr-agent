@@ -486,6 +486,12 @@ time.sleep(60)
                 results = json.loads((run / "results.json").read_bytes())
                 self.assertEqual(results["tiers"]["regular"]["awaiting_judgment"], 1)
                 self.assertEqual(results["tiers"]["regular"]["paired_model_calls"], 7)
+                failed_path, = (run / "regular/attempts/owner_repo1_2-00000000").glob("*.json")
+                wrong_tier = json.loads(failed_path.read_bytes())
+                wrong_tier["benchmark"]["requested_tier"] = "max"
+                failed_path.write_text(json.dumps(wrong_tier))
+                with self.assertRaisesRegex(ValueError, "failed reviewer receipt belongs to another tier"):
+                    runpy.run_path(status, run_name="status")
 
     def test_status_leaves_a_missing_receipt_field_blank_and_says_so(self):
         """A synthetic run: regular receipts say nothing about dropped or omitted findings or verification,

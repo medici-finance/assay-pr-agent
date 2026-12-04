@@ -179,6 +179,8 @@ for tier in tiers:
         for key in sorted(expected - candidates[tier]):
             failed = last_failed_attempt(tier, key)
             if failed is not None:
+                if failed["benchmark"]["requested_tier"] != tier:
+                    raise ValueError("failed reviewer receipt belongs to another tier")
                 receipts[tier][key] = failed
     for receipt in receipts[tier].values():
         meta = receipt["benchmark"]
