@@ -28,6 +28,41 @@ def trusted_script_digest(script, meta):
     return script.digest(meta.get("title"), meta.get("body"))
 
 
+# A push, `git push` or `git-push`: `git` as its own word, then its own options only up to `push` (each with a value, quoted or not,
+# space-separated, glued or after `=`), then what follows `push` up to the end of its own command: the code
+# span, a newline that does not continue the line, a shell operator or a comment, none taken from inside a
+# quoted word. A comment starts where a word does: a `#` inside a word, as a ref name may hold, is a character. What comes after belongs to another command, and what comes before, past an operator or a
+# subcommand's argument, to another command too. A line continued with a backslash is part of the command: the
+# shell removes both characters before it reads the line, so the guard removes them first too, and a word that
+# resumes after one is still that word (so its `#` is still the word's).
+# A backslash before a character makes that character the word's (`\&`, `\|`, `\#`), so an escaped one is never an
+# operator or a comment.
+# (`\x22` and `\x27` are the two quote characters.)
+NOT_WORD = r"(?<![\s&;|])#"  # a "#" that continues a word: the shell starts a comment only where a word does
+PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\\.|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&|;#]|" + NOT_WORD + r")*)")
+CONFIG = re.compile(r"(?<![\w-])-c")
+REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
+
+
+def history_dropping_pushes(text):
+    """Every push command in a piece of the document that can drop history, with what drops it.
+    Git takes a long option by any unambiguous prefix and bundles short flags, so the question is not
+    which spelling is dangerous but whether a push carries any option at all: the one allowed form,
+    `--force-with-lease=<branch>:<checked head>`, is cut out before this reads. A push is found through
+    git's own options too (`git -C <repo> push`). A `-c` before the push is refused as well: a configuration
+    given there (`remote.<name>.mirror`) can drop history as much as an option after it can."""
+    found = []
+    text = text.replace("\\\n", "")  # a continued line is one line, as the shell reads it
+    for match in PUSH.finditer(text):
+        if CONFIG.search(match[0][:match.start(1) - match.start()]):  # git's own options, not what follows push
+            found.append((match[0], "-c"))
+        for option in re.findall(r"(?:(?<=\s)|(?<=[\"']))(-\S*)", match[1]):
+            found.append((match[0], option.strip("\"'")))
+        for refspec in REFSPEC.findall(match[1]):
+            found.append((match[0], refspec.strip()))
+    return found
+
+
 def load_script():
     spec = importlib.util.spec_from_file_location("trusted_script", SCRIPT)
     module = importlib.util.module_from_spec(spec)
@@ -387,6 +422,14 @@ class RecipeTests(unittest.TestCase):
         self.assertIn('git worktree add --quiet --detach "$tmp/main" "$main" &&', section)
         self.assertNotIn("git fetch origin &&", section)
         self.assertNotIn("Run the setup from a clone whose `origin` is the base repository", section)
+        # Review of 1ecc1990, "Confirmed Checker Provenance": the URL alone is no proof of where the checker
+        # came from. A url.<base>.insteadOf rewrite in the Git configuration the clone reads sends that URL
+        # to a mirror, so the setup is run from a clone whose configuration the operator controls.
+        self.assertIn("Run the setup from a clone whose configuration the operator controls", section)
+        self.assertIn("The URL alone is not proof of where the checker came from", section)
+        self.assertIn("a `url.<base>.insteadOf` rewrite in the Git configuration the clone reads, its own, the user's "
+                      "or the system's, would send that URL to a mirror", section)
+        self.assertIn('GIT_TERMINAL_PROMPT=0 git fetch https://github.com/medici-finance/assay-pr-agent.git "+refs/heads/main:$ref" &&', section)
         # Loop accounts are named, and the checker enforces what it can (owner ruling A on /admit).
         # Every such account's comments and items are data; only those no person also uses are named.
         self.assertIn("skip the comments of every such account in the comment rule above", section)
@@ -398,8 +441,15 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("`check` exits 1 for a named loop account", section)
         self.assertIn("prints `author trusted: no, a loop account`", section)
         self.assertIn("An issue a named loop account opened exits 1, listed or not, so no loop dispatches work from "
-                      "it, until a person on the list who is not a loop account admits it with `/admit <digest>`",
+                      "it, until a person on the list who is not a named loop account admits it with `/admit <digest>`",
                       section)
+        # The checker enforces no more than that: under an account a person also uses it cannot tell a
+        # person's /admit from a loop's, so that part holds by record, as the loop-account bullet says.
+        self.assertIn("Whether the admitter is that person or a loop sharing its account, the checker cannot "
+                      "tell, so that part holds by record, as the bullet on loop accounts and the owner's own "
+                      "account says", section)
+        self.assertIn("**Loop accounts and the owner's own account.**", section)  # the bullet it points to
+        self.assertNotIn("who is not a loop account admits it", section)
         # Round 2: every route to a person's admission of a loop account's issue goes through step 3.
         self.assertIn("a loop works on it only once a person has admitted it as step 3 says", section)
         self.assertIn("unless a person admits the edited one as step 3 says", section)
@@ -448,10 +498,8 @@ class RecipeTests(unittest.TestCase):
                    "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
         self.assertIn(f"`{allowed}`", section)
         self.assertIn("a fast-forward-only, atomic update, never a history rewrite", section)
-        for push in re.findall(r"git push[^`]*", section.replace(allowed, "")):
-            with self.subTest(push=push):
-                # A forced refspec, quoted or not, a deletion and a mirror push can all drop history.
-                self.assertNotRegex(push, r"--force|(^|\s)-f\b|[\s\"']\+\S|--delete|--mirror|(^|\s)-d\b|\s:\S")
+        # A forced refspec, quoted or not, a deletion and a mirror push can all drop history.
+        self.assertEqual(history_dropping_pushes(section.replace(allowed, "")), [])
         # Owner-sanctioned work: an issue the coordinator opened, and nothing else (owner instruction, 2026-12-01).
         self.assertIn("unless it is an issue a person admitted, checked as the next sentence says, or one the "
                       "coordinator opened with the digest in its brief (owner-sanctioned work, below)", section)
@@ -490,13 +538,23 @@ class RecipeTests(unittest.TestCase):
                       "forge item or another loop's relay", section)
         # The digest record is the coordinator's private state, and no exit 1 starts a loop of briefs or issues.
         self.assertIn("in a record of its own that outlives a restart and that no loop is told or allowed to write", section)
+        # Review of #268, Revision 3: "do not brief again" and "at most one replacement" are kept in the
+        # same record, so they outlive a restart as the digest does.
+        self.assertIn("That record also holds each issue a worker reported with an exit 1, and each replacement the "
+                      "coordinator has opened, so the limits below outlive a restart as the digest does", section)
+        self.assertIn("It opens at most one replacement for an issue", section)
         self.assertIn("On any exit 1 a worker reports, the coordinator does not brief that issue again until a person "
                       "has admitted it", section)
         self.assertIn("It opens at most one replacement for an issue", section)
         # Today no account qualifies: the setting is left out, since an empty value makes every check exit 2.
         self.assertIn("Where no account qualifies, as today, leave `REVIEW_LOOP_ACCOUNTS` out", section)
-        # A changed item is retried as step 6 says; only a refusal or a mismatch goes back to the coordinator.
+        # A changed item is retried as step 6 says; a refusal or a mismatch goes back to the coordinator.
         self.assertIn("An exit 2 is retried as step 6 says", section)
+        # Review of #268, Revision 3: an exit 2 that outlasts those retries was skipped without notice,
+        # so the coordinator could brief the issue again. The worker reports it with the checker's message.
+        self.assertIn("An exit 2 that outlasts those retries is reported to the coordinator too, with the checker's "
+                      "message", section)
+        self.assertIn("On any exit 1 a worker reports", section)  # unchanged: an exit 1 is reported at once
         # A new brief never re-signs edited text: only the digest taken when the issue was opened is reused.
         self.assertIn("A new brief reuses only the digest taken when the issue was opened", section)
         self.assertIn("ignoring line endings and trailing whitespace, which GitHub may change", section)
@@ -531,6 +589,105 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("While any account a loop runs under is on the list, no loop merges anything", section)
         self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
+
+    def test_the_push_guard_refuses_every_form_git_accepts_for_a_forced_deleted_or_pruned_push(self):
+        # Review of #268, Revision 3: the guard missed --prune, abbreviated long options and bundled short
+        # flags, all of which git accepts, and a push reached through git's own options.
+        for push in ("git push --prune <remote> HEAD:<branch>", "git push --prune-tags <remote>",
+                     "git push --forc <remote> HEAD:<branch>", "git push --force-with-l=<branch>:<head> <remote>",
+                     "git push --dele <remote> <branch>", "git push --mirr <remote>", "git push -fd <remote> <branch>",
+                     "git -C <repo> push --force <remote> <branch>", "git -C<repo> push --force <remote> <branch>",
+                     'git push <remote> --force <branch>',
+                     'git push <remote> ":<branch>"', "git push <remote> ':<branch>'",
+                     "git push <remote> +HEAD:<branch>", "git push <remote> :<branch>"):
+            with self.subTest(push=push):
+                found = history_dropping_pushes(f"then run `{push}` and stop")
+                self.assertEqual(len(found), 1, found)
+                self.assertTrue(found[0][0].startswith(push.strip("\"'")), found)
+        # A configuration before the push is refused on its own, and with what follows the push.
+        self.assertEqual(history_dropping_pushes("then `git -c remote.<name>.mirror=true push <remote>` and stop"),
+                         [("git -c remote.<name>.mirror=true push <remote>", "-c")])
+        # Git's own options before the push, any spelling of them, are read through to what follows it.
+        for push in ('git -c core.pager=cat push -f <remote> <branch>', 'git -c x="a b" push -f <remote> <branch>',
+                     'git -c remote.<name>.mirror=true push <remote>'):
+            with self.subTest(push=push):
+                found = history_dropping_pushes(f"then run `{push}` and stop")
+                self.assertEqual([what for _, what in found], ["-c", "-f"][:len(found)], found)
+                self.assertEqual(len(found), 2 if "-f " in push else 1, found)
+        # What follows the push's own command is not the push's: a later line of a fenced block, another
+        # command after an operator, a comment, or a fetch with a forced refspec of its own.
+        block = ('```sh\ngit push "$remote" HEAD:"$branch"\npython3 "$TRUSTED" item <item> --expect-head "$head"\n'
+                 'gh pr view <N> --json headRefOid  # never --force\n```\n')
+        self.assertEqual(history_dropping_pushes(block), [])
+        self.assertEqual(history_dropping_pushes(
+            'then `git push <remote> HEAD:<branch> && git fetch <url> "+refs/heads/main:$ref"` and stop'), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> # --force` and stop"), [])
+        # A quoted option, and a quoted word holding an operator, are still the push's.
+        self.assertEqual([what for _, what in history_dropping_pushes('then `git push <remote> "--force" <branch>`')],
+                         ["--force"])
+        self.assertIn("--force", [what for _, what in
+                                  history_dropping_pushes('then `git push <remote> -o "a&b" --force <branch>`')])
+        # A quoted option value before the push is read through, and a quoted argument of another
+        # subcommand is not a push.
+        self.assertEqual(history_dropping_pushes('then `git -c x="a && b" push --force <remote>`'),
+                         [('git -c x="a && b" push --force <remote>', "-c"),
+                          ('git -c x="a && b" push --force <remote>', "--force")])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C 'd#1' push --force <remote>`")],
+                         ["--force"])
+        # A "#" inside a word is the word's, as the shell reads it: a ref name may hold one, and what
+        # follows it is the push's. A comment starts only where a word does.
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git push <remote> refs/heads/release#1 --force`")],
+                         ["--force"])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C d#1 push --prune <remote>`")],
+                         ["--prune"])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> refs/heads/release#1` and stop"), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> #--force` and stop"), [])
+        self.assertEqual(history_dropping_pushes('then `git commit -m "then push --force"` and stop'), [])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git-push --force <remote>` and stop")],
+                         ["--force"])
+        # A push is not blamed for the command before it, nor is `git` read inside another word.
+        self.assertEqual(history_dropping_pushes(
+            "then `git -c x=y fetch <url> && git push <remote> HEAD:<branch>`"), [])
+        self.assertEqual(history_dropping_pushes("see github.com/x/y, then push --force there"), [])
+        self.assertEqual(history_dropping_pushes("then `git -cremote.<name>.mirror=true push <remote>`"),
+                         [("git -cremote.<name>.mirror=true push <remote>", "-c")])
+        # A line continued with a backslash is still the push, before it and after it.
+        self.assertEqual(history_dropping_pushes("then `git \\\n push --force <remote>` and stop")[0][1], "--force")
+        self.assertEqual(history_dropping_pushes("then `git push \\\n --force <remote>` and stop")[0][1],
+                         "--force")
+        # A word that resumes after the continuation is still one word, so its "#" is not a comment.
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes("then `git push <remote> refs/heads/release\
+#1 --force` and stop")],
+                         ["--force"])
+        # What follows a pipe is another command's, as after any other operator.
+        # An escaped character is the word's, not an operator: a ref name holding `\\&` is still one word.
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            "then `git push <remote> refs/heads/release\\&1 --force` and stop")], ["--force"])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C d\\&1 push --prune <remote>`")],
+                         ["--prune"])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\& echo done` and stop"), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\; echo done` and stop"), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> | tee -a push.log` and stop"), [])
+        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> 2>&1 | grep -c x` and stop"), [])
+        # Far into a document, only what comes before the push is read as git's own options: an option
+        # after the push is its own and is not reported a second time as a configuration.
+        self.assertEqual([what for _, what in history_dropping_pushes(("some text\n" * 400) +
+                          "then `git push <remote> -o -c.something=x HEAD:<branch>` and stop")],
+                         ["-o", "-c.something=x"])
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes(("some text\n" * 400) + "then `git -c x=y push -f <remote>`")],
+                         ["-c", "-f"])
+        # A plain push, and the one allowed form once its lease is cut out, carry nothing.
+        self.assertEqual(history_dropping_pushes("then run `git push <remote> HEAD:<branch>` and stop"), [])
+        allowed = ("git merge-base --is-ancestor <checked head> HEAD && git push "
+                   "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
+        # The lease itself is refused by the helper, as the one option the push carries.
+        found = history_dropping_pushes(f"with exactly `{allowed}`")
+        self.assertEqual(len(found), 1, found)
+        self.assertTrue(found[0][0].startswith("git push --force-with-lease=<branch>:<checked head>"), found)
+        self.assertTrue(found[0][1].startswith("--force-with-lease=<branch>:<checked"), found)
+        self.assertEqual(history_dropping_pushes(f"with exactly `{allowed.replace('--force-with-lease=<branch>:<checked head> ', '')}`"), [])
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
@@ -930,13 +1087,17 @@ class TrustedScriptTests(unittest.TestCase):
             self.answers["comments"] = [self.comment(self.LATE, account=101)]
             code, output = self.run_script(*strict)
             self.assertEqual(code, 1, output)
-            self.assertIn(f"no trusted person has posted /admit <digest> naming its current text", output)
+            self.assertIn("a trusted person posted a plain `/admit` since its last change, none of which admits it",
+                          output)
+            self.assertIn("Only `/admit <digest>` naming its current text admits it", output)
             self.assertNotIn("not trusted", output.split(":", 1)[1])
             self.assertNotIn("edited its text", output)
             # Nor does one naming other text: the shared account edited it between the person's read and
             # the /admit (round 1, "Admitter-side race").
             self.answers["comments"] = [self.comment(self.LATE, "/admit " + "0" * 64, account=101)]
-            self.assertEqual(self.run_script(*strict)[0], 1)
+            code, output = self.run_script(*strict)
+            self.assertEqual(code, 1, output)
+            self.assertIn(f"names {'0' * 64}, not the digest {text} of its current text", output)
             # A person's /admit naming the digest of the text, after it was opened, lets it through.
             self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}", account=101)]
             code, output = self.run_script(*strict)
@@ -1008,12 +1169,135 @@ class TrustedScriptTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.pull(author=100, headRepository=dict(nameWithOwner="acme/api"))
         text = self.read(Path(tmp.name) / "item.json")
-        code, output = self.run_script("item", "acme/api#5", "--expect-digest", text, "--require-admission")
+        code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text,
+                                       "--require-admission")
         self.assertEqual(code, 1, output)
         self.assertIn("an admission is required", output)
         self.assertNotIn("edited its text", output)
         self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
-        self.assertEqual(self.run_script("item", "acme/api#5", "--expect-digest", text, "--require-admission")[0], 0)
+        self.assertEqual(self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text,
+                                         "--require-admission")[0], 0)
+
+    def test_a_refusal_names_the_admits_that_were_found_and_why_each_admits_nothing(self):
+        # Review of 1ecc1990 (low): an /admit <digest> on a pull request was reported as naming "another
+        # commit than the head", and an /admit naming stale text on an issue as no /admit since the last
+        # change. The text is read by loops to decide what to do next: it says what was found and why it
+        # is refused, and nothing that was not found.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        text = self.read(Path(tmp.name) / "item.json")  # the pull request's title and body
+        other = "beef" + "0" * 36
+        self.pull()
+        # A pull request is admitted by a commit only.
+        for body, found, why in ((f"/admit {text}", "`/admit <digest>`", f"names {text}, an issue's text "
+                                 "digest and not a commit ID"),
+                                 (f"/admit {other}", f"`/admit <commit ID>`", f"names {other}, not the head {HEAD}"),
+                                 ("/admit", "a plain `/admit`", "a plain `/admit` comment records no commit, "
+                                                               "so it cannot say which commit")):
+            with self.subTest(body=body):
+                self.answers["comments"] = [self.comment(self.LATE, body)]
+                code, output = self.item()
+                self.assertEqual(code, 1, output)
+                self.assertIn(f"posted {found} since the last change", output)
+                self.assertIn(why, output)
+                self.assertIn("none of it admits the pull request by stranger", output)
+                self.assertIn(f"post `/admit {HEAD}`", output)
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}"), self.comment(self.LATE, "/admit")]
+        code, output = self.item()
+        self.assertEqual(code, 1, output)
+        # Both are named, and the one that was not found is not.
+        self.assertIn("posted a plain `/admit` and `/admit <digest>` since the last change", output)
+        self.assertNotIn("<commit ID>", output)
+        # Naming the head still admits it.
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        code, output = self.item()
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"admitted the pull request by stranger at its head", output)
+        # An issue under --require-admission is admitted by a digest of its current text only.
+        self.issue()
+        text = self.read(Path(tmp.name) / "item.json")
+        stale = "a" * 64
+        strict = ("item", "acme/api#5", "--expect-digest", text, "--require-admission")
+        for body, found, why in ((f"/admit {stale}", f"`/admit <digest>`", f"names {stale}, not the digest {text} of"),
+                                 (f"/admit {other}", "`/admit <commit ID>`",
+                                  f"names {other}, a commit, which admits nothing on an issue"),
+                                 ("/admit", "a plain `/admit`", "a plain `/admit` comment names no text, so it "
+                                                               "cannot say which text the person read")):
+            with self.subTest(body=body):
+                self.answers["comments"] = [self.comment(self.LATE, body)]
+                code, output = self.run_script(*strict)
+                self.assertEqual(code, 1, output)
+                self.assertIn("an admission is required", output)
+                self.assertIn(found, output)
+                self.assertIn(why, output)
+                self.assertIn("Only `/admit <digest>` naming its current text admits it", output)
+                self.assertNotIn("no trusted person has posted", output)  # one was posted: say what it named
+                self.assertNotIn("not trusted", output.split(":", 1)[1])
+        # A loop account's issue, refused by the default check, names a person's plain /admit the same way.
+        with patch.dict(os.environ, {trusted.NAME: "Maintainer:100@github.com,loop:300@github.com",
+                                     "REVIEW_LOOP_ACCOUNTS": "loop:300@github.com"}):
+            self.issue(author=dict(__typename="User", login="loop", databaseId=300), lastEditedAt=None)
+            self.answers["comments"] = [self.comment(self.LATE)]
+            code, output = self.item()
+            self.assertEqual(code, 1, output)
+            self.assertIn("a plain `/admit`", output)
+            self.assertIn("until a trusted person posts /admit <digest> naming its current text", output)
+        # An ordinary untrusted issue: a plain /admit admits it, an /admit naming other text does not, and
+        # the refusal says which digest it named.
+        self.issue()
+        self.answers["comments"] = [self.comment(self.LATE)]
+        self.assertEqual(self.item()[0], 0)
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {stale}")]
+        code, output = self.item()
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"names {stale}, not the digest {text} of", output)
+        self.assertIn("the author stranger is not trusted", output)
+        self.assertNotIn("no trusted person has posted", output)
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}")]
+        self.assertEqual(self.item()[0], 0)
+
+    def test_a_refusal_names_the_first_few_of_each_kind_and_counts_the_rest(self):
+        # However many /admit <digest> a trusted account posts since the last change, the refusal stays short.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.issue()
+        text = self.read(Path(tmp.name) / "item.json")
+        stale = ["abcd" + f"{n:060x}" for n in range(1, 6)]
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {digest}") for digest in stale]
+        code, output = self.run_script("item", "acme/api#5", "--expect-digest", text, "--require-admission")
+        self.assertEqual(code, 1, output)
+        self.assertIn(f"`/admit <digest>` names {stale[0]}, {stale[1]}, {stale[2]} and 2 more, not the digest {text} of",
+                      output)
+        self.assertNotIn(stale[3], output)
+
+    def test_require_admission_on_a_pull_request_needs_the_expected_head(self):
+        # Review of 1ecc1990 (low): --require-admission without --expect-digest is refused as usage, but on a
+        # pull request --require-admission without --expect-head was not, though step 2 always requires it:
+        # an admission there covers one head, so a loop must say which head it read. Refused as usage, exit 2.
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.pull(author=7, headRepository=dict(nameWithOwner="someone/api"))
+        text = self.read(Path(tmp.name) / "item.json")
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {HEAD}")]
+        self.calls = []
+        code, output = self.run_script("item", "acme/api#5", "--expect-digest", text, "--require-admission")
+        self.assertEqual(code, 2, output)
+        self.assertIn("trusted: --require-admission on a pull request needs --expect-head", output)
+        # Only the item itself is read to learn its kind; no admission evidence is read.
+        self.assertTrue(self.calls, "the item read was not recorded")
+        self.assertTrue(all("issueOrPullRequest" in " ".join(call) for call in self.calls), self.calls)
+        # With the head it read, the same admission passes; without the flag the call was always allowed.
+        code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text,
+                                       "--require-admission")
+        self.assertEqual(code, 0, output)
+        self.assertIn(f"act only on head {HEAD}", output)
+        self.assertEqual(self.run_script("item", "acme/api#5", "--expect-digest", text)[0], 0)
+        # An issue has no head: the flag is allowed there without --expect-head, as step 3 says.
+        self.issue(lastEditedAt=None)
+        text = self.read(Path(tmp.name) / "item.json")
+        self.answers["comments"] = [self.comment(self.LATE, f"/admit {text}")]
+        code, output = self.run_script("item", "acme/api#5", "--expect-digest", text, "--require-admission")
+        self.assertEqual(code, 0, output)
 
     def test_an_issue_is_admitted_by_an_admit_naming_its_text(self):
         # /admit <digest> admits an issue whose current title and body have that digest; any other does not.

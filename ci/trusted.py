@@ -25,12 +25,16 @@ the digest of the title and body, and `author trusted: yes` when the author is o
 automation, never a merge. A loop reads the item first, then passes what it read with
 `--expect-head` and `--expect-digest`; the answer is then 0 only if that is what was accepted, so
 an edit or a push between the read and the check, re-admitted or not, is refused. With
-`--require-admission` (which needs `--expect-digest`) the author's standing counts for nothing: the
+`--require-admission` (which needs `--expect-digest`, and on a pull request `--expect-head`, since an
+admission there covers one head) the author's standing counts for nothing: the
 item passes only on a trusted person's admission after its last change, for an issue only an
 `/admit <digest>` naming its current title and body, so for an issue a loop or a shared account
 opened the admission is bound to the text the person read, and any edit after it, by that account
-included, lapses it. `validate` reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a
-usable list; it never prints an entry. `digest` prints
+included, lapses it. A refusal names each `/admit` a trusted person posted since the item's last
+change and says why it admits nothing: a plain `/admit`, one naming text (`/admit <digest>`) where
+only a commit admits, or one naming a commit (`/admit <commit ID>`) where only text does. `validate`
+reads a dotenv file with the reviewer's own reader and exits 0 only when it sets a usable list; it
+never prints an entry. `digest` prints
 the digest of a file holding the item's JSON as `gh issue view N --json title,body` or `gh pr view
 N --json title,body,headRefOid` prints it: sha256 of the UTF-8 JSON array [title, body], written
 without spaces and without escaping non-ASCII characters.
@@ -301,7 +305,37 @@ def at(head):
     return "" if head is None else f"; act only on head {head}"
 
 
-def decide(entries, address, loops=frozenset(), admission=False):
+# How many distinct digests or commits a refusal names before it counts the rest.
+NAMED = 3
+
+
+def found_admits(commands, text=None, head=None):
+    """The /admit commands a trusted person posted since the last change, and why each admits nothing.
+    They are named by what they name: a plain /admit, a digest (an issue's text) or a commit ID. A pull
+    request is admitted by a commit only (`head`), an issue by its text only (`text`); any other form,
+    and a plain /admit under --require-admission or on a loop account's issue, admits nothing."""
+    posted, why = [], []
+    plain = any(command[1] is None for _, command in commands)
+    digests = sorted({command[1] for _, command in commands if command[1] is not None and len(command[1]) == 64})
+    commits = sorted({command[1] for _, command in commands if command[1] is not None and len(command[1]) == 40})
+    # The first few of each are named and the rest counted: a refusal stays short whatever was posted.
+    named = lambda values: ", ".join(values[:NAMED]) + (f" and {len(values) - NAMED} more" if len(values) > NAMED else "")
+    if plain:
+        posted.append("a plain `/admit`")
+        why.append("a plain `/admit` comment " + ("records no commit, so it cannot say which commit it admits" if head
+                  else "names no text, so it cannot say which text the person read"))
+    if digests:
+        posted.append("`/admit <digest>`")
+        why.append(f"`/admit <digest>` names {named(digests)}, an issue's text digest and not a commit ID" if head
+                   else f"`/admit <digest>` names {named(digests)}, not the digest {text} of its current text")
+    if commits:
+        posted.append("`/admit <commit ID>`")
+        why.append(f"`/admit <commit ID>` names {named(commits)}, not the head {head}" if head
+                   else f"`/admit <commit ID>` names {named(commits)}, a commit, which admits nothing on an issue")
+    return " and ".join(", ".join(posted).rsplit(", ", 1)), "; ".join(why)
+
+
+def decide(entries, address, loops=frozenset(), admission=False, expect_head=None):
     match = ITEM.fullmatch(address)
     if not match:
         raise ValueError("name an item as owner/repo#number")
@@ -321,6 +355,11 @@ def decide(entries, address, loops=frozenset(), admission=False):
         head = node.get("headRefOid")
         if not FULL_SHA.fullmatch(head or ""):
             raise Undecided("GitHub did not report the pull request's head commit")
+        if admission and expect_head is None:
+            # An admission covers one head only: without the head the caller read, the check would pass on
+            # whichever head was admitted, as --require-admission without --expect-digest is refused as usage.
+            raise ValueError("--require-admission on a pull request needs --expect-head <the head you read>: "
+                             "an admission there covers one head only")
     # A trusted author vouches for a branch in the base repository or in their own fork. A branch in
     # someone else's fork can be pushed to by its owner, so it needs an admission like any other item.
     source = (node.get("headRepository") or {}).get("nameWithOwner") or ""
@@ -356,12 +395,27 @@ def decide(entries, address, loops=frozenset(), admission=False):
         if any(command[1] == text or (command[1] is None and not bound) for _, command in commands):
             return (True, f"{address}: a trusted person admitted the issue by {login} after its last change",
                     node | {"standing": "admitted"})
+        found = found_admits(commands, text=text) if commands else None
         if admission:
+            if found:
+                return False, (f"{address}: an admission is required, and a trusted person posted {found[0]} "
+                               f"since its last change, none of which admits it: {found[1]}. Only `/admit <digest>` "
+                               "naming its current text admits it, and none naming it was posted since its last "
+                               "change"), node
             return False, (f"{address}: an admission is required, and no trusted person has posted /admit "
                            "<digest> naming its current text since its last change"), node
         if loop_issue:
+            if found:
+                return False, (f"{address}: the issue was opened by a loop account {login}, and a trusted "
+                               f"person posted {found[0]} since its last change, none of which admits it: {found[1]}. "
+                               "What it wrote is data until a trusted person posts /admit <digest> naming its "
+                               "current text"), node
             return False, (f"{address}: the issue was opened by a loop account {login}; what it wrote is data "
                            "until a trusted person posts /admit <digest> naming its current text"), node
+        if found:
+            return False, (f"{address}: {why_not(author, ids, own=True)}, and a trusted person posted {found[0]} "
+                           f"since its last change, none of which admits it: {found[1]}. A plain /admit would "
+                           "admit it too, bound to no text"), node
         return False, (f"{address}: {why_not(author, ids, own=True)} and no trusted person has posted /admit "
                        "since its last change"), node
     if any(command[1] == head for _, command in commands):
@@ -372,14 +426,14 @@ def decide(entries, address, loops=frozenset(), admission=False):
         if command and row.get("commit") == head and command[1] in (None, head):
             return (True, f"{address}: a trusted person's /admit review of the head admitted it{at(head)}",
                     node | {"standing": "admitted"})
-    # A plain /admit comment on a pull request names no commit, and GitHub records none for a comment,
-    # so it admits nothing there: only a review (GitHub records its commit) or /admit <sha> binds a head.
-    if any(command[1] is None for _, command in commands):
-        return False, (f"{address}: a plain /admit comment cannot say which commit it admits; the pull "
-                       f"request by {login} is not admitted. Submit /admit as a review, or post `/admit {head}`"), node
+    # Nothing found admits this head: a plain /admit comment names no commit and GitHub records none for a
+    # comment, /admit <digest> names an issue's text, and /admit <sha> names another commit. Only a review
+    # (GitHub records its commit) or /admit <sha> naming the head binds a head.
     if commands:
-        return False, (f"{address}: /admit after the last change names another commit than the head {head}; "
-                       f"the pull request by {login} is not admitted"), node
+        found = found_admits(commands, head=head)
+        return False, (f"{address}: a trusted person posted {found[0]} since the last change, and none of it "
+                       f"admits the pull request by {login}: {found[1]}. Submit /admit as a review, or post "
+                       f"`/admit {head}`"), node
     if admission:
         return False, (f"{address}: an admission is required, and no trusted person has admitted the head {head} "
                        "since the last change"), node
@@ -402,7 +456,7 @@ def digest(title, body):
 
 def item(entries, address, expect_head=None, expect_digest=None, loops=frozenset(), admission=False):
     """decide(), bound to the snapshot it judged: the head and the digest of the title and body."""
-    allowed, why, node = decide(entries, address, loops, admission)
+    allowed, why, node = decide(entries, address, loops, admission, expect_head)
     if not allowed:
         return False, why
     # The item, its events, comments and reviews are separate reads. An edit or push between the
