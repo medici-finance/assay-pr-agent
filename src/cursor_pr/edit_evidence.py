@@ -32,8 +32,8 @@ NAMES_PER_IMPORT = 3
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 # A relative JS/TS module specifier: ./x or ../x.
 RELATIVE = re.compile(r"\.{1,2}/[^\"'\s\\]+")
-# The same, written in quotes in a removed line: a module a deleted callback named.
-QUOTED_RELATIVE = re.compile(r"[\"'](\.{1,2}/[^\"'\s\\]+)[\"']")
+# The same, written in quotes in a removed line of a patch: a module a deleted callback named.
+QUOTED_RELATIVE = re.compile(r"[\"'`](\.{1,2}/[^\"'`\s\\]+)[\"'`]")
 # A route call's first argument: route("/x"), app.get("/x"), @Get("/x").
 ROUTE_PATH = re.compile(r"/[A-Za-z0-9_.:/{}-]{1,200}")  # Searched for in every changed line: kept short.
 ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mapping", "add_url_rule",
@@ -160,7 +160,8 @@ def imports(parsed, inner=False):
     Python: a bare import names the module itself (""). JS/TS: only relative specifiers; the name is
     "default" for a default import, "" for the whole module, and otherwise the imported name. The scope
     names the enclosing functions and classes, so the same import in another function is another one.
-    With inner, each row also ends in the innermost function node around a require() call, else None."""
+    With inner, each row also ends in the innermost function node around a require() call and in that
+    call's node, else None twice: the names of one statement are told apart for NAMES_PER_IMPORT."""
     rows = []
     if parsed.python:
         for node, chain, _ in statements(parsed.tree):
@@ -172,7 +173,7 @@ def imports(parsed, inner=False):
             elif isinstance(node, ast.Import):
                 rows.extend((node.lineno, node.end_lineno, alias.name, "", scope, alias.lineno) for alias in node.names)
         rows.sort(key=lambda row: (row[0], row[1]))  # Stable: names keep their order.
-        return [row + (None,) for row in rows] if inner else rows
+        return [row + (None, None) for row in rows] if inner else rows
     if parsed.go:
         return rows
     for node, parent, scope, _, callback in js_nodes(parsed):
@@ -182,7 +183,7 @@ def imports(parsed, inner=False):
             if clause is not None:  # import x = require("./x") binds the whole module.
                 spec = js_specifier(parsed, clause.child_by_field_name("source"))
                 if spec is not None:
-                    rows.append((first_line(node), last_line(node), spec, "", scope, first_line(node), None))
+                    rows.append((first_line(node), last_line(node), spec, "", scope, first_line(node), None, None))
                 continue
             spec = js_specifier(parsed, source)
             if spec is None:
@@ -207,7 +208,7 @@ def imports(parsed, inner=False):
                     whole = first_line(child)
             if whole is not None or not names:
                 names.setdefault("", whole if whole is not None else first_line(node))
-            rows.extend((first_line(node), last_line(node), spec, name, scope, line, None) for name, line in names.items())
+            rows.extend((first_line(node), last_line(node), spec, name, scope, line, None, None) for name, line in names.items())
         elif node.type == "call_expression":
             function, arguments = node.child_by_field_name("function"), node.child_by_field_name("arguments")
             if function is None or function.type != "identifier" or parsed.node_text(function) != "require":
@@ -227,7 +228,7 @@ def imports(parsed, inner=False):
                             key = item if item.type == "shorthand_property_identifier_pattern" else item.child_by_field_name("key")
                             found.setdefault(parsed.node_text(key), first_line(item))
                     names = found or names
-            rows.extend((first_line(holder), last_line(holder), spec, name, scope, line, callback)
+            rows.extend((first_line(holder), last_line(holder), spec, name, scope, line, callback, node)
                         for name, line in names.items())
     return rows if inner else [row[:6] for row in rows]
 
@@ -994,11 +995,31 @@ def base_path(file):
 
 
 def module_key(path, spec):
-    """A relative JS/TS specifier as the path it names from its own file, without a source extension:
-    the same name whether it is written ./x or ./x.js, as a moved callback may rewrite it."""
+    """A relative JS/TS specifier as the path it names from its own file, without a source extension
+    or an /index tail: the same name whether it is written ./x, ./x.js or ./x/index.js, as a moved
+    callback may rewrite it."""
     name = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
     suffix = PurePosixPath(name).suffix.lower()
-    return name[:-len(suffix)] if suffix in JS else name
+    if suffix in JS:
+        name = name[:-len(suffix)]
+    return name[:-6] if name.endswith("/index") else name
+
+
+def removed_modules(files, deadline=None):
+    """Keys (module_key) of the relative modules quoted in any changed file's removed lines, or None
+    when the deadline passes. Read from the patch text itself, whatever the file's type and whether
+    --path selects it: it is the forge's patch, not a read from disk, and one scan is linear in it.
+    A renamed file's lines are resolved from where the file was."""
+    names = set()
+    for file in files:
+        if deadline is not None and time.monotonic() >= deadline:
+            return None
+        specs = set()  # Keyed once per spelling, not once per occurrence.
+        for line in file.patch.splitlines():
+            if line.startswith("-") and not line.startswith("---"):
+                specs.update(QUOTED_RELATIVE.findall(line))
+        names.update(module_key(base_path(file), spec) for spec in specs)
+    return names
 
 
 def signals(files, anchors, blobs, deadline=None, allowed=None):
@@ -1009,27 +1030,17 @@ def signals(files, anchors, blobs, deadline=None, allowed=None):
     Supplement imports (a require() in an anonymous JS/TS callback the patch adds whole) come from
     signals_of through `supplements` and are appended here, after every other signal and only while
     the cap has room, so main's signals keep their order and none is displaced. One that a removed
-    line of any changed file names as a relative path in quotes is a move or a rewrite, and is dropped."""
-    result, supplements, removed = [], [], set()
+    line of any changed file names as a relative path in quotes is a move or a rewrite, and is dropped;
+    those lines are read from every changed file's patch text only once a supplement exists."""
+    result, supplements = [], []
 
     def found(signal):
         if signal not in result:
             result.append(signal)
         return len(result) >= MAX_SIGNALS
 
-    code = [file for file in files if file.path.endswith((".py", ".go", *JS))
-            and (allowed is None or file.path in allowed)]
-    # Each changed code file's patch is read once, also when the prompt shows no line of it (a
-    # deletion, or a file cut to nothing): its removed lines can still name a module a callback requires.
-    patches, unreadable = {}, (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError)
-    for file in code:
-        try:
-            patches[file.path] = hunks(file)
-        except unreadable:
-            continue
-        removed.update(module_key(file.path, spec) for hunk in patches[file.path] for line in hunk if line.is_removed
-                       for spec in QUOTED_RELATIVE.findall(line.value))
-    wanted = [file for file in code if anchors.get(file.path)]
+    wanted = [file for file in files if anchors.get(file.path) and file.path.endswith((".py", ".go", *JS))
+              and (allowed is None or file.path in allowed)]
     try:  # One listing per side for every file read below, not one subprocess per file.
         blobs.entries(tuple(file.path for file in wanted), "head")
         blobs.entries(tuple(base_path(file) for file in wanted if file.status not in ("added", "A")), "base")
@@ -1040,9 +1051,7 @@ def signals(files, anchors, blobs, deadline=None, allowed=None):
             return result
         shown = anchors[file.path]
         try:
-            if file.path not in patches:
-                continue  # Its patch does not parse: no evidence, as before.
-            parsed = patches[file.path]
+            parsed = hunks(file)
             # The prompt shows a file's patch whole or not at all (engine.pack). One shown in part gives
             # no evidence: an edit the model cannot see or cite starts no lookup and is not shown as one.
             if any(line.target_line_no not in shown for hunk in parsed for line in hunk if line.target_line_no is not None):
@@ -1053,11 +1062,16 @@ def signals(files, anchors, blobs, deadline=None, allowed=None):
                     return result  # The deadline passed.
                 if found(signal):
                     return result
-        except unreadable:
+        except (ReviewError, subprocess.SubprocessError, OSError, UnicodeError, ValueError):
             continue  # One unreadable patch or blob drops only its own file's signals (those found stay).
-    for signal in supplements:
-        if module_key(signal[1], signal[2]) not in removed and found(signal):
-            break
+    # The removed lines are read only now that there is a supplement to check, and under the deadline:
+    # a supplement is dropped when the deadline passes before its module is known not to be named.
+    if supplements:
+        removed = removed_modules(files, deadline)
+        if removed is not None:
+            for signal in supplements:
+                if module_key(signal[1], signal[2]) not in removed and found(signal):
+                    break
     return result
 
 
@@ -1093,7 +1107,7 @@ def signals_of(file, parsed, shown, blobs, deadline, supplements=None):
     added = sorted(line.target_line_no for hunk in parsed for line in hunk if line.is_added)
     pending, credited = {}, set()
     rows = imports(head, inner=True)
-    for count, (first, last, module, name, scope, line, _) in enumerate(rows):
+    for count, (first, last, module, name, scope, line, _, _) in enumerate(rows):
         if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
             yield None
             return
@@ -1161,11 +1175,17 @@ def signals_of(file, parsed, shown, blobs, deadline, supplements=None):
     # definition and a class always carry a name) and that the patch adds whole is new code, and is
     # offered as a supplement unless the regular pass already credited the same module and name.
     # "Added whole" is one bisect per callback into the sorted added lines.
-    for count, (*_, module, name, scope, _line, callback) in enumerate(rows):
+    # Every name of one require() statement counts, also one the regular pass credited, so that a
+    # statement offers no more than NAMES_PER_IMPORT names in all.
+    offered = Counter()
+    for count, (first, last, module, name, scope, _, callback, call) in enumerate(rows):
         if count % 256 == 0 and deadline is not None and time.monotonic() >= deadline:
             yield None
             return
-        if callback is None or scope[-1:] != ("",) or (module, name) in credited:
+        if callback is None or scope[-1:] != ("",):
+            continue
+        offered[call.id] += 1
+        if offered[call.id] > NAMES_PER_IMPORT or (module, name) in credited:
             continue
         start, end = first_line(callback), last_line(callback)
         stop = bisect_left(added, start) + end - start + 1
