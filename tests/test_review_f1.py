@@ -1169,6 +1169,10 @@ class F1Tests(unittest.TestCase):
             self.assertEqual(len(seen), 7)
             with self.assertRaises(KeyError):
                 f1.comment_reason("a reason no check emits")
+            # A publication prepared by the previous build and replayed after a restart keeps its rows as
+            # saved: the one reason they carry then posts under the same label, and nothing else does.
+            self.assertEqual(f1.comment_reason("not tied to a changed hunk"), f1.COMMENT_LABEL)
+            self.assertEqual(set(f1.PREPARED_REASON) - set(f1.COMMENT_REASON), {"not tied to a changed hunk"})
 
     def test_a_diff_over_the_row_cap_is_its_own_reason(self):
         self.git("checkout", "--", "x.py")

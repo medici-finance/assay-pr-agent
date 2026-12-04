@@ -42,6 +42,9 @@ COMMENT_LABEL = "not tied to a changed hunk"
 COMMENT_REASON = {NOT_TIED: COMMENT_LABEL, BUDGET_SPENT: COMMENT_LABEL, CAP_REACHED: COMMENT_LABEL,
                   SHAPE_UNAVAILABLE: COMMENT_LABEL, INVALID_CAUSE: COMMENT_LABEL,
                   MALFORMED: MALFORMED, UNUSABLE_ANCHOR: UNUSABLE_ANCHOR}
+# What a report prepared before the reasons were split carries in a dropped row: main's one reason. A restart
+# replays a prepared publication as it was saved, so a row saved by the previous build is still read here.
+PREPARED_REASON = {COMMENT_LABEL: COMMENT_LABEL}
 SKILLS = {
     "general": """# General regression review
 
@@ -204,8 +207,10 @@ def refusal(navigator, path, error):
 
 
 def comment_reason(reason):
-    """The reason as the posted comment shows it: one label for each way a check could not tie an F1 finding."""
-    return COMMENT_REASON[reason]
+    """The reason as the posted comment shows it: one label for each way a check could not tie an F1 finding.
+    A reason this build does not emit is read only when it is the one a prepared report of the previous
+    build carries; any other fails, so no new text reaches a comment."""
+    return COMMENT_REASON.get(reason) or PREPARED_REASON[reason]
 
 
 def validated(items, navigator, budget=None):
