@@ -38,9 +38,10 @@ JS_FAMILY_TAG = {}  # Extension -> its family's tag: "" for the js/ts/tsx family
 for _head, _extensions in JS_FAMILIES.items():
     for _extension in _extensions:
         JS_FAMILY_TAG.setdefault(_extension, "" if _head == ".js" else _head)
-# What an extensionless ./x may load: every family's file, x.tsx included, which shares the js
-# family's key when it is written out.
-JS_FAMILY_TAGS = (*dict.fromkeys(JS_FAMILY_TAG.values()), ".tsx")
+# What an extensionless ./x may load: every family's file. .tsx needs no tag of its own: it is of the
+# js family, so ./x.tsx keys as x, which ./x already gives; nor do .mts and .cts, which key as their
+# family heads .mjs and .cjs.
+JS_FAMILY_TAGS = tuple(dict.fromkeys(JS_FAMILY_TAG.values()))
 NAMES_PER_IMPORT = 3
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 # A relative JS/TS module specifier: ./x or ../x.
@@ -48,8 +49,13 @@ RELATIVE = re.compile(r"\.{1,2}/[^\"'\s\\]+")
 # The same, written in quotes in a removed line of a patch: a module a deleted callback named.
 QUOTED_RELATIVE = re.compile(r"[\"'`](\.{1,2}/[^\"'`\s\\]+)[\"'`]")
 # A removed line of a patch: a line ends at LF only (not at CR, U+2028 or U+2029, as str.splitlines
-# would have it), and --- names a file only as the patch's first line; later it is a removed comment.
-REMOVED_LINE = re.compile(r"(?m)^-(?!(?<=\A-)-)[^\n]*")
+# would have it), and only "--- " as the patch's first line names a file; later it is a removed comment,
+# and a removed line whose own text starts with "- " is one from offset 0 too.
+REMOVED_LINE = re.compile(r"(?m)^-(?!(?<=\A-)--\s)[^\n]*")
+# Relative specifiers read from one file's removed lines at most. No real change names that many distinct
+# ones in what it removes (a generated bundle of requires would, and is no moved callback); past it the
+# rest of that file's removed lines is left unread.
+MAX_REMOVED_SPECS = 20_000
 # A route call's first argument: route("/x"), app.get("/x"), @Get("/x").
 ROUTE_PATH = re.compile(r"/[A-Za-z0-9_.:/{}-]{1,200}")  # Searched for in every changed line: kept short.
 ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mapping", "add_url_rule",
@@ -1034,11 +1040,25 @@ def removed_modules(files, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             return None
         specs = set()  # Keyed once per spelling, not once per occurrence.
-        for count, line in enumerate(REMOVED_LINE.finditer(file.patch)):  # Lazy: no list of the whole patch.
-            if deadline is not None and count % 256 == 0 and time.monotonic() >= deadline:
-                return None
-            specs.update(QUOTED_RELATIVE.findall(line.group(0)))
-        for count, spec in enumerate(sorted(specs)):
+        patch, checked, seen = file.patch, 0, 0  # checked: offset of the last check; seen: matches so far.
+        for count, line in enumerate(REMOVED_LINE.finditer(patch)):  # Lazy: no list of the whole patch.
+            # Every 256 removed lines or 1 MiB, whichever comes first: one line alone may hold megabytes.
+            if deadline is not None and (count % 256 == 0 or line.end() - checked >= 1 << 20):
+                if time.monotonic() >= deadline:
+                    return None
+                checked = line.end()
+            # By offsets, one match at a time, so a line's matches are never gathered into a list; under
+            # the deadline every 4096, since one line alone may hold millions.
+            for match in QUOTED_RELATIVE.finditer(patch, line.start(), line.end()):
+                specs.add(match.group(1))
+                seen += 1
+                if len(specs) >= MAX_REMOVED_SPECS:
+                    break
+                if deadline is not None and seen % 4096 == 0 and time.monotonic() >= deadline:
+                    return None
+            if len(specs) >= MAX_REMOVED_SPECS:
+                break
+        for count, spec in enumerate(specs):  # Unordered: the result is a set union.
             if deadline is not None and count % 256 == 0 and time.monotonic() >= deadline:
                 return None
             names.update(module_keys(base_path(file), spec))
@@ -1103,6 +1123,8 @@ def signals(files, anchors, blobs, deadline=None, allowed=None, removed_from=Non
         removed = removed_modules(files if removed_from is None else removed_from, deadline)
         if removed is not None:
             for signal in supplements:
+                if deadline is not None and time.monotonic() >= deadline:
+                    break  # The supplements left unchecked are dropped; the regular signals stand.
                 if not any(key in removed for key in module_keys(signal[1], signal[2])) and found(signal):
                     break
     return result
@@ -1211,7 +1233,8 @@ def supplements_of(path, rows, added, credited):
     already had was not new in another. A require() whose innermost function is anonymous (an arrow
     function or an unnamed function expression: tree-sitter's arrow_function, function_expression,
     function and generator_function with no name of their own or of a variable_declarator; a method
-    definition and a class always carry a name) and that the patch adds whole is new code, offered
+    definition always carries a name, and so does a class unless it is an unnamed expression not bound
+    by a variable declarator) and that the patch adds whole is new code, offered
     unless the regular pass already credited the same module and name. "Added whole" is one bisect
     per callback into the sorted added lines. Every name of one require() statement counts towards
     NAMES_PER_IMPORT, also one the regular pass credited."""

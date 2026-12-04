@@ -2159,12 +2159,16 @@ class EditEvidenceTest(unittest.TestCase):
         self.assertEqual([signal[2:] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))],
                          [("./config", "")])
         self.assertEqual(edit_evidence.module_keys("a/b.js", "./c/index.ts"), ("a/c",))
-        self.assertEqual(edit_evidence.module_keys("a/b.js", "./c"), ("a/c", "a/c.jsx", "a/c.mjs", "a/c.cjs", "a/c.tsx"))
+        self.assertEqual(edit_evidence.module_keys("a/b.js", "./c"), ("a/c", "a/c.jsx", "a/c.mjs", "a/c.cjs"))
+        # .mts is of the .mjs family: it keys as c.mjs, which an extensionless ./c already carries.
+        self.assertEqual(edit_evidence.module_keys("a/b.js", "./c.mts"), ("a/c.mjs",))
         self.assertEqual(edit_evidence.import_paths("app.ts", "./User.JS")[0][0][0], "User.JS")  # As written, first.
         # A source extension means its family only: a removed ./c.mts hides no new ./c.js, while a
-        # removed ./c.js hides a new ./c.ts, which ./c.js may have loaded.
+        # removed ./c.js hides a new ./c.ts, which ./c.js may have loaded. A removed .mts or .cts, which
+        # an extensionless specifier may load, hides a new extensionless one.
         for removed_spec, new_spec, dropped in (("./c.mts", "./c.js", False), ("./c.js", "./c.ts", True),
-                                                ("./c.cjs", "./c.mjs", False)):
+                                                ("./c.cjs", "./c.mjs", False), ("./c.mts", "./c", True),
+                                                ("./c.cts", "./c", True)):
             with self.subTest(removed=removed_spec, new=new_spec):
                 # An older callback already required the new specifier, so the regular pass skips it.
                 older = first + self.callback("seed", new_spec)
@@ -2211,6 +2215,34 @@ class EditEvidenceTest(unittest.TestCase):
         patch = "@@ -1 +1 @@\n-const c = require(\"./old.js\");\n" + added + "+y\r-z\n"
         self.assertEqual(edit_evidence.removed_modules([source.File("a.js", patch, "modified")]), {"old"})
         self.assertEqual([m.group(0) for m in edit_evidence.REMOVED_LINE.finditer("-a\rb\n-c\u2028d\n")], ["-a\rb", "-c\u2028d"])
+        # Only "--- " as the first line names a file. A later one is a removed comment, and a removed
+        # line whose own text starts with "- " is read from offset 0 too.
+        def removed(text):
+            return [m.group(0) for m in edit_evidence.REMOVED_LINE.finditer(text)]
+        self.assertEqual(removed("-- item\n--- ./x\n"), ["-- item", "--- ./x"])
+        self.assertEqual(removed("--- a/x.js\n-x\n"), ["-x"])
+
+    def test_the_removed_lines_of_one_file_are_read_up_to_a_cap_of_distinct_specifiers(self):
+        # Past the cap the rest of the file's removed lines is left unread, so the keys are bounded by
+        # the cap times the families however many distinct specifiers one line holds.
+        def keys(count):
+            return {key for i in range(count) for key in edit_evidence.module_keys("x.js", f"./m{i}")}
+        line = "-" + " ".join(f'"./m{i}"' for i in range(200)) + "\n"
+        changed = source.File("x.js", "@@ -1 +1 @@\n" + line + "+x\n", "modified")
+        self.assertEqual(len(keys(200)), 800)
+        self.assertEqual(edit_evidence.removed_modules([changed]), keys(200))
+        with patch.object(edit_evidence, "MAX_REMOVED_SPECS", 50):
+            self.assertEqual(edit_evidence.removed_modules([changed]), keys(50))
+        # One specifier repeated far past the cap is walked match by match to the line's end, never
+        # gathered first: it returns, with the one spelling's keys.
+        repeated = source.File("x.js", "@@ -1 +1 @@\n-" + '"./a" ' * 50_000 + "\n+x\n", "modified")
+        self.assertEqual(edit_evidence.removed_modules([repeated]), {"a", "a.jsx", "a.mjs", "a.cjs"})
+        # Under a deadline it stops inside that line too, at the 4096th match: the file start, the
+        # line's start, then that match.
+        clock = Mock(monotonic=Mock(side_effect=[0, 0, 1]))
+        with patch.object(edit_evidence, "time", clock):
+            self.assertIsNone(edit_evidence.removed_modules([repeated], deadline=0.5))
+        self.assertEqual(clock.monotonic.call_count, 3)
 
     def test_the_deadline_is_checked_inside_a_long_patch_and_between_files_of_the_supplement_pass(self):
         first, second = self.callback("a"), self.callback("b")
@@ -2311,7 +2343,6 @@ class EditEvidenceTest(unittest.TestCase):
         # added-whole check, not a lookup, sets an old callback apart.
         self.assertEqual(searched.call_count, 2 * size)
         self.assertLess(elapsed, 5)  # Loose: a guard against a quadratic walk, not a measurement.
-
 
     def test_a_symbolic_link_is_not_taken_for_a_module_by_its_name(self):
         # What a link is depends on its target, which is not read: a link to the package looked for, and
