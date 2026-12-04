@@ -15,7 +15,8 @@ from unittest.mock import patch
 
 import procgroup
 from quota import read_quota
-from review_output import agent_name, candidate_findings
+import review_output
+from review_output import agent_name, candidate_findings, record_review
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import verify_results
 
@@ -361,6 +362,34 @@ time.sleep(60)
                 shutil.rmtree(root / name, ignore_errors=True)
                 edit(name, change)
 
+    def test_failed_or_interrupted_rerun_keeps_the_published_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            key = "case"
+            report = {"state": "reviewed", "findings": []}
+            candidate_path = directory / "findings/case.json"
+            receipt_path = directory / "receipts/case.json"
+            self.assertEqual(record_review(directory, key, report, {}, "agent"), 0)
+            previous_candidate = candidate_path.read_bytes()
+            previous_receipt = receipt_path.read_bytes()
+            attempt = json.loads(previous_candidate)["receipt_attempt"]
+            attempt_path = directory / "attempts" / key / (attempt + ".json")
+            self.assertEqual(attempt_path.read_bytes(), previous_receipt)
+            self.assertIsNone(record_review(directory, key, {"state": "failed"}, {}, "agent"))
+            write_atomic = review_output.write_atomic
+            def interrupted_write(path, raw, **kwargs):
+                if path == candidate_path:
+                    raise OSError("interrupted before publishing candidate")
+                return write_atomic(path, raw, **kwargs)
+            with patch.object(review_output, "write_atomic", interrupted_write):
+                with self.assertRaisesRegex(OSError, "interrupted before publishing candidate"):
+                    record_review(directory, key, dict(report, state="partial"), {}, "agent")
+            self.assertEqual(candidate_path.read_bytes(), previous_candidate)
+            self.assertEqual(receipt_path.read_bytes(), previous_receipt)
+            self.assertEqual(attempt_path.read_bytes(), previous_receipt)
+            states = {json.loads(path.read_bytes())["state"] for path in attempt_path.parent.glob("*.json")}
+            self.assertEqual(states, {"reviewed", "failed", "partial"})
+
     def test_status_authenticates_the_same_receipt_bytes_it_uses(self):
         import runpy
         with tempfile.TemporaryDirectory() as tmp:
@@ -423,6 +452,23 @@ time.sleep(60)
                 score_path.write_text(json.dumps(score))
                 with self.assertRaisesRegex(ValueError, "candidate findings differ"):
                     runpy.run_path(status, run_name="status")
+                # The candidate can commit even if the process stops before updating the convenience copy.
+                report = json.loads(original_receipt)
+                report["model_invocations"] = 7
+                write_atomic = review_output.write_atomic
+                def interrupted_copy(path, raw, **kwargs):
+                    if path == receipt_path:
+                        raise OSError("interrupted before refreshing receipt copy")
+                    return write_atomic(path, raw, **kwargs)
+                with patch.object(review_output, "write_atomic", interrupted_copy):
+                    with self.assertRaisesRegex(OSError, "interrupted before refreshing receipt copy"):
+                        record_review(run / "regular", "owner_repo0_1-00000000", report, {}, candidate["agent"])
+                self.assertEqual(receipt_path.read_bytes(), original_receipt)
+                score["candidate_sha256"] = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+                score_path.write_text(json.dumps(score))
+                runpy.run_path(status, run_name="status")
+                results = json.loads((run / "results.json").read_bytes())
+                self.assertEqual(results["tiers"]["regular"]["paired_model_calls"], 7)
 
     def test_status_leaves_a_missing_receipt_field_blank_and_says_so(self):
         """A synthetic run: regular receipts say nothing about dropped or omitted findings or verification,

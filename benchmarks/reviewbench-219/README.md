@@ -17,6 +17,8 @@ To test a release, fetch its tag and use `"$rig/prepare.sh" "$run" --tag v0.12.0
 
 The following commands consume subscription usage. Both roles require the model ID `gpt-6.2-sol`. Keep the run directory to resume after interruptions. The review phase fetches the public benchmark mirrors or original PR repositories at the pinned base and head, makes a disposable checkout for each case, and writes per-tier receipts and findings. The matcher requires both PR identity and same-file anchors, and records the provider-reported usage for each uncached judgment.
 
+Keep the per-tier `attempts/` directories with the findings and scores. Each new candidate points to its exact attempt receipt by ID and hash. A failed rerun is recorded there and leaves the published candidate and receipt copy in place. The summary follows the candidate's receipt link even if the runner stopped before refreshing the copy in `receipts/`. For older candidates without an attempt ID, the summary checks the receipt copy against the saved hash.
+
 ```sh
 "$run/reviewer/.venv/bin/python" "$run/run.py"
 python3 "$run/judge.py" "$run"
