@@ -28,13 +28,13 @@ def trusted_script_digest(script, meta):
     return script.digest(meta.get("title"), meta.get("body"))
 
 
-# A push, `git` as its own word and read through git's own options up to `push`, and what follows `push`
-# up to the end of its own command: the code span, a newline that does not continue the line, a shell
-# operator or a comment, none taken from inside a quoted word. What comes after belongs to another command,
-# and what comes before, past an operator, to another command too. A line continued with a backslash is
-# taken before a lone backslash is taken as any other character.
+# A push: `git` as its own word, then its own options only up to `push` (each with a value, quoted or not,
+# space-separated, glued or after `=`), then what follows `push` up to the end of its own command: the code
+# span, a newline that does not continue the line, a shell operator or a comment, none taken from inside a
+# quoted word. What comes after belongs to another command, and what comes before, past an operator or a
+# subcommand's argument, to another command too. A line continued with a backslash is part of the command.
 # (`\x22` and `\x27` are the two quote characters.)
-PUSH = re.compile(r"(?<![\w.-])git(?![\w.-])(?:[^`\n&;|#]|\\\n)*?\s+push\b((?:\\\n|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&;|#])*)")
+PUSH = re.compile(r"(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?[^\s\x22\x27`\n&#|;]*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?[^\s\x22\x27`\n&#|;]*|\s*\\\n)*\s+push\b((?:\\\n|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&;|#])*)")
 CONFIG = re.compile(r"(?<![\w-])-c")
 REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
 
@@ -417,8 +417,8 @@ class RecipeTests(unittest.TestCase):
         self.assertNotIn("git fetch origin &&", section)
         self.assertNotIn("Run the setup from a clone whose `origin` is the base repository", section)
         # Review of 1ecc1990, "Confirmed Checker Provenance": the URL alone is no proof of where the checker
-        # came from. A url.<base>.insteadOf rewrite in the clone's own configuration sends that URL to a
-        # mirror, so the setup is run from a clone whose configuration the operator controls.
+        # came from. A url.<base>.insteadOf rewrite in the Git configuration the clone reads sends that URL
+        # to a mirror, so the setup is run from a clone whose configuration the operator controls.
         self.assertIn("Run the setup from a clone whose configuration the operator controls", section)
         self.assertIn("The URL alone is not proof of where the checker came from", section)
         self.assertIn("a `url.<base>.insteadOf` rewrite in the Git configuration the clone reads, its own, the user's "
@@ -439,8 +439,9 @@ class RecipeTests(unittest.TestCase):
                       section)
         # The checker enforces no more than that: under an account a person also uses it cannot tell a
         # person's /admit from a loop's, so that part holds by record, as the loop-account bullet says.
-        self.assertIn("which under an account a person also uses the checker cannot tell, so that part holds by "
-                      "record, as the bullet on loop accounts and the owner's own account says", section)
+        self.assertIn("Whether the admitter is that person or a loop sharing its account, the checker cannot "
+                      "tell, so that part holds by record, as the bullet on loop accounts and the owner's own "
+                      "account says", section)
         self.assertIn("**Loop accounts and the owner's own account.**", section)  # the bullet it points to
         self.assertNotIn("who is not a loop account admits it", section)
         # Round 2: every route to a person's admission of a loop account's issue goes through step 3.
@@ -620,6 +621,14 @@ class RecipeTests(unittest.TestCase):
                          ["--force"])
         self.assertIn("--force", [what for _, what in
                                   history_dropping_pushes('then `git push <remote> -o "a&b" --force <branch>`')])
+        # A quoted option value before the push is read through, and a quoted argument of another
+        # subcommand is not a push.
+        self.assertEqual(history_dropping_pushes('then `git -c x="a && b" push --force <remote>`'),
+                         [('git -c x="a && b" push --force <remote>', "-c"),
+                          ('git -c x="a && b" push --force <remote>', "--force")])
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C 'd#1' push --force <remote>`")],
+                         ["--force"])
+        self.assertEqual(history_dropping_pushes('then `git commit -m "then push --force"` and stop'), [])
         # A push is not blamed for the command before it, nor is `git` read inside another word.
         self.assertEqual(history_dropping_pushes(
             "then `git -c x=y fetch <url> && git push <remote> HEAD:<branch>`"), [])
@@ -1222,6 +1231,7 @@ class TrustedScriptTests(unittest.TestCase):
         self.assertEqual(code, 2, output)
         self.assertIn("trusted: --require-admission on a pull request needs --expect-head", output)
         # Only the item itself is read to learn its kind; no admission evidence is read.
+        self.assertTrue(self.calls, "the item read was not recorded")
         self.assertTrue(all("issueOrPullRequest" in " ".join(call) for call in self.calls), self.calls)
         # With the head it read, the same admission passes; without the flag the call was always allowed.
         code, output = self.run_script("item", "acme/api#5", "--expect-head", HEAD, "--expect-digest", text,
