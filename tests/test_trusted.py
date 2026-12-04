@@ -38,6 +38,10 @@ PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:
 CONFIG = re.compile(r"(?<![\w-])-c")
 
 
+TEXT = "\x00"  # in a word being read: a quote opened or closed here
+SUB = "\x01"  # in a word being read: a substitution opened or closed here
+
+
 def _read_push_arguments(text, start):
     r"""What follows `push` in `text` from `start`, read as the shell reads it.
 
@@ -45,23 +49,29 @@ def _read_push_arguments(text, start):
     quoted or not) and every refspec (a word that starts with `+` or `:`). The scanner follows the quote it is
     inside, the depth of the `$(…)` substitutions around it, and a backslash before a character, which makes that
     character the word's (`\&`, `\|`, `\#`). At depth zero outside quotes `&`, `|`, `;`, a newline and a `#` that
-    starts a word end the command; a backtick ends the code span. A substitution is read too, because what it
-    prints is the push's argument. Anything it cannot place it reads on, to the end of the code span: in a
-    document the maintainers write, a false refusal costs one edit and a missed `--force` costs a history
-    rewrite."""
+    starts a word end the command; a backtick ends the code span, unless the quote it is inside closes later on
+    the line. A substitution is read too, because what it prints is the push's argument. A word is reported in
+    pieces, cut where a quote or a substitution opens or closes, and joined as well, in case a substitution sits
+    inside an option. A refspec that starts a piece is refused wherever it stands: what precedes it, a variable
+    or a substitution, may print nothing, and then it deletes.
+    Anything it cannot place it reads on, to the end of the code span: in a document the maintainers write, a
+    false refusal costs one edit and a missed `--force` costs a history rewrite.
+    Returns where the command ends, what it found, and where a search for the next push should resume: after the
+    command, or after the first backtick the scan read past, which may have ended the span a later push on the
+    line is written in."""
     depth = 0  # the `$(…` the command is inside
     quote = ""  # the quote the command is inside, if any
     quotes = []  # the quote each `$(…` was opened in
     word = []  # the word being read, without its quotes and escapes
     at_word_start = True
     found = []
+    past = None  # the first backtick the scan read past, which may end the code span
     i = start
 
     def end_word():
         nonlocal at_word_start
-        # A word is reported for what it shows between its substitutions, and as the shell would pass it, joined.
-        parts = "".join(word).split("\x00")
-        for shown in dict.fromkeys([*parts, *(["".join(parts)] if len(parts) > 1 else [])]):
+        pieces = [piece for group in "".join(word).split(SUB) for piece in group.split(TEXT)]
+        for shown in dict.fromkeys([*pieces, *(["".join(pieces)] if len(pieces) > 1 else [])]):
             if shown and shown[0] in "-+:":  # an option, or a refspec that forces or deletes
                 found.append(shown)
         word.clear()
@@ -75,6 +85,7 @@ def _read_push_arguments(text, start):
             closes = text.find(quote, i + 1) if quote else -1
             if not quote or closes == -1 or "\n" in text[i:closes]:
                 break
+            past = i if past is None else past
         if char == "\\" and i + 1 < len(text):
             word.append(text[i + 1])
             at_word_start = False
@@ -84,7 +95,7 @@ def _read_push_arguments(text, start):
             quotes.append(quote)
             quote = ""
             depth += 1
-            word.append("\x00")  # what a substitution prints is not what the document shows beside it
+            word.append(SUB)  # what a substitution prints is not what the document shows beside it
             at_word_start = False
             i += 2
             continue
@@ -96,6 +107,7 @@ def _read_push_arguments(text, start):
         if quote:
             if char == quote:
                 quote = ""
+                word.append(TEXT)
             else:
                 word.append(char)
             at_word_start = False
@@ -103,6 +115,7 @@ def _read_push_arguments(text, start):
             continue
         if char in "'\"":
             quote = char
+            word.append(TEXT)  # a quote inside a word does not hide what it holds
             at_word_start = False
             i += 1
             continue
@@ -110,7 +123,7 @@ def _read_push_arguments(text, start):
             if char == ")":
                 depth -= 1
                 quote = quotes.pop()
-                word.append("\x00")
+                word.append(SUB)
                 at_word_start = False
             elif char.isspace():
                 end_word()
@@ -131,7 +144,7 @@ def _read_push_arguments(text, start):
     end_word()
     if quote or depth:  # left open: the words above cannot be trusted, so the span is read again, coarsely
         found = re.findall(r"(?:(?<=\s)|(?<=[\"']))[-+:]\S*", text[start:i])
-    return i, found
+    return i, found, past
 
 
 def history_dropping_pushes(text):
@@ -145,12 +158,13 @@ def history_dropping_pushes(text):
     text = text.replace("\\\n", "")  # a continued line is one line, as the shell reads it
     position = 0
     while match := PUSH.search(text, position):
-        end, whats = _read_push_arguments(text, match.end())
+        end, whats, past = _read_push_arguments(text, match.end())
         command = text[match.start():end]
         if CONFIG.search(match[0]):  # git's own options, not what follows push
             found.append((command, "-c"))
         found.extend((command, what) for what in whats)
-        position = end  # a push quoted inside this one's argument is not a push of its own
+        # A push quoted inside this one's argument is not a push of its own; a push in a later code span is.
+        position = past + 1 if past is not None else end
     return found
 
 
@@ -797,6 +811,22 @@ class RecipeTests(unittest.TestCase):
         # A backtick inside a quoted word is the word's, so the command is read on past it.
         self.assertEqual([what for _, what in history_dropping_pushes(
             "then `git push './repo`backup' --force <branch>` and stop")], ["--force"])
+        # Reading on past a backtick must not hide the next code span's own push on the same line.
+        self.assertIn("--force", [what for _, what in history_dropping_pushes(
+            'then `git push "x` and `git push --force` here" and stop')])
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            'then `git push <remote> :branch` must never be `git push --mirror`')], [":branch", "--mirror"])
+        # A quote inside a word does not hide what it holds, as a parameter expansion's default.
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            'then `git push <remote> ${x:-"--force"} <branch>` and stop')], ["--force"])
+        # A refspec whose source is a substitution or a variable is still refused: if it prints nothing, the
+        # refspec deletes.
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            'then `git push <remote> "$(git rev-parse HEAD):refs/heads/main"` and stop')], [":refs/heads/main"])
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            'then `git push <remote> "$r":refs/heads/x` and stop')], [":refs/heads/x"])
+        self.assertIn("+", [what for _, what in history_dropping_pushes(
+            'then `git push <remote> "+"refs/heads/x` and stop')])
         # Far into a document, only what comes before the push is read as git's own options: an option
         # after the push is its own and is not reported a second time as a configuration.
         self.assertEqual([what for _, what in history_dropping_pushes(("some text\n" * 400) +
