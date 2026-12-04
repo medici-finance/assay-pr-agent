@@ -206,6 +206,7 @@ ACTIONS = {
 
 
 ADVISORY_ROW_CHARS = 500
+COMPACT_EXCERPT_CHARS = 64
 
 
 def fenced_excerpt(value, room, *, keep_ends=False):
@@ -243,10 +244,14 @@ def advisory_row(advisory):
     separator = " — "
     room = ADVISORY_ROW_CHARS - len(lead) - (len(separator) if quoted_detail else 0)
     coupled = kind == "coupling-partner" and bool(quoted_detail)
-    room_with_evidence = max(64, room - len(quoted_detail))
-    if len(quoted_path) > (room_with_evidence if coupled else room):
+    evidence_reserve = len(quoted_detail)
+    if not coupled and len(quoted_path) <= room:
+        # Keep a short detail intact, or reserve enough space for the start of a longer one.
+        evidence_reserve = min(COMPACT_EXCERPT_CHARS, evidence_reserve)
+    path_room = max(COMPACT_EXCERPT_CHARS, room - evidence_reserve)
+    if len(quoted_path) > path_room:
         identifier = f" (path {hashlib.sha256(path.encode()).hexdigest()[:10]})"
-        quoted_path = fenced_excerpt(path, room_with_evidence - len(identifier), keep_ends=True) + identifier
+        quoted_path = fenced_excerpt(path, path_room - len(identifier), keep_ends=True) + identifier
 
     evidence_room = room - len(quoted_path)
     if len(quoted_detail) > evidence_room:

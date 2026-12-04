@@ -232,6 +232,19 @@ class HistoryTests(unittest.TestCase):
                     self.assertIn("/source.py", row)
                     self.assertRegex(row, r"\(path [0-9a-f]{10}\)")
 
+    def test_reference_rot_summary_reserves_space_for_a_short_stale_target(self):
+        path = "nested-directory/" * 26 + "source.md"
+        detail = "names removed-reference-target.md"
+        advisory = {"kind": "reference-rot", "path": path, "detail": detail}
+        result = {"state": "complete", "unscreened": [], "advisories": [advisory]}
+
+        row = history.summary(result)[2]
+        self.assertIn(f"` {detail} `", row)
+        self.assertIn("/source.md", row)
+        self.assertRegex(row, r"[(]path [0-9a-f]{10}[)]")
+        self.assertLessEqual(len(row), 500)
+        self.assertEqual(result["advisories"][0]["detail"], detail)
+
     def test_coupling_summary_keeps_partner_evidence_when_the_source_path_is_long(self):
         path = "a-deep-directory/" * 40 + "distinct_source.py"
         for count, last_partner in ((8, "tests/test_last_partner.py"), (9, "tests/test_last`_partner.py")):
