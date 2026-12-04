@@ -4,6 +4,7 @@ from bisect import bisect_right
 from contextlib import closing
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 import json
 import logging
 import sqlite3
@@ -12,7 +13,7 @@ import time
 
 import httpx
 
-from . import requester_access, source, triage
+from . import failures, requester_access, source, triage
 
 log = logging.getLogger(__name__)
 API = "https://api.github.com"
@@ -25,6 +26,7 @@ DISCOVERY_SECONDS = 15
 REPORT_SECONDS = 20
 CHECKPOINT_OVERLAP = timedelta(seconds=15)
 PAGE_RETRY_BACKOFF = timedelta(minutes=1)
+REPLY_RETRY_SECONDS = 60
 PRUNE_LIMIT = 256
 # A GitHub list page includes comment bodies. Keep the response bounded separately from the page count.
 LIST_BYTES = 8 * 1024 * 1024
@@ -38,7 +40,7 @@ SCHEMA = (
     """CREATE TABLE IF NOT EXISTS issue_triage_requests (
         project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL,
         author INTEGER NOT NULL, created TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0,
-        consumed INTEGER NOT NULL DEFAULT 0, PRIMARY KEY(project, comment)
+        consumed INTEGER NOT NULL DEFAULT 0, retry_at REAL NOT NULL DEFAULT 0, PRIMARY KEY(project, comment)
     )""",
     """CREATE INDEX IF NOT EXISTS issue_triage_ready ON issue_triage_requests (project, attempts, comment)
         WHERE consumed=0 AND attempts<3""",
@@ -47,6 +49,13 @@ SCHEMA = (
 )
 ERRORS = (httpx.HTTPError, source.ReviewError, triage.TriageError, OSError, ValueError, KeyError,
           TypeError, AttributeError, RecursionError, subprocess.SubprocessError)
+
+
+class ReplyRateLimited(Exception):
+    """The forge explicitly rejected the claimed publication without creating a reply."""
+
+    def __init__(self, retry_at):
+        self.retry_at = retry_at
 
 
 @dataclass(frozen=True)
@@ -231,6 +240,27 @@ def summary(number, report):
             f"{incomplete}\n\nThis report is advisory.")
 
 
+def reply_retry_at(headers, received):
+    retry = headers.get("retry-after", "")
+    waits = []
+    if retry:
+        try:
+            if retry.isascii() and retry.isdecimal():
+                waits.append(received + int(retry))
+            else:
+                date = parsedate_to_datetime(retry)
+                if date.tzinfo is not None:
+                    waits.append(date.timestamp())
+        except (ValueError, OverflowError, OSError):
+            pass
+    if headers.get("x-ratelimit-remaining") in (None, "0"):
+        try:
+            waits.append(float(int(headers.get("x-ratelimit-reset", ""))))
+        except (ValueError, OverflowError):
+            pass
+    return max((wait for wait in waits if wait >= received), default=received + REPLY_RETRY_SECONDS)
+
+
 async def publish(client, project, job, body, claim, setup_changed, activated):
     number, comment, *_ = job
     repo = repo_path(project)
@@ -254,7 +284,13 @@ async def publish(client, project, job, body, claim, setup_changed, activated):
     # The claim is durable before the POST: a lost response cannot publish a second copy on restart.
     # An explicit new /triage is the retry after an ambiguous write.
     async with client.stream("POST", f"{repo}/issues/{number}/comments", json={"body": body}) as response:
-        response.raise_for_status()
+        try:
+            response.raise_for_status()
+        except httpx.HTTPStatusError as err:
+            # Keep the body unread. A 403 is retryable only if the forge headers identify a rate limit.
+            if failures.classify(err)[0] == failures.FORGE_RATE_LIMITED:
+                raise ReplyRateLimited(reply_retry_at(response.headers, time.time())) from None
+            raise
     return True
 
 
@@ -266,6 +302,9 @@ def reconcile(path, projects):
         db.execute("BEGIN IMMEDIATE")
         for statement in SCHEMA:
             db.execute(statement)
+        request_columns = {row[1] for row in db.execute("PRAGMA table_info(issue_triage_requests)")}
+        if "retry_at" not in request_columns:
+            db.execute("ALTER TABLE issue_triage_requests ADD COLUMN retry_at REAL NOT NULL DEFAULT 0")
         columns = {row[1] for row in db.execute("PRAGMA table_info(issue_triage_cursor)")}
         activated = now().isoformat()
         if "activated" not in columns:
@@ -314,8 +353,8 @@ def process(path, project, setup_changed):
                     AND created<=? ORDER BY created, comment LIMIT ?
                 )""", (project.key, project.key, forge_time(scan.since), PRUNE_LIMIT))
             job = db.execute("""SELECT number, comment, author, created FROM issue_triage_requests
-                WHERE project=? AND consumed=0 AND attempts<3 ORDER BY attempts, comment LIMIT 1""",
-                             (project.key,)).fetchone()
+                WHERE project=? AND consumed=0 AND attempts<3 AND retry_at<=? ORDER BY attempts, comment LIMIT 1""",
+                             (project.key, time.time())).fetchone()
             if job is None or setup_changed():
                 return
             number, comment, author, _ = job
@@ -331,7 +370,8 @@ def process(path, project, setup_changed):
             def claim():
                 with db:
                     return db.execute("""UPDATE issue_triage_requests SET consumed=1
-                        WHERE project=? AND comment=? AND consumed=0""", (project.key, comment)).rowcount == 1
+                        WHERE project=? AND comment=? AND consumed=0 AND attempts<3 AND retry_at<=?""",
+                                      (project.key, comment, time.time())).rowcount == 1
 
             try:
                 if setup_changed():
@@ -342,6 +382,11 @@ def process(path, project, setup_changed):
                     if result is not False:
                         return
                 claim()
+            except ReplyRateLimited as err:
+                with db:
+                    db.execute("""UPDATE issue_triage_requests SET attempts=attempts+1, consumed=0, retry_at=?
+                        WHERE project=? AND comment=? AND consumed=1""", (err.retry_at, project.key, comment))
+                log.warning("Issue triage reply was rate limited for %s #%d", project.key, number)
             except ERRORS as err:
                 with db:
                     db.execute("UPDATE issue_triage_requests SET attempts=attempts+1 WHERE project=? AND comment=?",

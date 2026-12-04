@@ -363,14 +363,18 @@ class IssueTriageTests(unittest.TestCase):
                 db.execute("CREATE TABLE issue_triage_cursor (project TEXT PRIMARY KEY, since TEXT, policy TEXT)")
                 db.execute("INSERT INTO issue_triage_cursor VALUES (?, ?, ?)",
                            (PROJECT.key, ACTIVATION.isoformat(), "policy"))
-                db.execute(issue_triage.SCHEMA[1])
+                db.execute("""CREATE TABLE issue_triage_requests (
+                    project TEXT NOT NULL, number INTEGER NOT NULL, comment INTEGER NOT NULL, author INTEGER NOT NULL,
+                    created TEXT NOT NULL, attempts INTEGER NOT NULL DEFAULT 0, consumed INTEGER NOT NULL DEFAULT 0,
+                    PRIMARY KEY(project, comment)
+                )""")
                 db.execute("""INSERT INTO issue_triage_requests (project, number, comment, author, created)
                     VALUES (?, ?, ?, ?, ?)""", (PROJECT.key, 12, 42, 7, STAMP))
             issue_triage.reconcile(path, {PROJECT.key: "policy"})
             with sqlite3.connect(path) as db:
                 self.assertEqual(db.execute("SELECT since, activated, page FROM issue_triage_cursor").fetchone(),
                                  (SINCE.isoformat(), SINCE.isoformat(), 1))
-                self.assertEqual(db.execute("SELECT consumed FROM issue_triage_requests").fetchone(), (1,))
+                self.assertEqual(db.execute("SELECT consumed, retry_at FROM issue_triage_requests").fetchone(), (1, 0))
 
     def test_upgrading_an_interrupted_scan_rewinds_and_keeps_the_cooldown(self):
         cooldown = (SINCE + timedelta(minutes=1)).isoformat()
@@ -415,6 +419,68 @@ class IssueTriageTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 self.assertEqual(db.execute("SELECT comment FROM issue_triage_requests ORDER BY comment").fetchall(),
                                  [(44,), (45,), (46,)])
+
+    def test_reply_retry_uses_valid_forge_headers_and_a_bounded_default(self):
+        for headers, expected in (
+            ({"Retry-After": "20"}, 1020),
+            ({"Retry-After": "Thu, 01 Jan 1970 00:20:00 GMT"}, 1200),
+            ({"Retry-After": "20", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "1200"}, 1200),
+            ({"Retry-After": "invalid", "X-RateLimit-Remaining": "0", "X-RateLimit-Reset": "900"}, 1060),
+            ({"X-RateLimit-Reset": "1200"}, 1200),
+            ({}, 1060),
+        ):
+            with self.subTest(headers=headers):
+                self.assertEqual(issue_triage.reply_retry_at(httpx.Headers(headers), 1000), expected)
+
+    def test_definite_reply_rejections_wait_across_restarts_and_stop_at_the_cap(self):
+        for statuses, headers, final in (
+            ((429, 201), {"Retry-After": "23"}, (1, 1)),
+            ((403, 403, 403), {"Retry-After": "23"}, (3, 0)),
+            ((403,), {}, (1, 1)),
+        ):
+            with self.subTest(statuses=statuses), tempfile.TemporaryDirectory() as tmp:
+                requests, sends = [], []
+                route = operations(requests)
+
+                def respond(request):
+                    if request.url.path == f"{ROOT}/issues/comments":
+                        return httpx.Response(200, json=[note()])
+                    if request.method == "POST":
+                        sends.append(request)
+                        return httpx.Response(statuses[len(sends) - 1], headers=headers)
+                    return route.handle_request(request)
+
+                def github(project, operation, *args, seconds):
+                    async def run():
+                        async with httpx.AsyncClient(base_url=issue_triage.API, transport=httpx.MockTransport(respond)) as client:
+                            return await operation(client, project, *args)
+                    return asyncio.run(run())
+
+                state = Path(tmp)
+
+                def poll():
+                    issue_triage.run({PROJECT.key: PROJECT}, Jobs(state), lambda: False)
+
+                with patch.object(issue_triage, "github", side_effect=github), \
+                     patch.object(issue_triage, "now", return_value=ACTIVATION), \
+                     patch.object(issue_triage.time, "time", return_value=1000) as clock, \
+                     patch.object(issue_triage.triage, "report_issue", return_value=None) as report, \
+                     self.assertLogs("cursor_pr.issue_triage"):
+                    poll()
+                    for index in range(1, len(statuses)):
+                        with sqlite3.connect(state / "requests.sqlite3") as db:
+                            self.assertEqual(db.execute("""SELECT attempts, consumed, retry_at
+                                FROM issue_triage_requests""").fetchone(), (index, 0, 1000 + index * 23))
+                        clock.return_value = 1000 + index * 23 - 0.1
+                        poll()
+                        self.assertEqual((len(sends), report.call_count), (index, index))
+                        clock.return_value = 1000 + index * 23
+                        poll()
+                    clock.return_value += 61
+                    poll()
+                self.assertEqual((len(sends), report.call_count), (len(statuses), len(statuses)))
+                with sqlite3.connect(state / "requests.sqlite3") as db:
+                    self.assertEqual(db.execute("SELECT attempts, consumed FROM issue_triage_requests").fetchone(), final)
 
     def test_lost_post_response_is_never_replayed_after_restart(self):
         sends = []
