@@ -35,7 +35,10 @@ FENCED_CODE = re.compile(
     r"(?P<block>.*?)^[ \t]*(?P=fence)(?P=marker)*[ \t]*$",
     re.MULTILINE | re.DOTALL,
 )
+CODE_INDENT = r"(?: {4}| {0,3}\t)"
+INDENTED_CODE = re.compile(rf"(?:\A|\n[ \t]*\n)(?P<block>{CODE_INDENT}[^\n]*(?:\n{CODE_INDENT}[^\n]*)*)")
 INLINE_CODE = re.compile(r"(?<!`)(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
+# This is a documentation convention. Flag literal mentions in code even when shell syntax could make them inert.
 PUSH_EXAMPLE = re.compile(r"\bgit(?:-push\b|[ \t]+[^\n`]*?\bpush\b)")
 
 
@@ -44,17 +47,20 @@ def documented_push_recipes(section):
     count = 0
     unexpected = []
 
-    def check_fence(match):
-        unexpected.extend(PUSH_EXAMPLE.findall(match["block"].replace("\\\n", "")))
+    def check_block(match):
+        block = match["block"]
+        if match.re is INDENTED_CODE:
+            block = re.sub(rf"^{CODE_INDENT}", "", block, flags=re.MULTILINE)
+        unexpected.extend(PUSH_EXAMPLE.findall(block.replace("\\\n", "")))
         return "\n\n"
 
-    prose = FENCED_CODE.sub(check_fence, section)
+    prose = INDENTED_CODE.sub(check_block, FENCED_CODE.sub(check_block, section))
     for paragraph in re.split(r"\n[ \t]*\n", prose):
         for ticks, span in INLINE_CODE.findall(paragraph):
             if ticks == "`" and span == CHECKED_PUSH_RECIPE:
                 count += 1
             else:
-                unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\n", " ")))
+                unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
     return count, unexpected
 
 
@@ -616,6 +622,23 @@ class RecipeTests(unittest.TestCase):
                 count, unexpected = documented_push_recipes(f"{allowed}\n\n{example}")
                 self.assertEqual(count, 1)
                 self.assertEqual(len(unexpected), 1)
+
+    def test_push_examples_in_indented_blocks_or_continued_inline_spans(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        for example in ("    git push <remote> HEAD:<branch>",
+                        "\tgit push <remote> HEAD:<branch>",
+                        "    gi\\\n    t push <remote> HEAD:<branch>",
+                        "`gi\\\nt push <remote> HEAD:<branch>`",
+                        "`git \\\npush <remote> HEAD:<branch>`"):
+            with self.subTest(example=example):
+                count, unexpected = documented_push_recipes(f"{allowed}\n \n{example}")
+                self.assertEqual(count, 1)
+                self.assertEqual(unexpected, ["git push"])
+        count, unexpected = documented_push_recipes(f"    {allowed}")
+        self.assertEqual(count, 0)
+        self.assertEqual(len(unexpected), 1)
+        examples = "    git status\n\n    git push <remote> HEAD:<branch>"
+        self.assertEqual(documented_push_recipes(f"{allowed}\n\n{examples}"), (1, ["git push"]))
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
