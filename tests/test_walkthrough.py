@@ -784,6 +784,20 @@ class StoryInputTests(unittest.TestCase):
         self.assertEqual((plan["evidence"], [row["path"] for row in plan["steps"]][0]),
                          (evidence, "src/app/old.py"))
 
+    def test_a_missing_check_list_is_no_row_and_the_cap_breaks_ties_on_state(self):
+        # `None` where a list of checks should be, and two rows equal in tool, path and source that
+        # differ in state: the one that sorts first is the one kept at the cap.
+        self.assertEqual(walkthrough.evidence_of({"checks": None, "static_checks": None}),
+                         {"checks": [], "omitted": 0, "tests": []})
+        rows = [{"tool": "t", "path": "p", "source": "ci", "state": state} for state in ("could-not-check", "complete")]
+        # 499 rows that sort before the two, so the cap falls between them.
+        report = {"checks": [{"tool": f"a{i:04}", "path": "p", "source": "ci", "state": "complete"} for i in range(499)] + rows[:1],
+                  "static_checks": rows[1:]}
+        evidence = walkthrough.evidence_of(report)
+        kept = [row["state"] for row in evidence["checks"] if row["tool"] == "t"]
+        self.assertEqual((len(evidence["checks"]), evidence["omitted"], kept), (500, 1, ["complete"]))
+
+
     def test_at_most_500_check_rows_are_kept_and_the_rest_counted(self):
         rows = [{"tool": "tool", "path": f"src/file{n:04}.py", "state": "complete", "findings": []} for n in range(600)]
         evidence = walkthrough.evidence_of({"static_checks": rows})

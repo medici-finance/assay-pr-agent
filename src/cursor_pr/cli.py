@@ -3129,7 +3129,7 @@ def offer_walkthrough(args, report, files, change, checkouts=None):
     checkout, the patch's base commit and the base checkout: changed Python files are read whole at the
     head and at that base commit, never by a branch name.
 
-    The plan is made from a `walkthrough.StoryInput` bound to the change's base and head that carries the
+    The plan is made from a `walkthrough.StoryInput` bound to the change's head and recording its base that carries the
     review's coverage and the checks it ran at the head, both read from the report as it stands here. The
     passes have not run yet, so the coverage settles after them, where the report's does.
     """

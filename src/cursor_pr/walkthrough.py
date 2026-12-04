@@ -482,7 +482,7 @@ def evidence_of(report):
     walkthrough. At most KEPT_CHECKS rows are kept; the rest are counted in `omitted`.
     """
     rows = []
-    for check in [*report.get("checks", ()), *report.get("static_checks", ())]:
+    for check in [*(report.get("checks") or ()), *(report.get("static_checks") or ())]:
         if not isinstance(check, dict):
             continue
         # A count only of a list: anything else says nothing.
@@ -493,7 +493,7 @@ def evidence_of(report):
             if check.get(key):
                 row[key] = check[key]
         rows.append(row)
-    rows.sort(key=lambda row: (str(row["tool"] or ""), str(row["path"] or ""), str(row.get("source") or "")))
+    rows.sort(key=lambda row: (str(row["tool"] or ""), str(row["path"] or ""), str(row.get("source") or ""), str(row.get("state") or "")))
     return {"checks": rows[:KEPT_CHECKS], "omitted": len(rows[KEPT_CHECKS:]), "tests": []}
 
 
@@ -514,7 +514,8 @@ def plan(packet, read=None):
     The input's version must be the one this build reads, its head a commit, and, when `read` is one of
     `reader`'s, the head it reads at: anything else is refused with `ValueError`, as a plan that cannot place
     every line is, and the review goes on without a walkthrough. The input's coverage and evidence are
-    recorded on the walkthrough as they came, copied in whole.
+    recorded on the walkthrough as they were read: the check rows sorted by tool and path, and
+    at most `KEPT_CHECKS` of them kept.
 
     `read(side, paths)` returns `{path: text}` for changed Python files read whole at the head
     (`"head"`) or at the patch's base commit (`"base"`), to tell their strings from their code. A side it
