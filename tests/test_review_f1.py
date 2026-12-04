@@ -414,6 +414,35 @@ class F1Tests(unittest.TestCase):
             f1_navigator.serve(nav, [ask(limit=12), ask(start_line=13)], io.StringIO(), log)
             self.assertEqual(self.opened(nav, log), ({"x.py"}, {"x.py"}))
 
+    def test_credit_counts_a_completed_row_once_without_rescanning(self):
+        class TrackedRows(dict):
+            full_scan_entries = 0
+            lookups = 0
+
+            def get(self, key, default=None):
+                self.lookups += 1
+                return super().get(key, default)
+
+            def values(self):
+                for entry in super().values():
+                    self.full_scan_entries += 1
+                    yield entry
+
+        progress = f1_navigator.DiffProgress()
+        progress.rows = TrackedRows()
+        changed = f1_navigator.Lines([1, 2])
+        pages = (
+            (4, [(2, None, True)], False),  # The suffix arrives before the prefix.
+            (1, [(1, None, True), (1, None, True)], False),
+            (1, [(1, None, True), (9, None, True)], False),
+            (1, [(2, 3, True)], True),
+            (4, [(2, None, True)], True),
+        )
+        for column, rows, expected in pages:
+            self.assertEqual(f1_navigator.credit(progress, changed, rows, column), expected)
+        self.assertEqual(progress.rows.full_scan_entries, 0)
+        self.assertLessEqual(progress.rows.lookups, 6)  # At most one lookup per delivered changed-row slice.
+
     def test_long_changed_line_needs_every_horizontal_slice(self):
         (self.repo / "x.py").write_text("a" * 2000 + "\n")
         self.git("commit", "-qam", "long line")
