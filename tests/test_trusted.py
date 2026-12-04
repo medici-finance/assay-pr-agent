@@ -28,250 +28,16 @@ def trusted_script_digest(script, meta):
     return script.digest(meta.get("title"), meta.get("body"))
 
 
-# A push, `git push` or `git-push`: `git` as its own word, then its own options only up to `push` (each with a value, quoted or not,
-# space-separated, glued or after `=`). What follows `push` is read by `_read_push_arguments`, a character-by-character scanner,
-# because no expression can follow a shell's quoting and substitutions far enough that a missed `--force` is worth the risk.
-# A line continued with a backslash is one line, as the shell reads it, so both characters are removed before anything is read.
-# (`\x22` and `\x27` are the two quote characters.)
-NOT_WORD = r"(?<![\s&;|])#"  # a "#" that continues a word: the shell starts a comment only where a word does
-PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))")
-CONFIG = re.compile(r"(?<![\w-])-c")
+CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git push "
+                       "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
+PUSH_EXAMPLE = re.compile(r"\bgit(?:-push\b|(?:[ \t]+-[^`\n;&|]*)?[ \t]+push\b)")
 
 
-TEXT = "\x00"  # in a word being read: a quote opened or closed here
-SUB = "\x01"  # in a word being read: a substitution opened or closed here
-VAR = "\x02"  # in a word being read: a variable starts here, or its name ended
-SHORT = re.compile(r"-[A-Za-z]{1,3}")  # a short option, or a bundle of them
-SPECIAL = "@#?*-$!"  # a parameter's whole name, as `$?`: a digit is one too, and is a name's character
-NAME = re.compile(r"\$\{[^{}]*\}?|\$[\w@#?*!-]+")  # a variable, as written, with the operator inside its braces
-PRINTS = ("echo", "printf")  # commands that print their own words: what they hold is the push's argument
-PREFIX = ("command", "exec")  # a word that may stand before a command's name and changes nothing
-
-
-def _read_push_arguments(text, start):
-    r"""What follows `push` in `text` from `start`, read as the shell reads it.
-
-    Returns where the push's own command ends and, in order, every option in it (a word that starts with `-`,
-    quoted or not) and every refspec (a word that starts with `+` or `:`). The scanner follows the quote it is
-    inside, the depth of the `$(…)` substitutions around it, and a backslash before a character, which makes that
-    character the word's (`\&`, `\|`, `\#`). At depth zero outside quotes `&`, `|`, `;`, a newline and a `#` that
-    starts a word end the command; a backtick ends the code span, unless the quote it is inside closes later on
-    the line. A word is reported in pieces, cut where a quote, a substitution or a variable starts or stops,
-    and joined as well, in case a quote sits inside an option. A refspec that starts a piece is refused
-    wherever it stands, when nothing that stays precedes it in the word and it is not a word of a command
-    inside a substitution, as `test -n :label` has: what
-    precedes it, a variable or a substitution, may print nothing, and then it deletes; after `HEAD:` it is
-    a tag's own name, as `v$version+build`. An option is one as written, outside a substitution: the words
-    inside one are its own command's, as `tr -d`, so `-d` there is not the push's, unless the command
-    prints them, as `echo` or `printf` do. After a variable an option counts only when it is one as
-    written, a long option or a short one, as `$x-d`, and not a suffix such as
-    `$branch-backup`. A braced name is read to its `}`, so `"${a}:refs/heads/main"` deletes when `$a`
-    is empty, and `"${a[@]}:refs/heads/main"` when the array is; so is a parameter's one-character name, as
-    `$?`, and only when nothing that stays precedes it in the word, as `HEAD:refs/heads/release-$branch-f`
-    keeps its `-f`. A variable is not one inside single quotes.
-    Anything it cannot place it reads on, to the end of the code span: in a document the maintainers write, a
-    false refusal costs one edit and a missed `--force` costs a history rewrite.
-    Returns where the command ends, what it found, and where a search for the next push should resume: after the
-    command, after the first backtick the scan read past, which may have ended the span a later push on the
-    line is written in, or just inside the first substitution, where a push of its own may stand."""
-    depth = 0  # the `$(…` the command is inside
-    quote = ""  # the quote the command is inside, if any
-    quotes = []  # the quote each `$(…` was opened in
-    word = []  # the word being read, without its quotes and escapes
-    at_word_start = True
-    found = []
-    past = None  # the first backtick the scan read past, which may end the code span
-    variable = False  # the character read before was a variable's: `$` or a character of its name
-    braced = False  # the variable's name is in braces, as `${branch}`
-    brace = -2  # where a braced name closed
-    prints = False  # the command inside the outermost substitution prints its words, as `echo` does
-    first = False  # the word being read starts the command inside the outermost substitution
-    inner = None  # the first substitution written outside quotes, where a push of its own may stand
-    after_operator = False  # the character read before was an operator inside a braced name
-    i = start
-
-    def read_command():
-        """The word just read names the command inside the substitution: does it print what follows it?
-        A word that is empty, as the space after `||`, is not the command's name yet."""
-        nonlocal prints, first
-        name = "".join(word).replace(TEXT, "").replace(SUB, "")
-        if first and name and name not in PREFIX:  # an empty word is no name; `command printf` is `printf`
-            prints, first = name in PRINTS, False
-
-    def end_word():
-        if depth == 1:
-            read_command()
-        nonlocal at_word_start
-        pieces = []  # a word's pieces, each with what stands before it in the word: "", a variable or a substitution
-        for quoted in "".join(word).split(TEXT):
-            groups = quoted.split(SUB)  # a piece that a substitution's closing follows is inside it
-            for n, group in enumerate(groups):
-                for m, piece in enumerate(group.split(VAR)):
-                    if piece:
-                        inside = depth and not prints or n < len(groups) - 1  # inside a substitution, or one closes after it
-                        pieces.append((piece, "s" if inside else "v" if m else ""))
-        shown = [piece for piece, _ in pieces]
-        literal = ""  # what stands before a piece in the word and stays, whatever the variables print
-        if shown == [":"]:  # a bare `:` pushes the matching branches: it neither forces nor deletes
-            word.clear()
-            at_word_start = True
-            return
-        parts = [*pieces, ("".join(shown), "joined")] if len(shown) > 1 else pieces  # joined, for an option with a quote in it
-        for piece, before in parts:
-            piece = piece.rstrip("}")  # a braced name's closing brace is not a character of what follows it
-            if not piece:
-                continue
-            # an option as written is one; after a variable only a long or a short one when nothing that stays
-            # precedes it, not a suffix such as `-backup` nor a ref's own `-f`; after a substitution never one,
-            # since a helper's flag is not the push's
-            option = before != "s" and (before != "v" or not literal and (piece.startswith("--") or SHORT.fullmatch(piece)))
-            # a refspec is one anywhere but inside a substitution's own command, where `:` may be `test`'s operand
-            refspec = piece[0] in "+:" and before != "s" and (not literal or before == "joined")
-            if refspec or piece[0] == "-" and (option or before == "joined"):
-                found.append(piece)  # an option, or a refspec that forces or deletes
-            if before != "s" and before != "joined":  # what a substitution prints is not known; a variable is cut out
-                literal += NAME.sub("", piece)
-        word.clear()
-        at_word_start = True
-
-    while i < len(text):
-        char = text[i]
-        # a variable's name is letters, digits and `_`, in braces if it opened with one, or one special character
-        if char == "{" and variable and text[i - 1] == "$":
-            braced = True  # `${` opened a braced name, which lasts to its `}`
-        was_variable, variable = variable, char == "$" or (variable and (
-            char.isalnum() or char == "_" or braced and char in "{}"
-            or text[i - 1] == "$" and char in SPECIAL))
-        if braced and char == "}":
-            braced, brace = False, i  # a braced name closed here
-        if quote == "'":
-            was_variable = variable = False
-        # a variable's name ended, or its braces just closed: what follows starts a piece. Inside the braces an
-        # operator is read with the name, since it prints nothing: what it holds is the default, which may be
-        # the push's own argument, as `--force` in `${x:---force}`
-        operator = braced and quote != "'" and (char in ":#%/@[]=" or char in "-+?" and text[i - 1] == ":")
-        cuts = brace == i - 1 or after_operator and not (operator or char == "}") or was_variable and not variable and not operator
-        after_operator = operator  # what follows the operator starts a piece, as a refspec or an option may
-        if char == "`":
-            # A backtick ends the code span, unless the word's quote closes later on the line: a backtick can be
-            # a path's own character. A quote left open past it was never the shell's word.
-            closes = text.find(quote, i + 1) if quote else -1
-            if not quote or closes == -1 or "\n" in text[i:closes]:
-                break
-            past = i if past is None else past
-        if char == "\\" and i + 1 < len(text) and quote != "'" and (
-                quote != '"' or text[i + 1] in '$`"\\\n'):  # a backslash escapes only where the shell says
-            word.append(text[i + 1])
-            at_word_start = False
-            i += 2
-            continue
-        if char == "$" and text[i:i + 2] == "$(" and quote != "'":
-            quotes.append(quote)
-            quote = ""
-            if not depth:  # the outermost substitution: its command's words are read next
-                first = True
-                inner = i if inner is None else inner
-            depth += 1
-            variable = False  # a substitution is not a variable; what it prints is read as shown
-            word.append(SUB)  # what a substitution prints is not what the document shows beside it
-            at_word_start = False
-            i += 2
-            continue
-        if char == "$" and text[i:i + 2] in ("$'", '$"') and not quote:
-            quote = text[i + 1]  # `$'…'` and `$"…"` quote as `'…'` and `"…"` do
-            variable = False
-            word.append(TEXT)
-            at_word_start = False
-            i += 2
-            continue
-        if quote:
-            if char == quote:
-                quote = ""
-                word.append(TEXT)
-            elif quote == '"':  # a variable inside double quotes may print nothing
-                if cuts:
-                    word.append(VAR)
-                if char == "$":
-                    word.append(VAR)
-                word.append(char)
-            else:
-                word.append(char)  # inside single quotes every character is the word's
-            at_word_start = False
-            i += 1
-            continue
-        if char in "'\"":
-            quote = char
-            if cuts:
-                word.append(VAR)
-            word.append(TEXT)  # a quote inside a word does not hide what it holds
-            at_word_start = False
-            i += 1
-            continue
-        if depth:
-            if char == ")":
-                if depth == 1:  # the outermost substitution closes: what it printed is cut from what follows
-                    read_command()  # `$(echo)` and `$(printf --force)` end before a word does
-                    if prints:
-                        end_word()  # it printed its words: they are read as the push's own argument
-                    else:
-                        word.append(SUB)
-                    prints = False
-                else:
-                    word.append(SUB)
-                depth -= 1
-                quote = quotes.pop()
-                at_word_start = False
-            elif char in ";|&\n":
-                end_word()  # another command starts inside the substitution after this one's last word
-                prints, first = False, depth == 1
-            elif char.isspace():
-                end_word()
-            else:
-                if cuts:
-                    word.append(VAR)
-                word.append(char)
-                at_word_start = False
-            i += 1
-            continue
-        if char in "&|;\n" or (char == "#" and at_word_start):
-            break
-        if char.isspace():
-            end_word()
-            i += 1
-            continue
-        if cuts:
-            word.append(VAR)  # what follows a variable's name starts a piece, as a refspec may
-        if char == "$":
-            word.append(VAR)  # a variable may print nothing
-        word.append(char)
-        at_word_start = False
-        i += 1
-    end_word()
-    if quote or depth:  # left open: the words above cannot be trusted, so the span is read again, coarsely
-        found = re.findall(r"(?:(?<=\s)|(?<=[\"']))[-+:]\S*", text[start:i])
-    resume = min(x for x in (i, None if past is None else past + 1, None if inner is None else inner + 2) if x is not None)
-    return i, found, resume
-
-
-def history_dropping_pushes(text):
-    """Every push command in a piece of the document that can drop history, with what drops it.
-    Git takes a long option by any unambiguous prefix and bundles short flags, so the question is not
-    which spelling is dangerous but whether a push carries any option at all: the one allowed form,
-    `--force-with-lease=<branch>:<checked head>`, is cut out before this reads. A push is found through
-    git's own options too (`git -C <repo> push`). A `-c` before the push is refused as well: a configuration
-    given there (`remote.<name>.mirror`) can drop history as much as an option after it can."""
-    found = []
-    text = text.replace("\\\n", "")  # a continued line is one line, as the shell reads it
-    position = 0
-    while match := PUSH.search(text, position):
-        end, whats, position = _read_push_arguments(text, match.end())
-        command = text[match.start():end]
-        if CONFIG.search(match[0]):  # git's own options, not what follows push
-            found.append((command, "-c"))
-        found.extend((command, what) for what in whats)
-        # A push quoted inside this one's argument is not a push of its own; a push in a later code span, or
-        # inside a substitution of this one, is: the search resumes where either can start.
-    return found
+def documented_push_recipes(section):
+    """Count the exact inline recipe and flag other literal Git push examples for review."""
+    recipe = rf"(?<!`)`{re.escape(CHECKED_PUSH_RECIPE)}`(?!`)"
+    remaining, count = re.subn(recipe, "", section)
+    return count, PUSH_EXAMPLE.findall(remaining.replace("\\\n", ""))
 
 
 def load_script():
@@ -702,15 +468,11 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("Exit 1 right after your own push, while the check still sees the head you pushed on top of, "
                       "is retried as step 4 says", section)
         self.assertIn("ends your writes on it until a trusted person admits the new head", section)
-        # The one forced form allowed (an owner ruling): the lease names the checked head, after the ancestry
-        # test, so the update is a fast-forward applied only if the branch has not moved. Every other forced
-        # push in the section is refused.
-        allowed = ("git merge-base --is-ancestor <checked head> HEAD && git push "
-                   "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
-        self.assertIn(f"`{allowed}`", section)
+        # The checked head must be an ancestor and the lease must still match it at the forge.
+        count, unexpected = documented_push_recipes(section)
+        self.assertEqual(count, 1, "Expected one exact checked push recipe")
+        self.assertEqual(unexpected, [], "Review any additional Git push example")
         self.assertIn("a fast-forward-only, atomic update, never a history rewrite", section)
-        # A forced refspec, quoted or not, a deletion and a mirror push can all drop history.
-        self.assertEqual(history_dropping_pushes(section.replace(allowed, "")), [])
         # Owner-sanctioned work: an issue the coordinator opened, and nothing else (owner instruction, 2026-12-01).
         self.assertIn("unless it is an issue a person admitted, checked as the next sentence says, or one the "
                       "coordinator opened with the digest in its brief (owner-sanctioned work, below)", section)
@@ -801,212 +563,26 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("must not merge a pull request unless the check printed `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --match-head-commit <head>`", section)
 
-    def test_the_push_guard_refuses_every_form_git_accepts_for_a_forced_deleted_or_pruned_push(self):
-        # Review of #268, Revision 3: the guard missed --prune, abbreviated long options and bundled short
-        # flags, all of which git accepts, and a push reached through git's own options.
-        for push in ("git push --prune <remote> HEAD:<branch>", "git push --prune-tags <remote>",
-                     "git push --forc <remote> HEAD:<branch>", "git push --force-with-l=<branch>:<head> <remote>",
-                     "git push --dele <remote> <branch>", "git push --mirr <remote>", "git push -fd <remote> <branch>",
-                     "git -C <repo> push --force <remote> <branch>", "git -C<repo> push --force <remote> <branch>",
-                     'git push <remote> --force <branch>',
-                     'git push <remote> ":<branch>"', "git push <remote> ':<branch>'",
-                     "git push <remote> +HEAD:<branch>", "git push <remote> :<branch>"):
-            with self.subTest(push=push):
-                found = history_dropping_pushes(f"then run `{push}` and stop")
-                self.assertEqual(len(found), 1, found)
-                self.assertTrue(found[0][0].startswith(push.strip("\"'")), found)
-        # A configuration before the push is refused on its own, and with what follows the push.
-        self.assertEqual(history_dropping_pushes("then `git -c remote.<name>.mirror=true push <remote>` and stop"),
-                         [("git -c remote.<name>.mirror=true push <remote>", "-c")])
-        # Git's own options before the push, any spelling of them, are read through to what follows it.
-        for push in ('git -c core.pager=cat push -f <remote> <branch>', 'git -c x="a b" push -f <remote> <branch>',
-                     'git -c remote.<name>.mirror=true push <remote>'):
-            with self.subTest(push=push):
-                found = history_dropping_pushes(f"then run `{push}` and stop")
-                self.assertEqual([what for _, what in found], ["-c", "-f"][:len(found)], found)
-                self.assertEqual(len(found), 2 if "-f " in push else 1, found)
-        # What follows the push's own command is not the push's: a later line of a fenced block, another
-        # command after an operator, a comment, or a fetch with a forced refspec of its own.
-        block = ('```sh\ngit push "$remote" HEAD:"$branch"\npython3 "$TRUSTED" item <item> --expect-head "$head"\n'
-                 'gh pr view <N> --json headRefOid  # never --force\n```\n')
-        self.assertEqual(history_dropping_pushes(block), [])
-        self.assertEqual(history_dropping_pushes(
-            'then `git push <remote> HEAD:<branch> && git fetch <url> "+refs/heads/main:$ref"` and stop'), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> # --force` and stop"), [])
-        # A quoted option, and a quoted word holding an operator, are still the push's.
-        self.assertEqual([what for _, what in history_dropping_pushes('then `git push <remote> "--force" <branch>`')],
-                         ["--force"])
-        self.assertIn("--force", [what for _, what in
-                                  history_dropping_pushes('then `git push <remote> -o "a&b" --force <branch>`')])
-        # A quoted option value before the push is read through, and a quoted argument of another
-        # subcommand is not a push.
-        self.assertEqual(history_dropping_pushes('then `git -c x="a && b" push --force <remote>`'),
-                         [('git -c x="a && b" push --force <remote>', "-c"),
-                          ('git -c x="a && b" push --force <remote>', "--force")])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C 'd#1' push --force <remote>`")],
-                         ["--force"])
-        # A "#" inside a word is the word's, as the shell reads it: a ref name may hold one, and what
-        # follows it is the push's. A comment starts only where a word does.
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git push <remote> refs/heads/release#1 --force`")],
-                         ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C d#1 push --prune <remote>`")],
-                         ["--prune"])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> refs/heads/release#1` and stop"), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> #--force` and stop"), [])
-        self.assertEqual(history_dropping_pushes('then `git commit -m "then push --force"` and stop'), [])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git-push --force <remote>` and stop")],
-                         ["--force"])
-        # A push is not blamed for the command before it, nor is `git` read inside another word.
-        self.assertEqual(history_dropping_pushes(
-            "then `git -c x=y fetch <url> && git push <remote> HEAD:<branch>`"), [])
-        self.assertEqual(history_dropping_pushes("see github.com/x/y, then push --force there"), [])
-        self.assertEqual(history_dropping_pushes("then `git -cremote.<name>.mirror=true push <remote>`"),
-                         [("git -cremote.<name>.mirror=true push <remote>", "-c")])
-        # A line continued with a backslash is still the push, before it and after it.
-        self.assertEqual(history_dropping_pushes("then `git \\\n push --force <remote>` and stop")[0][1], "--force")
-        self.assertEqual(history_dropping_pushes("then `git push \\\n --force <remote>` and stop")[0][1],
-                         "--force")
-        # A word that resumes after the continuation is still one word, so its "#" is not a comment.
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes("then `git push <remote> refs/heads/release\
-#1 --force` and stop")],
-                         ["--force"])
-        # What follows a pipe is another command's, as after any other operator.
-        # An escaped character is the word's, not an operator: a ref name holding `\\&` is still one word.
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push <remote> refs/heads/release\\&1 --force` and stop")], ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C d\\&1 push --prune <remote>`")],
-                         ["--prune"])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\& echo done` and stop"), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\; echo done` and stop"), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> | tee -a push.log` and stop"), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> 2>&1 | grep -c x` and stop"), [])
-        # A command substitution is read as the shell reads it, quoted or not: an operator inside it does not end
-        # the push's command, so an option after it is still the push's.
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push $(remote || echo origin) --force <branch>` and stop")], ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            'then `git push "$(remote || echo origin)" --force` and stop')], ["--force"])
-        # A substitution's own command is not the push's: its flags are a helper's, as `tr -d`. What a
-        # substitution prints is read only when its command prints its words, as `echo` and `printf` do.
-        for body in ('"$(echo --force)"', '$(printf %s --force)', '$(remote || echo --force)', '$(x; echo --force)'):
-            self.assertEqual([what for _, what in history_dropping_pushes(f"then `git push <remote> {body} <b>` and stop")],
-                             ["--force"], body)
-        self.assertEqual(history_dropping_pushes("then `git push <remote> $(cat $(echo --force)) <branch>` and stop"), [])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push $(printf '%s' origin | tr -d '\n') --dry-run` and stop")], ["--dry-run"])
-        # A push inside a substitution is a push of its own, quoted or not; one inside a quoted string is not.
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            'then `git push origin "$(git push --force backup main; printf main)"` and stop')], ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push origin $(command printf '%s' --force) main` and stop")], ["--force"])
-        # A bare `:` pushes the matching branches; a ref's own `-f` after a literal is not an option.
-        self.assertEqual(history_dropping_pushes("then `git push origin :` and stop"), [])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git push origin +:` and stop")], ["+:"])
-        # A `:` that is a word of a command inside a substitution is not a refspec; what a printing one prints is.
-        self.assertEqual(history_dropping_pushes("then `git push origin $(true; test -n :label && echo main)` and stop"), [])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push origin $(echo :refs/heads/main)` and stop")], [":refs/heads/main"])
-        self.assertEqual(history_dropping_pushes("then `git push origin HEAD:refs/heads/release-$branch-f` and stop"), [])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git push origin $branch-f` and stop")], ["-f"])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push origin $(printf %s main; git push --force backup main)` and stop")], ["--force"])
-        self.assertEqual([what.rstrip(')"') for _, what in history_dropping_pushes(
-            'then `git push origin "$(x; git push --force)"` and stop')], ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push <remote> $(git rev-parse HEAD):refs/heads/main` and stop")], [":refs/heads/main"])
-        # `$'...'` and `$"..."` quote as `'...'` and `"..."` do, so what they hold is the word.
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes("then `git push <remote> $'--force' <branch>` and stop")], ["--force"])
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes('then `git push <remote> $"--force" <branch>` and stop')], ["--force"])
-        # A quote or a substitution left open is read to the end of the code span, and read again coarsely
-        # there: what it may hide is still refused.
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes('then `git push <remote> "unterminated --force` and stop')], ["--force"])
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes('then `git push <remote> "$(unterminated --force` and stop')], ["--force"])
-        # A push quoted inside another command's argument is that command's string, not a push of its own.
-        self.assertEqual(history_dropping_pushes('then `git push <remote> -o "git push --force"` and stop'),
-                         [('git push <remote> -o "git push --force"', "-o")])
-        # A substitution's own text does not hide the word it sits in: what the shell passes is read beside what
-        # the document shows.
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes('then `git push "$(true)"--force <branch>` and stop')], ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push <remote> $(echo x)--force <branch>` and stop")], ["--force"])
-        # A backtick inside a quoted word is the word's, so the command is read on past it.
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push './repo`backup' --force <branch>` and stop")], ["--force"])
-        # Reading on past a backtick must not hide the next code span's own push on the same line.
-        self.assertIn("--force", [what for _, what in history_dropping_pushes(
-            'then `git push "x` and `git push --force` here" and stop')])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            'then `git push <remote> :branch` must never be `git push --mirror`')], [":branch", "--mirror"])
-        # A quote inside a word does not hide what it holds, as a parameter expansion's default.
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            'then `git push <remote> ${x:-"--force"} <branch>` and stop')], ["--force"])
-        # A refspec whose source is a substitution or a variable is still refused: if it prints nothing, the
-        # refspec deletes.
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            'then `git push <remote> "$(git rev-parse HEAD):refs/heads/main"` and stop')], [":refs/heads/main"])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            'then `git push <remote> "$r":refs/heads/x` and stop')], [":refs/heads/x"])
-        self.assertIn("+", [what for _, what in history_dropping_pushes(
-            'then `git push <remote> "+"refs/heads/x` and stop')])
-        # The same for a variable, and for a quote a `$` opens: what they may leave empty cannot be known.
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git push $a$'--force'` and stop")],
-                         ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            'then `git push <remote> $remote:refs/heads/x` and stop')], [":refs/heads/x"])
-        # What follows a variable is a piece only for a refspec: a suffix is not an option of its own.
-        self.assertEqual(history_dropping_pushes(
-            'then `git push <remote> "HEAD:refs/heads/$branch-backup"` and stop'), [])
-        # An unquoted default is the push's own argument when the variable is empty.
-        for body in ("${X:---force}", "${X:-'--force'}", '"${X:---force}"'):
-            self.assertEqual([what for _, what in history_dropping_pushes(f"then `git push origin {body}` and stop")],
-                             ["--force"], body)
-        self.assertEqual(history_dropping_pushes('then `git push origin "${BRANCH:-main}"` and stop'), [])
-        self.assertEqual(history_dropping_pushes("then `git push origin ${a:0:2}` and stop"), [])
-        # What follows a variable is a refspec only when nothing that stays precedes it: a tag's own `+` is not.
-        self.assertEqual(history_dropping_pushes("then `git push origin HEAD:refs/tags/v$version+build` and stop"), [])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git push origin $version+build` and stop")],
-                         ["+build"])
-        # … but a short or long option glued after a variable is still one, if the variable prints nothing.
-        for body in ("$x-d", "$x-fd", "$x--force", '"$x-d"', "$@-f", '"${x}--force"'):
-            self.assertTrue(history_dropping_pushes(f"then `git push <remote> {body} <branch>` and stop"), body)
-        self.assertEqual(history_dropping_pushes('then `git push <remote> "${x}-backup"` and stop'), [])
-        # A braced name ends at its brace, so a refspec after it is a piece of its own.
-        for body in ('"${a}:refs/heads/main"', '"${a[@]}:refs/heads/main"'):
-            self.assertEqual([what for _, what in history_dropping_pushes(
-                f"then `git push <remote> {body}` and stop")], [":refs/heads/main"], body)
-        # Inside single quotes a backslash is the word's own character and escapes nothing.
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push '/srv/repo\\' --force > '/tmp/log\\'` and stop")], ["--force"])
-        # A `$` inside single quotes is a character, and inside double quotes a backslash is one unless it
-        # escapes `$`, a backtick, a quote, a backslash or a newline.
-        self.assertEqual(history_dropping_pushes(
-            "then `git push <remote> 'release$year:refs/heads/main'` and stop"), [])
-        self.assertEqual(history_dropping_pushes('then `git push "\\-backup" HEAD` and stop'), [])
-        self.assertEqual(history_dropping_pushes('then `git push <remote> "\\$x-d"` and stop'), [])
-        # Far into a document, only what comes before the push is read as git's own options: an option
-        # after the push is its own and is not reported a second time as a configuration.
-        self.assertEqual([what for _, what in history_dropping_pushes(("some text\n" * 400) +
-                          "then `git push <remote> -o -c.something=x HEAD:<branch>` and stop")],
-                         ["-o", "-c.something=x"])
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes(("some text\n" * 400) + "then `git -c x=y push -f <remote>`")],
-                         ["-c", "-f"])
-        # A plain push, and the one allowed form once its lease is cut out, carry nothing.
-        self.assertEqual(history_dropping_pushes("then run `git push <remote> HEAD:<branch>` and stop"), [])
-        allowed = ("git merge-base --is-ancestor <checked head> HEAD && git push "
-                   "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
-        # The lease itself is refused by the helper, as the one option the push carries.
-        found = history_dropping_pushes(f"with exactly `{allowed}`")
-        self.assertEqual(len(found), 1, found)
-        self.assertTrue(found[0][0].startswith("git push --force-with-lease=<branch>:<checked head>"), found)
-        self.assertTrue(found[0][1].startswith("--force-with-lease=<branch>:<checked"), found)
-        self.assertEqual(history_dropping_pushes(f"with exactly `{allowed.replace('--force-with-lease=<branch>:<checked head> ', '')}`"), [])
+    def test_the_documented_push_recipe_must_be_complete_and_unique(self):
+        allowed = f"then run `{CHECKED_PUSH_RECIPE}`."
+        self.assertEqual(documented_push_recipes(allowed), (1, []))
+        self.assertEqual(documented_push_recipes("No push recipe."), (0, []))
+        self.assertEqual(documented_push_recipes(f"{allowed} {allowed}"), (2, []))
+        changed = allowed.replace("HEAD:<branch>", "HEAD:<other branch>")
+        self.assertEqual(documented_push_recipes(changed), (0, ["git push"]))
+        extended = f"`{CHECKED_PUSH_RECIPE} && echo done`"
+        self.assertEqual(documented_push_recipes(extended), (0, ["git push"]))
+
+    def test_any_other_literal_push_example_needs_review(self):
+        allowed = f"then run `{CHECKED_PUSH_RECIPE}`."
+        for example in ("git push <remote> HEAD:<branch>",
+                        "git -C <repo> push <remote> HEAD:<branch>",
+                        "git-push <remote> HEAD:<branch>"):
+            with self.subTest(example=example):
+                section = f"{allowed}\n\n```sh\n{example}\n```"
+                count, unexpected = documented_push_recipes(section)
+                self.assertEqual(count, 1)
+                self.assertEqual(len(unexpected), 1)
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
