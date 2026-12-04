@@ -85,6 +85,7 @@ def _read_push_arguments(text, start):
     prints = False  # the command inside the outermost substitution prints its words, as `echo` does
     first = False  # the word being read starts the command inside the outermost substitution
     inner = None  # the first substitution written outside quotes, where a push of its own may stand
+    after_operator = False  # the character read before was an operator inside a braced name
     i = start
 
     def read_command():
@@ -114,7 +115,7 @@ def _read_push_arguments(text, start):
             # `-backup`; after a substitution never one, since a helper's flag is not the push's
             option = before != "s" and (before != "v" or piece.startswith("--") or SHORT.fullmatch(piece))
             if piece[0] in "+:" and (not literal or before == "joined") or piece[0] == "-" and (option or before == "joined"):
-                found.append(piece)  # an option, or a refspec that forces or deletes
+                found.append(piece.rstrip("}"))  # an option, or a refspec that forces or deletes
             if before != "s" and before != "joined":  # what a substitution prints is not known; a variable is cut out
                 literal += NAME.sub("", piece)
         word.clear()
@@ -132,9 +133,12 @@ def _read_push_arguments(text, start):
             braced, brace = False, i  # a braced name closed here
         if quote == "'":
             was_variable = variable = False
-        # a variable's name ended, or its braces just closed: what follows starts a piece. An operator inside
-        # the braces does not cut; what it holds is the default, read in pieces of its own
-        cuts = brace == i - 1 or was_variable and not variable and not (braced and char in ":#%/@[]")
+        # a variable's name ended, or its braces just closed: what follows starts a piece. Inside the braces an
+        # operator is read with the name, since it prints nothing: what it holds is the default, which may be
+        # the push's own argument, as `--force` in `${x:---force}`
+        operator = braced and quote != "'" and (char in ":#%/@[]=" or char in "-+?" and text[i - 1] == ":")
+        cuts = brace == i - 1 or after_operator and not (operator or char == "}") or was_variable and not variable and not operator
+        after_operator = operator  # what follows the operator starts a piece, as a refspec or an option may
         if char == "`":
             # A backtick ends the code span, unless the word's quote closes later on the line: a backtick can be
             # a path's own character. A quote left open past it was never the shell's word.
@@ -931,6 +935,12 @@ class RecipeTests(unittest.TestCase):
         # What follows a variable is a piece only for a refspec: a suffix is not an option of its own.
         self.assertEqual(history_dropping_pushes(
             'then `git push <remote> "HEAD:refs/heads/$branch-backup"` and stop'), [])
+        # An unquoted default is the push's own argument when the variable is empty.
+        for body in ("${X:---force}", "${X:-'--force'}", '"${X:---force}"'):
+            self.assertEqual([what for _, what in history_dropping_pushes(f"then `git push origin {body}` and stop")],
+                             ["--force"], body)
+        self.assertEqual(history_dropping_pushes('then `git push origin "${BRANCH:-main}"` and stop'), [])
+        self.assertEqual(history_dropping_pushes("then `git push origin ${a:0:2}` and stop"), [])
         # What follows a variable is a refspec only when nothing that stays precedes it: a tag's own `+` is not.
         self.assertEqual(history_dropping_pushes("then `git push origin HEAD:refs/tags/v$version+build` and stop"), [])
         self.assertEqual([what for _, what in history_dropping_pushes("then `git push origin $version+build` and stop")],
