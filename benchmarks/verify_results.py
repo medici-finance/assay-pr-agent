@@ -46,14 +46,14 @@ def verify_recorded(records, field, expected):
 
     The published total sums the recorded cells, so it must match exactly, and the blank cells must be
     the published count of receipts without the field. A blank is never read as zero."""
+    recorded = sum(bool(row[field]) for row in records)  # A recorded zero is a recorded value.
     known = sum(int(row[field]) for row in records if row[field])
-    blank = sum(not row[field] for row in records)
     if expected["total"] is None:
-        if known:
-            raise ValueError(f"{field}: calculated {known}, expected no recorded value")
+        if recorded:
+            raise ValueError(f"{field}: recorded on {recorded} receipts, expected on none")
     else:
         verify(known, expected["total"], field)
-    verify(blank, expected["without"], f"{field} without the field")
+    verify(len(records) - recorded, expected["without"], f"{field} without the field")
 
 
 def verify_dropped(records, accounting):

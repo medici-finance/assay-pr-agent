@@ -414,6 +414,11 @@ time.sleep(60)
                              ["2", "1", "1", "1", "c.png", "1", "filtered", "5", "3", "2", "0", "1"])
             # The same PR on the other tier recorded the list but no row of the second reason: zero, not blank.
             self.assertEqual(ledger["max", "owner_repo0_1-00000000"]["dropped_quoted_code_does_not_match_the_cited_lines"], "0")
+            # A recorded zero is a recorded value: the verifier refuses a summary that says no receipt has the field.
+            column = "dropped_quoted_code_does_not_match_the_cited_lines"
+            max_rows = [row for row in csv.DictReader((run / "assignments.csv").open(newline="")) if row["tier"] == "max"]
+            with self.assertRaises(ValueError):
+                verify_results.verify_recorded(max_rows, column, {"total": None, "without": 219})
             summary = json.loads((run / "results.json").read_bytes())
             nothing = {"total": None, "without": 219}
             regular, max_ = (summary["tiers"][tier]["accounting"] for tier in ("regular", "max"))
@@ -461,7 +466,8 @@ time.sleep(60)
             summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.9
             with self.assertRaises(ValueError):
                 check(summary, reasons_)
-            summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.5
+            # Back to the value the ledger gives, so the next failure can only be the ledger's own edit.
+            summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.0
             path = run / "assignments.csv"
             before = path.read_text()
             tampered = before.replace("max,owner_repo1_2-00000000,degraded,max,1.0,1,2,0,10,0,1,",
