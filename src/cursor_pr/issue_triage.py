@@ -16,14 +16,15 @@ from . import requester_access, source, triage
 
 log = logging.getLogger(__name__)
 API = "https://api.github.com"
-# Powers of two let an oversized page be retried at the same offset with a smaller page.
+# Powers of two let a slow or oversized page be retried at the same offset with a smaller page.
 PAGE_SIZE = 64
 COMMENT_ORDER = "created"
-PAGE_READS_PER_TURN = 3
+# Each attempt uses one listing read and up to one boundary read.
+PAGES_PER_TURN = 3
 DISCOVERY_SECONDS = 15
 REPORT_SECONDS = 20
 CHECKPOINT_OVERLAP = timedelta(seconds=15)
-OVERSIZE_BACKOFF = timedelta(minutes=1)
+PAGE_RETRY_BACKOFF = timedelta(minutes=1)
 PRUNE_LIMIT = 256
 # A GitHub list page includes comment bodies. Keep the response bounded separately from the page count.
 LIST_BYTES = 8 * 1024 * 1024
@@ -57,11 +58,14 @@ class Scan:
     retry_after: datetime | None = None
     anchor: int | None = None
 
+    @property
+    def offset(self):
+        return (self.page - 1) * self.size
+
     def smaller_page(self):
         size = self.size // 2
         # The absolute offset stays the same, so the preceding row is still the anchor.
-        offset = (self.page - 1) * self.size
-        return replace(self, page=offset // size + 1, size=size)
+        return replace(self, page=self.offset // size + 1, size=size)
 
 
 def forge_time(stamp):
@@ -122,31 +126,30 @@ def github(project, operation, *args, seconds):
     return asyncio.run(call())
 
 
-async def comment_page(client, project, scan, page):
+async def comment_page(client, project, scan, *, page, size):
     # GitHub's since filter uses updated_at even in creation order: editing a matching row
     # keeps it in the query without moving its position ahead of or behind the persisted offset.
     rows = await requester_access.get(client, f"{repo_path(project)}/issues/comments", limit=LIST_BYTES,
-                                      response_type=list, params={"per_page": scan.size, "page": page,
+                                      response_type=list, params={"per_page": size, "page": page,
                                       "sort": COMMENT_ORDER, "direction": "asc", "since": forge_time(scan.since)})
-    if len(rows) > scan.size:
+    if len(rows) > size:
         raise ValueError("Invalid GitHub comment page")
     return rows
 
 
 async def discover(client, project, scan, activated):
     """Read and validate a page before recording its requests or moving the checkpoint."""
-    rows = await comment_page(client, project, scan, scan.page)
+    rows = await comment_page(client, project, scan, page=scan.page, size=scan.size)
     full = len(rows) == scan.size
     anchor = requester_access.object_id(rows[-1]) if full else None
     after = max(activated, scan.since)
     candidates = [candidate for note in rows if (candidate := request(project, note, after)) is not None]
     if scan.page > 1:
-        # Check after reading the candidate page. If a deletion moved rows across the saved
-        # offset, keep the time boundary and revisit the scan from page one.
+        # Check the single row just before the offset, after reading the candidate page.
+        # If it moved, keep the time boundary and revisit the scan from page one.
         del rows  # Only the bounded request tuples need to coexist with the second page.
-        previous = await comment_page(client, project, scan, scan.page - 1)
-        if (scan.anchor is None or len(previous) != scan.size
-                or requester_access.object_id(previous[-1]) != scan.anchor):
+        previous = await comment_page(client, project, scan, page=scan.offset, size=1)
+        if scan.anchor is None or not previous or requester_access.object_id(previous[0]) != scan.anchor:
             return [], Scan(scan.since, None, size=scan.size)
     if full:
         # Continue the same query even if every record has one timestamp. Finish before moving
@@ -173,29 +176,30 @@ def scan_comments(db, project, scan, activated):
     if scan.started is None:
         scan = replace(scan, started=now())
     deadline = time.monotonic() + DISCOVERY_SECONDS
-    reads = PAGE_READS_PER_TURN
-    while reads:
-        remaining = deadline - time.monotonic()
-        cost = 2 if scan.page > 1 else 1
-        if remaining < 1 or reads < cost:
+    for _ in range(PAGES_PER_TURN):
+        started = time.monotonic()
+        remaining = deadline - started
+        if remaining < 1:
             break
-        reads -= cost
         try:
             candidates, scan = github(project, discover, scan, activated, seconds=remaining)
-        except requester_access.ResponseTooLarge:
+        except (requester_access.ResponseTooLarge, httpx.TimeoutException, TimeoutError) as err:
             if scan.size > 1:
                 scan = scan.smaller_page()
                 save_scan(db, project.key, scan)
                 continue
             # No further reduction is possible, and the row may hold a valid request. Keep the
             # position with a cooldown instead of skipping unknown data or polling it every cycle.
-            scan = replace(scan, retry_after=now() + OVERSIZE_BACKOFF)
+            scan = replace(scan, retry_after=now() + PAGE_RETRY_BACKOFF)
             save_scan(db, project.key, scan)
-            log.warning("Issue triage singleton comment page exceeded its byte limit for %s", project.key)
+            log.warning("Issue triage singleton comment page could not be read for %s (%s)",
+                        project.key, type(err).__name__)
             break
         except ERRORS as err:
             log.warning("Issue triage discovery failed for %s (%s)", project.key, type(err).__name__)
             break
+        if scan.page > 1 and scan.size > 1 and time.monotonic() - started >= requester_access.REQUEST_SECONDS:
+            scan = scan.smaller_page()
         save_scan(db, project.key, scan, candidates)
         if scan.page == 1:
             break

@@ -851,8 +851,8 @@ Disabling triage or changing the requester allowlist discards pending commands o
 poller observes the change.
 The operator CLI above provides the detailed report on GitHub and GitLab. The poller checks one
 enabled project and handles at most one triage request per cycle. It resumes larger comment
-listings on later cycles and requests fewer comments per page if a response exceeds its byte
-limit. If a reply fails to appear, posting a new command starts a new request.
+listings on later cycles and requests fewer comments per page after a slow or oversized
+response. If a reply fails to appear, posting a new command starts a new request.
 
 ### Static analysis
 

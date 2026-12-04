@@ -81,11 +81,11 @@ class IssueTriageTests(unittest.TestCase):
 
         def respond(request):
             page = int(request.url.params["page"])
+            size = int(request.url.params["per_page"])
             self.assertEqual(request.url.params["since"], issue_triage.forge_time(ACTIVATION))
-            self.assertEqual(int(request.url.params["per_page"]), 2)
-            requests.append(page)
-            start = (page - 1) * 2
-            return httpx.Response(200, json=rows[start:start + 2])
+            requests.append((size, page))
+            start = (page - 1) * size
+            return httpx.Response(200, json=rows[start:start + size])
 
         def github(project, operation, *args, seconds):
             if operation is issue_triage.publish:
@@ -102,7 +102,7 @@ class IssueTriageTests(unittest.TestCase):
             return asyncio.run(discover())
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "PAGE_SIZE", 2), \
-             patch.object(issue_triage, "PAGE_READS_PER_TURN", 2), patch.object(issue_triage, "github", side_effect=github), \
+             patch.object(issue_triage, "PAGES_PER_TURN", 1), patch.object(issue_triage, "github", side_effect=github), \
              patch.object(issue_triage.triage, "report_issue", return_value=None), \
              patch.object(issue_triage, "now", return_value=ACTIVATION) as clock:
             state = Path(tmp)
@@ -115,7 +115,7 @@ class IssueTriageTests(unittest.TestCase):
                 self.assertEqual(saved, (ACTIVATION.isoformat(), ACTIVATION.isoformat(), 1))
                 self.assertEqual(db.execute("SELECT comment FROM issue_triage_requests ORDER BY comment").fetchall(),
                                  [(i,) for i in range(42, 47)])
-        self.assertEqual(requests, [1, 2, 1, 3, 2])
+        self.assertEqual(requests, [(2, 1), (2, 2), (1, 2), (2, 3), (1, 4)])
         self.assertEqual(published, [42, 43, 44])
 
     def test_editing_a_seen_comment_does_not_skip_the_first_unread_command(self):
@@ -129,8 +129,9 @@ class IssueTriageTests(unittest.TestCase):
             params = request.url.params
             field = params["sort"] + "_at"
             ordered = sorted(rows, key=lambda row: row[field])
-            start = (int(params["page"]) - 1) * 2
-            return httpx.Response(200, json=ordered[start:start + 2])
+            size = int(params["per_page"])
+            start = (int(params["page"]) - 1) * size
+            return httpx.Response(200, json=ordered[start:start + size])
 
         async def discover():
             scan = issue_triage.Scan(ACTIVATION, SINCE + timedelta(minutes=1), size=2)
@@ -152,9 +153,10 @@ class IssueTriageTests(unittest.TestCase):
 
         def respond(request):
             page = int(request.url.params["page"])
-            requests.append(page)
-            start = (page - 1) * 2
-            return httpx.Response(200, json=rows[start:start + 2])
+            size = int(request.url.params["per_page"])
+            requests.append((size, page))
+            start = (page - 1) * size
+            return httpx.Response(200, json=rows[start:start + size])
 
         def github(project, operation, *args, seconds):
             async def discover():
@@ -163,7 +165,7 @@ class IssueTriageTests(unittest.TestCase):
             return asyncio.run(discover())
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "PAGE_SIZE", 2), \
-             patch.object(issue_triage, "PAGE_READS_PER_TURN", 2), \
+             patch.object(issue_triage, "PAGES_PER_TURN", 1), \
              patch.object(issue_triage, "now", return_value=ACTIVATION), \
              patch.object(issue_triage, "github", side_effect=github):
             path = Path(tmp) / "queue.sqlite3"
@@ -184,7 +186,7 @@ class IssueTriageTests(unittest.TestCase):
             with sqlite3.connect(path) as db:
                 self.assertEqual(db.execute("SELECT comment, consumed FROM issue_triage_requests ORDER BY comment")
                                  .fetchall(), [(42, 1), (43, 0), (44, 0), (45, 0)])
-        self.assertEqual(requests, [1, 2, 1, 1, 2, 1])
+        self.assertEqual(requests, [(2, 1), (2, 2), (1, 2), (2, 1), (2, 2), (1, 2)])
 
     def test_oversized_page_retries_at_same_offset_and_keeps_success_if_later_page_times_out(self):
         requests = []
@@ -194,10 +196,11 @@ class IssueTriageTests(unittest.TestCase):
             requests.append((size, page))
             if size == 4:
                 return httpx.Response(200, content=b" " * 1001)
+            if size == 1:
+                return httpx.Response(200, json=[{"id": 41}])
             if page == 4:
                 raise httpx.ReadTimeout("stalled")
-            rows = [{"id": 40}, {"id": 41}] if page == 2 else [note(), {"id": 43}]
-            return httpx.Response(200, json=rows)
+            return httpx.Response(200, json=[note(), {"id": 43}])
 
         def github(project, operation, *args, seconds):
             async def discover():
@@ -208,17 +211,55 @@ class IssueTriageTests(unittest.TestCase):
 
         scan = issue_triage.Scan(ACTIVATION, SINCE, page=2, size=4, anchor=41)
         with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "LIST_BYTES", 1000), \
-             patch.object(issue_triage, "PAGE_READS_PER_TURN", 6), \
              patch.object(issue_triage, "github", side_effect=github):
             path = Path(tmp) / "queue.sqlite3"
             issue_triage.reconcile(path, {PROJECT.key: "policy"})
-            with sqlite3.connect(path) as db, self.assertLogs("cursor_pr.issue_triage"):
+            with sqlite3.connect(path) as db:
                 checkpoint = issue_triage.scan_comments(db, PROJECT, scan, ACTIVATION)
                 self.assertEqual(db.execute("SELECT page, page_size, anchor FROM issue_triage_cursor").fetchone(),
-                                 (4, 2, 43))
+                                 (7, 1, 43))
                 self.assertEqual(db.execute("SELECT comment FROM issue_triage_requests").fetchall(), [(42,)])
-        self.assertEqual(requests, [(4, 2), (2, 3), (2, 2), (2, 4)])
-        self.assertEqual((checkpoint.page, checkpoint.size), (4, 2))
+        self.assertEqual(requests, [(4, 2), (2, 3), (1, 4), (2, 4)])
+        self.assertEqual((checkpoint.offset, checkpoint.size), (6, 1))
+
+    def test_fast_resumed_scan_advances_three_pages_with_singleton_boundary_reads(self):
+        requests = []
+        rows = [{"id": i} for i in range(42, 54)]
+
+        def respond(request):
+            page, size = int(request.url.params["page"]), int(request.url.params["per_page"])
+            requests.append((size, page))
+            start = (page - 1) * size
+            return httpx.Response(200, json=rows[start:start + size])
+
+        def github(project, operation, *args, seconds):
+            async def discover():
+                async with httpx.AsyncClient(base_url=issue_triage.API, transport=httpx.MockTransport(respond)) as client:
+                    return await operation(client, project, *args)
+            return asyncio.run(discover())
+
+        with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "github", side_effect=github):
+            path = Path(tmp) / "queue.sqlite3"
+            issue_triage.reconcile(path, {PROJECT.key: "policy"})
+            with sqlite3.connect(path) as db:
+                scan = issue_triage.Scan(ACTIVATION, SINCE, page=2, size=2, anchor=43)
+                result = issue_triage.scan_comments(db, PROJECT, scan, ACTIVATION)
+        self.assertEqual(requests, [(2, 2), (1, 2), (2, 3), (1, 4), (2, 4), (1, 6)])
+        self.assertEqual((result.page, result.anchor), (5, 49))
+
+    def test_slow_success_preserves_its_requests_and_shrinks_the_next_page(self):
+        scan = issue_triage.Scan(ACTIVATION, SINCE, page=2, size=4, anchor=41)
+        candidates = [(12, 42, 7, STAMP)]
+        response = candidates, replace(scan, page=3, anchor=45)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(issue_triage, "github", return_value=response) as read, \
+             patch.object(issue_triage.time, "monotonic", side_effect=[10, 10, 16, 25]):
+            path = Path(tmp) / "queue.sqlite3"
+            issue_triage.reconcile(path, {PROJECT.key: "policy"})
+            with sqlite3.connect(path) as db:
+                result = issue_triage.scan_comments(db, PROJECT, scan, ACTIVATION)
+                self.assertEqual(db.execute("SELECT comment FROM issue_triage_requests").fetchall(), [(42,)])
+        read.assert_called_once_with(PROJECT, issue_triage.discover, scan, ACTIVATION, seconds=15)
+        self.assertEqual((result.page, result.offset, result.size, result.anchor), (5, 8, 2, 45))
 
     def test_oversized_singleton_pauses_without_skipping_the_page(self):
         initial = issue_triage.Scan(ACTIVATION, SINCE, page=8, size=1, anchor=42)
@@ -229,7 +270,7 @@ class IssueTriageTests(unittest.TestCase):
             with sqlite3.connect(path) as db, self.assertLogs("cursor_pr.issue_triage"):
                 stalled = issue_triage.scan_comments(db, PROJECT, initial, ACTIVATION)
                 self.assertEqual(db.execute("SELECT page, page_size, retry_after FROM issue_triage_cursor").fetchone(),
-                                 (8, 1, (SINCE + issue_triage.OVERSIZE_BACKOFF).isoformat()))
+                                 (8, 1, (SINCE + issue_triage.PAGE_RETRY_BACKOFF).isoformat()))
                 self.assertEqual(stalled, issue_triage.scan_comments(db, PROJECT, stalled, ACTIVATION))
             self.assertEqual(read.call_count, 1)
 
