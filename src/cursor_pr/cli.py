@@ -1226,7 +1226,10 @@ def publish(address, head, report, *, project=None, state=None, recovery=None, b
                if "verification_summary" in issue]
     verification = [line for _, line in checked]
     # Keep the counts even when the comment needs to shorten its evidence.
-    dropped_counts = Counter(item["reason"] for item in report.get("dropped", []))
+    # F1's report splits why a finding was not tied; the comment keeps the one label it has always shown. Its
+    # mapping has no fallback, so a regular review's own reasons are counted as they are.
+    dropped_counts = Counter(f1.comment_reason(item["reason"]) if tier == "f1" else item["reason"]
+                             for item in report.get("dropped", []))
     for reason, count in sorted(dropped_counts.items()):
         header.append(f"Dropped {count} model finding{'s' if count > 1 else ''}: {reason}.")
     if explain_dropped:
