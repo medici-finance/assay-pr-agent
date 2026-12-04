@@ -403,30 +403,42 @@ def quoted_lines(code, lines, start, end, budget=None, base=False):
         return None, False
     budget = budget if budget is not None else engine.EvidenceBudget()
     rows, elided, marker = quote_rows(code)
-    if not any(row.strip(" \t") for row in rows):
-        return None, False
-    variants = [*folded_rows(rows), *folded_rows([numbered_row(row, base) for row in rows])]
-    # The cited lines can hold the quote only with as many rows of code as it has: a quote with more
-    # rows than lines cited, or a citation of a whole file for one quoted line, is settled by count.
-    # The count for that second case is of every row written, elision and hunk rows included, because
-    # such a row may be the file's own code and the quote exact.
+    # Every row written that is not blank, an elision or a hunk row included: such a row may be the
+    # file's own code, and the quote exact.
     written = sum(1 for row in engine.LINE_ENDING.split(code) if row.strip(" \t"))
-    if end - start + 1 < min(len(quote) for quote in variants):
+    if not written:
         return None, False
-    window, plain, code_rows = {}, {}, 0
-    for number in range(start - QUOTE_OFFSET, end + QUOTE_OFFSET + 1):
+    # The cited lines can hold the quote only with as many rows of code as it has: a quote with more
+    # rows than lines cited, or a citation of a whole file for one quoted line, is settled by count
+    # before any line is read.
+    if end - start + 1 < written:
+        return None, False
+    # The exact quote of the cited lines comes first, on the cited lines alone: a long neighbour
+    # cannot cost an exact quote its check, and a row that looks like an elision is the file's own
+    # code when the quote is exact.
+    plain, code_rows = {}, 0
+    for number in range(start, end + 1):
         if number in lines:
-            value = shown(lines, number)
-            if not budget.spend(len(value)):
+            plain[number] = shown(lines, number)
+            if not budget.spend(len(plain[number])):
                 return None, True
-            window[number], plain[number] = folded(value), value
-            code_rows += bool(window[number]) and start <= number <= end
+            code_rows += bool(folded(plain[number]))
             if code_rows > written + QUOTE_OFFSET:
-                return None, False
+                return None, False  # More code cited than the quote holds, near it included.
     if exact_quote(code, lines, start, end, plain):
         return (start, end), False
     if elided or marker:
         return None, False
+    variants = [*folded_rows(rows), *folded_rows([numbered_row(row, base) for row in rows])]
+    if end - start + 1 < min(len(quote) for quote in variants if quote):
+        return None, False
+    window = {number: folded(value) for number, value in plain.items()}
+    for number in range(start - QUOTE_OFFSET, end + QUOTE_OFFSET + 1):
+        if number in lines and number not in plain:
+            value = shown(lines, number)
+            if not budget.spend(len(value)):
+                return None, True
+            window[number] = folded(value)
     if not budget.spend(len(code)):
         return None, True
     held = set()

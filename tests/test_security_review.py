@@ -369,6 +369,22 @@ class SecurityReviewTests(Repository, unittest.TestCase):
         self.assertEqual(security.quoted_lines("a\nb", lines, 1, 2, fresh), ((1, 2), False))
         self.assertEqual(fresh.remaining, engine.EVIDENCE_WORK_LIMIT - 2)
 
+    def test_the_exact_quote_is_checked_on_the_cited_lines_before_any_neighbour_is_read(self):
+        # A stub whose body is one "..." line is the file's own code: the exact quote is kept.
+        stub = {1: "def f(): ...\n", 2: "    ...\n"}
+        self.assertEqual(security.quoted_lines("    ...", stub, 2, 2), ((2, 2), False))
+        # A short exact quote beside a line longer than the budget is kept: no neighbour is read for it.
+        beside = {1: "a\n", 2: "x" * (engine.EVIDENCE_WORK_LIMIT + 1) + "\n"}
+        self.assertEqual(security.quoted_lines("a", beside, 1, 1), ((1, 1), False))
+        # The same quote differing in whitespace only needs its neighbours, and is unchecked when one
+        # of them is past the budget.
+        self.assertEqual(security.quoted_lines("  a", beside, 1, 1), (None, True))
+        # A quote of one row that cites a whole file is refused after a few lines, not read to the budget's end.
+        many = {number: "x\n" for number in range(1, 2000)}
+        spent = engine.EvidenceBudget()
+        self.assertEqual(security.quoted_lines("x", many, 1, 1999, spent), (None, False))
+        self.assertGreater(spent.remaining, engine.EVIDENCE_WORK_LIMIT - 100)
+
     def test_a_citation_moves_only_to_the_one_nearby_place_that_holds_the_quote(self):
         braces = {"a.py": {1: "}\n", 2: "    break\n", 3: "}\n"}}
         [brace] = security.parse_answer(envelope(answer([dict(SHELL, file="a.py", line=2, end_line=2,
