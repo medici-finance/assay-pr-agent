@@ -130,15 +130,22 @@ def reviewer_token(provider, slug, checkout, *, deadline=None):
     return validate_token(path.read_text().strip())
 
 
-def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None, timeout=45):
+def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None,
+              timeout=45, deadline=None):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     if project.provider == "gitlab":
         base = project.url.removesuffix("/" + project.slug) + "/api/v4"
         if os.getenv("GITLAB_API_BASE", "").rstrip("/") != base:
             raise ReviewError("GITLAB_API_BASE must match the project's HTTPS instance /api/v4")
+    options = {"deadline": deadline} if deadline is not None else {}
+    token = reviewer_token(project.provider, project.slug, project.checkout, **options)
+    if deadline is not None:
+        timeout = min(timeout, deadline - time.monotonic())
+        if timeout <= 0:
+            raise TimeoutError("Forge read timed out acquiring credentials")
     request = dict(Forge=project.provider, ProjectURL=project.url, Repository=project.slug,
-                   Token=reviewer_token(project.provider, project.slug, project.checkout), Numbers=numbers)
+                   Token=token, Numbers=numbers)
     env = os.environ.copy()
     if project.provider == "gitlab" and "REVIEW_GITLAB_LOCAL_CA" in env:
         request["GitLabCAFile"] = env["REVIEW_GITLAB_LOCAL_CA"]

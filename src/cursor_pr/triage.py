@@ -123,8 +123,9 @@ class Forge:
         if verb not in READ_VERBS:
             raise TriageError("review-triage only reads")
         try:
-            return source.run_forge(verb, self.project, numbers=list(numbers), timeout=remaining(self.deadline, limit))
-        except subprocess.TimeoutExpired:
+            return source.run_forge(verb, self.project, numbers=list(numbers),
+                                    timeout=remaining(self.deadline, limit), deadline=self.deadline)
+        except (subprocess.TimeoutExpired, TimeoutError):
             raise CallTimeout(f"the forge read {verb} timed out") from None
 
     def issues(self, numbers):
@@ -1234,7 +1235,7 @@ def facts(ctx, target, with_identifiers=True):
     }
 
 
-def report_issue(project, number, forge, deadline=None):
+def report_issue(project, number, forge, deadline=None, *, with_identifiers=True):
     ctx = Context(project, forge, deadline)
     ctx.read([number])
     target = ctx.known.get(number)
@@ -1246,7 +1247,7 @@ def report_issue(project, number, forge, deadline=None):
             or (project.provider == "github" and number in ctx.changes)):
         raise TriageError(f"#{number} cannot be reported as an issue of {project.slug}: it is not one, "
                           "or it could not be read")
-    report = facts(ctx, target)
+    report = facts(ctx, target, with_identifiers=with_identifiers)
     report["incomplete"] = ctx.notes + report["incomplete"] + ctx.run_notes()
     report["head"], report["branch"], report["branch_source"] = ctx.git.head, ctx.branch(), ctx.git.branch_source
     return report

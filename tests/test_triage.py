@@ -63,7 +63,7 @@ def change(number, title, body="", state="merged", merged_at="2026-11-03T00:00:0
 def serve(forge):
     """A stand-in for source.run_forge that answers the helper's read operations from a FakeForge."""
     def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None,
-                  timeout=45):
+                  timeout=45, deadline=None):
         assert publication is None and review is None and receipts is None and audit_file is None
         assert timeout > 0
         if verb == "issues":

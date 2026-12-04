@@ -837,6 +837,21 @@ When a listing stops early, a budget runs out, or local history is shallow, the 
 
 This is the first cut. It does not read timeline cross-references. It finds linked changes only from the descriptions in the bounded change listing, and it reports a merge commit only when local Git shows one. A fuller report waits for Assay to expose merge commits and the changes that close or cross-reference an issue (medici-finance/assay#8052).
 
+#### Request triage on a GitHub issue
+
+Set `"issue_triage": true` and list the human `requester_ids` in the project's `REVIEW_PROJECTS` entry
+or `projects.json`. Give the installed reviewer GitHub App **Issues** write permission and accept
+the updated permissions on its installation. The existing poller handles this opt-in command.
+On an open, unlocked issue, an allowlisted account can post a new comment containing only
+`/triage`. The bot replies with a short advisory report and uses no model. It checks the current
+comment, issue and repository visibility before sending the reply. This command supports GitHub
+issues. For this command, only the configured numeric IDs authorize requests, regardless of the
+review requester policy. The poller ignores comments predating activation. Disabling triage or
+changing the requester allowlist discards pending commands once the poller observes the change.
+The operator CLI above provides the detailed report on GitHub and GitLab. The poller checks one
+enabled project and handles at most one triage request per cycle. If a reply fails to appear,
+posting a new command starts a new request.
+
 ### Static analysis
 
 ShellCheck and actionlint run on the reviewed head’s Git blobs in a temporary directory. The runner uses stdin and the tool defaults. To avoid duplicate shell findings, actionlint’s embedded ShellCheck integration is disabled. Standalone ShellCheck covers changed `.sh` and `.bash` files. If a forge head is absent locally, an applicable scanner reports `could-not-check`. For modified files with an available immutable base, the same tool checks the base blob when a head finding maps to unchanged source. The JSON and model evidence keep the head diagnostics and mark matches with `baseline_match`. A complete review groups matches that were shown to the model. The comment lists each match the model could not see. A matched warning can still lead to a model finding if the patch changes its reachability or impact. A failed or unavailable comparison leaves each head diagnostic visible on its own. The extra scan uses local runtime only.
