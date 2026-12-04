@@ -42,6 +42,7 @@ TEXT = "\x00"  # in a word being read: a quote opened or closed here
 SUB = "\x01"  # in a word being read: a substitution opened or closed here
 VAR = "\x02"  # in a word being read: a variable starts here, or its name ended
 SHORT = re.compile(r"-[A-Za-z]{1,3}")  # a short option, or a bundle of them
+SPECIAL = "@#?*-$!"  # a parameter's whole name, as `$?`: a digit is one too, and is a name's character
 
 
 def _read_push_arguments(text, start):
@@ -58,7 +59,9 @@ def _read_push_arguments(text, start):
     nothing, and then it deletes. An option is one as written, outside a substitution: the words inside one
     are its own command's, as `tr -d`, so `-d` there is not the push's. After a variable an option counts
     only when it is one as written, a long option or a short one, as `$x-d`, and not a suffix such as
-    `$branch-backup`. A variable is not one inside single quotes.
+    `$branch-backup`. A braced name is read to its `}`, so `"${a}:refs/heads/main"` deletes when `$a`
+    is empty, and `"${a[@]}:refs/heads/main"` when the array is; so is a parameter's one-character name, as
+    `$?`. A variable is not one inside single quotes.
     Anything it cannot place it reads on, to the end of the code span: in a document the maintainers write, a
     false refusal costs one edit and a missed `--force` costs a history rewrite.
     Returns where the command ends, what it found, and where a search for the next push should resume: after the
@@ -72,6 +75,8 @@ def _read_push_arguments(text, start):
     found = []
     past = None  # the first backtick the scan read past, which may end the code span
     variable = False  # the character read before was a variable's: `$` or a character of its name
+    braced = False  # the variable's name is in braces, as `${branch}`
+    brace = -2  # where a braced name closed
     i = start
 
     def end_word():
@@ -96,9 +101,19 @@ def _read_push_arguments(text, start):
 
     while i < len(text):
         char = text[i]
-        was_variable, variable = variable, char == "$" or (variable and (char.isalnum() or char == "_"))
+        # a variable's name is letters, digits and `_`, in braces if it opened with one, or one special character
+        if char == "{" and variable and text[i - 1] == "$":
+            braced = True  # `${` opened a braced name, which lasts to its `}`
+        was_variable, variable = variable, char == "$" or (variable and (
+            char.isalnum() or char == "_" or braced and char in "{}"
+            or text[i - 1] == "$" and char in SPECIAL))
+        if braced and char == "}":
+            braced, brace = False, i  # a braced name closed here
         if quote == "'":
             was_variable = variable = False
+        # a variable's name ended, or its braces just closed: what follows starts a piece. An operator inside
+        # the braces does not cut; what it holds is the default, read in pieces of its own
+        cuts = brace == i - 1 or was_variable and not variable and not (braced and char in ":#%/@[]")
         if char == "`":
             # A backtick ends the code span, unless the word's quote closes later on the line: a backtick can be
             # a path's own character. A quote left open past it was never the shell's word.
@@ -133,7 +148,7 @@ def _read_push_arguments(text, start):
                 quote = ""
                 word.append(TEXT)
             elif quote == '"':  # a variable inside double quotes may print nothing
-                if was_variable and not variable:
+                if cuts:
                     word.append(VAR)
                 if char == "$":
                     word.append(VAR)
@@ -145,7 +160,7 @@ def _read_push_arguments(text, start):
             continue
         if char in "'\"":
             quote = char
-            if was_variable and not variable:
+            if cuts:
                 word.append(VAR)
             word.append(TEXT)  # a quote inside a word does not hide what it holds
             at_word_start = False
@@ -160,7 +175,7 @@ def _read_push_arguments(text, start):
             elif char.isspace():
                 end_word()
             else:
-                if was_variable and not variable:
+                if cuts:
                     word.append(VAR)
                 word.append(char)
                 at_word_start = False
@@ -172,7 +187,7 @@ def _read_push_arguments(text, start):
             end_word()
             i += 1
             continue
-        if was_variable and not variable:
+        if cuts:
             word.append(VAR)  # what follows a variable's name starts a piece, as a refspec may
         if char == "$":
             word.append(VAR)  # a variable may print nothing
@@ -874,8 +889,13 @@ class RecipeTests(unittest.TestCase):
         self.assertEqual(history_dropping_pushes(
             'then `git push <remote> "HEAD:refs/heads/$branch-backup"` and stop'), [])
         # … but a short or long option glued after a variable is still one, if the variable prints nothing.
-        for body in ("$x-d", "$x-fd", "$x--force", '"$x-d"'):
+        for body in ("$x-d", "$x-fd", "$x--force", '"$x-d"', "$@-f", '"${x}--force"'):
             self.assertTrue(history_dropping_pushes(f"then `git push <remote> {body} <branch>` and stop"), body)
+        self.assertEqual(history_dropping_pushes('then `git push <remote> "${x}-backup"` and stop'), [])
+        # A braced name ends at its brace, so a refspec after it is a piece of its own.
+        for body in ('"${a}:refs/heads/main"', '"${a[@]}:refs/heads/main"'):
+            self.assertEqual([what for _, what in history_dropping_pushes(
+                f"then `git push <remote> {body}` and stop")], [":refs/heads/main"], body)
         # Inside single quotes a backslash is the word's own character and escapes nothing.
         self.assertEqual([what for _, what in history_dropping_pushes(
             "then `git push '/srv/repo\\' --force > '/tmp/log\\'` and stop")], ["--force"])
