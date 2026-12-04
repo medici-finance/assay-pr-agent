@@ -45,22 +45,23 @@ def _read_push_arguments(text, start):
     quoted or not) and every refspec (a word that starts with `+` or `:`). The scanner follows the quote it is
     inside, the depth of the `$(…)` substitutions around it, and a backslash before a character, which makes that
     character the word's (`\&`, `\|`, `\#`). At depth zero outside quotes `&`, `|`, `;`, a newline and a `#` that
-    starts a word end the command; a backtick ends the code span. Anything it cannot place it reads on, to the end
-    of the code span: in a document the maintainers write, a false refusal costs one edit and a missed `--force`
-    costs a history rewrite."""
+    starts a word end the command; a backtick ends the code span. A substitution is read too, because what it
+    prints is the push's argument. Anything it cannot place it reads on, to the end of the code span: in a
+    document the maintainers write, a false refusal costs one edit and a missed `--force` costs a history
+    rewrite."""
     depth = 0  # the `$(…` the command is inside
     quote = ""  # the quote the command is inside, if any
     quotes = []  # the quote each `$(…` was opened in
-    word = ""  # the word being read, without its quotes and escapes
+    word = []  # the word being read, without its quotes and escapes
     at_word_start = True
     found = []
     i = start
 
     def end_word():
-        nonlocal word, at_word_start
-        if word.startswith(("-", "+", ":")):
-            found.append(word)
-        word = ""
+        nonlocal at_word_start
+        if word and word[0] in "-+:":  # an option, or a refspec that forces or deletes
+            found.append("".join(word))
+        word.clear()
         at_word_start = True
 
     while i < len(text):
@@ -68,7 +69,7 @@ def _read_push_arguments(text, start):
         if char == "`":
             break
         if char == "\\" and i + 1 < len(text):
-            word += text[i + 1]
+            word.append(text[i + 1])
             at_word_start = False
             i += 2
             continue
@@ -79,11 +80,16 @@ def _read_push_arguments(text, start):
             at_word_start = False
             i += 2
             continue
+        if char == "$" and text[i:i + 2] in ("$'", '$"') and not quote:
+            quote = text[i + 1]  # `$'…'` and `$"…"` quote as `'…'` and `"…"` do
+            at_word_start = False
+            i += 2
+            continue
         if quote:
             if char == quote:
                 quote = ""
             else:
-                word += char
+                word.append(char)
             at_word_start = False
             i += 1
             continue
@@ -97,6 +103,11 @@ def _read_push_arguments(text, start):
                 depth -= 1
                 quote = quotes.pop()
                 at_word_start = False
+            elif char.isspace():
+                end_word()
+            else:
+                word.append(char)
+                at_word_start = False
             i += 1
             continue
         if char in "&|;\n" or (char == "#" and at_word_start):
@@ -105,7 +116,7 @@ def _read_push_arguments(text, start):
             end_word()
             i += 1
             continue
-        word += char
+        word.append(char)
         at_word_start = False
         i += 1
     end_word()
@@ -747,6 +758,18 @@ class RecipeTests(unittest.TestCase):
             "then `git push $(remote || echo origin) --force <branch>` and stop")], ["--force"])
         self.assertEqual([what for _, what in history_dropping_pushes(
             'then `git push "$(remote || echo origin)" --force` and stop')], ["--force"])
+        # What a substitution prints is the push's argument, so an option inside one is refused as well.
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes('then `git push <remote> "$(echo --force)" <branch>` and stop')],
+                         ["--force"])
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes("then `git push <remote> $(echo --force) <branch>` and stop")],
+                         ["--force"])
+        # `$'...'` and `$"..."` quote as `'...'` and `"..."` do, so what they hold is the word.
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes("then `git push <remote> $'--force' <branch>` and stop")], ["--force"])
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes('then `git push <remote> $"--force" <branch>` and stop')], ["--force"])
         # A quote or a substitution left open is read to the end of the code span, and read again coarsely
         # there: what it may hide is still refused.
         self.assertEqual([what for _, what in
