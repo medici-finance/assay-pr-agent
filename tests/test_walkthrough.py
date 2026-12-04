@@ -1014,7 +1014,7 @@ class RequestTests(unittest.TestCase):
         self.tmp = Path(tmp.name)
         self.row = dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=tmp.name)
 
-    def review(self, mode, head=HEAD, files=CHANGE, *extra):
+    def review(self, mode, head=HEAD, files=CHANGE, *extra, checks=()):
         # A cache of its own per review: a cached answer changes the receipt line.
         self.runs = getattr(self, "runs", 0) + 1
         args = cli.parser().parse_args(["--change", "acme/app#3", "--post", "--repo", str(self.tmp),
@@ -1028,7 +1028,7 @@ class RequestTests(unittest.TestCase):
                 patch.object(cli, "forge_change", return_value=source.Change(head, files, "acme/app#3")), \
                 patch.object(cli.drift, "forge", return_value={"state": "could-not-check", "behind": None,
                                                                "both": [], "references": []}), \
-                patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "started", 0), \
+                patch.object(cli, "scan_files", return_value=list(checks)), patch.object(engine, "started", 0), \
                 patch.object(engine, "invoke", return_value=answer) as model, \
                 patch.object(cli, "post_comment", side_effect=lambda *a, **k: posts.append(a[3])), \
                 patch.object(cli.forge_status, "outcome", return_value="skipped"), \
@@ -1070,6 +1070,23 @@ class RequestTests(unittest.TestCase):
         # were added, the base where lines were removed (a deleted file has only a base).
         self.assertEqual(asked, [("head", ["src/app/api.py", "src/app/store.py"]),
                                  ("base", ["src/app/api.py", "src/app/old.py"])])
+
+    def test_the_walkthrough_records_the_review_s_coverage_and_the_checks_it_ran_at_the_head(self):
+        check = {"tool": "shellcheck", "path": "deploy.sh", "state": "could-not-check", "findings": [],
+                 "reason": "tool unavailable"}
+        result, _, _, _ = self.review("always", checks=[check])
+        entry = result["walkthrough"]
+        self.assertEqual((entry["input_version"], entry["head"], entry["base"]), (1, HEAD, ""))
+        # The review's own static check of the lockfile is there too, by tool and path, ahead of the local one.
+        rows = entry["evidence"]["checks"]
+        self.assertEqual([(row["tool"], row["path"]) for row in rows], [("osv-scanner", "uv.lock"), ("shellcheck", "deploy.sh")])
+        self.assertEqual((rows[1], entry["evidence"]["tests"]), (dict(check, findings=0), []))
+        # Settled after the passes: every file with a text patch was shown, the binary one without a patch
+        # is outside the review, and the deleted file, absent from this checkout, could not be read there.
+        self.assertEqual(entry["coverage"], {"shown": ["README.md", "src/app/api.py", "src/app/store.py",
+                                                        "tests/test_store.py", "uv.lock"],
+                                            "degraded": [], "failed": [], "not_reviewable": ["src/app/old.py"],
+                                            "omitted": ["img.png"]})
 
     def test_files_that_could_not_be_read_leave_the_offer_for_the_next_review(self):
         def reader(*args):
