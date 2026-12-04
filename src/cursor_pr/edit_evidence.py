@@ -38,13 +38,18 @@ JS_FAMILY_TAG = {}  # Extension -> its family's tag: "" for the js/ts/tsx family
 for _head, _extensions in JS_FAMILIES.items():
     for _extension in _extensions:
         JS_FAMILY_TAG.setdefault(_extension, "" if _head == ".js" else _head)
-JS_FAMILY_TAGS = tuple(dict.fromkeys(JS_FAMILY_TAG.values()))  # What an extensionless ./x may load.
+# What an extensionless ./x may load: every family's file, x.tsx included, which shares the js
+# family's key when it is written out.
+JS_FAMILY_TAGS = (*dict.fromkeys(JS_FAMILY_TAG.values()), ".tsx")
 NAMES_PER_IMPORT = 3
 CONFIG = (".conf", ".yaml", ".yml", ".json", ".toml", ".properties", ".cfg")
 # A relative JS/TS module specifier: ./x or ../x.
 RELATIVE = re.compile(r"\.{1,2}/[^\"'\s\\]+")
 # The same, written in quotes in a removed line of a patch: a module a deleted callback named.
 QUOTED_RELATIVE = re.compile(r"[\"'`](\.{1,2}/[^\"'`\s\\]+)[\"'`]")
+# A removed line of a patch: a line ends at LF only (not at CR, U+2028 or U+2029, as str.splitlines
+# would have it), and --- names a file only as the patch's first line; later it is a removed comment.
+REMOVED_LINE = re.compile(r"(?m)^-(?!(?<=\A-)-)[^\n]*")
 # A route call's first argument: route("/x"), app.get("/x"), @Get("/x").
 ROUTE_PATH = re.compile(r"/[A-Za-z0-9_.:/{}-]{1,200}")  # Searched for in every changed line: kept short.
 ROUTE_CALLS = {"route", "path", "get", "post", "put", "delete", "patch", "mapping", "add_url_rule",
@@ -313,7 +318,8 @@ def import_paths(path, spec, hint=""):
         return []
     suffix = PurePosixPath(name).suffix.lower()
     if suffix in JS:
-        return [([name[:-len(suffix)] + ext for ext in JS_FAMILIES[suffix]], not hint)]
+        # The first candidate stays as written, whatever the case of its extension.
+        return [([name, *(name[:-len(suffix)] + ext for ext in JS_FAMILIES[suffix][1:])], not hint)]
     if suffix == ".json":
         return [([name], not hint)]
     # ./user.service names user.service.ts: a suffix other than a source extension is part of the name.
@@ -1018,13 +1024,8 @@ def module_keys(path, spec):
     return tuple(stem + tag for tag in tags)
 
 
-def module_key(path, spec):
-    """A specifier's first key: the one it has as ./x, ./x.js, ./x.ts or ./x/index.js."""
-    return module_keys(path, spec)[0]
-
-
 def removed_modules(files, deadline=None):
-    """Keys (module_key) of the relative modules quoted in any changed file's removed lines, or None
+    """Keys (module_keys) of the relative modules quoted in any changed file's removed lines, or None
     when the deadline passes. Read from the patch text itself, whatever the file's type and whether
     --path selects it: it is the forge's patch, not a read from disk, and one scan is linear in it.
     A renamed file's lines are resolved from where the file was."""
@@ -1033,13 +1034,10 @@ def removed_modules(files, deadline=None):
         if deadline is not None and time.monotonic() >= deadline:
             return None
         specs = set()  # Keyed once per spelling, not once per occurrence.
-        for count, line in enumerate(file.patch.splitlines()):
+        for count, line in enumerate(REMOVED_LINE.finditer(file.patch)):  # Lazy: no list of the whole patch.
             if deadline is not None and count % 256 == 0 and time.monotonic() >= deadline:
                 return None
-            # A patch starts at its first hunk (Git's, a forge's and ours), so --- names a file only
-            # as the first line; later, --- ./x is a removed SQL, Lua or Haskell comment.
-            if line.startswith("-") and not (count == 0 and line.startswith("---")):
-                specs.update(QUOTED_RELATIVE.findall(line))
+            specs.update(QUOTED_RELATIVE.findall(line.group(0)))
         for count, spec in enumerate(sorted(specs)):
             if deadline is not None and count % 256 == 0 and time.monotonic() >= deadline:
                 return None

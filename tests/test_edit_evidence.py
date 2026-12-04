@@ -2158,8 +2158,9 @@ class EditEvidenceTest(unittest.TestCase):
         _, anchors, _, _ = engine.pack(files, [])
         self.assertEqual([signal[2:] for signal in edit_evidence.signals(files, anchors, self.blobs(base, head))],
                          [("./config", "")])
-        self.assertEqual(edit_evidence.module_key("a/b.js", "./c/index.ts"), "a/c")
-        self.assertEqual(edit_evidence.module_keys("a/b.js", "./c"), ("a/c", "a/c.jsx", "a/c.mjs", "a/c.cjs"))
+        self.assertEqual(edit_evidence.module_keys("a/b.js", "./c/index.ts"), ("a/c",))
+        self.assertEqual(edit_evidence.module_keys("a/b.js", "./c"), ("a/c", "a/c.jsx", "a/c.mjs", "a/c.cjs", "a/c.tsx"))
+        self.assertEqual(edit_evidence.import_paths("app.ts", "./User.JS")[0][0][0], "User.JS")  # As written, first.
         # A source extension means its family only: a removed ./c.mts hides no new ./c.js, while a
         # removed ./c.js hides a new ./c.ts, which ./c.js may have loaded.
         for removed_spec, new_spec, dropped in (("./c.mts", "./c.js", False), ("./c.js", "./c.ts", True),
@@ -2178,23 +2179,38 @@ class EditEvidenceTest(unittest.TestCase):
                          set())
 
     def test_under_a_path_the_removed_lines_of_an_unselected_file_still_drop_a_supplement(self):
-        first, second = self.callback("a"), self.callback("b")
-        base = self.commit({"config.js": "export const a = 1;\n", "app.js": first, "NOTES.md": "Kept `./config`.\n"})
-        head = self.commit({"app.js": first + second, "NOTES.md": "Kept.\n"})
+        first, second = self.callback("a", "./util"), self.callback("b", "./util")
+        util = "export const u = 1;\n" + "// pad\n" * 9 + "export const v = 2;\n"
+        base = self.commit({"app.js": first, "util.js": util, "NOTES.md": "Kept `./util`.\n"})
+        head = self.commit({"app.js": first + second, "util.js": util.replace("v = 2", "v = 3"), "NOTES.md": "Kept.\n"})
         files, anchors, blobs = self.changed(base, head)
-        selected = [f for f in files if f.path == "app.js"]  # What cli.py hands select() under --path.
-        # The whole change, passed as removed_from, is what the removed lines are read from; given
-        # the selected files alone, the moved callback would get its supplement.
-        self.assertEqual(edit_evidence.signals(selected, anchors, blobs, allowed={"app.js"}), [("import", "app.js", "./config", "")])
-        self.assertEqual(edit_evidence.signals(selected, anchors, blobs, allowed={"app.js"}, removed_from=files), [])
-        self.assertEqual(self.evidence(base, head), [])  # Whole change: the same removed line, the same answer.
+        self.assertNotIn(1, anchors["util.js"])  # Its first line is not shown, so an excerpt of it would be added.
+        selected = [f for f in files if f.path != "NOTES.md"]  # What cli.py hands select() under --path.
+        # Given the selected files alone, the supplement would leak; the whole change, passed as
+        # removed_from, is what the removed lines are read from.
+        self.assertEqual([signal[2:] for signal in edit_evidence.signals(selected, anchors, blobs,
+                                                                          allowed={"app.js", "util.js"})], [("./util", "")])
+        self.assertEqual(edit_evidence.signals(selected, anchors, blobs, allowed={"app.js", "util.js"}, removed_from=files), [])
+        # Through cli: the target is inside the selection, so the leaked supplement would be an
+        # excerpt of util.js; select() is handed the whole change to read the removed lines from.
         args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head, "--path", "app.js",
-                                        "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
-        with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model:
+                                        "--path", "util.js", "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
+        with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model, \
+                patch.object(edit_evidence, "select", wraps=edit_evidence.select) as chosen:
             report, code = cli.execute(args)
+        self.assertEqual({f.path for f in chosen.call_args.kwargs["removed_from"]}, {"app.js", "util.js", "NOTES.md"})
+        self.assertEqual(chosen.call_args.kwargs["allowed"], {"app.js", "util.js"})
         self.assertEqual((code, report["omitted"]), (2, ["NOTES.md"]))  # An omitted file, as under any --path.
         self.assertNotIn("Import target", model.call_args.args[0])
         self.assertNotIn("regular_evidence_excerpts", report)
+
+    def test_only_a_lf_ends_a_removed_line(self):
+        # U+2028, CR and U+2029 end a line for str.splitlines, not for Git or this scan: an added line
+        # holding one is not read as a removed line after it.
+        added = '+const s = "x\u2028-const c = require(\'./leak\');\u2029-cr\n";\n'
+        patch = "@@ -1 +1 @@\n-const c = require(\"./old.js\");\n" + added + "+y\r-z\n"
+        self.assertEqual(edit_evidence.removed_modules([source.File("a.js", patch, "modified")]), {"old"})
+        self.assertEqual([m.group(0) for m in edit_evidence.REMOVED_LINE.finditer("-a\rb\n-c\u2028d\n")], ["-a\rb", "-c\u2028d"])
 
     def test_the_deadline_is_checked_inside_a_long_patch_and_between_files_of_the_supplement_pass(self):
         first, second = self.callback("a"), self.callback("b")
