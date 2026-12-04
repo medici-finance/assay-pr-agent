@@ -51,9 +51,9 @@ def _read_push_arguments(text, start):
     character the word's (`\&`, `\|`, `\#`). At depth zero outside quotes `&`, `|`, `;`, a newline and a `#` that
     starts a word end the command; a backtick ends the code span, unless the quote it is inside closes later on
     the line. A substitution is read too, because what it prints is the push's argument. A word is reported in
-    pieces, cut where a quote or a substitution opens or closes, and joined as well, in case a substitution sits
-    inside an option. A refspec that starts a piece is refused wherever it stands: what precedes it, a variable
-    or a substitution, may print nothing, and then it deletes.
+    pieces, cut where a quote, a substitution or a variable starts or stops, and joined as well, in case a
+    substitution sits inside an option. A refspec that starts a piece is refused wherever it stands: what
+    precedes it, a variable or a substitution, may print nothing, and then it deletes.
     Anything it cannot place it reads on, to the end of the code span: in a document the maintainers write, a
     false refusal costs one edit and a missed `--force` costs a history rewrite.
     Returns where the command ends, what it found, and where a search for the next push should resume: after the
@@ -66,6 +66,7 @@ def _read_push_arguments(text, start):
     at_word_start = True
     found = []
     past = None  # the first backtick the scan read past, which may end the code span
+    variable = False  # the character read before was a variable's: `$` or a character of its name
     i = start
 
     def end_word():
@@ -79,6 +80,7 @@ def _read_push_arguments(text, start):
 
     while i < len(text):
         char = text[i]
+        was_variable, variable = variable, char == "$" or (variable and (char.isalnum() or char == "_"))
         if char == "`":
             # A backtick ends the code span, unless the word's quote closes later on the line: a backtick can be
             # a path's own character. A quote left open past it was never the shell's word.
@@ -101,6 +103,7 @@ def _read_push_arguments(text, start):
             continue
         if char == "$" and text[i:i + 2] in ("$'", '$"') and not quote:
             quote = text[i + 1]  # `$'…'` and `$"…"` quote as `'…'` and `"…"` do
+            word.append(TEXT)
             at_word_start = False
             i += 2
             continue
@@ -109,12 +112,18 @@ def _read_push_arguments(text, start):
                 quote = ""
                 word.append(TEXT)
             else:
+                if was_variable and not variable:
+                    word.append(SUB)
+                if char == "$" and quote == '"':
+                    word.append(SUB)  # a variable inside double quotes may print nothing
                 word.append(char)
             at_word_start = False
             i += 1
             continue
         if char in "'\"":
             quote = char
+            if was_variable and not variable:
+                word.append(SUB)
             word.append(TEXT)  # a quote inside a word does not hide what it holds
             at_word_start = False
             i += 1
@@ -128,6 +137,8 @@ def _read_push_arguments(text, start):
             elif char.isspace():
                 end_word()
             else:
+                if was_variable and not variable:
+                    word.append(SUB)
                 word.append(char)
                 at_word_start = False
             i += 1
@@ -138,6 +149,10 @@ def _read_push_arguments(text, start):
             end_word()
             i += 1
             continue
+        if was_variable and not variable:
+            word.append(SUB)  # what follows a variable's name starts a piece, as a refspec may
+        if char == "$":
+            word.append(SUB)  # a variable may print nothing
         word.append(char)
         at_word_start = False
         i += 1
@@ -827,6 +842,11 @@ class RecipeTests(unittest.TestCase):
             'then `git push <remote> "$r":refs/heads/x` and stop')], [":refs/heads/x"])
         self.assertIn("+", [what for _, what in history_dropping_pushes(
             'then `git push <remote> "+"refs/heads/x` and stop')])
+        # The same for a variable, and for a quote a `$` opens: what they may leave empty cannot be known.
+        self.assertEqual([what for _, what in history_dropping_pushes("then `git push $a$'--force'` and stop")],
+                         ["--force"])
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            'then `git push <remote> $remote:refs/heads/x` and stop')], [":refs/heads/x"])
         # Far into a document, only what comes before the push is read as git's own options: an option
         # after the push is its own and is not reported a second time as a configuration.
         self.assertEqual([what for _, what in history_dropping_pushes(("some text\n" * 400) +
