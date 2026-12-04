@@ -2070,6 +2070,98 @@ class EditEvidenceTest(unittest.TestCase):
         _, anchors, _, _ = engine.pack(files, [])
         return files, anchors, self.blobs(base, head)
 
+    # A require() in an anonymous callback the patch adds whole (#266): a supplement import.
+
+    @staticmethod
+    def callback(name, module="./config"):
+        return f'describe("{name}", () => {{\n  const c = require("{module}");\n}});\n'
+
+    def test_a_require_in_an_anonymous_callback_added_whole_is_a_supplement_after_every_other_signal(self):
+        first, second = self.callback("a"), self.callback("b")
+        base = self.commit({"config.js": "export const a = 1;\n", "lib.py": "def calculate(): return 9\n",
+                            "app.js": first, "use.py": "import before\n", "web.js": "const h = 1;\n"})
+        head = self.commit({"app.js": first + second, "use.py": "from lib import calculate\n",
+                            "web.js": "const h = 1;\napp.get('/orders', h);\n"})
+        files, anchors, blobs = self.changed(base, head)
+        found = edit_evidence.signals(files, anchors, blobs)
+        # main's rule, which the supplement file takes no part in: the other files' regular signals.
+        regular = edit_evidence.signals([f for f in files if f.path != "app.js"], anchors, blobs)
+        self.assertEqual([signal[0] for signal in regular], ["import", "route"])
+        self.assertEqual(found[:len(regular)], regular)  # An unchanged prefix, in main's order.
+        self.assertEqual(found[len(regular):], [("import", "app.js", "./config", "")])
+        self.assertEqual(self.evidence(base, head), ["Import target lib.py:1: def calculate(): return 9",
+                                                     "Import target config.js:1: export const a = 1;"])
+
+    def test_a_supplement_takes_only_the_room_left_under_the_cap(self):
+        first, second = self.callback("a"), self.callback("b")
+        size = edit_evidence.MAX_SIGNALS
+        for count in (size - 1, size):
+            with self.subTest(imports=count):
+                base = self.commit({"app.js": first, "app.py": "pass\n"})
+                head = self.commit({"app.js": first + second,
+                                    "app.py": "".join(f"import mod{i}\n" for i in range(count))})
+                files, anchors, blobs = self.changed(base, head)
+                regular = edit_evidence.signals([f for f in files if f.path != "app.js"], anchors, blobs)
+                found = edit_evidence.signals(files, anchors, blobs)
+                self.assertEqual(len(regular), count)
+                self.assertEqual(found[:count], regular)  # None of main's signals is displaced.
+                self.assertEqual(found[count:], [("import", "app.js", "./config", "")] if count < size else [])
+                self.assertEqual(len(found), size if count == size else count + 1)
+
+    def test_a_moved_or_rewritten_callback_adds_no_supplement(self):
+        first, second = self.callback("a"), self.callback("b")
+        config = {"config.js": "export const a = 1;\n"}
+        # Without a removed line naming the module, the same new callback is a supplement.
+        base = self.commit({**config, "app.js": first})
+        head = self.commit({**config, "app.js": first + second})
+        self.assertEqual([signal[2:] for signal in edit_evidence.signals(*self.changed(base, head))], [("./config", "")])
+        self.assertEqual(self.evidence(base, head), ["Import target config.js:1: export const a = 1;"])
+        # A removed line naming it as a relative path in quotes, in this file or in any other changed
+        # file, is a move or a rewrite: the same callback then adds nothing. Another spelling of the
+        # module's path counts too.
+        old = 'const c = require("./config");\n'
+        for name, before, after in (("same file", {**config, "app.js": old + first}, {**config, "app.js": first + second}),
+                                    ("other file", {**config, "app.js": first, "other.js": old},
+                                     {**config, "app.js": first + second, "other.js": ""}),
+                                    ("spelt with its extension", {**config, "app.js": 'x(require("./config.js"));\n' + first},
+                                     {**config, "app.js": first + second})):
+            with self.subTest(removed=name):
+                base, head = self.commit(before), self.commit(after)
+                self.assertEqual(edit_evidence.signals(*self.changed(base, head)), [])
+                self.assertEqual(self.evidence(base, head), [])
+        # So does a file the patch deletes, which the prompt shows no line of at all.
+        base = self.commit({**config, "app.js": first, "gone.js": old})
+        self.git("rm", "-q", "gone.js")
+        head = self.commit({"app.js": first + second})
+        self.assertEqual(edit_evidence.signals(*self.changed(base, head)), [])
+        self.assertEqual(self.evidence(base, head), [])
+
+    def test_a_require_added_whole_at_top_level_or_in_a_named_function_is_not_a_supplement(self):
+        first = self.callback("a")
+        base = self.commit({"config.js": "export const a = 1;\n", "app.js": 'require("./config");\n' + first})
+        head = self.commit({"app.js": 'require("./config");\n' + first + 'require("./config");\n'})
+        self.assertEqual(edit_evidence.signals(*self.changed(base, head)), [])  # Top level: known there, no callback.
+        base = self.commit({"config.js": "export const a = 1;\n", "app.js": first + "function b() {\n}\n"})
+        head = self.commit({"app.js": first + 'function b() {\n  const c = require("./config");\n}\n'})
+        # A named function is another scope: main already credits the import there, once.
+        self.assertEqual([signal[2:] for signal in edit_evidence.signals(*self.changed(base, head))], [("./config", "")])
+        self.assertEqual(self.evidence(base, head), ["Import target config.js:1: export const a = 1;"])
+
+    def test_thousands_of_sibling_callbacks_cost_one_bisect_each(self):
+        size = 3000
+        first = self.callback("seed", "./m")
+        more = "".join(self.callback(f"t{i}", "./m") for i in range(size))
+        base = self.commit({"app.js": first})
+        head = self.commit({"app.js": first + more})
+        files, anchors, blobs = self.changed(base, head)
+        with patch.object(edit_evidence, "bisect_left", wraps=edit_evidence.bisect_left) as searched:
+            started = edit_evidence.time.monotonic()
+            found = edit_evidence.signals(files, anchors, blobs)
+            elapsed = edit_evidence.time.monotonic() - started
+        self.assertEqual(found, [("import", "app.js", "./m", "")])  # One supplement: all name one module.
+        self.assertLess(elapsed, 2)  # A guard against an accidental quadratic walk.
+        self.assertLessEqual(searched.call_count, size)  # One bisect per callback the regular pass skipped.
+
     def test_a_symbolic_link_is_not_taken_for_a_module_by_its_name(self):
         # What a link is depends on its target, which is not read: a link to the package looked for, and
         # one to a shell script, hide nothing.
