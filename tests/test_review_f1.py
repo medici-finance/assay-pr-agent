@@ -35,6 +35,7 @@ options = pathlib.Path(os.environ["HOME"])
 is_contracts = "Independent contract" in prompt
 path = "y.py" if is_contracts and (options / "split").exists() else "x.py"
 offset = 1000 if (options / "empty-read").exists() else 1
+untied = (options / "untied").exists()
 window = {"limit": 1} if (options / "header-only").exists() else {}
 requests = [{"jsonrpc":"2.0", "id":i, "method":"tools/call", "params":{"name":name,"arguments":args}}
             for i, (name, args) in enumerate([("list_changed", {}), ("diff", {"path":path,"start_line":offset,**window}),
@@ -54,10 +55,31 @@ if failed:
     sys.exit(1)
 finding = {"file":"x.py","start_line":1,"end_line":1,"message":"The caller breaks.","severity":"high",
            "changed_file":"x.py","changed_line":1}
+findings = [finding, dict(finding, end_line=99)]
+if untied:
+    # A finding on a file the change does not touch, which names a line of that file as its cause.
+    findings.append(dict(finding, file="notes.md", message="The notes are wrong.", changed_file="notes.md"))
 pathlib.Path(argv[argv.index("--output-last-message")+1]).write_text(json.dumps(
-    {"evidence_complete":not (options / "missing-evidence").exists(), "findings":[finding, dict(finding, end_line=99)]}))
+    {"evidence_complete":not (options / "missing-evidence").exists(), "findings":findings}))
 '''
 
+
+# The comment posted for the review with dropped findings that test_the_comment_is_unchanged_by_what_a_dropped_row_records
+# runs, as main posted it, with the head it names replaced.
+MAIN_COMMENT = """Codex review of <head>
+reviewed
+Assay F1: General and Contracts, with no input-token budget. Static scanners and CI reports are not part of Assay F1.
+General pass: called.
+Contracts pass: called.
+Dropped 2 model findings: invalid head anchor or message.
+Dropped 2 model findings: not tied to a changed hunk.
+- ` x.py `:1 — [High] ` Regression `. ` The caller breaks. `
+
+Receipt: 2 model calls. No input-token budget; the CLI reported 200 input and 40 cache read and 14 output tokens.
+Coverage: opened diffs for 1 of 1 changed paths. Findings: 1 model and 0 static; 4 dropped; 0 without a quote to check. Checks: 0 of 0 complete.
+
+Review by [Assay PR Agent](https://pr-agent.assay.guide/) ` dev ` · Codex CLI ` gpt-6.2-sol `.
+"""
 
 class F1Tests(unittest.TestCase):
     def setUp(self):
@@ -72,6 +94,7 @@ class F1Tests(unittest.TestCase):
         self.git = git
         git("init", "-q")
         (self.repo / "x.py").write_text("old\n")
+        (self.repo / "notes.md").write_text("notes\n")
         git("add", ".")
         git("commit", "-qm", "before")
         self.base = git("rev-parse", "HEAD")
@@ -129,6 +152,21 @@ class F1Tests(unittest.TestCase):
         self.assertIn("200 input", posted.call_args.args[3])
         self.assertIn("1 of 1 changed paths", posted.call_args.args[3])
         self.assertEqual(self.call("--estimate")[1]["model_invocations"], 0)
+
+    def test_the_comment_is_unchanged_by_what_a_dropped_row_records(self):
+        """The text posted for a review with dropped findings is the one posted before the rows gained their
+        fields and reasons: the retry keys hold it, and the report is where the reasons are read."""
+        os.environ.update(REVIEW_F1_ENABLED="1", REVIEW_MAX_INPUT_TOKENS="1")
+        profile = self.root / "login/codex"
+        profile.mkdir(parents=True)
+        (profile / "untied").touch()
+        code, report = self.call()
+        self.assertEqual((code, report["state"]), (0, "reviewed"), report)
+        self.assertEqual(len(report["dropped"]), 4)
+        with patch.object(cli, "post_comment") as posted:
+            cli.publish("acme/repo#1", report["head"], report)
+        text = posted.call_args.args[3].replace(report["head"], "<head>")
+        self.assertEqual(text, MAIN_COMMENT)
 
     def test_failed_second_pass_keeps_first_findings_and_both_costs(self):
         os.environ["REVIEW_F1_ENABLED"] = "1"
