@@ -2847,6 +2847,9 @@ def execute_review(args, verification_resources):
     # Made from the patch alone, ahead of any model call: no model, verifier, cap or guidance can drop them.
     # Every changed file is checked, including those outside --path: a narrower scope cannot hide one.
     report["policy_findings"] = policy.findings(all_files)
+    if static:
+        # Before the walkthrough, which records the checks the review ran at the head as its evidence.
+        report["static_checks"] = [static[key] for key in sorted(static)]
     offer_walkthrough(args, report, all_files, change, (checkout, patch_base, base_checkout))
     # The change's own claims, checked the same way: from the diff and description alone, as advisories.
     try:
@@ -2878,8 +2881,6 @@ def execute_review(args, verification_resources):
             decisive=report["estimated_input_tokens"])
         if lane_row is not None:
             report["estimated_input_tokens"] += report["pre_existing_model_advisories"]["estimated_input_tokens"]
-    if static:
-        report["static_checks"] = [static[key] for key in sorted(static)]
     if settings is not None:
         report["setting_references"] = settings
     if backend == "cursor" and os.getenv("REVIEW_CURSOR_TEAM_ID"):
@@ -3084,6 +3085,9 @@ def execute_review(args, verification_resources):
     failed_coverage = sorted(planned_paths - coverage.keys())
     counts["failed"] = len(failed_coverage)
     report.update(degraded=degraded, failed_coverage=failed_coverage)
+    if "walkthrough" in report:
+        # The coverage the walkthrough carries is settled only now, with the passes over: it was made before them.
+        report["walkthrough"]["coverage"] = walkthrough.coverage_of(report, coverage.keys())
     if has_text and not completed:
         return dict(report, state="model-unavailable", error=last_error), 2
     if report["delivered"] == "max":
@@ -3124,6 +3128,10 @@ def offer_walkthrough(args, report, files, change, checkouts=None):
     failure here leaves the review as it would have been without the setting. `checkouts` is the review's
     checkout, the patch's base commit and the base checkout: changed Python files are read whole at the
     head and at that base commit, never by a branch name.
+
+    The plan is made from a `walkthrough.StoryInput` bound to the change's head and recording its base that carries the
+    review's coverage and the checks it ran at the head, both read from the report as it stands here. The
+    passes have not run yet, so the coverage settles after them, where the report's does.
     """
     args.walkthrough_first = False
     project = getattr(args, "forge_project", None)
@@ -3143,7 +3151,10 @@ def offer_walkthrough(args, report, files, change, checkouts=None):
         if checkouts:
             checkout, patch_base, base_checkout = checkouts
             read = walkthrough.reader(checkout, change.head, patch_base, (base_checkout,))
-        plan = walkthrough.plan(files, change.head, change.base or "", read)
+        packet = walkthrough.story_input(files, change.head, change.base or "",
+                                         coverage=walkthrough.coverage_of(report),
+                                         evidence=walkthrough.evidence_of(report))
+        plan = walkthrough.plan(packet, read)
         if walkthrough.decide(mode, plan, first, change.head):
             report["walkthrough"] = dict(plan, mode=mode)
     except walkthrough.Unread as err:
