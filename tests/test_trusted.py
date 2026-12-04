@@ -42,12 +42,19 @@ PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n]*?[ \t]+)?['"]
 # Outside code, require a history-changing option or refspec on the same line.
 # A URL or conventional remote may stand alone. A custom name requires a separate ref
 # so a phrase such as "git push with --force" is not classified as a recipe.
+PROSE_GIT_VALUE = r"""(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\s'"`;&|]+)"""
+PROSE_GIT_GLOBAL = rf"(?:-[Cc][ \t]*|--(?:git-dir|work-tree)(?:=|[ \t]+)){PROSE_GIT_VALUE}"
 PROSE_REMOTE = r"""(?:origin|upstream|<remote>|(?:https?://|ssh://|[\w.-]+@[\w.-]+:)[^\s<>'"]+)"""
 PROSE_REF = r"(?:[\w./@][\w./@:-]*|<(?:branch|ref)>)"
+PROSE_PUSH_FLAGS = ("force", "force-with-lease", "force-if-includes", "delete", "mirror", "prune")
+# Treat abbreviated spellings conservatively, with a boundary at the end of each flag.
+PROSE_PUSH_FLAG_PREFIXES = "|".join(sorted({
+    flag[:length] for flag in PROSE_PUSH_FLAGS for length in range(2, len(flag) + 1)
+}))
 PROSE_PUSH = re.compile(
-    r"(?<![\w.-])(git(?:-push|[ \t]+push))"
+    rf"(?<![\w.-])(git(?:-push|(?:[ \t]+{PROSE_GIT_GLOBAL})*[ \t]+push))"
     rf"(?:[ \t]+{PROSE_REMOTE}(?:[ \t]+{PROSE_REF})?|[ \t]+[\w][\w.-]*[ \t]+{PROSE_REF})?"
-    r"""[ \t]+['"]?(?:--(?:force(?:-with-lease|-if-includes)?|delete|mirror|prune)(?![\w-])"""
+    rf"""[ \t]+['"]?(?:--(?:{PROSE_PUSH_FLAG_PREFIXES})(?![\w-])"""
     r"|-[A-Za-z]*[fd][A-Za-z]*(?![\w-])|[+:][\w./<])"
 )
 
@@ -695,7 +702,11 @@ class RecipeTests(unittest.TestCase):
                      "Run git push https://example.com/team/project.git --force topic.",
                      "Run git push ssh://git@example.com/team/project.git topic --force.",
                      "Run git push git@example.com:team/project.git --force topic.",
-                     "Run git push staging topic --force."):
+                     "Run git push staging topic --force.",
+                     "Run git -C 'work tree' -c core.pager=cat push origin --force.",
+                     "Run git --git-dir=.git --work-tree . push upstream topic --dele.",
+                     "Run git push --force-with-l upstream topic.",
+                     "Run git push --mirr origin."):
             with self.subTest(text=text):
                 count, unexpected = documented_push_recipes(f"{allowed}\n\n{text}")
                 self.assertEqual(count, 1)
@@ -703,6 +714,9 @@ class RecipeTests(unittest.TestCase):
         for text in ("A git push updates the remote branch.",
                      "Run git push upstream topic.",
                      "Never use git push with --force.",
+                     "Never use git -C repo push with --dele.",
+                     "Run git -C repo log --grep push --mirr.",
+                     "Run git push --forceful logging checks.",
                      "The term \\`git push\\` describes publishing a branch."):
             with self.subTest(text=text):
                 self.assertEqual(documented_push_recipes(f"{allowed}\n\n{text}"), (1, []))
