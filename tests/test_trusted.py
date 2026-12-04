@@ -59,15 +59,22 @@ def _read_push_arguments(text, start):
 
     def end_word():
         nonlocal at_word_start
-        if word and word[0] in "-+:":  # an option, or a refspec that forces or deletes
-            found.append("".join(word))
+        # A word is reported for what it shows between its substitutions, and as the shell would pass it, joined.
+        parts = "".join(word).split("\x00")
+        for shown in dict.fromkeys([*parts, *(["".join(parts)] if len(parts) > 1 else [])]):
+            if shown and shown[0] in "-+:":  # an option, or a refspec that forces or deletes
+                found.append(shown)
         word.clear()
         at_word_start = True
 
     while i < len(text):
         char = text[i]
         if char == "`":
-            break
+            # A backtick ends the code span, unless the word's quote closes later on the line: a backtick can be
+            # a path's own character. A quote left open past it was never the shell's word.
+            closes = text.find(quote, i + 1) if quote else -1
+            if not quote or closes == -1 or "\n" in text[i:closes]:
+                break
         if char == "\\" and i + 1 < len(text):
             word.append(text[i + 1])
             at_word_start = False
@@ -77,6 +84,7 @@ def _read_push_arguments(text, start):
             quotes.append(quote)
             quote = ""
             depth += 1
+            word.append("\x00")  # what a substitution prints is not what the document shows beside it
             at_word_start = False
             i += 2
             continue
@@ -102,6 +110,7 @@ def _read_push_arguments(text, start):
             if char == ")":
                 depth -= 1
                 quote = quotes.pop()
+                word.append("\x00")
                 at_word_start = False
             elif char.isspace():
                 end_word()
@@ -779,6 +788,15 @@ class RecipeTests(unittest.TestCase):
         # A push quoted inside another command's argument is that command's string, not a push of its own.
         self.assertEqual(history_dropping_pushes('then `git push <remote> -o "git push --force"` and stop'),
                          [('git push <remote> -o "git push --force"', "-o")])
+        # A substitution's own text does not hide the word it sits in: what the shell passes is read beside what
+        # the document shows.
+        self.assertEqual([what for _, what in
+                          history_dropping_pushes('then `git push "$(true)"--force <branch>` and stop')], ["--force"])
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            "then `git push <remote> $(echo x)--force <branch>` and stop")], ["--force"])
+        # A backtick inside a quoted word is the word's, so the command is read on past it.
+        self.assertEqual([what for _, what in history_dropping_pushes(
+            "then `git push './repo`backup' --force <branch>` and stop")], ["--force"])
         # Far into a document, only what comes before the push is read as git's own options: an option
         # after the push is its own and is not reported a second time as a configuration.
         self.assertEqual([what for _, what in history_dropping_pushes(("some text\n" * 400) +
