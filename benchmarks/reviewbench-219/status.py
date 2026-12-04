@@ -14,7 +14,7 @@ from statistics import mean, median
 import sys
 from zoneinfo import ZoneInfo
 
-from review_output import agent_name, candidate_findings, digest
+from review_output import agent_name, candidate_findings, digest, scoreable
 
 root=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parent
 tiers=("regular","max")
@@ -45,6 +45,13 @@ def candidate_receipt(tier, key, candidate, receipts, hashes):
         if digest(raw) == receipt_hash:
             return json.loads(raw)
     raise ValueError("score, candidate, and reviewer receipt do not match")
+def last_failed_attempt(tier, key):
+    paths = (root / tier / "attempts" / key).glob("*.json")
+    for path in sorted(paths, key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True):
+        receipt = json.loads(path.read_bytes())
+        if not scoreable(receipt):
+            return receipt
+    return None
 def ratio(n,d):
     return n/d if d else None
 def harmonic(p,r):
@@ -137,10 +144,9 @@ receipts, receipt_hashes = {}, {}
 for tier in tiers:
     receipts[tier], receipt_hashes[tier] = receipt_rows(tier)
 candidates={t:{p.stem for p in (root/t/"findings").glob("*.json")} for t in tiers}
-paired=sorted(set(scores["regular"]) & set(scores["max"]))
 manifest=json.loads((root/"manifest.json").read_text())
 expected={f"{p['nwo'].replace('/','_')}_{p['pr_number']}-{p['head'][:8]}" for p in manifest}
-assert len(expected)==219 and set(paired)<=expected
+assert len(expected)==219
 legacy = "14d0db62bfb9"
 pin_path = root / "assay-pin.json"
 try:
@@ -151,30 +157,43 @@ pin = json.loads(raw_pin) if raw_pin is not None else {"commit": legacy, "tag": 
 
 for tier in tiers:
     if raw_pin is not None:
-        for key, score in scores[tier].items():
+        if set(scores[tier]) - candidates[tier]:
+            raise ValueError("score has no published candidate")
+        for key in sorted(candidates[tier]):
             raw_candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
             candidate = json.loads(raw_candidate)
-            if score.get("candidate_sha256") != digest(raw_candidate):
-                raise ValueError("score, candidate, and reviewer receipt do not match")
             receipt = candidate_receipt(tier, key, candidate, receipts[tier], receipt_hashes[tier])
             agent = agent_name(tier, receipt["benchmark"]["model"])
             expected_findings = candidate_findings(receipt["findings"], agent)
-            if (receipt["benchmark"]["requested_tier"] != tier or candidate.get("agent") != agent
+            if (not scoreable(receipt) or receipt["benchmark"]["requested_tier"] != tier or candidate.get("agent") != agent
                     or json.dumps(candidate.get("findings"), sort_keys=True) != json.dumps(expected_findings, sort_keys=True)):
                 raise ValueError("candidate findings differ from the normalized reviewer receipt")
             receipts[tier][key] = receipt
+            if key in scores[tier]:
+                scored_hash = scores[tier][key].get("candidate_sha256")
+                if not isinstance(scored_hash, str) or not re.fullmatch("[a-f0-9]{64}", scored_hash):
+                    raise ValueError("invalid score candidate hash")
+                if scored_hash != digest(raw_candidate):
+                    # A replacement candidate needs a fresh judgment even if the earlier score still exists.
+                    del scores[tier][key]
+        for key in sorted(expected - candidates[tier]):
+            failed = last_failed_attempt(tier, key)
+            if failed is not None:
+                receipts[tier][key] = failed
     for receipt in receipts[tier].values():
         meta = receipt["benchmark"]
         if meta["assay_commit"] != pin["commit"] or meta.get("assay_tag") != pin["tag"]:
             raise ValueError("review receipt differs from run's Assay pin")
+paired=sorted(set(scores["regular"]) & set(scores["max"]))
+assert set(paired)<=expected
 stamp=datetime.now(ZoneInfo("America/Chicago")).strftime("%Y-%m-%d %H:%M %Z")
 summary={"updated":stamp,"public_prs":219,"paired_scored":len(paired),"reviewer_model":"Codex GPT-6.2 Sol","judge_model":"Codex GPT-6.2 Sol","reviewbench_commit":"86b8fd643e7bbcf41d1cdddd54cc450a420075d1","assay_commit":pin["commit"],"tiers":{}}
 if pin["tag"] is not None:
     summary["assay_tag"] = pin["tag"]
 lines=["# Assay on ReviewBench","",f"Updated {stamp}. Both tiers have grounded scores on **{len(paired)} of 219 PRs**.","",
        "Assay regular and max use Codex GPT-6.2 Sol through the ChatGPT subscription. Both tiers see the same frozen pull requests and run with fresh caches. The separate, tool-free matching judge also uses Codex GPT-6.2 Sol.","",
-       "| Tier | Reviews completed | PRs scored | Paired findings | Model calls on paired PRs | Median review time on paired PRs |",
-       "|---|---:|---:|---:|---:|---:|"]
+       "| Tier | Reviews completed | Awaiting judgment | Failed without a candidate | PRs scored | Paired findings | Model calls on paired PRs | Median review time on paired PRs |",
+       "|---|---:|---:|---:|---:|---:|---:|---:|"]
 scorelines=["| Severity | Tier | Grounded precision | Strict precision | Grounded recall | Grounded F1 | Golden findings detected |","|---|---|---:|---:|---:|---:|---:|"]
 # One ledger row per PR and tier: the judge's counts, the receipt's usage, and what the receipt says the
 # pipeline did to the findings. A receipt without a field leaves its cell blank.
@@ -184,13 +203,16 @@ for t in tiers:
     recorded=[receipts[t][k] for k in paired]
     duration=[r["benchmark"]["elapsed_seconds"] for r in recorded]
     d={"completed":len(candidates[t]),"scored":len(scores[t]),"paired_findings":sum(scores[t][k]["findings"] for k in paired),
+       "awaiting_judgment":len(candidates[t] - scores[t].keys()),
+       "failed_without_candidate":sum(not scoreable(r) for key,r in receipts[t].items() if key not in candidates[t]),
+       "review_outcomes":dict(Counter(r.get("state") or "unknown" for r in receipts[t].values())),
        "paired_model_calls":sum(r.get("model_invocations",0) for r in recorded),
        "paired_outcomes":dict(Counter(r["state"] for r in recorded)),"delivered_tiers":dict(Counter(str(r.get("delivered")) for r in recorded)),
        "median_seconds":median(duration) if duration else None,
        "reported_tokens":{field:sum((r.get("model_usage") or {}).get(field,0) for r in recorded) for field in ("input_tokens","cached_input_tokens","output_tokens")},"grounded":{}}
     summary["tiers"][t]=d
     seconds=f'{d["median_seconds"]:.1f} s' if duration else "—"
-    lines.append(f'| {t} | {d["completed"]}/219 | {d["scored"]}/219 | {d["paired_findings"]} | {d["paired_model_calls"]} | {seconds} |')
+    lines.append(f'| {t} | {d["completed"]}/219 | {d["awaiting_judgment"]} | {d["failed_without_candidate"]} | {d["scored"]}/219 | {d["paired_findings"]} | {d["paired_model_calls"]} | {seconds} |')
     for severity in severities:
         subset=[scores[t][k]["strata"][severity] for k in paired]
         counts={c:sum(r[c] for r in subset) for c in ("goldenTP","coveredTP","matched","matchedTP")}

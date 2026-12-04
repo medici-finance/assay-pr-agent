@@ -48,20 +48,28 @@ def candidate_findings(findings, agent):
     ]
 
 
+def scoreable(report):
+    state = report.get("state")
+    # A deterministic abstention is a real reviewer outcome.
+    return (state in {"reviewed", "partial", "degraded", "empty"}
+            or (state == "over-budget" and not report["findings"] and report.get("model_invocations") == 0))
+
+
 def record_review(directory, key, report, pr, agent):
     """Save every attempt and publish findings only for scoreable review outcomes."""
     raw = json_bytes(report)
     attempt = uuid.uuid4().hex
     write_atomic(directory / "attempts" / key / (attempt + ".json"), raw, immutable=True)
-    state = report.get("state")
-    # A deterministic abstention is a real reviewer outcome.
-    abstained = state == "over-budget" and not report["findings"] and report.get("model_invocations") == 0
-    if not abstained and state not in {"reviewed", "partial", "degraded", "empty"}:
+    if not scoreable(report):
         return None
     findings = candidate_findings(report["findings"], agent)
     candidate = dict(pr=pr, agent=agent, findings=findings, receipt_attempt=attempt, receipt_sha256=digest(raw))
     # The candidate commits the publication and identifies the exact receipt.
     # Refresh the convenience copy only after the candidate is visible.
     write_atomic(directory / "findings" / (key + ".json"), json_bytes(candidate))
-    write_atomic(directory / "receipts" / (key + ".json"), raw)
+    try:
+        write_atomic(directory / "receipts" / (key + ".json"), raw)
+    except OSError:
+        # The candidate is committed and can be scored using its attempt receipt.
+        pass
     return len(findings)

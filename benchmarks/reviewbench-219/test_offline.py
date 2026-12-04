@@ -455,19 +455,36 @@ time.sleep(60)
                 # The candidate can commit even if the process stops before updating the convenience copy.
                 report = json.loads(original_receipt)
                 report["model_invocations"] = 7
+                ungraded_key = "owner_repo2_3-00000000"
+                ungraded_copy = run / "regular/receipts" / (ungraded_key + ".json")
                 write_atomic = review_output.write_atomic
                 def interrupted_copy(path, raw, **kwargs):
-                    if path == receipt_path:
+                    if path in {receipt_path, ungraded_copy}:
                         raise OSError("interrupted before refreshing receipt copy")
                     return write_atomic(path, raw, **kwargs)
                 with patch.object(review_output, "write_atomic", interrupted_copy):
-                    with self.assertRaisesRegex(OSError, "interrupted before refreshing receipt copy"):
-                        record_review(run / "regular", "owner_repo0_1-00000000", report, {}, candidate["agent"])
+                    self.assertEqual(record_review(run / "regular", "owner_repo0_1-00000000",
+                                                   report, {}, candidate["agent"]), 1)
+                    self.assertEqual(record_review(run / "regular", ungraded_key,
+                                                   dict(report, state="degraded"), {}, candidate["agent"]), 1)
                 self.assertEqual(receipt_path.read_bytes(), original_receipt)
+                self.assertFalse(ungraded_copy.exists())
+                failed = dict(report, state="model-unavailable", findings=[])
+                self.assertIsNone(record_review(run / "regular", "owner_repo1_2-00000000", failed,
+                                                {}, candidate["agent"]))
+                self.assertIsNone(record_review(run / "regular", ungraded_key, failed, {}, candidate["agent"]))
+                runpy.run_path(status, run_name="status")
+                results = json.loads((run / "results.json").read_bytes())
+                regular = results["tiers"]["regular"]
+                self.assertEqual((results["paired_scored"], regular["completed"], regular["scored"]), (0, 2, 0))
+                self.assertEqual(regular["awaiting_judgment"], 2)
+                self.assertEqual(regular["failed_without_candidate"], 1)
+                self.assertEqual(regular["review_outcomes"], {"reviewed": 1, "degraded": 1, "model-unavailable": 1})
                 score["candidate_sha256"] = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
                 score_path.write_text(json.dumps(score))
                 runpy.run_path(status, run_name="status")
                 results = json.loads((run / "results.json").read_bytes())
+                self.assertEqual(results["tiers"]["regular"]["awaiting_judgment"], 1)
                 self.assertEqual(results["tiers"]["regular"]["paired_model_calls"], 7)
 
     def test_status_leaves_a_missing_receipt_field_blank_and_says_so(self):
