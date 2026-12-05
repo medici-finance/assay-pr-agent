@@ -24,6 +24,8 @@ ONE = "src/a.py:1:5: error[invalid-assignment] Cannot assign to a method"
 TWO = "src/a.py:2:9: warning[redundant-condition] `None` is always falsy"
 KNOWN_ONE = "src/a.py: error[invalid-assignment] Cannot assign to a method"
 KNOWN_TWO = "src/a.py: warning[redundant-condition] `None` is always falsy"
+# The stub ty answers --version with the version pyproject.toml pins: the script refuses any other.
+VERSION = "ty %s (abc 2026-01-01)" % re.search(r'"ty==(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text())[1]
 PATHS = ("src/**", "pyproject.toml", "uv.lock", "ci/ty_check.py", "ci/ty-baseline.txt", ".github/workflows/ty.yml")
 
 
@@ -35,7 +37,7 @@ def load():
     return module
 
 
-def check(report, code, *, baseline=None, version="ty 9.9.9 (abc 2026-01-01)", version_code=0,
+def check(report, code, *, baseline=None, version=VERSION, version_code=0,
           cause="", env_extra=None, arguments=(), missing=False, before="", timeout=30):
     """Runs the script against a ty stub that answers `--version` with `version` (exiting `version_code`)
     and a check with `report` (the lines) and exit `code`, after running the shell `before`.
@@ -70,10 +72,10 @@ def check(report, code, *, baseline=None, version="ty 9.9.9 (abc 2026-01-01)", v
 
 
 def write_ty(directory, report, code=1):
-    """A ty stub in `directory`: a fixed version, then `report` and exit `code` from a check."""
+    """A ty stub in `directory`: a fixed version, then `report` and exit `code` from a check, as it is."""
     ty = Path(directory, "ty")
-    ty.write_text("#!/bin/sh\ncase \"$1\" in\n  --version) echo 'ty 9.9.9 (x)';;\n  *) printf %s; exit %d;;\nesac\n"
-                  % (shlex.quote("".join(line + "\n" for line in report)), code))
+    ty.write_text("#!/bin/sh\ncase \"$1\" in\n  --version) echo %s;;\n  *) printf %%s %s; exit %d;;\nesac\n"
+                  % (shlex.quote(VERSION), shlex.quote("".join(line + "\n" for line in report)), code))
     ty.chmod(0o755)
     return str(ty)
 
@@ -86,7 +88,7 @@ class ReportTests(unittest.TestCase):
     def test_a_reported_diagnostic_does_not_fail_and_the_new_one_is_named(self):
         run, _ = check(lines([ONE, TWO]), 1, baseline=[KNOWN_TWO])
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("ty 9.9.9 (abc 2026-01-01): 2 diagnostics (1 errors, 1 warnings); "
+        self.assertIn(VERSION + ": 2 diagnostics (1 errors, 1 warnings); "
                       "1 new, 0 resolved, 1 in ", run.stdout)
         self.assertIn("New diagnostics, not in the baseline:\n  " + ONE + "\n", run.stdout)
         self.assertNotIn("\n  " + TWO + "\n", run.stdout)
@@ -145,11 +147,48 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("Baseline written", run.stdout)
         self.assertEqual(written.splitlines()[1:], [KNOWN_ONE])
 
+    def test_a_ty_that_is_not_the_pinned_version_does_not_check(self):
+        # A baseline is only comparable with the ty that wrote it.
+        run, written = check(lines([ONE]), 1, baseline=[KNOWN_ONE], version="ty 9.9.9 (x)", arguments=["--update-baseline"])
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("ty 9.9.9 (x) is not the ty pyproject.toml pins (ty %s)." % VERSION.split()[1], run.stderr)
+        self.assertIn("This is not a type diagnostic.", run.stderr)
+        self.assertNotIn("diagnostics (", run.stdout)
+        self.assertEqual(written.splitlines()[1:], [KNOWN_ONE])
+
+    def test_a_warning_whose_message_quotes_an_error_is_counted_as_a_warning(self):
+        quoted = 'src/a.py:2:9: warning[redundant-condition] `x` is `: error[y]`'
+        run, _ = check(lines([quoted, ONE]), 1)
+        self.assertIn("2 diagnostics (1 errors, 1 warnings); 2 new", run.stdout)
+
+    def test_a_message_holding_another_kind_of_line_break_stays_one_diagnostic(self):
+        whole = "src/a.py:1:5: error[invalid-assignment] Cannot assign to a method \u2028 of `a`"
+        run, _ = check(lines([whole]), 1, env_extra={"GITHUB_ACTIONS": "true"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("1 diagnostics (1 errors, 0 warnings); 1 new", run.stdout)
+        self.assertIn("::warning file=src/a.py,line=1,col=5,", run.stdout)
+
+    def test_a_path_github_could_not_read_as_a_property_is_listed_and_not_annotated(self):
+        for path in ("src/a,b.py", "src/a::b.py"):
+            with self.subTest(path=path):
+                [line] = [ONE.replace("src/a.py", path)]
+                run, _ = check(lines([line]), 1, env_extra={"GITHUB_ACTIONS": "true"})
+                self.assertEqual(run.returncode, 0, run.stderr)
+                self.assertIn("\n  " + line + "\n", run.stdout)
+                self.assertNotIn("::warning", run.stdout)
+                self.assertIn("  (not annotated: GitHub could not read this path as one)", run.stdout)
+
+    def test_actions_is_told_that_the_annotations_are_not_the_whole_list(self):
+        run, _ = check(lines([ONE]), 1, env_extra={"GITHUB_ACTIONS": "true"})
+        self.assertIn("GitHub shows only some of these as annotations; this list is the complete one.", run.stdout)
+        run, _ = check(lines([ONE]), 1)
+        self.assertNotIn("shows only some", run.stdout)
+
     def test_only_the_first_line_of_the_version_is_printed_at_column_0(self):
         # The rest of what `--version` wrote is not echoed unindented, where Actions reads `::` as a command.
-        run, _ = check(lines([ONE]), 1, version="ty 9.9.9 (x)\n::error title=ty::forged\n")
+        run, _ = check(lines([ONE]), 1, version=VERSION + "\n::error title=ty::forged\n")
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertTrue(run.stdout.startswith("ty 9.9.9 (x): 1 diagnostics (1 errors, 0 warnings); 1 new, 0 resolved, "
+        self.assertTrue(run.stdout.startswith(VERSION + ": 1 diagnostics (1 errors, 0 warnings); 1 new, 0 resolved, "
                                               "0 in "), run.stdout)
         self.assertNotIn("::error", run.stdout)
 
@@ -217,11 +256,14 @@ class FailedRunTests(unittest.TestCase):
             ty = write_ty(tmp, lines([ONE]))
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                # A path under a regular file is no baseline to read, and cannot be written either.
-                (Path(tmp) / "file").write_text("")
-                code = module.main(["--ty", ty, "--baseline", tmp + "/file/baseline", "--update-baseline"])
+                # A baseline that can be read and not written.
+                readonly = Path(tmp, "baseline.txt")
+                readonly.write_text("# known\n" + KNOWN_ONE + "\n")
+                readonly.chmod(0o444)
+                code = module.main(["--ty", ty, "--baseline", str(readonly), "--update-baseline"])
             self.assertEqual(code, 2)
             self.assertIn("the baseline could not be written:", err.getvalue())
+            self.assertIn("This is not a type diagnostic.", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
             self.assertNotIn("Baseline written", out.getvalue())
 
@@ -233,6 +275,17 @@ class FailedRunTests(unittest.TestCase):
                 self.assertEqual(module.main(["--ty", ty, "--baseline", tmp]), 2)
         self.assertIn("is not a regular file", err.getvalue())
         self.assertIn("the baseline could not be read", err.getvalue())
+
+    def test_a_baseline_under_a_regular_file_is_not_read_as_absent(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            (Path(tmp) / "file").write_text("")
+            link = Path(tmp, "file", "baseline.txt")
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(link)]), 2)
+            self.assertIn("cannot be read", err.getvalue())
+            self.assertIn("This is not a type diagnostic.", err.getvalue())
 
     def test_a_baseline_whose_link_points_at_nothing_fails_and_is_not_created(self):
         module = load()

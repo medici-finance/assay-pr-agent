@@ -17,8 +17,10 @@ import argparse
 import collections
 import os
 import re
+import stat
 import subprocess
 import sys
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -48,11 +50,30 @@ def run(command, *arguments):
                           encoding="utf-8", errors="replace", timeout=TIMEOUT)
 
 
+def lines(text):
+    """What a run wrote, one entry per line. Only LF ends a line: a message that holds another kind of line
+    break (ty quotes source text) stays one diagnostic instead of becoming an unreadable one."""
+    return text.split("\n")[:-1] if text.endswith("\n") else text.split("\n")
+
+
+def pinned_version():
+    """The ty version pyproject.toml pins, or None when it cannot be read."""
+    try:
+        dev = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]["dev"]
+    except (OSError, KeyError, ValueError):
+        return None
+    try:
+        [pin] = [re.fullmatch(r"ty==(\d+\.\d+\.\d+)", entry) for entry in dev if entry.startswith("ty==")]
+    except ValueError:
+        return None
+    return pin and pin[1]
+
+
 def parse(output):
     """The diagnostics of a concise report and the count ty gives them, or None when the report cannot be
     read: a line that is neither a diagnostic nor the summary ty ends a report with."""
     found, count, complete = [], 0, False
-    for line in output.splitlines():
+    for line in lines(output):
         if line == "All checks passed!":
             complete = True
             continue
@@ -73,7 +94,11 @@ def key(diagnostic):
 
 
 def annotation(diagnostic):
+    """The diagnostic as a workflow command, or None when its path could not be read as one: the runner
+    separates properties with commas and ends them at `::`, and offers no escape for either."""
     match = DIAGNOSTIC.match(diagnostic)
+    if "," in match["path"] or "::" in match["path"]:
+        return None
     escape = lambda text: text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     return ("::warning file=%s,line=%s,col=%s,title=%s::%s" % (
         escape(match["path"]), match["line"], match["column"],
@@ -83,7 +108,7 @@ def annotation(diagnostic):
 def show(*streams):
     """What ty wrote on a failed run, each line indented: no line of it can begin a workflow command."""
     for stream in streams:
-        for line in stream.splitlines():
+        for line in lines(stream):
             print("  " + line, file=sys.stderr)
 
 
@@ -93,11 +118,15 @@ def read_baseline(baseline):
     Raises OSError (or UnicodeDecodeError) when a baseline is there and cannot be read: a path that
     is not a regular file must not pass for an empty list, which would report everything as new.
     """
-    if not os.path.lexists(baseline):  # a dangling link is there, and is not a regular file
+    try:
+        details = baseline.lstat()  # the link itself: one that points at nothing is there, and no file
+    except FileNotFoundError:
         return collections.Counter()
-    if not baseline.is_file():
+    except OSError as error:  # a parent that is a file, a loop of links
+        raise OSError("%s cannot be read: %s" % (baseline, error.strerror))
+    if not stat.S_ISREG(details.st_mode):
         raise OSError("%s is not a regular file" % baseline)
-    return collections.Counter(line for line in baseline.read_text(encoding="utf-8-sig").splitlines()
+    return collections.Counter(line for line in lines(baseline.read_text(encoding="utf-8-sig"))
                                if line.strip() and not line.startswith("#"))
 
 
@@ -109,7 +138,7 @@ def write_baseline(baseline, current):
                             + "".join(entry + "\n" for entry in sorted(current.elements())),
                             encoding="utf-8")
     except OSError as error:
-        print("the baseline could not be written: %s" % error, file=sys.stderr)
+        print("the baseline could not be written: %s. This is not a type diagnostic." % error, file=sys.stderr)
         return False
     return True
 
@@ -148,7 +177,15 @@ def main(argv=None):
         show(*(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
                for stream in (error.stdout, error.stderr) if stream))
         return FAILED
-    versioned = version.returncode == 0 and version.stdout.startswith("ty ")
+    # The first line of the version only: the rest of what ty wrote is not printed unindented.
+    shown = lines(version.stdout)[0].strip() if version.stdout else ""
+    pinned = pinned_version()
+    versioned = version.returncode == 0 and shown.startswith("ty %s " % pinned if pinned else "ty ")
+    if version.returncode == 0 and not versioned:
+        print("%s is not the ty pyproject.toml pins%s. A baseline is only comparable with the pinned one. "
+              "This is not a type diagnostic." % (shown, " (ty %s)" % pinned if pinned else ""),
+              file=sys.stderr)
+        return FAILED
     # The baseline is read from ty's concise report, so no other format may feed it.
     parsed = parse(report.stdout) if versioned and report.returncode in (0, 1) else None
     if parsed is None:
@@ -165,11 +202,10 @@ def main(argv=None):
     current = collections.Counter(key(line) for line in diagnostics)
     added = current - known
     resolved = known - current
-    errors = sum(": error[" in line for line in diagnostics)
+    errors = sum(DIAGNOSTIC.match(line)["severity"] == "error" for line in diagnostics)
     where = baseline.relative_to(ROOT) if baseline.is_relative_to(ROOT) else baseline
     print("%s: %d diagnostics (%d errors, %d warnings); %d new, %d resolved, %d in %s." % (
-        # The first line of the version only: the rest of what ty wrote is not printed here unindented.
-        version.stdout.splitlines()[0].strip(), len(diagnostics), errors, len(diagnostics) - errors, sum(added.values()),
+        shown, len(diagnostics), errors, len(diagnostics) - errors, sum(added.values()),
         sum(resolved.values()), sum((current & known).values()), where))
     if added:
         print("\nNew diagnostics, not in the baseline:")
@@ -178,9 +214,14 @@ def main(argv=None):
                 added[key(line)] -= 1
                 print("  " + line)
                 if os.environ.get("GITHUB_ACTIONS") == "true":
-                    print(annotation(line))
+                    if annotation(line):
+                        print(annotation(line))
+                    else:
+                        print("  (not annotated: GitHub could not read this path as one)")
         print("\nRead each one: fix the code, or, when the code is right and ty cannot tell, add it to "
               "the baseline with `--update-baseline` in the same change.")
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            print("GitHub shows only some of these as annotations; this list is the complete one.")
     if resolved:
         print("\nNo longer reported; drop them from the baseline with `--update-baseline`:")
         for entry, times in sorted(resolved.items()):
