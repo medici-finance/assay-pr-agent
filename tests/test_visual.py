@@ -355,8 +355,10 @@ class VisualTests(unittest.TestCase):
         opaque = [source.File("assets/cache.dat", "", "added", absent=True), source.File("bin/tool", "", "modified", absent=True),
                   source.File("docs/guide.md", "", "modified", absent=True), source.File("src/big.go", "", "modified", absent=True)]
         self.assertEqual(visual.pack(opaque)[2], ["docs/guide.md", "src/big.go"])
-        survey = visual.survey(opaque)
-        self.assertEqual(survey["no_text"], ["assets/cache.dat", "bin/tool", "docs/guide.md", "src/big.go"])
+        binary = source.File("assets/blob.dat", "", "added", absent=True, known_no_text=True)
+        survey = visual.survey([*opaque, binary])
+        self.assertEqual(survey["no_text"], ["assets/blob.dat", "assets/cache.dat", "bin/tool", "docs/guide.md", "src/big.go"])
+        self.assertEqual(survey["line_counts_unavailable"], ["assets/cache.dat", "bin/tool", "docs/guide.md", "src/big.go"])
         # Each is named in the comment: one of them may be a script whose patch the forge left out.
         self.assertEqual(survey["unread_unknown"], ["assets/cache.dat", "bin/tool"])
         report = {"provider": "cursor", "state": "partial", "head": "a" * 40, "omitted": ["docs/guide.md", "src/big.go"],
@@ -513,6 +515,25 @@ class VisualTests(unittest.TestCase):
         code, report = self.check("--model", model)
         self.assertEqual((code, report["state"]), (0, "reviewed"))
         self.assertEqual(report["estimated_input_tokens"], engine.tokens(self.prompts()[0], model))
+
+    def test_mode_only_change_does_not_cost_visual_coverage(self):
+        self.base = self.head
+        self.git("update-index", "--chmod=+x", "deploy.sh")
+        self.write({"app.py": "def fee(depth):\n    return max(depth // 100, 1)\n"})
+        self.git("add", "app.py")
+        self.git("commit", "-qm", "Make the deploy script executable and simplify the fee")
+        self.answer.write_text(json.dumps({"visual": {"summary": "Simplifies the fee and enables the script.",
+                                                      "changes": [], "hotspots": []}}))
+
+        code, report = self.check()
+        self.assertEqual((code, report["state"]), (0, "reviewed"))
+        self.assertEqual(report["omitted"], [])
+        self.assertEqual(report["map"]["shown"], ["app.py"])
+        self.assertEqual(report["map"]["no_text"], ["deploy.sh"])
+        self.assertEqual((report["coverage"]["reviewed"], report["coverage"]["unavailable"]), (1, 0))
+        comment = "\n".join(visual.comment(report))
+        self.assertNotIn("line counts unavailable", comment)
+        self.assertNotIn("Outside review coverage", comment)
 
     def test_budget_is_the_visual_one_and_over_it_only_the_map_is_left(self):
         code, report = self.check("--max-input-tokens", "1")
