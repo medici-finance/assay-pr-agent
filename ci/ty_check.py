@@ -93,16 +93,29 @@ def key(diagnostic):
     return "%s: %s[%s] %s" % (match["path"], match["severity"], match["rule"], match["message"])
 
 
+def escape(text):
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
 def annotation(diagnostic):
-    """The diagnostic as a workflow command, or None when its path could not be read as one: the runner
-    separates properties with commas and ends them at `::`, and offers no escape for either."""
+    """The diagnostic as a workflow command with its place, or None when its path could not be read as
+    one: the runner separates properties with commas and ends them at `::`, and offers no escape."""
     match = DIAGNOSTIC.match(diagnostic)
     if "," in match["path"] or "::" in match["path"]:
         return None
-    escape = lambda text: text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
     return ("::warning file=%s,line=%s,col=%s,title=%s::%s" % (
         escape(match["path"]), match["line"], match["column"],
         escape("ty %s[%s]" % (match["severity"], match["rule"])), escape(match["message"])))
+
+
+def annotation_without_place(diagnostic, new, total):
+    """One warning for a diagnostic of which several occurrences are reported and some are known: the
+    baseline keeps no positions, so which occurrence is new is not known and none gets a place."""
+    match = DIAGNOSTIC.match(diagnostic)
+    return ("::warning title=%s::%s: %d of the %d occurrences in this file are new, and which is not known. "
+            "The complete list is in the log." % (
+                escape("ty %s[%s] in %s" % (match["severity"], match["rule"], match["path"])),
+                escape(match["message"]), new, total))
 
 
 def show(*streams):
@@ -180,7 +193,9 @@ def main(argv=None):
     # The first line of the version only: the rest of what ty wrote is not printed unindented.
     shown = lines(version.stdout)[0].strip() if version.stdout else ""
     pinned = pinned_version()
-    versioned = version.returncode == 0 and shown.startswith("ty %s " % pinned if pinned else "ty ")
+    # The version is the second word; a build may end its line there or add a hash and a date.
+    reported = shown.split()[1:2]
+    versioned = version.returncode == 0 and (reported == [pinned] if pinned else shown.startswith("ty "))
     if version.returncode == 0 and not versioned:
         print("%s is not the ty pyproject.toml pins%s. A baseline is only comparable with the pinned one. "
               "This is not a type diagnostic." % (shown, " (ty %s)" % pinned if pinned else ""),
@@ -209,18 +224,35 @@ def main(argv=None):
         sum(resolved.values()), sum((current & known).values()), where))
     if added:
         print("\nNew diagnostics, not in the baseline:")
+        actions = os.environ.get("GITHUB_ACTIONS") == "true"
+        occurrences = collections.defaultdict(list)
         for line in diagnostics:
-            if added[key(line)]:
-                added[key(line)] -= 1
-                print("  " + line)
-                if os.environ.get("GITHUB_ACTIONS") == "true":
-                    if annotation(line):
-                        print(annotation(line))
-                    else:
-                        print("  (not annotated: GitHub could not read this path as one)")
+            occurrences[key(line)].append(line)
+        for line in diagnostics:
+            kind = key(line)
+            if not added[kind]:
+                continue
+            if known[kind]:
+                # Some occurrences are known and the baseline keeps no positions, so which one is new is
+                # not known: none of them is given a place, and all are listed.
+                print("  %s  (%d of the %d occurrences below are new; which is not known)"
+                      % (kind, added[kind], len(occurrences[kind])))
+                for other in occurrences[kind]:
+                    print("  " + other)
+                added[kind] = 0
+                if actions:
+                    print(annotation_without_place(line, current[kind] - known[kind], len(occurrences[kind])))
+                continue
+            added[kind] -= 1
+            print("  " + line)
+            if actions:
+                if annotation(line):
+                    print(annotation(line))
+                else:
+                    print("  (not annotated: GitHub could not read this path as one)")
         print("\nRead each one: fix the code, or, when the code is right and ty cannot tell, add it to "
               "the baseline with `--update-baseline` in the same change.")
-        if os.environ.get("GITHUB_ACTIONS") == "true":
+        if actions:
             print("GitHub shows only some of these as annotations; this list is the complete one.")
     if resolved:
         print("\nNo longer reported; drop them from the baseline with `--update-baseline`:")

@@ -117,7 +117,33 @@ class ReportTests(unittest.TestCase):
 
     def test_a_second_occurrence_of_a_known_diagnostic_is_new(self):
         run, _ = check(lines([ONE, ONE]), 1, baseline=[KNOWN_ONE])
+        self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("1 new, 0 resolved, 1 in ", run.stdout)
+
+    def test_when_some_occurrences_are_known_no_occurrence_is_given_a_place(self):
+        # The baseline keeps no positions, so which of several occurrences is new is not known: the
+        # unchanged one must not be annotated as if it were.
+        later = "src/a.py:9:3: error[invalid-assignment] Cannot assign to a method"
+        run, _ = check(lines([ONE, later]), 1, baseline=[KNOWN_ONE], env_extra={"GITHUB_ACTIONS": "true"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("1 new, 0 resolved, 1 in ", run.stdout)
+        self.assertIn("\n  " + KNOWN_ONE + "  (1 of the 2 occurrences below are new; which is not known)\n"
+                      "  " + ONE + "\n  " + later + "\n", run.stdout)
+        self.assertNotIn("::warning file=", run.stdout)
+        self.assertIn("\n::warning title=ty error[invalid-assignment] in src/a.py::Cannot assign to a method: "
+                      "1 of the 2 occurrences in this file are new, and which is not known. The complete list "
+                      "is in the log.\n", run.stdout)
+        run, _ = check(lines([later, "src/a.py:2:1: error[invalid-assignment] Cannot assign to a method"]), 1,
+                       baseline=(), env_extra={"GITHUB_ACTIONS": "true"})
+        # Two new ones and nothing known: both are new, and both get their place.
+        self.assertEqual(run.stdout.count("::warning file="), 2)
+
+    def test_a_version_line_that_ends_after_the_version_is_the_pinned_one(self):
+        # A build without a hash and a date in its version line is still that version.
+        bare = "ty " + VERSION.split()[1]
+        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE], version=bare)
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn(bare + ": 1 diagnostics (1 errors, 0 warnings); 0 new, 0 resolved, 1 in ", run.stdout)
 
     def test_a_diagnostic_the_baseline_holds_and_ty_no_longer_reports_is_resolved(self):
         run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE, KNOWN_TWO])
@@ -256,11 +282,11 @@ class FailedRunTests(unittest.TestCase):
             ty = write_ty(tmp, lines([ONE]))
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                # A baseline that can be read and not written.
-                readonly = Path(tmp, "baseline.txt")
-                readonly.write_text("# known\n" + KNOWN_ONE + "\n")
-                readonly.chmod(0o444)
-                code = module.main(["--ty", ty, "--baseline", str(readonly), "--update-baseline"])
+                # A baseline that can be read and not written, whatever privileges the runner has.
+                unwritable = Path(tmp, "baseline.txt")
+                unwritable.write_text("# known\n" + KNOWN_ONE + "\n")
+                with mock.patch.object(Path, "write_text", side_effect=PermissionError(13, "Permission denied")):
+                    code = module.main(["--ty", ty, "--baseline", str(unwritable), "--update-baseline"])
             self.assertEqual(code, 2)
             self.assertIn("the baseline could not be written:", err.getvalue())
             self.assertIn("This is not a type diagnostic.", err.getvalue())
