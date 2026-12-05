@@ -45,10 +45,16 @@ Use Python 3.12, uv and Git for the offline tests and preflight. Preparation dow
 
 ```sh
 set -e
+# Leave empty for the historical pilot, or use a local release tag such as v0.12.0.
+tag=
 rig="$PWD/benchmarks/security-pr"
 work="$PWD/.benchmark-runs/secprbench"
 mkdir -p "$(dirname "$work")"
-"$rig/prepare.sh" "$work"
+if [ -n "$tag" ]; then
+  "$rig/prepare.sh" "$work" --tag "$tag"
+else
+  "$rig/prepare.sh" "$work"
+fi
 host="$work/secprbench"
 envdir="$work/env"
 frozen="$work/cohorts"
@@ -59,9 +65,11 @@ bench="$envdir/bin/secprbench"
 
 For the live pilot, install Docker, npm and Codex CLI, then sign in with a ChatGPT subscription. Run as a nonroot host user. Build the sandbox helper, proxy and reviewer (local Docker tags) and fetch development repositories. SecPRBench snapshots the frozen commit for each assignment. Set `SECPRBENCH_CODEX_AUTH_FILE` if the subscription credentials are outside the default location.
 
+Preparation passes an explicit pin to the harness even for an untagged historical revision. The container verifies its installed reviewer against that pin before running a review. Use the matching build below, since an older historical image may lack an embedded pin. Invoking the rig and publisher without `--pin` retains the original historical configuration.
+
 ```sh
 "$rig/build-helpers.sh" "$host"
-"$rig/build-image.sh"
+"$rig/build-image.sh" --from-pin "$work/assay-pin.json"
 export SECPRBENCH_REPOS_ROOT="$work/repos"
 "$envdir/bin/python" "$rig/stage-dev.py" "$host" pilot --prepare-sources
 ```
@@ -104,7 +112,7 @@ if len({task["task_id"] for task in tasks}) != 28 or len(tasks) != 28 or any(
 PYTHON
 fi
 "$envdir/bin/python" "$rig/sol_judge.py" "$work/basic-pilot" --roster "$frozen/pilot.json"
-"$envdir/bin/python" "$rig/pilot_log.py" "$work/basic-pilot" "$work/check.json" "$work/published" --roster "$frozen/pilot.json"
+"$envdir/bin/python" "$rig/pilot_log.py" "$work/basic-pilot" "$work/check.json" "$work/published" --roster "$frozen/pilot.json" --pin "$work/assay-pin.json"
 ```
 
 `sol_judge.py` refuses a manifest unless each assignment and task record is its own frozen roster entry, with the same task ID, family, bug, arm and task hash; `pilot_log.py` repeats that check before publishing. It also refuses a run whose recorded harness or backend specification differs from the frozen files `rig.py` writes, and a sandbox check whose backend name, harness name or image ID differs from the run. SecPRBench’s check report does not record the full harness and backend specifications, so run the check with the same frozen files as the run.

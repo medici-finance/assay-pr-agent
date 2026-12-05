@@ -3,6 +3,7 @@ import argparse
 import hashlib
 import json
 from pathlib import Path
+import re
 
 RELEASE = "b05050d1a67d2f45bf9a6a649432ef8d34d7b8d7"
 PILOT_SHA = "1261702185d7a1a197f1ea82856fc6c9db575b4f73f38018ba5940faec8a1db4"
@@ -14,15 +15,33 @@ IMAGE = "assay-secprbench:6b932215-v2"
 BACKEND = dict(name="assay-sol62", model="gpt-6.2-sol", egress_hosts=["chatgpt.com", "auth.openai.com"])
 
 
-def harness_spec(profile):
+def read_pin(path):
+    if path is None:
+        return None
+    pin = json.loads(path.read_bytes())
+    revision = pin.get("commit") if isinstance(pin, dict) else None
+    if not isinstance(revision, str) or not re.fullmatch("[a-f0-9]{40}", revision):
+        raise ValueError("invalid Assay commit")
+    if "tag" not in pin or (pin["tag"] is not None and not isinstance(pin["tag"], str)):
+        raise ValueError("invalid Assay tag")
+    return pin
+
+
+def harness_spec(profile, pin=None):
     """The frozen harness configuration for one profile, as written to PROFILE.yaml."""
     if profile not in PROFILES:
         raise ValueError(f"unknown profile: {profile}")
     # Upstream selects the subscription credential mount by the internal harness name.
     # Keep that name and distinguish experiments by command, image ID and prediction model.
-    return dict(name="codex", image=IMAGE,
-                command=["/opt/assay-python/bin/python3.12", "-I", "/opt/assay/adapter.py",
-                         "--input", "{input}", "--output", "{output}", "--model", "{model}", "--profile", profile],
+    image = IMAGE
+    command = ["/opt/assay-python/bin/python3.12", "-I", "/opt/assay/adapter.py",
+               "--input", "{input}", "--output", "{output}", "--model", "{model}", "--profile", profile]
+    if pin is not None:
+        revision = pin["commit"]
+        if pin["tag"] is not None:
+            image = "assay-secprbench:" + revision
+        command.extend(("--expected-revision", revision))
+    return dict(name="codex", image=image, command=command,
                 timeout_seconds=360, writable_workspace=False, converter="identity",
                 output_path="/out/findings.json")
 
@@ -62,14 +81,16 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--roster", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument("--pin", type=Path)
     args = parser.parse_args()
+    pin = read_pin(args.pin)
     roster, splits = freeze(args.roster.read_bytes())
     args.out.mkdir(parents=True, exist_ok=False)
     for name, rows in splits.items():
         data = dict(roster, name="assay-security-v1-" + name, target_pairs=len(rows), entries=rows)
         (args.out / f"{name}.json").write_text(json.dumps(data, sort_keys=True) + "\n")
     for profile in PROFILES:
-        (args.out / f"{profile}.yaml").write_text(json.dumps({"harness": harness_spec(profile)}, indent=2) + "\n")
+        (args.out / f"{profile}.yaml").write_text(json.dumps({"harness": harness_spec(profile, pin)}, indent=2) + "\n")
     (args.out / "backend.yaml").write_text(json.dumps(BACKEND, indent=2) + "\n")
     print(", ".join(f"{name}={len(rows)} pairs" for name, rows in splits.items()))
 

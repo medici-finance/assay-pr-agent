@@ -51,10 +51,10 @@ else:
         self.env = dict(os.environ, SECPRBENCH_RUN_ID="012345abcdef", CODEX_HOME=str(home),
                         PATH=str(self.root) + os.pathsep + os.environ["PATH"])
 
-    def invoke(self, rows):
+    def invoke(self, rows, *options):
         (self.root / "answer").write_text(json.dumps({"security": {"findings": rows, "candidates": []}}))
         return subprocess.run([sys.executable, str(Path(adapter.__file__)), "--input", str(self.public),
-                               "--output", str(self.out), "--profile", "basic"], env=self.env,
+                               "--output", str(self.out), "--profile", "basic", *options], env=self.env,
                               capture_output=True, text=True)
 
     def test_quoted_finding_and_meter(self):
@@ -70,6 +70,12 @@ else:
     def test_successful_empty(self):
         self.assertEqual(self.invoke([]).returncode, 0)
         self.assertEqual(json.loads(self.out.read_bytes())["predictions"], [])
+
+    def test_expected_revision_requires_an_embedded_pin(self):
+        result = self.invoke([], "--expected-revision", adapter.REVISION)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("security reviewer image differs from requested commit", result.stderr)
+        self.assertFalse(self.out.exists())
 
     def test_invalid_evidence(self):
         self.assertNotEqual(self.invoke([dict(ROW, relevant_code="different")]).returncode, 0)

@@ -1,4 +1,6 @@
 import csv
+import errno
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -9,10 +11,13 @@ import sys
 import tempfile
 import time
 import unittest
+from collections import Counter
 from unittest.mock import patch
 
 import procgroup
 from quota import read_quota
+import review_output
+from review_output import agent_name, candidate_findings, record_review
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import verify_results
 
@@ -358,6 +363,168 @@ time.sleep(60)
                 shutil.rmtree(root / name, ignore_errors=True)
                 edit(name, change)
 
+    def test_atomic_artifacts_follow_regular_file_creation_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            code = """import sys
+from pathlib import Path
+from review_output import write_atomic
+root = Path(sys.argv[1])
+(root / "plain.json").write_bytes(b"{}")
+write_atomic(root / "candidate.json", b"{}")
+write_atomic(root / "attempt.json", b"{}", immutable=True)
+"""
+            subprocess.run([sys.executable, "-c", code, str(directory)], check=True, umask=0o027,
+                           cwd=Path(review_output.__file__).parent)
+            modes = {(directory / name).stat().st_mode & 0o777
+                     for name in ("plain.json", "candidate.json", "attempt.json")}
+            self.assertEqual(modes, {0o640})
+
+    def test_immutable_attempt_publication_works_without_hardlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            report = {"state": "reviewed", "findings": []}
+            with patch.object(review_output.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "hardlinks unavailable")):
+                self.assertEqual(record_review(directory, "case", report, {}, "agent"), 0)
+            candidate = json.loads((directory / "findings/case.json").read_bytes())
+            receipt = directory / "attempts/case" / (candidate["receipt_attempt"] + ".json")
+            published = receipt.read_bytes()
+            self.assertEqual(hashlib.sha256(published).hexdigest(), candidate["receipt_sha256"])
+            with self.assertRaises(FileExistsError):
+                review_output.write_atomic(receipt, b"replacement", immutable=True)
+            self.assertEqual(receipt.read_bytes(), published)
+
+    def test_failed_or_interrupted_rerun_keeps_the_published_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            key = "case"
+            report = {"state": "reviewed", "findings": []}
+            candidate_path = directory / "findings/case.json"
+            receipt_path = directory / "receipts/case.json"
+            self.assertEqual(record_review(directory, key, report, {}, "agent"), 0)
+            previous_candidate = candidate_path.read_bytes()
+            previous_receipt = receipt_path.read_bytes()
+            attempt = json.loads(previous_candidate)["receipt_attempt"]
+            attempt_path = directory / "attempts" / key / (attempt + ".json")
+            self.assertEqual(attempt_path.read_bytes(), previous_receipt)
+            self.assertIsNone(record_review(directory, key, {"state": "failed"}, {}, "agent"))
+            write_atomic = review_output.write_atomic
+            def interrupted_write(path, raw, **kwargs):
+                if path == candidate_path:
+                    raise OSError("interrupted before publishing candidate")
+                return write_atomic(path, raw, **kwargs)
+            with patch.object(review_output, "write_atomic", interrupted_write):
+                with self.assertRaisesRegex(OSError, "interrupted before publishing candidate"):
+                    record_review(directory, key, dict(report, state="partial"), {}, "agent")
+            self.assertEqual(candidate_path.read_bytes(), previous_candidate)
+            self.assertEqual(receipt_path.read_bytes(), previous_receipt)
+            self.assertEqual(attempt_path.read_bytes(), previous_receipt)
+            states = {json.loads(path.read_bytes())["state"] for path in attempt_path.parent.glob("*.json")}
+            self.assertEqual(states, {"reviewed", "failed", "partial"})
+
+    def test_status_authenticates_the_same_receipt_bytes_it_uses(self):
+        import runpy
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp).resolve()
+            commit, tag = "1" * 40, "v1"
+            (run / "assay-pin.json").write_text(json.dumps({"commit": commit, "tag": tag}))
+            cases = [{"nwo": f"owner/repo{index}", "pr_number": index + 1, "head": f"{index + 1:040x}"}
+                     for index in range(219)]
+            (run / "manifest.json").write_text(json.dumps(cases))
+            finding = {"path": "sample.py", "line": 1, "title": "Fixture", "message": "Example finding"}
+            strata = {severity: dict(goldenTP=1, coveredTP=0, matched=0, matchedTP=0)
+                      for severity in ("all", "high", "medium", "low")}
+            authenticated = set()
+            for tier in ("regular", "max"):
+                model = "fixture-model"
+                agent = agent_name(tier, model)
+                receipt = {"state": "reviewed", "findings": [finding],
+                           "benchmark": {"assay_commit": commit, "assay_tag": tag, "elapsed_seconds": 1,
+                                         "model": model, "requested_tier": tier}}
+                receipt_raw = json.dumps(receipt).encode()
+                candidate_raw = json.dumps({"receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+                                            "agent": agent, "findings": candidate_findings([finding], agent)}).encode()
+                score_raw = json.dumps({"findings": 1, "unmatched": 1, "strata": strata,
+                                        "candidate_sha256": hashlib.sha256(candidate_raw).hexdigest()}).encode()
+                for kind, raw in (("receipts", receipt_raw), ("findings", candidate_raw), ("grounded", score_raw)):
+                    artifact = run / tier / kind / "owner_repo0_1-00000000.json"
+                    artifact.parent.mkdir(parents=True)
+                    artifact.write_bytes(raw)
+                    if kind in {"receipts", "findings"}:
+                        authenticated.add(artifact)
+            reads = Counter()
+            read_bytes, read_text = Path.read_bytes, Path.read_text
+            def count_bytes(path):
+                if path in authenticated:
+                    reads[path] += 1
+                return read_bytes(path)
+            def count_text(path, *args, **kwargs):
+                if path in authenticated:
+                    reads[path] += 1
+                return read_text(path, *args, **kwargs)
+            status = str(Path(__file__).with_name("status.py"))
+            with patch.object(sys, "argv", [status, str(run)]):
+                with patch.object(Path, "read_bytes", count_bytes), patch.object(Path, "read_text", count_text):
+                    runpy.run_path(status, run_name="status")
+                self.assertEqual(reads, Counter({path: 1 for path in authenticated}))
+                receipt_path = run / "regular/receipts/owner_repo0_1-00000000.json"
+                original_receipt = receipt_path.read_bytes()
+                receipt_path.write_bytes(original_receipt + b"\n")
+                with self.assertRaisesRegex(ValueError, "score, candidate, and reviewer receipt do not match"):
+                    runpy.run_path(status, run_name="status")
+                receipt_path.write_bytes(original_receipt)
+                candidate_path = run / "regular/findings/owner_repo0_1-00000000.json"
+                score_path = run / "regular/grounded/owner_repo0_1-00000000.json"
+                candidate = json.loads(candidate_path.read_bytes())
+                candidate["findings"][0]["message"] = "Changed fixture"
+                candidate_raw = json.dumps(candidate).encode()
+                candidate_path.write_bytes(candidate_raw)
+                score = json.loads(score_path.read_bytes())
+                score["candidate_sha256"] = hashlib.sha256(candidate_raw).hexdigest()
+                score_path.write_text(json.dumps(score))
+                with self.assertRaisesRegex(ValueError, "candidate findings differ"):
+                    runpy.run_path(status, run_name="status")
+                # The candidate can commit even if the process stops before updating the convenience copy.
+                report = json.loads(original_receipt)
+                report["model_invocations"] = 7
+                ungraded_key = "owner_repo2_3-00000000"
+                ungraded_copy = run / "regular/receipts" / (ungraded_key + ".json")
+                write_atomic = review_output.write_atomic
+                def interrupted_copy(path, raw, **kwargs):
+                    if path in {receipt_path, ungraded_copy}:
+                        raise OSError("interrupted before refreshing receipt copy")
+                    return write_atomic(path, raw, **kwargs)
+                with patch.object(review_output, "write_atomic", interrupted_copy):
+                    self.assertEqual(record_review(run / "regular", "owner_repo0_1-00000000",
+                                                   report, {}, candidate["agent"]), 1)
+                    self.assertEqual(record_review(run / "regular", ungraded_key,
+                                                   dict(report, state="degraded"), {}, candidate["agent"]), 1)
+                self.assertEqual(receipt_path.read_bytes(), original_receipt)
+                self.assertFalse(ungraded_copy.exists())
+                failed = dict(report, state="model-unavailable", findings=[])
+                self.assertIsNone(record_review(run / "regular", "owner_repo1_2-00000000", failed,
+                                                {}, candidate["agent"]))
+                self.assertIsNone(record_review(run / "regular", ungraded_key, failed, {}, candidate["agent"]))
+                runpy.run_path(status, run_name="status")
+                results = json.loads((run / "results.json").read_bytes())
+                regular = results["tiers"]["regular"]
+                self.assertEqual((results["paired_scored"], regular["completed"], regular["scored"]), (0, 2, 0))
+                self.assertEqual(regular["awaiting_judgment"], 2)
+                self.assertEqual(regular["failed_without_candidate"], 1)
+                self.assertEqual(regular["review_outcomes"], {"reviewed": 1, "degraded": 1, "model-unavailable": 1})
+                score["candidate_sha256"] = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+                score_path.write_text(json.dumps(score))
+                runpy.run_path(status, run_name="status")
+                results = json.loads((run / "results.json").read_bytes())
+                self.assertEqual(results["tiers"]["regular"]["awaiting_judgment"], 1)
+                self.assertEqual(results["tiers"]["regular"]["paired_model_calls"], 7)
+                failed_path, = (run / "regular/attempts/owner_repo1_2-00000000").glob("*.json")
+                wrong_tier = json.loads(failed_path.read_bytes())
+                wrong_tier["benchmark"]["requested_tier"] = "max"
+                failed_path.write_text(json.dumps(wrong_tier))
+                with self.assertRaisesRegex(ValueError, "failed reviewer receipt belongs to another tier"):
+                    runpy.run_path(status, run_name="status")
+
     def test_status_leaves_a_missing_receipt_field_blank_and_says_so(self):
         """A synthetic run: regular receipts say nothing about dropped or omitted findings or verification,
         and one max receipt says everything. The ledger blanks what is missing, the summary counts the
@@ -382,7 +549,8 @@ time.sleep(60)
                                      "verification_status": "unverified"},
                                     {"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m"}]
                     receipt = {"state": "degraded" if full else "reviewed", "delivered": tier,
-                               "benchmark": {"elapsed_seconds": 1.0}, "model_invocations": 1,
+                               "benchmark": {"elapsed_seconds": 1.0, "assay_commit": "14d0db62bfb9"},
+                               "model_invocations": 1,
                                "model_usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1},
                                "findings": findings, "degraded": ["b.py"] if full else []}
                     if tier == "max":
@@ -476,6 +644,24 @@ time.sleep(60)
             path.write_text(tampered)
             with self.assertRaises(ValueError):
                 check(summary, reasons_)
+
+            # The historical run has no pin, but a recorded candidate hash still binds the score.
+            candidate_path = run / "regular/findings/owner_repo0_1-00000000.json"
+            score_path = run / "regular/grounded/owner_repo0_1-00000000.json"
+            candidate_raw = candidate_path.read_bytes()
+            score = json.loads(score_path.read_bytes())
+            score["candidate_sha256"] = hashlib.sha256(candidate_raw).hexdigest()
+            score_path.write_text(json.dumps(score))
+            with patch.object(sys, "argv", ["status.py", str(run)]):
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+                self.assertEqual(json.loads((run / "results.json").read_bytes())["paired_scored"], 219)
+                candidate = json.loads(candidate_raw)
+                candidate["findings"][0]["message"] = "Replacement fixture"
+                candidate_path.write_text(json.dumps(candidate))
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+            stale_summary = json.loads((run / "results.json").read_bytes())
+            self.assertEqual(stale_summary["paired_scored"], 218)
+            self.assertEqual(stale_summary["tiers"]["regular"]["awaiting_judgment"], 1)
 
     def test_mirror_timeout_falls_back_to_the_original_repository(self):
         import run

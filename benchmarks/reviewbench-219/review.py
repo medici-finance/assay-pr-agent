@@ -6,17 +6,28 @@ import os
 from pathlib import Path
 import sys
 import time
-import uuid
+import tempfile
 from unittest.mock import patch
 
-from cursor_pr import bench, cli, engine
+from assay_pin import load_pin, verify_package, verify_tree
+from review_output import agent_name, record_review
+# A restored source tree can share mtimes with stale bytecode from a different revision.
+_bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
+sys.pycache_prefix = _bytecode.name
+sys.dont_write_bytecode = True
+
 
 root = Path(__file__).resolve().parent
+pin = load_pin(root / "assay-pin.json")
+if pin["tag"] is not None:
+    verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
+commit = verify_package(pin)
+from cursor_pr import bench, cli, engine
 index, tier, repo = sys.argv[1:]
 assert tier in ("regular", "max")
 case = json.loads((root / "manifest.json").read_text())[int(index)]
 model = "gpt-6.2-sol"
-agent = "assay-" + tier + "-" + model
+agent = agent_name(tier, model)
 key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
 
 # Use the installed Codex CLI's normal ChatGPT login discovery. Its child
@@ -26,12 +37,6 @@ native_codex = os.environ.get("CODEX_HOME", str(native_home / ".codex"))
 def subscription_env(_provider, _directory):
     env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY") if k in os.environ}
     return dict(env, HOME=str(native_home), CODEX_HOME=native_codex)
-
-def save(path, data):
-    path.parent.mkdir(parents=True, exist_ok=True)
-    temp = path.with_suffix(".pending")
-    temp.write_text(json.dumps(data, ensure_ascii=False) + "\n")
-    temp.replace(path)
 
 state = Path(repo).parent / ("state-" + tier)
 os.environ.update(REVIEW_PROVIDER="codex", REVIEW_AUTH_MODE="login", REVIEW_MODEL=model, REVIEW_STATE_DIR=str(state))
@@ -43,17 +48,11 @@ with patch.object(sys, "argv", args), patch.object(engine, "login_env", subscrip
     code = cli.main()
 report = json.loads(output.getvalue())
 report.update(benchmark={"model": model, "provider": "Codex CLI", "authentication": "ChatGPT subscription",
-                         "requested_tier": tier, "assay_commit": "14d0db62bfb9", "elapsed_seconds": round(time.monotonic()-started, 2)})
-# Preserve each provider attempt, including a returned failure before a later retry.
-save(root / tier / "attempts" / key / (uuid.uuid4().hex + ".json"), report)
-save(root / tier / "receipts" / (key + ".json"), report)
+                         "requested_tier": tier, "assay_commit": commit, "assay_tag": pin["tag"], "elapsed_seconds": round(time.monotonic()-started, 2)})
+pr = {name: case[name] for name in ("repo", "base", "head")} | {"pr_number": int(case["pr_number"])}
+findings = record_review(root / tier, key, report, pr, agent)
 status = report.get("state")
-# A deterministic budget abstention is a real reviewer outcome on this PR.
-budget_abstention = status == "over-budget" and not report["findings"] and report.get("model_invocations") == 0
-if not budget_abstention and status not in {"reviewed", "partial", "degraded", "empty"}:
+if findings is None:
     print(f"{key} {tier}: {status}: {str(report.get('error',''))[:350]}", file=sys.stderr)
     sys.exit(2)
-findings = [{"file": r["path"], "start_line": r["line"], "end_line": r.get("end_line") or r["line"],
-             "message": r["title"] + ". " + r["message"], "producer": agent} for r in report["findings"]]
-save(root / tier / "findings" / (key + ".json"), {"pr": {k:case[k] for k in ("repo","base","head")} | {"pr_number":int(case["pr_number"])}, "agent":agent, "findings":findings})
-print(f"{key} {tier}: {status}, {len(findings)} findings", flush=True)
+print(f"{key} {tier}: {status}, {findings} findings", flush=True)

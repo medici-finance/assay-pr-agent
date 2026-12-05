@@ -13,7 +13,11 @@ mkdir -p "$(dirname "$run")"
 "$rig/prepare.sh" "$run"
 ```
 
+To test a release, fetch its tag and use `"$rig/prepare.sh" "$run" --tag v0.12.0` in a fresh directory. Preparation peels the tag to its full commit SHA in `assay-pin.json`. Keep the source clone and tag available for tagged runs so each review can confirm the current ref still points to the prepared commit. Omitting the tag selects the historical reviewer, which runs from the prepared directory alone. Both check the installed package against the pin and record the revision in each receipt. The summary rejects receipts from another revision.
+
 The following commands consume subscription usage. Both roles require the model ID `gpt-6.2-sol`. Keep the run directory to resume after interruptions. The review phase fetches the public benchmark mirrors or original PR repositories at the pinned base and head, makes a disposable checkout for each case, and writes per-tier receipts and findings. The matcher requires both PR identity and same-file anchors, and records the provider-reported usage for each uncached judgment.
+
+Keep the per-tier `attempts/` directories with the findings and scores. Publishing the candidate commits the review, and the candidate identifies its exact attempt receipt by ID and hash. In a pinned run, the matcher checks each candidate's receipt, findings and pin before scoring or reusing a saved score. The runner refreshes the copy in `receipts/` after publication when possible. A failed rerun leaves the published candidate and receipt copy in place. The summary counts published candidates awaiting judgment, including candidates that replaced a previously scored version. It uses the latest failed attempt for a case without a candidate. For older candidates without an attempt ID, the matcher and summary check the receipt copy against the saved hash in pinned runs.
 
 ```sh
 "$run/reviewer/.venv/bin/python" "$run/run.py"

@@ -9,15 +9,32 @@ import json
 import math
 import os
 from pathlib import Path
+import re
 from statistics import mean, median
 import sys
 from zoneinfo import ZoneInfo
+
+from review_output import digest, scoreable, verify_candidate, verify_receipt_pin
 
 root=Path(sys.argv[1]).resolve() if len(sys.argv)>1 else Path(__file__).resolve().parent
 tiers=("regular","max")
 severities=("all","high","medium","low")
 def rows(tier,kind):
     return {p.stem:json.loads(p.read_text()) for p in (root/tier/kind).glob("*.json")}
+def receipt_rows(tier):
+    receipts, hashes = {}, {}
+    for path in (root/tier/"receipts").glob("*.json"):
+        raw = path.read_bytes()
+        receipts[path.stem] = json.loads(raw)
+        hashes[path.stem] = digest(raw)
+    return receipts, hashes
+def last_failed_attempt(tier, key):
+    paths = (root / tier / "attempts" / key).glob("*.json")
+    for path in sorted(paths, key=lambda path: (path.stat().st_mtime_ns, path.name), reverse=True):
+        receipt = json.loads(path.read_bytes())
+        if not scoreable(receipt):
+            return receipt
+    return None
 def ratio(n,d):
     return n/d if d else None
 def harmonic(p,r):
@@ -106,18 +123,59 @@ def check(summary,reasons):
         agree(a["verification"]["states"],dict(Counter(row["verification_state"] for row in selected)),f"{t}/verification states")
 
 scores={t:rows(t,"grounded") for t in tiers}
-receipts={t:rows(t,"receipts") for t in tiers}
+receipts, receipt_hashes = {}, {}
+for tier in tiers:
+    receipts[tier], receipt_hashes[tier] = receipt_rows(tier)
 candidates={t:{p.stem for p in (root/t/"findings").glob("*.json")} for t in tiers}
-paired=sorted(set(scores["regular"]) & set(scores["max"]))
 manifest=json.loads((root/"manifest.json").read_text())
 expected={f"{p['nwo'].replace('/','_')}_{p['pr_number']}-{p['head'][:8]}" for p in manifest}
-assert len(expected)==219 and set(paired)<=expected
+assert len(expected)==219
+legacy = "14d0db62bfb9"
+pin_path = root / "assay-pin.json"
+try:
+    raw_pin = pin_path.read_bytes()
+except FileNotFoundError:
+    raw_pin = None
+pin = json.loads(raw_pin) if raw_pin is not None else {"commit": legacy, "tag": None}
+
+for tier in tiers:
+    if raw_pin is not None and set(scores[tier]) - candidates[tier]:
+        raise ValueError("score has no published candidate")
+    for key in sorted(candidates[tier]):
+        score = scores[tier].get(key)
+        has_hash = score is not None and "candidate_sha256" in score
+        if raw_pin is None and not has_hash:
+            continue
+        raw_candidate = (root / tier / "findings" / (key + ".json")).read_bytes()
+        if raw_pin is not None:
+            snapshot = (receipts[tier][key], receipt_hashes[tier][key]) if key in receipt_hashes[tier] else None
+            receipts[tier][key], _, _ = verify_candidate(root / tier, key, raw_candidate, pin, snapshot)
+        if score is not None:
+            scored_hash = score.get("candidate_sha256")
+            if not isinstance(scored_hash, str) or not re.fullmatch("[a-f0-9]{64}", scored_hash):
+                raise ValueError("invalid score candidate hash")
+            if scored_hash != digest(raw_candidate):
+                # A replacement candidate needs a fresh judgment even if the earlier score still exists.
+                del scores[tier][key]
+    if raw_pin is not None:
+        for key in sorted(expected - candidates[tier]):
+            failed = last_failed_attempt(tier, key)
+            if failed is not None:
+                if failed["benchmark"]["requested_tier"] != tier:
+                    raise ValueError("failed reviewer receipt belongs to another tier")
+                receipts[tier][key] = failed
+    for receipt in receipts[tier].values():
+        verify_receipt_pin(receipt, pin)
+paired=sorted(set(scores["regular"]) & set(scores["max"]))
+assert set(paired)<=expected
 stamp=datetime.now(ZoneInfo("America/Chicago")).strftime("%Y-%m-%d %H:%M %Z")
-summary={"updated":stamp,"public_prs":219,"paired_scored":len(paired),"reviewer_model":"Codex GPT-6.2 Sol","judge_model":"Codex GPT-6.2 Sol","reviewbench_commit":"86b8fd643e7bbcf41d1cdddd54cc450a420075d1","assay_commit":"14d0db62bfb9","tiers":{}}
+summary={"updated":stamp,"public_prs":219,"paired_scored":len(paired),"reviewer_model":"Codex GPT-6.2 Sol","judge_model":"Codex GPT-6.2 Sol","reviewbench_commit":"86b8fd643e7bbcf41d1cdddd54cc450a420075d1","assay_commit":pin["commit"],"tiers":{}}
+if pin["tag"] is not None:
+    summary["assay_tag"] = pin["tag"]
 lines=["# Assay on ReviewBench","",f"Updated {stamp}. Both tiers have grounded scores on **{len(paired)} of 219 PRs**.","",
        "Assay regular and max use Codex GPT-6.2 Sol through the ChatGPT subscription. Both tiers see the same frozen pull requests and run with fresh caches. The separate, tool-free matching judge also uses Codex GPT-6.2 Sol.","",
-       "| Tier | Reviews completed | PRs scored | Paired findings | Model calls on paired PRs | Median review time on paired PRs |",
-       "|---|---:|---:|---:|---:|---:|"]
+       "| Tier | Reviews completed | Awaiting judgment | Failed without a candidate | PRs scored | Paired findings | Model calls on paired PRs | Median review time on paired PRs |",
+       "|---|---:|---:|---:|---:|---:|---:|---:|"]
 scorelines=["| Severity | Tier | Grounded precision | Strict precision | Grounded recall | Grounded F1 | Golden findings detected |","|---|---|---:|---:|---:|---:|---:|"]
 # One ledger row per PR and tier: the judge's counts, the receipt's usage, and what the receipt says the
 # pipeline did to the findings. A receipt without a field leaves its cell blank.
@@ -127,13 +185,16 @@ for t in tiers:
     recorded=[receipts[t][k] for k in paired]
     duration=[r["benchmark"]["elapsed_seconds"] for r in recorded]
     d={"completed":len(candidates[t]),"scored":len(scores[t]),"paired_findings":sum(scores[t][k]["findings"] for k in paired),
+       "awaiting_judgment":len(candidates[t] - scores[t].keys()),
+       "failed_without_candidate":sum(not scoreable(r) for key,r in receipts[t].items() if key not in candidates[t]),
+       "review_outcomes":dict(Counter(r.get("state") or "unknown" for r in receipts[t].values())),
        "paired_model_calls":sum(r.get("model_invocations",0) for r in recorded),
        "paired_outcomes":dict(Counter(r["state"] for r in recorded)),"delivered_tiers":dict(Counter(str(r.get("delivered")) for r in recorded)),
        "median_seconds":median(duration) if duration else None,
        "reported_tokens":{field:sum((r.get("model_usage") or {}).get(field,0) for r in recorded) for field in ("input_tokens","cached_input_tokens","output_tokens")},"grounded":{}}
     summary["tiers"][t]=d
     seconds=f'{d["median_seconds"]:.1f} s' if duration else "—"
-    lines.append(f'| {t} | {d["completed"]}/219 | {d["scored"]}/219 | {d["paired_findings"]} | {d["paired_model_calls"]} | {seconds} |')
+    lines.append(f'| {t} | {d["completed"]}/219 | {d["awaiting_judgment"]} | {d["failed_without_candidate"]} | {d["scored"]}/219 | {d["paired_findings"]} | {d["paired_model_calls"]} | {seconds} |')
     for severity in severities:
         subset=[scores[t][k]["strata"][severity] for k in paired]
         counts={c:sum(r[c] for r in subset) for c in ("goldenTP","coveredTP","matched","matchedTP")}
@@ -224,7 +285,7 @@ for t in tiers:
 lines+=["","| Dropped by reason | regular | max |","|---|---:|---:|"]
 lines+=[f"| {reason} | "+" | ".join(counted(summary["tiers"][t]["accounting"]["dropped_by_reason"][reason]) for t in tiers)+" |" for reason in reasons]
 lines+=["","A dropped row names its reason only; the receipts do not say whether a dropped finding would have matched a reference.","",
-        "## Reproducibility","","ReviewBench revision `86b8fd6` covers 219 public PRs from 187 repositories. The Assay reviewer was frozen at `14d0db6`. Reviews ran locally against the published base and head using the PR title and description. Per-tier receipts record coverage, delivered tier, and provider-reported token usage. The two later commits on the benchmark PR changed the development harness, tests and documentation.","","This private evaluation uses one pass per tier and a subscription-based Codex judge with ReviewBench’s published matcher prompt, same-file matching, and match-resolution code. The official leaderboard uses three rounds and its own judge. [ReviewBench methodology](https://github.com/review-bench/ReviewBench/blob/86b8fd643e7bbcf41d1cdddd54cc450a420075d1/docs/METHODOLOGY.md) · [Leaderboard](https://review-bench.ai/)"]
+        "## Reproducibility","",f"ReviewBench revision `86b8fd6` covers 219 public PRs from 187 repositories. The Assay reviewer was frozen at `{pin['commit']}`. Reviews ran locally against the published base and head using the PR title and description. Per-tier receipts record coverage, delivered tier, and provider-reported token usage.","","This private evaluation uses one pass per tier and a subscription-based Codex judge with ReviewBench’s published matcher prompt, same-file matching, and match-resolution code. The official leaderboard uses three rounds and its own judge. [ReviewBench methodology](https://github.com/review-bench/ReviewBench/blob/86b8fd643e7bbcf41d1cdddd54cc450a420075d1/docs/METHODOLOGY.md) · [Leaderboard](https://review-bench.ai/)"]
 write(root/"results.json",json.dumps(summary,indent=2)+"\n")
 write(root/"results.md","\n".join(lines)+"\n")
 temp=root/f"assignments.csv.{os.getpid()}.tmp"

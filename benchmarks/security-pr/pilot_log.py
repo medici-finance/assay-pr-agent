@@ -10,7 +10,7 @@ from secprbench.config import BackendSpec
 from secprbench.harnesses.contract import HarnessSpec
 from secprbench.report.runs import read_run
 from ledger import summarize
-from rig import BACKEND, PILOT_SHA, PROFILES, bind_manifest, harness_spec
+from rig import BACKEND, PILOT_SHA, PROFILES, bind_manifest, harness_spec, read_pin
 
 TOKEN_KEYS = ("input_tokens", "cached_input_tokens", "output_tokens", "reasoning_output_tokens")
 
@@ -41,7 +41,7 @@ def validate_judge(verdict, matched, reports):
         raise ValueError("invalid empty judgment")
 
 
-def bind_configuration(meta, check):
+def bind_configuration(meta, check, pin=None):
     """Require the run to use the frozen harness and backend, and the sandbox check to match the run.
 
     SecPRBench's check report names the backend and harness and records the image ID, but not their
@@ -50,7 +50,7 @@ def bind_configuration(meta, check):
     profile = command[command.index("--profile") + 1] if "--profile" in command[:-1] else None
     if profile not in PROFILES:
         raise ValueError("run uses an unknown harness profile")
-    harness = dict(vars(HarnessSpec(**harness_spec(profile))), image=meta["harness_image_id"])
+    harness = dict(vars(HarnessSpec(**harness_spec(profile, pin))), image=meta["harness_image_id"])
     backend = BackendSpec.model_validate(BACKEND).model_dump()
     if (meta["harness_spec"] != harness or meta["backend_spec"] != backend
             or meta["harness"] != harness["name"] or meta["backend"] != backend["name"]
@@ -92,7 +92,9 @@ def main():
     ap.add_argument("out", type=Path)
     ap.add_argument("--roster", type=Path, required=True, help="the frozen pilot.json from rig.py")
     ap.add_argument("--prior-run", type=Path)
+    ap.add_argument("--pin", type=Path, help="assay-pin.json from prepare.sh")
     args = ap.parse_args()
+    pin = read_pin(args.pin)
     run = args.run.resolve()
     check = read(args.check)
     meta = read(run / "manifest.json")
@@ -103,7 +105,7 @@ def main():
     if hashlib.sha256(roster).hexdigest() != PILOT_SHA:
         raise ValueError("expected the frozen 14-pair pilot roster")
     bind_manifest(meta, json.loads(roster))
-    bind_configuration(meta, check)
+    bind_configuration(meta, check, pin)
     if not (check["passed"] and check["execution"]["image_id"] == meta["harness_image_id"]
             and meta["roster_sha256"] == PILOT_SHA and meta["model"] == "gpt-6.2-sol"
             and summary["assigned"] == len(meta["tasks"]) == 28 and summary["pending"] == 0
@@ -116,6 +118,8 @@ def main():
     for task in official:
         record = records[task["task_id"]]
         out, meter = reviewer_receipt(run, record, task["judged"])
+        if meter and pin and meter.get("assay_revision") != pin["commit"]:
+            raise ValueError("reviewer receipt differs from the requested Assay commit")
         if meter:
             receipts.append(meter)
         usage = meter.get("usage") or {}
@@ -143,11 +147,21 @@ def main():
     hits, predictions, positives = summary["target_hits"], summary["findings"], summary["pairs"]
     proxy = dict(target_match_precision=hits / predictions if predictions else None,
                  target_match_f1=2 * hits / (predictions + positives))
+    if pin:
+        if not receipts:
+            raise ValueError("no reviewer receipt verifies the requested Assay commit")
+        identity = dict(assay_tag=pin["tag"], assay_commit=pin["commit"])
+        summary.update(identity)
+        report.update(identity)
+        for row in assignments:
+            row.update(identity)
     report.update(proxy)
     if args.prior_run:
         if args.prior_run.resolve() == run:
             raise ValueError("excluded setup must be a separate run")
         prior_meta = read(args.prior_run / "manifest.json")
+        if pin and prior_meta["harness_image_id"] != meta["harness_image_id"]:
+            raise ValueError("excluded setup used a different reviewer image")
         if prior_meta["roster_sha256"] != PILOT_SHA or prior_meta["model"] != meta["model"]:
             raise ValueError("excluded setup run does not match the pilot")
         prior = [read(p) for p in args.prior_run.glob("*/out/assay-usage.json")]

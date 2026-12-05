@@ -7,7 +7,6 @@ from pathlib import Path
 
 from secprbench.materialize.review_input import build_review_input
 
-import adapter
 from rig import freeze
 
 
@@ -16,7 +15,15 @@ def main():
     ap.add_argument("checkout", type=Path)
     ap.add_argument("split", choices=("pilot", "smoke", "dev"))
     ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--pin", type=Path)
     args = ap.parse_args()
+    if args.pin:
+        import sys
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+        from assay_pin import load_pin, verify_package
+        revision = verify_package(load_pin(args.pin))
+    import adapter
+    revision = revision if args.pin else adapter.REVISION
     data = args.checkout / "data"
     _, cohorts = freeze((data / "roster.json").read_bytes())
     rows = cohorts[args.split]
@@ -36,7 +43,7 @@ def main():
                 counts["all_files_fit"] += int(receipt["reviewable"] and not any(
                     receipt[key] for key in ("omitted_files", "unavailable_files", "truncated_files")))
                 counts["sum_estimated_input_if_sent"] += receipt["estimated_input"] if receipt["reviewable"] else 0
-    result = dict(cohort=args.split, pairs=len(rows), model=adapter.MODEL, assay_revision=adapter.REVISION,
+    result = dict(cohort=args.split, pairs=len(rows), model=adapter.MODEL, assay_revision=revision,
                   caps=adapter.CAPS, actual_model_calls=0, coverage=stats)
     with args.out.open("x") as output:
         json.dump(result, output, indent=2)
