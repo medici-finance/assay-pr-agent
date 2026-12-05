@@ -130,7 +130,7 @@ class ReportTests(unittest.TestCase):
         self.assertIn("\n  " + KNOWN_ONE + "  (1 of the 2 occurrences below are new; which is not known)\n"
                       "  " + ONE + "\n  " + later + "\n", run.stdout)
         self.assertNotIn("::warning file=", run.stdout)
-        self.assertIn("\n::warning title=ty error[invalid-assignment] in src/a.py::Cannot assign to a method: "
+        self.assertIn("\n::warning title=ty error[invalid-assignment]::src/a.py: Cannot assign to a method. "
                       "1 of the 2 occurrences in this file are new, and which is not known. The complete list "
                       "is in the log.\n", run.stdout)
         run, _ = check(lines([later, "src/a.py:2:1: error[invalid-assignment] Cannot assign to a method"]), 1,
@@ -182,6 +182,48 @@ class ReportTests(unittest.TestCase):
         self.assertNotIn("diagnostics (", run.stdout)
         self.assertEqual(written.splitlines()[1:], [KNOWN_ONE])
 
+    def test_a_version_that_is_only_line_breaks_fails_instead_of_raising(self):
+        run, _ = check(lines([ONE]), 1, version="\n")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("is not the ty pyproject.toml pins (ty %s)." % VERSION.split()[1], run.stderr)
+        self.assertNotIn("Traceback", run.stderr)
+
+    def test_a_pin_that_cannot_be_read_fails_and_no_ty_passes_for_it(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            with mock.patch.object(module, "ROOT", Path(tmp)), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", ty, "--baseline", tmp + "/b"]), 2)
+            self.assertIn("does not pin exactly one ty version", err.getvalue())
+            self.assertIn("This is not a type diagnostic.", err.getvalue())
+
+    def test_the_pin_is_read_from_strings_only_and_must_be_the_only_one(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for dev, expected in (('["ty==1.2.0", { include-group = "lint" }]', "1.2.0"),
+                                  ('[{ include-group = "lint" }]', None),
+                                  ('["ty==1.2.0", "ty==1.1.0"]', None), ('["ty>=1.2.0"]', None)):
+                (root / "pyproject.toml").write_text('[dependency-groups]\ndev = %s\n' % dev)
+                with mock.patch.object(module, "ROOT", root):
+                    self.assertEqual(module.pinned_version(), expected, dev)
+
+    def test_a_baseline_write_that_fails_part_way_keeps_the_old_baseline(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            baseline = Path(tmp, "baseline.txt")
+            before = "# known\n" + KNOWN_TWO + "\n"
+            baseline.write_text(before)
+            with mock.patch.object(Path, "replace", side_effect=OSError(28, "No space left on device")), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 2)
+            self.assertEqual(baseline.read_text(), before)
+            self.assertFalse(baseline.with_name("baseline.txt.new").exists())
+            self.assertIn("the baseline could not be written:", err.getvalue())
+            self.assertIn("This is not a type diagnostic.", err.getvalue())
+
     def test_a_warning_whose_message_quotes_an_error_is_counted_as_a_warning(self):
         quoted = 'src/a.py:2:9: warning[redundant-condition] `x` is `: error[y]`'
         run, _ = check(lines([quoted, ONE]), 1)
@@ -203,6 +245,13 @@ class ReportTests(unittest.TestCase):
                 self.assertIn("\n  " + line + "\n", run.stdout)
                 self.assertNotIn("::warning", run.stdout)
                 self.assertIn("  (not annotated: GitHub could not read this path as one)", run.stdout)
+                # With some occurrences known, the one warning keeps the path out of its properties.
+                later = line.replace(":1:5:", ":9:3:")
+                known = KNOWN_ONE.replace("src/a.py", path)
+                run, _ = check(lines([line, later]), 1, baseline=[known], env_extra={"GITHUB_ACTIONS": "true"})
+                self.assertEqual(run.returncode, 0, run.stderr)
+                [command] = [out for out in run.stdout.split("\n") if out.startswith("::")]
+                self.assertTrue(command.startswith("::warning title=ty error[invalid-assignment]::" + path + ": "), command)
 
     def test_actions_is_told_that_the_annotations_are_not_the_whole_list(self):
         run, _ = check(lines([ONE]), 1, env_extra={"GITHUB_ACTIONS": "true"})
@@ -367,6 +416,8 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(pyproject["tool"]["ty"]["src"]["include"], ["src"])
         self.assertEqual(pyproject["tool"]["ty"]["environment"]["python-version"], "3.12")
         self.assertEqual(pyproject["tool"]["ty"]["environment"]["python-platform"], "linux")
+        # The image does not install that group, so ty is not shipped with the package.
+        self.assertRegex((ROOT / "Dockerfile").read_text(), r"uv sync --frozen --no-dev")
         self.assertNotIn("ty", [name.split("==")[0].strip().split("[")[0]
                                 for name in pyproject["project"]["dependencies"]])
 

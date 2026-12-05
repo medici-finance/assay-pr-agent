@@ -57,16 +57,18 @@ def lines(text):
 
 
 def pinned_version():
-    """The ty version pyproject.toml pins, or None when it cannot be read."""
+    """The ty version pyproject.toml pins, or None when it does not pin exactly one: an entry of the `dev`
+    group may also be a table that includes another group."""
     try:
-        dev = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))["dependency-groups"]["dev"]
-    except (OSError, KeyError, ValueError):
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
         return None
     try:
-        [pin] = [re.fullmatch(r"ty==(\d+\.\d+\.\d+)", entry) for entry in dev if entry.startswith("ty==")]
-    except ValueError:
+        pins = [pin[1] for pin in (re.fullmatch(r"ty==(\d+\.\d+\.\d+)", entry) for entry in pyproject["dependency-groups"]["dev"]
+                                   if isinstance(entry, str)) if pin]
+    except (KeyError, TypeError):
         return None
-    return pin and pin[1]
+    return pins[0] if len(pins) == 1 else None
 
 
 def parse(output):
@@ -112,10 +114,11 @@ def annotation_without_place(diagnostic, new, total):
     """One warning for a diagnostic of which several occurrences are reported and some are known: the
     baseline keeps no positions, so which occurrence is new is not known and none gets a place."""
     match = DIAGNOSTIC.match(diagnostic)
-    return ("::warning title=%s::%s: %d of the %d occurrences in this file are new, and which is not known. "
-            "The complete list is in the log." % (
-                escape("ty %s[%s] in %s" % (match["severity"], match["rule"], match["path"])),
-                escape(match["message"]), new, total))
+    # The path goes in the message, not the title: a property cannot hold a comma or `::`.
+    return ("::warning title=%s::%s: %s. %d of the %d occurrences in this file are new, and which is not "
+            "known. The complete list is in the log." % (
+                escape("ty %s[%s]" % (match["severity"], match["rule"])),
+                escape(match["path"]), escape(match["message"]), new, total))
 
 
 def show(*streams):
@@ -145,12 +148,16 @@ def read_baseline(baseline):
 
 def write_baseline(baseline, current):
     """Writes the baseline: False when the file cannot be written."""
+    # Written beside the baseline and moved over it, so a write that fails part way leaves the old one.
+    staging = baseline.with_name(baseline.name + ".new")
     try:
-        baseline.write_text("# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` "
-                            "writes them: one per line, without positions.\n"
-                            + "".join(entry + "\n" for entry in sorted(current.elements())),
-                            encoding="utf-8")
+        staging.write_text("# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` "
+                           "writes them: one per line, without positions.\n"
+                           + "".join(entry + "\n" for entry in sorted(current.elements())),
+                           encoding="utf-8")
+        staging.replace(baseline)
     except OSError as error:
+        staging.unlink(missing_ok=True)
         print("the baseline could not be written: %s. This is not a type diagnostic." % error, file=sys.stderr)
         return False
     return True
@@ -191,11 +198,14 @@ def main(argv=None):
                for stream in (error.stdout, error.stderr) if stream))
         return FAILED
     # The first line of the version only: the rest of what ty wrote is not printed unindented.
-    shown = lines(version.stdout)[0].strip() if version.stdout else ""
+    shown = (lines(version.stdout) or [""])[0].strip()
     pinned = pinned_version()
+    if pinned is None:
+        print("pyproject.toml does not pin exactly one ty version in its `dev` dependency group, so no ty can "
+              "be the one the baseline was written with. This is not a type diagnostic.", file=sys.stderr)
+        return FAILED
     # The version is the second word; a build may end its line there or add a hash and a date.
-    reported = shown.split()[1:2]
-    versioned = version.returncode == 0 and (reported == [pinned] if pinned else shown.startswith("ty "))
+    versioned = version.returncode == 0 and shown.split()[1:2] == [pinned]
     if version.returncode == 0 and not versioned:
         print("%s is not the ty pyproject.toml pins%s. A baseline is only comparable with the pinned one. "
               "This is not a type diagnostic." % (shown, " (ty %s)" % pinned if pinned else ""),
