@@ -154,19 +154,22 @@ def write_baseline(baseline, current):
     # Written to a file created beside the baseline under a name of its own and moved over it, so a
     # write that fails part way leaves the old one. The file is created new, never a name a change
     # could have committed as a link to something else.
+    name = None
     try:
+        # The line ending is the file's, not the platform's: the baseline is committed from any system.
         with tempfile.NamedTemporaryFile(mode="w", dir=baseline.parent, prefix=baseline.name + ".",
-                                         suffix=".new", delete=False, encoding="utf-8") as staging:
+                                         suffix=".new", delete=False, encoding="utf-8", newline="\n") as staging:
             name = staging.name
             staging.write("# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` "
                           "writes them: one per line, without positions.\n"
                           + "".join(entry + "\n" for entry in sorted(current.elements())))
         os.replace(name, baseline)
     except OSError as error:
-        try:
-            os.unlink(name)
-        except OSError:
-            pass  # nothing was created, or it cannot go now; the failure below is the report
+        if name is not None:
+            try:
+                os.unlink(name)
+            except OSError:
+                pass  # it cannot go now; the failure below is the report
         print("the baseline could not be written: %s. This is not a type diagnostic." % error, file=sys.stderr)
         return False
     return True
@@ -182,8 +185,8 @@ def main(argv=None):
     arguments = parser.parse_args(argv)
     baseline = Path(arguments.baseline)
     command = ty_command(arguments.ty)
-    if command and os.sep in command:
-        # A path is read from where the user is, not from the root ty runs in.
+    if command and ("/" in command or "\\" in command):
+        # A path, with either separator, is read from where the user is, not from the root ty runs in.
         command = str(Path(command).resolve())
     pinned = pinned_version()
     if pinned is None:
@@ -202,6 +205,31 @@ def main(argv=None):
         return FAILED
     try:
         version = run(command, "--version", timeout=min(TIMEOUT, VERSION_TIMEOUT))
+    except OSError as error:
+        print("ty could not be run: %s. This is not a type diagnostic." % error, file=sys.stderr)
+        return FAILED
+    except subprocess.TimeoutExpired as error:
+        print("ty did not finish within %s seconds. This is not a type diagnostic." % error.timeout,
+              file=sys.stderr)
+        # What ty wrote before it stalled is bytes, whatever the run's text mode.
+        show(*(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
+               for stream in (error.stdout, error.stderr) if stream))
+        return FAILED
+    # The first line of the version only: the rest of what ty wrote is not printed unindented.
+    shown = (lines(version.stdout) or [""])[0].strip()
+    if version.returncode != 0:
+        print("ty did not answer --version (exit %d): its binary is unusable. This is not a type diagnostic."
+              % version.returncode, file=sys.stderr)
+        show(version.stderr, version.stdout)
+        return FAILED
+    # The version is the second word; a build may end its line there or add a hash and a date.
+    if shown.split()[1:2] != [pinned]:
+        print("%s is not the ty pyproject.toml pins (ty %s). A baseline is only comparable with the pinned one. "
+              "This is not a type diagnostic." % (shown, pinned), file=sys.stderr)
+        return FAILED
+    # The check runs only for the pinned ty. The baseline is read from ty's concise report, so no
+    # other format may feed it.
+    try:
         report = run(command, "check", "--output-format", "concise", "--no-progress", "--color", "never")
     except OSError as error:
         print("ty could not be run: %s. This is not a type diagnostic." % error, file=sys.stderr)
@@ -209,27 +237,14 @@ def main(argv=None):
     except subprocess.TimeoutExpired as error:
         print("ty did not finish within %s seconds. This is not a type diagnostic." % error.timeout,
               file=sys.stderr)
-        # What ty wrote before it stalled is bytes, whatever the run's text mode, and nothing
-        # when the run that stalled was the version query.
         show(*(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
                for stream in (error.stdout, error.stderr) if stream))
         return FAILED
-    # The first line of the version only: the rest of what ty wrote is not printed unindented.
-    shown = (lines(version.stdout) or [""])[0].strip()
-    # The version is the second word; a build may end its line there or add a hash and a date.
-    versioned = version.returncode == 0 and shown.split()[1:2] == [pinned]
-    if version.returncode == 0 and not versioned:
-        print("%s is not the ty pyproject.toml pins%s. A baseline is only comparable with the pinned one. "
-              "This is not a type diagnostic." % (shown, " (ty %s)" % pinned if pinned else ""),
-              file=sys.stderr)
-        return FAILED
-    # The baseline is read from ty's concise report, so no other format may feed it.
-    parsed = parse(report.stdout) if versioned and report.returncode in (0, 1) else None
+    parsed = parse(report.stdout) if report.returncode in (0, 1) else None
     if parsed is None:
-        print("ty did not complete a check (version exit %d, check exit %d): its binary, configuration, "
-              "environment or output is unusable. This is not a type diagnostic."
-              % (version.returncode, report.returncode), file=sys.stderr)
-        show(version.stderr, version.stdout, report.stderr, report.stdout)
+        print("ty did not complete a check (exit %d): its binary, configuration, environment or output "
+              "is unusable. This is not a type diagnostic." % report.returncode, file=sys.stderr)
+        show(report.stderr, report.stdout)
         return FAILED
     diagnostics, counted = parsed
     if counted != len(diagnostics):

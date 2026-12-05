@@ -163,6 +163,8 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(written.splitlines()[0][:1], "#")
         self.assertEqual(written.splitlines()[1:], sorted([KNOWN_ONE, KNOWN_ONE, KNOWN_TWO]))
         self.assertIn("Baseline written: 3 entries.", run.stdout)
+        # One line ending, on every system the baseline is written from.
+        self.assertNotIn("\r", written)
 
     def test_update_baseline_keeps_a_non_empty_baseline_when_ty_reports_nothing(self):
         # A ty that quietly stopped reading src/ must not empty the baseline.
@@ -282,14 +284,16 @@ class FailedRunTests(unittest.TestCase):
                 run, _ = check([], code, cause="ty failed\n  Cause: Error loading configuration file")
                 self.assertEqual(run.returncode, 2)
                 self.assertEqual(run.stdout, "")
-                self.assertIn("did not complete a check (version exit 0, check exit %d)" % code, run.stderr)
+                self.assertIn("did not complete a check (exit %d)" % code, run.stderr)
                 self.assertIn("This is not a type diagnostic.", run.stderr)
                 self.assertIn("\n  ty failed\n    Cause: Error loading configuration file", run.stderr)
 
     def test_a_version_ty_does_not_answer_fails(self):
         run, _ = check(lines([ONE]), 1, baseline=(), version="", version_code=1)
         self.assertEqual(run.returncode, 2)
-        self.assertIn("version exit 1, check exit 1", run.stderr)
+        self.assertIn("ty did not answer --version (exit 1)", run.stderr)
+        # Nothing else of ty is run for a binary that does not say which one it is.
+        self.assertNotIn("check exit", run.stderr)
 
     def test_a_report_without_tys_summary_is_unusable(self):
         for report in ([ONE], ["", ONE]):
@@ -514,6 +518,22 @@ class ConfigurationTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
             self.assertIn("0 diagnostics", out.getvalue())
+
+    def test_a_staging_file_that_cannot_be_created_fails_instead_of_raising(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            baseline = Path(tmp, "baseline.txt")
+            err = io.StringIO()
+            with mock.patch.object(module.tempfile, "NamedTemporaryFile",
+                                   side_effect=PermissionError(13, "Permission denied")), \
+                    contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(err):
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 2)
+            self.assertIn("the baseline could not be written: [Errno 13] Permission denied", err.getvalue())
+            self.assertIn("This is not a type diagnostic.", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertFalse(baseline.exists())
+            self.assertNotIn("Baseline written", out.getvalue())
 
     def test_a_staging_file_committed_as_a_link_is_not_written_through(self):
         module = load()
