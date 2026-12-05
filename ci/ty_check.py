@@ -172,7 +172,9 @@ def read_baseline(baseline):
         raise OSError("%s cannot be read: %s" % (baseline, error.strerror))
     if not stat.S_ISREG(details.st_mode):
         raise OSError("%s is not a regular file" % baseline)
-    return collections.Counter(line for line in lines(baseline.read_text(encoding="utf-8-sig"))
+    # Read as bytes and decoded without translating line breaks, as ty's report is: an entry holds a
+    # carriage return the way the report did.
+    return collections.Counter(line for line in lines(baseline.read_bytes().decode("utf-8-sig"))
                                if line.strip() and not line.startswith("#"))
 
 
@@ -288,7 +290,8 @@ def main(argv=None):
         # What ty says outside its report, such as a file it could not read, means it did not check
         # everything: the report is compared with nothing, and no baseline is written from it. A
         # configuration that leaves ty no file to check is caught here: ty 1.2.0 then writes
-        # `WARN No python files found under the given path(s)` beside `All checks passed!`.
+        # `WARN No python files found under the given path(s)`, beside `All checks passed!` or beside a
+        # report that holds only its own `warning[empty-include]`.
         print("ty wrote to its error output beside its report, so it did not check everything. This is "
               "not a type diagnostic.", file=sys.stderr)
         show(report.stderr)

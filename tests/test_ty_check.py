@@ -70,7 +70,7 @@ def check(report, code, *, baseline=None, version=VERSION, version_code=0,
         env.update(env_extra or {})
         run = subprocess.run([sys.executable, str(SCRIPT), "--ty", str(ty), "--baseline", str(baseline_file),
                               *arguments], cwd=str(ROOT), capture_output=True, text=True, timeout=timeout, env=env)
-        return run, baseline_file.read_text() if baseline_file.exists() else None
+        return run, baseline_file.read_bytes().decode() if baseline_file.exists() else None
 
 
 def write_ty(directory, report, code=1):
@@ -580,13 +580,30 @@ class ConfigurationTests(unittest.TestCase):
                       "This is not a type diagnostic.\n  warn: src/a.py could not be read", run.stderr)
 
     def test_a_configuration_that_leaves_ty_nothing_to_check_fails_instead_of_passing(self):
-        # ty 1.2.0 writes this beside `All checks passed!` when its include is empty or its exclude
-        # covers everything, so the baseline is not reported as resolved.
-        run, written = check(["All checks passed!"], 0, baseline=[KNOWN_ONE],
-                             cause="WARN No python files found under the given path(s)")
-        self.assertEqual(run.returncode, 2, run.stderr)
-        self.assertEqual(run.stdout, "")
-        self.assertIn("WARN No python files found under the given path(s)", run.stderr)
+        # ty 1.2.0 writes this when its include is empty or its exclude covers everything: beside
+        # `All checks passed!`, or beside a report that holds only its own `empty-include` warning
+        # (exit 1), so the baseline is not reported as resolved.
+        notice = "WARN No python files found under the given path(s)"
+        empty = "pyproject.toml:44:11: warning[empty-include] Empty include matches no files: This `include` list is empty"
+        for report, code in (["All checks passed!"], 0), ([empty, "Found 1 diagnostic"], 1):
+            with self.subTest(code=code):
+                run, written = check(report, code, baseline=[KNOWN_ONE], cause=notice)
+                self.assertEqual(run.returncode, 2, run.stderr)
+                self.assertEqual(run.stdout, "")
+                self.assertIn(notice, run.stderr)
+                self.assertEqual(written, "# known\n" + KNOWN_ONE + "\n")
+
+    def test_a_baseline_entry_that_holds_a_carriage_return_round_trips_as_one(self):
+        # Written without translating line breaks, so it must be read the same way.
+        entry = KNOWN_ONE + "\rwith a CR"
+        whole = ONE + "\rwith a CR"
+        run, written = check([whole, "Found 1 diagnostic"], 1, baseline=(), arguments=["--update-baseline",])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(written.endswith("\n" + entry + "\n"), written)
+        self.assertEqual(len(written.rstrip("\n").split("\n")), 2, written)  # the header and the entry
+        run, _ = check([whole, "Found 1 diagnostic"], 1, baseline=[entry])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("1 diagnostics (1 errors, 0 warnings); 0 new, 0 resolved, 1 in ", run.stdout)
 
     def test_a_carriage_return_inside_a_diagnostic_does_not_split_it(self):
         # ty quotes source text, which may hold a bare carriage return; it is not a line break here.
