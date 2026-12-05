@@ -167,7 +167,9 @@ class ReportTests(unittest.TestCase):
         run, written = check(lines([TWO, ONE, ONE]), 1, arguments=["--update-baseline"])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(written.splitlines()[0][:1], "#")
-        self.assertEqual(written.splitlines()[1:], sorted([KNOWN_ONE, KNOWN_ONE, KNOWN_TWO]))
+        # The header and the count are comments; what follows is the report, sorted.
+        self.assertEqual([entry for entry in written.splitlines() if not entry.startswith("#")],
+                         sorted([KNOWN_ONE, KNOWN_ONE, KNOWN_TWO]))
         self.assertIn("Baseline written: 3 entries.", run.stdout)
         # One line ending, on every system the baseline is written from.
         self.assertNotIn("\r", written)
@@ -657,6 +659,54 @@ class ConfigurationTests(unittest.TestCase):
             os.umask(mask)
             self.assertEqual(stat.S_IMODE(baseline.stat().st_mode) & 0o777, 0o666 & ~mask)
 
+    def test_an_updated_baseline_records_how_many_python_files_the_configuration_names(self):
+        # By path, where the configuration says to look, and without the hidden directories ty skips.
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            baseline = Path(tmp, "baseline.txt")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 0)
+            written = baseline.read_text()
+        under_src = [path for path in (ROOT / "src").rglob("*") if path.suffix in (".py", ".pyi")]
+        self.assertTrue(under_src)
+        self.assertEqual(written.split("\n")[1], "# python files: %d" % len(under_src))
+        self.assertEqual(written.split("\n")[2], KNOWN_ONE)
+
+    def test_a_baseline_written_for_another_number_of_python_files_says_so(self):
+        # A narrower include takes files out of the report, and their diagnostics are listed as
+        # resolved: the count is what tells that apart from progress. It is said, and does not fail.
+        module = load()
+        real = module.python_files(module.included(module.ty_configuration()))
+        self.assertIsNotNone(real)
+        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE, "# python files: %d" % (real + 1)])
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("The configuration now names %d Python files; the baseline was written for %d."
+                      % (real, real + 1), run.stdout)
+        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE, "# python files: %d" % real])
+        self.assertNotIn("Python files", run.stdout)
+        # A baseline from before the count says nothing about it.
+        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE])
+        self.assertNotIn("Python files", run.stdout)
+
+    def test_the_count_is_taken_only_from_an_include_written_as_paths(self):
+        module = load()
+        self.assertEqual(module.included({"src": {"include": ["src"]}}), ["src"])
+        configuration = {"src": {"include": ["src", "lib/x.py"]}, "environment": {"python-version": "3.12"}}
+        self.assertEqual(module.included(configuration), ["src", "lib/x.py"])
+        for configuration in (None, {}, {"src": {}}, {"src": {"include": "src"}}, {"src": {"include": []}},
+                              {"src": {"include": ["src/**/*.py"]}}, {"src": {"include": ["src"]}, "tests": {}},
+                              {"src": {"include": [None]}}):
+            self.assertIsNone(module.included(configuration), configuration)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("a.py", "b.pyi", "c.txt", ".hidden/d.py", "sub/e.py", "sub/.venv/f.py"):
+                Path(tmp, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp, name).write_text("")
+            self.assertEqual(module.python_files([tmp]), 3)
+            self.assertEqual(module.python_files([tmp + "/a.py"]), 1)
+            self.assertEqual(module.python_files([tmp + "/c.txt"]), 0)
+            self.assertEqual(module.python_files([tmp + "/nowhere"]), 0)
+
     def test_a_version_line_a_runner_would_read_as_a_command_is_refused_and_not_echoed(self):
         # The pinned version in a line that does not begin with ty's name is not ty's line.
         run, _ = check(lines([ONE]), 1, version="::warning:: " + VERSION.split()[1])
@@ -706,7 +756,8 @@ class ConfigurationTests(unittest.TestCase):
         run, written = check([whole, "Found 1 diagnostic"], 1, baseline=(), arguments=["--update-baseline",])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertTrue(written.endswith("\n" + entry + "\n"), written)
-        self.assertEqual(len(written.rstrip("\n").split("\n")), 2, written)  # the header and the entry
+        # Two comment lines (the header and the count), and the entry as one line.
+        self.assertEqual(len(written.rstrip("\n").split("\n")), 3, written)
         run, _ = check([whole, "Found 1 diagnostic"], 1, baseline=[entry])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("1 diagnostics (1 errors, 0 warnings); 0 new, 0 resolved, 1 in ", run.stdout)

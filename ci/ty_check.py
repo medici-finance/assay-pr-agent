@@ -8,7 +8,9 @@ Diagnostics never fail the check while it is a pilot. What ty reports is compare
 `ci/ty-baseline.txt`, the diagnostics known on `main`, so the output names what a change added;
 a new diagnostic is also a GitHub annotation. The baseline keeps no positions, so a change that
 removes one occurrence of a diagnostic and adds another of the same kind in the same file is not
-told apart. A run that could not check does fail: ty's exit
+told apart. It also keeps how many Python files the configuration named, so a change that narrows
+what ty checks is said beside the diagnostics it lists as no longer reported. A run that could
+not check does fail: ty's exit
 code 2 (invalid options, configuration or I/O) and 101 (internal error), a ty that does not
 finish, output this script cannot read, a run that also wrote to its error output, or a missing
 ty. To accept what ty reports, after reading it, write the baseline:
@@ -38,6 +40,8 @@ FAILED = 2  # ty's own code for a run that could not check.
 DIAGNOSTIC = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<column>\d+): "
                         r"(?P<severity>error|warning)\[(?P<rule>[a-z-]+)\] (?P<message>.*)$")
 COUNTED = re.compile(r"^Found (\d+) diagnostics?$")
+FILE_COUNT = re.compile(r"^# python files: (\d+)$")
+PYTHON_EXTENSIONS = (".py", ".pyi")  # ty's own defaults
 
 
 def ty_command(override):
@@ -209,8 +213,60 @@ def read_baseline(baseline):
                                if line.strip() and not line.startswith("#"))
 
 
-def write_baseline(baseline, current):
-    """Writes the baseline: False when the file cannot be written."""
+def ty_configuration():
+    """pyproject.toml's `[tool.ty]` table, or None when the file has none or cannot be read."""
+    try:
+        return tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8")).get("tool", {}).get("ty")
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
+def included(configuration):
+    """The paths ty's configuration names for the check, `[tool.ty.src].include` in pyproject.toml, as
+    they are written. None when that is not known from here: a ty.toml, which this script does not
+    read, another source table with an include of its own, or an include with a pattern in it."""
+    if configuration is None or (ROOT / "ty.toml").exists():
+        return None
+    if set(configuration) - {"src", "environment"}:
+        return None
+    paths = configuration.get("src", {}).get("include")
+    if not isinstance(paths, list) or not paths or not all(
+            isinstance(path, str) and path and not re.search(r"[*?!\[{]", path) for path in paths):
+        return None
+    return paths
+
+
+def python_files(paths):
+    """How many Python files are under the paths, without looking into a hidden directory (where ty
+    does not look either, such as `.venv`). ty reports no count of its own, so this one is by path."""
+    total = 0
+    for path in paths:
+        target = ROOT / path
+        if target.is_dir():
+            total += sum(1 for found in target.rglob("*")
+                         if found.suffix in PYTHON_EXTENSIONS
+                         and not any(part.startswith(".") for part in found.relative_to(target).parts))
+        elif target.suffix in PYTHON_EXTENSIONS:
+            total += 1
+    return total
+
+
+def recorded_files(baseline):
+    """How many Python files the baseline says the configuration named when it was written, or None
+    when it does not say."""
+    try:
+        for line in lines(baseline.read_bytes().decode("utf-8-sig")):
+            counted = FILE_COUNT.match(line)
+            if counted:
+                return int(counted[1])
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+def write_baseline(baseline, current, files=None):
+    """Writes the baseline, with how many Python files the configuration named (None: no count):
+    False when the file cannot be written."""
     # Written to a file created beside the baseline under a name of its own and moved over it, so a
     # write that fails part way leaves the old one. The file is created new, never a name a change
     # could have committed as a link to something else.
@@ -223,6 +279,7 @@ def write_baseline(baseline, current):
             name = staging.name
             staging.write("# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` "
                           "writes them: one per line, without positions.\n"
+                          + ("" if files is None else "# python files: %d\n" % files)
                           + "".join(entry + "\n" for entry in sorted(current.elements())))
         # A file created private, as the one it replaces was: readable by the umask's rule, not 0600.
         os.chmod(name, 0o666 & ~mask)
@@ -326,6 +383,14 @@ def main(argv=None):
         show(report.stderr)
         return FAILED
     current = collections.Counter(key(line) for line in diagnostics)
+    files = python_files(included(ty_configuration()))
+    recorded = recorded_files(baseline)
+    if files is not None and recorded is not None and recorded != files:
+        # A narrowed include takes the omitted files' diagnostics out of the report, and each of them
+        # is listed below as no longer reported. The count is what tells that apart from progress.
+        print("\nThe configuration now names %d Python files; the baseline was written for %d. If the "
+              "`include` under `[tool.ty.src]` got narrower, the resolved list is what it left out."
+              % (files, recorded))
     added = current - known
     resolved = known - current
     errors = sum(DIAGNOSTIC.match(line)["severity"] == "error" for line in diagnostics)
@@ -374,7 +439,7 @@ def main(argv=None):
                   "ty still reads src/ (the `[tool.ty]` configuration); empty the file by hand only once "
                   "that is certain. This is not a type diagnostic." % sum(known.values()), file=sys.stderr)
             return FAILED
-        if not write_baseline(baseline, current):
+        if not write_baseline(baseline, current, files):
             return FAILED
         print("\nBaseline written: %d entries." % sum(current.values()))
     return 0

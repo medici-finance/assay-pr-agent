@@ -1,4 +1,5 @@
 # ty diagnostics known on main, as `ci/ty_check.py --update-baseline` writes them: one per line, without positions.
+# python files: 84
 src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
 src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
 src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
