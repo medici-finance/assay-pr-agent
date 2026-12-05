@@ -6,7 +6,9 @@ Run from the repository root, so ty reads the project's configuration and the lo
 
 Diagnostics never fail the check while it is a pilot. What ty reports is compared with
 `ci/ty-baseline.txt`, the diagnostics known on `main`, so the output names what a change added;
-a new diagnostic is also a GitHub annotation. A run that could not check does fail: ty's exit
+a new diagnostic is also a GitHub annotation. The baseline keeps no positions, so a change that
+removes one occurrence of a diagnostic and adds another of the same kind in the same file is not
+told apart. A run that could not check does fail: ty's exit
 code 2 (invalid options, configuration or I/O) and 101 (internal error), a ty that does not
 finish, output this script cannot read, or a missing ty. To accept what ty reports, after reading
 it, write the baseline:

@@ -527,8 +527,10 @@ class ConfigurationTests(unittest.TestCase):
             baseline = Path(tmp, "baseline.txt")
             with contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 0)
-            # Readable as a file the umask allows, not only by the one who ran the update.
-            self.assertEqual(stat.S_IMODE(baseline.stat().st_mode) & 0o777, 0o644)
+            # Readable as the umask allows, not only by the one who ran the update.
+            mask = os.umask(0)
+            os.umask(mask)
+            self.assertEqual(stat.S_IMODE(baseline.stat().st_mode) & 0o777, 0o666 & ~mask)
 
     def test_a_version_line_a_runner_would_read_as_a_command_is_refused_and_not_echoed(self):
         # The pinned version in a line that does not begin with ty's name is not ty's line.
@@ -581,8 +583,9 @@ class ConfigurationTests(unittest.TestCase):
                              ["baseline.txt", "baseline.txt.new", "other.txt", "ty"])
 
     def test_the_baseline_is_what_the_script_writes(self):
-        entries = [line for line in BASELINE.read_text().splitlines() if line.strip() and not line.startswith("#")]
-        self.assertTrue(entries)
+        # One entry per line: only LF ends one, as in the script, so a message with another kind of
+        # line break stays one entry. A clean check is a baseline of the header alone.
+        entries = [line for line in BASELINE.read_text().split("\n") if line.strip() and not line.startswith("#")]
         self.assertEqual(entries, sorted(entries))
         for entry in entries:
             self.assertRegex(entry, r"^src/cursor_pr/[\w./-]+: (error|warning)\[[a-z-]+\] \S")

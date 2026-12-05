@@ -92,10 +92,12 @@ and say so in the pull request:
 uv run --frozen --python 3.12 python ci/ty_check.py --update-baseline
 ```
 
-The baseline keeps a diagnostic without its position, so moving code does not churn it. A ty
-upgrade changes what is reported: update the baseline in the upgrade's own pull request and read
-the difference. A shrinking baseline is progress. Making the check required is a separate
-decision, for when new diagnostics are rare.
+The baseline keeps a diagnostic without its position, so moving code does not churn it. The cost:
+a change that removes one occurrence of a diagnostic and adds another of the same kind in the same
+file is not reported, so read the diff of a file whose count stays the same. A ty upgrade changes
+what is reported: update the baseline in the upgrade's own pull request and read the difference.
+A shrinking baseline is progress. Making the check required is a separate decision, for when new
+diagnostics are rare.
 
 ## Review flow
 
