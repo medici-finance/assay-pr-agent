@@ -9,6 +9,7 @@ on:
     paths:
       - "src/**"
       - pyproject.toml
+      - ty.toml
       - uv.lock
       - ci/ty_check.py
       - ci/ty-baseline.txt
@@ -18,6 +19,7 @@ on:
     paths:
       - "src/**"
       - pyproject.toml
+      - ty.toml
       - uv.lock
       - ci/ty_check.py
       - ci/ty-baseline.txt

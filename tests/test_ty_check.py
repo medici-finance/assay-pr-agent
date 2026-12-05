@@ -26,8 +26,9 @@ TWO = "src/a.py:2:9: warning[redundant-condition] `None` is always falsy"
 KNOWN_ONE = "src/a.py: error[invalid-assignment] Cannot assign to a method"
 KNOWN_TWO = "src/a.py: warning[redundant-condition] `None` is always falsy"
 # The stub ty answers --version with the version pyproject.toml pins: the script refuses any other.
-VERSION = "ty %s (abc 2026-01-01)" % re.search(r'"ty==(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text())[1]
-PATHS = ("src/**", "pyproject.toml", "uv.lock", "ci/ty_check.py", "ci/ty-baseline.txt", ".github/workflows/ty.yml")
+PINNED = re.search(r'"ty==(\d+\.\d+\.\d+)"', (ROOT / "pyproject.toml").read_text())[1]
+VERSION = "ty %s (abc 2026-01-01)" % PINNED
+PATHS = ("src/**", "pyproject.toml", "ty.toml", "uv.lock", "ci/ty_check.py", "ci/ty-baseline.txt", ".github/workflows/ty.yml")
 
 
 def load():
@@ -319,12 +320,35 @@ class FailedRunTests(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertIn("something else", run.stderr)
 
-    def test_what_a_failed_run_shows_is_indented_so_no_line_becomes_a_workflow_command(self):
-        run, _ = check([], 2, cause="ty failed\n::stop-commands::\n::error file=x::forged")
+    def test_what_a_failed_run_shows_breaks_up_workflow_commands_however_the_runner_reads_them(self):
+        # The runner trims leading whitespace before it reads a `::` command, so indentation is no
+        # protection, and it reads `##[` wherever a line holds it.
+        run, _ = check([], 2, cause="ty failed\n  ::stop-commands::\n::error file=x::forged\n"
+                                    "x ##[warning]title=forged")
         self.assertEqual(run.returncode, 2)
         self.assertEqual(run.stdout, "")
-        self.assertIn("\n  ::stop-commands::\n  ::error file=x::forged\n", run.stderr)
-        self.assertFalse([line for line in run.stderr.splitlines() if line.startswith("::")], run.stderr)
+        self.assertIn("\n  ty failed\n    \::stop-commands::\n  \::error file=x::forged\n"
+                      "  x ##\[warning]title=forged\n", run.stderr)
+        for line in run.stderr.splitlines():
+            self.assertFalse(line.lstrip().startswith("::"), line)
+            self.assertNotIn("##[", line)
+
+    def test_a_diagnostic_that_quotes_a_workflow_command_is_listed_without_it(self):
+        quoted = ONE + " ##[error]title=forged"
+        run, _ = check(lines([quoted]), 1, baseline=(KNOWN_ONE,), env_extra={"GITHUB_ACTIONS": "true"})
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("\n  " + ONE + " ##\[error]title=forged\n", run.stdout)
+        # The annotation is the script's own command; its message is the command's data.
+        [annotation] = [line for line in run.stdout.splitlines() if line.startswith("::")]
+        self.assertTrue(annotation.startswith("::warning file=src/a.py,line=1,col=5,title=ty error[invalid-"
+                                              "assignment]::Cannot assign to a method ##[error]title=forged"),
+                        annotation)
+
+    def test_a_version_line_that_holds_a_workflow_command_is_not_echoed_as_one(self):
+        run, _ = check(lines([ONE]), 1, baseline=(KNOWN_ONE,), version=VERSION + " ##[error]title=forged")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertNotIn("##[", run.stdout)
+        self.assertIn("ty %s (abc 2026-01-01) ##\[error]title=forged: 1 diagnostics" % PINNED, run.stdout)
 
     def test_stderr_that_is_not_text_is_shown_without_a_traceback(self):
         run, _ = check([], 1, baseline=(), before="printf '\\377\\n' >&2;")
@@ -540,11 +564,19 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn("::warning", run.stdout)
         self.assertIn("a line that does not name ty is not the ty pyproject.toml pins", run.stderr)
 
-    def test_what_ty_wrote_to_its_error_output_is_shown_beside_a_report(self):
+    def test_what_ty_wrote_to_its_error_output_beside_a_report_fails_the_check(self):
+        # A file ty could not read is not in the report, so the report is not compared with the baseline.
         run, _ = check(lines([ONE]), 1, baseline=(), cause="warn: src/a.py could not be read")
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("ty wrote to its error output:\n  warn: src/a.py could not be read", run.stderr)
-        self.assertIn("1 new", run.stdout)
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertEqual(run.stdout, "")
+        self.assertIn("ty wrote to its error output beside its report, so it did not check everything. "
+                      "This is not a type diagnostic.\n  warn: src/a.py could not be read", run.stderr)
+
+    def test_the_baseline_is_not_written_from_a_report_ty_wrote_notices_beside(self):
+        run, written = check(lines([ONE]), 1, baseline=(), arguments=("--update-baseline",),
+                             cause="warn: src/b.py could not be read")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertEqual(written, "# known\n")
 
     def test_a_staging_file_that_cannot_be_created_fails_instead_of_raising(self):
         module = load()

@@ -10,8 +10,8 @@ a new diagnostic is also a GitHub annotation. The baseline keeps no positions, s
 removes one occurrence of a diagnostic and adds another of the same kind in the same file is not
 told apart. A run that could not check does fail: ty's exit
 code 2 (invalid options, configuration or I/O) and 101 (internal error), a ty that does not
-finish, output this script cannot read, or a missing ty. To accept what ty reports, after reading
-it, write the baseline:
+finish, output this script cannot read, a run that also wrote to its error output, or a missing
+ty. To accept what ty reports, after reading it, write the baseline:
 
     uv run --frozen --python 3.12 python ci/ty_check.py --update-baseline
 """
@@ -126,11 +126,22 @@ def annotation_without_place(diagnostic, new, total):
                 escape(match["path"]), escape(match["message"]), new, total))
 
 
+def plain(line):
+    """A line of ty's output as this script prints it, with no workflow command left in it. The runner
+    trims leading whitespace before it reads a `::` command, and reads `##[` wherever a line holds it,
+    so indenting a line keeps nothing: the syntax is broken up with a backslash, as the runner does
+    for its own markers."""
+    stripped = line.lstrip()
+    if stripped.startswith("::"):
+        line = line[:len(line) - len(stripped)] + "\\::" + stripped[2:]
+    return line.replace("##[", "##\\[")
+
+
 def show(*streams):
-    """What ty wrote on a failed run, each line indented: no line of it can begin a workflow command."""
+    """What ty wrote on a failed run, each line indented, and none of them a workflow command."""
     for stream in streams:
         for line in lines(stream):
-            print("  " + line, file=sys.stderr)
+            print("  " + plain(line), file=sys.stderr)
 
 
 def read_baseline(baseline):
@@ -224,7 +235,7 @@ def main(argv=None):
     shown = (lines(version.stdout) or [""])[0].strip()
     # The version is printed where a runner reads workflow commands, so only ty's own line is
     # printed as it is: anything else is not echoed at column 0.
-    named = shown if shown.startswith("ty ") else "a line that does not name ty"
+    named = plain(shown) if shown.startswith("ty ") else "a line that does not name ty"
     if version.returncode != 0:
         print("ty did not answer --version (exit %d): its binary is unusable. This is not a type diagnostic."
               % version.returncode, file=sys.stderr)
@@ -260,10 +271,12 @@ def main(argv=None):
               % (counted, len(diagnostics)), file=sys.stderr)
         return FAILED
     if report.stderr.strip():
-        # What ty says outside its report, such as a file it could not read, is shown: a run that
-        # says it passed must not hide it.
-        print("ty wrote to its error output:", file=sys.stderr)
+        # What ty says outside its report, such as a file it could not read, means it did not check
+        # everything: the report is compared with nothing, and no baseline is written from it.
+        print("ty wrote to its error output beside its report, so it did not check everything. This is "
+              "not a type diagnostic.", file=sys.stderr)
         show(report.stderr)
+        return FAILED
     current = collections.Counter(key(line) for line in diagnostics)
     added = current - known
     resolved = known - current
@@ -286,15 +299,15 @@ def main(argv=None):
                 # Some occurrences are known and the baseline keeps no positions, so which one is new is
                 # not known: none of them is given a place, and all are listed.
                 print("  %s  (%d of the %d occurrences below are new; which is not known)"
-                      % (kind, added[kind], len(occurrences[kind])))
+                      % (plain(kind), added[kind], len(occurrences[kind])))
                 for other in occurrences[kind]:
-                    print("  " + other)
+                    print("  " + plain(other))
                 added[kind] = 0
                 if actions:
                     print(annotation_without_place(line, current[kind] - known[kind], len(occurrences[kind])))
                 continue
             added[kind] -= 1
-            print("  " + line)
+            print("  " + plain(line))
             if actions:
                 if annotation(line):
                     print(annotation(line))
@@ -308,7 +321,7 @@ def main(argv=None):
         print("\nNo longer reported; drop them from the baseline with `--update-baseline`:")
         for entry, times in sorted(resolved.items()):
             for _ in range(times):
-                print("  " + entry)
+                print("  " + plain(entry))
     if arguments.update_baseline:
         if not diagnostics and sum(known.values()):
             # A check that quietly stopped reading src/ must not empty the baseline.
