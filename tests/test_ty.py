@@ -60,7 +60,7 @@ class TyFixture:
         self.write_stub()
         self.environment = self.home / "env"
         self.environment.mkdir()
-        self.settings = dict(SETTINGS, python=str(self.environment))
+        self.settings: dict[str, object] = dict(SETTINGS, python=str(self.environment))
         self.start(patch.object(scan_cache, "executable", side_effect=lambda tool: str(self.program) if tool == "ty" else None))
         self.start(patch.dict(os.environ, {"REVIEW_TY_CONFIG": "", "REVIEW_FORGE_TOKEN": "forge-secret",
                                            "REVIEW_HADOLINT_CONFIG": "/etc/hadolint.yaml"}))
@@ -246,7 +246,7 @@ class TyScanTests(TyFixture, unittest.TestCase):
         def git(root, arguments, deadline, feed=None):
             if arguments[0] == "ls-tree":
                 return Records(listing)
-            asked = [line.strip().decode() for line in feed]
+            asked = [line.strip().decode() for line in feed or ()]
             return Records([part for oid in asked for part in (f"{oid} blob {len(content[oid])}\n".encode(), content[oid], b"")])
 
         with patch.object(scanners, "_git", git):

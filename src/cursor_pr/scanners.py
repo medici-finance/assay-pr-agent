@@ -1335,9 +1335,10 @@ def _git(root, arguments, deadline, feed=None):
             _end_scan(proc)
         if writer is not None:
             writer.join(timeout=5)
-            with contextlib.suppress(OSError):
-                proc.stdin.close()
-            proc.stdin = None
+            if proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                proc.stdin = None
 
 
 def _materialize(root, revision, tree, deadline):
