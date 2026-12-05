@@ -104,6 +104,10 @@ def provider_attempts(report, billed):
     passes = report.get("passes")
     if not passes:
         return [(report["estimated_input_tokens"], {"input", "output"} <= billed.keys())]
+    # The review's total includes the proposed-guidance pass, which is stored outside `passes`.
+    advisory = (report.get("proposed_guidance") or {}).get("pass")
+    if advisory is not None:
+        passes = [*passes, advisory]
     attempts = []
     for row in passes:
         if not row.get("model_invocations"):

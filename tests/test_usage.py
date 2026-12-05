@@ -86,6 +86,35 @@ class ReviewUsageTests(unittest.TestCase):
         self.assertNotIn(b"private", self.queue.read_bytes())
         self.assertNotIn(b"secret", self.queue.read_bytes())
 
+    def test_proposed_guidance_calls_contribute_to_estimates_and_usage_coverage(self):
+        decisive = {"estimated_input_tokens": 100, "model_invocations": 1,
+                    "model_usage": {"input_tokens": 90, "output_tokens": 3}}
+        advisory = {"estimated_input_tokens": 60, "model_invocations": 1}
+        for number, state, row, billed, estimate, missing in (
+            (1, "completed", dict(advisory, model_usage={"input_tokens": 55, "output_tokens": 2}),
+             {"input_tokens": 145, "output_tokens": 5}, 160, 0),
+            (2, "failed", advisory, decisive["model_usage"], 160, 1),
+            (3, "completed", dict(advisory, model_invocations=0, state="cached"), decisive["model_usage"], 100, 0),
+            (4, "skipped", None, decisive["model_usage"], 100, 0),
+        ):
+            with self.subTest(state=state, pass_row=row):
+                # Give each receipt its own project so the public report keeps the totals separate.
+                request = (f"{self.project}-{number}", 3, 81)
+                guidance = {"state": state}
+                if row is not None:
+                    guidance["pass"] = row
+                calls = 1 + (row["model_invocations"] if row is not None else 0)
+                result = raw(0, model_invocations=calls, model_usage=billed, estimated_input_tokens=100,
+                             passes=[decisive], proposed_guidance=guidance)
+                self.observe(2, request, "codex")
+                self.observe(2, request, "codex", result)
+                repository = next(row for row in self.report()["repositories"] if row["project"] == request[0])
+                provider = repository["providers"][0]
+                self.assertEqual((provider["model_calls"], provider["estimated_input_tokens"],
+                                  provider["provider_usage_missing"]), (calls, estimate, missing))
+                self.assertEqual(provider["provider_tokens"],
+                                 {"input": billed["input_tokens"], "output": billed["output_tokens"]})
+
     def test_finding_outcomes_are_derived_from_the_finding_ledger(self):
         self.observe(2, (self.project, 3, 81), "cursor")
         self.observe(3, (self.project, 3, 82), "codex")
