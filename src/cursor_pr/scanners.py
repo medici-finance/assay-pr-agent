@@ -1127,8 +1127,10 @@ TY_TREE_LIMIT = 256 * 1024 * 1024
 TY_ENTRIES_LIMIT = 20000
 # Wall time one Git command that reads a tree may take, within the scan's own budget.
 TY_GIT_SECONDS = 30
-# Most directories a path may be nested in: what the reviewer holds of the tree grows with them.
+# Most directories a path may be nested in, and the most path text, folded for the collision check, the
+# reviewer keeps of a tree: what it holds of the tree grows with both.
 TY_PATH_DEPTH = 64
+TY_PATHS_LIMIT = 16 * 1024 * 1024
 # Threads ty may use: a scan takes a fixed share of the reviewer, not every core it finds. ty has no
 # option for it; this is the variable its thread pool reads.
 TY_THREADS = 2
@@ -1334,7 +1336,7 @@ def _materialize(root, revision, tree, deadline):
     no link is consulted. Both are read in pieces under the deadline, and the entries, the bytes and the
     paths are bounded as they come: the size is known from the listing before a byte is written. Returns {path: blob id} of the files written. The read-only bits are undone by
     the removal of the directory the tree is in (tempfile's own, from Python 3.12)."""
-    entries, files, directories, counted, total, sizes = [], set(), set(), 0, 0, {}
+    entries, files, directories, counted, total, sizes, held = [], set(), set(), 0, 0, {}, 0
     with _git(root, ["ls-tree", "-z", "-r", "-l", "--full-tree", revision], deadline) as out:
         while (record := out.until(b"\0", 4196)) is not None:
             counted += 1
@@ -1352,8 +1354,11 @@ def _materialize(root, revision, tree, deadline):
             # other mode come for a blob, the file is refused rather than left out of the check.
             if kind != b"blob" or mode not in (b"100644", b"100755"):
                 raise _Refused("source tree has an unusable path")
-            # Known from the listing, the size is refused before a byte of the tree is written.
-            total += int(size) if size.isdigit() else 0
+            # Known from the listing, the size is refused before a byte of the tree is written. An object a
+            # partial clone lacks has none (`-`): it is not fetched, so the tree cannot be read.
+            if not size.isdigit():
+                raise _Refused("source unavailable")
+            total += int(size)
             if total > TY_TREE_LIMIT:
                 raise _Refused("source tree exceeds size limit")
             sizes[oid] = int(size)
@@ -1366,7 +1371,8 @@ def _materialize(root, revision, tree, deadline):
                 raise _Refused("source tree has an unusable path")
             # On a file system that ignores case or Unicode form, two names are one file: refuse rather than
             # let a later blob overwrite an earlier one, or a directory be written where a file is. A
-            # directory seen before had every directory above it seen before, so the walk stops there.
+            # directory seen before had every directory above it seen before, so the walk stops there; what
+            # is kept of the tree is the names it has not seen, which are bounded as they come.
             full = unicodedata.normalize("NFC", name).casefold()
             if full in files or full in directories:
                 raise _Refused("source tree has an unusable path")
@@ -1379,7 +1385,11 @@ def _materialize(root, revision, tree, deadline):
                 if folded in files:
                     raise _Refused("source tree has an unusable path")
                 directories.add(folded)
+                held += len(folded)
             files.add(full)
+            held += len(full)
+            if held > TY_PATHS_LIMIT:
+                raise _Refused("source tree has too many directories")
             entries.append((oid, mode == b"100755", name))
     tree.mkdir()
     if entries:
@@ -1479,7 +1489,7 @@ def ty_scan(root, revision, settings, *, timeout):
             finally:
                 if proc.poll() is None:
                     _end_scan(proc)
-    except (*READ_ERRORS, _Refused) as error:
+    except (*READ_ERRORS, _Refused, MemoryError) as error:
         # A defect, an unreadable source or a failed Git command says no more than that it failed.
         result["reason"] = str(error) if isinstance(error, _Refused) else "source unavailable or scanner failed"
         return result
@@ -1508,7 +1518,11 @@ def ty_scan(root, revision, settings, *, timeout):
             findings[path].append({"rule": match["rule"], "line": int(match["line"]),
                                    "column": int(match["column"]),
                                    "message": f'{match["severity"]}: {match["message"]}'})
-        if trailer is not None and trailer != count:
+        # ty ends every report with its count, or with its word that it found nothing: without either, the
+        # report is not ty's, whatever exited in its place with status 0 or 1.
+        if trailer is None:
+            raise ValueError("Unusable scanner output")
+        if trailer != count:
             raise ValueError("Diagnostic count disagrees with the report")
     except (ValueError, TypeError, AttributeError, IndexError):
         return {"state": "could-not-check", "reason": "unusable scan", "findings": {}}

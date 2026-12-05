@@ -1939,6 +1939,14 @@ def more_row(issue, withheld):
     return row.removesuffix("\n")
 
 
+def ty_asked_by_name(args):
+    """Whether --ty was given for this command alone. The project's own opt-in is not, whether main applied
+    it or the poller handed it to its child on the command line: it is the project's on every change, and a
+    change without a Python file gets no row for it."""
+    project = getattr(args, "forge_project", None)
+    return project is None or getattr(args, "ty", None) != project.ty
+
+
 def ty_option(value):
     """The --ty opt-in as JSON, checked as a project entry's ty field is."""
     return scanners.ty_settings(json.loads(value))
@@ -2640,7 +2648,7 @@ def execute_review(args, verification_resources):
         if getattr(args, "ty", None) and (args.change or native_evidence):
             if any(f.path.endswith((".py", ".pyi")) for f in scanned):
                 static.update(scanners.ty_checks(checkout, change.head, base_checkout, patch_base, args.ty, scanned, deadline))
-            elif getattr(args, "ty_explicit", True):
+            elif ty_asked_by_name(args):
                 # Asked for by name, with nothing to check: said, where a project's opt-in adds no row.
                 static[scanners.TY_TOOL, args.ty["root"]] = scanners.ty_unrun(args.ty)
         if automatic_checkout is not None:
@@ -3721,7 +3729,6 @@ def main():
                     args.scanner_ci = project.scanner_ci
                 if getattr(args, "ty", None) is None and not args.f1:
                     args.ty = project.ty
-                    args.ty_explicit = False
                 if args.request:
                     # The row is this review's own only if it is for this change. Until that is
                     # known, nothing here settles it: it may be the row of another, running review.

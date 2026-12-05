@@ -251,6 +251,9 @@ class TyScanTests(TyFixture, unittest.TestCase):
             result = self.scan()
             self.assertEqual((result["state"], result.get("reason"), result.get("blobs")), ("complete", None, blobs))
             self.assertEqual((self.logs / "kept").read_text(), CALLER + "$Format:%H$\n")
+            # An object a partial clone lacks has no size in the listing: it is not fetched, and named.
+            listing[0] = f"100644 blob {blobs['pkg/api.py']}      -\tpkg/api.py".encode()
+            self.assertEqual(self.scan()["reason"], "source unavailable")
 
     def test_a_git_command_that_does_not_finish_is_timed_out_within_the_budget(self):
         hanging = self.home / "git"
@@ -329,6 +332,14 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.status = 0
         self.write_stub()
         self.outputs(head="pkg/caller.py:4:18: error[invalid-argument-type] Argument is incorrect\nFound 2 diagnostics\n")
+        self.assertEqual(self.scan()["reason"], "unusable scan")
+        # A report without ty's last line is not ty's: a binary or wrapper that prints nothing and exits 0
+        # is not a clean head.
+        self.outputs(head="")
+        self.assertEqual(self.scan()["reason"], "unusable scan")
+        self.outputs(head="\n \n")
+        self.assertEqual(self.scan()["reason"], "unusable scan")
+        self.outputs(head="pkg/caller.py:4:18: error[invalid-argument-type] Argument is incorrect\n")
         self.assertEqual(self.scan()["reason"], "unusable scan")
         # ty's own word that it found nothing to check is not a pass, on either stream: the real ty prints
         # its notices on stderr.
@@ -417,6 +428,9 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.assertEqual(self.scan()["state"], "complete")
         with patch.object(scanners, "TY_PATH_DEPTH", 1):
             self.assertEqual(self.scan()["reason"], "source tree has an unusable path")
+        # So is the path text the reviewer keeps of the tree, folded for this very check.
+        with patch.object(scanners, "TY_PATHS_LIMIT", 40):
+            self.assertEqual(self.scan()["reason"], "source tree has too many directories")
 
     def test_a_missing_scanner_is_incomplete(self):
         with patch.object(scan_cache, "executable", return_value=None):
@@ -690,19 +704,34 @@ class TyReviewTests(unittest.TestCase):
                          [("ty", "could-not-check", "the change has no Python file")])
 
     def test_a_project_opt_in_on_a_change_without_a_python_file_adds_no_row(self):
+        # A project's opt-in on a change without a Python file adds no row and no partial state: nothing was
+        # asked of this change. The same holds for the poller's child, which receives the project's opt-in
+        # on its command line, as --ty, where main() is what knows the project.
         ty = self.start(patch.object(scanners, "ty_scan"))
-        self.start(patch.object(cli, "forge_change", return_value=source.Change(
-            self.head, [source.File("docs/readme.md", "@@ -0,0 +1 @@\n+text\n", "added")], self.url, patch_base=self.base)))
+        docs = source.File("docs/readme.md", "@@ -0,0 +1 @@\n+text\n", "added")
+        change = source.Change(self.head, [docs], self.url, patch_base=self.base)
+        self.start(patch.object(cli, "forge_change", return_value=change))
         self.start(patch.object(scanners, "ci_results", return_value={}))
         self.start(patch.object(cli, "scan_files", return_value=[]))
         self.start(patch.object(scanners, "local", return_value=scanners.completed("hadolint", "x", "local", [])))
         self.start(patch.object(scanners, "compare_base"))
+        self.start(patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}))
         row = {"provider": "github", "url": "https://github.com/org/repo", "requester_ids": [1], "checkout": str(self.root),
                "ty": dict(SETTINGS, python="/opt/env")}
-        self.start(patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row])}))
-        report, _ = self.review()
-        ty.assert_not_called()
-        self.assertFalse(any(c["tool"] == "ty" for c in report.get("static_checks", [])))
+        project = config.project_from(row)
+
+        def review(*extra):
+            args = cli.parser().parse_args(["--change", "org/repo#7", "--expected-change-url", self.url, "--repo", str(self.root),
+                                            "--cache-dir", str(self.root / "cache"), "--max-input-tokens", "6000", *extra])
+            args.forge_project = project  # What main() sets for a change of a configured project.
+            report, _ = cli.run_request(args)
+            return [c for c in report.get("static_checks", []) if c["tool"] == "ty"], report["state"]
+
+        self.assertEqual(review(), ([], "reviewed"))
+        self.assertEqual(review("--ty", json.dumps(project.ty)), ([], "reviewed"))
+        # An opt-in of the command's own is asked for by name, and says so.
+        self.assertEqual([c["reason"] for c in review("--ty", json.dumps(dict(project.ty, root="pkg")))[0]],
+                         ["the change has no Python file"])
 
     def test_a_repo_review_with_ty_is_refused_rather_than_silently_skipped(self):
         # Only a change review, or a local regular review with native evidence, runs the opt-in: anywhere else
