@@ -522,13 +522,16 @@ class FailedRunTests(unittest.TestCase):
         started = time.monotonic()
         with tempfile.TemporaryDirectory() as tmp:
             ty = Path(tmp, "ty")
-            ty.write_text(f"""#!{sys.executable}
+            # Through a shell: a shebang with an interpreter path that holds a space does not run.
+            ty.write_text(f"""#!/bin/sh
+exec "{sys.executable}" - <<'PY'
 import os, subprocess, sys, time
 print("ty 9.9.9 (x)")
 subprocess.Popen([sys.executable, "-c", "import os, time; open({str(Path(tmp, 'escaped'))!r}, 'w').write(str(os.getpid())); time.sleep(30)"],
                  preexec_fn=os.setsid)
 sys.stdout.flush()
 time.sleep(30)
+PY
 """)
             ty.chmod(0o755)
             with contextlib.redirect_stderr(io.StringIO()) as err:
@@ -757,8 +760,8 @@ class ConfigurationTests(unittest.TestCase):
             self.assertNotIn("Python files", out)
             # More files than the baseline knew is said too, and is not a narrowing.
             code, out = self.check_in(root, KNOWN_ONE, "# python files: 1")
-            self.assertIn("The configuration now names 2 Python files; the baseline was written for 1. Files "
-                          "were added", out)
+            self.assertIn("The configuration names 2 Python files; the baseline was written for 1. That is a "
+                          "net change: read the resolved list", out)
             self.assertNotIn("got narrower", out)
             # A baseline from before the count says nothing about it.
             code, out = self.check_in(root, KNOWN_ONE)

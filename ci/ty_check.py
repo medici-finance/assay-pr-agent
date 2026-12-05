@@ -420,9 +420,10 @@ def main(argv=None):
                   "`include` under `[tool.ty.src]` got narrower, the resolved list is what it left out."
                   % (files, recorded))
         else:
-            print("\nThe configuration now names %d Python files; the baseline was written for %d. Files "
-                  "were added: `--update-baseline` writes the new count with the next baseline."
-                  % (files, recorded))
+            # A net change: added files can hide a path the configuration no longer names.
+            print("\nThe configuration names %d Python files; the baseline was written for %d. That is a net "
+                  "change: read the resolved list for a path the configuration no longer names. "
+                  "`--update-baseline` writes the new count with the next baseline." % (files, recorded))
     added = current - known
     resolved = known - current
     errors = sum(DIAGNOSTIC.match(line)["severity"] == "error" for line in diagnostics)
