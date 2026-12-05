@@ -26,6 +26,11 @@ on:
 permissions:
   contents: read
 
+# Nothing is published here, so a run a newer push supersedes is cancelled, not queued.
+concurrency:
+  group: ty-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   ty:
     # A hosted runner: the check reads the pull request's configuration, so it has no write token and no secrets.

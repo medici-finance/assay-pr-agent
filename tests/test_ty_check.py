@@ -1,4 +1,7 @@
 """ci/ty_check.py: the advisory type check names what a change added and fails only when ty could not check."""
+import contextlib
+import importlib.util
+import io
 import os
 import re
 import shlex
@@ -7,6 +10,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+import unittest.mock as mock
 from pathlib import Path
 
 import yaml
@@ -23,12 +27,21 @@ KNOWN_TWO = "src/a.py: warning[redundant-condition] `None` is always falsy"
 PATHS = ("src/**", "pyproject.toml", "uv.lock", "ci/ty_check.py", "ci/ty-baseline.txt", ".github/workflows/ty.yml")
 
 
+def load():
+    """ci/ty_check.py as a module, for the paths that need its constants or a patched interpreter."""
+    spec = importlib.util.spec_from_file_location("ty_check", SCRIPT)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def quoted(text):
     return shlex.quote(text.replace("%", "%%"))
 
 
 def check(report, code, *, baseline=None, version="ty 9.9.9 (abc 2026-01-01)", version_code=0,
-          cause="", env_extra=None, arguments=(), missing=False):
+          cause="", env_extra=None, arguments=(), missing=False, before=""):
+    """`before` is shell the stub runs before it prints the report."""
     """Runs the script against a ty stub that prints `report` and exits `code` from a check.
 
     baseline is the known diagnostics the script reads; None writes no baseline file. Returns the
@@ -38,8 +51,9 @@ def check(report, code, *, baseline=None, version="ty 9.9.9 (abc 2026-01-01)", v
     with tempfile.TemporaryDirectory() as tmp:
         ty = Path(tmp, "ty")
         ty.write_text("#!/bin/sh\ncase \"$1\" in\n  --version) printf %s; printf %s >&2; exit %d;;\n"
-                      "  *) printf %s; printf %s >&2; exit %d;;\nesac\n"
-                      % (quoted(version), quoted(cause), version_code, quoted(report), quoted(cause), code))
+                      "  *) %s printf %s; printf %s >&2; exit %d;;\nesac\n"
+                      % (quoted(version), quoted(cause), version_code, before, quoted(report),
+                         quoted(cause), code))
         if not missing:
             ty.chmod(0o755)
         baseline_file = Path(tmp, "baseline.txt")
@@ -126,7 +140,7 @@ class FailedRunTests(unittest.TestCase):
                 self.assertEqual(run.stdout, "")
                 self.assertIn("did not complete a check (version exit 0, check exit %d)" % code, run.stderr)
                 self.assertIn("This is not a type diagnostic.", run.stderr)
-                self.assertIn("ty failed\n  Cause: Error loading configuration file", run.stderr)
+                self.assertIn("\n  ty failed\n    Cause: Error loading configuration file", run.stderr)
 
     def test_a_version_ty_does_not_answer_fails(self):
         run, _ = check(lines([ONE]), 1, baseline=(), version="", version_code=1)
@@ -156,6 +170,34 @@ class FailedRunTests(unittest.TestCase):
         self.assertEqual(run.returncode, 2)
         self.assertIn("something else", run.stderr)
 
+    def test_what_a_failed_run_shows_is_indented_so_no_line_becomes_a_workflow_command(self):
+        run, _ = check([], 2, cause="ty failed\n::stop-commands::\n::error file=x::forged")
+        self.assertEqual(run.returncode, 2)
+        self.assertEqual(run.stdout, "")
+        self.assertIn("\n  ::stop-commands::\n  ::error file=x::forged\n", run.stderr)
+        self.assertFalse([line for line in run.stderr.splitlines() if line.startswith("::")], run.stderr)
+
+    def test_output_that_is_not_text_is_unusable_not_a_traceback(self):
+        run, _ = check([], 1, baseline=(), before="printf '\\377\\n' >&2;")
+        self.assertEqual(run.returncode, 2)
+        self.assertNotIn("Traceback", run.stderr)
+
+    def test_a_baseline_that_cannot_be_written_fails_instead_of_raising(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            ty.write_text("#!/bin/sh\ncase \"$1\" in --version) echo 'ty 9.9.9 (x)';; *) echo '%s'; "
+                          "echo 'Found 1 diagnostic';; esac\n" % ONE)
+            ty.chmod(0o755)
+            out, err = io.StringIO(), io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                # A directory is not a file to read, so the run goes on; writing it then cannot work.
+                code = module.main(["--ty", str(ty), "--baseline", tmp, "--update-baseline"])
+            self.assertEqual(code, 2)
+            self.assertIn("the baseline could not be written:", err.getvalue())
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertNotIn("Baseline written", out.getvalue())
+
     def test_a_ty_that_cannot_be_run_fails_instead_of_raising(self):
         run, _ = check([], 0, missing=True)
         self.assertEqual(run.returncode, 2)
@@ -177,6 +219,8 @@ class ConfigurationTests(unittest.TestCase):
     def test_the_check_runs_in_ci_only_when_its_inputs_change_and_fails_only_when_ty_cannot_check(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
         self.assertEqual(workflow["permissions"], {"contents": "read"})
+        # Nothing is published, so a superseded run is cancelled rather than queued.
+        self.assertEqual(workflow["concurrency"], {"group": "ty-${{ github.ref }}", "cancel-in-progress": True})
         self.assertEqual(set(workflow[True]), {"pull_request", "push"})
         self.assertEqual(tuple(workflow[True]["pull_request"]["paths"]), PATHS)
         self.assertEqual(workflow[True]["push"], {"branches": ["main"], "paths": list(PATHS)})
@@ -195,11 +239,33 @@ class ConfigurationTests(unittest.TestCase):
         [run] = [step for step in job["steps"] if "run" in step]
         self.assertEqual(run["run"], "uv run --frozen --python 3.12 python ci/ty_check.py")
 
-    def test_the_script_names_the_ty_beside_its_interpreter_and_the_repository_baseline(self):
-        text = SCRIPT.read_text()
-        self.assertIn('Path(sys.executable).with_name("ty")', text)
-        self.assertIn('ROOT / "ci" / "ty-baseline.txt"', text)
-        self.assertNotIn("subprocess.Popen", text)
+    def test_ty_comes_from_beside_the_interpreter_or_is_named_never_from_the_path(self):
+        module = load()
+        # A ty on PATH is not taken: only the pinned one beside the interpreter, or the one named.
+        with tempfile.TemporaryDirectory() as tmp:
+            decoy = Path(tmp, "ty")
+            decoy.write_text("#!/bin/sh\nexit 0\n")
+            decoy.chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": tmp}), \
+                    mock.patch.object(sys, "executable", tmp + "/none/bin/python"), \
+                    contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertIsNone(module.ty_command(None))
+                self.assertEqual(module.main(["--baseline", tmp + "/baseline"]), 2)
+            self.assertIn("ty is not installed beside this interpreter", err.getvalue())
+            self.assertIn("This is not a type diagnostic.", err.getvalue())
+        self.assertEqual(module.ty_command("/named/ty"), "/named/ty")
+
+    def test_a_ty_that_does_not_finish_fails_within_the_timeout(self):
+        module = load()
+        module.TIMEOUT = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            ty.write_text("#!/bin/sh\nsleep 30\n")
+            ty.chmod(0o755)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
+            self.assertIn("ty did not finish within 1 seconds. This is not a type diagnostic.",
+                          err.getvalue())
 
     def test_the_baseline_is_what_the_script_writes(self):
         entries = [line for line in BASELINE.read_text().splitlines() if line.strip() and not line.startswith("#")]
@@ -212,7 +278,7 @@ class ConfigurationTests(unittest.TestCase):
     def test_ci_streams_the_check_into_the_image_for_these_tests(self):
         script = PUBLISH.read_text()
         archive = script[script.index("tar "):script.index("docker run -i")]
-        for path in ("ci/ty_check.py", "ci/ty-baseline.txt"):
+        for path in ("ci/ty_check.py", "ci/ty-baseline.txt", "pyproject.toml"):
             self.assertRegex(archive, r"\s%s\s" % path.replace(".", r"\."))
 
 
