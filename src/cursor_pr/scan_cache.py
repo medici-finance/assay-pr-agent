@@ -48,11 +48,12 @@ def _code_version(sources):
 CONFIG_LIMIT = 64 * 1024
 
 
-def hadolint_config():
-    """The configuration Hadolint runs with: the operator's REVIEW_HADOLINT_CONFIG, or built-in rules only."""
-    configured = os.getenv("REVIEW_HADOLINT_CONFIG", "")
+def operator_config(variable, what):
+    """The operator's configuration file named by the environment variable `variable`, as bytes, or None
+    when it names none. A regular file of at most CONFIG_LIMIT bytes, or OSError."""
+    configured = os.getenv(variable, "")
     if not configured:
-        return b"{}"
+        return None
     # Nonblocking, so a FIFO cannot stall the review before any scanner timeout applies.
     descriptor = os.open(configured, os.O_RDONLY | os.O_NONBLOCK)
     try:
@@ -62,13 +63,25 @@ def hadolint_config():
         raise
     if not regular:
         os.close(descriptor)
-        raise OSError("Hadolint configuration is not a regular file")
+        raise OSError(f"{what} is not a regular file")
     # fdopen owns the descriptor from here, and closes it itself if it fails.
     with os.fdopen(descriptor, "rb") as stream:
         data = stream.read(CONFIG_LIMIT + 1)
     if len(data) > CONFIG_LIMIT:
-        raise OSError("Hadolint configuration exceeds size limit")
+        raise OSError(f"{what} exceeds size limit")
     return data
+
+
+def hadolint_config():
+    """The configuration Hadolint runs with: the operator's REVIEW_HADOLINT_CONFIG, or built-in rules only."""
+    return operator_config("REVIEW_HADOLINT_CONFIG", "Hadolint configuration") or b"{}"
+
+
+def ty_config():
+    """The ty.toml ty runs with: the operator's REVIEW_TY_CONFIG, or None for the reviewer's own minimal file.
+    Always passed as --config-file, which keeps ty from reading any [tool.ty] table or ty.toml of the tree
+    under review (verified with ty 1.2.0)."""
+    return operator_config("REVIEW_TY_CONFIG", "REVIEW_TY_CONFIG")
 
 
 def hadolint_discovery(home, cwd):

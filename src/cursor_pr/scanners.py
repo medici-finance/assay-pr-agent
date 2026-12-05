@@ -3,6 +3,7 @@ from collections import Counter, defaultdict, deque
 import atexit
 import contextlib
 import ctypes
+import io
 import json
 import multiprocessing
 import multiprocessing.util  # Registers multiprocessing's exit handler now: see _await_finishing.
@@ -17,6 +18,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time
@@ -33,6 +35,8 @@ from .artifacts import LIMIT, fetch_report
 from .source import ReviewError, base_line, git, hunks
 
 TOOLS = ("hadolint", "zizmor", "osv-scanner")
+# The opt-in type check of a Python project takes a whole tree, not one file: it is not of TOOLS.
+TY_TOOL = "ty"
 ADVISORY_SUMMARY_LIMIT = 300
 # Characters of one static-check row in the posted comment.
 ROW_LIMIT = 450
@@ -1115,6 +1119,235 @@ def with_description(finding, text):
     return f"{finding} — {text}"
 
 
+# --- ty: the opt-in, project-wide type check of the reviewed head and its patch base -----------------
+# Wall time one revision's scan may take, within the review's static-check deadline.
+TY_SECONDS = 60
+# Largest tree, as the sum of its blobs, that is materialized for a scan.
+TY_TREE_LIMIT = 256 * 1024 * 1024
+# Most diagnostics one scan may report; past it the scan is unusable, not a report without end.
+TY_FINDINGS_LIMIT = 5000
+# A row of ty's concise output, whose path is relative to the working directory the reviewer chose.
+TY_LINE = re.compile(r"^(?P<path>.+?):(?P<line>[0-9]+):(?P<column>[0-9]+): "
+                     r"(?P<severity>error|warning)\[(?P<rule>[a-z0-9-]+)\] (?P<message>.*)$")
+# ty's last line: the count of what it printed, or its word that it found nothing to check.
+TY_TRAILER = re.compile(r"^Found ([0-9]+) diagnostics?$")
+TY_PASSED = "All checks passed!"
+# A notice ty prints before its results, such as that a path holds no Python file. It is skipped, like a
+# blank line; any other line that is not a diagnostic makes the scan unusable.
+TY_NOTICE = re.compile(r"^WARN ")
+TY_SETTINGS = ("root", "python", "python_version", "exclude")
+
+
+def ty_settings(value):
+    """The per-project opt-in, validated: the Python project's root inside the repository, the Python
+    environment on the reviewer that ty resolves imports against, the Python version it targets, and
+    exclusions. The environment and the version are explicit so both revisions are checked alike."""
+    if not isinstance(value, dict) or value.keys() - set(TY_SETTINGS):
+        raise ValueError("ty must map ty settings (root, python, python_version, exclude)")
+    row = {"root": ".", "python_version": "3.12", "exclude": []}
+    row.update(value)
+    if row["root"] != "." and not safe_path(row["root"]):
+        raise ValueError("ty root must be a repository-relative directory")
+    if (not isinstance(row.get("python"), str) or len(row["python"]) > 4096 or not row["python"].isprintable()
+            or not re.fullmatch(r"/[^ ]*", row["python"])):
+        raise ValueError("ty python must be an absolute path on the reviewer")
+    if not isinstance(row["python_version"], str) or not re.fullmatch(r"3\.(?:[7-9]|1[0-5])", row["python_version"]):
+        raise ValueError("ty python_version must be a supported Python version such as 3.12")
+    exclude = row["exclude"]
+    if (not isinstance(exclude, list) or len(exclude) > 50
+            or any(not isinstance(pattern, str) or not pattern or len(pattern) > 255 or not pattern.isprintable()
+                   or ".." in pattern.split("/") for pattern in exclude)):
+        raise ValueError("ty exclude must list short glob patterns without a .. path")
+    return row
+
+
+class _Refused(Exception):
+    """A scan that cannot run, carrying the reason the report shows: the reviewer's own words."""
+
+
+def _end_scan(proc):
+    """Kill the scanner's whole process group, started for it alone, and reap the scanner."""
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+    proc.wait()
+
+
+def _materialize(root, revision, tree):
+    """The exact tree of `revision` under `tree`, read-only and without links: from Git, never from a
+    working tree, as `git archive` emits it (so a `.gitattributes` export-ignore applies). Refuses a tree
+    whose blobs sum past TY_TREE_LIMIT. The read-only bits are undone by the removal of the directory
+    the tree is in (tempfile's own, from Python 3.12)."""
+    total = 0
+    for entry in git(root, "ls-tree", "-z", "-r", "-l", "--full-tree", revision, timeout=30).split(b"\0"):
+        if entry:
+            size = entry.split(b"\t", 1)[0].split()[-1]  # A blob's size; "-" for anything else.
+            total += int(size) if size.isdigit() else 0
+            if total > TY_TREE_LIMIT:
+                raise _Refused("source tree exceeds size limit")
+    archive = git(root, "archive", "--format=tar", revision, timeout=60)
+    tree.mkdir()
+    with tarfile.open(fileobj=io.BytesIO(archive), mode="r:") as tar:
+        for member in tar:
+            # A link is followed by nothing, out of the tree or in it: it is not materialized at all.
+            if not (member.issym() or member.islnk()):
+                tar.extract(member, tree, filter="data")
+    for base, directories, names in os.walk(tree):
+        os.chmod(base, 0o555)
+        for name in names:
+            os.chmod(Path(base) / name, 0o444)
+
+
+def ty_scan(root, revision, settings, *, timeout):
+    """ty over the whole tree of `revision`, under `settings` (see ty_settings).
+
+    The tree is materialized from Git into a private scratch directory (see _materialize), and ty runs
+    there with an environment of only `PATH`, `HOME` and `TMPDIR`, which point into that directory: no
+    forge or model credential, no other setting of the reviewer. It resolves imports against the
+    reviewer-side Python environment the project names, for the Python version it names. Its
+    configuration comes from outside the tree, the operator's REVIEW_TY_CONFIG or the reviewer's own
+    minimal file, and is always passed as --config-file, so no `[tool.ty]` table or `ty.toml` that the
+    change supplies is read; nor are its ignore files. The scan is bounded in time, in the size of its
+    report and in the diagnostics it may list.
+
+    Returns {"state": "complete", "findings": {path: [rows]}} keyed by repository-relative path, or
+    {"state": "could-not-check", "reason": ...}.
+    """
+    settings = ty_settings(settings)
+    result = {"state": "could-not-check", "findings": {}}
+    try:
+        program = scan_cache.executable(TY_TOOL)
+        if not program:
+            raise _Refused("scanner unavailable")
+        if not os.path.exists(settings["python"]):
+            result["reason"] = "Python environment unavailable"
+            return result
+        try:
+            config = scan_cache.ty_config()
+        except OSError:
+            result["reason"] = "REVIEW_TY_CONFIG is unreadable or over 64 KiB"
+            return result
+        prefix = "" if settings["root"] == "." else settings["root"] + "/"
+        with tempfile.TemporaryDirectory(prefix="review-ty-") as tmp:
+            home = Path(tmp).resolve()
+            (home / "tmp").mkdir()
+            tree = home / "src"
+            _materialize(root, revision, tree)
+            if config is None:
+                config = f'[environment]\npython-version = "{settings["python_version"]}"\n'.encode()
+            (home / "ty.toml").write_bytes(config)
+            argv = [program, "check", "--project", str(tree / prefix), "--python", settings["python"],
+                    "--python-version", settings["python_version"], "--config-file", str(home / "ty.toml"),
+                    "--output-format", "concise", "--no-progress", "--color", "never", "--no-respect-ignore-files"]
+            for pattern in settings["exclude"]:
+                argv.extend(["--exclude", pattern])
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": str(home / "tmp")}
+            with tempfile.TemporaryFile() as out:
+                proc = subprocess.Popen(argv, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=out,
+                                        stderr=subprocess.DEVNULL, start_new_session=True)
+                try:
+                    proc.wait(timeout=timeout)
+                except subprocess.TimeoutExpired:
+                    _end_scan(proc)
+                    result["reason"] = "timed out"
+                    return result
+                if proc.returncode not in (0, 1):
+                    raise _Refused(f"scanner exited with status {proc.returncode}")
+                if out.tell() > LIMIT:
+                    raise _Refused("report exceeds size limit")
+                out.seek(0)
+                report = out.read(LIMIT + 1).decode("utf-8", "replace")
+    except (*READ_ERRORS, _Refused, tarfile.TarError) as error:
+        # A defect, an unreadable source or a failed Git command says no more than that it failed.
+        result["reason"] = str(error) if isinstance(error, _Refused) else "source unavailable or scanner failed"
+        return result
+    findings, count, trailer = defaultdict(list), 0, None
+    try:
+        for line in report.splitlines():
+            if not line.strip() or TY_NOTICE.match(line):
+                continue
+            if line == TY_PASSED:
+                trailer = 0
+                continue
+            if (counted := TY_TRAILER.match(line)):
+                trailer = int(counted[1])
+                continue
+            match = TY_LINE.match(line)
+            # Paths are relative to the working directory, so to the repository: the root is kept.
+            if not match or not match["path"].startswith(prefix) or not safe_path(path := match["path"]):
+                raise ValueError("Unusable scanner output")
+            count += 1
+            if count > TY_FINDINGS_LIMIT:
+                raise ValueError("Too many diagnostics")
+            findings[path].append({"rule": match["rule"], "line": int(match["line"]),
+                                   "message": f'{match["severity"]}: {match["message"]}'})
+        if trailer is not None and trailer != count:
+            raise ValueError("Diagnostic count disagrees with the report")
+    except (ValueError, TypeError, AttributeError, IndexError):
+        return {"state": "could-not-check", "reason": "unusable scan", "findings": {}}
+    return {"state": "complete", "findings": dict(findings)}
+
+
+class _Unchanged:
+    """What label() needs of a file outside the change: no patch, so its rows are compared by count."""
+    patch = None
+    absent = False
+    previous = ""
+
+
+def ty_checks(root, head, base_root, base, settings, files, deadline):
+    """The ty checks of one review: the head's tree, and the patch base's under the same settings.
+
+    Each file with a diagnostic the base does not explain is one check, labelled against the base as
+    the other scanners' are: a diagnostic in an unchanged caller of a changed signature is introduced,
+    and one on both revisions is the base's, left out as a whole project has many of them. A scan that
+    cannot run is one could-not-check check for the project root. A base that cannot be scanned keeps
+    only the diagnostics in the files the change touches, each with its baseline unavailable, and adds a
+    could-not-check row for itself, so the review is reported incomplete while the rest of it goes on.
+    """
+    settings = ty_settings(settings)
+    where = settings["root"]
+
+    def failed(path, reason):
+        return {"tool": TY_TOOL, "path": path, "source": "local", "state": "could-not-check", "findings": [],
+                "reason": reason}
+
+    def scan(root, revision):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"state": "could-not-check", "reason": "static check time budget exhausted"}
+        return ty_scan(root, revision, settings, timeout=min(TY_SECONDS, remaining))
+
+    head_scan = scan(root, head)
+    if head_scan["state"] != "complete":
+        return {(TY_TOOL, where): failed(where, head_scan["reason"])}
+    base_scan = scan(base_root, base) if base else None
+    compared = base_scan is not None and base_scan["state"] == "complete"
+    files = {file.path: file for file in files}
+    checks = {}
+    for path, rows in sorted(head_scan["findings"].items()):
+        file = files.get(path, _Unchanged)
+        if compared:
+            check = completed(TY_TOOL, path, "local", rows)
+            # A renamed file keeps its diagnostics: they are compared with its former path.
+            baseline = base_scan["findings"].get(path) or base_scan["findings"].get(file.previous or "")
+            label(TY_TOOL, file, check, baseline or [])
+            # What the base explains is not news; were it kept, a project's old diagnostics would fill
+            # the summary, the SARIF log and the review ledger.
+            check["findings"] = [row for row in check["findings"] if row.get("change") != "also reported on base"]
+            if check["findings"]:
+                checks[TY_TOOL, path] = check
+        elif file is not _Unchanged:
+            checks[TY_TOOL, path] = dict(completed(TY_TOOL, path, "local", rows), comparison="unavailable")
+    if not checks:
+        checks[TY_TOOL, where] = dict(completed(TY_TOOL, where, "local", []), comparison="complete" if compared else "unavailable")
+    if not compared:
+        why = "base unavailable" if base_scan is None else f"base revision: {base_scan['reason']}"
+        checks[TY_TOOL, f"base of {where}"] = failed(f"base of {where}", why)
+    return checks
+
+
 def summary(checks):
     lines = ["Static checks"]
     introduced, introduced_advisories, unavailable, advisories, findings = [], [], [], [], []
@@ -1135,7 +1368,7 @@ def summary(checks):
                 introduced.append(finding)
             else:
                 findings.append(finding)
-    for tool in TOOLS:
+    for tool in (*TOOLS, TY_TOOL):
         group = [c for c in checks if c["tool"] == tool]
         if group:
             ci = sum(c["source"] == "ci" for c in group)
