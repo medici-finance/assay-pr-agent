@@ -20,13 +20,15 @@ import re
 import stat
 import subprocess
 import sys
+import tempfile
 import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "ci" / "ty-baseline.txt"
-TIMEOUT = 120  # seconds for each ty run; the pinned one checks src/ in under one, and two of
+TIMEOUT = 120  # seconds for the ty check; the pinned one checks src/ in under one, and two of
 # these fit inside the workflow job's limit, so a hang is reported here, not by the runner.
+VERSION_TIMEOUT = 10  # seconds for `ty --version`, which only prints a line.
 FAILED = 2  # ty's own code for a run that could not check.
 DIAGNOSTIC = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<column>\d+): "
                         r"(?P<severity>error|warning)\[(?P<rule>[a-z-]+)\] (?P<message>.*)$")
@@ -45,9 +47,10 @@ def ty_command(override):
     return str(beside) if beside.is_file() else None
 
 
-def run(command, *arguments):
+def run(command, *arguments, timeout=None):
+    """Runs ty from the repository root, for at most `timeout` seconds (TIMEOUT when not given)."""
     return subprocess.run([command, *arguments], cwd=ROOT, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=TIMEOUT)
+                          encoding="utf-8", errors="replace", timeout=TIMEOUT if timeout is None else timeout)
 
 
 def lines(text):
@@ -148,16 +151,22 @@ def read_baseline(baseline):
 
 def write_baseline(baseline, current):
     """Writes the baseline: False when the file cannot be written."""
-    # Written beside the baseline and moved over it, so a write that fails part way leaves the old one.
-    staging = baseline.with_name(baseline.name + ".new")
+    # Written to a file created beside the baseline under a name of its own and moved over it, so a
+    # write that fails part way leaves the old one. The file is created new, never a name a change
+    # could have committed as a link to something else.
     try:
-        staging.write_text("# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` "
-                           "writes them: one per line, without positions.\n"
-                           + "".join(entry + "\n" for entry in sorted(current.elements())),
-                           encoding="utf-8")
-        staging.replace(baseline)
+        with tempfile.NamedTemporaryFile(mode="w", dir=baseline.parent, prefix=baseline.name + ".",
+                                         suffix=".new", delete=False, encoding="utf-8") as staging:
+            name = staging.name
+            staging.write("# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` "
+                          "writes them: one per line, without positions.\n"
+                          + "".join(entry + "\n" for entry in sorted(current.elements())))
+        os.replace(name, baseline)
     except OSError as error:
-        staging.unlink(missing_ok=True)
+        try:
+            os.unlink(name)
+        except OSError:
+            pass  # nothing was created, or it cannot go now; the failure below is the report
         print("the baseline could not be written: %s. This is not a type diagnostic." % error, file=sys.stderr)
         return False
     return True
@@ -173,6 +182,14 @@ def main(argv=None):
     arguments = parser.parse_args(argv)
     baseline = Path(arguments.baseline)
     command = ty_command(arguments.ty)
+    if command and os.sep in command:
+        # A path is read from where the user is, not from the root ty runs in.
+        command = str(Path(command).resolve())
+    pinned = pinned_version()
+    if pinned is None:
+        print("pyproject.toml does not pin exactly one ty version in its `dev` dependency group, so no ty can "
+              "be the one the baseline was written with. This is not a type diagnostic.", file=sys.stderr)
+        return FAILED
     if not command:
         print("ty is not installed beside this interpreter, and nothing else is trusted to be the pinned "
               "one; run this through `uv run --frozen --python 3.12 python ci/ty_check.py`, or name the "
@@ -184,13 +201,13 @@ def main(argv=None):
         print("the baseline could not be read: %s. This is not a type diagnostic." % error, file=sys.stderr)
         return FAILED
     try:
-        version = run(command, "--version")
+        version = run(command, "--version", timeout=min(TIMEOUT, VERSION_TIMEOUT))
         report = run(command, "check", "--output-format", "concise", "--no-progress", "--color", "never")
     except OSError as error:
         print("ty could not be run: %s. This is not a type diagnostic." % error, file=sys.stderr)
         return FAILED
     except subprocess.TimeoutExpired as error:
-        print("ty did not finish within %d seconds. This is not a type diagnostic." % TIMEOUT,
+        print("ty did not finish within %s seconds. This is not a type diagnostic." % error.timeout,
               file=sys.stderr)
         # What ty wrote before it stalled is bytes, whatever the run's text mode, and nothing
         # when the run that stalled was the version query.
@@ -199,11 +216,6 @@ def main(argv=None):
         return FAILED
     # The first line of the version only: the rest of what ty wrote is not printed unindented.
     shown = (lines(version.stdout) or [""])[0].strip()
-    pinned = pinned_version()
-    if pinned is None:
-        print("pyproject.toml does not pin exactly one ty version in its `dev` dependency group, so no ty can "
-              "be the one the baseline was written with. This is not a type diagnostic.", file=sys.stderr)
-        return FAILED
     # The version is the second word; a build may end its line there or add a hash and a date.
     versioned = version.returncode == 0 and shown.split()[1:2] == [pinned]
     if version.returncode == 0 and not versioned:

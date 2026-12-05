@@ -216,11 +216,12 @@ class ReportTests(unittest.TestCase):
             baseline = Path(tmp, "baseline.txt")
             before = "# known\n" + KNOWN_TWO + "\n"
             baseline.write_text(before)
-            with mock.patch.object(Path, "replace", side_effect=OSError(28, "No space left on device")), \
+            with mock.patch.object(module.os, "replace", side_effect=OSError(28, "No space left on device")), \
                     contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 2)
             self.assertEqual(baseline.read_text(), before)
-            self.assertFalse(baseline.with_name("baseline.txt.new").exists())
+            # The file that was being written is gone: only the stub and the old baseline are left.
+            self.assertEqual(sorted(entry.name for entry in Path(tmp).iterdir()), ["baseline.txt", "ty"])
             self.assertIn("the baseline could not be written:", err.getvalue())
             self.assertIn("This is not a type diagnostic.", err.getvalue())
 
@@ -334,7 +335,8 @@ class FailedRunTests(unittest.TestCase):
                 # A baseline that can be read and not written, whatever privileges the runner has.
                 unwritable = Path(tmp, "baseline.txt")
                 unwritable.write_text("# known\n" + KNOWN_ONE + "\n")
-                with mock.patch.object(Path, "write_text", side_effect=PermissionError(13, "Permission denied")):
+                with mock.patch.object(module.os, "replace",
+                                       side_effect=PermissionError(13, "Permission denied")):
                     code = module.main(["--ty", ty, "--baseline", str(unwritable), "--update-baseline"])
             self.assertEqual(code, 2)
             self.assertIn("the baseline could not be written:", err.getvalue())
@@ -389,14 +391,14 @@ class FailedRunTests(unittest.TestCase):
 
     def test_a_hung_ty_reports_what_it_wrote_before_it_stalled(self):
         module = load()
-        module.TIMEOUT = 1
+        module.TIMEOUT = 0.3
         with tempfile.TemporaryDirectory() as tmp:
             ty = Path(tmp, "ty")
-            ty.write_text("#!/bin/sh\necho 'ty 9.9.9 (x)'\nsleep 30\n")
+            ty.write_text("#!/bin/sh\necho 'ty 9.9.9 (x)'\nsleep 3\n")
             ty.chmod(0o755)
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
-        self.assertIn("did not finish within 1 seconds", err.getvalue())
+        self.assertIn("did not finish within 0.3 seconds", err.getvalue())
         self.assertIn("\n  ty 9.9.9 (x)\n", err.getvalue())
 
     def test_a_ty_that_cannot_be_run_fails_instead_of_raising(self):
@@ -472,15 +474,66 @@ class ConfigurationTests(unittest.TestCase):
 
     def test_a_ty_that_does_not_finish_fails_within_the_timeout(self):
         module = load()
-        module.TIMEOUT = 1
+        module.TIMEOUT = 0.3
         with tempfile.TemporaryDirectory() as tmp:
             ty = Path(tmp, "ty")
-            ty.write_text("#!/bin/sh\nsleep 30\n")
+            ty.write_text("#!/bin/sh\nsleep 3\n")
             ty.chmod(0o755)
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
-            self.assertIn("ty did not finish within 1 seconds. This is not a type diagnostic.",
+            self.assertIn("ty did not finish within 0.3 seconds. This is not a type diagnostic.",
                           err.getvalue())
+
+    def test_the_version_query_has_its_own_short_timeout(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            ty.write_text("#!/bin/sh\ncase \"$1\" in --version) sleep 3;; esac\nexit 0\n")
+            ty.chmod(0o755)
+            # The query gets the check's limit when that is shorter, and never more than its own.
+            for limit, own, expected in ((0.3, 10, "0.3"), (60, 0.3, "0.3")):
+                module.TIMEOUT, module.VERSION_TIMEOUT = limit, own
+                with contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
+                self.assertIn("ty did not finish within %s seconds" % expected, err.getvalue())
+
+    def test_a_relative_ty_is_read_from_where_the_user_is(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp, "bin")).mkdir()
+            ty = Path(tmp, "bin", "ty")
+            ty.write_text("#!/bin/sh\ncase \"$1\" in --version) echo %s;; *) echo 'All checks passed!';; esac\n"
+                          % shlex.quote(VERSION))
+            ty.chmod(0o755)
+            cwd = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with contextlib.redirect_stdout(io.StringIO()) as out, \
+                        contextlib.redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(module.main(["--ty", "bin/ty", "--baseline", tmp + "/b"]), 0, err.getvalue())
+            finally:
+                os.chdir(cwd)
+            self.assertIn("0 diagnostics", out.getvalue())
+
+    def test_a_staging_file_committed_as_a_link_is_not_written_through(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            baseline = Path(tmp, "baseline.txt")
+            other = Path(tmp, "other.txt")
+            other.write_text("untouched\n")
+            baseline.write_text("# known\n" + KNOWN_ONE + "\n")
+            # The name an earlier version of the script wrote to, committed as a link to another file.
+            os.symlink(other, tmp + "/baseline.txt.new")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 0)
+            self.assertEqual(other.read_text(), "untouched\n")
+            # The new baseline holds what ty reports, and the link is left as it was committed.
+            self.assertEqual([line for line in baseline.read_text().splitlines() if not line.startswith("#")],
+                             [KNOWN_ONE])
+            self.assertEqual(os.readlink(tmp + "/baseline.txt.new"), str(other))
+            self.assertEqual(sorted(entry.name for entry in Path(tmp).iterdir()),
+                             ["baseline.txt", "baseline.txt.new", "other.txt", "ty"])
 
     def test_the_baseline_is_what_the_script_writes(self):
         entries = [line for line in BASELINE.read_text().splitlines() if line.strip() and not line.startswith("#")]
