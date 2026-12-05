@@ -312,6 +312,13 @@ class RealTyTests(TyFixture, unittest.TestCase):
 
 
 class TyProjectTests(unittest.TestCase):
+    def test_the_image_ships_the_pinned_ty_and_its_version_is_checked_by_its_first_two_words(self):
+        dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
+        self.assertIn("/ty/releases/download/1.2.0/", dockerfile)
+        # The Linux build prints `ty 1.2.0` and nothing after it; another build adds a hash and a date.
+        self.assertIn('test "$(ty --version | cut -d\' \' -f1,2)" = "ty 1.2.0"', dockerfile)
+        self.assertEqual("ty 1.2.0 (540d14e83 2026-12-04)".split(" ")[:2], ["ty", "1.2.0"])
+
     def test_a_project_entry_validates_and_keeps_its_ty_settings(self):
         row = dict(provider="github", url="https://github.com/org/repo", checkout="/tmp", requester_ids=[1],
                    ty={"python": "/opt/env", "exclude": ["tests/"]})

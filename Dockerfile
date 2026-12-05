@@ -106,7 +106,8 @@ RUN case "$TARGETARCH" in \
     && echo "${ty_sha256}  /tmp/ty.tgz" | sha256sum -c - \
     && tar -xOzf /tmp/ty.tgz "ty-${ty_target}/ty" > /usr/local/bin/ty && rm /tmp/ty.tgz \
     && chmod 0755 /usr/local/bin/hadolint /usr/local/bin/zizmor /usr/local/bin/ty \
-    && hadolint --version && zizmor --version && ty --version | grep -qx "ty 1.2.0 (540d14e83 2026-12-04)"
+    && hadolint --version && zizmor --version \
+    && test "$(ty --version | cut -d' ' -f1,2)" = "ty 1.2.0"
 COPY --from=forge /out/pr-agent-forge /usr/local/bin/pr-agent-forge
 COPY --from=forge /out/qualgen /usr/local/bin/qualgen
 COPY --from=scanners /out/actionlint /out/osv-scanner /usr/local/bin/
