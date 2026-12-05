@@ -106,7 +106,7 @@ set -- $(cat {self.logs}/argv)
 while [ "$1" != --config-file ]; do shift; done
 cp "$2" {self.logs}/config.toml
 [ -f {self.home}/stderr.out ] && cat {self.home}/stderr.out >&2
-[ "{self.allocate}" -gt 0 ] && {sys.executable} -c "bytearray({self.allocate} * 1024 * 1024)"
+[ "{self.allocate}" -gt 0 ] && {sys.executable} -c "b'a' * ({self.allocate} * 1024 * 1024)"
 sleep {self.sleep}
 if grep -q -- '-> int' pkg/api.py; then cat {self.logs}/../head.out; else sleep {self.sleep_base}; cat {self.logs}/../base.out; fi
 [ "{self.signal}" -gt 0 ] && kill -{self.signal} $$
@@ -383,19 +383,25 @@ class TyScanTests(TyFixture, unittest.TestCase):
     def test_the_stub_allocates_what_the_fixture_says_when_written(self):
         # The stub is written from the fixture's attributes at that moment: one written while the
         # allocation is zero allocates nothing, and a test that raises it must write the stub again.
-        import resource
         self.outputs()
-        unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux.
 
+        # The stub's own peak resident set, by a parent whose only child it is (ru_maxrss of the children
+        # is the largest so far, so a parent with other children would not tell this one's): bytes on
+        # macOS, KiB on Linux. The pages are written, not only reserved, as a limit on address space
+        # counts reserved ones and this measures the resident ones.
         def footprint():
-            before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
-            subprocess.run([str(self.program), "check", "--config-file", "/dev/null"], cwd=self.home, check=False,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-            return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss - before
+            probe = subprocess.run([sys.executable, "-c",
+                                    "import resource, subprocess, sys; subprocess.run(sys.argv[1:], stdout=subprocess.DEVNULL, "
+                                    "stderr=subprocess.DEVNULL); "
+                                    "print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)",
+                                    str(self.program), "check", "--config-file", "/dev/null"], cwd=self.home,
+                                   capture_output=True, text=True, check=True)
+            return int(probe.stdout.strip())
 
-        self.assertEqual(footprint(), 0)
+        unit = 1 if sys.platform == "darwin" else 1024
+        self.assertLess(footprint(), 150 * 1024 * 1024 // unit)
         self.allocate = 200
-        self.assertIn("bytearray(200 * 1024 * 1024)", self.stub_source())
+        self.assertIn("b'a' * (200 * 1024 * 1024)", self.stub_source())
         self.write_stub()
         self.assertGreaterEqual(footprint(), 150 * 1024 * 1024 // unit)
 
