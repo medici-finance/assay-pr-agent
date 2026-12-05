@@ -23,7 +23,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 BASELINE = ROOT / "ci" / "ty-baseline.txt"
-TIMEOUT = 600  # seconds for each ty run; the pinned one checks src/ in under one.
+TIMEOUT = 120  # seconds for each ty run; the pinned one checks src/ in under one, and two of
+# these fit inside the workflow job's limit, so a hang is reported here, not by the runner.
 FAILED = 2  # ty's own code for a run that could not check.
 DIAGNOSTIC = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<column>\d+): "
                         r"(?P<severity>error|warning)\[(?P<rule>[a-z-]+)\] (?P<message>.*)$")
@@ -38,7 +39,7 @@ def ty_command(override):
     """
     if override:
         return override
-    beside = Path(sys.executable).with_name("ty")
+    beside = Path(sys.executable).with_name("ty.exe" if os.name == "nt" else "ty")
     return str(beside) if beside.is_file() else None
 
 
@@ -87,10 +88,16 @@ def show(*streams):
 
 
 def read_baseline(baseline):
-    """The known diagnostics, as what the script counts them: None when the file cannot be read."""
-    if not baseline.is_file():
+    """The known diagnostics, as what the script counts them: none when there is no baseline file.
+
+    Raises OSError (or UnicodeDecodeError) when a baseline is there and cannot be read: a path that
+    is not a regular file must not pass for an empty list, which would report everything as new.
+    """
+    if not baseline.exists():
         return collections.Counter()
-    return collections.Counter(line for line in baseline.read_text(encoding="utf-8").splitlines()
+    if not baseline.is_file():
+        raise OSError("%s is not a regular file" % baseline)
+    return collections.Counter(line for line in baseline.read_text(encoding="utf-8-sig").splitlines()
                                if line.strip() and not line.startswith("#"))
 
 
@@ -128,9 +135,13 @@ def main(argv=None):
     except OSError as error:
         print("ty could not be run: %s. This is not a type diagnostic." % error, file=sys.stderr)
         return FAILED
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as error:
         print("ty did not finish within %d seconds. This is not a type diagnostic." % TIMEOUT,
               file=sys.stderr)
+        # What ty wrote before it stalled is bytes, whatever the run's text mode, and nothing
+        # when the run that stalled was the version query.
+        show(*(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
+               for stream in (error.stdout, error.stderr) if stream))
         return FAILED
     versioned = version.returncode == 0 and version.stdout.startswith("ty ")
     # The baseline is read from ty's concise report, so no other format may feed it.
@@ -148,7 +159,7 @@ def main(argv=None):
         return FAILED
     try:
         known = read_baseline(baseline)
-    except OSError as error:
+    except (OSError, ValueError) as error:
         print("the baseline could not be read: %s. This is not a type diagnostic." % error, file=sys.stderr)
         return FAILED
     current = collections.Counter(key(line) for line in diagnostics)

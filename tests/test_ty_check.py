@@ -35,25 +35,28 @@ def load():
     return module
 
 
-def quoted(text):
-    return shlex.quote(text.replace("%", "%%"))
-
-
 def check(report, code, *, baseline=None, version="ty 9.9.9 (abc 2026-01-01)", version_code=0,
-          cause="", env_extra=None, arguments=(), missing=False, before=""):
-    """`before` is shell the stub runs before it prints the report."""
-    """Runs the script against a ty stub that prints `report` and exits `code` from a check.
+          cause="", env_extra=None, arguments=(), missing=False, before="", timeout=120):
+    """Runs the script against a ty stub that answers `--version` with `version` (exiting `version_code`)
+    and a check with `report` (the lines) and exit `code`, after running the shell `before`.
 
-    baseline is the known diagnostics the script reads; None writes no baseline file. Returns the
-    CompletedProcess and what the baseline file holds afterwards (None when there is none).
+    `cause` is what the stub also writes to standard error. baseline is the known diagnostics the
+    script reads; None writes no baseline file. Returns the CompletedProcess and what the baseline
+    file holds afterwards (None when there is none).
     """
     report = "".join(line + "\n" for line in report)
+
+    def prints(text):
+        # One quoted word for printf's `%s`, so nothing in the text is read as a format.
+        return "printf %s " + shlex.quote(text)
+
     with tempfile.TemporaryDirectory() as tmp:
         ty = Path(tmp, "ty")
-        ty.write_text("#!/bin/sh\ncase \"$1\" in\n  --version) printf %s; printf %s >&2; exit %d;;\n"
-                      "  *) %s printf %s; printf %s >&2; exit %d;;\nesac\n"
-                      % (quoted(version), quoted(cause), version_code, before, quoted(report),
-                         quoted(cause), code))
+        ty.write_text("#!/bin/sh\n"
+                      'case "$1" in\n'
+                      "  --version) " + prints(version) + "; " + prints(cause) + " >&2; exit " + str(version_code) + ";;\n"
+                      "  *) " + before + " " + prints(report) + "; " + prints(cause) + " >&2; exit " + str(code) + ";;\n"
+                      "esac\n")
         if not missing:
             ty.chmod(0o755)
         baseline_file = Path(tmp, "baseline.txt")
@@ -62,8 +65,17 @@ def check(report, code, *, baseline=None, version="ty 9.9.9 (abc 2026-01-01)", v
         env = {"PATH": os.environ["PATH"]}
         env.update(env_extra or {})
         run = subprocess.run([sys.executable, str(SCRIPT), "--ty", str(ty), "--baseline", str(baseline_file),
-                              *arguments], cwd=str(ROOT), capture_output=True, text=True, env=env)
+                              *arguments], cwd=str(ROOT), capture_output=True, text=True, timeout=timeout, env=env)
         return run, baseline_file.read_text() if baseline_file.exists() else None
+
+
+def write_ty(directory, report, code=1):
+    """A ty stub in `directory`: a fixed version, then `report` and exit `code` from a check."""
+    ty = Path(directory, "ty")
+    ty.write_text("#!/bin/sh\ncase \"$1\" in\n  --version) echo 'ty 9.9.9 (x)';;\n  *) printf %s; exit %d;;\nesac\n"
+                  % (shlex.quote("".join(line + "\n" for line in report)), code))
+    ty.chmod(0o755)
+    return str(ty)
 
 
 def lines(report):
@@ -185,18 +197,48 @@ class FailedRunTests(unittest.TestCase):
     def test_a_baseline_that_cannot_be_written_fails_instead_of_raising(self):
         module = load()
         with tempfile.TemporaryDirectory() as tmp:
-            ty = Path(tmp, "ty")
-            ty.write_text("#!/bin/sh\ncase \"$1\" in --version) echo 'ty 9.9.9 (x)';; *) echo '%s'; "
-                          "echo 'Found 1 diagnostic';; esac\n" % ONE)
-            ty.chmod(0o755)
+            ty = write_ty(tmp, lines([ONE]))
             out, err = io.StringIO(), io.StringIO()
             with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                # A directory is not a file to read, so the run goes on; writing it then cannot work.
-                code = module.main(["--ty", str(ty), "--baseline", tmp, "--update-baseline"])
+                # A path under a regular file is no baseline to read, and cannot be written either.
+                (Path(tmp) / "file").write_text("")
+                code = module.main(["--ty", ty, "--baseline", tmp + "/file/baseline", "--update-baseline"])
             self.assertEqual(code, 2)
             self.assertIn("the baseline could not be written:", err.getvalue())
             self.assertNotIn("Traceback", err.getvalue())
             self.assertNotIn("Baseline written", out.getvalue())
+
+    def test_a_baseline_that_is_there_but_not_a_regular_file_fails(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", ty, "--baseline", tmp]), 2)
+        self.assertIn("is not a regular file", err.getvalue())
+        self.assertIn("the baseline could not be read", err.getvalue())
+
+    def test_a_baseline_that_is_not_utf8_fails_instead_of_raising(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp, "baseline.txt")
+            baseline.write_bytes(b"# known\nsrc/a.py: error[x] caf\xe9\n")
+            ty = write_ty(tmp, lines([ONE]))
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline)]), 2)
+        self.assertIn("the baseline could not be read", err.getvalue())
+        self.assertNotIn("Traceback", err.getvalue())
+
+    def test_a_hung_ty_reports_what_it_wrote_before_it_stalled(self):
+        module = load()
+        module.TIMEOUT = 1
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            ty.write_text("#!/bin/sh\necho 'ty 9.9.9 (x)'\nsleep 30\n")
+            ty.chmod(0o755)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
+        self.assertIn("did not finish within 1 seconds", err.getvalue())
+        self.assertIn("\n  ty 9.9.9 (x)\n", err.getvalue())
 
     def test_a_ty_that_cannot_be_run_fails_instead_of_raising(self):
         run, _ = check([], 0, missing=True)
@@ -214,7 +256,8 @@ class ConfigurationTests(unittest.TestCase):
         self.assertRegex(pin, r"^ty==\d+\.\d+\.\d+$")
         self.assertEqual(pyproject["tool"]["ty"]["src"]["include"], ["src"])
         self.assertEqual(pyproject["tool"]["ty"]["environment"]["python-version"], "3.12")
-        self.assertFalse(any(name.startswith("ty") for name in pyproject["project"]["dependencies"]))
+        self.assertNotIn("ty", [name.split("==")[0].strip().split("[")[0]
+                                for name in pyproject["project"]["dependencies"]])
 
     def test_the_check_runs_in_ci_only_when_its_inputs_change_and_fails_only_when_ty_cannot_check(self):
         workflow = yaml.safe_load(WORKFLOW.read_text())
@@ -229,11 +272,15 @@ class ConfigurationTests(unittest.TestCase):
         self.assertNotIn("permissions", job)
         self.assertNotIn("secrets.", yaml.safe_dump(job))
         self.assertNotIn("continue-on-error", yaml.safe_dump(job))
-        self.assertLessEqual(job["timeout-minutes"], 15)
+        # Two bounded ty runs must fit inside the job, so a hang is the script's report, not the runner's.
+        self.assertGreater(job["timeout-minutes"] * 60, 2 * load().TIMEOUT)
         uses = [step["uses"] for step in job["steps"] if "uses" in step]
         for reference in uses:
             self.assertRegex(reference, r"^[a-z-]+/[a-z-]+@[0-9a-f]{40}$")
         self.assertEqual(len(re.findall(r"@[0-9a-f]{40} # v\d", WORKFLOW.read_text())), len(uses))
+        [setup] = [step for step in job["steps"] if step.get("uses", "").startswith("astral-sh/setup-uv@")]
+        self.assertIs(setup["with"]["enable-cache"], True)
+        self.assertEqual(setup["with"]["version"], "0.9.26")
         [checkout] = [step for step in job["steps"] if step.get("uses", "").startswith("actions/checkout@")]
         self.assertIs(checkout["with"]["persist-credentials"], False)
         [run] = [step for step in job["steps"] if "run" in step]
