@@ -430,12 +430,30 @@ class Acknowledgement:
     def mark(self, projects):
         """Mark the waiting requests: the new ones, and those a poller that stopped left unmarked.
 
-        All of it ends within the budget. A request left unmarked is marked when its review starts.
+        Return a pass for requests queued later in the cycle, sharing the same time budget.
+        A request left unmarked is marked when its review starts.
         """
-        deadline = time.monotonic() + BUDGET_SECONDS
-        for key, number, comment in self.jobs.waiting_acknowledgements():
-            if key in projects and (key, number, comment) not in self.marked and time.monotonic() < deadline:
-                self.queued(projects[key], number, comment, deadline)
+        remaining = BUDGET_SECONDS
+
+        def mark_waiting(requests):
+            nonlocal remaining
+            if remaining <= 0:
+                return
+            deadline = time.monotonic() + remaining
+            for project, number, comment in requests:
+                if time.monotonic() >= deadline:
+                    break
+                if (project.key, number, comment) not in self.marked:
+                    self.queued(project, number, comment, deadline)
+            remaining = max(0, deadline - time.monotonic())
+
+        def waiting():
+            for key, number, comment in self.jobs.waiting_acknowledgements():
+                if key in projects:
+                    yield projects[key], number, comment
+
+        mark_waiting(waiting())
+        return mark_waiting
 
     def starting(self, project, number, comment):
         """Mark a request whose review is about to start, if nothing has marked it yet. It is given a short time."""

@@ -1333,8 +1333,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
     pending = [row for row in pending if (row[0], row[1]) in seen]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
-    if ack is not None:
-        ack.mark(projects)
+    mark_waiting = ack.mark(projects) if ack is not None else None
     revalidations = []
     def requeue(in_flight):
         # Even if a later request fails the loop, a started row must not wait for a restart.
@@ -1387,7 +1386,8 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         try:
             writer_reads(jobs, writer_intake, ack is not None, writers,
                          lambda project, job, allowed: dispatch_review(project, state, jobs, job, runner, ack,
-                                                                       allowed=allowed))
+                                                                       allowed=allowed),
+                         mark_waiting=mark_waiting)
         except Exception:
             log.exception("Writer authorization unavailable; will retry next cycle")
     # Closure reads come after every request has been handled, within one budget for the cycle.
