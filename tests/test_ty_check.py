@@ -619,19 +619,65 @@ sys.exit(ended)
         self.assertIn("This is not a type diagnostic.", run.stderr)
         self.assertNotIn("Traceback", run.stderr)
 
-    @unittest.skipIf(not hasattr(signal, "pthread_sigmask") or threading.current_thread() is not threading.main_thread(),
-                     "the signal mask is the main thread's")
-    def test_a_start_that_fails_leaves_the_signals_the_run_holds_delivered(self):
+    MAIN_THREAD_MASK = (not hasattr(signal, "pthread_sigmask") or threading.current_thread() is not threading.main_thread())
+
+    @staticmethod
+    def blocked():
+        return set(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+    @unittest.skipIf(MAIN_THREAD_MASK, "the signal mask is the main thread's")
+    def test_ty_starts_with_the_mask_of_the_caller_and_the_caller_keeps_it(self):
+        # The signals held while ty starts are not ty's to keep: one sent to ty alone ends it. And
+        # a caller that holds a signal itself gets its mask back, after a run and after a failed start.
         module = load()
-        before = set(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        show = [sys.executable, "-c", "import signal; print(*sorted(int(one) for one in "
+                                               "signal.pthread_sigmask(signal.SIG_BLOCK, [])))"]
+
+        def started_with():
+            return {int(one) for one in module.run(*show).stdout.split()}
+
+        before = self.blocked()
         try:
-            with tempfile.TemporaryDirectory() as tmp:
-                with self.assertRaises(FileNotFoundError):
-                    module.run(tmp + "/not-there")
-            self.assertEqual(set(signal.pthread_sigmask(signal.SIG_BLOCK, [])) & module.ENDED_BY,
-                             before & module.ENDED_BY)
+            self.assertEqual(started_with(), before)
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                self.assertEqual(started_with(), before | {signal.SIGTERM})
+                self.assertIn(signal.SIGTERM, self.blocked())
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(FileNotFoundError):
+                        module.run(tmp + "/not-there")
+                self.assertIn(signal.SIGTERM, self.blocked())
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, before)
         finally:
             signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+    @unittest.skipIf(threading.current_thread() is not threading.main_thread(), "handlers are the main thread's")
+    def test_the_handlers_the_check_puts_are_taken_back_when_it_returns(self):
+        module = load()
+        ours = lambda number, frame: None
+        for name in ("SIGTERM", "SIGHUP"):
+            number = getattr(signal, name, None)
+            if number is not None:
+                signal.signal(number, ours)
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                ty = Path(tmp, "ty")
+                ty.write_text("#!/bin/sh\ncase \"$1\" in --version) echo %s;; *) exit 0;; esac\n" % shlex.quote(VERSION))
+                ty.chmod(0o755)
+                for arguments in (["--ty", str(ty), "--baseline", tmp + "/none"], ["--ty", tmp + "/not-there"]):
+                    with self.subTest(arguments=arguments):
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                            module.main(arguments)
+                        for name in ("SIGTERM", "SIGHUP"):
+                            number = getattr(signal, name, None)
+                            if number is not None:
+                                self.assertIs(signal.getsignal(number), ours)
+        finally:
+            for name in ("SIGTERM", "SIGHUP"):
+                number = getattr(signal, name, None)
+                if number is not None:
+                    signal.signal(number, signal.SIG_DFL)
 
 
 class ConfigurationTests(unittest.TestCase):

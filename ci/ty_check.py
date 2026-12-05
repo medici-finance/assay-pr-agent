@@ -27,6 +27,7 @@ import subprocess
 import sys
 import tempfile
 import tomllib
+from functools import partial
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -79,44 +80,71 @@ def stop(process):
 
 def stop_on_termination():
     """A SIGTERM or SIGHUP ends the run this script started on the way out, as an interrupt does: ty is
-    in a session of its own, so a signal sent to this script's group does not reach it."""
+    in a session of its own, so a signal sent to this script's group does not reach it. Returns the
+    handlers that were there, to be put back; only those this thread could replace."""
     def leave(number, _frame):
         raise SystemExit(128 + number)
+    previous = {}
     for name in ("SIGTERM", "SIGHUP"):
         number = getattr(signal, name, None)
         if number is not None:
             try:
+                previous[number] = signal.getsignal(number)
                 signal.signal(number, leave)
-            except ValueError:  # not the main thread: the signal keeps its default action
-                pass
+            except ValueError:  # not the main thread: the signal keeps its action
+                previous.pop(number, None)
+    return previous
 
 
-def hold(ended_by, on):
-    """Keeps the signals a run is ended by pending (on) or delivers them (off), in the main thread.
-    A signal that arrives while ty starts would be acted on after the start returned and before there
-    is a run to stop. ty inherits the mask: it is stopped with SIGKILL, which no mask holds."""
-    if hasattr(signal, "pthread_sigmask"):
-        try:
-            signal.pthread_sigmask(signal.SIG_BLOCK if on else signal.SIG_UNBLOCK, ended_by)
-        except ValueError:  # not the main thread: signals are delivered as they arrive
-            pass
+def restore_handlers(previous):
+    for number, handler in previous.items():
+        signal.signal(number, handler)
+
+
+def mask(how, signals):
+    """Sets this thread's signal mask and returns the one it replaces, or None where the mask cannot
+    be read or set: not POSIX, or not the main thread."""
+    if not hasattr(signal, "pthread_sigmask"):
+        return None
+    try:
+        return signal.pthread_sigmask(how, signals)
+    except ValueError:  # not the main thread: signals are delivered as they arrive
+        return None
+
+
+def hold(ended_by):
+    """Keeps the signals a run is ended by pending, in the main thread, and returns the mask as it
+    was (None when nothing is held). A signal that arrives while ty starts would be acted on after
+    the start returned and before there is a run to stop."""
+    return mask(signal.SIG_BLOCK, ended_by)
+
+
+def unhold(before):
+    """Puts back the mask `hold` returned, which delivers what was held; none when nothing was."""
+    if before is not None:
+        mask(signal.SIG_SETMASK, before)
 
 
 def run(command, *arguments, timeout=None):
     """Runs ty from the repository root, for at most `timeout` seconds (TIMEOUT when not given). What
     ty wrote before it ran out of time goes with the TimeoutExpired, as bytes. A run that is
     interrupted is stopped the same way as one that ran out of time: ty is in a session of its own,
-    so the interrupt reached this script and not ty."""
+    so the interrupt reached this script and not ty. The signals that end the run are held while ty
+    starts, in the main thread, and this thread's mask is as the caller left it when this returns."""
     limit = TIMEOUT if timeout is None else timeout
-    hold(ENDED_BY, True)
+    before = hold(ENDED_BY)
     try:
+        # ty starts with the mask of whoever called, not the one that holds the signal: a SIGTERM
+        # sent to ty alone is meant to end it.
         process = subprocess.Popen([command, *arguments], cwd=ROOT, stdout=subprocess.PIPE,
-                                   stderr=subprocess.PIPE, start_new_session=True)
+                                   stderr=subprocess.PIPE, start_new_session=True,
+                                   preexec_fn=None if before is None else partial(mask, signal.SIG_SETMASK, before))
     except BaseException:
-        hold(ENDED_BY, False)
+        unhold(before)  # nothing runs that a signal would leave behind
         raise
     try:
-        hold(ENDED_BY, False)
+        # Inside: a signal held since the start is delivered here, where the run is stopped on the way out.
+        unhold(before)
         out, err = process.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
         stop(process)
@@ -340,6 +368,15 @@ def write_baseline(baseline, current, files=None):
 
 
 def main(argv=None):
+    """The check, ended by SIGTERM or SIGHUP like an interrupt; a caller's own handlers are put back."""
+    previous = stop_on_termination()
+    try:
+        return check(argv)
+    finally:
+        restore_handlers(previous)
+
+
+def check(argv=None):
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--update-baseline", action="store_true",
                         help="write what ty reports as the new baseline")
@@ -347,7 +384,6 @@ def main(argv=None):
     parser.add_argument("--baseline", default=str(BASELINE),
                         help="the known diagnostics (default: ci/ty-baseline.txt)")
     arguments = parser.parse_args(argv)
-    stop_on_termination()
     baseline = Path(arguments.baseline)
     command = ty_command(arguments.ty)
     if command and ("/" in command or "\\" in command):
