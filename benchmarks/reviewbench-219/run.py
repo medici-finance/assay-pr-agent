@@ -80,6 +80,11 @@ def review(index):
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
 
 def main():
+    if not (root / "assay-pin.json").exists():
+        sys.exit(
+            "This run has no assay-pin.json. Resume a historical run with the scripts staged "
+            "by its original preparation, or run prepare.sh in a new directory."
+        )
     cases.extend(json.loads((root / "manifest.json").read_text()))
     assert len(cases) == 219
     login = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, env=env, timeout=60)
