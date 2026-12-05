@@ -1,5 +1,6 @@
 import importlib.util
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,23 @@ import assay_pin
 
 
 class TestReleasePin(unittest.TestCase):
+    def test_unpinned_run_exits_before_login_or_review(self):
+        benchmark = Path(__file__).resolve().parent
+        for entrypoint, files in (
+            ("run.py", ("run.py", "procgroup.py", "quota.py")),
+            ("review.py", ("review.py",)),
+        ):
+            with self.subTest(entrypoint=entrypoint), tempfile.TemporaryDirectory() as temp:
+                run = Path(temp)
+                for name in files:
+                    shutil.copyfile(benchmark / name, run / name)
+                result = subprocess.run(
+                    [sys.executable, str(run / entrypoint)], capture_output=True, text=True, timeout=10
+                )
+                self.assertEqual(result.returncode, 1)
+                self.assertIn("Resume a historical run with the scripts staged", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+
     def test_tag_namespace_and_checked_runtime(self):
         with tempfile.TemporaryDirectory() as temp:
             repo = Path(temp).resolve()

@@ -9,6 +9,13 @@ import time
 import tempfile
 from unittest.mock import patch
 
+root = Path(__file__).resolve().parent
+if not (root / "assay-pin.json").exists():
+    sys.exit(
+        "This run has no assay-pin.json. Resume a historical run with the scripts staged "
+        "by its original preparation, or run prepare.sh in a new directory."
+    )
+
 from assay_pin import load_pin, verify_package, verify_tree
 from review_output import agent_name, record_review
 # A restored source tree can share mtimes with stale bytecode from a different revision.
@@ -17,7 +24,6 @@ sys.pycache_prefix = _bytecode.name
 sys.dont_write_bytecode = True
 
 
-root = Path(__file__).resolve().parent
 pin = load_pin(root / "assay-pin.json")
 if pin["tag"] is not None:
     verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
