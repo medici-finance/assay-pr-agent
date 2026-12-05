@@ -99,7 +99,8 @@ a change that removes one occurrence of a diagnostic and adds another of the sam
 file is not reported, so read the diff of a file whose count stays the same. The baseline also records how many
 Python files the configuration names, and the check says when that number changes, since a narrower
 `include` under `[tool.ty.src]` shows up only as diagnostics no longer reported. The count is by
-path, not ty's own: an `include` with a pattern in it, or a `ty.toml`, records none. A ty upgrade changes
+path, not ty's own: it does not read an ignore file, and an `include` with a pattern in it, an
+`exclude`, or a `ty.toml` records none. A ty upgrade changes
 what is reported: update the baseline in the upgrade's own pull request and read the difference.
 A shrinking baseline is progress. Making the check required is a separate decision, for when new
 diagnostics are rare.

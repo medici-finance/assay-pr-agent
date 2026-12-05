@@ -65,11 +65,28 @@ def decode(stream):
 def stop(process):
     """Ends a run that ran out of time, with every process it started: ty runs in a session of its own,
     so its whole process group is signalled, and a process ty left behind does not outlive the check.
-    Where there are no process groups, or the group is already gone, the process alone is signalled."""
+    Where there are no process groups, or the group is already gone, the process alone is signalled.
+    Nothing is signalled once the process was waited for: its number may be another's by then."""
+    if process.returncode is not None:
+        return
     try:
         os.killpg(process.pid, signal.SIGKILL)
     except (AttributeError, PermissionError, ProcessLookupError):
         process.kill()
+
+
+def stop_on_termination():
+    """A SIGTERM or SIGHUP ends the run this script started on the way out, as an interrupt does: ty is
+    in a session of its own, so a signal sent to this script's group does not reach it."""
+    def leave(number, _frame):
+        raise SystemExit(128 + number)
+    for name in ("SIGTERM", "SIGHUP"):
+        number = getattr(signal, name, None)
+        if number is not None:
+            try:
+                signal.signal(number, leave)
+            except ValueError:  # not the main thread: the signal keeps its default action
+                pass
 
 
 def run(command, *arguments, timeout=None):
@@ -224,12 +241,16 @@ def ty_configuration():
 def included(configuration):
     """The paths ty's configuration names for the check, `[tool.ty.src].include` in pyproject.toml, as
     they are written. None when that is not known from here: a ty.toml, which this script does not
-    read, another source table with an include of its own, or an include with a pattern in it."""
+    read; another source table with an include of its own; anything under `src` but `include`, such
+    as an `exclude`, which narrows the check the same way; or an include with a pattern in it."""
     if configuration is None or (ROOT / "ty.toml").exists():
         return None
     if set(configuration) - {"src", "environment"}:
         return None
-    paths = configuration.get("src", {}).get("include")
+    source = configuration.get("src")
+    if not isinstance(source, dict) or set(source) - {"include"}:
+        return None
+    paths = source.get("include")
     if not isinstance(paths, list) or not paths or not all(
             isinstance(path, str) and path and not re.search(r"[*?!\[{]", path) for path in paths):
         return None
@@ -237,15 +258,17 @@ def included(configuration):
 
 
 def python_files(paths):
-    """How many Python files are under the paths, without looking into a hidden directory (where ty
-    does not look either, such as `.venv`). ty reports no count of its own, so this one is by path."""
+    """How many Python files are under the paths, without walking into a hidden directory (`.venv`,
+    `.git`), so an environment under the root is not counted. This is this script's number and not ty's: ty
+    reports none, checks a hidden directory unless it is one of its own defaults, and skips what an
+    ignore file names. A number that differs from ty's by a stable amount still tells a change apart."""
     total = 0
     for path in paths:
         target = ROOT / path
         if target.is_dir():
-            total += sum(1 for found in target.rglob("*")
-                         if found.suffix in PYTHON_EXTENSIONS
-                         and not any(part.startswith(".") for part in found.relative_to(target).parts))
+            for directory, names, files in os.walk(target):
+                names[:] = [name for name in names if not name.startswith(".")]
+                total += sum(name.endswith(PYTHON_EXTENSIONS) for name in files)
         elif target.suffix in PYTHON_EXTENSIONS:
             total += 1
     return total
@@ -255,7 +278,8 @@ def recorded_files(baseline):
     """How many Python files the baseline says the configuration named when it was written, or None
     when it does not say."""
     try:
-        for line in lines(baseline.read_bytes().decode("utf-8-sig")):
+        text = baseline.read_bytes().decode("utf-8-sig").replace("\r\n", "\n")  # as read_baseline
+        for line in lines(text):
             counted = FILE_COUNT.match(line)
             if counted:
                 return int(counted[1])
@@ -303,6 +327,7 @@ def main(argv=None):
     parser.add_argument("--baseline", default=str(BASELINE),
                         help="the known diagnostics (default: ci/ty-baseline.txt)")
     arguments = parser.parse_args(argv)
+    stop_on_termination()
     baseline = Path(arguments.baseline)
     command = ty_command(arguments.ty)
     if command and ("/" in command or "\\" in command):
@@ -388,9 +413,14 @@ def main(argv=None):
     if files is not None and recorded is not None and recorded != files:
         # A narrowed include takes the omitted files' diagnostics out of the report, and each of them
         # is listed below as no longer reported. The count is what tells that apart from progress.
-        print("\nThe configuration now names %d Python files; the baseline was written for %d. If the "
-              "`include` under `[tool.ty.src]` got narrower, the resolved list is what it left out."
-              % (files, recorded))
+        if files < recorded:
+            print("\nThe configuration now names %d Python files; the baseline was written for %d. If the "
+                  "`include` under `[tool.ty.src]` got narrower, the resolved list is what it left out."
+                  % (files, recorded))
+        else:
+            print("\nThe configuration now names %d Python files; the baseline was written for %d. Files "
+                  "were added: `--update-baseline` writes the new count with the next baseline."
+                  % (files, recorded))
     added = current - known
     resolved = known - current
     errors = sum(DIAGNOSTIC.match(line)["severity"] == "error" for line in diagnostics)

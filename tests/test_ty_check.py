@@ -453,12 +453,26 @@ class FailedRunTests(unittest.TestCase):
             return False
         return True
 
+    def ended(self, tmp, name="left-behind"):
+        """The pid a stub wrote for a process it left in its background, and a cleanup that ends it
+        should the test fail before it checks that the check did."""
+        path = Path(tmp, name)
+        for _ in range(50):
+            try:
+                [pid] = map(int, path.read_text().split())
+            except (OSError, ValueError):
+                time.sleep(0.1)
+            else:
+                self.addCleanup(lambda: os.kill(pid, signal.SIGKILL) if self.left_behind(pid) else None)
+                return pid
+        self.fail("%s wrote no pid" % path)
+
     @unittest.skipIf(os.name == "nt", "process groups are POSIX")
     def test_a_timed_out_ty_takes_the_processes_it_started_with_it(self):
         # ty runs in a session of its own, so the whole group is signalled: a process it started in
         # the background does not outlive the check, nor hold its pipes open and the check with them.
         module = load()
-        module.TIMEOUT = 0.5
+        module.TIMEOUT = 1
         started = time.monotonic()
         with tempfile.TemporaryDirectory() as tmp:
             ty = Path(tmp, "ty")
@@ -466,8 +480,8 @@ class FailedRunTests(unittest.TestCase):
             ty.chmod(0o755)
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
-            [pid] = map(int, Path(tmp, "left-behind").read_text().split())
-        self.assertIn("did not finish within 0.5 seconds", err.getvalue())
+            pid = self.ended(tmp)
+        self.assertIn("did not finish within 1 seconds", err.getvalue())
         self.assertIn("\n  started\n", err.getvalue())
         self.assertLess(time.monotonic() - started, 30)  # not the lifetime of the background process
         for _ in range(50):  # signalled, and gone a moment later
@@ -481,13 +495,13 @@ class FailedRunTests(unittest.TestCase):
         # A process that left ty's session is not signalled with ty, and keeps the pipes: what ty
         # wrote is still reported, after the drain's limit and not after that process's lifetime.
         module = load()
-        module.TIMEOUT = 0.5
+        module.TIMEOUT = 1
         module.DRAIN = 0.5
         started = time.monotonic()
         with tempfile.TemporaryDirectory() as tmp:
             ty = Path(tmp, "ty")
             ty.write_text(f"""#!{sys.executable}
-import os, subprocess, sys
+import os, subprocess, sys, time
 print("ty 9.9.9 (x)")
 subprocess.Popen([sys.executable, "-c", "import os, time; open({str(Path(tmp, 'escaped'))!r}, 'w').write(str(os.getpid())); time.sleep(30)"],
                  preexec_fn=os.setsid)
@@ -497,41 +511,52 @@ time.sleep(30)
             ty.chmod(0o755)
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
-            pid = int(Path(tmp, "escaped").read_text())
-        self.assertLess(time.monotonic() - started, 5)
-        self.assertIn("did not finish within 0.5 seconds", err.getvalue())
+            pid = self.ended(tmp, "escaped")
+        self.assertLess(time.monotonic() - started, module.TIMEOUT + module.DRAIN + 5)
+        self.assertIn("did not finish within 1 seconds", err.getvalue())
         self.assertIn("\n  ty 9.9.9 (x)\n", err.getvalue())
-        self.assertTrue(self.left_behind(pid), "the process did not leave ty's session, so this run proved nothing")
-        os.kill(pid, signal.SIGKILL)
+        # It was not reached, so the run above says the check did not wait for it.
+        self.assertTrue(self.left_behind(pid), "the process did not leave ty's session")
 
     @unittest.skipIf(os.name == "nt", "process groups are POSIX")
-    def test_an_interrupted_run_stops_ty_too(self):
-        # An interrupt reaches this script alone; the run it started is stopped before it is raised.
-        with tempfile.TemporaryDirectory() as tmp:
-            ty = Path(tmp, "ty")
-            ty.write_text(f"#!/bin/sh\nsleep 61 &\necho $! > '{tmp}/left-behind'\nsleep 61\n")
-            ty.chmod(0o755)
-            script = Path(tmp, "interrupted.py")
-            script.write_text(f"""
-import os, signal, sys, threading
+    def test_a_run_ended_by_a_signal_stops_ty_too(self):
+        # An interrupt or a termination signal reaches this script alone: the run it started is
+        # stopped before the script leaves.
+        for name, code in (("SIGINT", 3), ("SIGTERM", 143)):
+            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+                ty = Path(tmp, "ty")
+                ty.write_text(f"#!/bin/sh\nsleep 61 &\necho $! > '{tmp}/left-behind'\nsleep 61\n")
+                ty.chmod(0o755)
+                script = Path(tmp, "ended.py")
+                script.write_text(f"""
+import os, signal, subprocess, sys, threading
 sys.path.insert(0, {str(SCRIPT.parent)!r})
 import ty_check
 ty_check.TIMEOUT = 60
-threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+ty_check.stop_on_termination()
+number = getattr(signal, {name!r})
+started = subprocess.Popen
+def fire():
+    os.kill(os.getpid(), number)
+def armed(*arguments, **options):
+    process = started(*arguments, **options)
+    threading.Timer(0.5, fire).start()  # once the run exists
+    return process
+subprocess.Popen = armed
 try:
     ty_check.run({str(ty)!r})
 except KeyboardInterrupt:
     sys.exit(3)
 sys.exit(4)
 """)
-            run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60)
-            self.assertEqual(run.returncode, 3, run.stderr)
-            [pid] = map(int, Path(tmp, "left-behind").read_text().split())
-        for _ in range(50):
-            if not self.left_behind(pid):
-                break
-            time.sleep(0.1)
-        self.assertFalse(self.left_behind(pid), f"process {pid} outlived the interrupted run")
+                run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, code, run.stderr)
+                pid = self.ended(tmp)
+                for _ in range(50):
+                    if not self.left_behind(pid):
+                        break
+                    time.sleep(0.1)
+                self.assertFalse(self.left_behind(pid), f"process {pid} outlived the run ended by {name}")
 
     def test_a_ty_that_cannot_be_run_fails_instead_of_raising(self):
         run, _ = check([], 0, missing=True)
@@ -685,6 +710,15 @@ class ConfigurationTests(unittest.TestCase):
                       % (real, real + 1), run.stdout)
         run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE, "# python files: %d" % real])
         self.assertNotIn("Python files", run.stdout)
+        # More files than the baseline knew is said too, and is not a narrowing.
+        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE, "# python files: %d" % (real - 1)])
+        self.assertNotIn("got narrower", run.stdout)
+        self.assertIn("Files were added", run.stdout)
+        # A count line read from a checkout with CRLF endings is the same count.
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp, "baseline.txt")
+            baseline.write_bytes(("# h\r\n# python files: 7\r\nsrc/a.py: error[x] y\r\n").encode())
+            self.assertEqual(module.recorded_files(baseline), 7)
         # A baseline from before the count says nothing about it.
         run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE])
         self.assertNotIn("Python files", run.stdout)
@@ -694,9 +728,11 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(module.included({"src": {"include": ["src"]}}), ["src"])
         configuration = {"src": {"include": ["src", "lib/x.py"]}, "environment": {"python-version": "3.12"}}
         self.assertEqual(module.included(configuration), ["src", "lib/x.py"])
-        for configuration in (None, {}, {"src": {}}, {"src": {"include": "src"}}, {"src": {"include": []}},
-                              {"src": {"include": ["src/**/*.py"]}}, {"src": {"include": ["src"]}, "tests": {}},
-                              {"src": {"include": [None]}}):
+        # An exclude narrows the check as an include does, so a configuration with one records no count.
+        for configuration in (None, {}, {"src": {}}, {"src": "src"}, {"src": {"include": "src"}},
+                              {"src": {"include": []}}, {"src": {"include": ["src/**/*.py"]}},
+                              {"src": {"include": ["src"]}, "tests": {}}, {"src": {"include": [None]}},
+                              {"src": {"include": ["src"], "exclude": ["src/vendored.py"]}}):
             self.assertIsNone(module.included(configuration), configuration)
         with tempfile.TemporaryDirectory() as tmp:
             for name in ("a.py", "b.pyi", "c.txt", ".hidden/d.py", "sub/e.py", "sub/.venv/f.py"):
