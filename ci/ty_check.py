@@ -154,7 +154,8 @@ def write_baseline(baseline, current):
     # Written to a file created beside the baseline under a name of its own and moved over it, so a
     # write that fails part way leaves the old one. The file is created new, never a name a change
     # could have committed as a link to something else.
-    name = None
+    name, mask = None, os.umask(0)
+    os.umask(mask)
     try:
         # The line ending is the file's, not the platform's: the baseline is committed from any system.
         with tempfile.NamedTemporaryFile(mode="w", dir=baseline.parent, prefix=baseline.name + ".",
@@ -163,6 +164,8 @@ def write_baseline(baseline, current):
             staging.write("# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` "
                           "writes them: one per line, without positions.\n"
                           + "".join(entry + "\n" for entry in sorted(current.elements())))
+        # A file created private, as the one it replaces was: readable by the umask's rule, not 0600.
+        os.chmod(name, 0o666 & ~mask)
         os.replace(name, baseline)
     except OSError as error:
         if name is not None:
@@ -217,15 +220,18 @@ def main(argv=None):
         return FAILED
     # The first line of the version only: the rest of what ty wrote is not printed unindented.
     shown = (lines(version.stdout) or [""])[0].strip()
+    # The version is printed where a runner reads workflow commands, so only ty's own line is
+    # printed as it is: anything else is not echoed at column 0.
+    named = shown if shown.startswith("ty ") else "a line that does not name ty"
     if version.returncode != 0:
         print("ty did not answer --version (exit %d): its binary is unusable. This is not a type diagnostic."
               % version.returncode, file=sys.stderr)
         show(version.stderr, version.stdout)
         return FAILED
     # The version is the second word; a build may end its line there or add a hash and a date.
-    if shown.split()[1:2] != [pinned]:
+    if shown.split()[:2] != ["ty", pinned]:
         print("%s is not the ty pyproject.toml pins (ty %s). A baseline is only comparable with the pinned one. "
-              "This is not a type diagnostic." % (shown, pinned), file=sys.stderr)
+              "This is not a type diagnostic." % (named, pinned), file=sys.stderr)
         return FAILED
     # The check runs only for the pinned ty. The baseline is read from ty's concise report, so no
     # other format may feed it.
@@ -251,13 +257,18 @@ def main(argv=None):
         print("ty reported %d diagnostics but its listing has %d; the output cannot be read."
               % (counted, len(diagnostics)), file=sys.stderr)
         return FAILED
+    if report.stderr.strip():
+        # What ty says outside its report, such as a file it could not read, is shown: a run that
+        # says it passed must not hide it.
+        print("ty wrote to its error output:", file=sys.stderr)
+        show(report.stderr)
     current = collections.Counter(key(line) for line in diagnostics)
     added = current - known
     resolved = known - current
     errors = sum(DIAGNOSTIC.match(line)["severity"] == "error" for line in diagnostics)
     where = baseline.relative_to(ROOT) if baseline.is_relative_to(ROOT) else baseline
     print("%s: %d diagnostics (%d errors, %d warnings); %d new, %d resolved, %d in %s." % (
-        shown, len(diagnostics), errors, len(diagnostics) - errors, sum(added.values()),
+        named, len(diagnostics), errors, len(diagnostics) - errors, sum(added.values()),
         sum(resolved.values()), sum((current & known).values()), where))
     if added:
         print("\nNew diagnostics, not in the baseline:")

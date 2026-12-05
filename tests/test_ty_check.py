@@ -5,6 +5,7 @@ import io
 import os
 import re
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -325,7 +326,7 @@ class FailedRunTests(unittest.TestCase):
         self.assertIn("\n  ::stop-commands::\n  ::error file=x::forged\n", run.stderr)
         self.assertFalse([line for line in run.stderr.splitlines() if line.startswith("::")], run.stderr)
 
-    def test_output_that_is_not_text_is_unusable_not_a_traceback(self):
+    def test_stderr_that_is_not_text_is_shown_without_a_traceback(self):
         run, _ = check([], 1, baseline=(), before="printf '\\377\\n' >&2;")
         self.assertEqual(run.returncode, 2)
         self.assertNotIn("Traceback", run.stderr)
@@ -518,6 +519,30 @@ class ConfigurationTests(unittest.TestCase):
             finally:
                 os.chdir(cwd)
             self.assertIn("0 diagnostics", out.getvalue())
+
+    def test_an_updated_baseline_stays_readable_by_others(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            baseline = Path(tmp, "baseline.txt")
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 0)
+            # Readable as a file the umask allows, not only by the one who ran the update.
+            self.assertEqual(stat.S_IMODE(baseline.stat().st_mode) & 0o777, 0o644)
+
+    def test_a_version_line_a_runner_would_read_as_a_command_is_refused_and_not_echoed(self):
+        # The pinned version in a line that does not begin with ty's name is not ty's line.
+        run, _ = check(lines([ONE]), 1, version="::warning:: " + VERSION.split()[1])
+        self.assertEqual(run.returncode, 2)
+        self.assertNotIn("::warning", run.stderr)
+        self.assertNotIn("::warning", run.stdout)
+        self.assertIn("a line that does not name ty is not the ty pyproject.toml pins", run.stderr)
+
+    def test_what_ty_wrote_to_its_error_output_is_shown_beside_a_report(self):
+        run, _ = check(lines([ONE]), 1, baseline=(), cause="warn: src/a.py could not be read")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("ty wrote to its error output:\n  warn: src/a.py could not be read", run.stderr)
+        self.assertIn("1 new", run.stdout)
 
     def test_a_staging_file_that_cannot_be_created_fails_instead_of_raising(self):
         module = load()
