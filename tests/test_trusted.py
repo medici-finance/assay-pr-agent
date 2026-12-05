@@ -13,6 +13,8 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+from markdown_it import MarkdownIt
+
 from cursor_pr import trusted
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle
@@ -28,39 +30,65 @@ def trusted_script_digest(script, meta):
     return script.digest(meta.get("title"), meta.get("body"))
 
 
-# A push, `git push` or `git-push`: `git` as its own word, then its own options only up to `push` (each with a value, quoted or not,
-# space-separated, glued or after `=`), then what follows `push` up to the end of its own command: the code
-# span, a newline that does not continue the line, a shell operator or a comment, none taken from inside a
-# quoted word. A comment starts where a word does: a `#` inside a word, as a ref name may hold, is a character. What comes after belongs to another command, and what comes before, past an operator or a
-# subcommand's argument, to another command too. A line continued with a backslash is part of the command: the
-# shell removes both characters before it reads the line, so the guard removes them first too, and a word that
-# resumes after one is still that word (so its `#` is still the word's).
-# A backslash before a character makes that character the word's (`\&`, `\|`, `\#`), so an escaped one is never an
-# operator or a comment.
-# (`\x22` and `\x27` are the two quote characters.)
-NOT_WORD = r"(?<![\s&;|])#"  # a "#" that continues a word: the shell starts a comment only where a word does
-PUSH = re.compile(r"(?:(?<![\w.-])git(?![\w.-])(?:\s+-{1,2}[\w-]+(?:[ =]\s?)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*(?:\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27)?(?:\\.|[^\s\x22\x27`\n&|;#]|" + NOT_WORD + r")*|\s*\\\n)*\s+push\b|(?<![\w.-])git-push(?![\w.-]))\b((?:\\.|\x22[^\x22\n]*\x22|\x27[^\x27\n]*\x27|[^`\n&|;#]|" + NOT_WORD + r")*)")
-CONFIG = re.compile(r"(?<![\w-])-c")
-REFSPEC = re.compile(r"[\s\"']\+\S|[\s\"']:\S")  # a +refspec forces, a :refspec deletes, quoted or not
+CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git push "
+                       "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
+# Keep inline source unnormalized so the exact recipe and shell continuations remain visible.
+PUSH_MARKDOWN = MarkdownIt("commonmark").disable("inline")
+INLINE_CODE = re.compile(r"(?<![\\`])(?:\\\\)*(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
+HTML_CODE = re.compile(r"<code(?:\s[^>]*)?>(.*?)</code\s*>", re.IGNORECASE | re.DOTALL)
+# Recognize literal subcommands. With options before the subcommand, flag ambiguous examples conservatively.
+PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n]*?[ \t]+)?['"]?push\b)""")
+
+# Outside code, require a literal history-changing option, config, or refspec on the same line.
+# A URL or conventional remote may stand alone. A custom name requires a separate ref
+# so a phrase such as "git push with --force" is not classified as a recipe.
+PROSE_GIT_VALUE = r"""(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\s'"`;&|]+)"""
+PROSE_GIT_GLOBAL = rf"(?:-[Cc][ \t]*|--(?:git-dir|work-tree)(?:=|[ \t]+)){PROSE_GIT_VALUE}"
+PROSE_REMOTE = r"""(?:origin|upstream|<remote>|(?:https?://|ssh://|[\w.-]+@[\w.-]+:)[^\s<>'"]+)"""
+PROSE_REMOTE_NAME = r"[\w][\w.-]*"
+PROSE_REF = r"(?:[\w./@][\w./@:-]*|<(?:branch|ref)>)"
+# These literal switches take no value, so the next word is still a push argument.
+PROSE_LEADING_PUSH_OPTIONS = (
+    r"(?:[ \t]+(?:--(?:all|atomic|follow-tags|porcelain|quiet|set-upstream|tags|verbose)|-[quv]+))*"
+)
+PROSE_PUSH_FLAGS = ("force", "force-with-lease", "force-if-includes", "delete", "mirror", "prune")
+# Treat abbreviated spellings conservatively, with a boundary at the end of each flag.
+PROSE_PUSH_FLAG_PREFIXES = "|".join(sorted({
+    flag[:length] for flag in PROSE_PUSH_FLAGS for length in range(2, len(flag) + 1)
+}))
+PROSE_PUSH = re.compile(
+    r"(?<![\w.-])git(?:"
+    # One literal mirror setting for the same named remote that the push selects.
+    rf"""[ \t]+-c[ \t]*(?P<quote>['"]?)(?i:remote)\.(?P<remote>{PROSE_REMOTE_NAME})"""
+    r"\.(?i:mirror=(?:true|yes|on|1))(?P=quote)[ \t]+push"
+    rf"{PROSE_LEADING_PUSH_OPTIONS}[ \t]+(?P=remote)(?=$|\s|[.,:;!?)](?:\s|$))"
+    rf"|(?:-push|(?:[ \t]+{PROSE_GIT_GLOBAL})*[ \t]+push){PROSE_LEADING_PUSH_OPTIONS}"
+    rf"(?:[ \t]+{PROSE_REMOTE}(?:[ \t]+{PROSE_REF})?|[ \t]+{PROSE_REMOTE_NAME}[ \t]+{PROSE_REF})?"
+    rf"""[ \t]+['"]?(?:--(?:{PROSE_PUSH_FLAG_PREFIXES})(?![\w-])"""
+    r"|-[A-Za-z]*[fd][A-Za-z]*(?![\w-])|[+:][\w./<])"
+    r")"
+)
 
 
-def history_dropping_pushes(text):
-    """Every push command in a piece of the document that can drop history, with what drops it.
-    Git takes a long option by any unambiguous prefix and bundles short flags, so the question is not
-    which spelling is dangerous but whether a push carries any option at all: the one allowed form,
-    `--force-with-lease=<branch>:<checked head>`, is cut out before this reads. A push is found through
-    git's own options too (`git -C <repo> push`). A `-c` before the push is refused as well: a configuration
-    given there (`remote.<name>.mirror`) can drop history as much as an option after it can."""
-    found = []
-    text = text.replace("\\\n", "")  # a continued line is one line, as the shell reads it
-    for match in PUSH.finditer(text):
-        if CONFIG.search(match[0][:match.start(1) - match.start()]):  # git's own options, not what follows push
-            found.append((match[0], "-c"))
-        for option in re.findall(r"(?:(?<=\s)|(?<=[\"']))(-\S*)", match[1]):
-            found.append((match[0], option.strip("\"'")))
-        for refspec in REFSPEC.findall(match[1]):
-            found.append((match[0], refspec.strip()))
-    return found
+def documented_push_recipes(section):
+    """Count the exact inline recipe and flag other code examples that name a Git push."""
+    count = 0
+    unexpected = []
+
+    for token in PUSH_MARKDOWN.parse(section):
+        if token.type in ("fence", "code_block", "html_block"):
+            unexpected.extend(PUSH_EXAMPLE.findall(token.content.replace("\\\n", "")))
+        elif token.type == "inline":
+            for span in HTML_CODE.findall(token.content):
+                unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
+            for ticks, span in INLINE_CODE.findall(token.content):
+                if ticks == "`" and span == CHECKED_PUSH_RECIPE:
+                    count += 1
+                else:
+                    unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
+            prose = INLINE_CODE.sub(" ", HTML_CODE.sub(" ", token.content))
+            unexpected.extend(match.group() for match in PROSE_PUSH.finditer(prose))
+    return count, unexpected
 
 
 def load_script():
@@ -491,15 +519,11 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("Exit 1 right after your own push, while the check still sees the head you pushed on top of, "
                       "is retried as step 4 says", section)
         self.assertIn("ends your writes on it until a trusted person admits the new head", section)
-        # The one forced form allowed (an owner ruling): the lease names the checked head, after the ancestry
-        # test, so the update is a fast-forward applied only if the branch has not moved. Every other forced
-        # push in the section is refused.
-        allowed = ("git merge-base --is-ancestor <checked head> HEAD && git push "
-                   "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
-        self.assertIn(f"`{allowed}`", section)
+        # The checked head must be an ancestor and the lease must still match it at the forge.
+        count, unexpected = documented_push_recipes(section)
+        self.assertEqual(count, 1, "Expected one exact checked push recipe")
+        self.assertEqual(unexpected, [], "Review any additional Git push example")
         self.assertIn("a fast-forward-only, atomic update, never a history rewrite", section)
-        # A forced refspec, quoted or not, a deletion and a mirror push can all drop history.
-        self.assertEqual(history_dropping_pushes(section.replace(allowed, "")), [])
         # Owner-sanctioned work: an issue the coordinator opened, and nothing else (owner instruction, 2026-12-01).
         self.assertIn("unless it is an issue a person admitted, checked as the next sentence says, or one the "
                       "coordinator opened with the digest in its brief (owner-sanctioned work, below)", section)
@@ -595,104 +619,130 @@ class RecipeTests(unittest.TestCase):
         self.assertIn("In all cases an agent merge requires `author trusted: yes`", section)
         self.assertIn("`GH_HOST=github.com gh pr merge <N> --repo <owner/repo> --merge --match-head-commit <head>`", section)
 
-    def test_the_push_guard_refuses_every_form_git_accepts_for_a_forced_deleted_or_pruned_push(self):
-        # Review of #268, Revision 3: the guard missed --prune, abbreviated long options and bundled short
-        # flags, all of which git accepts, and a push reached through git's own options.
-        for push in ("git push --prune <remote> HEAD:<branch>", "git push --prune-tags <remote>",
-                     "git push --forc <remote> HEAD:<branch>", "git push --force-with-l=<branch>:<head> <remote>",
-                     "git push --dele <remote> <branch>", "git push --mirr <remote>", "git push -fd <remote> <branch>",
-                     "git -C <repo> push --force <remote> <branch>", "git -C<repo> push --force <remote> <branch>",
-                     'git push <remote> --force <branch>',
-                     'git push <remote> ":<branch>"', "git push <remote> ':<branch>'",
-                     "git push <remote> +HEAD:<branch>", "git push <remote> :<branch>"):
-            with self.subTest(push=push):
-                found = history_dropping_pushes(f"then run `{push}` and stop")
-                self.assertEqual(len(found), 1, found)
-                self.assertTrue(found[0][0].startswith(push.strip("\"'")), found)
-        # A configuration before the push is refused on its own, and with what follows the push.
-        self.assertEqual(history_dropping_pushes("then `git -c remote.<name>.mirror=true push <remote>` and stop"),
-                         [("git -c remote.<name>.mirror=true push <remote>", "-c")])
-        # Git's own options before the push, any spelling of them, are read through to what follows it.
-        for push in ('git -c core.pager=cat push -f <remote> <branch>', 'git -c x="a b" push -f <remote> <branch>',
-                     'git -c remote.<name>.mirror=true push <remote>'):
-            with self.subTest(push=push):
-                found = history_dropping_pushes(f"then run `{push}` and stop")
-                self.assertEqual([what for _, what in found], ["-c", "-f"][:len(found)], found)
-                self.assertEqual(len(found), 2 if "-f " in push else 1, found)
-        # What follows the push's own command is not the push's: a later line of a fenced block, another
-        # command after an operator, a comment, or a fetch with a forced refspec of its own.
-        block = ('```sh\ngit push "$remote" HEAD:"$branch"\npython3 "$TRUSTED" item <item> --expect-head "$head"\n'
-                 'gh pr view <N> --json headRefOid  # never --force\n```\n')
-        self.assertEqual(history_dropping_pushes(block), [])
-        self.assertEqual(history_dropping_pushes(
-            'then `git push <remote> HEAD:<branch> && git fetch <url> "+refs/heads/main:$ref"` and stop'), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> # --force` and stop"), [])
-        # A quoted option, and a quoted word holding an operator, are still the push's.
-        self.assertEqual([what for _, what in history_dropping_pushes('then `git push <remote> "--force" <branch>`')],
-                         ["--force"])
-        self.assertIn("--force", [what for _, what in
-                                  history_dropping_pushes('then `git push <remote> -o "a&b" --force <branch>`')])
-        # A quoted option value before the push is read through, and a quoted argument of another
-        # subcommand is not a push.
-        self.assertEqual(history_dropping_pushes('then `git -c x="a && b" push --force <remote>`'),
-                         [('git -c x="a && b" push --force <remote>', "-c"),
-                          ('git -c x="a && b" push --force <remote>', "--force")])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C 'd#1' push --force <remote>`")],
-                         ["--force"])
-        # A "#" inside a word is the word's, as the shell reads it: a ref name may hold one, and what
-        # follows it is the push's. A comment starts only where a word does.
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git push <remote> refs/heads/release#1 --force`")],
-                         ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C d#1 push --prune <remote>`")],
-                         ["--prune"])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> refs/heads/release#1` and stop"), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> #--force` and stop"), [])
-        self.assertEqual(history_dropping_pushes('then `git commit -m "then push --force"` and stop'), [])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git-push --force <remote>` and stop")],
-                         ["--force"])
-        # A push is not blamed for the command before it, nor is `git` read inside another word.
-        self.assertEqual(history_dropping_pushes(
-            "then `git -c x=y fetch <url> && git push <remote> HEAD:<branch>`"), [])
-        self.assertEqual(history_dropping_pushes("see github.com/x/y, then push --force there"), [])
-        self.assertEqual(history_dropping_pushes("then `git -cremote.<name>.mirror=true push <remote>`"),
-                         [("git -cremote.<name>.mirror=true push <remote>", "-c")])
-        # A line continued with a backslash is still the push, before it and after it.
-        self.assertEqual(history_dropping_pushes("then `git \\\n push --force <remote>` and stop")[0][1], "--force")
-        self.assertEqual(history_dropping_pushes("then `git push \\\n --force <remote>` and stop")[0][1],
-                         "--force")
-        # A word that resumes after the continuation is still one word, so its "#" is not a comment.
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes("then `git push <remote> refs/heads/release\
-#1 --force` and stop")],
-                         ["--force"])
-        # What follows a pipe is another command's, as after any other operator.
-        # An escaped character is the word's, not an operator: a ref name holding `\\&` is still one word.
-        self.assertEqual([what for _, what in history_dropping_pushes(
-            "then `git push <remote> refs/heads/release\\&1 --force` and stop")], ["--force"])
-        self.assertEqual([what for _, what in history_dropping_pushes("then `git -C d\\&1 push --prune <remote>`")],
-                         ["--prune"])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\& echo done` and stop"), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> \\; echo done` and stop"), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> | tee -a push.log` and stop"), [])
-        self.assertEqual(history_dropping_pushes("then `git push <remote> HEAD:<branch> 2>&1 | grep -c x` and stop"), [])
-        # Far into a document, only what comes before the push is read as git's own options: an option
-        # after the push is its own and is not reported a second time as a configuration.
-        self.assertEqual([what for _, what in history_dropping_pushes(("some text\n" * 400) +
-                          "then `git push <remote> -o -c.something=x HEAD:<branch>` and stop")],
-                         ["-o", "-c.something=x"])
-        self.assertEqual([what for _, what in
-                          history_dropping_pushes(("some text\n" * 400) + "then `git -c x=y push -f <remote>`")],
-                         ["-c", "-f"])
-        # A plain push, and the one allowed form once its lease is cut out, carry nothing.
-        self.assertEqual(history_dropping_pushes("then run `git push <remote> HEAD:<branch>` and stop"), [])
-        allowed = ("git merge-base --is-ancestor <checked head> HEAD && git push "
-                   "--force-with-lease=<branch>:<checked head> <head remote> HEAD:<branch>")
-        # The lease itself is refused by the helper, as the one option the push carries.
-        found = history_dropping_pushes(f"with exactly `{allowed}`")
-        self.assertEqual(len(found), 1, found)
-        self.assertTrue(found[0][0].startswith("git push --force-with-lease=<branch>:<checked head>"), found)
-        self.assertTrue(found[0][1].startswith("--force-with-lease=<branch>:<checked"), found)
-        self.assertEqual(history_dropping_pushes(f"with exactly `{allowed.replace('--force-with-lease=<branch>:<checked head> ', '')}`"), [])
+    def test_the_documented_push_recipe_must_be_complete_and_unique(self):
+        allowed = f"then run `{CHECKED_PUSH_RECIPE}`."
+        self.assertEqual(documented_push_recipes(allowed), (1, []))
+        self.assertEqual(documented_push_recipes("No push recipe."), (0, []))
+        self.assertEqual(documented_push_recipes(f"{allowed} {allowed}"), (2, []))
+        self.assertEqual(documented_push_recipes(f"{allowed} The git push step follows the check."), (1, []))
+        changed = allowed.replace("HEAD:<branch>", "HEAD:<other branch>")
+        extended = f"`{CHECKED_PUSH_RECIPE} && echo done`"
+        for example in (changed, extended):
+            count, unexpected = documented_push_recipes(example)
+            self.assertEqual(count, 0)
+            self.assertEqual(len(unexpected), 1)
+
+    def test_any_other_literal_push_example_needs_review(self):
+        allowed = f"then run `{CHECKED_PUSH_RECIPE}`."
+        for example in ("git push <remote> HEAD:<branch>",
+                        "git -C <repo> push <remote> HEAD:<branch>",
+                        "git -c 'core.pager=cat;cat' push <remote> HEAD:<branch>",
+                        "git-push <remote> HEAD:<branch>"):
+            with self.subTest(example=example):
+                section = f"{allowed}\n\n```sh\n{example}\n```"
+                count, unexpected = documented_push_recipes(section)
+                self.assertEqual(count, 1)
+                self.assertEqual(len(unexpected), 1)
+
+    def test_push_examples_with_longer_closing_fences_or_multiline_spans(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        for example in ("```sh\ngit push <remote> HEAD:<branch>\n````",
+                        "~~~sh\ngit push <remote> HEAD:<branch>\n~~~~",
+                        "`git\n push <remote> HEAD:<branch>`",
+                        "An unmatched ` tick.\n\n```sh\ngit push <remote> HEAD:<branch>\n```"):
+            with self.subTest(example=example):
+                count, unexpected = documented_push_recipes(f"{allowed}\n\n{example}")
+                self.assertEqual(count, 1)
+                self.assertEqual(len(unexpected), 1)
+
+    def test_push_examples_in_indented_blocks_or_continued_inline_spans(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        for example in ("    git push <remote> HEAD:<branch>",
+                        "\tgit push <remote> HEAD:<branch>",
+                        "    gi\\\n    t push <remote> HEAD:<branch>",
+                        "`gi\\\nt push <remote> HEAD:<branch>`",
+                        "`git \\\npush <remote> HEAD:<branch>`"):
+            with self.subTest(example=example):
+                count, unexpected = documented_push_recipes(f"{allowed}\n \n{example}")
+                self.assertEqual(count, 1)
+                self.assertEqual(unexpected, ["git push"])
+        count, unexpected = documented_push_recipes(f"    {allowed}")
+        self.assertEqual(count, 0)
+        self.assertEqual(len(unexpected), 1)
+        examples = "    git status\n\n    git push <remote> HEAD:<branch>"
+        self.assertEqual(documented_push_recipes(f"{allowed}\n\n{examples}"), (1, ["git push"]))
+
+    def test_push_examples_in_unclosed_or_blockquoted_fences(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        example = "git push <remote> HEAD:<branch>"
+        for block in (f"```sh\n{example}", f"> ```sh\n> {example}\n> ```",
+                      "> ```sh\n> gi\\\n> t push <remote> HEAD:<branch>\n> ```",
+                      f"> > ~~~sh\n> > {example}\n> > ~~~"):
+            with self.subTest(block=block):
+                self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, ["git push"]))
+        self.assertEqual(documented_push_recipes(f"> ```sh\n> {example}\n\n{allowed}"), (1, ["git push"]))
+        self.assertEqual(documented_push_recipes(f"    ```sh\n    git status\n\n{allowed}"), (1, []))
+        self.assertEqual(documented_push_recipes(f"```git status```\n\n{allowed}"), (1, []))
+        self.assertEqual(documented_push_recipes(f"{allowed}. A literal \\`git push\\` mention."), (1, []))
+
+    def test_push_examples_in_list_fences(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        command = "git push <remote> HEAD:<branch>"
+        for block in (f"- ~~~sh\n  {command}\n  ~~~",
+                      f"- Example\n\n  ~~~sh\n  {command}\n  ~~~",
+                      f"10. Example\n\n    ```sh\n    {command}\n    ```",
+                      f"- Example\n  - Nested\n\n    ~~~sh\n    {command}\n    ~~~"):
+            with self.subTest(block=block):
+                self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, ["git push"]))
+
+    def test_push_in_an_argument_to_a_literal_non_push_subcommand_is_ignored(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        for example in ('git commit -m "prepare the next push"', 'git log --grep="push"'):
+            with self.subTest(example=example):
+                self.assertEqual(documented_push_recipes(f"{allowed}. See `{example}`."), (1, []))
+
+    def test_push_examples_in_raw_html_or_with_backticks_in_option_values(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        quoted = "git -C 'work`tree' push"
+        for block, expected in (("<pre><code>git push origin topic</code></pre>", "git push"),
+                                ("Run <code>git push origin topic</code> once.", "git push"),
+                                (f"~~~sh\n{quoted} origin topic\n~~~", quoted)):
+            with self.subTest(block=block):
+                self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, [expected]))
+
+    def test_literal_history_changing_push_in_prose_needs_review(self):
+        allowed = f"`{CHECKED_PUSH_RECIPE}`"
+        for text in ("Run git push --force upstream topic.",
+                     "Run git-push upstream topic --delete.",
+                     "Run git push upstream +HEAD:topic.",
+                     "Run git push https://example.com/team/project.git --force topic.",
+                     "Run git push ssh://git@example.com/team/project.git topic --force.",
+                     "Run git push git@example.com:team/project.git --force topic.",
+                     "Run git push staging topic --force.",
+                     "Run git -C 'work tree' -c core.pager=cat push origin --force.",
+                     "Run git --git-dir=.git --work-tree . push upstream topic --dele.",
+                     "Run git push --force-with-l upstream topic.",
+                     "Run git push --mirr origin.",
+                     "Run git push --all --force origin.",
+                     "Run git -c remote.origin.mirror=true push origin.",
+                     "Run git -c 'remote.staging.mirror=ON' push --verbose staging."):
+            with self.subTest(text=text):
+                count, unexpected = documented_push_recipes(f"{allowed}\n\n{text}")
+                self.assertEqual(count, 1)
+                self.assertEqual(len(unexpected), 1)
+        for text in ("A git push updates the remote branch.",
+                     "Run git push upstream topic.",
+                     "Never use git push with --force.",
+                     "Never use git -C repo push with --dele.",
+                     "Run git -C repo log --grep push --mirr.",
+                     "Run git push --forceful logging checks.",
+                     "Run git push --all origin.",
+                     "Run git -c remote.origin.mirror=true push upstream.",
+                     "Run git -c remote.origin.mirror=false push origin.",
+                     "Run git -c remote.origin.mirror=true -c remote.origin.mirror=false push origin.",
+                     "The term \\`git push\\` describes publishing a branch."):
+            with self.subTest(text=text):
+                self.assertEqual(documented_push_recipes(f"{allowed}\n\n{text}"), (1, []))
 
     def test_agents_check_what_they_publish_before_posting_it(self):
         # The repository is public: every post or push by an agent or loop is checked, as the final text, first.
