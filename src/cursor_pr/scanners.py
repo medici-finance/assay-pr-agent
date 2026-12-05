@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 from urllib.parse import unquote, urlsplit
 import zipfile
 import zlib
@@ -30,9 +31,11 @@ import httpx
 from . import scan_cache
 from .more_findings import plural
 from .artifacts import LIMIT, fetch_report
-from .source import ReviewError, base_line, git, hunks
+from .source import ReviewError, base_line, child_env, git, hunks
 
 TOOLS = ("hadolint", "zizmor", "osv-scanner")
+# The opt-in type check of a Python project takes a whole tree, not one file: it is not of TOOLS.
+TY_TOOL = "ty"
 ADVISORY_SUMMARY_LIMIT = 300
 # Characters of one static-check row in the posted comment.
 ROW_LIMIT = 450
@@ -1115,6 +1118,542 @@ def with_description(finding, text):
     return f"{finding} — {text}"
 
 
+# --- ty: the opt-in, project-wide type check of the reviewed head and its patch base -----------------
+# Wall time one revision's scan may take, within the review's static-check deadline.
+TY_SECONDS = 60
+# Largest tree, as the sum of its blobs, that is materialized for a scan, and the most entries (files and
+# links alike) it may hold: both are counted as the tree is read, never after it is held.
+TY_TREE_LIMIT = 256 * 1024 * 1024
+TY_ENTRIES_LIMIT = 20000
+# Wall time one Git command that reads a tree may take, within the scan's own budget.
+TY_GIT_SECONDS = 30
+# Most directories a path may be nested in, the most directories and the most path text, folded for the
+# collision check, the reviewer keeps of a tree: what it holds of the tree grows with each. The count
+# is of directories, for each costs its two entries whatever the length of its name.
+TY_PATH_DEPTH = 64
+TY_DIRECTORIES = 50000
+TY_PATHS_LIMIT = 16 * 1024 * 1024
+# Threads ty may use: a scan takes a fixed share of the reviewer, not every core it finds. ty has no
+# option for it; this is the variable its thread pool reads.
+TY_THREADS = 2
+# The Git the tree is read with.
+GIT_PROGRAM = "git"
+# Address space ty may have, so a tree of generated code cannot take the reviewer's memory with it: past it
+# ty fails to allocate and exits, which is a scan that could not check. Linux enforces it (the image);
+# macOS does not accept the limit, where the wall time is the only bound.
+TY_MEMORY = 4 * 1024 * 1024 * 1024
+# Processor time, all threads together, ty may use: a second clock behind the wall time, for a reviewer
+# that cannot watch. The kernel sends SIGXCPU at the soft limit and ends ty by SIGKILL at the hard one a
+# second later; so a kill from elsewhere, such as the memory pressure of the reviewer's own cgroup, is
+# not mistaken for the clock.
+TY_CPU_SECONDS = TY_THREADS * TY_SECONDS
+# The hard limit is a second above the clock, so that a scanner that goes on past SIGXCPU is ended
+# there and not at a hard limit of the reviewer's own that may be far higher. A reviewer started with
+# a hard CPU limit below the bound keeps its own, stricter one: the bound is clamped to it rather than
+# refused, as raising a hard limit is what a process may not do.
+TY_LIMIT = ("import os, resource, sys\n"
+            "try:\n"
+            "    cpu = int(sys.argv[2])\n"
+            "    hard = resource.getrlimit(resource.RLIMIT_CPU)[1]\n"
+            "    soft = min(cpu, hard) if hard != resource.RLIM_INFINITY else cpu\n"
+            "    hard = min(hard, soft + 1) if hard != resource.RLIM_INFINITY else soft + 1\n"
+            # Clamped to the reviewer's own hard limit, the soft one stays a second below it where it can.
+            "    soft = hard - 1 if soft == hard and soft > 0 else soft\n"
+            "    resource.setrlimit(resource.RLIMIT_CPU, (soft, hard))\n"
+            "except (ValueError, OSError):\n"
+            "    # Without the bound the scanner would run on the kernel's clocks alone: refused, and named.\n"
+            "    os.write(2, b\"ty: could not bound its processor time\\n\")\n"
+            "    os._exit(125)\n"
+            "try:\n"
+            "    resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[1]),) * 2)\n"
+            "except (ValueError, OSError):\n"
+            "    pass  # A kernel without the limit, such as macOS: the clocks are the only bounds there.\n"
+            "os.environ.pop(\"LC_CTYPE\", None)  # Python's own locale coercion, not the reviewer's setting.\n"
+            "os.execvp(sys.argv[3], sys.argv[3:])")
+# Most diagnostics one scan may report; past it the scan is unusable, not a report without end.
+TY_FINDINGS_LIMIT = 5000
+# A row of ty's concise output, whose path is relative to the working directory the reviewer chose.
+TY_LINE = re.compile(r"^(?P<path>.+?):(?P<line>[0-9]+):(?P<column>[0-9]+): "
+                     r"(?P<severity>error|warning)\[(?P<rule>[a-z0-9-]+)\] (?P<message>.*)$")
+# ty's last line: the count of what it printed, or its word that it found nothing to check.
+TY_TRAILER = re.compile(r"^Found ([0-9]+) diagnostics?$")
+TY_PASSED = "All checks passed!"
+# A notice ty prints before its results, such as that a path holds no Python file: the scan then checked
+# nothing, so it is not a pass. Any line that is neither a diagnostic, a notice nor a summary makes the
+# scan unusable.
+TY_NOTICE = re.compile(r"^WARN ")
+TY_SETTINGS = ("root", "python", "python_version", "exclude")
+
+
+def ty_settings(value):
+    """The per-project opt-in, validated: the Python project's root inside the repository, the Python
+    environment on the reviewer that ty resolves imports against, the Python version it targets, and
+    exclusions. The environment and the version are explicit so both revisions are checked alike."""
+    if not isinstance(value, dict) or value.keys() - set(TY_SETTINGS):
+        raise ValueError("ty must map ty settings (root, python, python_version, exclude)")
+    row = {"root": ".", "python_version": "3.12", "exclude": []}
+    row.update(value)
+    if not isinstance(row["root"], str) or (row["root"] != "." and not safe_path(row["root"])):
+        raise ValueError("ty root must be a repository-relative directory")
+    # One argument to ty, spaces and all; only an absolute path of printable characters.
+    python = row.get("python")
+    if not isinstance(python, str) or not python.startswith("/") or len(python) > 4096 or not python.isprintable():
+        raise ValueError("ty python must be an absolute path on the reviewer")
+    if not isinstance(row["python_version"], str) or not re.fullmatch(r"3\.(?:[7-9]|1[0-5])", row["python_version"]):
+        raise ValueError("ty python_version must be a supported Python version such as 3.12")
+    exclude = row["exclude"]
+    if (not isinstance(exclude, list) or len(exclude) > 50
+            or any(not isinstance(pattern, str) or not pattern or len(pattern) > 255 or not pattern.isprintable()
+                   or ".." in pattern.split("/") for pattern in exclude)):
+        raise ValueError("ty exclude must list short glob patterns without a .. path")
+    return row
+
+
+class _Refused(Exception):
+    """A scan that cannot run, carrying the reason the report shows: the reviewer's own words."""
+
+
+def _end_scan(proc):
+    """Kill the scanner's whole process group, started for it alone, and reap the scanner."""
+    with contextlib.suppress(OSError):
+        os.killpg(proc.pid, signal.SIGKILL)
+    with contextlib.suppress(OSError):
+        proc.kill()
+    proc.wait()
+
+
+class _Bytes:
+    """A process's stdout read in pieces under a deadline: each read waits no longer than the deadline,
+    what is read is counted against a limit, and a stream that ends early or a record too long to be one
+    is refused. Nothing it reads is held past the record being parsed."""
+
+    def __init__(self, proc, deadline, limit, overflow):
+        self.proc, self.deadline, self.limit, self.overflow = proc, deadline, limit, overflow
+        self.total, self.pending, self.eof = 0, b"", False
+        self.ready = selectors.DefaultSelector()
+        self.ready.register(proc.stdout, selectors.EVENT_READ)
+
+    def close(self):
+        self.ready.close()
+        with contextlib.suppress(OSError):
+            self.proc.stdout.close()
+
+    def more(self):
+        """Read one piece; False once the stream ended."""
+        if self.eof:
+            return False
+        remaining = self.deadline - time.monotonic()
+        if remaining <= 0 or not self.ready.select(remaining):
+            raise _Refused("timed out")
+        chunk = os.read(self.proc.stdout.fileno(), 65536)
+        if not chunk:
+            self.eof = True
+            return False
+        self.total += len(chunk)
+        if self.total > self.limit:
+            raise _Refused(self.overflow)
+        self.pending += chunk
+        return True
+
+    def until(self, separator, cap):
+        """The bytes up to the next `separator`, which is consumed; refused past `cap`, and None at the end
+        of the stream, which may only fall between records."""
+        while (found := self.pending.find(separator)) < 0:
+            if len(self.pending) > cap:
+                raise _Refused("unusable source tree")
+            if not self.more():
+                if self.pending:
+                    raise _Refused("source unavailable")
+                return None
+        if found > cap:
+            raise _Refused("unusable source tree")
+        record, self.pending = self.pending[:found], self.pending[found + len(separator):]
+        return record
+
+    def take(self, size, sink):
+        """Write the next `size` bytes to `sink` as they come."""
+        while size:
+            if not self.pending and not self.more():
+                raise _Refused("source unavailable")
+            chunk, self.pending = self.pending[:size], self.pending[min(size, len(self.pending)):]
+            sink.write(chunk)
+            size -= len(chunk)
+
+    def rest(self):
+        """Everything to the end of the stream, which must come before the deadline."""
+        parts = [self.pending]
+        self.pending = b""
+        while self.more():
+            parts.append(self.pending)
+            self.pending = b""
+        return b"".join(parts)
+
+
+def _feed(stdin, lines):
+    """Hand git the object IDs it is asked for, from a thread of its own: git's output is read meanwhile."""
+    try:
+        for line in lines:
+            stdin.write(line)
+        stdin.close()
+    except (OSError, ValueError):
+        pass  # The read ended the command: nothing more is asked of it.
+
+
+@contextlib.contextmanager
+def _git(root, arguments, deadline, feed=None):
+    """One Git command of a materialization, its stdout a _Bytes under the deadline. It runs in a process
+    group of its own, ended whichever way the step ends; it must have exited well by the deadline. A
+    partial clone's missing object is not fetched: where Git knows the variable, the command fails."""
+    deadline = min(deadline, time.monotonic() + TY_GIT_SECONDS)
+    if deadline <= time.monotonic():
+        raise _Refused("static check time budget exhausted")
+    try:
+        proc = subprocess.Popen([GIT_PROGRAM, "--literal-pathspecs", "--no-replace-objects", "-C", str(root), *arguments],
+                                env=dict(child_env(), GIT_NO_LAZY_FETCH="1"),
+                                stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
+                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        raise _Refused("source unavailable") from None
+    writer = None
+    try:
+        if feed:
+            writer = threading.Thread(target=_feed, args=(proc.stdin, feed), daemon=True)
+            writer.start()
+        out = _Bytes(proc, deadline, TY_TREE_LIMIT + 4 * 1024 * 1024, "source tree exceeds size limit")
+        try:
+            yield out
+        finally:
+            out.close()
+        try:
+            status = proc.wait(timeout=max(0, deadline - time.monotonic()))
+        except subprocess.TimeoutExpired:
+            raise _Refused("timed out") from None
+        if status:
+            raise _Refused("source unavailable")
+    finally:
+        if proc.poll() is None:
+            _end_scan(proc)
+        if writer is not None:
+            writer.join(timeout=5)
+            if proc.stdin is not None:
+                with contextlib.suppress(OSError):
+                    proc.stdin.close()
+                proc.stdin = None
+
+
+def _materialize(root, revision, tree, deadline):
+    """The exact tree of `revision` under `tree`, read-only and without links, from Git's object store
+    alone: `ls-tree -l` lists the commit's entries with their sizes and `cat-file --batch` streams each
+    blob, so no attribute of the repository (`export-ignore`, `export-subst`, filters), no working tree and
+    no link is consulted. Both are read in pieces under the deadline, and the entries, the bytes and the
+    paths, directories and bytes are bounded as they come: the size is known from the listing before a byte is written. Returns {path: blob id} of the files written. The read-only bits are undone by
+    the removal of the directory the tree is in (tempfile's own, from Python 3.12)."""
+    entries, files, directories, walked, counted, total, sizes, held = [], set(), {}, {}, 0, 0, {}, 0
+    with _git(root, ["ls-tree", "-z", "-r", "-l", "--full-tree", revision], deadline) as out:
+        while (record := out.until(b"\0", 4196)) is not None:
+            counted += 1
+            if counted > TY_ENTRIES_LIMIT:
+                raise _Refused("source tree has too many entries")
+            meta, _, path = record.partition(b"\t")
+            fields = meta.split()
+            if len(fields) != 4:
+                raise _Refused("source unavailable")
+            mode, kind, oid, size = fields
+            # A link is followed by nothing, out of the tree or in it; a submodule is not here. Neither is materialized.
+            if mode in (b"120000", b"160000"):
+                continue
+            # A regular file is 100644 or 100755, and ls-tree prints a file's mode in that form. Should any
+            # other mode come for a blob, the file is refused rather than left out of the check.
+            if kind != b"blob" or mode not in (b"100644", b"100755"):
+                raise _Refused("source tree has an unusable path")
+            # Known from the listing, the size is refused before a byte of the tree is written. An object a
+            # partial clone lacks has none (`-`): it is not fetched, so the tree cannot be read.
+            if not size.isdigit():
+                raise _Refused("source unavailable")
+            total += int(size)
+            if total > TY_TREE_LIMIT:
+                raise _Refused("source tree exceeds size limit")
+            sizes[oid] = int(size)
+            try:
+                name = path.decode("utf-8")
+            except UnicodeDecodeError:
+                raise _Refused("source tree has an unusable path") from None
+            parts = name.split("/")
+            if not safe_path(name) or len(parts) > TY_PATH_DEPTH or any(part.lower() == ".git" for part in parts):
+                raise _Refused("source tree has an unusable path")
+            # On a file system that ignores case or Unicode form, two names are one file and two spellings
+            # of a directory are one directory: refuse rather than let a later blob overwrite an earlier
+            # one, a directory be written where a file is, or two directories be checked as one. What is
+            # kept is each directory's folded name to its first spelling, bounded as it comes. A prefix
+            # compared since the last directory was added was compared with every directory there is and
+            # is not folded again; any other is, for a spelling of it may have arrived in between.
+            full = unicodedata.normalize("NFC", name).casefold()
+            if full in files or full in directories:
+                raise _Refused("source tree has an unusable path")
+            prefix = ""
+            for part in parts[:-1]:
+                prefix = f"{prefix}/{part}" if prefix else part
+                if walked.get(prefix) == len(directories):
+                    continue
+                folded = unicodedata.normalize("NFC", prefix).casefold()
+                if folded in directories:
+                    if directories[folded] != prefix:
+                        raise _Refused("source tree has an unusable path")
+                elif folded in files:
+                    raise _Refused("source tree has an unusable path")
+                else:
+                    directories[folded] = prefix
+                    if len(directories) > TY_DIRECTORIES:
+                        raise _Refused("source tree has too many directories")
+                    held += len(folded)
+                walked[prefix] = len(directories)
+            files.add(full)
+            held += len(full)
+            if held > TY_PATHS_LIMIT:
+                raise _Refused("source tree has too many directories")
+            entries.append((oid, mode == b"100755", name))
+    tree.mkdir()
+    if entries:
+        with _git(root, ["cat-file", "--batch"], deadline, feed=[oid + b"\n" for oid, _, _ in entries]) as out:
+            for oid, executable, name in entries:
+                header = out.until(b"\n", 4096)
+                if header is None:
+                    raise _Refused("source unavailable")
+                header = header.split()
+                if len(header) != 3 or header[0] != oid or header[1] != b"blob" or not header[2].isdigit():
+                    raise _Refused("source unavailable")
+                # The streamed blob is the listed one; so the bytes read stay within what was counted.
+                if int(header[2]) != sizes[oid]:
+                    raise _Refused("source unavailable")
+                target = tree.joinpath(*name.split("/"))
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with open(target, "wb") as sink:
+                    out.take(int(header[2]), sink)
+                if out.until(b"\n", 1) != b"":
+                    raise _Refused("source unavailable")
+                os.chmod(target, 0o555 if executable else 0o444)
+            out.rest()
+    for base, directories, names in os.walk(tree):
+        os.chmod(base, 0o555)
+    return {name: oid.decode("ascii") for oid, _, name in entries}
+
+
+def ty_scan(root, revision, settings, *, timeout):
+    """ty over the whole tree of `revision`, under `settings` (see ty_settings), within `timeout` seconds
+    of wall time, the materialization of the tree included.
+
+    The tree is materialized from Git into a private scratch directory (see _materialize), and ty runs
+    there with an environment of only `PATH`, `HOME` and `TMPDIR`, which point into that directory, and
+    `RAYON_NUM_THREADS`, which caps its threads: no forge or model credential, no other setting of the
+    reviewer. It resolves imports against the reviewer-side Python environment the project names, for the
+    Python version it names. Its configuration comes from outside the tree, the operator's REVIEW_TY_CONFIG
+    or the reviewer's own minimal file, and is always passed as --config-file, so no `[tool.ty]` table or
+    `ty.toml` that the change supplies is read; nor are its ignore files. The scan is bounded in time, in
+    memory (TY_MEMORY of address space, set by a wrapper that then becomes ty), in the size of its report
+    and in the diagnostics it may list.
+
+    Returns {"state": "complete", "findings": {path: [rows]}} keyed by repository-relative path, with
+    "blobs", {path: blob id} of the files ty saw, or {"state": "could-not-check", "reason": ...}.
+    """
+    settings = ty_settings(settings)
+    result = {"state": "could-not-check", "findings": {}}
+    try:
+        program = scan_cache.executable(TY_TOOL)
+        if not program:
+            raise _Refused("scanner unavailable")
+        if not os.path.exists(settings["python"]):
+            result["reason"] = "Python environment unavailable"
+            return result
+        try:
+            config = scan_cache.ty_config()
+        except OSError:
+            result["reason"] = "REVIEW_TY_CONFIG is unreadable or over 64 KiB"
+            return result
+        end = time.monotonic() + timeout
+        prefix = "" if settings["root"] == "." else settings["root"] + "/"
+        with tempfile.TemporaryDirectory(prefix="review-ty-") as tmp:
+            home = Path(tmp).resolve()
+            (home / "tmp").mkdir()
+            tree = home / "src"
+            blobs = _materialize(root, revision, tree, end)
+            if end <= time.monotonic():
+                raise _Refused("static check time budget exhausted")
+            if config is None:
+                config = f'[environment]\npython-version = "{settings["python_version"]}"\n'.encode()
+            (home / "ty.toml").write_bytes(config)
+            argv = [program, "check", "--project", str(tree / prefix), "--python", settings["python"],
+                    "--python-version", settings["python_version"], "--config-file", str(home / "ty.toml"),
+                    "--output-format", "concise", "--no-progress", "--color", "never", "--no-respect-ignore-files"]
+            for pattern in settings["exclude"]:
+                argv.extend(["--exclude", pattern])
+            env = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": str(home / "tmp"),
+                   "RAYON_NUM_THREADS": str(TY_THREADS)}
+            # ty's notices, such as that there is no Python file to check, are on stderr: both streams are
+            # read, as one, so a notice is seen; a line of either stream that is neither a diagnostic, a
+            # notice nor a summary makes the scan unusable.
+            argv = [sys.executable, "-I", "-c", TY_LIMIT, str(TY_MEMORY), str(TY_CPU_SECONDS), argv[0], *argv[1:]]
+            proc = subprocess.Popen(argv, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                out = _Bytes(proc, end, LIMIT, "report exceeds size limit")
+                try:
+                    report = out.rest().decode("utf-8", "replace")
+                    proc.wait(timeout=max(0, end - time.monotonic()))
+                except subprocess.TimeoutExpired:
+                    raise _Refused("timed out") from None
+                finally:
+                    out.close()
+                if proc.returncode == 125:
+                    raise _Refused("could not bound the scanner")
+                # The kernel's processor-time clock: SIGXCPU at the soft limit, which ends ty. A SIGKILL is
+                # something else, such as memory pressure in the reviewer's own cgroup, and is not blamed
+                # on the clock.
+                if proc.returncode == -signal.SIGXCPU:
+                    raise _Refused("scanner exceeded its processor time")
+                if proc.returncode == -signal.SIGKILL:
+                    raise _Refused("scanner was killed")
+                if proc.returncode not in (0, 1):
+                    raise _Refused(f"scanner exited with status {proc.returncode}")
+            finally:
+                if proc.poll() is None:
+                    _end_scan(proc)
+    except (*READ_ERRORS, _Refused, MemoryError) as error:
+        # A defect, an unreadable source or a failed Git command says no more than that it failed.
+        result["reason"] = str(error) if isinstance(error, _Refused) else "source unavailable or scanner failed"
+        return result
+    notices = []
+    findings, count, trailer = defaultdict(list), 0, None
+    try:
+        for line in report.splitlines():
+            if not line.strip():
+                continue
+            if TY_NOTICE.match(line):
+                notices.append(line)
+                continue
+            if line == TY_PASSED:
+                trailer = 0
+                continue
+            if (counted := TY_TRAILER.match(line)):
+                trailer = int(counted[1])
+                continue
+            match = TY_LINE.match(line)
+            # Paths are relative to the working directory, so to the repository: the root is kept.
+            if not match or not match["path"].startswith(prefix) or not safe_path(path := match["path"]):
+                raise ValueError("Unusable scanner output")
+            count += 1
+            if count > TY_FINDINGS_LIMIT:
+                raise ValueError("Too many diagnostics")
+            findings[path].append({"rule": match["rule"], "line": int(match["line"]),
+                                   "column": int(match["column"]),
+                                   "message": f'{match["severity"]}: {match["message"]}'})
+        # ty ends every report with its count, or with its word that it found nothing: without either, the
+        # report is not ty's, whatever exited in its place with status 0 or 1.
+        if trailer is None:
+            raise ValueError("Unusable scanner output")
+        if trailer != count:
+            raise ValueError("Diagnostic count disagrees with the report")
+    except (ValueError, TypeError, AttributeError, IndexError):
+        return {"state": "could-not-check", "reason": "unusable scan", "findings": {}}
+    # A notice is ty's word that it could not check what was asked, such as a root without a Python file.
+    if notices:
+        return {"state": "could-not-check", "reason": f"scanner notice: {notices[0][5:].strip()[:200]}", "findings": {}}
+    return {"state": "complete", "findings": dict(findings), "blobs": blobs}
+
+
+class _Unchanged:
+    """What label() needs of a file outside the change: no patch, so its rows are compared by count."""
+    patch = None
+    absent = False
+    previous = ""
+
+
+def _placed(check, baseline):
+    """Mark each head row of a file whose blob is the base's, so of the same lines on both revisions: a
+    diagnostic the base reports on its line and column is the base's, and any other is introduced. A count
+    cannot tell one diagnostic from another of the same rule and message, so one fixed here and another
+    added there would pass as the base's; here the position can."""
+    old = Counter((row["rule"], row["message"], row["line"], row["column"]) for row in baseline)
+    for row in check["findings"]:
+        key = row["rule"], row["message"], row["line"], row["column"]
+        if old[key]:
+            old[key] -= 1
+            row["change"] = "also reported on base"
+        else:
+            row["change"] = "introduced"
+    check["comparison"] = "complete"
+
+
+def ty_unrun(settings):
+    """The row of an opt-in that was asked for by name and has nothing to check: the change has no Python
+    file. Not a pass, and named, where a project's own opt-in on such a change adds no row at all."""
+    return {"tool": TY_TOOL, "path": settings["root"], "source": "local", "state": "could-not-check", "findings": [],
+            "reason": "the change has no Python file"}
+
+
+def ty_checks(root, head, base_root, base, settings, files, deadline):
+    """The ty checks of one review: the head's tree, and the patch base's under the same settings.
+
+    Each file with a diagnostic the base does not explain is one check, labelled against the base as
+    the other scanners' are: a diagnostic in an unchanged caller of a changed signature is introduced,
+    and one on both revisions is the base's, left out as a whole project has many of them. A file the
+    change leaves as the base has it is compared line by line. A scan that cannot run is one
+    could-not-check check for the project root. A base that cannot be scanned keeps only the diagnostics
+    in the files the change touches, each with its baseline unavailable, and adds a could-not-check row
+    for itself, so the review is reported incomplete while the rest of it goes on. A head without a
+    diagnostic needs no base scan, and its one check says so.
+    """
+    settings = ty_settings(settings)
+    where = settings["root"]
+
+    def failed(path, reason):
+        return {"tool": TY_TOOL, "path": path, "source": "local", "state": "could-not-check", "findings": [],
+                "reason": reason}
+
+    def scan(root, revision):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return {"state": "could-not-check", "reason": "static check time budget exhausted"}
+        return ty_scan(root, revision, settings, timeout=min(TY_SECONDS, remaining))
+
+    head_scan = scan(root, head)
+    if head_scan["state"] != "complete":
+        return {(TY_TOOL, where): failed(where, head_scan["reason"])}
+    if not head_scan["findings"]:
+        return {(TY_TOOL, where): {"tool": TY_TOOL, "path": where, "source": "local", "state": "complete",
+                                   "findings": [], "comparison": "complete",
+                                   "note": "The head reports no diagnostic, so the base was not scanned."}}
+    base_scan = scan(base_root, base) if base else None
+    compared = base_scan is not None and base_scan["state"] == "complete"
+    files = {file.path: file for file in files}
+    # What the change leaves as the base has it, whatever file list the review scans.
+    same = ({path for path, oid in head_scan.get("blobs", {}).items()
+             if oid == base_scan.get("blobs", {}).get(path)} if compared else set())
+    checks = {}
+    for path, rows in sorted(head_scan["findings"].items()):
+        file = files.get(path, _Unchanged)
+        if compared:
+            check = completed(TY_TOOL, path, "local", rows)
+            # A renamed file keeps its diagnostics: they are compared with its former path.
+            baseline = base_scan["findings"].get(path) or base_scan["findings"].get(file.previous or "")
+            if path in same:
+                _placed(check, base_scan["findings"].get(path, []))
+            else:
+                label(TY_TOOL, file, check, baseline or [])
+            # What the base explains is not news; were it kept, a project's old diagnostics would fill
+            # the summary, the SARIF log and the review ledger.
+            check["findings"] = [row for row in check["findings"] if row.get("change") != "also reported on base"]
+            if check["findings"]:
+                checks[TY_TOOL, path] = check
+        elif file is not _Unchanged:
+            checks[TY_TOOL, path] = dict(completed(TY_TOOL, path, "local", rows), comparison="unavailable")
+    if not checks:
+        checks[TY_TOOL, where] = dict(completed(TY_TOOL, where, "local", []), comparison="complete" if compared else "unavailable")
+    if not compared:
+        why = "base unavailable" if base_scan is None else f"base revision: {base_scan['reason']}"
+        checks[TY_TOOL, f"base of {where}"] = failed(f"base of {where}", why)
+    return checks
+
+
 def summary(checks):
     lines = ["Static checks"]
     introduced, introduced_advisories, unavailable, advisories, findings = [], [], [], [], []
@@ -1135,7 +1674,7 @@ def summary(checks):
                 introduced.append(finding)
             else:
                 findings.append(finding)
-    for tool in TOOLS:
+    for tool in (*TOOLS, TY_TOOL):
         group = [c for c in checks if c["tool"] == tool]
         if group:
             ci = sum(c["source"] == "ci" for c in group)

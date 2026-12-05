@@ -786,6 +786,8 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--scanner-ci", json.dumps(project.scanner_ci)])
     if project.go_analysis:
         argv.extend(["--go-analysis-producer", project.go_analysis])
+    if project.ty:
+        argv.extend(["--ty", json.dumps(project.ty)])
     # A visual or security review has a budget of its own and no findings setting to cap. The child
     # resolves a saved value when the environment is silent.
     visual, secure = tier == "visual", tier == "security"

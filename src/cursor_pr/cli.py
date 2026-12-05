@@ -1939,6 +1939,21 @@ def more_row(issue, withheld):
     return row.removesuffix("\n")
 
 
+def ty_asked_by_name(args):
+    """Whether --ty was given for this command alone. The project's own opt-in is not, whether main applied
+    it or the poller handed it to its child on the command line (the poller's command line is not a
+    person's): it is the project's on every change, and a change without a Python file gets no row for it.
+    main() records whether the option was on the command line before it applies the project's."""
+    if os.getenv("CURSOR_REVIEW_POLLER_CHILD") == "1":
+        return False
+    return getattr(args, "ty_asked", getattr(args, "ty", None) is not None)
+
+
+def ty_option(value):
+    """The --ty opt-in as JSON, checked as a project entry's ty field is."""
+    return scanners.ty_settings(json.loads(value))
+
+
 def findings_option(value):
     """A findings cap as the environment accepts it: int() syntax within the bound."""
     number = int(value)
@@ -2287,6 +2302,7 @@ def parser():
     evidence.add_argument("--go-analysis-producer", help="Trusted CI producer for --expected-change-url")
     evidence.add_argument("--go-report", type=Path, help="Assay go-analysis/v1 JSON for this head")
     p.add_argument("--scanner-ci", type=json.loads, help="Per-tool trusted CI report settings for a forge change")
+    p.add_argument("--ty", type=ty_option, help="ty type-check settings for a forge change (the project's own by default)")
     p.add_argument("--qualgen-store", type=Path, help="Read the poller’s mined Qualgen history for this project")
     p.add_argument("--history-signals", action="store_true",
                    help="Add churn, revert and broke-before advisories read from bounded local Git history up to the base commit "
@@ -2585,6 +2601,9 @@ def execute_review(args, verification_resources):
     scanned = files + [f for f in all_files if f.path in carried]
     native_evidence = (args.tier == "regular" and not args.visual and not args.security
                        and os.getenv("REVIEW_NATIVE_SCAN_EVIDENCE") == "1")
+    if getattr(args, "ty", None) and not (args.change or native_evidence):
+        # Otherwise the opt-in would be accepted and nothing would run, silently.
+        raise ReviewError("--ty needs --change, or a local regular review with REVIEW_NATIVE_SCAN_EVIDENCE=1")
     wanted = scanners.inputs(scanned) if args.change or native_evidence else set()
     static = scanners.ci_results(args.expected_change_url, change.head, root, wanted, args.scanner_ci or {})
     missing = sorted(wanted - static.keys())
@@ -2626,6 +2645,14 @@ def execute_review(args, verification_resources):
                                       "findings": [], "reason": "static check time budget exhausted"}
         scanners.compare_base(static, scanned, checkout, base_checkout, patch_base, state_dir() / "osv-db", deadline,
                               head=change.head)
+        # The opt-in type check covers a change to a Python file, whole project: an unchanged caller of a
+        # changed signature is new evidence, which a scan of the changed files alone could not report.
+        if getattr(args, "ty", None) and (args.change or native_evidence):
+            if any(f.path.endswith((".py", ".pyi")) for f in scanned):
+                static.update(scanners.ty_checks(checkout, change.head, base_checkout, patch_base, args.ty, scanned, deadline))
+            elif ty_asked_by_name(args):
+                # Asked for by name, with nothing to check: said, where a project's opt-in adds no row.
+                static[scanners.TY_TOOL, args.ty["root"]] = scanners.ty_unrun(args.ty)
         if automatic_checkout is not None:
             drifted = drift.check(base_checkout, change.head, change.base, files,
                                   head_repo=None if checkout == base_checkout else checkout)
@@ -3641,6 +3668,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
 def main():
     options = parser()
     args = options.parse_args()
+    args.ty_asked = getattr(args, "ty", None) is not None  # Before the project's opt-in is applied.
     # Refused here, before this process may settle a row: a mistaken call must not end a request
     # that another review is running.
     if bool(args.queue) != bool(args.request) or (args.request and not args.change):
@@ -3702,6 +3730,8 @@ def main():
                 args.expected_change_url = project.change_url(number)
                 if args.scanner_ci is None and not args.f1:
                     args.scanner_ci = project.scanner_ci
+                if getattr(args, "ty", None) is None and not args.f1:
+                    args.ty = project.ty
                 if args.request:
                     # The row is this review's own only if it is for this change. Until that is
                     # known, nothing here settles it: it may be the row of another, running review.

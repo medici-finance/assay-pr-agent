@@ -86,7 +86,7 @@ FIELDS = (
 VISIBILITIES = (("private", "Private"), ("internal", "Internal"), ("public", "Public"))
 GITLAB_CREDENTIALS = (TOKEN, *gitlab_tls.NAMES)
 PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci", "requester_policy", "default_tier",
-                  "walkthrough", "security_review")
+                  "walkthrough", "security_review", "ty")
 WALKTHROUGHS = (("off", "Off"), ("auto", "When the change has a cross-file sequence"), ("always", "Always"))
 SECURITY_REVIEWS = (("0", "Off"), ("1", "On"))
 PROJECT_ROW_FIELDS = (
@@ -99,7 +99,8 @@ PROJECT_ROW_FIELDS = (
     ("security_review", "Security reviews", "choice",
      "Lets the accounts allowed to request reviews ask for an advisory /security-review of a change. It is off by default."),
     ("go_analysis", "Trusted Go analysis producer", "text", "A GitHub Actions workflow filename or ID, or a GitLab CI job name. Leave blank to skip."),
-    ("scanner_ci", "Scanner CI reports", "json", "JSON overrides per scanner (hadolint, zizmor, osv-scanner) that reuse your CI reports. Leave blank for defaults."))
+    ("scanner_ci", "Scanner CI reports", "json", "JSON overrides per scanner (hadolint, zizmor, osv-scanner) that reuse your CI reports. Leave blank for defaults."),
+    ("ty", "Python type check (ty)", "json", "JSON with python (an absolute path on the reviewer to a Python environment), and optional root, python_version and exclude. Leave blank to skip."))
 LOCATION_HELP = {
     "stored": "Stored on the state volume. Replace it by pasting a new value; it is never shown.",
     "mounted": "Read from the mounted file shown here. Replace it to keep a copy on the state volume instead.",
@@ -411,7 +412,7 @@ def project_rows(config):
     projects = []
     for row in setup.effective_projects(config):
         values = {"requester_ids": ", ".join(map(str, row["requester_ids"])), "visibility": row.get("visibility", "private"),
-                  "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2),
+                  "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2), "ty": json.dumps(row.get("ty", {}), indent=2),
                   "requester_policy": row.get("requester_policy", "allowlist"),
                   "default_tier": row.get("default_tier", "regular"), "walkthrough": row.get("walkthrough", "off"),
                   "security_review": "1" if row.get("security_review", False) else "0"}
@@ -480,6 +481,15 @@ def edit_project(config, state, old, url, name, value):
             raise ValueError("Scanner CI settings must be a JSON object")
         if not row["scanner_ci"]:
             row.pop("scanner_ci")
+    elif name == "ty":
+        try:
+            row["ty"] = json.loads(value or "{}")
+        except ValueError:
+            raise ValueError("ty settings must be a JSON object") from None
+        if not isinstance(row["ty"], dict):
+            raise ValueError("ty settings must be a JSON object")
+        if not row["ty"]:
+            row.pop("ty")
     elif name == "security_review":
         if value not in ("0", "1"):
             raise ValueError("Select one of the displayed options")

@@ -83,7 +83,7 @@ def check_options(args):
     if (args.tier or args.max_input_tokens is not None or args.max_findings is not None or args.path or
             args.proposed_guidance_pass or args.pre_existing_advisories or args.history_signals or
             args.help_comment or args.sarif or args.shepherd_evidence or args.go_report or args.go_analysis_producer
-            or args.scanner_ci is not None):
+            or args.scanner_ci is not None or args.ty is not None):
         # F1 is model-only over frozen Git objects: it runs no scanners and reads no CI reports.
         raise ReviewError("--f1 reviews the full change and cannot be combined with tier, budget, path, SARIF, "
                           "scanner or advisory options.")
