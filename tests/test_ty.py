@@ -401,8 +401,8 @@ class TyScanTests(TyFixture, unittest.TestCase):
 
     def test_the_wrapper_bounds_the_scanners_processor_time_and_memory(self):
         # The kernel's own clocks behind the reviewer's: a scanner that spins is ended by its processor-time
-        # limit, and the scan is launched through the wrapper with both limits. The soft and hard limits are
-        # one, so Linux ends it by SIGKILL; a kernel that sends SIGXCPU first ends it by that.
+        # limit, and the scan is launched through the wrapper with both limits. The soft limit sends SIGXCPU
+        # a second before the hard one sends SIGKILL; a scanner that ends on the first is the usual case.
         started = time.monotonic()
         proc = subprocess.Popen([sys.executable, "-I", "-c", scanners.TY_LIMIT, str(scanners.TY_MEMORY), "1", sys.executable,
                                  "-c", "while True: pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
@@ -437,10 +437,14 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.status = 125
         self.write_stub()
         self.assertEqual(self.scan()["reason"], "could not bound the scanner")
-        # A scanner the kernel ended for its processor time is named, not "status -9".
-        self.status, self.signal = 0, signal.SIGKILL
+        # The kernel's processor-time clock is named, not "status -24"; a kill from elsewhere is not
+        # blamed on the clock.
+        self.status, self.signal = 0, signal.SIGXCPU
         self.write_stub()
         self.assertEqual(self.scan()["reason"], "scanner exceeded its processor time")
+        self.signal = signal.SIGKILL
+        self.write_stub()
+        self.assertEqual(self.scan()["reason"], "scanner was killed")
         self.signal = 0
         self.write_stub()
 
@@ -474,7 +478,9 @@ class TyScanTests(TyFixture, unittest.TestCase):
         # Two spellings of one directory, by case or Unicode form, are one directory on such a file system
         # and two on the reviewer's: refused, whatever the files in them are named. Each pair alone, on the
         # fixture's tree; one spelling of each is a tree.
-        for paths in (("Lib/one.py", "lib/two.py"), ("caf\u00e9/one.py", "cafe\u0301/two.py")):
+        for paths in (("Lib/one.py", "lib/two.py"), ("caf\u00e9/one.py", "cafe\u0301/two.py"),
+                     # Nested under a parent both spellings share, with a file between them in the listing.
+                     ("Lib/Sub/one.py", "Lib/api.py", "Lib/sub/two.py")):
             with self.subTest(paths=paths):
                 commit_paths(paths)
                 self.assertEqual(self.scan()["reason"], "source tree has an unusable path")

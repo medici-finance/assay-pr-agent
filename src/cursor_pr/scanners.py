@@ -1141,7 +1141,9 @@ GIT_PROGRAM = "git"
 # macOS does not accept the limit, where the wall time is the only bound.
 TY_MEMORY = 4 * 1024 * 1024 * 1024
 # Processor time, all threads together, ty may use: a second clock behind the wall time, for a reviewer
-# that cannot watch. The soft and hard limits are one, so the kernel ends ty outright when it is reached.
+# that cannot watch. The kernel sends SIGXCPU at the soft limit and ends ty by SIGKILL at the hard one a
+# second later; so a kill from elsewhere, such as the memory pressure of the reviewer's own cgroup, is
+# not mistaken for the clock.
 TY_CPU_SECONDS = TY_THREADS * TY_SECONDS
 # A reviewer started with a hard CPU limit below the bound keeps its own, stricter one: the bound is
 # clamped to it rather than refused, as raising a hard limit is what a process may not do.
@@ -1149,7 +1151,8 @@ TY_LIMIT = ("import os, resource, sys\n"
             "try:\n"
             "    cpu = int(sys.argv[2])\n"
             "    hard = resource.getrlimit(resource.RLIMIT_CPU)[1]\n"
-            "    resource.setrlimit(resource.RLIMIT_CPU, (min(cpu, hard) if hard != resource.RLIM_INFINITY else cpu,) * 2)\n"
+            "    cpu = min(cpu, hard) if hard != resource.RLIM_INFINITY else cpu\n"
+            "    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1 if hard == resource.RLIM_INFINITY else hard))\n"
             "except (ValueError, OSError):\n"
             "    # Without the bound the scanner would run on the kernel's clocks alone: refused, and named.\n"
             "    os.write(2, b\"ty: could not bound its processor time\\n\")\n"
@@ -1336,7 +1339,7 @@ def _materialize(root, revision, tree, deadline):
     no link is consulted. Both are read in pieces under the deadline, and the entries, the bytes and the
     paths are bounded as they come: the size is known from the listing before a byte is written. Returns {path: blob id} of the files written. The read-only bits are undone by
     the removal of the directory the tree is in (tempfile's own, from Python 3.12)."""
-    entries, files, directories, counted, total, sizes, held = [], set(), {}, 0, 0, {}, 0
+    entries, files, directories, walked, counted, total, sizes, held = [], set(), {}, {}, 0, 0, {}, 0
     with _git(root, ["ls-tree", "-z", "-r", "-l", "--full-tree", revision], deadline) as out:
         while (record := out.until(b"\0", 4196)) is not None:
             counted += 1
@@ -1372,19 +1375,24 @@ def _materialize(root, revision, tree, deadline):
             # On a file system that ignores case or Unicode form, two names are one file and two spellings
             # of a directory are one directory: refuse rather than let a later blob overwrite an earlier
             # one, a directory be written where a file is, or two directories be checked as one. What is
-            # kept is each directory's folded name to its first spelling; a directory seen before had every
-            # directory above it seen before, so the walk stops there; and it is bounded as it comes.
+            # kept is each directory's folded name to its first spelling, bounded as it comes. A prefix
+            # walked since the last directory was added was compared with every directory there is, so
+            # the walk stops there; otherwise every component is compared again, for a spelling of one of
+            # them may have arrived in between.
             full = unicodedata.normalize("NFC", name).casefold()
             if full in files or full in directories:
                 raise _Refused("source tree has an unusable path")
             prefix = ""
             for part in parts[:-1]:
                 prefix = f"{prefix}/{part}" if prefix else part
+                if walked.get(prefix) == len(directories):
+                    break
+                walked[prefix] = len(directories)
                 folded = unicodedata.normalize("NFC", prefix).casefold()
                 if folded in directories:
                     if directories[folded] != prefix:
                         raise _Refused("source tree has an unusable path")
-                    break
+                    continue
                 if folded in files:
                     raise _Refused("source tree has an unusable path")
                 directories[folded] = prefix
@@ -1487,10 +1495,13 @@ def ty_scan(root, revision, settings, *, timeout):
                     out.close()
                 if proc.returncode == 125:
                     raise _Refused("could not bound the scanner")
-                # The kernel ends a scanner past its processor time: by SIGKILL, as the soft and hard limits
-                # are one, or by SIGXCPU first where a kernel sends it.
-                if proc.returncode in (-signal.SIGKILL, -signal.SIGXCPU):
+                # The kernel's processor-time clock: SIGXCPU at the soft limit, which ends ty. A SIGKILL is
+                # something else, such as memory pressure in the reviewer's own cgroup, and is not blamed
+                # on the clock.
+                if proc.returncode == -signal.SIGXCPU:
                     raise _Refused("scanner exceeded its processor time")
+                if proc.returncode == -signal.SIGKILL:
+                    raise _Refused("scanner was killed")
                 if proc.returncode not in (0, 1):
                     raise _Refused(f"scanner exited with status {proc.returncode}")
             finally:
