@@ -3,6 +3,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -55,6 +56,7 @@ class TyFixture:
         self.logs.mkdir()
         self.program = self.home / "ty"
         self.base_out, self.head_out, self.sleep, self.sleep_base, self.status = BASE_OUT, HEAD_OUT, 0, 0, 1
+        self.allocate = 0
         self.write_stub()
         self.environment = self.home / "env"
         self.environment.mkdir()
@@ -97,6 +99,8 @@ echo $$ > {self.logs}/pid
 set -- $(cat {self.logs}/argv)
 while [ "$1" != --config-file ]; do shift; done
 cp "$2" {self.logs}/config.toml
+[ -f {self.home}/stderr.out ] && cat {self.home}/stderr.out >&2
+[ "{self.allocate}" -gt 0 ] && {sys.executable} -c "bytearray({self.allocate} * 1024 * 1024)"
 sleep {self.sleep}
 if grep -q -- '-> int' pkg/api.py; then cat {self.logs}/../head.out; else sleep {self.sleep_base}; cat {self.logs}/../base.out; fi
 exit {self.status}
@@ -158,8 +162,10 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.assertFalse((self.logs / "link").exists(), "links are removed from the materialized tree")
         self.assertFalse((cwd / ".git").exists())
         names = (self.logs / "env").read_text().split()
-        # What sh adds for itself aside (PWD, SHLVL, _), only what the tool needs: no credential or setting.
-        self.assertEqual(set(names) - {"PWD", "SHLVL", "_"}, {"PATH", "HOME", "TMPDIR", "RAYON_NUM_THREADS"})
+        # What sh adds for itself aside (PWD, SHLVL, _), and what macOS adds to anything a Python process
+        # execs, only what the tool needs: no credential or setting.
+        added = {"PWD", "SHLVL", "_"} | ({"__CF_USER_TEXT_ENCODING"} if sys.platform == "darwin" else set())
+        self.assertEqual(set(names) - added, {"PATH", "HOME", "TMPDIR", "RAYON_NUM_THREADS"})
         # A fixed share of the reviewer's cores, whatever the machine has.
         self.assertEqual((self.logs / "threads").read_text(), str(scanners.TY_THREADS))
         argv = self.argv()
@@ -192,6 +198,11 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.assertFalse((self.logs / "argv").exists(), "nothing ran")
         with patch.object(scanners, "TY_ENTRIES_LIMIT", 500):
             self.assertEqual(self.scan()["state"], "complete")
+        # A tree cut off half-way, read-only files and all, leaves no scratch directory behind.
+        before = set(Path(tempfile.gettempdir()).glob("review-ty-*"))
+        with patch.object(scanners, "TY_TREE_LIMIT", 200):
+            self.assertEqual(self.scan()["reason"], "source tree exceeds size limit")
+        self.assertEqual(set(Path(tempfile.gettempdir()).glob("review-ty-*")), before)
 
     def test_a_git_command_that_does_not_finish_is_timed_out_within_the_budget(self):
         hanging = self.home / "git"
@@ -271,10 +282,17 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.write_stub()
         self.outputs(head="pkg/caller.py:4:18: error[invalid-argument-type] Argument is incorrect\nFound 2 diagnostics\n")
         self.assertEqual(self.scan()["reason"], "unusable scan")
-        # ty's own word that it found nothing to check is not a pass.
+        # ty's own word that it found nothing to check is not a pass, on either stream: the real ty prints
+        # its notices on stderr.
         self.outputs(head="WARN No python files found under the given path(s)\nAll checks passed!\n")
         self.assertEqual(self.scan(), {"state": "could-not-check", "findings": {},
                                        "reason": "scanner notice: No python files found under the given path(s)"})
+        self.outputs(head="All checks passed!\n")
+        (self.home / "stderr.out").write_text("WARN No python files found under the given path(s)\n")
+        self.assertEqual(self.scan()["reason"], "scanner notice: No python files found under the given path(s)")
+        (self.home / "stderr.out").write_text("panicked at src/main.rs\n")
+        self.assertEqual(self.scan()["reason"], "unusable scan")
+        (self.home / "stderr.out").unlink()
         self.outputs(head="WARN Something else\nWARN Another notice\nFound 0 diagnostics\n")
         self.assertEqual(self.scan()["reason"], "scanner notice: Something else")
         self.outputs(head="/etc/passwd:1:1: error[invalid-argument-type] Argument is incorrect\nFound 1 diagnostic\n")
@@ -284,6 +302,51 @@ class TyScanTests(TyFixture, unittest.TestCase):
         # The report is read through a pipe and cut off at its bound, never spooled without end.
         self.outputs(head="x" * (scanners.LIMIT + 1) + "\n")
         self.assertEqual(self.scan()["reason"], "report exceeds size limit")
+
+    def test_the_scanner_memory_is_bounded(self):
+        if sys.platform != "linux":
+            self.skipTest("only Linux enforces an address-space limit")
+        self.outputs()
+        self.allocate = 200
+        self.assertEqual(self.scan()["state"], "complete", "unbounded, the allocation succeeds")
+        with patch.object(scanners, "TY_MEMORY", 64 * 1024 * 1024):
+            result = self.scan()
+        self.assertEqual(result["state"], "could-not-check")
+        self.assertRegex(result["reason"], r"^scanner exited with status (-9|-6|1|134)$")
+
+    def test_the_wrapper_bounds_the_scanners_processor_time_and_memory(self):
+        # The kernel's own clocks behind the reviewer's: a scanner that spins is ended by its processor-time
+        # limit, and the scan is launched through the wrapper with both limits.
+        started = time.monotonic()
+        proc = subprocess.Popen([sys.executable, "-I", "-c", scanners.TY_LIMIT, str(scanners.TY_MEMORY), "1", sys.executable,
+                                 "-c", "while True: pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                stderr=subprocess.DEVNULL, start_new_session=True)
+        try:
+            self.assertEqual(proc.wait(timeout=30), -signal.SIGXCPU)
+        finally:
+            proc.kill()
+        self.assertLess(time.monotonic() - started, 30)
+        marker = self.home / "limits"
+        wrapper = ("import os, sys; open(sys.argv[1], 'w').write(sys.argv[2]); "
+                   "os.execvp(sys.argv[3], sys.argv[3:])")
+        self.outputs()
+        with patch.object(scanners, "TY_LIMIT", wrapper), patch.object(scanners, "TY_MEMORY", str(marker)), \
+                patch.object(scanners, "TY_CPU_SECONDS", 7):
+            self.assertEqual(self.scan()["state"], "complete")
+        self.assertEqual(marker.read_text(), "7")
+        self.assertEqual(scanners.TY_CPU_SECONDS, scanners.TY_THREADS * scanners.TY_SECONDS)
+
+    def test_names_one_file_system_would_write_as_one_file_are_refused(self):
+        # Two paths of the commit that differ only by case or Unicode form: one file on such a file system.
+        def stage(path):
+            blob = subprocess.check_output(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"], input=b"x = 1\n").decode().strip()
+            subprocess.run(["git", "-C", str(self.root), "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}"], check=True)
+        for path in ("tools", "Tools/run.py", "caf\u00e9.py", "cafe\u0301.py"):
+            stage(path)
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                        "commit", "-qm", "colliding names"], check=True)
+        self.head = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
+        self.assertEqual(self.scan()["reason"], "source tree has an unusable path")
 
     def test_a_missing_scanner_is_incomplete(self):
         with patch.object(scan_cache, "executable", return_value=None):
@@ -399,6 +462,12 @@ class RealTyTests(TyFixture, unittest.TestCase):
         self.assertEqual(sorted(self.scan()["findings"]), ["lib/caller.py"])
         self.assertEqual(sorted(self.scan("base")["findings"]), ["lib/api.py"])
 
+    def test_a_root_without_a_python_file_is_not_a_pass(self):
+        write(self.root, "docs/readme.md", "text\n")
+        self.head = commit(self.root, "docs")
+        self.settings["root"] = "docs"
+        self.assertEqual(self.scan()["reason"], "scanner notice: No python files found under the given path(s)")
+
     def test_a_missing_environment_is_incomplete(self):
         self.settings["python"] = str(self.home / "absent")
         self.assertEqual(self.scan(), {"state": "could-not-check", "findings": {}, "reason": "Python environment unavailable"})
@@ -409,6 +478,19 @@ class RealTyTests(TyFixture, unittest.TestCase):
 
 
 class TyProjectTests(unittest.TestCase):
+    def test_the_settings_page_refuses_ty_settings_that_would_not_load(self):
+        # Saved as typed, they would fail every later load of the project list, so every project.
+        checkout = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, checkout)
+        url = "https://github.com/org/repo"
+        config = {"projects": [{"provider": "github", "url": url, "requester_ids": [1], "checkout": str(checkout)}]}
+        with patch.dict(os.environ):
+            os.environ.pop("REVIEW_PROJECTS", None)
+            # Nothing is written: the error ends the save before a bundle is made.
+            with self.assertRaisesRegex(ValueError, "ty python must be"):
+                settings.edit_project(config, Path("/state"), Path("/old"), url, "ty", '{"python": "env"}')
+            settings.edit_project(config, Path("/state"), Path("/old"), url, "ty", '{"python": "/opt/env"}')
+            self.assertEqual(config["projects"][0]["ty"], {"python": "/opt/env"})
     def test_the_image_ships_the_pinned_ty_and_its_version_is_checked_by_its_first_two_words(self):
         dockerfile = (Path(__file__).resolve().parent.parent / "Dockerfile").read_text()
         self.assertIn("/ty/releases/download/1.2.0/", dockerfile)

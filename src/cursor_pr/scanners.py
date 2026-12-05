@@ -21,6 +21,7 @@ import tempfile
 import threading
 import time
 import traceback
+import unicodedata
 from urllib.parse import unquote, urlsplit
 import zipfile
 import zlib
@@ -1131,6 +1132,23 @@ TY_GIT_SECONDS = 30
 TY_THREADS = 2
 # The Git the tree is read with.
 GIT_PROGRAM = "git"
+# Address space ty may have, so a tree of generated code cannot take the reviewer's memory with it: past it
+# ty fails to allocate and exits, which is a scan that could not check. Linux enforces it (the image);
+# macOS does not accept the limit, where the wall time is the only bound.
+TY_MEMORY = 4 * 1024 * 1024 * 1024
+# Processor time, all threads together, ty may use: a second clock behind the wall time, for a reviewer
+# that cannot watch.
+TY_CPU_SECONDS = TY_THREADS * TY_SECONDS
+# The wrapper that applies the bounds to ty alone, then becomes ty: preexec_fn would run in a process that
+# has threads; this one is a process of its own.
+TY_LIMIT = ("import os, resource, sys\n"
+            "resource.setrlimit(resource.RLIMIT_CPU, (int(sys.argv[2]),) * 2)\n"
+            "try:\n"
+            "    resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[1]),) * 2)\n"
+            "except (ValueError, OSError):\n"
+            "    pass  # A kernel without the limit, such as macOS: the clocks are the only bounds there.\n"
+            "os.environ.pop(\"LC_CTYPE\", None)  # Python's own locale coercion, not the reviewer's setting.\n"
+            "os.execvp(sys.argv[3], sys.argv[3:])")
 # Most diagnostics one scan may report; past it the scan is unusable, not a report without end.
 TY_FINDINGS_LIMIT = 5000
 # A row of ty's concise output, whose path is relative to the working directory the reviewer chose.
@@ -1262,13 +1280,15 @@ def _feed(stdin, lines):
 @contextlib.contextmanager
 def _git(root, arguments, deadline, feed=None):
     """One Git command of a materialization, its stdout a _Bytes under the deadline. It runs in a process
-    group of its own, ended whichever way the step ends; it must have exited well by the deadline."""
+    group of its own, ended whichever way the step ends; it must have exited well by the deadline. A
+    partial clone's missing object is not fetched: where Git knows the variable, the command fails."""
     deadline = min(deadline, time.monotonic() + TY_GIT_SECONDS)
     if deadline <= time.monotonic():
         raise _Refused("static check time budget exhausted")
     try:
         proc = subprocess.Popen([GIT_PROGRAM, "--literal-pathspecs", "--no-replace-objects", "-C", str(root), *arguments],
-                                env=child_env(), stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
+                                env=dict(child_env(), GIT_NO_LAZY_FETCH="1"),
+                                stdin=subprocess.PIPE if feed else subprocess.DEVNULL,
                                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, start_new_session=True)
     except OSError:
         raise _Refused("source unavailable") from None
@@ -1300,36 +1320,45 @@ def _git(root, arguments, deadline, feed=None):
 
 def _materialize(root, revision, tree, deadline):
     """The exact tree of `revision` under `tree`, read-only and without links, from Git's object store
-    alone: `ls-tree` lists the commit's entries and `cat-file --batch` streams each blob, so no attribute
-    of the repository (`export-ignore`, `export-subst`, filters), no working tree and no link is consulted.
-    Both listings are read in pieces under the deadline, and the entries, the bytes and the paths are
-    bounded as they come. Returns {path: blob id} of the files written. The read-only bits are undone by
+    alone: `ls-tree -l` lists the commit's entries with their sizes and `cat-file --batch` streams each
+    blob, so no attribute of the repository (`export-ignore`, `export-subst`, filters), no working tree and
+    no link is consulted. Both are read in pieces under the deadline, and the entries, the bytes and the
+    paths are bounded as they come: the size is known from the listing before a byte is written. Returns {path: blob id} of the files written. The read-only bits are undone by
     the removal of the directory the tree is in (tempfile's own, from Python 3.12)."""
-    entries, folded, counted = [], set(), 0
-    with _git(root, ["ls-tree", "-z", "-r", "--full-tree", revision], deadline) as out:
+    entries, files, directories, counted, total, sizes = [], set(), set(), 0, 0, {}
+    with _git(root, ["ls-tree", "-z", "-r", "-l", "--full-tree", revision], deadline) as out:
         while (record := out.until(b"\0", 4196)) is not None:
             counted += 1
             if counted > TY_ENTRIES_LIMIT:
                 raise _Refused("source tree has too many entries")
             meta, _, path = record.partition(b"\t")
             fields = meta.split()
-            if len(fields) != 3:
+            if len(fields) != 4:
                 raise _Refused("source unavailable")
-            mode, kind, oid = fields
+            mode, kind, oid, size = fields
             # A link is followed by nothing, out of the tree or in it; a submodule is not here. Neither is materialized.
             if kind != b"blob" or mode not in (b"100644", b"100755"):
                 continue
+            # Known from the listing, the size is refused before a byte of the tree is written.
+            total += int(size) if size.isdigit() else 0
+            if total > TY_TREE_LIMIT:
+                raise _Refused("source tree exceeds size limit")
+            sizes[oid] = int(size)
             try:
                 name = path.decode("utf-8")
             except UnicodeDecodeError:
                 raise _Refused("source tree has an unusable path") from None
+            # On a file system that ignores case or Unicode form, two names are one file: refuse rather than
+            # let a later blob overwrite an earlier one, or a directory be written where a file is.
+            full = unicodedata.normalize("NFC", name).casefold()
+            under = {unicodedata.normalize("NFC", name.rsplit("/", i)[0]).casefold() for i in range(1, name.count("/") + 1)}
             if (not safe_path(name) or any(part.lower() == ".git" for part in name.split("/"))
-                    or name.lower() in folded):
+                    or full in files or full in directories or under & files):
                 raise _Refused("source tree has an unusable path")
-            folded.add(name.lower())
+            files.add(full)
+            directories |= under
             entries.append((oid, mode == b"100755", name))
     tree.mkdir()
-    total = 0
     if entries:
         with _git(root, ["cat-file", "--batch"], deadline, feed=[oid + b"\n" for oid, _, _ in entries]) as out:
             for oid, executable, name in entries:
@@ -1339,9 +1368,9 @@ def _materialize(root, revision, tree, deadline):
                 header = header.split()
                 if len(header) != 3 or header[0] != oid or header[1] != b"blob" or not header[2].isdigit():
                     raise _Refused("source unavailable")
-                total += int(header[2])
-                if total > TY_TREE_LIMIT:
-                    raise _Refused("source tree exceeds size limit")
+                # The streamed blob is the listed one; so the bytes read stay within what was counted.
+                if int(header[2]) != sizes[oid]:
+                    raise _Refused("source unavailable")
                 target = tree.joinpath(*name.split("/"))
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with open(target, "wb") as sink:
@@ -1366,7 +1395,8 @@ def ty_scan(root, revision, settings, *, timeout):
     Python version it names. Its configuration comes from outside the tree, the operator's REVIEW_TY_CONFIG
     or the reviewer's own minimal file, and is always passed as --config-file, so no `[tool.ty]` table or
     `ty.toml` that the change supplies is read; nor are its ignore files. The scan is bounded in time, in
-    the size of its report and in the diagnostics it may list.
+    memory (TY_MEMORY of address space, set by a wrapper that then becomes ty), in the size of its report
+    and in the diagnostics it may list.
 
     Returns {"state": "complete", "findings": {path: [rows]}} keyed by repository-relative path, with
     "blobs", {path: blob id} of the files ty saw, or {"state": "could-not-check", "reason": ...}.
@@ -1404,8 +1434,12 @@ def ty_scan(root, revision, settings, *, timeout):
                 argv.extend(["--exclude", pattern])
             env = {"PATH": os.environ["PATH"], "HOME": tmp, "TMPDIR": str(home / "tmp"),
                    "RAYON_NUM_THREADS": str(TY_THREADS)}
+            # ty's notices, such as that there is no Python file to check, are on stderr: both streams are
+            # read, as one, so a notice is seen; a line of either stream that is neither a diagnostic, a
+            # notice nor a summary makes the scan unusable.
+            argv = [sys.executable, "-I", "-c", TY_LIMIT, str(TY_MEMORY), str(TY_CPU_SECONDS), argv[0], *argv[1:]]
             proc = subprocess.Popen(argv, cwd=tree, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                                    stderr=subprocess.DEVNULL, start_new_session=True)
+                                    stderr=subprocess.STDOUT, start_new_session=True)
             try:
                 out = _Bytes(proc, end, LIMIT, "report exceeds size limit")
                 try:
