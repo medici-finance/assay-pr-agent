@@ -64,6 +64,43 @@ script's list, or it passes locally and fails in the image.
 
 Do not weaken, skip or delete tests to get a pass.
 
+### Type-check `src/` (advisory)
+
+The Python here is not annotated for a type checker, so type errors do not fail any build yet.
+A pilot check runs the pinned [ty](https://docs.astral.sh/ty/) (the `dev` dependency group in
+`pyproject.toml`, locked in `uv.lock`, configured under `[tool.ty]`) over `src/` as the image's
+Linux and Python 3.12, whatever system runs it, and compares what it reports with
+`ci/ty-baseline.txt`, the diagnostics known on `main`:
+
+```sh
+uv run --frozen --python 3.12 python ci/ty_check.py
+```
+
+It names the diagnostics a change added, and exits 0 as long as ty checked everything. It exits 2
+when ty could not check: an invalid configuration, a failed run, a run that wrote to its error
+output beside its report (a file it could not read, so the report is not the whole of `src/`; or a
+configuration that leaves ty no file to check), or output it cannot read. It also exits 2
+when the baseline cannot be read or written. That is a broken check rather than a type error, and
+is fixed like a failing test. The same check runs on pull requests and on `main` whenever `src/`,
+`pyproject.toml`, `ty.toml`, `uv.lock` or the check's own files change
+([`.github/workflows/ty.yml`](.github/workflows/ty.yml)). A new diagnostic is a warning
+annotation on the pull request. It never blocks a merge.
+
+When a new diagnostic is yours, fix the code. When the code is right and ty cannot tell (most of
+the baseline is an inference gap in unannotated code), add it to the baseline in the same change
+and say so in the pull request:
+
+```sh
+uv run --frozen --python 3.12 python ci/ty_check.py --update-baseline
+```
+
+The baseline keeps a diagnostic without its position, so moving code does not churn it. The cost:
+a change that removes one occurrence of a diagnostic and adds another of the same kind in the same
+file is not reported, so read the diff of a file whose count stays the same. A ty upgrade changes
+what is reported: update the baseline in the upgrade's own pull request and read the difference.
+A shrinking baseline is progress. Making the check required is a separate decision, for when new
+diagnostics are rare.
+
 ## Review flow
 
 - **Before you open a pull request,** run this repository's own review on your branch, as
