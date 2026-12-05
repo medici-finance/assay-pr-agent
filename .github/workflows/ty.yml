@@ -1,0 +1,50 @@
+name: Advisory Python type check
+# ci/ty_check.py runs the pinned ty (pyproject.toml, the `dev` dependency group, locked in uv.lock) on
+# src/ at Python 3.12 and names the diagnostics a change added over ci/ty-baseline.txt. A pilot: a
+# reported diagnostic does not fail this job, a ty that could not check does (its exit code 2 or 101,
+# or output the script cannot read). It runs when application Python, the dependency metadata or the
+# check's own files change: on pull requests, and on main so the record is there too.
+on:
+  pull_request:
+    paths:
+      - "src/**"
+      - pyproject.toml
+      - uv.lock
+      - ci/ty_check.py
+      - ci/ty-baseline.txt
+      - .github/workflows/ty.yml
+  push:
+    branches: [main]
+    paths:
+      - "src/**"
+      - pyproject.toml
+      - uv.lock
+      - ci/ty_check.py
+      - ci/ty-baseline.txt
+      - .github/workflows/ty.yml
+
+permissions:
+  contents: read
+
+# Nothing is published here, so a run a newer push supersedes is cancelled, not queued.
+concurrency:
+  group: ty-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  ty:
+    # A hosted runner: the check reads the pull request's configuration, so it has no write token and no secrets.
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # The uv the image builds with, so the lock is read the same way here.
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.9.26"
+          # The lock pins every file by hash, so a cached download is the same file.
+          enable-cache: true
+      - name: Type-check src with the pinned ty (advisory)
+        run: uv run --frozen --python 3.12 python ci/ty_check.py

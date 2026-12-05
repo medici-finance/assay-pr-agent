@@ -1,0 +1,324 @@
+"""Advisory Python type check of `src/` with the pinned ty (pyproject.toml, the `dev` group).
+
+Run from the repository root, so ty reads the project's configuration and the locked environment:
+
+    uv run --frozen --python 3.12 python ci/ty_check.py
+
+Diagnostics never fail the check while it is a pilot. What ty reports is compared with
+`ci/ty-baseline.txt`, the diagnostics known on `main`, so the output names what a change added;
+a new diagnostic is also a GitHub annotation. A run that could not check does fail: ty's exit
+code 2 (invalid options, configuration or I/O) and 101 (internal error), a ty that does not
+finish, output this script cannot read, or a missing ty. To accept what ty reports, after reading
+it, write the baseline:
+
+    uv run --frozen --python 3.12 python ci/ty_check.py --update-baseline
+"""
+import argparse
+import collections
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import tomllib
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+BASELINE = ROOT / "ci" / "ty-baseline.txt"
+TIMEOUT = 120  # seconds for the ty check; the pinned one checks src/ in under one, and two of
+# these fit inside the workflow job's limit, so a hang is reported here, not by the runner.
+VERSION_TIMEOUT = 10  # seconds for `ty --version`, which only prints a line.
+FAILED = 2  # ty's own code for a run that could not check.
+DIAGNOSTIC = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<column>\d+): "
+                        r"(?P<severity>error|warning)\[(?P<rule>[a-z-]+)\] (?P<message>.*)$")
+COUNTED = re.compile(r"^Found (\d+) diagnostics?$")
+
+
+def ty_command(override):
+    """The pinned ty beside the interpreter that runs this script, or the one named.
+
+    Never one found on `PATH`: it may be another version than the lock holds, and a baseline is
+    only comparable with the ty that wrote it.
+    """
+    if override:
+        return override
+    beside = Path(sys.executable).with_name("ty.exe" if os.name == "nt" else "ty")
+    return str(beside) if beside.is_file() else None
+
+
+def run(command, *arguments, timeout=None):
+    """Runs ty from the repository root, for at most `timeout` seconds (TIMEOUT when not given)."""
+    return subprocess.run([command, *arguments], cwd=ROOT, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace", timeout=TIMEOUT if timeout is None else timeout)
+
+
+def lines(text):
+    """What a run wrote, one entry per line. Only LF ends a line: a message that holds another kind of line
+    break (ty quotes source text) stays one diagnostic instead of becoming an unreadable one."""
+    return text.split("\n")[:-1] if text.endswith("\n") else text.split("\n")
+
+
+def pinned_version():
+    """The ty version pyproject.toml pins, or None when it does not pin exactly one: an entry of the `dev`
+    group may also be a table that includes another group."""
+    try:
+        pyproject = tomllib.loads((ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    try:
+        pins = [pin[1] for pin in (re.fullmatch(r"ty==(\d+\.\d+\.\d+)", entry) for entry in pyproject["dependency-groups"]["dev"]
+                                   if isinstance(entry, str)) if pin]
+    except (KeyError, TypeError):
+        return None
+    return pins[0] if len(pins) == 1 else None
+
+
+def parse(output):
+    """The diagnostics of a concise report and the count ty gives them, or None when the report cannot be
+    read: a line that is neither a diagnostic nor the summary ty ends a report with."""
+    found, count, complete = [], 0, False
+    for line in lines(output):
+        if line == "All checks passed!":
+            complete = True
+            continue
+        counted = COUNTED.match(line)
+        if counted:
+            count, complete = int(counted[1]), True
+            continue
+        if not DIAGNOSTIC.match(line):
+            return None
+        found.append(line)
+    return (found, count) if complete else None
+
+
+def key(diagnostic):
+    """What the baseline keeps: a diagnostic without its position, which edits move."""
+    match = DIAGNOSTIC.match(diagnostic)
+    return "%s: %s[%s] %s" % (match["path"], match["severity"], match["rule"], match["message"])
+
+
+def escape(text):
+    return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+
+
+def annotation(diagnostic):
+    """The diagnostic as a workflow command with its place, or None when its path could not be read as
+    one: the runner separates properties with commas and ends them at `::`, and offers no escape."""
+    match = DIAGNOSTIC.match(diagnostic)
+    if "," in match["path"] or "::" in match["path"]:
+        return None
+    return ("::warning file=%s,line=%s,col=%s,title=%s::%s" % (
+        escape(match["path"]), match["line"], match["column"],
+        escape("ty %s[%s]" % (match["severity"], match["rule"])), escape(match["message"])))
+
+
+def annotation_without_place(diagnostic, new, total):
+    """One warning for a diagnostic of which several occurrences are reported and some are known: the
+    baseline keeps no positions, so which occurrence is new is not known and none gets a place."""
+    match = DIAGNOSTIC.match(diagnostic)
+    # The path goes in the message, not the title: a property cannot hold a comma or `::`.
+    return ("::warning title=%s::%s: %s. %d of the %d occurrences in this file are new, and which is not "
+            "known. The complete list is in the log." % (
+                escape("ty %s[%s]" % (match["severity"], match["rule"])),
+                escape(match["path"]), escape(match["message"]), new, total))
+
+
+def show(*streams):
+    """What ty wrote on a failed run, each line indented: no line of it can begin a workflow command."""
+    for stream in streams:
+        for line in lines(stream):
+            print("  " + line, file=sys.stderr)
+
+
+def read_baseline(baseline):
+    """The known diagnostics, as what the script counts them: none when there is no baseline file.
+
+    Raises OSError (or UnicodeDecodeError) when a baseline is there and cannot be read: a path that
+    is not a regular file must not pass for an empty list, which would report everything as new.
+    """
+    try:
+        details = baseline.lstat()  # the link itself: one that points at nothing is there, and no file
+    except FileNotFoundError:
+        return collections.Counter()
+    except OSError as error:  # a parent that is a file, a loop of links
+        raise OSError("%s cannot be read: %s" % (baseline, error.strerror))
+    if not stat.S_ISREG(details.st_mode):
+        raise OSError("%s is not a regular file" % baseline)
+    return collections.Counter(line for line in lines(baseline.read_text(encoding="utf-8-sig"))
+                               if line.strip() and not line.startswith("#"))
+
+
+def write_baseline(baseline, current):
+    """Writes the baseline: False when the file cannot be written."""
+    # Written to a file created beside the baseline under a name of its own and moved over it, so a
+    # write that fails part way leaves the old one. The file is created new, never a name a change
+    # could have committed as a link to something else.
+    name, mask = None, os.umask(0)
+    os.umask(mask)
+    try:
+        # The line ending is the file's, not the platform's: the baseline is committed from any system.
+        with tempfile.NamedTemporaryFile(mode="w", dir=baseline.parent, prefix=baseline.name + ".",
+                                         suffix=".new", delete=False, encoding="utf-8", newline="\n") as staging:
+            name = staging.name
+            staging.write("# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` "
+                          "writes them: one per line, without positions.\n"
+                          + "".join(entry + "\n" for entry in sorted(current.elements())))
+        # A file created private, as the one it replaces was: readable by the umask's rule, not 0600.
+        os.chmod(name, 0o666 & ~mask)
+        os.replace(name, baseline)
+    except OSError as error:
+        if name is not None:
+            try:
+                os.unlink(name)
+            except OSError:
+                pass  # it cannot go now; the failure below is the report
+        print("the baseline could not be written: %s. This is not a type diagnostic." % error, file=sys.stderr)
+        return False
+    return True
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    parser.add_argument("--update-baseline", action="store_true",
+                        help="write what ty reports as the new baseline")
+    parser.add_argument("--ty", help="the ty binary to run (default: the one beside this interpreter)")
+    parser.add_argument("--baseline", default=str(BASELINE),
+                        help="the known diagnostics (default: ci/ty-baseline.txt)")
+    arguments = parser.parse_args(argv)
+    baseline = Path(arguments.baseline)
+    command = ty_command(arguments.ty)
+    if command and ("/" in command or "\\" in command):
+        # A path, with either separator, is read from where the user is, not from the root ty runs in.
+        command = str(Path(command).resolve())
+    pinned = pinned_version()
+    if pinned is None:
+        print("pyproject.toml does not pin exactly one ty version in its `dev` dependency group, so no ty can "
+              "be the one the baseline was written with. This is not a type diagnostic.", file=sys.stderr)
+        return FAILED
+    if not command:
+        print("ty is not installed beside this interpreter, and nothing else is trusted to be the pinned "
+              "one; run this through `uv run --frozen --python 3.12 python ci/ty_check.py`, or name the "
+              "binary with --ty. This is not a type diagnostic.", file=sys.stderr)
+        return FAILED
+    try:
+        known = read_baseline(baseline)
+    except (OSError, ValueError) as error:
+        print("the baseline could not be read: %s. This is not a type diagnostic." % error, file=sys.stderr)
+        return FAILED
+    try:
+        version = run(command, "--version", timeout=min(TIMEOUT, VERSION_TIMEOUT))
+    except OSError as error:
+        print("ty could not be run: %s. This is not a type diagnostic." % error, file=sys.stderr)
+        return FAILED
+    except subprocess.TimeoutExpired as error:
+        print("ty did not finish within %s seconds. This is not a type diagnostic." % error.timeout,
+              file=sys.stderr)
+        # What ty wrote before it stalled is bytes, whatever the run's text mode.
+        show(*(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
+               for stream in (error.stdout, error.stderr) if stream))
+        return FAILED
+    # The first line of the version only: the rest of what ty wrote is not printed unindented.
+    shown = (lines(version.stdout) or [""])[0].strip()
+    # The version is printed where a runner reads workflow commands, so only ty's own line is
+    # printed as it is: anything else is not echoed at column 0.
+    named = shown if shown.startswith("ty ") else "a line that does not name ty"
+    if version.returncode != 0:
+        print("ty did not answer --version (exit %d): its binary is unusable. This is not a type diagnostic."
+              % version.returncode, file=sys.stderr)
+        show(version.stderr, version.stdout)
+        return FAILED
+    # The version is the second word; a build may end its line there or add a hash and a date.
+    if shown.split()[:2] != ["ty", pinned]:
+        print("%s is not the ty pyproject.toml pins (ty %s). A baseline is only comparable with the pinned one. "
+              "This is not a type diagnostic." % (named, pinned), file=sys.stderr)
+        return FAILED
+    # The check runs only for the pinned ty. The baseline is read from ty's concise report, so no
+    # other format may feed it.
+    try:
+        report = run(command, "check", "--output-format", "concise", "--no-progress", "--color", "never")
+    except OSError as error:
+        print("ty could not be run: %s. This is not a type diagnostic." % error, file=sys.stderr)
+        return FAILED
+    except subprocess.TimeoutExpired as error:
+        print("ty did not finish within %s seconds. This is not a type diagnostic." % error.timeout,
+              file=sys.stderr)
+        show(*(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
+               for stream in (error.stdout, error.stderr) if stream))
+        return FAILED
+    parsed = parse(report.stdout) if report.returncode in (0, 1) else None
+    if parsed is None:
+        print("ty did not complete a check (exit %d): its binary, configuration, environment or output "
+              "is unusable. This is not a type diagnostic." % report.returncode, file=sys.stderr)
+        show(report.stderr, report.stdout)
+        return FAILED
+    diagnostics, counted = parsed
+    if counted != len(diagnostics):
+        print("ty reported %d diagnostics but its listing has %d; the output cannot be read."
+              % (counted, len(diagnostics)), file=sys.stderr)
+        return FAILED
+    if report.stderr.strip():
+        # What ty says outside its report, such as a file it could not read, is shown: a run that
+        # says it passed must not hide it.
+        print("ty wrote to its error output:", file=sys.stderr)
+        show(report.stderr)
+    current = collections.Counter(key(line) for line in diagnostics)
+    added = current - known
+    resolved = known - current
+    errors = sum(DIAGNOSTIC.match(line)["severity"] == "error" for line in diagnostics)
+    where = baseline.relative_to(ROOT) if baseline.is_relative_to(ROOT) else baseline
+    print("%s: %d diagnostics (%d errors, %d warnings); %d new, %d resolved, %d in %s." % (
+        named, len(diagnostics), errors, len(diagnostics) - errors, sum(added.values()),
+        sum(resolved.values()), sum((current & known).values()), where))
+    if added:
+        print("\nNew diagnostics, not in the baseline:")
+        actions = os.environ.get("GITHUB_ACTIONS") == "true"
+        occurrences = collections.defaultdict(list)
+        for line in diagnostics:
+            occurrences[key(line)].append(line)
+        for line in diagnostics:
+            kind = key(line)
+            if not added[kind]:
+                continue
+            if known[kind]:
+                # Some occurrences are known and the baseline keeps no positions, so which one is new is
+                # not known: none of them is given a place, and all are listed.
+                print("  %s  (%d of the %d occurrences below are new; which is not known)"
+                      % (kind, added[kind], len(occurrences[kind])))
+                for other in occurrences[kind]:
+                    print("  " + other)
+                added[kind] = 0
+                if actions:
+                    print(annotation_without_place(line, current[kind] - known[kind], len(occurrences[kind])))
+                continue
+            added[kind] -= 1
+            print("  " + line)
+            if actions:
+                if annotation(line):
+                    print(annotation(line))
+                else:
+                    print("  (not annotated: GitHub could not read this path as one)")
+        print("\nRead each one: fix the code, or, when the code is right and ty cannot tell, add it to "
+              "the baseline with `--update-baseline` in the same change.")
+        if actions:
+            print("GitHub shows only some of these as annotations; this list is the complete one.")
+    if resolved:
+        print("\nNo longer reported; drop them from the baseline with `--update-baseline`:")
+        for entry, times in sorted(resolved.items()):
+            for _ in range(times):
+                print("  " + entry)
+    if arguments.update_baseline:
+        if not diagnostics and sum(known.values()):
+            # A check that quietly stopped reading src/ must not empty the baseline.
+            print("\nThe baseline was not written: ty reports nothing while the baseline holds %d. Check that "
+                  "ty still reads src/ (the `[tool.ty]` configuration); empty the file by hand only once "
+                  "that is certain. This is not a type diagnostic." % sum(known.values()), file=sys.stderr)
+            return FAILED
+        if not write_baseline(baseline, current):
+            return FAILED
+        print("\nBaseline written: %d entries." % sum(current.values()))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
