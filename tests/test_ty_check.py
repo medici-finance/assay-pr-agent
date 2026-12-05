@@ -446,12 +446,34 @@ class FailedRunTests(unittest.TestCase):
 
     @staticmethod
     def left_behind(pid):
-        """Whether the process a stub started in its background is still there."""
+        """Whether the process a stub started in its background still runs. A zombie has ended and
+        only waits to be reaped, which the first process of a container does not always do. A process
+        that cannot be signalled or asked about is not ours any more, and so is not running."""
         try:
             os.kill(pid, 0)
-        except ProcessLookupError:
+            state = Path("/proc", str(pid), "stat")  # Linux
+            if state.exists():
+                return state.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+            listed = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)  # macOS
+        except OSError:
             return False
+        if listed.returncode == 0:  # any other answer is no answer
+            return bool(listed.stdout.strip()) and not listed.stdout.strip().startswith("Z")
         return True
+
+    @unittest.skipIf(os.name == "nt", "POSIX process states")
+    def test_a_process_that_ended_and_waits_to_be_reaped_is_not_running(self):
+        ended = subprocess.Popen(["sh", "-c", "exit 0"])
+        for _ in range(50):
+            if not self.left_behind(ended.pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(self.left_behind(ended.pid))
+        self.addCleanup(ended.wait)
+        running = subprocess.Popen(["sh", "-c", "sleep 5"])
+        self.addCleanup(running.wait)  # cleanups run last first: the kill, then the wait
+        self.addCleanup(running.kill)
+        self.assertTrue(self.left_behind(running.pid))
 
     def ended(self, tmp, name="left-behind"):
         """The pid a stub wrote for a process it left in its background, and a cleanup that ends it
@@ -684,44 +706,69 @@ class ConfigurationTests(unittest.TestCase):
             os.umask(mask)
             self.assertEqual(stat.S_IMODE(baseline.stat().st_mode) & 0o777, 0o666 & ~mask)
 
+    @staticmethod
+    def counted_root(tmp):
+        """A root with the repository's ty configuration and two Python files under `src/`: the
+        image the tests run in holds no `src/` of its own."""
+        root = Path(tmp, "root")
+        root.mkdir()
+        (root / "pyproject.toml").write_bytes((ROOT / "pyproject.toml").read_bytes())
+        for name in ("src/a.py", "src/pkg/b.pyi", "src/c.txt", "src/.hidden/d.py"):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("")
+        return root
+
+    def check_in(self, root, *entries):
+        """The check run in `root` against a baseline of `entries`: its stdout and the exit code."""
+        module = load()
+        ty = write_ty(str(root), lines([ONE]))
+        baseline = root / "baseline.txt"
+        baseline.write_text("# known\n" + "".join(entry + "\n" for entry in entries))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(module, "ROOT", root), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(["--ty", ty, "--baseline", str(baseline)])
+        self.assertNotIn("Traceback", err.getvalue())
+        return code, out.getvalue()
+
     def test_an_updated_baseline_records_how_many_python_files_the_configuration_names(self):
-        # By path, where the configuration says to look, and without the hidden directories ty skips.
+        # By path, where the configuration says to look, and without walking into a hidden directory.
         module = load()
         with tempfile.TemporaryDirectory() as tmp:
-            ty = write_ty(tmp, lines([ONE]))
-            baseline = Path(tmp, "baseline.txt")
-            with contextlib.redirect_stdout(io.StringIO()):
+            root = self.counted_root(tmp)
+            ty = write_ty(str(root), lines([ONE]))
+            baseline = root / "baseline.txt"
+            with mock.patch.object(module, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 0)
             written = baseline.read_text()
-        under_src = [path for path in (ROOT / "src").rglob("*") if path.suffix in (".py", ".pyi")]
-        self.assertTrue(under_src)
-        self.assertEqual(written.split("\n")[1], "# python files: %d" % len(under_src))
+        self.assertEqual(written.split("\n")[1], "# python files: 2")
         self.assertEqual(written.split("\n")[2], KNOWN_ONE)
 
     def test_a_baseline_written_for_another_number_of_python_files_says_so(self):
         # A narrower include takes files out of the report, and their diagnostics are listed as
         # resolved: the count is what tells that apart from progress. It is said, and does not fail.
-        module = load()
-        real = module.python_files(module.included(module.ty_configuration()))
-        self.assertIsNotNone(real)
-        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE, "# python files: %d" % (real + 1)])
-        self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("The configuration now names %d Python files; the baseline was written for %d."
-                      % (real, real + 1), run.stdout)
-        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE, "# python files: %d" % real])
-        self.assertNotIn("Python files", run.stdout)
-        # More files than the baseline knew is said too, and is not a narrowing.
-        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE, "# python files: %d" % (real - 1)])
-        self.assertNotIn("got narrower", run.stdout)
-        self.assertIn("Files were added", run.stdout)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.counted_root(tmp)
+            code, out = self.check_in(root, KNOWN_ONE, "# python files: 3")
+            self.assertEqual(code, 0)
+            self.assertIn("The configuration now names 2 Python files; the baseline was written for 3. If the "
+                          "`include` under `[tool.ty.src]` got narrower", out)
+            code, out = self.check_in(root, KNOWN_ONE, "# python files: 2")
+            self.assertEqual(code, 0)
+            self.assertNotIn("Python files", out)
+            # More files than the baseline knew is said too, and is not a narrowing.
+            code, out = self.check_in(root, KNOWN_ONE, "# python files: 1")
+            self.assertIn("The configuration now names 2 Python files; the baseline was written for 1. Files "
+                          "were added", out)
+            self.assertNotIn("got narrower", out)
+            # A baseline from before the count says nothing about it.
+            code, out = self.check_in(root, KNOWN_ONE)
+            self.assertNotIn("Python files", out)
         # A count line read from a checkout with CRLF endings is the same count.
+        module = load()
         with tempfile.TemporaryDirectory() as tmp:
             baseline = Path(tmp, "baseline.txt")
             baseline.write_bytes(("# h\r\n# python files: 7\r\nsrc/a.py: error[x] y\r\n").encode())
             self.assertEqual(module.recorded_files(baseline), 7)
-        # A baseline from before the count says nothing about it.
-        run, _ = check(lines([ONE]), 1, baseline=[KNOWN_ONE])
-        self.assertNotIn("Python files", run.stdout)
 
     def test_the_count_is_taken_only_from_an_include_written_as_paths(self):
         module = load()
@@ -740,8 +787,23 @@ class ConfigurationTests(unittest.TestCase):
                 Path(tmp, name).write_text("")
             self.assertEqual(module.python_files([tmp]), 3)
             self.assertEqual(module.python_files([tmp + "/a.py"]), 1)
+            self.assertEqual(module.python_files([tmp, tmp + "/sub", tmp + "/a.py"]), 3)  # each once
+            self.assertEqual(module.python_files([tmp, tmp + "/sub/../a.py"]), 3)
             self.assertEqual(module.python_files([tmp + "/c.txt"]), 0)
             self.assertEqual(module.python_files([tmp + "/nowhere"]), 0)
+
+    def test_a_configuration_the_count_is_not_taken_from_leaves_the_check_alone(self):
+        # No count is not an error: the report is compared and the baseline written as before.
+        module = load()
+        module.ty_configuration = lambda: None
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            baseline = Path(tmp, "baseline.txt")
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 0)
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertNotIn("# python files", baseline.read_text())
+            self.assertIn("Baseline written: 1 entries.", out.getvalue())
 
     def test_a_version_line_a_runner_would_read_as_a_command_is_refused_and_not_echoed(self):
         # The pinned version in a line that does not begin with ty's name is not ty's line.

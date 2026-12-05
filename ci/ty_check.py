@@ -262,16 +262,17 @@ def python_files(paths):
     `.git`), so an environment under the root is not counted. This is this script's number and not ty's: ty
     reports none, checks a hidden directory unless it is one of its own defaults, and skips what an
     ignore file names. A number that differs from ty's by a stable amount still tells a change apart."""
-    total = 0
+    found = set()  # a path named twice, or nested in another one, is one file to ty and to here
     for path in paths:
         target = ROOT / path
         if target.is_dir():
             for directory, names, files in os.walk(target):
                 names[:] = [name for name in names if not name.startswith(".")]
-                total += sum(name.endswith(PYTHON_EXTENSIONS) for name in files)
+                found.update(Path(os.path.normpath(Path(directory, name)))
+                            for name in files if name.endswith(PYTHON_EXTENSIONS))
         elif target.suffix in PYTHON_EXTENSIONS:
-            total += 1
-    return total
+            found.add(Path(os.path.normpath(target)))
+    return len(found)
 
 
 def recorded_files(baseline):
@@ -408,7 +409,8 @@ def main(argv=None):
         show(report.stderr)
         return FAILED
     current = collections.Counter(key(line) for line in diagnostics)
-    files = python_files(included(ty_configuration()))
+    paths = included(ty_configuration())
+    files = None if paths is None else python_files(paths)
     recorded = recorded_files(baseline)
     if files is not None and recorded is not None and recorded != files:
         # A narrowed include takes the omitted files' diagnostics out of the report, and each of them
