@@ -2,8 +2,9 @@ name: Advisory Python type check
 # ci/ty_check.py runs the pinned ty (pyproject.toml, the `dev` dependency group, locked in uv.lock) on
 # src/ at Python 3.12 and names the diagnostics a change added over ci/ty-baseline.txt. A pilot: a
 # reported diagnostic does not fail this job, a ty that could not check does (its exit code 2 or 101,
-# or output the script cannot read). It runs when application Python, the dependency metadata or the
-# check's own files change: on pull requests, and on main so the record is there too.
+# output the script cannot read, or a notice written beside the report). It runs when application
+# Python, the dependency metadata, ty's own configuration or the check's files change: on pull
+# requests, and on main so the record is there too.
 on:
   pull_request:
     paths:

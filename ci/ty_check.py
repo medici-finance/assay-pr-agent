@@ -130,11 +130,12 @@ def plain(line):
     """A line of ty's output as this script prints it, with no workflow command left in it. The runner
     trims leading whitespace before it reads a `::` command, and reads `##[` wherever a line holds it,
     so indenting a line keeps nothing: the syntax is broken up with a backslash, as the runner does
-    for its own markers."""
+    for its own markers. A carriage return is written out too: the runner ends a line at one, and
+    what a stalled ty wrote is decoded without translating it into a line break."""
     stripped = line.lstrip()
     if stripped.startswith("::"):
         line = line[:len(line) - len(stripped)] + "\\::" + stripped[2:]
-    return line.replace("##[", "##\\[")
+    return line.replace("\r", "\\r").replace("##[", "##\\[")
 
 
 def show(*streams):

@@ -76,12 +76,13 @@ Linux and Python 3.12, whatever system runs it, and compares what it reports wit
 uv run --frozen --python 3.12 python ci/ty_check.py
 ```
 
-It names the diagnostics a change added, and exits 0 as long as ty ran. It exits 2 when ty could
-not check: an invalid configuration, a failed run, or output it cannot read. It also exits 2
-when the baseline cannot be read or written. That is a broken
-check rather than a type error, and is fixed like a failing test. The same check runs on pull
-requests and on `main` whenever `src/`, `pyproject.toml`, `uv.lock` or the check's own files
-change ([`.github/workflows/ty.yml`](.github/workflows/ty.yml)). A new diagnostic is a warning
+It names the diagnostics a change added, and exits 0 as long as ty checked everything. It exits 2
+when ty could not check: an invalid configuration, a failed run, a run that wrote to its error
+output beside its report (a file it could not read, so the report is not the whole of `src/`), or
+output it cannot read. It also exits 2 when the baseline cannot be read or written. That is a
+broken check rather than a type error, and is fixed like a failing test. The same check runs on
+pull requests and on `main` whenever `src/`, `pyproject.toml`, `ty.toml`, `uv.lock` or the
+check's own files change ([`.github/workflows/ty.yml`](.github/workflows/ty.yml)). A new diagnostic is a warning
 annotation on the pull request. It never blocks a merge.
 
 When a new diagnostic is yours, fix the code. When the code is right and ty cannot tell (most of

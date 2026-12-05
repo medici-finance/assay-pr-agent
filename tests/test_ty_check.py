@@ -333,6 +333,11 @@ class FailedRunTests(unittest.TestCase):
             self.assertFalse(line.lstrip().startswith("::"), line)
             self.assertNotIn("##[", line)
 
+    def test_a_carriage_return_in_what_a_stalled_ty_wrote_is_not_a_line_break(self):
+        # What a stalled ty wrote is decoded without translating line breaks, so a bare CR is still
+        # one, and the runner ends a line at it.
+        self.assertEqual(load().plain("x\r::error::forged ##[error]x"), "x\\r::error::forged ##\\[error]x")
+
     def test_a_diagnostic_that_quotes_a_workflow_command_is_listed_without_it(self):
         quoted = ONE + " ##[error]title=forged"
         run, _ = check(lines([quoted]), 1, baseline=(KNOWN_ONE,), env_extra={"GITHUB_ACTIONS": "true"})
