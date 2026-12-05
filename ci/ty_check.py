@@ -42,6 +42,8 @@ DIAGNOSTIC = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<column>\d+): "
 COUNTED = re.compile(r"^Found (\d+) diagnostics?$")
 FILE_COUNT = re.compile(r"^# python files: (\d+)$")
 PYTHON_EXTENSIONS = (".py", ".pyi")  # ty's own defaults
+ENDED_BY = frozenset(number for number in (getattr(signal, name, None) for name in ("SIGINT", "SIGTERM", "SIGHUP"))
+                     if number is not None)
 
 
 def ty_command(override):
@@ -89,15 +91,32 @@ def stop_on_termination():
                 pass
 
 
+def hold(ended_by, on):
+    """Keeps the signals a run is ended by pending (on) or delivers them (off), in the main thread.
+    A signal that arrives while ty starts would be acted on after the start returned and before there
+    is a run to stop. ty inherits the mask: it is stopped with SIGKILL, which no mask holds."""
+    if hasattr(signal, "pthread_sigmask"):
+        try:
+            signal.pthread_sigmask(signal.SIG_BLOCK if on else signal.SIG_UNBLOCK, ended_by)
+        except ValueError:  # not the main thread: signals are delivered as they arrive
+            pass
+
+
 def run(command, *arguments, timeout=None):
     """Runs ty from the repository root, for at most `timeout` seconds (TIMEOUT when not given). What
     ty wrote before it ran out of time goes with the TimeoutExpired, as bytes. A run that is
     interrupted is stopped the same way as one that ran out of time: ty is in a session of its own,
     so the interrupt reached this script and not ty."""
     limit = TIMEOUT if timeout is None else timeout
-    process = subprocess.Popen([command, *arguments], cwd=ROOT, stdout=subprocess.PIPE,
-                               stderr=subprocess.PIPE, start_new_session=True)
+    hold(ENDED_BY, True)
     try:
+        process = subprocess.Popen([command, *arguments], cwd=ROOT, stdout=subprocess.PIPE,
+                                   stderr=subprocess.PIPE, start_new_session=True)
+    except BaseException:
+        hold(ENDED_BY, False)
+        raise
+    try:
+        hold(ENDED_BY, False)
         out, err = process.communicate(timeout=limit)
     except subprocess.TimeoutExpired:
         stop(process)
@@ -270,7 +289,7 @@ def python_files(paths):
                 names[:] = [name for name in names if not name.startswith(".")]
                 found.update(Path(os.path.normpath(Path(directory, name)))
                             for name in files if name.endswith(PYTHON_EXTENSIONS))
-        elif target.suffix in PYTHON_EXTENSIONS:
+        elif target.suffix in PYTHON_EXTENSIONS and target.is_file():
             found.add(Path(os.path.normpath(target)))
     return len(found)
 
@@ -417,8 +436,8 @@ def main(argv=None):
         # is listed below as no longer reported. The count is what tells that apart from progress.
         if files < recorded:
             print("\nThe configuration now names %d Python files; the baseline was written for %d. If the "
-                  "`include` under `[tool.ty.src]` got narrower, the resolved list is what it left out."
-                  % (files, recorded))
+                  "`include` under `[tool.ty.src]` got narrower, the resolved list holds what it left out "
+                  "beside any fix: the count cannot tell the two apart." % (files, recorded))
         else:
             # A net change: added files can hide a path the configuration no longer names.
             print("\nThe configuration names %d Python files; the baseline was written for %d. That is a net "

@@ -10,6 +10,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import unittest
@@ -445,6 +446,11 @@ class FailedRunTests(unittest.TestCase):
         self.assertIn("\n  ty 9.9.9 (x)\n", err.getvalue())
 
     @staticmethod
+    def module_signals():
+        """The numbers of the signals ci/ty_check.py holds while ty starts."""
+        return {getattr(signal, name, None) for name in ("SIGINT", "SIGTERM", "SIGHUP")} - {None}
+
+    @staticmethod
     def left_behind(pid):
         """Whether the process a stub started in its background still runs. A zombie has ended and
         only waits to be reaped, which the first process of a container does not always do. A process
@@ -546,42 +552,64 @@ PY
     @unittest.skipIf(os.name == "nt", "process groups are POSIX")
     def test_a_run_ended_by_a_signal_stops_ty_too(self):
         # An interrupt or a termination signal reaches this script alone: the run it started is
-        # stopped before the script leaves.
-        for name, code in (("SIGINT", 3), ("SIGTERM", 143)):
-            with self.subTest(name), tempfile.TemporaryDirectory() as tmp:
+        # stopped before the script leaves. Once the run exists, its background process is gone
+        # afterwards. While ty starts, when the start has returned but nothing holds the run yet,
+        # the signal is held until it can be acted on, and ty is found dead by the script itself.
+        for name, code, moment in (("SIGINT", 3, "running"), ("SIGTERM", 143, "running"),
+                                   ("SIGINT", 3, "starting"), ("SIGTERM", 143, "starting")):
+            with self.subTest(signal=name, moment=moment), tempfile.TemporaryDirectory() as tmp:
                 ty = Path(tmp, "ty")
                 ty.write_text(f"#!/bin/sh\nsleep 61 &\necho $! > '{tmp}/left-behind'\nsleep 61\n")
                 ty.chmod(0o755)
                 script = Path(tmp, "ended.py")
                 script.write_text(f"""
-import os, signal, subprocess, sys, threading
+import os, signal, subprocess, sys, threading, time
 sys.path.insert(0, {str(SCRIPT.parent)!r})
 import ty_check
 ty_check.TIMEOUT = 60
 ty_check.stop_on_termination()
 number = getattr(signal, {name!r})
-started = subprocess.Popen
+started, runs, held = subprocess.Popen, [], []
 def fire():
     os.kill(os.getpid(), number)
 def armed(*arguments, **options):
+    held.append(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+    if {moment!r} == "starting":
+        fire()
     process = started(*arguments, **options)
-    threading.Timer(0.5, fire).start()  # once the run exists
+    runs.append(process)
+    if {moment!r} == "running":
+        threading.Timer(0.5, fire).start()
     return process
 subprocess.Popen = armed
+ended = 3
 try:
     ty_check.run({str(ty)!r})
 except KeyboardInterrupt:
-    sys.exit(3)
-sys.exit(4)
+    pass
+except SystemExit as leaving:
+    ended = leaving.code
+for _ in range(50):
+    if all(run.poll() is not None for run in runs):
+        break
+    time.sleep(0.1)
+print("held", sorted(int(one) for one in held[0]), "dead", all(run.poll() is not None for run in runs))
+sys.exit(ended)
 """)
                 run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60)
                 self.assertEqual(run.returncode, code, run.stderr)
-                pid = self.ended(tmp)
-                for _ in range(50):
-                    if not self.left_behind(pid):
-                        break
-                    time.sleep(0.1)
-                self.assertFalse(self.left_behind(pid), f"process {pid} outlived the run ended by {name}")
+                self.assertIn("dead True", run.stdout)
+                if moment == "running":
+                    pid = self.ended(tmp)
+                    for _ in range(50):
+                        if not self.left_behind(pid):
+                            break
+                        time.sleep(0.1)
+                    self.assertFalse(self.left_behind(pid), f"process {pid} outlived the run ended by {name}")
+                else:
+                    listed = run.stdout.split("held", 1)[1].split("]", 1)[0]
+                    self.assertGreaterEqual({int(one) for one in listed.strip(" []").split(",") if one.strip()},
+                                            self.module_signals())
 
     def test_a_ty_that_cannot_be_run_fails_instead_of_raising(self):
         run, _ = check([], 0, missing=True)
@@ -590,6 +618,20 @@ sys.exit(4)
         self.assertIn("ty could not be run:", run.stderr)
         self.assertIn("This is not a type diagnostic.", run.stderr)
         self.assertNotIn("Traceback", run.stderr)
+
+    @unittest.skipIf(not hasattr(signal, "pthread_sigmask") or threading.current_thread() is not threading.main_thread(),
+                     "the signal mask is the main thread's")
+    def test_a_start_that_fails_leaves_the_signals_the_run_holds_delivered(self):
+        module = load()
+        before = set(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                with self.assertRaises(FileNotFoundError):
+                    module.run(tmp + "/not-there")
+            self.assertEqual(set(signal.pthread_sigmask(signal.SIG_BLOCK, [])) & module.ENDED_BY,
+                             before & module.ENDED_BY)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -754,7 +796,8 @@ class ConfigurationTests(unittest.TestCase):
             code, out = self.check_in(root, KNOWN_ONE, "# python files: 3")
             self.assertEqual(code, 0)
             self.assertIn("The configuration now names 2 Python files; the baseline was written for 3. If the "
-                          "`include` under `[tool.ty.src]` got narrower", out)
+                          "`include` under `[tool.ty.src]` got narrower, the resolved list holds what it left out "
+                          "beside any fix", out)
             code, out = self.check_in(root, KNOWN_ONE, "# python files: 2")
             self.assertEqual(code, 0)
             self.assertNotIn("Python files", out)
@@ -793,6 +836,7 @@ class ConfigurationTests(unittest.TestCase):
             self.assertEqual(module.python_files([tmp, tmp + "/sub", tmp + "/a.py"]), 3)  # each once
             self.assertEqual(module.python_files([tmp, tmp + "/sub/../a.py"]), 3)
             self.assertEqual(module.python_files([tmp + "/c.txt"]), 0)
+            self.assertEqual(module.python_files([tmp + "/gone.py"]), 0)  # named, but not there
             self.assertEqual(module.python_files([tmp + "/nowhere"]), 0)
 
     def test_a_configuration_the_count_is_not_taken_from_leaves_the_check_alone(self):
