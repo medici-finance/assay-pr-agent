@@ -19,6 +19,7 @@ import argparse
 import collections
 import os
 import re
+import signal
 import stat
 import subprocess
 import sys
@@ -31,6 +32,8 @@ BASELINE = ROOT / "ci" / "ty-baseline.txt"
 TIMEOUT = 120  # seconds for the ty check; the pinned one checks src/ in under one, and two of
 # these fit inside the workflow job's limit, so a hang is reported here, not by the runner.
 VERSION_TIMEOUT = 10  # seconds for `ty --version`, which only prints a line.
+DRAIN = 5  # seconds to read what a stopped ty wrote: a process that left ty's session may still
+# hold the pipes, and the check does not wait for that one.
 FAILED = 2  # ty's own code for a run that could not check.
 DIAGNOSTIC = re.compile(r"^(?P<path>.+?):(?P<line>\d+):(?P<column>\d+): "
                         r"(?P<severity>error|warning)\[(?P<rule>[a-z-]+)\] (?P<message>.*)$")
@@ -55,11 +58,39 @@ def decode(stream):
     return "" if stream is None else stream.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
+def stop(process):
+    """Ends a run that ran out of time, with every process it started: ty runs in a session of its own,
+    so its whole process group is signalled, and a process ty left behind does not outlive the check.
+    Where there are no process groups, or the group is already gone, the process alone is signalled."""
+    try:
+        os.killpg(process.pid, signal.SIGKILL)
+    except (AttributeError, PermissionError, ProcessLookupError):
+        process.kill()
+
+
 def run(command, *arguments, timeout=None):
-    """Runs ty from the repository root, for at most `timeout` seconds (TIMEOUT when not given)."""
-    report = subprocess.run([command, *arguments], cwd=ROOT, capture_output=True,
-                            timeout=TIMEOUT if timeout is None else timeout)
-    report.stdout, report.stderr = decode(report.stdout), decode(report.stderr)
+    """Runs ty from the repository root, for at most `timeout` seconds (TIMEOUT when not given). What
+    ty wrote before it ran out of time goes with the TimeoutExpired, as bytes. A run that is
+    interrupted is stopped the same way as one that ran out of time: ty is in a session of its own,
+    so the interrupt reached this script and not ty."""
+    limit = TIMEOUT if timeout is None else timeout
+    process = subprocess.Popen([command, *arguments], cwd=ROOT, stdout=subprocess.PIPE,
+                               stderr=subprocess.PIPE, start_new_session=True)
+    try:
+        out, err = process.communicate(timeout=limit)
+    except subprocess.TimeoutExpired:
+        stop(process)
+        try:
+            out, err = process.communicate(timeout=DRAIN)
+        except subprocess.TimeoutExpired as held_open:
+            out, err = held_open.output, held_open.stderr
+            process.wait()
+        raise subprocess.TimeoutExpired(process.args, limit, output=out, stderr=err)
+    except BaseException:
+        stop(process)
+        raise
+    report = subprocess.CompletedProcess(process.args, process.returncode, out, err)
+    report.stdout, report.stderr = decode(out), decode(err)
     return report
 
 

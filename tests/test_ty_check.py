@@ -5,10 +5,12 @@ import io
 import os
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 import unittest.mock as mock
@@ -429,15 +431,105 @@ class FailedRunTests(unittest.TestCase):
 
     def test_a_hung_ty_reports_what_it_wrote_before_it_stalled(self):
         module = load()
-        module.TIMEOUT = 0.3
+        # A second, not a third of one: the stub must have printed its line before the limit.
+        module.TIMEOUT = 1
         with tempfile.TemporaryDirectory() as tmp:
             ty = Path(tmp, "ty")
             ty.write_text("#!/bin/sh\necho 'ty 9.9.9 (x)'\nsleep 3\n")
             ty.chmod(0o755)
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
-        self.assertIn("did not finish within 0.3 seconds", err.getvalue())
+        self.assertIn("did not finish within 1 seconds", err.getvalue())
         self.assertIn("\n  ty 9.9.9 (x)\n", err.getvalue())
+
+    @staticmethod
+    def left_behind(pid):
+        """Whether the process a stub started in its background is still there."""
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        return True
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX")
+    def test_a_timed_out_ty_takes_the_processes_it_started_with_it(self):
+        # ty runs in a session of its own, so the whole group is signalled: a process it started in
+        # the background does not outlive the check, nor hold its pipes open and the check with them.
+        module = load()
+        module.TIMEOUT = 0.5
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            ty.write_text(f"#!/bin/sh\nsleep 61 &\necho $! > '{tmp}/left-behind'\necho started\nsleep 61\n")
+            ty.chmod(0o755)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
+            [pid] = map(int, Path(tmp, "left-behind").read_text().split())
+        self.assertIn("did not finish within 0.5 seconds", err.getvalue())
+        self.assertIn("\n  started\n", err.getvalue())
+        self.assertLess(time.monotonic() - started, 30)  # not the lifetime of the background process
+        for _ in range(50):  # signalled, and gone a moment later
+            if not self.left_behind(pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(self.left_behind(pid), f"process {pid} outlived the check")
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX")
+    def test_a_stopped_ty_is_not_waited_for_behind_a_process_that_left_its_session(self):
+        # A process that left ty's session is not signalled with ty, and keeps the pipes: what ty
+        # wrote is still reported, after the drain's limit and not after that process's lifetime.
+        module = load()
+        module.TIMEOUT = 0.5
+        module.DRAIN = 0.5
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            ty.write_text(f"""#!{sys.executable}
+import os, subprocess, sys
+print("ty 9.9.9 (x)")
+subprocess.Popen([sys.executable, "-c", "import os, time; open({str(Path(tmp, 'escaped'))!r}, 'w').write(str(os.getpid())); time.sleep(30)"],
+                 preexec_fn=os.setsid)
+sys.stdout.flush()
+time.sleep(30)
+""")
+            ty.chmod(0o755)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
+            pid = int(Path(tmp, "escaped").read_text())
+        self.assertLess(time.monotonic() - started, 5)
+        self.assertIn("did not finish within 0.5 seconds", err.getvalue())
+        self.assertIn("\n  ty 9.9.9 (x)\n", err.getvalue())
+        self.assertTrue(self.left_behind(pid), "the process did not leave ty's session, so this run proved nothing")
+        os.kill(pid, signal.SIGKILL)
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX")
+    def test_an_interrupted_run_stops_ty_too(self):
+        # An interrupt reaches this script alone; the run it started is stopped before it is raised.
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            ty.write_text(f"#!/bin/sh\nsleep 61 &\necho $! > '{tmp}/left-behind'\nsleep 61\n")
+            ty.chmod(0o755)
+            script = Path(tmp, "interrupted.py")
+            script.write_text(f"""
+import os, signal, sys, threading
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import ty_check
+ty_check.TIMEOUT = 60
+threading.Timer(0.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+try:
+    ty_check.run({str(ty)!r})
+except KeyboardInterrupt:
+    sys.exit(3)
+sys.exit(4)
+""")
+            run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 3, run.stderr)
+            [pid] = map(int, Path(tmp, "left-behind").read_text().split())
+        for _ in range(50):
+            if not self.left_behind(pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(self.left_behind(pid), f"process {pid} outlived the interrupted run")
 
     def test_a_ty_that_cannot_be_run_fails_instead_of_raising(self):
         run, _ = check([], 0, missing=True)
