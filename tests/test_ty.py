@@ -56,7 +56,7 @@ class TyFixture:
         self.logs.mkdir()
         self.program = self.home / "ty"
         self.base_out, self.head_out, self.sleep, self.sleep_base, self.status = BASE_OUT, HEAD_OUT, 0, 0, 1
-        self.allocate = 0
+        self.allocate, self.signal = 0, 0
         self.write_stub()
         self.environment = self.home / "env"
         self.environment.mkdir()
@@ -86,8 +86,14 @@ class TyFixture:
         return patcher.start()
 
     def write_stub(self):
-        # A ty that reports what the test chose, chosen by the tree it is given, and records how it was called.
-        self.program.write_text(f"""#!/bin/sh
+        self.program.write_text(self.stub_source())
+        self.program.chmod(0o755)
+
+    def stub_source(self):
+        """A ty that reports what the test chose, chosen by the tree it is given, and records how it was
+        called, as the fixture's attributes stand when the stub is written: a test that changes one writes
+        the stub again."""
+        return f"""#!/bin/sh
 pwd > {self.logs}/cwd
 printf '%s\\n' "$@" > {self.logs}/argv
 env | cut -d= -f1 | sort > {self.logs}/env
@@ -103,9 +109,9 @@ cp "$2" {self.logs}/config.toml
 [ "{self.allocate}" -gt 0 ] && {sys.executable} -c "bytearray({self.allocate} * 1024 * 1024)"
 sleep {self.sleep}
 if grep -q -- '-> int' pkg/api.py; then cat {self.logs}/../head.out; else sleep {self.sleep_base}; cat {self.logs}/../base.out; fi
+[ "{self.signal}" -gt 0 ] && kill -{self.signal} $$
 exit {self.status}
-""")
-        self.program.chmod(0o755)
+"""
 
     def outputs(self, base=BASE_OUT, head=HEAD_OUT):
         (self.home / "base.out").write_text(base)
@@ -367,21 +373,42 @@ class TyScanTests(TyFixture, unittest.TestCase):
             self.skipTest("only Linux enforces an address-space limit")
         self.outputs()
         self.allocate = 200
+        self.write_stub()
         self.assertEqual(self.scan()["state"], "complete", "unbounded, the allocation succeeds")
         with patch.object(scanners, "TY_MEMORY", 64 * 1024 * 1024):
             result = self.scan()
         self.assertEqual(result["state"], "could-not-check")
-        self.assertRegex(result["reason"], r"^scanner exited with status (-9|-6|1|134)$")
+        self.assertRegex(result["reason"], r"^scanner exceeded its processor time$|^scanner exited with status (-9|-6|1|134)$")
+
+    def test_the_stub_allocates_what_the_fixture_says_when_written(self):
+        # The stub is written from the fixture's attributes at that moment: one written while the
+        # allocation is zero allocates nothing, and a test that raises it must write the stub again.
+        import resource
+        self.outputs()
+        unit = 1 if sys.platform == "darwin" else 1024  # ru_maxrss: bytes on macOS, KiB on Linux.
+
+        def footprint():
+            before = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+            subprocess.run([str(self.program), "check", "--config-file", "/dev/null"], cwd=self.home, check=False,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            return resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss - before
+
+        self.assertEqual(footprint(), 0)
+        self.allocate = 200
+        self.assertIn("bytearray(200 * 1024 * 1024)", self.stub_source())
+        self.write_stub()
+        self.assertGreaterEqual(footprint(), 150 * 1024 * 1024 // unit)
 
     def test_the_wrapper_bounds_the_scanners_processor_time_and_memory(self):
         # The kernel's own clocks behind the reviewer's: a scanner that spins is ended by its processor-time
-        # limit, and the scan is launched through the wrapper with both limits.
+        # limit, and the scan is launched through the wrapper with both limits. The soft and hard limits are
+        # one, so Linux ends it by SIGKILL; a kernel that sends SIGXCPU first ends it by that.
         started = time.monotonic()
         proc = subprocess.Popen([sys.executable, "-I", "-c", scanners.TY_LIMIT, str(scanners.TY_MEMORY), "1", sys.executable,
                                  "-c", "while True: pass"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                                 stderr=subprocess.DEVNULL, start_new_session=True)
         try:
-            self.assertEqual(proc.wait(timeout=30), -signal.SIGXCPU)
+            self.assertIn(proc.wait(timeout=30), (-signal.SIGKILL, -signal.SIGXCPU))
         finally:
             proc.kill()
         self.assertLess(time.monotonic() - started, 30)
@@ -410,19 +437,51 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.status = 125
         self.write_stub()
         self.assertEqual(self.scan()["reason"], "could not bound the scanner")
+        # A scanner the kernel ended for its processor time is named, not "status -9".
+        self.status, self.signal = 0, signal.SIGKILL
+        self.write_stub()
+        self.assertEqual(self.scan()["reason"], "scanner exceeded its processor time")
+        self.signal = 0
+        self.write_stub()
 
     def test_names_one_file_system_would_write_as_one_file_are_refused(self):
         # Two paths of the commit that differ only by case or Unicode form: one file on such a file system.
         self.outputs()
         def stage(path):
+            # As typed: macOS would otherwise store the name in NFC and undo the test's second spelling.
             blob = subprocess.check_output(["git", "-C", str(self.root), "hash-object", "-w", "--stdin"], input=b"x = 1\n").decode().strip()
-            subprocess.run(["git", "-C", str(self.root), "update-index", "--add", "--cacheinfo", f"100644,{blob},{path}"], check=True)
+            subprocess.run(["git", "-C", str(self.root), "-c", "core.precomposeunicode=false", "update-index", "--add",
+                            "--cacheinfo", f"100644,{blob},{path}"], check=True)
         for path in ("tools", "Tools/run.py", "caf\u00e9.py", "cafe\u0301.py"):
             stage(path)
         subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Test", "-c", "user.email=t@example.org",
                         "commit", "-qm", "colliding names"], check=True)
         self.head = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
         self.assertEqual(self.scan()["reason"], "source tree has an unusable path")
+        subprocess.run(["git", "-C", str(self.root), "reset", "-q", "--hard", "HEAD~1"], check=True)
+
+        def commit_paths(paths):
+            for path in paths:
+                stage(path)
+            subprocess.run(["git", "-C", str(self.root), "-c", "user.name=Test", "-c", "user.email=t@example.org",
+                            "commit", "-qm", "directory spellings"], check=True)
+            self.head = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
+
+        def uncommit():
+            subprocess.run(["git", "-C", str(self.root), "reset", "-q", "--hard", "HEAD~1"], check=True)
+            self.head = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD"], text=True).strip()
+
+        # Two spellings of one directory, by case or Unicode form, are one directory on such a file system
+        # and two on the reviewer's: refused, whatever the files in them are named. Each pair alone, on the
+        # fixture's tree; one spelling of each is a tree.
+        for paths in (("Lib/one.py", "lib/two.py"), ("caf\u00e9/one.py", "cafe\u0301/two.py")):
+            with self.subTest(paths=paths):
+                commit_paths(paths)
+                self.assertEqual(self.scan()["reason"], "source tree has an unusable path")
+                uncommit()
+        commit_paths(("Lib/one.py", "Lib/two.py", "cafe\u0301/one.py"))
+        self.assertEqual(self.scan()["state"], "complete", self.scan())
+        uncommit()
         # Nesting is bounded too: what the reviewer keeps of the tree grows with every directory.
         self.head = subprocess.check_output(["git", "-C", str(self.root), "rev-parse", "HEAD~1"], text=True).strip()
         self.assertEqual(self.scan()["state"], "complete")
@@ -705,8 +764,9 @@ class TyReviewTests(unittest.TestCase):
 
     def test_a_project_opt_in_on_a_change_without_a_python_file_adds_no_row(self):
         # A project's opt-in on a change without a Python file adds no row and no partial state: nothing was
-        # asked of this change. The same holds for the poller's child, which receives the project's opt-in
-        # on its command line, as --ty, where main() is what knows the project.
+        # asked of this change. So whether main() applied it or the poller handed it to its child on the
+        # command line, as --ty. --ty on a command line of a person's is asked for by name, and says so,
+        # even where its settings are the project's own.
         ty = self.start(patch.object(scanners, "ty_scan"))
         docs = source.File("docs/readme.md", "@@ -0,0 +1 @@\n+text\n", "added")
         change = source.Change(self.head, [docs], self.url, patch_base=self.base)
@@ -720,18 +780,25 @@ class TyReviewTests(unittest.TestCase):
                "ty": dict(SETTINGS, python="/opt/env")}
         project = config.project_from(row)
 
-        def review(*extra):
+        def review(*extra, prepare=None):
             args = cli.parser().parse_args(["--change", "org/repo#7", "--expected-change-url", self.url, "--repo", str(self.root),
                                             "--cache-dir", str(self.root / "cache"), "--max-input-tokens", "6000", *extra])
             args.forge_project = project  # What main() sets for a change of a configured project.
+            args.ty_asked = getattr(args, "ty", None) is not None  # As main() records it, before the default.
+            if prepare:
+                prepare(args)
             report, _ = cli.run_request(args)
-            return [c for c in report.get("static_checks", []) if c["tool"] == "ty"], report["state"]
+            return [c["reason"] for c in report.get("static_checks", []) if c["tool"] == "ty"], report["state"]
 
-        self.assertEqual(review(), ([], "reviewed"))
-        self.assertEqual(review("--ty", json.dumps(project.ty)), ([], "reviewed"))
-        # An opt-in of the command's own is asked for by name, and says so.
-        self.assertEqual([c["reason"] for c in review("--ty", json.dumps(dict(project.ty, root="pkg")))[0]],
-                         ["the change has no Python file"])
+        def applied(args):  # main()'s default, for a project that has opted in.
+            args.ty = project.ty
+
+        self.assertEqual(review(prepare=applied), ([], "reviewed"))
+        with patch.dict(os.environ, {"CURSOR_REVIEW_POLLER_CHILD": "1"}):
+            self.assertEqual(review("--ty", json.dumps(project.ty)), ([], "reviewed"))
+        # Last: a review of this change asked for by name is partial, and the reviewer replays a reviewed
+        # change's report.
+        self.assertEqual(review("--ty", json.dumps(project.ty)), (["the change has no Python file"], "partial"))
 
     def test_a_repo_review_with_ty_is_refused_rather_than_silently_skipped(self):
         # Only a change review, or a local regular review with native evidence, runs the opt-in: anywhere else

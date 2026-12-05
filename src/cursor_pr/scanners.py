@@ -1141,7 +1141,7 @@ GIT_PROGRAM = "git"
 # macOS does not accept the limit, where the wall time is the only bound.
 TY_MEMORY = 4 * 1024 * 1024 * 1024
 # Processor time, all threads together, ty may use: a second clock behind the wall time, for a reviewer
-# that cannot watch.
+# that cannot watch. The soft and hard limits are one, so the kernel ends ty outright when it is reached.
 TY_CPU_SECONDS = TY_THREADS * TY_SECONDS
 # A reviewer started with a hard CPU limit below the bound keeps its own, stricter one: the bound is
 # clamped to it rather than refused, as raising a hard limit is what a process may not do.
@@ -1336,7 +1336,7 @@ def _materialize(root, revision, tree, deadline):
     no link is consulted. Both are read in pieces under the deadline, and the entries, the bytes and the
     paths are bounded as they come: the size is known from the listing before a byte is written. Returns {path: blob id} of the files written. The read-only bits are undone by
     the removal of the directory the tree is in (tempfile's own, from Python 3.12)."""
-    entries, files, directories, counted, total, sizes, held = [], set(), set(), 0, 0, {}, 0
+    entries, files, directories, counted, total, sizes, held = [], set(), {}, 0, 0, {}, 0
     with _git(root, ["ls-tree", "-z", "-r", "-l", "--full-tree", revision], deadline) as out:
         while (record := out.until(b"\0", 4196)) is not None:
             counted += 1
@@ -1369,10 +1369,11 @@ def _materialize(root, revision, tree, deadline):
             parts = name.split("/")
             if not safe_path(name) or len(parts) > TY_PATH_DEPTH or any(part.lower() == ".git" for part in parts):
                 raise _Refused("source tree has an unusable path")
-            # On a file system that ignores case or Unicode form, two names are one file: refuse rather than
-            # let a later blob overwrite an earlier one, or a directory be written where a file is. A
-            # directory seen before had every directory above it seen before, so the walk stops there; what
-            # is kept of the tree is the names it has not seen, which are bounded as they come.
+            # On a file system that ignores case or Unicode form, two names are one file and two spellings
+            # of a directory are one directory: refuse rather than let a later blob overwrite an earlier
+            # one, a directory be written where a file is, or two directories be checked as one. What is
+            # kept is each directory's folded name to its first spelling; a directory seen before had every
+            # directory above it seen before, so the walk stops there; and it is bounded as it comes.
             full = unicodedata.normalize("NFC", name).casefold()
             if full in files or full in directories:
                 raise _Refused("source tree has an unusable path")
@@ -1381,10 +1382,12 @@ def _materialize(root, revision, tree, deadline):
                 prefix = f"{prefix}/{part}" if prefix else part
                 folded = unicodedata.normalize("NFC", prefix).casefold()
                 if folded in directories:
+                    if directories[folded] != prefix:
+                        raise _Refused("source tree has an unusable path")
                     break
                 if folded in files:
                     raise _Refused("source tree has an unusable path")
-                directories.add(folded)
+                directories[folded] = prefix
                 held += len(folded)
             files.add(full)
             held += len(full)
@@ -1484,6 +1487,10 @@ def ty_scan(root, revision, settings, *, timeout):
                     out.close()
                 if proc.returncode == 125:
                     raise _Refused("could not bound the scanner")
+                # The kernel ends a scanner past its processor time: by SIGKILL, as the soft and hard limits
+                # are one, or by SIGXCPU first where a kernel sends it.
+                if proc.returncode in (-signal.SIGKILL, -signal.SIGXCPU):
+                    raise _Refused("scanner exceeded its processor time")
                 if proc.returncode not in (0, 1):
                     raise _Refused(f"scanner exited with status {proc.returncode}")
             finally:

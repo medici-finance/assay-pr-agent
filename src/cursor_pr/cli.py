@@ -1941,10 +1941,12 @@ def more_row(issue, withheld):
 
 def ty_asked_by_name(args):
     """Whether --ty was given for this command alone. The project's own opt-in is not, whether main applied
-    it or the poller handed it to its child on the command line: it is the project's on every change, and a
-    change without a Python file gets no row for it."""
-    project = getattr(args, "forge_project", None)
-    return project is None or getattr(args, "ty", None) != project.ty
+    it or the poller handed it to its child on the command line (the poller's command line is not a
+    person's): it is the project's on every change, and a change without a Python file gets no row for it.
+    main() records whether the option was on the command line before it applies the project's."""
+    if os.getenv("CURSOR_REVIEW_POLLER_CHILD") == "1":
+        return False
+    return getattr(args, "ty_asked", getattr(args, "ty", None) is not None)
 
 
 def ty_option(value):
@@ -3666,6 +3668,7 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
 def main():
     options = parser()
     args = options.parse_args()
+    args.ty_asked = getattr(args, "ty", None) is not None  # Before the project's opt-in is applied.
     # Refused here, before this process may settle a row: a mistaken call must not end a request
     # that another review is running.
     if bool(args.queue) != bool(args.request) or (args.request and not args.change):
