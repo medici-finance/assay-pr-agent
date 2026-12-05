@@ -24,6 +24,10 @@ REQUEST_SECONDS = 5
 TOKEN_SECONDS = 15
 
 
+class ResponseTooLarge(ValueError):
+    """The forge response exceeded the requested byte limit."""
+
+
 def unique_fields(pairs):
     result = {}
     for name, value in pairs:
@@ -33,8 +37,9 @@ def unique_fields(pairs):
     return result
 
 
-async def get(client, path, *, limit=MAX_METADATA_BYTES, missing_ok=False):
-    async with client.stream("GET", path, headers={"Accept-Encoding": "identity"}) as response:
+async def get(client, path, *, limit=MAX_METADATA_BYTES, missing_ok=False, response_type=dict, params=None):
+    options = {"params": params} if params is not None else {}
+    async with client.stream("GET", path, headers={"Accept-Encoding": "identity"}, **options) as response:
         if missing_ok and response.status_code == 404:
             return None
         response.raise_for_status()
@@ -43,11 +48,11 @@ async def get(client, path, *, limit=MAX_METADATA_BYTES, missing_ok=False):
         body = bytearray()
         async for block in response.aiter_bytes(chunk_size=16 * 1024):
             if len(body) + len(block) > limit:
-                raise ValueError("Forge permission metadata exceeded its limit")
+                raise ResponseTooLarge("Forge permission metadata exceeded its limit")
             body.extend(block)
     value = json.loads(body, object_pairs_hook=unique_fields)
-    if not isinstance(value, dict):
-        raise ValueError("Invalid forge permission response")
+    if not isinstance(value, response_type):
+        raise ValueError("Invalid forge metadata response")
     return value
 
 

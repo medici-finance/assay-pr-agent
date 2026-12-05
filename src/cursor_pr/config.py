@@ -123,6 +123,7 @@ class Project:
     # origin/HEAD). Empty means not configured. A default-branch read from Assay is requested; once it lands, triage
     # prefers it and keeps this field as an override.
     default_branch: str = ""
+    issue_triage: bool = False
 
     @property
     def key(self):
@@ -221,6 +222,9 @@ def project_from(row):
     security = row.get("security_review", False)
     if type(security) is not bool:
         raise ValueError("security_review must be true or false")
+    issue_triage = row.get("issue_triage", False)
+    if type(issue_triage) is not bool or (issue_triage and (row["provider"] != "github" or not ids)):
+        raise ValueError("issue_triage must be boolean and requires GitHub and requester IDs when enabled")
     walkthrough = row.get("walkthrough", "off")
     if not isinstance(walkthrough, str) or walkthrough not in WALKTHROUGH_MODES:
         raise ValueError("walkthrough must be off, auto or always")
@@ -230,7 +234,7 @@ def project_from(row):
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
                    monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
                    requester_policy=policy, default_tier=default_tier, security_review=security,
-                   walkthrough=walkthrough, default_branch=default_branch)
+                   walkthrough=walkthrough, default_branch=default_branch, issue_triage=issue_triage)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -327,7 +331,7 @@ def load_config(state):
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
                          "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
-                         "default_tier", "auto_review", "security_review", "walkthrough", "default_branch")
+                         "default_tier", "auto_review", "security_review", "walkthrough", "default_branch", "issue_triage")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)

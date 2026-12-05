@@ -35,7 +35,7 @@ from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
 from .source import open_change, post_comment
-from . import (acknowledge, auto_preferences, buildinfo, failures, history, monthly_budget, native_rerun,
+from . import (acknowledge, auto_preferences, buildinfo, failures, history, issue_triage, monthly_budget, native_rerun,
                requester_access, setting_references, setup, providers)
 
 log = logging.getLogger(__name__)
@@ -82,6 +82,8 @@ class Jobs:
         self.deferred_note_cursors = {}
         self.closure_cursor = {}
         self.closure_project_cursor = ""
+        self.issue_triage_cursor = ""
+        self.issue_triage_configuration = None
         self.closure_pending = {}  # Project key: missing changes whose closure waits for a state read.
         self.confirmed_open = {}  # (project, number): when a missing change's read last kept it open.
         # The writer authorization queue: when each (project, change, author) was last attempted, or
@@ -1399,6 +1401,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
     if deferred_preferences:
         verify_deferred_preferences(projects, jobs, since, deferred_preferences, setup_changed,
                                     acknowledge=ack is not None)
+    issue_triage.run(projects, jobs, setup_changed)
     if any(auto_preferences.permitted(project) for project in projects.values()):
         run_automatic(projects, automatic_numbers, state, jobs, setup_changed, since=since,
                       acknowledge=ack is not None)
