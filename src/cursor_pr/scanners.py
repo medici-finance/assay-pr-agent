@@ -1127,6 +1127,8 @@ TY_TREE_LIMIT = 256 * 1024 * 1024
 TY_ENTRIES_LIMIT = 20000
 # Wall time one Git command that reads a tree may take, within the scan's own budget.
 TY_GIT_SECONDS = 30
+# Most directories a path may be nested in: what the reviewer holds of the tree grows with them.
+TY_PATH_DEPTH = 64
 # Threads ty may use: a scan takes a fixed share of the reviewer, not every core it finds. ty has no
 # option for it; this is the variable its thread pool reads.
 TY_THREADS = 2
@@ -1139,10 +1141,17 @@ TY_MEMORY = 4 * 1024 * 1024 * 1024
 # Processor time, all threads together, ty may use: a second clock behind the wall time, for a reviewer
 # that cannot watch.
 TY_CPU_SECONDS = TY_THREADS * TY_SECONDS
-# The wrapper that applies the bounds to ty alone, then becomes ty: preexec_fn would run in a process that
-# has threads; this one is a process of its own.
+# A reviewer started with a hard CPU limit below the bound keeps its own, stricter one: the bound is
+# clamped to it rather than refused, as raising a hard limit is what a process may not do.
 TY_LIMIT = ("import os, resource, sys\n"
-            "resource.setrlimit(resource.RLIMIT_CPU, (int(sys.argv[2]),) * 2)\n"
+            "try:\n"
+            "    cpu = int(sys.argv[2])\n"
+            "    hard = resource.getrlimit(resource.RLIMIT_CPU)[1]\n"
+            "    resource.setrlimit(resource.RLIMIT_CPU, (min(cpu, hard) if hard != resource.RLIM_INFINITY else cpu,) * 2)\n"
+            "except (ValueError, OSError):\n"
+            "    # Without the bound the scanner would run on the kernel's clocks alone: refused, and named.\n"
+            "    os.write(2, b\"ty: could not bound its processor time\\n\")\n"
+            "    os._exit(125)\n"
             "try:\n"
             "    resource.setrlimit(resource.RLIMIT_AS, (int(sys.argv[1]),) * 2)\n"
             "except (ValueError, OSError):\n"
@@ -1337,8 +1346,12 @@ def _materialize(root, revision, tree, deadline):
                 raise _Refused("source unavailable")
             mode, kind, oid, size = fields
             # A link is followed by nothing, out of the tree or in it; a submodule is not here. Neither is materialized.
-            if kind != b"blob" or mode not in (b"100644", b"100755"):
+            if mode in (b"120000", b"160000"):
                 continue
+            # A regular file is 100644 or 100755, and ls-tree prints a file's mode in that form. Should any
+            # other mode come for a blob, the file is refused rather than left out of the check.
+            if kind != b"blob" or mode not in (b"100644", b"100755"):
+                raise _Refused("source tree has an unusable path")
             # Known from the listing, the size is refused before a byte of the tree is written.
             total += int(size) if size.isdigit() else 0
             if total > TY_TREE_LIMIT:
@@ -1348,15 +1361,25 @@ def _materialize(root, revision, tree, deadline):
                 name = path.decode("utf-8")
             except UnicodeDecodeError:
                 raise _Refused("source tree has an unusable path") from None
-            # On a file system that ignores case or Unicode form, two names are one file: refuse rather than
-            # let a later blob overwrite an earlier one, or a directory be written where a file is.
-            full = unicodedata.normalize("NFC", name).casefold()
-            under = {unicodedata.normalize("NFC", name.rsplit("/", i)[0]).casefold() for i in range(1, name.count("/") + 1)}
-            if (not safe_path(name) or any(part.lower() == ".git" for part in name.split("/"))
-                    or full in files or full in directories or under & files):
+            parts = name.split("/")
+            if not safe_path(name) or len(parts) > TY_PATH_DEPTH or any(part.lower() == ".git" for part in parts):
                 raise _Refused("source tree has an unusable path")
+            # On a file system that ignores case or Unicode form, two names are one file: refuse rather than
+            # let a later blob overwrite an earlier one, or a directory be written where a file is. A
+            # directory seen before had every directory above it seen before, so the walk stops there.
+            full = unicodedata.normalize("NFC", name).casefold()
+            if full in files or full in directories:
+                raise _Refused("source tree has an unusable path")
+            prefix = ""
+            for part in parts[:-1]:
+                prefix = f"{prefix}/{part}" if prefix else part
+                folded = unicodedata.normalize("NFC", prefix).casefold()
+                if folded in directories:
+                    break
+                if folded in files:
+                    raise _Refused("source tree has an unusable path")
+                directories.add(folded)
             files.add(full)
-            directories |= under
             entries.append((oid, mode == b"100755", name))
     tree.mkdir()
     if entries:
@@ -1449,6 +1472,8 @@ def ty_scan(root, revision, settings, *, timeout):
                     raise _Refused("timed out") from None
                 finally:
                     out.close()
+                if proc.returncode == 125:
+                    raise _Refused("could not bound the scanner")
                 if proc.returncode not in (0, 1):
                     raise _Refused(f"scanner exited with status {proc.returncode}")
             finally:
@@ -1481,6 +1506,7 @@ def ty_scan(root, revision, settings, *, timeout):
             if count > TY_FINDINGS_LIMIT:
                 raise ValueError("Too many diagnostics")
             findings[path].append({"rule": match["rule"], "line": int(match["line"]),
+                                   "column": int(match["column"]),
                                    "message": f'{match["severity"]}: {match["message"]}'})
         if trailer is not None and trailer != count:
             raise ValueError("Diagnostic count disagrees with the report")
@@ -1501,18 +1527,25 @@ class _Unchanged:
 
 def _placed(check, baseline):
     """Mark each head row of a file whose blob is the base's, so of the same lines on both revisions: a
-    diagnostic the base reports on its line is the base's, and any other is introduced. A count cannot tell
-    one diagnostic from another of the same rule and message, so one fixed here and another added there
-    would pass as the base's; here the line can."""
-    old = Counter((row["rule"], row["message"], row["line"]) for row in baseline)
+    diagnostic the base reports on its line and column is the base's, and any other is introduced. A count
+    cannot tell one diagnostic from another of the same rule and message, so one fixed here and another
+    added there would pass as the base's; here the position can."""
+    old = Counter((row["rule"], row["message"], row["line"], row["column"]) for row in baseline)
     for row in check["findings"]:
-        key = row["rule"], row["message"], row["line"]
+        key = row["rule"], row["message"], row["line"], row["column"]
         if old[key]:
             old[key] -= 1
             row["change"] = "also reported on base"
         else:
             row["change"] = "introduced"
     check["comparison"] = "complete"
+
+
+def ty_unrun(settings):
+    """The row of an opt-in that was asked for by name and has nothing to check: the change has no Python
+    file. Not a pass, and named, where a project's own opt-in on such a change adds no row at all."""
+    return {"tool": TY_TOOL, "path": settings["root"], "source": "local", "state": "could-not-check", "findings": [],
+            "reason": "the change has no Python file"}
 
 
 def ty_checks(root, head, base_root, base, settings, files, deadline):

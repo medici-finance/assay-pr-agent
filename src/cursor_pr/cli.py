@@ -2637,8 +2637,12 @@ def execute_review(args, verification_resources):
                               head=change.head)
         # The opt-in type check covers a change to a Python file, whole project: an unchanged caller of a
         # changed signature is new evidence, which a scan of the changed files alone could not report.
-        if getattr(args, "ty", None) and (args.change or native_evidence) and any(f.path.endswith((".py", ".pyi")) for f in scanned):
-            static.update(scanners.ty_checks(checkout, change.head, base_checkout, patch_base, args.ty, scanned, deadline))
+        if getattr(args, "ty", None) and (args.change or native_evidence):
+            if any(f.path.endswith((".py", ".pyi")) for f in scanned):
+                static.update(scanners.ty_checks(checkout, change.head, base_checkout, patch_base, args.ty, scanned, deadline))
+            elif getattr(args, "ty_explicit", True):
+                # Asked for by name, with nothing to check: said, where a project's opt-in adds no row.
+                static[scanners.TY_TOOL, args.ty["root"]] = scanners.ty_unrun(args.ty)
         if automatic_checkout is not None:
             drifted = drift.check(base_checkout, change.head, change.base, files,
                                   head_repo=None if checkout == base_checkout else checkout)
@@ -3717,6 +3721,7 @@ def main():
                     args.scanner_ci = project.scanner_ci
                 if getattr(args, "ty", None) is None and not args.f1:
                     args.ty = project.ty
+                    args.ty_explicit = False
                 if args.request:
                     # The row is this review's own only if it is for this change. Until that is
                     # known, nothing here settles it: it may be the row of another, running review.
