@@ -39,9 +39,11 @@ dev = [
     "ty==1.2.0",
 ]
 
-# The advisory type check (ci/ty_check.py). Only the application is checked, at the image's Python.
+# The advisory type check (ci/ty_check.py). Only the application is checked, at the image's Python,
+# on Linux whatever machine runs the check: the baseline must not depend on the platform.
 [tool.ty.src]
 include = ["src"]
 
 [tool.ty.environment]
 python-version = "3.12"
+python-platform = "linux"

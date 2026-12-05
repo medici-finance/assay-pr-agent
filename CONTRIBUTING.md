@@ -68,8 +68,9 @@ Do not weaken, skip or delete tests to get a pass.
 
 The Python here is not annotated for a type checker, so type errors do not fail any build yet.
 A pilot check runs the pinned [ty](https://docs.astral.sh/ty/) (the `dev` dependency group in
-`pyproject.toml`, locked in `uv.lock`, configured under `[tool.ty]`) over `src/` at Python 3.12,
-and compares what it reports with `ci/ty-baseline.txt`, the diagnostics known on `main`:
+`pyproject.toml`, locked in `uv.lock`, configured under `[tool.ty]`) over `src/` as the image's
+Linux and Python 3.12, whatever system runs it, and compares what it reports with
+`ci/ty-baseline.txt`, the diagnostics known on `main`:
 
 ```sh
 uv run --frozen --python 3.12 python ci/ty_check.py

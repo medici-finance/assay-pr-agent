@@ -93,7 +93,7 @@ def read_baseline(baseline):
     Raises OSError (or UnicodeDecodeError) when a baseline is there and cannot be read: a path that
     is not a regular file must not pass for an empty list, which would report everything as new.
     """
-    if not baseline.exists():
+    if not os.path.lexists(baseline):  # a dangling link is there, and is not a regular file
         return collections.Counter()
     if not baseline.is_file():
         raise OSError("%s is not a regular file" % baseline)
@@ -130,6 +130,11 @@ def main(argv=None):
               "binary with --ty. This is not a type diagnostic.", file=sys.stderr)
         return FAILED
     try:
+        known = read_baseline(baseline)
+    except (OSError, ValueError) as error:
+        print("the baseline could not be read: %s. This is not a type diagnostic." % error, file=sys.stderr)
+        return FAILED
+    try:
         version = run(command, "--version")
         report = run(command, "check", "--output-format", "concise", "--no-progress", "--color", "never")
     except OSError as error:
@@ -157,18 +162,14 @@ def main(argv=None):
         print("ty reported %d diagnostics but its listing has %d; the output cannot be read."
               % (counted, len(diagnostics)), file=sys.stderr)
         return FAILED
-    try:
-        known = read_baseline(baseline)
-    except (OSError, ValueError) as error:
-        print("the baseline could not be read: %s. This is not a type diagnostic." % error, file=sys.stderr)
-        return FAILED
     current = collections.Counter(key(line) for line in diagnostics)
     added = current - known
     resolved = known - current
     errors = sum(": error[" in line for line in diagnostics)
     where = baseline.relative_to(ROOT) if baseline.is_relative_to(ROOT) else baseline
     print("%s: %d diagnostics (%d errors, %d warnings); %d new, %d resolved, %d in %s." % (
-        version.stdout.strip(), len(diagnostics), errors, len(diagnostics) - errors, sum(added.values()),
+        # The first line of the version only: the rest of what ty wrote is not printed here unindented.
+        version.stdout.splitlines()[0].strip(), len(diagnostics), errors, len(diagnostics) - errors, sum(added.values()),
         sum(resolved.values()), sum((current & known).values()), where))
     if added:
         print("\nNew diagnostics, not in the baseline:")

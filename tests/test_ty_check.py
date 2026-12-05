@@ -36,7 +36,7 @@ def load():
 
 
 def check(report, code, *, baseline=None, version="ty 9.9.9 (abc 2026-01-01)", version_code=0,
-          cause="", env_extra=None, arguments=(), missing=False, before="", timeout=120):
+          cause="", env_extra=None, arguments=(), missing=False, before="", timeout=30):
     """Runs the script against a ty stub that answers `--version` with `version` (exiting `version_code`)
     and a check with `report` (the lines) and exit `code`, after running the shell `before`.
 
@@ -136,6 +136,23 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(written.splitlines()[1:], sorted([KNOWN_ONE, KNOWN_ONE, KNOWN_TWO]))
         self.assertIn("Baseline written: 3 entries.", run.stdout)
 
+    def test_update_baseline_keeps_a_non_empty_baseline_when_ty_reports_nothing(self):
+        # A ty that quietly stopped reading src/ must not empty the baseline.
+        run, written = check(["All checks passed!"], 0, baseline=[KNOWN_ONE], arguments=["--update-baseline"])
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertIn("The baseline was not written: ty reports nothing while the baseline holds 1.", run.stderr)
+        self.assertIn("This is not a type diagnostic.", run.stderr)
+        self.assertNotIn("Baseline written", run.stdout)
+        self.assertEqual(written.splitlines()[1:], [KNOWN_ONE])
+
+    def test_only_the_first_line_of_the_version_is_printed_at_column_0(self):
+        # The rest of what `--version` wrote is not echoed unindented, where Actions reads `::` as a command.
+        run, _ = check(lines([ONE]), 1, version="ty 9.9.9 (x)\n::error title=ty::forged\n")
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertTrue(run.stdout.startswith("ty 9.9.9 (x): 1 diagnostics (1 errors, 0 warnings); 1 new, 0 resolved, "
+                                              "0 in "), run.stdout)
+        self.assertNotIn("::error", run.stdout)
+
     def test_a_missing_baseline_reads_as_everything_new(self):
         run, written = check(lines([ONE]), 1)
         self.assertEqual(run.returncode, 0, run.stderr)
@@ -217,6 +234,20 @@ class FailedRunTests(unittest.TestCase):
         self.assertIn("is not a regular file", err.getvalue())
         self.assertIn("the baseline could not be read", err.getvalue())
 
+    def test_a_baseline_whose_link_points_at_nothing_fails_and_is_not_created(self):
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            link = Path(tmp, "baseline.txt")
+            target = Path(tmp, "none.txt")
+            link.symlink_to(target)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(link), "--update-baseline"]), 2)
+            self.assertIn("is not a regular file", err.getvalue())
+            self.assertIn("the baseline could not be read", err.getvalue())
+            self.assertTrue(link.is_symlink())
+            self.assertFalse(target.exists())
+
     def test_a_baseline_that_is_not_utf8_fails_instead_of_raising(self):
         module = load()
         with tempfile.TemporaryDirectory() as tmp:
@@ -256,6 +287,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertRegex(pin, r"^ty==\d+\.\d+\.\d+$")
         self.assertEqual(pyproject["tool"]["ty"]["src"]["include"], ["src"])
         self.assertEqual(pyproject["tool"]["ty"]["environment"]["python-version"], "3.12")
+        self.assertEqual(pyproject["tool"]["ty"]["environment"]["python-platform"], "linux")
         self.assertNotIn("ty", [name.split("==")[0].strip().split("[")[0]
                                 for name in pyproject["project"]["dependencies"]])
 
@@ -300,6 +332,12 @@ class ConfigurationTests(unittest.TestCase):
                 self.assertEqual(module.main(["--baseline", tmp + "/baseline"]), 2)
             self.assertIn("ty is not installed beside this interpreter", err.getvalue())
             self.assertIn("This is not a type diagnostic.", err.getvalue())
+            # The one beside the interpreter is the pinned one, whatever is on PATH.
+            beside = Path(tmp, "none", "bin", "ty.exe" if os.name == "nt" else "ty")
+            beside.parent.mkdir(parents=True)
+            beside.write_text("#!/bin/sh\nexit 0\n")
+            with mock.patch.object(sys, "executable", tmp + "/none/bin/python"):
+                self.assertEqual(module.ty_command(None), str(beside))
         self.assertEqual(module.ty_command("/named/ty"), "/named/ty")
 
     def test_a_ty_that_does_not_finish_fails_within_the_timeout(self):
@@ -319,7 +357,7 @@ class ConfigurationTests(unittest.TestCase):
         self.assertTrue(entries)
         self.assertEqual(entries, sorted(entries))
         for entry in entries:
-            self.assertRegex(entry, r"^src/cursor_pr/[\w./]+: (error|warning)\[[a-z-]+\] \S")
+            self.assertRegex(entry, r"^src/cursor_pr/[\w./-]+: (error|warning)\[[a-z-]+\] \S")
             self.assertNotRegex(entry, r":\d+:\d+: ")
 
     def test_ci_streams_the_check_into_the_image_for_these_tests(self):
