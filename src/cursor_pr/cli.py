@@ -2591,6 +2591,9 @@ def execute_review(args, verification_resources):
     scanned = files + [f for f in all_files if f.path in carried]
     native_evidence = (args.tier == "regular" and not args.visual and not args.security
                        and os.getenv("REVIEW_NATIVE_SCAN_EVIDENCE") == "1")
+    if getattr(args, "ty", None) and not (args.change or native_evidence):
+        # Otherwise the opt-in would be accepted and nothing would run, silently.
+        raise ReviewError("--ty needs --change, or a local regular review with REVIEW_NATIVE_SCAN_EVIDENCE=1")
     wanted = scanners.inputs(scanned) if args.change or native_evidence else set()
     static = scanners.ci_results(args.expected_change_url, change.head, root, wanted, args.scanner_ci or {})
     missing = sorted(wanted - static.keys())

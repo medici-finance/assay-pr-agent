@@ -70,6 +70,9 @@ class TyFixture:
         write(self.root, "pyproject.toml", '[tool.ty.src]\nexclude = ["pkg/caller.py"]\n')
         write(self.root, ".ty.toml", '[src]\nexclude = ["pkg"]\n')
         write(self.root, ".gitignore", "pkg/ignored.py\n")
+        # What `git archive` would honour: a file left out of the tree and one rewritten in it.
+        write(self.root, ".gitattributes", "pkg/caller.py export-ignore\npkg/subst.txt export-subst\n")
+        write(self.root, "pkg/subst.txt", "$Format:%H$\n")
         (self.root / "pkg" / "link.py").symlink_to("api.py")
         (self.root / "outside.py").symlink_to("../outside.py")
         self.base = commit(self.root, "base")
@@ -86,7 +89,9 @@ class TyFixture:
 pwd > {self.logs}/cwd
 printf '%s\\n' "$@" > {self.logs}/argv
 env | cut -d= -f1 | sort > {self.logs}/env
+printf '%s' "$RAYON_NUM_THREADS" > {self.logs}/threads
 [ -L pkg/link.py ] && echo link > {self.logs}/link
+cat pkg/caller.py pkg/subst.txt > {self.logs}/kept
 [ -L outside.py ] && echo outside > {self.logs}/link
 echo $$ > {self.logs}/pid
 set -- $(cat {self.logs}/argv)
@@ -129,11 +134,17 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.assertIn("- ty: 0 CI, 1 local, 1 finding, 0 incomplete.", lines)
         self.assertTrue(any("[introduced] pkg/caller.py:4" in line for line in lines), lines)
 
-    def test_a_clean_head_is_one_check_with_its_comparison(self):
+    def test_a_clean_head_is_one_check_that_says_no_base_was_scanned(self):
+        # Nothing to compare a clean head with: the base scan, here one that would not finish, is skipped.
         self.outputs(head="All checks passed!\n")
-        checks = scanners.ty_checks(self.root, self.head, self.root, self.base, self.settings, [], time.monotonic() + 30)
+        self.sleep_base, self.sleep = 30, 0
+        self.write_stub()
+        started = time.monotonic()
+        checks = scanners.ty_checks(self.root, self.head, self.root, self.base, self.settings, [], time.monotonic() + 10)
         self.assertEqual(checks, {("ty", "."): {"tool": "ty", "path": ".", "source": "local", "state": "complete",
-                                                 "findings": [], "comparison": "complete"}})
+                                                 "findings": [], "comparison": "complete",
+                                                 "note": "The head reports no diagnostic, so the base was not scanned."}})
+        self.assertLess(time.monotonic() - started, 10)
 
     def test_the_scan_reads_the_commit_not_the_working_tree_and_is_isolated(self):
         self.outputs()
@@ -148,7 +159,9 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.assertFalse((cwd / ".git").exists())
         names = (self.logs / "env").read_text().split()
         # What sh adds for itself aside (PWD, SHLVL, _), only what the tool needs: no credential or setting.
-        self.assertEqual(set(names) - {"PWD", "SHLVL", "_"}, {"PATH", "HOME", "TMPDIR"})
+        self.assertEqual(set(names) - {"PWD", "SHLVL", "_"}, {"PATH", "HOME", "TMPDIR", "RAYON_NUM_THREADS"})
+        # A fixed share of the reviewer's cores, whatever the machine has.
+        self.assertEqual((self.logs / "threads").read_text(), str(scanners.TY_THREADS))
         argv = self.argv()
         self.assertEqual(argv[:2], ["check", "--project"])
         self.assertEqual(argv[argv.index("--project") + 1], str(cwd))
@@ -160,6 +173,51 @@ class TyScanTests(TyFixture, unittest.TestCase):
         config = Path(argv[argv.index("--config-file") + 1])
         self.assertFalse(config.is_relative_to(cwd))
         self.assertEqual((self.logs / "config.toml").read_text(), '[environment]\npython-version = "3.12"\n')
+
+    def test_the_tree_is_the_commit_whatever_the_repositorys_attributes_say(self):
+        self.outputs()
+        result = self.scan()
+        self.assertEqual(result["state"], "complete", result)
+        # Neither export-ignore nor export-subst applied: every regular blob is there as committed.
+        self.assertEqual((self.logs / "kept").read_text(), CALLER + "$Format:%H$\n")
+        blobs = subprocess.check_output(["git", "-C", str(self.root), "ls-tree", "-r", "--full-tree", self.head], text=True)
+        committed = {entry.split("\t")[1]: entry.split()[2] for entry in blobs.splitlines()
+                     if entry.split()[0] in ("100644", "100755")}
+        self.assertEqual(result["blobs"], committed)
+
+    def test_a_tree_beyond_the_entry_limit_is_not_materialized(self):
+        self.outputs()
+        with patch.object(scanners, "TY_ENTRIES_LIMIT", 5):
+            self.assertEqual(self.scan()["reason"], "source tree has too many entries")
+        self.assertFalse((self.logs / "argv").exists(), "nothing ran")
+        with patch.object(scanners, "TY_ENTRIES_LIMIT", 500):
+            self.assertEqual(self.scan()["state"], "complete")
+
+    def test_a_git_command_that_does_not_finish_is_timed_out_within_the_budget(self):
+        hanging = self.home / "git"
+        hanging.write_text("#!/bin/sh\necho $$ > {self.logs}/git-pid\nsleep 30\n".replace("{self.logs}", str(self.logs)))
+        hanging.chmod(0o755)
+        self.outputs()
+        with patch.object(scanners, "GIT_PROGRAM", str(hanging)):
+            started = time.monotonic()
+            result = self.scan(timeout=1)
+            self.assertEqual((result["state"], result["reason"]), ("could-not-check", "timed out"))
+            self.assertLess(time.monotonic() - started, 10)
+            with self.assertRaises(ProcessLookupError):
+                os.kill(int((self.logs / "git-pid").read_text()), 0)
+            # One Git command is bounded by its own allowance as well as by the review's remaining budget,
+            # which the materialization counts against: nothing is left for a scanner afterwards.
+            with patch.object(scanners, "TY_GIT_SECONDS", 1):
+                started = time.monotonic()
+                self.assertEqual(self.scan(timeout=30)["reason"], "timed out")
+                self.assertLess(time.monotonic() - started, 10)
+            started = time.monotonic()
+            checks = scanners.ty_checks(self.root, self.head, self.root, self.base, self.settings, [], time.monotonic() + 1)
+            self.assertEqual(checks, {("ty", "."): {"tool": "ty", "path": ".", "source": "local", "state": "could-not-check",
+                                                     "findings": [], "reason": "timed out"}})
+            self.assertLess(time.monotonic() - started, 10)
+            self.assertEqual(self.scan(timeout=0)["reason"], "static check time budget exhausted")
+        self.assertFalse((self.logs / "argv").exists(), "no scanner ran")
 
     def test_the_operators_configuration_reaches_the_scan(self):
         self.outputs()
@@ -213,12 +271,19 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.write_stub()
         self.outputs(head="pkg/caller.py:4:18: error[invalid-argument-type] Argument is incorrect\nFound 2 diagnostics\n")
         self.assertEqual(self.scan()["reason"], "unusable scan")
-        self.outputs(head="All checks passed!\nWARN No python files found under the given path(s)\n")
-        self.assertEqual(self.scan(), {"state": "complete", "findings": {}})
+        # ty's own word that it found nothing to check is not a pass.
+        self.outputs(head="WARN No python files found under the given path(s)\nAll checks passed!\n")
+        self.assertEqual(self.scan(), {"state": "could-not-check", "findings": {},
+                                       "reason": "scanner notice: No python files found under the given path(s)"})
+        self.outputs(head="WARN Something else\nWARN Another notice\nFound 0 diagnostics\n")
+        self.assertEqual(self.scan()["reason"], "scanner notice: Something else")
         self.outputs(head="/etc/passwd:1:1: error[invalid-argument-type] Argument is incorrect\nFound 1 diagnostic\n")
         self.assertEqual(self.scan()["reason"], "unusable scan", "a path outside the project is not mapped")
         with patch.object(scanners, "TY_TREE_LIMIT", 10):
             self.assertEqual(self.scan()["reason"], "source tree exceeds size limit")
+        # The report is read through a pipe and cut off at its bound, never spooled without end.
+        self.outputs(head="x" * (scanners.LIMIT + 1) + "\n")
+        self.assertEqual(self.scan()["reason"], "report exceeds size limit")
 
     def test_a_missing_scanner_is_incomplete(self):
         with patch.object(scan_cache, "executable", return_value=None):
@@ -259,10 +324,25 @@ class TyScanTests(TyFixture, unittest.TestCase):
         checks = scanners.ty_checks(self.root, self.head, self.root, self.base, self.settings, files, time.monotonic() + 30)
         self.assertEqual([r["change"] for r in checks["ty", "pkg/moved.py"]["findings"]], ["introduced"])
 
+    def test_a_diagnostic_moved_within_an_unchanged_file_is_introduced(self):
+        # Same rule and message on both revisions and as many on the head as on the base: only the line tells
+        # the one the change added from the one it fixed.
+        row = "pkg/legacy.py:{}:14: error[invalid-explicit-return] Return type does not match returned value\n"
+        self.outputs(base=row.format(1) + "Found 1 diagnostics\n", head=row.format(3) + "Found 1 diagnostics\n")
+        files = [source.File("pkg/api.py", "@@ -1,2 +1,2 @@\n def f(x: int) -> str:\n-    return x\n+    return x\n", "modified")]
+        checks = scanners.ty_checks(self.root, self.head, self.root, self.base, self.settings, files, time.monotonic() + 30)
+        self.assertEqual([(r["line"], r["change"]) for r in checks["ty", "pkg/legacy.py"]["findings"]], [(3, "introduced")])
+        self.assertEqual(checks["ty", "pkg/legacy.py"]["comparison"], "complete")
+        # A file the change touches (so not of the same blob) is compared as before: by count, where lines shift.
+        self.outputs(base=row.format(1) + "Found 1 diagnostics\n", head=row.format(1) + "Found 1 diagnostics\n")
+        checks = scanners.ty_checks(self.root, self.head, self.root, self.base, self.settings,
+                                    [*files, source.File("pkg/legacy.py", "", "modified")], time.monotonic() + 30)
+        self.assertEqual(sorted(checks), [("ty", ".")])
+
     def test_the_settings_are_validated(self):
         self.assertEqual(scanners.ty_settings({"python": "/opt/env"}), {"root": ".", "python_version": "3.12", "exclude": [], "python": "/opt/env"})
         for value in ({"python": "env"}, {"python": "/x", "python_version": "3.6"}, {"python": "/x", "python_version": 312},
-                      {"python": "/x", "root": "/abs"}, {"python": "/x", "root": "../up"}, {"python": "/x", "exclude": "tests"},
+                      {"python": "/x", "root": "/abs"}, {"python": "/x", "root": "../up"}, {"python": "/x", "root": 5}, {"python": "/x", "exclude": "tests"},
                       {"python": "/x", "exclude": ["../up"]}, {"python": "/x", "extra": 1}, [], "x"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "ty "):
                 scanners.ty_settings(value)
@@ -301,6 +381,23 @@ class RealTyTests(TyFixture, unittest.TestCase):
         # tree's own ignore file hides nothing from the check, and nothing old is reported as new.
         self.assertEqual(sorted(checks), [("ty", "pkg/caller.py")])
         print(f"\nreal ty: two scans of the fixture in {time.monotonic() - started:.2f}s")
+
+    def test_a_sub_root_is_checked_as_its_own_project_and_its_paths_keep_the_prefix(self):
+        # ty takes --project as the root of its import search path too: a directory that is a project of its own.
+        write(self.root, "lib/api.py", BASE_API)
+        write(self.root, "lib/caller.py", CALLER.replace("pkg.api", "api"))
+        self.base = commit(self.root, "base with a library")
+        write(self.root, "lib/api.py", HEAD_API)
+        self.head = commit(self.root, "head with a library")
+        self.settings.update(root="lib", exclude=["legacy.py"])
+        files = [source.File("lib/api.py", "@@ -1,2 +1,2 @@\n def f(x: int) -> str:\n-    return x\n+    return x\n", "modified")]
+        checks = scanners.ty_checks(self.root, self.head, self.root, self.base, self.settings, files, time.monotonic() + 60)
+        caller = checks["ty", "lib/caller.py"]
+        self.assertEqual([(r["line"], r["rule"], r["change"]) for r in caller["findings"]], [(5, "missing-attribute", "introduced")])
+        # Only the project is checked, and its paths, relative to the working directory, keep the root's
+        # prefix: the repository's own files, which have their diagnostics, are not in the report.
+        self.assertEqual(sorted(self.scan()["findings"]), ["lib/caller.py"])
+        self.assertEqual(sorted(self.scan("base")["findings"]), ["lib/api.py"])
 
     def test_a_missing_environment_is_incomplete(self):
         self.settings["python"] = str(self.home / "absent")
@@ -425,6 +522,17 @@ class TyReviewTests(unittest.TestCase):
         ty.assert_not_called()
         self.assertFalse(any(c["tool"] == "ty" for c in report.get("static_checks", [])))
 
+    def test_a_repo_review_with_ty_is_refused_rather_than_silently_skipped(self):
+        # Only a change review, or a local regular review with native evidence, runs the opt-in: anywhere else
+        # --ty would be accepted and nothing would run.
+        self.start(patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}))
+        args = cli.parser().parse_args(["--repo", str(self.root), "--base", self.base, "--head", self.head,
+                                        "--cache-dir", str(self.root / "cache"), "--max-input-tokens", "6000",
+                                        "--ty", json.dumps({"python": "/opt/env"})])
+        with self.assertRaisesRegex(source.ReviewError, "--ty needs --change"):
+            cli.run_request(args)
+
     def test_an_invalid_option_is_refused_at_the_command_line(self):
         with self.assertRaises(SystemExit), patch("sys.stderr"):
             cli.parser().parse_args(["--ty", '{"python": "relative"}'])
+
