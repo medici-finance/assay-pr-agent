@@ -676,8 +676,9 @@ class ConfigurationTests(unittest.TestCase):
         entries = [line for line in BASELINE.read_text().split("\n") if line.strip() and not line.startswith("#")]
         self.assertEqual(entries, sorted(entries))
         for entry in entries:
+            # The prefix up to the rule carries no position; a message may quote anything, such as `:12:34: `.
             self.assertRegex(entry, r"^src/cursor_pr/[\w./-]+: (error|warning)\[[a-z-]+\] \S")
-            self.assertNotRegex(entry, r":\d+:\d+: ")
+            self.assertNotRegex(entry[:entry.index("] ") + 2], r":\d+:\d+: ")
 
     def test_ci_streams_the_check_into_the_image_for_these_tests(self):
         script = PUBLISH.read_text()
