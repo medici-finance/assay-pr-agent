@@ -1147,14 +1147,16 @@ TY_MEMORY = 4 * 1024 * 1024 * 1024
 # second later; so a kill from elsewhere, such as the memory pressure of the reviewer's own cgroup, is
 # not mistaken for the clock.
 TY_CPU_SECONDS = TY_THREADS * TY_SECONDS
-# A reviewer started with a hard CPU limit below the bound keeps its own, stricter one: the bound is
-# clamped to it rather than refused, as raising a hard limit is what a process may not do.
+# The hard limit is a second above the clock, so that a scanner that goes on past SIGXCPU is ended
+# there and not at a hard limit of the reviewer's own that may be far higher. A reviewer started with
+# a hard CPU limit below the bound keeps its own, stricter one: the bound is clamped to it rather than
+# refused, as raising a hard limit is what a process may not do.
 TY_LIMIT = ("import os, resource, sys\n"
             "try:\n"
             "    cpu = int(sys.argv[2])\n"
             "    hard = resource.getrlimit(resource.RLIMIT_CPU)[1]\n"
             "    soft = min(cpu, hard) if hard != resource.RLIM_INFINITY else cpu\n"
-            "    hard = hard if hard != resource.RLIM_INFINITY else soft + 1\n"
+            "    hard = min(hard, soft + 1) if hard != resource.RLIM_INFINITY else soft + 1\n"
             # Clamped to the reviewer's own hard limit, the soft one stays a second below it where it can.
             "    soft = hard - 1 if soft == hard and soft > 0 else soft\n"
             "    resource.setrlimit(resource.RLIMIT_CPU, (soft, hard))\n"
@@ -1193,8 +1195,9 @@ def ty_settings(value):
     row.update(value)
     if not isinstance(row["root"], str) or (row["root"] != "." and not safe_path(row["root"])):
         raise ValueError("ty root must be a repository-relative directory")
-    if (not isinstance(row.get("python"), str) or len(row["python"]) > 4096 or not row["python"].isprintable()
-            or not re.fullmatch(r"/[^ ]*", row["python"])):
+    # One argument to ty, spaces and all; only an absolute path of printable characters.
+    python = row.get("python")
+    if not isinstance(python, str) or not python.startswith("/") or len(python) > 4096 or not python.isprintable():
         raise ValueError("ty python must be an absolute path on the reviewer")
     if not isinstance(row["python_version"], str) or not re.fullmatch(r"3\.(?:[7-9]|1[0-5])", row["python_version"]):
         raise ValueError("ty python_version must be a supported Python version such as 3.12")

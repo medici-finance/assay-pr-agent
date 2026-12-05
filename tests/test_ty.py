@@ -106,7 +106,7 @@ set -- $(cat {self.logs}/argv)
 while [ "$1" != --config-file ]; do shift; done
 cp "$2" {self.logs}/config.toml
 [ -f {self.home}/stderr.out ] && cat {self.home}/stderr.out >&2
-[ "{self.allocate}" -gt 0 ] && {sys.executable} -c "b'a' * ({self.allocate} * 1024 * 1024)"
+if [ "{self.allocate}" -gt 0 ]; then {sys.executable} -c "b'a' * ({self.allocate} * 1024 * 1024)" || exit 134; fi
 sleep {self.sleep}
 if grep -q -- '-> int' pkg/api.py; then cat {self.logs}/../head.out; else sleep {self.sleep_base}; cat {self.logs}/../base.out; fi
 [ "{self.signal}" -gt 0 ] && kill -{self.signal} $$
@@ -377,8 +377,22 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.assertEqual(self.scan()["state"], "complete", "unbounded, the allocation succeeds")
         with patch.object(scanners, "TY_MEMORY", 64 * 1024 * 1024):
             result = self.scan()
+        # The allocation fails and ends the scanner by its own status, as a program that cannot allocate
+        # ends by an abort: named, not a report of nothing read as one that could not be parsed.
         self.assertEqual(result["state"], "could-not-check")
-        self.assertRegex(result["reason"], r"^scanner exceeded its processor time$|^scanner exited with status (-9|-6|1|134)$")
+        self.assertEqual(result["reason"], "scanner exited with status 134")
+
+    def test_the_stub_ends_when_its_allocation_fails(self):
+        # What the Linux test depends on, where it can run: an allocation that fails ends the stub with
+        # its own status before it reports anything, whichever interpreter does the allocating.
+        self.outputs()
+        self.allocate = 200
+        failing = self.home / "failing-python"
+        failing.write_text("#!/bin/sh\nexit 1\n")
+        failing.chmod(0o755)
+        with patch.object(sys, "executable", str(failing)):
+            self.write_stub()
+        self.assertEqual(self.scan()["reason"], "scanner exited with status 134")
 
     def test_the_stub_allocates_what_the_fixture_says_when_written(self):
         # The stub is written from the fixture's attributes at that moment: one written while the
@@ -437,6 +451,14 @@ class TyScanTests(TyFixture, unittest.TestCase):
         proc = subprocess.run(under, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stderr)
         self.assertEqual(marker.read_text(), "(1, 2)")
+        # A hard limit of the reviewer's own above the bound does not widen the second above the clock:
+        # a scanner that goes on past SIGXCPU ends there all the same.
+        marker.unlink()
+        # (30 seconds, as macOS takes no higher hard limit.)
+        wide = under[:2] + ['ulimit -t 30 && exec "$@"'] + under[3:]
+        proc = subprocess.run(wide, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
+        self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stderr)
+        self.assertEqual(marker.read_text(), "(7, 8)")
         # A bound that cannot be set is refused by a status of its own, not a scanner that runs without it.
         refused = subprocess.run([sys.executable, "-I", "-c", scanners.TY_LIMIT, "1", "x", sys.executable, "-c", "print('ran')"],
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
@@ -582,7 +604,10 @@ class TyScanTests(TyFixture, unittest.TestCase):
 
     def test_the_settings_are_validated(self):
         self.assertEqual(scanners.ty_settings({"python": "/opt/env"}), {"root": ".", "python_version": "3.12", "exclude": [], "python": "/opt/env"})
-        for value in ({"python": "env"}, {"python": "/x", "python_version": "3.6"}, {"python": "/x", "python_version": 312},
+        # One argument to ty, so a space in the environment's path is nothing special.
+        self.assertEqual(scanners.ty_settings({"python": "/opt/Python Envs/project"})["python"], "/opt/Python Envs/project")
+        for value in ({"python": "env"}, {"python": "rel env"}, {"python": "/x\n"}, {"python": "/x\ty"}, {"python": ""},
+                      {"python": "/x", "python_version": "3.6"}, {"python": "/x", "python_version": 312},
                       {"python": "/x", "root": "/abs"}, {"python": "/x", "root": "../up"}, {"python": "/x", "root": 5}, {"python": "/x", "exclude": "tests"},
                       {"python": "/x", "exclude": ["../up"]}, {"python": "/x", "extra": 1}, [], "x"):
             with self.subTest(value=value), self.assertRaisesRegex(ValueError, "ty "):
