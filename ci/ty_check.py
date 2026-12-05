@@ -101,17 +101,22 @@ def key(diagnostic):
 
 
 def escape(text):
+    """What a command's data holds: the runner reads `%`, a carriage return and a line break in it."""
     return text.replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
 
 
+def escape_property(text):
+    """What a command's property holds: the runner also ends a property at a comma or `::`, and reads
+    `%2C` and `%3A` back as the characters."""
+    return escape(text).replace(":", "%3A").replace(",", "%2C")
+
+
 def annotation(diagnostic):
-    """The diagnostic as a workflow command with its place, or None when its path could not be read as
-    one: the runner separates properties with commas and ends them at `::`, and offers no escape."""
+    """The diagnostic as a workflow command with its place. The path is a property, so a comma or a
+    colon in it is escaped; the message is the command's data, where neither means anything."""
     match = DIAGNOSTIC.match(diagnostic)
-    if "," in match["path"] or "::" in match["path"]:
-        return None
     return ("::warning file=%s,line=%s,col=%s,title=%s::%s" % (
-        escape(match["path"]), match["line"], match["column"],
+        escape_property(match["path"]), match["line"], match["column"],
         escape("ty %s[%s]" % (match["severity"], match["rule"])), escape(match["message"])))
 
 
@@ -310,10 +315,7 @@ def main(argv=None):
             added[kind] -= 1
             print("  " + plain(line))
             if actions:
-                if annotation(line):
-                    print(annotation(line))
-                else:
-                    print("  (not annotated: GitHub could not read this path as one)")
+                print(annotation(line))
         print("\nRead each one: fix the code, or, when the code is right and ty cannot tell, add it to "
               "the baseline with `--update-baseline` in the same change.")
         if actions:

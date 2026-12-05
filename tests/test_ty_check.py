@@ -241,15 +241,17 @@ class ReportTests(unittest.TestCase):
         self.assertIn("1 diagnostics (1 errors, 0 warnings); 1 new", run.stdout)
         self.assertIn("::warning file=src/a.py,line=1,col=5,", run.stdout)
 
-    def test_a_path_github_could_not_read_as_a_property_is_listed_and_not_annotated(self):
-        for path in ("src/a,b.py", "src/a::b.py"):
+    def test_a_path_with_a_comma_or_a_colon_pair_is_annotated_at_its_place(self):
+        # The runner separates properties with commas and ends them at `::`; it reads %2C and %3A back.
+        for path, escaped in (("src/a,b.py", "src/a%2Cb.py"), ("src/a::b.py", "src/a%3A%3Ab.py")):
             with self.subTest(path=path):
                 [line] = [ONE.replace("src/a.py", path)]
                 run, _ = check(lines([line]), 1, env_extra={"GITHUB_ACTIONS": "true"})
                 self.assertEqual(run.returncode, 0, run.stderr)
                 self.assertIn("\n  " + line + "\n", run.stdout)
-                self.assertNotIn("::warning", run.stdout)
-                self.assertIn("  (not annotated: GitHub could not read this path as one)", run.stdout)
+                self.assertIn("\n::warning file=%s,line=1,col=5,title=ty error[invalid-assignment]::"
+                              "Cannot assign to a method\n" % escaped, run.stdout)
+                self.assertEqual(run.stdout.count("::warning"), 1)
                 # With some occurrences known, the one warning keeps the path out of its properties.
                 later = line.replace(":1:5:", ":9:3:")
                 known = KNOWN_ONE.replace("src/a.py", path)
