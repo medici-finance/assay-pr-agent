@@ -525,7 +525,7 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
     return True
 
 
-def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
+def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None, *, mark_waiting=None):
     """Check current writer access for new and queued writer requests, in one fair queue with one cap.
 
     intake holds (project, candidates, listed, still_open) per project read this cycle; queued holds
@@ -534,7 +534,8 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
     counting from when it was first seen, and every item that gets a read moves to the back. At most
     REQUESTS_PER_CYCLE forge API requests run, each check charged the most requests it can send: role checks,
     author recoveries and GitLab note reads. The rest wait
-    for the next cycle. dispatch(project, job, allowed) settles or starts a queued request."""
+    for the next cycle. dispatch(project, job, allowed) settles or starts a queued request.
+    mark_waiting marks the requests this turn accepted before it dispatches a new one."""
     order = jobs.read_order
     present, notes = {}, {}  # Dicts, so arrival turns follow the listing order.
     for project, candidates, _, _ in intake:
@@ -605,6 +606,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
             # Within the group, notes are served by when each was last read, new ones from their arrival.
             ordered = sorted(comments, key=lambda comment: order[key + (comment,)]) if gitlab else list(comments)
             noted = 0
+            accepted = []
             for comment in ordered:
                 note_key = key + (comment,)
                 if decision is False:
@@ -626,10 +628,14 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                         settled = False
                     else:
                         order.pop(note_key, None)
-                        if recorded and gitlab:
-                            # The new review waits for its own read: the group keeps its turn as a dispatch
-                            # item instead of arriving again behind newer work.
-                            settled = False
+                        if recorded:
+                            accepted.append((project, number, comment))
+                            if gitlab:
+                                # The new review waits for its own read: the group keeps its turn as a dispatch
+                                # item instead of arriving again behind newer work.
+                                settled = False
+            if accepted and mark_waiting is not None:
+                mark_waiting(accepted)
             if not gitlab and decision is not None and dispatch is not None:
                 dispatch_queued()
             if settled:

@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 
 import httpx
 
-from cursor_pr import cli, discovery, requester_access
+from cursor_pr import acknowledge, cli, discovery, requester_access
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle, run_review
 
@@ -734,6 +734,91 @@ class RequesterAccessTests(unittest.TestCase):
         with sqlite3.connect(jobs.path) as db:
             self.assertEqual(db.execute("SELECT status FROM requests").fetchall(), [("failed",)])
         ack.finished.assert_called_once_with(self.github, 3, 81, "failed")
+
+    def test_new_github_writer_requests_are_marked_before_the_first_review_starts(self):
+        project = self.github
+        jobs = Jobs(self.state)
+        ack = acknowledge.Acknowledgement(jobs, self.state)
+        since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        notes = [self.review_note(project, 3, 42, comment) for comment in (81, 82)]
+        events = []
+
+        def mark(project, number, comment, deadline):
+            events.append(("mark", comment, jobs.acknowledgement((project.key, number, comment))))
+
+        def review(project, number, state):
+            events.append(("review", [comment for _, _, comment, _ in jobs.queued()]))
+            return "reviewed"
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(requester_access, "allowed", return_value=True) as role, \
+             patch.object(acknowledge, "add", side_effect=mark), \
+             patch.object(acknowledge, "remove"), patch.object(acknowledge, "thank"):
+            cycle({project.key: project}, self.state, jobs, since, review, ack)
+
+        role.assert_called_once_with(project, 3, 42)
+        self.assertEqual(events, [("mark", 81, (0, 0)), ("mark", 82, (0, 0)), ("review", [82])])
+        self.assertEqual(jobs.queued(), [(project.key, 3, 82, 42)])
+
+    def test_writer_markers_share_the_remaining_cycle_budget(self):
+        project = self.github
+        jobs = Jobs(self.state)
+        jobs.enqueue(project.key, 2, 80, acknowledge=True, author=41)
+        ack = acknowledge.Acknowledgement(jobs, self.state)
+        since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        notes = [self.review_note(project, 3, 42, comment) for comment in (81, 82)]
+        clock = 100.0
+        marked = []
+
+        def role(project, number, author):
+            nonlocal clock
+            if number == 2:
+                return None
+            clock += 600  # Time outside the marker passes does not use their budget.
+            return True
+
+        def mark(project, number, comment, deadline):
+            nonlocal clock
+            marked.append((comment, deadline - clock))
+            clock += 12 if comment == 80 else deadline - clock
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(requester_access, "allowed", side_effect=role), \
+             patch.object(acknowledge.time, "monotonic", side_effect=lambda: clock), \
+             patch.object(acknowledge, "add", side_effect=mark), \
+             patch.object(acknowledge, "remove"), patch.object(acknowledge, "thank"):
+            cycle({project.key: project}, self.state, jobs, since, Mock(return_value="reviewed"), ack)
+
+        self.assertEqual(marked, [(80, acknowledge.BUDGET_SECONDS), (81, acknowledge.BUDGET_SECONDS - 12)])
+        self.assertEqual([comment for _, _, comment, _ in jobs.queued()], [80, 82])
+
+    def test_new_gitlab_writer_request_is_marked_before_its_next_cycle_review(self):
+        project = self.gitlab
+        jobs = Jobs(self.state)
+        ack = acknowledge.Acknowledgement(jobs, self.state)
+        since = {project.key: datetime(2026, 1, 1, tzinfo=timezone.utc)}
+        notes = [self.review_note(project, 3, 42, 81)]
+        review = Mock(return_value="reviewed")
+
+        with patch.object(discovery, "open_changes", return_value=([3], True)), \
+             patch.object(discovery, "comment_threads", return_value=({3: notes}, True)), \
+             patch.object(discovery, "verified_gitlab_note", return_value={"id": 81}) as note_read, \
+             patch.object(requester_access, "allowed", return_value=True) as role, \
+             patch.object(acknowledge, "add") as mark, \
+             patch.object(acknowledge, "remove"), patch.object(acknowledge, "thank"):
+            cycle({project.key: project}, self.state, jobs, since, review, ack)
+            review.assert_not_called()
+            self.assertEqual([call.args[:3] for call in mark.call_args_list], [(project, 3, 81)])
+            self.assertEqual(jobs.queued(), [(project.key, 3, 81, 42)])
+
+            cycle({project.key: project}, self.state, jobs, since, review, ack)
+
+        mark.assert_called_once()
+        review.assert_called_once_with(project, 3, self.state)
+        self.assertEqual(role.call_count, 2)
+        note_read.assert_called_once()
 
     def test_slow_writer_intake_checks_wait_until_queued_reviews_have_run(self):
         numeric = project_from(dict(provider="github", url="https://github.com/acme/numeric",
