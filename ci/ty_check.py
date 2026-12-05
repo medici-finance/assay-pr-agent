@@ -243,9 +243,8 @@ def main(argv=None):
     except subprocess.TimeoutExpired as error:
         print("ty did not finish within %s seconds. This is not a type diagnostic." % error.timeout,
               file=sys.stderr)
-        # What ty wrote before it stalled is bytes, whatever the run's text mode.
-        show(*(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
-               for stream in (error.stdout, error.stderr) if stream))
+        # What ty wrote before it stalled is bytes.
+        show(*(decode(stream) for stream in (error.stdout, error.stderr) if stream))
         return FAILED
     # The first line of the version only: the rest of what ty wrote is not printed unindented.
     shown = (lines(version.stdout) or [""])[0].strip()
@@ -272,8 +271,7 @@ def main(argv=None):
     except subprocess.TimeoutExpired as error:
         print("ty did not finish within %s seconds. This is not a type diagnostic." % error.timeout,
               file=sys.stderr)
-        show(*(stream.decode("utf-8", errors="replace") if isinstance(stream, bytes) else stream
-               for stream in (error.stdout, error.stderr) if stream))
+        show(*(decode(stream) for stream in (error.stdout, error.stderr) if stream))
         return FAILED
     parsed = parse(report.stdout) if report.returncode in (0, 1) else None
     if parsed is None:
