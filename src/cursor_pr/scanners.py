@@ -1127,9 +1127,11 @@ TY_TREE_LIMIT = 256 * 1024 * 1024
 TY_ENTRIES_LIMIT = 20000
 # Wall time one Git command that reads a tree may take, within the scan's own budget.
 TY_GIT_SECONDS = 30
-# Most directories a path may be nested in, and the most path text, folded for the collision check, the
-# reviewer keeps of a tree: what it holds of the tree grows with both.
+# Most directories a path may be nested in, the most directories and the most path text, folded for the
+# collision check, the reviewer keeps of a tree: what it holds of the tree grows with each. The count
+# is of directories, for each costs its two entries whatever the length of its name.
 TY_PATH_DEPTH = 64
+TY_DIRECTORIES = 50000
 TY_PATHS_LIMIT = 16 * 1024 * 1024
 # Threads ty may use: a scan takes a fixed share of the reviewer, not every core it finds. ty has no
 # option for it; this is the variable its thread pool reads.
@@ -1151,8 +1153,11 @@ TY_LIMIT = ("import os, resource, sys\n"
             "try:\n"
             "    cpu = int(sys.argv[2])\n"
             "    hard = resource.getrlimit(resource.RLIMIT_CPU)[1]\n"
-            "    cpu = min(cpu, hard) if hard != resource.RLIM_INFINITY else cpu\n"
-            "    resource.setrlimit(resource.RLIMIT_CPU, (cpu, cpu + 1 if hard == resource.RLIM_INFINITY else hard))\n"
+            "    soft = min(cpu, hard) if hard != resource.RLIM_INFINITY else cpu\n"
+            "    hard = hard if hard != resource.RLIM_INFINITY else soft + 1\n"
+            # Clamped to the reviewer's own hard limit, the soft one stays a second below it where it can.
+            "    soft = hard - 1 if soft == hard and soft > 0 else soft\n"
+            "    resource.setrlimit(resource.RLIMIT_CPU, (soft, hard))\n"
             "except (ValueError, OSError):\n"
             "    # Without the bound the scanner would run on the kernel's clocks alone: refused, and named.\n"
             "    os.write(2, b\"ty: could not bound its processor time\\n\")\n"
@@ -1337,7 +1342,7 @@ def _materialize(root, revision, tree, deadline):
     alone: `ls-tree -l` lists the commit's entries with their sizes and `cat-file --batch` streams each
     blob, so no attribute of the repository (`export-ignore`, `export-subst`, filters), no working tree and
     no link is consulted. Both are read in pieces under the deadline, and the entries, the bytes and the
-    paths are bounded as they come: the size is known from the listing before a byte is written. Returns {path: blob id} of the files written. The read-only bits are undone by
+    paths, directories and bytes are bounded as they come: the size is known from the listing before a byte is written. Returns {path: blob id} of the files written. The read-only bits are undone by
     the removal of the directory the tree is in (tempfile's own, from Python 3.12)."""
     entries, files, directories, walked, counted, total, sizes, held = [], set(), {}, {}, 0, 0, {}, 0
     with _git(root, ["ls-tree", "-z", "-r", "-l", "--full-tree", revision], deadline) as out:
@@ -1394,6 +1399,8 @@ def _materialize(root, revision, tree, deadline):
                     raise _Refused("source tree has an unusable path")
                 else:
                     directories[folded] = prefix
+                    if len(directories) > TY_DIRECTORIES:
+                        raise _Refused("source tree has too many directories")
                     held += len(folded)
                 walked[prefix] = len(directories)
             files.add(full)

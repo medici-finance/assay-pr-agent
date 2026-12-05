@@ -422,13 +422,15 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.assertEqual(marker.read_text(), "7")
         self.assertEqual(scanners.TY_CPU_SECONDS, scanners.TY_THREADS * scanners.TY_SECONDS)
         # A reviewer under a hard processor-time limit of its own keeps that stricter one: the wrapper
-        # clamps its bound to it instead of failing to raise the limit, and the scanner still runs.
+        # clamps its bound to it instead of failing to raise the limit, and the scanner still runs, with
+        # the clock (SIGXCPU, the soft limit) still a second before the hard one.
         marker.unlink()
         under = ["/bin/sh", "-c", 'ulimit -t 2 && exec "$@"', "sh", sys.executable, "-I", "-c", scanners.TY_LIMIT,
-                 str(scanners.TY_MEMORY), "7", sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ran')"]
+                 str(scanners.TY_MEMORY), "7", sys.executable, "-c",
+                 "import resource; open(%r, 'w').write(repr(resource.getrlimit(resource.RLIMIT_CPU)))" % str(marker)]
         proc = subprocess.run(under, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
         self.assertEqual((proc.returncode, proc.stderr), (0, ""), proc.stderr)
-        self.assertEqual(marker.read_text(), "ran")
+        self.assertEqual(marker.read_text(), "(1, 2)")
         # A bound that cannot be set is refused by a status of its own, not a scanner that runs without it.
         refused = subprocess.run([sys.executable, "-I", "-c", scanners.TY_LIMIT, "1", "x", sys.executable, "-c", "print('ran')"],
                                  stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30)
@@ -493,8 +495,16 @@ class TyScanTests(TyFixture, unittest.TestCase):
         self.assertEqual(self.scan()["state"], "complete")
         with patch.object(scanners, "TY_PATH_DEPTH", 1):
             self.assertEqual(self.scan()["reason"], "source tree has an unusable path")
-        # So is the path text the reviewer keeps of the tree, folded for this very check.
+        # So is the path text the reviewer keeps of the tree, folded for this very check, and so is the
+        # number of directories, each of which costs its entries whatever its name's length.
         with patch.object(scanners, "TY_PATHS_LIMIT", 40):
+            self.assertEqual(self.scan()["reason"], "source tree has too many directories")
+        listed = subprocess.check_output(["git", "-C", str(self.root), "ls-tree", "-r", "--name-only", "-z", self.head])
+        directories = {str(parent) for name in listed.split(b"\0") if name
+                       for parent in Path(name.decode()).parents if str(parent) != "."}
+        with patch.object(scanners, "TY_DIRECTORIES", len(directories)):
+            self.assertEqual(self.scan()["state"], "complete", self.scan())
+        with patch.object(scanners, "TY_DIRECTORIES", len(directories) - 1):
             self.assertEqual(self.scan()["reason"], "source tree has too many directories")
 
     def test_a_missing_scanner_is_incomplete(self):
