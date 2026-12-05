@@ -1376,9 +1376,8 @@ def _materialize(root, revision, tree, deadline):
             # of a directory are one directory: refuse rather than let a later blob overwrite an earlier
             # one, a directory be written where a file is, or two directories be checked as one. What is
             # kept is each directory's folded name to its first spelling, bounded as it comes. A prefix
-            # walked since the last directory was added was compared with every directory there is, so
-            # the walk stops there; otherwise every component is compared again, for a spelling of one of
-            # them may have arrived in between.
+            # compared since the last directory was added was compared with every directory there is and
+            # is not folded again; any other is, for a spelling of it may have arrived in between.
             full = unicodedata.normalize("NFC", name).casefold()
             if full in files or full in directories:
                 raise _Refused("source tree has an unusable path")
@@ -1386,17 +1385,17 @@ def _materialize(root, revision, tree, deadline):
             for part in parts[:-1]:
                 prefix = f"{prefix}/{part}" if prefix else part
                 if walked.get(prefix) == len(directories):
-                    break
-                walked[prefix] = len(directories)
+                    continue
                 folded = unicodedata.normalize("NFC", prefix).casefold()
                 if folded in directories:
                     if directories[folded] != prefix:
                         raise _Refused("source tree has an unusable path")
-                    continue
-                if folded in files:
+                elif folded in files:
                     raise _Refused("source tree has an unusable path")
-                directories[folded] = prefix
-                held += len(folded)
+                else:
+                    directories[folded] = prefix
+                    held += len(folded)
+                walked[prefix] = len(directories)
             files.add(full)
             held += len(full)
             if held > TY_PATHS_LIMIT:
