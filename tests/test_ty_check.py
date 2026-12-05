@@ -329,8 +329,8 @@ class FailedRunTests(unittest.TestCase):
                                     "x ##[warning]title=forged")
         self.assertEqual(run.returncode, 2)
         self.assertEqual(run.stdout, "")
-        self.assertIn("\n  ty failed\n    \::stop-commands::\n  \::error file=x::forged\n"
-                      "  x ##\[warning]title=forged\n", run.stderr)
+        self.assertIn("\n  ty failed\n    \\::stop-commands::\n  \\::error file=x::forged\n"
+                      "  x ##\\[warning]title=forged\n", run.stderr)
         for line in run.stderr.splitlines():
             self.assertFalse(line.lstrip().startswith("::"), line)
             self.assertNotIn("##[", line)
@@ -344,7 +344,7 @@ class FailedRunTests(unittest.TestCase):
         quoted = ONE + " ##[error]title=forged"
         run, _ = check(lines([quoted]), 1, baseline=(KNOWN_ONE,), env_extra={"GITHUB_ACTIONS": "true"})
         self.assertEqual(run.returncode, 0, run.stderr)
-        self.assertIn("\n  " + ONE + " ##\[error]title=forged\n", run.stdout)
+        self.assertIn("\n  " + ONE + " ##\\[error]title=forged\n", run.stdout)
         # The annotation is the script's own command; its message is the command's data.
         [annotation] = [line for line in run.stdout.splitlines() if line.startswith("::")]
         self.assertTrue(annotation.startswith("::warning file=src/a.py,line=1,col=5,title=ty error[invalid-"
@@ -355,7 +355,7 @@ class FailedRunTests(unittest.TestCase):
         run, _ = check(lines([ONE]), 1, baseline=(KNOWN_ONE,), version=VERSION + " ##[error]title=forged")
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertNotIn("##[", run.stdout)
-        self.assertIn("ty %s (abc 2026-01-01) ##\[error]title=forged: 1 diagnostics" % PINNED, run.stdout)
+        self.assertIn("ty %s (abc 2026-01-01) ##\\[error]title=forged: 1 diagnostics" % PINNED, run.stdout)
 
     def test_stderr_that_is_not_text_is_shown_without_a_traceback(self):
         run, _ = check([], 1, baseline=(), before="printf '\\377\\n' >&2;")
@@ -578,6 +578,24 @@ class ConfigurationTests(unittest.TestCase):
         self.assertEqual(run.stdout, "")
         self.assertIn("ty wrote to its error output beside its report, so it did not check everything. "
                       "This is not a type diagnostic.\n  warn: src/a.py could not be read", run.stderr)
+
+    def test_a_configuration_that_leaves_ty_nothing_to_check_fails_instead_of_passing(self):
+        # ty 1.2.0 writes this beside `All checks passed!` when its include is empty or its exclude
+        # covers everything, so the baseline is not reported as resolved.
+        run, written = check(["All checks passed!"], 0, baseline=[KNOWN_ONE],
+                             cause="WARN No python files found under the given path(s)")
+        self.assertEqual(run.returncode, 2, run.stderr)
+        self.assertEqual(run.stdout, "")
+        self.assertIn("WARN No python files found under the given path(s)", run.stderr)
+
+    def test_a_carriage_return_inside_a_diagnostic_does_not_split_it(self):
+        # ty quotes source text, which may hold a bare carriage return; it is not a line break here.
+        whole = "src/a.py:1:5: error[invalid-assignment] Cannot assign to a method\rwith a CR"
+        run, _ = check([whole, "Found 1 diagnostics"], 1, baseline=())
+        self.assertEqual(run.returncode, 0, run.stderr)
+        self.assertIn("\n  src/a.py:1:5: error[invalid-assignment] Cannot assign to a method\\rwith a CR\n",
+                      run.stdout)
+        self.assertIn("1 diagnostics (1 errors, 0 warnings); 1 new", run.stdout)
 
     def test_the_baseline_is_not_written_from_a_report_ty_wrote_notices_beside(self):
         run, written = check(lines([ONE]), 1, baseline=(), arguments=("--update-baseline",),

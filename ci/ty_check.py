@@ -49,10 +49,18 @@ def ty_command(override):
     return str(beside) if beside.is_file() else None
 
 
+def decode(stream):
+    """A run's output as text. Nothing else is done to it: in particular no line break is translated,
+    so a carriage return inside a diagnostic (ty quotes source text) stays in it."""
+    return "" if stream is None else stream.decode("utf-8", errors="replace")
+
+
 def run(command, *arguments, timeout=None):
     """Runs ty from the repository root, for at most `timeout` seconds (TIMEOUT when not given)."""
-    return subprocess.run([command, *arguments], cwd=ROOT, capture_output=True, text=True,
-                          encoding="utf-8", errors="replace", timeout=TIMEOUT if timeout is None else timeout)
+    report = subprocess.run([command, *arguments], cwd=ROOT, capture_output=True,
+                            timeout=TIMEOUT if timeout is None else timeout)
+    report.stdout, report.stderr = decode(report.stdout), decode(report.stderr)
+    return report
 
 
 def lines(text):
@@ -278,7 +286,9 @@ def main(argv=None):
         return FAILED
     if report.stderr.strip():
         # What ty says outside its report, such as a file it could not read, means it did not check
-        # everything: the report is compared with nothing, and no baseline is written from it.
+        # everything: the report is compared with nothing, and no baseline is written from it. A
+        # configuration that leaves ty no file to check is caught here: ty 1.2.0 then writes
+        # `WARN No python files found under the given path(s)` beside `All checks passed!`.
         print("ty wrote to its error output beside its report, so it did not check everything. This is "
               "not a type diagnostic.", file=sys.stderr)
         show(report.stderr)
