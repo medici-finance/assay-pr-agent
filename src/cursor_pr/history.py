@@ -248,7 +248,9 @@ def advisory_row(advisory):
     if not coupled and len(quoted_path) <= room:
         # Keep a short detail intact, or reserve enough space for an excerpt.
         evidence_reserve = min(COMPACT_EXCERPT_CHARS, evidence_reserve)
-    path_room = max(COMPACT_EXCERPT_CHARS, room - evidence_reserve)
+    # When coupling evidence fills the row, keep a quarter of the compact space for the source.
+    source_share = room // 4 if coupled else COMPACT_EXCERPT_CHARS
+    path_room = max(source_share, room - evidence_reserve)
     if len(quoted_path) > path_room:
         identifier = f" (path {hashlib.sha256(path.encode()).hexdigest()[:10]})"
         quoted_path = fenced_excerpt(path, path_room - len(identifier), keep_ends=True) + identifier

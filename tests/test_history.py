@@ -279,6 +279,22 @@ class HistoryTests(unittest.TestCase):
                 self.assertIn(last_partner, row)
                 self.assertLessEqual(len(row), 500)
 
+    def test_coupling_summary_keeps_a_readable_source_path_with_long_evidence(self):
+        path = "packages/review_agent/scanners/qualgen_signals/fixtures/open_request/metadata.py"
+        first = "tests/test_first_partner.py"
+        last = "tests/test_last_partner.py"
+        detail = f"historically coupled to {first}, " + "tests/test_other_partner.py, " * 24 + last
+        result = {"state": "complete", "unscreened": [], "advisories": [
+            {"kind": "coupling-partner", "path": path, "detail": detail}
+        ]}
+
+        row = history.summary(result)[2]
+        self.assertIn(f"` {path} `", row)
+        self.assertIn(first, row)
+        self.assertIn(last, row)
+        self.assertIn("…", row)
+        self.assertLessEqual(len(row), 500)
+
     def test_an_answer_in_another_format_leaves_the_screen_unavailable(self):
         head = self.snapshot()
         entry = dict(path="partner.py", could_not_screen=False, advisories=[{"kind": "coupling-partner", "detail": "PRIVATE-MARKER"}])
