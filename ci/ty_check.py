@@ -50,9 +50,9 @@ def ty_command(override):
 
 
 def decode(stream):
-    """A run's output as text. Nothing else is done to it: in particular no line break is translated,
-    so a carriage return inside a diagnostic (ty quotes source text) stays in it."""
-    return "" if stream is None else stream.decode("utf-8", errors="replace")
+    """A run's output as text, with a CRLF ending a line made LF. Nothing else is translated, so a
+    carriage return inside a diagnostic (ty quotes source text) stays in it."""
+    return "" if stream is None else stream.decode("utf-8", errors="replace").replace("\r\n", "\n")
 
 
 def run(command, *arguments, timeout=None):
@@ -172,9 +172,9 @@ def read_baseline(baseline):
         raise OSError("%s cannot be read: %s" % (baseline, error.strerror))
     if not stat.S_ISREG(details.st_mode):
         raise OSError("%s is not a regular file" % baseline)
-    # Read as bytes and decoded without translating line breaks, as ty's report is: an entry holds a
-    # carriage return the way the report did.
-    return collections.Counter(line for line in lines(baseline.read_bytes().decode("utf-8-sig"))
+    # Read as bytes and decoded the way ty's report is, so an entry holds a carriage return the way
+    # the report did; a CRLF ending still ends a line, as a checkout with autocrlf writes the file.
+    return collections.Counter(line for line in lines(baseline.read_bytes().decode("utf-8-sig").replace("\r\n", "\n"))
                                if line.strip() and not line.startswith("#"))
 
 

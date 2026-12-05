@@ -69,7 +69,9 @@ def check(report, code, *, baseline=None, version=VERSION, version_code=0,
         env = {"PATH": os.environ["PATH"]}
         env.update(env_extra or {})
         run = subprocess.run([sys.executable, str(SCRIPT), "--ty", str(ty), "--baseline", str(baseline_file),
-                              *arguments], cwd=str(ROOT), capture_output=True, text=True, timeout=timeout, env=env)
+                              *arguments], cwd=str(ROOT), capture_output=True, timeout=timeout, env=env)
+        # The script's output is not translated either, so a raw carriage return in it would be seen.
+        run.stdout, run.stderr = run.stdout.decode(), run.stderr.decode()
         return run, baseline_file.read_bytes().decode() if baseline_file.exists() else None
 
 
@@ -587,11 +589,23 @@ class ConfigurationTests(unittest.TestCase):
         empty = "pyproject.toml:44:11: warning[empty-include] Empty include matches no files: This `include` list is empty"
         for report, code in (["All checks passed!"], 0), ([empty, "Found 1 diagnostic"], 1):
             with self.subTest(code=code):
-                run, written = check(report, code, baseline=[KNOWN_ONE], cause=notice)
+                run, written = check(report, code, baseline=[KNOWN_ONE], cause=notice, arguments=["--update-baseline"])
                 self.assertEqual(run.returncode, 2, run.stderr)
                 self.assertEqual(run.stdout, "")
                 self.assertIn(notice, run.stderr)
                 self.assertEqual(written, "# known\n" + KNOWN_ONE + "\n")
+
+    def test_a_baseline_checked_out_with_crlf_endings_reads_as_the_lf_one(self):
+        # A checkout with autocrlf writes CRLF; the entries are the same ones.
+        entry = KNOWN_ONE + "\rwith a CR"
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline_file = Path(tmp, "baseline.txt")
+            baseline_file.write_bytes(("# known\r\n" + KNOWN_ONE + "\r\n" + entry + "\r\n").encode())
+            run = subprocess.run([sys.executable, str(SCRIPT), "--ty", write_ty(tmp, lines([ONE]), 1),
+                                  "--baseline", str(baseline_file)], cwd=str(ROOT), capture_output=True,
+                                 timeout=30, env={"PATH": os.environ["PATH"]})
+            self.assertEqual(run.returncode, 0, run.stderr.decode())
+            self.assertIn("1 diagnostics (1 errors, 0 warnings); 0 new, 1 resolved, 1 in ", run.stdout.decode())
 
     def test_a_baseline_entry_that_holds_a_carriage_return_round_trips_as_one(self):
         # Written without translating line breaks, so it must be read the same way.

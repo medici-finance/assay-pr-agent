@@ -78,8 +78,8 @@ uv run --frozen --python 3.12 python ci/ty_check.py
 
 It names the diagnostics a change added, and exits 0 as long as ty checked everything. It exits 2
 when ty could not check: an invalid configuration, a failed run, a run that wrote to its error
-output beside its report (a file it could not read, so the report is not the whole of `src/`), or
-output it cannot read. It also exits 2 when the baseline cannot be read or written. That is a
+output beside its report (a file it could not read, so the report is not the whole of `src/`; or a
+configuration that leaves ty no file to check), or output it cannot read. It also exits 2 when the baseline cannot be read or written. That is a
 broken check rather than a type error, and is fixed like a failing test. The same check runs on
 pull requests and on `main` whenever `src/`, `pyproject.toml`, `ty.toml`, `uv.lock` or the
 check's own files change ([`.github/workflows/ty.yml`](.github/workflows/ty.yml)). A new diagnostic is a warning
