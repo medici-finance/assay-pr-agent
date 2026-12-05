@@ -279,11 +279,13 @@ def survey(files):
     return {"lines": sum(row["added"] + row["deleted"] for row in rows),
             "to_read": sum(k["added"] + k["deleted"] for k in kinds if k["read"]),
             "categories": kinds, "files": rows, "no_text": sorted(f.path for f in files if f.absent),
+            # A deleted file with no patch can still have unknown line counts, even though it has no head text to review.
+            "line_counts_unavailable": sorted(f.path for f in files if f.absent and not f.known_no_text),
             # A file that is gone is not shown to the model, and the panels name only what is read
             # first and the tests. A deleted workflow or document would be named nowhere.
             "deleted": sorted(f.path for f in files if gone(f.status)
                               and category(f.path, f.patch, f.status) not in READ | {"Tests"}),
-            "unread_unknown": sorted(f.path for f in files if f.absent and not gone(f.status) and unknown_kind(f)),
+            "unread_unknown": sorted(f.path for f in files if f.patch_unavailable and unknown_kind(f)),
             "generated": sorted(f.path for f in files if by_content(f.path, f.patch, f.status)),
             # A file moved without a changed line has no row in the chart, which counts lines. Said
             # only where the forge sent the patch and it is empty: a patch it left out can hold edits.
@@ -307,7 +309,7 @@ def pack(files):
         # extensionless binary) is not known to be code: with no text patch it is most likely a
         # binary, and the forge does not say. It is named in the comment as having no text, and
         # does not make the review partial. A name with a source extension still does.
-        if f.absent and read and not gone(f.status) and not unknown_kind(f):
+        if f.patch_unavailable and read and not unknown_kind(f):
             unseen.append(f.path)
         shown = shows_hunks(f)
         row = f"{f.path} | {kind} | " + ("no text patch" if f.absent else f"+{added} -{deleted}")
@@ -422,7 +424,7 @@ def chart(report):
     count = len(diff_map["files"])
     head = (f"{number(diff_map['to_read'])} lines to read of {number(diff_map['lines'])} changed" if diff_map["lines"]
             else "No changed lines to read")
-    unknown = len(diff_map["no_text"])
+    unknown = len(diff_map.get("line_counts_unavailable", diff_map["no_text"]))
     if unknown:
         head = (f"{number(diff_map['to_read'])} lines to read of {number(diff_map['lines'])} counted"
                 if diff_map["lines"] else "No text lines counted")
