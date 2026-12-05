@@ -82,24 +82,31 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 COPY --from=git-build /git-root/usr/local/ /usr/local/
 RUN test "$(git --version)" = "git version ${GIT_VERSION}"
 # One SHA-256 per architecture, each the digest the upstream release publishes for that asset:
-# Hadolint's checksums.sha256, and the GitHub release asset digest for zizmor.
+# Hadolint's checksums.sha256, and the GitHub release asset digests for zizmor and ty.
 RUN case "$TARGETARCH" in \
       amd64) hadolint_asset=hadolint-linux-x86_64 \
              hadolint_sha256=c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507 \
              zizmor_target=x86_64-unknown-linux-gnu \
-             zizmor_sha256=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43 ;; \
+             zizmor_sha256=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43 \
+             ty_target=x86_64-unknown-linux-musl \
+             ty_sha256=3be5556dde298328e670db4f4088618e8e1a5666acb67ba1c4f48c7c8ffcb6bf ;; \
       arm64) hadolint_asset=hadolint-linux-arm64 \
              hadolint_sha256=f6198ef8090f404dbb771abfee086eb8c48ac177f30da7fd3510aca35b344b5d \
              zizmor_target=aarch64-unknown-linux-gnu \
-             zizmor_sha256=aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35 ;; \
+             zizmor_sha256=aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35 \
+             ty_target=aarch64-unknown-linux-musl \
+             ty_sha256=54ff3bf523f798b4204606bd43ca31dccec21eddfa4b36a7da0c7caa8eb36c5f ;; \
     esac \
     && curl -fsSL --retry 3 "https://github.com/hadolint/hadolint/releases/download/v2.15.1/${hadolint_asset}" -o /usr/local/bin/hadolint \
     && echo "${hadolint_sha256}  /usr/local/bin/hadolint" | sha256sum -c - \
     && curl -fsSL --retry 3 "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-${zizmor_target}.tar.gz" -o /tmp/zizmor.tgz \
     && echo "${zizmor_sha256}  /tmp/zizmor.tgz" | sha256sum -c - \
     && tar -xOzf /tmp/zizmor.tgz zizmor > /usr/local/bin/zizmor && rm /tmp/zizmor.tgz \
-    && chmod 0755 /usr/local/bin/hadolint /usr/local/bin/zizmor \
-    && hadolint --version && zizmor --version
+    && curl -fsSL --retry 3 "https://github.com/astral-sh/ty/releases/download/1.2.0/ty-${ty_target}.tar.gz" -o /tmp/ty.tgz \
+    && echo "${ty_sha256}  /tmp/ty.tgz" | sha256sum -c - \
+    && tar -xOzf /tmp/ty.tgz "ty-${ty_target}/ty" > /usr/local/bin/ty && rm /tmp/ty.tgz \
+    && chmod 0755 /usr/local/bin/hadolint /usr/local/bin/zizmor /usr/local/bin/ty \
+    && hadolint --version && zizmor --version && ty --version | grep -qx "ty 1.2.0 (540d14e83 2026-12-04)"
 COPY --from=forge /out/pr-agent-forge /usr/local/bin/pr-agent-forge
 COPY --from=forge /out/qualgen /usr/local/bin/qualgen
 COPY --from=scanners /out/actionlint /out/osv-scanner /usr/local/bin/

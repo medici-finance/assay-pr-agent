@@ -9,7 +9,7 @@ import tempfile
 from urllib.parse import urlsplit
 
 from .dialog import notice, prompt
-from .scanners import ci_config
+from .scanners import ci_config, ty_settings
 
 # Prompt budget when neither REVIEW_MAX_INPUT_TOKENS nor the saved setup supplies one.
 DEFAULT_MAX_INPUT_TOKENS = 6000
@@ -123,6 +123,8 @@ class Project:
     # origin/HEAD). Empty means not configured. A default-branch read from Assay is requested; once it lands, triage
     # prefers it and keeps this field as an override.
     default_branch: str = ""
+    # The opt-in ty type check (see scanners.ty_settings); empty when the project has not opted in.
+    ty: dict = field(default_factory=dict)
 
     @property
     def key(self):
@@ -227,10 +229,11 @@ def project_from(row):
     default_branch = row.get("default_branch", "")
     if "default_branch" in row and not safe_branch(default_branch):
         raise ValueError("default_branch must be a plain branch name, such as main")
+    ty = ty_settings(row["ty"]) if row.get("ty") else {}
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
                    monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
                    requester_policy=policy, default_tier=default_tier, security_review=security,
-                   walkthrough=walkthrough, default_branch=default_branch)
+                   walkthrough=walkthrough, default_branch=default_branch, ty=ty)
 
 
 def prompt_config(*, visibility=False, default_gitlab=None):
@@ -327,7 +330,7 @@ def load_config(state):
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
                          "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
-                         "default_tier", "auto_review", "security_review", "walkthrough", "default_branch")
+                         "default_tier", "auto_review", "security_review", "walkthrough", "default_branch", "ty")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)

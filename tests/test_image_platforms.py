@@ -99,7 +99,7 @@ class ReviewerImageTests(unittest.TestCase):
 
 # ELF e_machine values: the architecture a binary was built for.
 ELF_MACHINE = {"x86_64": 0x3E, "aarch64": 0xB7}
-SHIPPED = ["git", "git-sync", "hadolint", "zizmor", "qualgen", "pr-agent-forge", "osv-scanner",
+SHIPPED = ["git", "git-sync", "hadolint", "zizmor", "ty", "qualgen", "pr-agent-forge", "osv-scanner",
            "actionlint", "node", "uv", "haproxy", "shellcheck"]
 
 

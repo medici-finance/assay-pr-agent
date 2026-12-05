@@ -10,7 +10,8 @@ import time
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import scanners, scan_cache, source
+from cursor_pr import cli, config, engine, scanners, scan_cache, settings, source
+from cursor_pr import poll, shepherd_recheck
 BASE_API = "def f(x: int) -> str:\n    return x\n"
 HEAD_API = "def f(x: int) -> int:\n    return x\n"
 CALLER = "from pkg.api import f\n\n\ndef use():\n    return f(1).upper()\n"
@@ -308,3 +309,115 @@ class RealTyTests(TyFixture, unittest.TestCase):
     def test_a_directory_that_is_no_environment_is_refused_by_ty(self):
         self.settings["python"] = str(self.home / "env")
         self.assertEqual(self.scan()["reason"], "scanner exited with status 2")
+
+
+class TyProjectTests(unittest.TestCase):
+    def test_a_project_entry_validates_and_keeps_its_ty_settings(self):
+        row = dict(provider="github", url="https://github.com/org/repo", checkout="/tmp", requester_ids=[1],
+                   ty={"python": "/opt/env", "exclude": ["tests/"]})
+        self.assertEqual(config.project_from(row).ty, {"root": ".", "python_version": "3.12", "exclude": ["tests/"], "python": "/opt/env"})
+        self.assertEqual(config.project_from(dict(row, ty={})).ty, {})
+        with self.assertRaisesRegex(ValueError, "ty python must be"):
+            config.project_from(dict(row, ty={"root": "src"}))
+        # Kept when a legacy project list is saved as projects.json, as the other optional fields are.
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state)
+        (state / "hooks.json").write_text(json.dumps({"projects": [dict(row, checkout="/tmp")]}))
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("REVIEW_PROJECTS", None)
+            self.assertEqual(next(iter(config.load_config(state).values())).ty, config.project_from(row).ty)
+        self.assertEqual(json.loads((state / "projects.json").read_text())["projects"][0]["ty"], row["ty"])
+
+    def test_the_poller_passes_the_settings_and_the_recheck_fingerprints_them(self):
+        project = config.project_from(dict(provider="github", url="https://github.com/org/repo", checkout="/tmp",
+                                           requester_ids=[1], ty=SETTINGS))
+        with patch.object(poll.history, "interval", return_value=None):
+            argv = poll.review_options(project, Path("/state"), "regular")
+        self.assertEqual(json.loads(argv[argv.index("--ty") + 1]), scanners.ty_settings(SETTINGS))
+        with patch.object(shepherd_recheck.history, "interval", return_value=None):
+            with patch.object(shepherd_recheck, "review_parameters", return_value={}):
+                first = shepherd_recheck.policy(project, {}, Path("/state"))
+                second = shepherd_recheck.policy(config.project_from(dict(provider="github", url="https://github.com/org/repo",
+                                                                         checkout="/tmp", requester_ids=[1])), {}, Path("/state"))
+        self.assertNotEqual(first, second)
+
+    def test_the_settings_page_lists_the_field(self):
+        self.assertIn("ty", settings.PROJECT_FIELDS)
+        self.assertEqual(set(settings.PROJECT_FIELDS), {row[0] for row in settings.PROJECT_ROW_FIELDS})
+
+
+class TyReviewTests(unittest.TestCase):
+    """The review itself: off by default, and a ty that cannot run never fails the review."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.start(patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.root / "state"), "REVIEW_OSV_DOWNLOAD_DATABASES": "0",
+                                           "GITLAB_API_BASE": "https://gitlab.test/api/v4"}))
+        subprocess.run(["git", "init", "-q", str(self.root)], check=True)
+        write(self.root, "pkg/api.py", BASE_API)
+        self.base = commit(self.root, "base")
+        write(self.root, "pkg/api.py", HEAD_API)
+        self.head = commit(self.root, "head")
+        self.url = "https://github.com/org/repo/pull/7"
+
+    def start(self, patcher):
+        self.addCleanup(patcher.stop)
+        return patcher.start()
+
+    def review(self, *extra):
+        file = source.File("pkg/api.py", "@@ -1,2 +1,2 @@\n def f(x: int) -> str:\n-    return x\n+    return x\n", "modified")
+        change = source.Change(self.head, [file], self.url, patch_base=self.base)
+        self.start(patch.object(cli, "forge_change", return_value=change))
+        self.start(patch.object(scanners, "ci_results", return_value={}))
+        self.start(patch.object(cli, "scan_files", return_value=[]))
+        self.start(patch.object(scanners, "local", return_value=scanners.completed("hadolint", "x", "local", [])))
+        self.start(patch.object(scanners, "compare_base"))
+        invoke = self.start(patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}))
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--expected-change-url", self.url, "--repo", str(self.root),
+                                        "--cache-dir", str(self.root / "cache"), "--max-input-tokens", "6000", *extra])
+        report, _ = cli.run_request(args)
+        return report, invoke
+
+    def test_nothing_runs_for_a_project_that_has_not_opted_in(self):
+        ty = self.start(patch.object(scanners, "ty_scan"))
+        report, invoke = self.review()
+        ty.assert_not_called()
+        self.assertFalse(any(c["tool"] == "ty" for c in report.get("static_checks", [])))
+        self.assertEqual(invoke.call_count, 1)
+
+    def test_an_unavailable_environment_is_reported_and_the_review_goes_on(self):
+        scan = self.start(patch.object(scanners, "ty_scan", return_value={"state": "could-not-check", "findings": {},
+                                                                          "reason": "Python environment unavailable"}))
+        report, invoke = self.review("--ty", json.dumps({"python": str(self.root / "absent")}))
+        self.assertEqual(scan.call_args.args[1:], (self.head, {"root": ".", "python_version": "3.12", "exclude": [],
+                                                              "python": str(self.root / "absent")}))
+        self.assertLessEqual(scan.call_args.kwargs["timeout"], scanners.TY_SECONDS)
+        ty = [c for c in report["static_checks"] if c["tool"] == "ty"]
+        self.assertEqual([(c["state"], c["reason"]) for c in ty], [("could-not-check", "Python environment unavailable")])
+        self.assertEqual(report["state"], "partial")
+        self.assertEqual(invoke.call_count, 1)
+
+    def test_a_non_python_change_runs_nothing(self):
+        ty = self.start(patch.object(scanners, "ty_scan"))
+        write(self.root, "docs/readme.md", "text\n")
+        head = commit(self.root, "docs")
+        file = source.File("docs/readme.md", "@@ -0,0 +1 @@\n+text\n", "added")
+        change = source.Change(head, [file], self.url, patch_base=self.head)
+        self.start(patch.object(cli, "forge_change", return_value=change))
+        self.start(patch.object(scanners, "ci_results", return_value={}))
+        self.start(patch.object(cli, "scan_files", return_value=[]))
+        self.start(patch.object(scanners, "local", return_value=scanners.completed("hadolint", "x", "local", [])))
+        self.start(patch.object(scanners, "compare_base"))
+        self.start(patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}))
+        args = cli.parser().parse_args(["--change", "org/repo#7", "--expected-change-url", self.url, "--repo", str(self.root),
+                                        "--cache-dir", str(self.root / "cache"), "--max-input-tokens", "6000",
+                                        "--ty", json.dumps({"python": "/opt/env"})])
+        report, _ = cli.run_request(args)
+        ty.assert_not_called()
+        self.assertFalse(any(c["tool"] == "ty" for c in report.get("static_checks", [])))
+
+    def test_an_invalid_option_is_refused_at_the_command_line(self):
+        with self.assertRaises(SystemExit), patch("sys.stderr"):
+            cli.parser().parse_args(["--ty", '{"python": "relative"}'])

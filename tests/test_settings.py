@@ -866,6 +866,20 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "Unknown repository"):
             settings.save(self.state, {"project": "https://github.com/org/other", "name": "visibility", "value": "internal"})
 
+    def test_project_ty_is_opt_in_and_round_trips(self):
+        self.seed()
+        url = "https://github.com/org/repo"
+        field = next(row for row in settings.view(self.state)["projects"][0]["settings"] if row["name"] == "ty")
+        self.assertEqual(field["kind"], "json")
+        settings.save(self.state, {"project": url, "name": "ty", "value": '{"python": "/opt/reviewer/ty-env", "exclude": ["tests/"]}'})
+        self.assertEqual(self.document()["projects"][0]["ty"], {"python": "/opt/reviewer/ty-env", "exclude": ["tests/"]})
+        settings.save(self.state, {"project": url, "name": "ty", "value": "{}"})
+        self.assertNotIn("ty", self.document()["projects"][0])
+        for value, message in (("{nope", "JSON object"), ("[]", "JSON object"), ('{"root": "src"}', "ty python must be"),
+                               ('{"python": "env"}', "ty python must be")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
+                settings.save(self.state, {"project": url, "name": "ty", "value": value})
+
     def test_project_requester_policy_is_opt_in_and_round_trips(self):
         self.seed()
         url = "https://github.com/org/repo"

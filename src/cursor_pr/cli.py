@@ -1939,6 +1939,11 @@ def more_row(issue, withheld):
     return row.removesuffix("\n")
 
 
+def ty_option(value):
+    """The --ty opt-in as JSON, checked as a project entry's ty field is."""
+    return scanners.ty_settings(json.loads(value))
+
+
 def findings_option(value):
     """A findings cap as the environment accepts it: int() syntax within the bound."""
     number = int(value)
@@ -2287,6 +2292,7 @@ def parser():
     evidence.add_argument("--go-analysis-producer", help="Trusted CI producer for --expected-change-url")
     evidence.add_argument("--go-report", type=Path, help="Assay go-analysis/v1 JSON for this head")
     p.add_argument("--scanner-ci", type=json.loads, help="Per-tool trusted CI report settings for a forge change")
+    p.add_argument("--ty", type=ty_option, help="ty type-check settings for a forge change (the project's own by default)")
     p.add_argument("--qualgen-store", type=Path, help="Read the poller’s mined Qualgen history for this project")
     p.add_argument("--history-signals", action="store_true",
                    help="Add churn, revert and broke-before advisories read from bounded local Git history up to the base commit "
@@ -2626,6 +2632,10 @@ def execute_review(args, verification_resources):
                                       "findings": [], "reason": "static check time budget exhausted"}
         scanners.compare_base(static, scanned, checkout, base_checkout, patch_base, state_dir() / "osv-db", deadline,
                               head=change.head)
+        # The opt-in type check covers a change to a Python file, whole project: an unchanged caller of a
+        # changed signature is new evidence, which a scan of the changed files alone could not report.
+        if getattr(args, "ty", None) and (args.change or native_evidence) and any(f.path.endswith((".py", ".pyi")) for f in scanned):
+            static.update(scanners.ty_checks(checkout, change.head, base_checkout, patch_base, args.ty, scanned, deadline))
         if automatic_checkout is not None:
             drifted = drift.check(base_checkout, change.head, change.base, files,
                                   head_repo=None if checkout == base_checkout else checkout)
@@ -3702,6 +3712,8 @@ def main():
                 args.expected_change_url = project.change_url(number)
                 if args.scanner_ci is None and not args.f1:
                     args.scanner_ci = project.scanner_ci
+                if getattr(args, "ty", None) is None and not args.f1:
+                    args.ty = project.ty
                 if args.request:
                     # The row is this review's own only if it is for this change. Until that is
                     # known, nothing here settles it: it may be the row of another, running review.
