@@ -175,7 +175,7 @@ class CapturePromptTest(unittest.TestCase):
         run_pass = cli.run_pass
 
         def changed(*args, **kwargs):
-            stand_in = cli.review
+            stand_in = attempt.review
             with patch.object(attempt, "review", lambda *a, **k: stand_in(*a[:3], **k)):  # Two arguments fewer.
                 return run_pass(*args, **kwargs)
         with patch.dict(os.environ, self.env, clear=True), patch.object(cli, "run_pass", changed), \
