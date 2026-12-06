@@ -118,6 +118,7 @@ class Project:
     requester_policy: str = "allowlist"
     default_tier: str = "regular"
     security_review: bool = False
+    reconcile_threads: bool = False
     walkthrough: str = "off"
     # The forge's default branch, for when the checkout cannot tell (a managed checkout is detached with no
     # origin/HEAD). Empty means not configured. A default-branch read from Assay is requested; once it lands, triage
@@ -223,6 +224,9 @@ def project_from(row):
     security = row.get("security_review", False)
     if type(security) is not bool:
         raise ValueError("security_review must be true or false")
+    reconcile = row.get("reconcile_threads", False)
+    if type(reconcile) is not bool:
+        raise ValueError("reconcile_threads must be true or false")
     walkthrough = row.get("walkthrough", "off")
     if not isinstance(walkthrough, str) or walkthrough not in WALKTHROUGH_MODES:
         raise ValueError("walkthrough must be off, auto or always")
@@ -233,6 +237,7 @@ def project_from(row):
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
                    monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
                    requester_policy=policy, default_tier=default_tier, security_review=security,
+                   reconcile_threads=reconcile,
                    walkthrough=walkthrough, default_branch=default_branch, ty=ty)
 
 
@@ -330,7 +335,8 @@ def load_config(state):
     if save:
         stored_fields = ("provider", "url", "checkout", "requester_ids", "visibility", "go_analysis", "managed",
                          "scanner_ci", "gitlab_base", "monthly_input_tokens", "requester_policy",
-                         "default_tier", "auto_review", "security_review", "walkthrough", "default_branch", "ty")
+                         "default_tier", "auto_review", "security_review", "reconcile_threads",
+                         "walkthrough", "default_branch", "ty")
         with tempfile.NamedTemporaryFile(mode="w", dir=state, delete=False) as temp:
             json.dump({"projects": [{key: row[key] for key in stored_fields if key in row} for row in rows]}, temp)
         os.replace(temp.name, path)

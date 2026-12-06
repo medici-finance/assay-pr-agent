@@ -32,7 +32,7 @@ from .credentials import durable_private_file, forge_credentials, private_file
 from .artifacts import forge_go_report
 from .checks import blob, go_report, model_proofs, python_syntax_checks, scan_files
 from .sync import scan_checkout, target_checkout
-from . import forge_status, history_signals, inline
+from . import forge_status, history_signals, inline, threads
 from .forge_status import review_outcome
 from .discovery import COMMANDS, DROPPED_COMMANDS, context_comments, help_text, refresh_auto_preferences
 from .engine import (MAX_FINDINGS, ModelFailure, fit_verification, merge_findings, pack, prompt_advisories, rank,
@@ -3658,8 +3658,11 @@ def finish_request(args, report, code, *, replacement=False, diagnostic_only=Fal
         report["forge_status_certain"] = bool(getattr(args, "forge_status_certain", False))
     if advisory:
         report["inline_publication"] = "skipped"  # Its findings are advisory: no line comment carries one.
+        # Nor does an advisory review follow up on or resolve the review's threads.
+        report["thread_reconciliation"] = "skipped"
     else:
         report.update(inline.outcome(args, report, **automatic_writes))
+        report.update(threads.outcome(args, report, outcome_plan, **automatic_writes))
     if args.request and request_row(args)[2] < 0 and report["forge_status"] != "posted":
         return report, 2
     return report, code
