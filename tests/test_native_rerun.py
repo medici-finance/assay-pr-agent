@@ -5,14 +5,18 @@ import hmac
 import io
 import json
 import os
-from pathlib import Path
+import sys
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
 import httpx
 
-from cursor_pr import cli, native_rerun
+from cursor_pr import cli, native_rerun, queue
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle
 
@@ -310,11 +314,11 @@ class NativeRerunTests(unittest.TestCase):
         report = {"head": self.head}
         for failure in (dict(return_value=(43, "b"*40)), dict(side_effect=httpx.ReadTimeout("slow"))):
             with self.subTest(failure=failure), patch.object(native_rerun, "pull_binding", **failure), \
-                 patch.object(cli, "prepare_publication") as prepare, self.assertRaises(cli.ReviewError):
+                 seams.seam("prepare_publication", queue) as prepare, self.assertRaises(cli.ReviewError):
                 cli.confirm_publication(args, report, 0)
             prepare.assert_called_once_with(args, report, 0, publication=False)
         with patch.object(native_rerun, "pull_binding", return_value=(43, self.head)), \
-             patch.object(cli, "prepare_publication") as prepare:
+             seams.seam("prepare_publication", queue) as prepare:
             cli.confirm_publication(args, report, 0)
         prepare.assert_not_called()  # The ordinary publication records it once.
 
