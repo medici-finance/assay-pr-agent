@@ -3,16 +3,20 @@ import io
 import json
 import logging
 import os
-from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import acknowledge, cli, engine, failures, monthly_budget, native_rerun, poll, security, source, sync, visual
+from cursor_pr import acknowledge, cli, engine, failures, monthly_budget, native_rerun, poll, queue, security, source, sync, visual
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 from cursor_pr.acknowledge import Acknowledgement
 from cursor_pr.config import Project
 from cursor_pr.poll import Jobs
@@ -533,7 +537,7 @@ class NoticeTests(unittest.TestCase):
                     db.execute("UPDATE requests SET status='queued' WHERE comment=81")
                 jobs.next((self.gh.key, 3, 81))
             return real(args)
-        with patch.object(cli, "open_queue", side_effect=opening):
+        with seams.seam("open_queue", queue, side_effect=opening):
             cli.settle(Args(), "failed", failure=failures.FORGE_AUTH)
         self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))  # Attempt 2 has no category of its own.
 
