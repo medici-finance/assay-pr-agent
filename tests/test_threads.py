@@ -526,20 +526,29 @@ class RefusalTests(Harness):
         self.assertEqual((report["thread_states"], forge.writes), ({"unchanged": 1}, []))
 
     def test_a_line_of_the_quote_still_in_the_file_keeps_the_thread_open(self):
-        finding = {**FINDING, "line": 2, "end_line": 3}
-        old_patch = "@@ -0,0 +1,4 @@\n+a = 1\n+# check the input first\n+b = unsafe(x)\n+c = 3\n"
+        # The comment is on a line of its own in the quote, or beside the call on the quoted line.
+        # (what the head shows, what is expected, the finding, the patch the first review was shown)
+        quoted = {
+            "above": ({**FINDING, "line": 2, "end_line": 3}, "@@ -0,0 +1,4 @@\n+a = 1\n+# check the input first\n+b = unsafe(x)\nc = 3\n"),
+            "beside": ({**FINDING, "line": 2}, "@@ -0,0 +1,3 @@\n+a = 1\n+b = unsafe(x)  # check the input first\nc = 3\n"),
+        }
         # Only the comment beside the call changed: the code the thread quoted is still there.
-        kept = "a = 1\n# validate the input first\nb = unsafe(x)\nc = 3\n"
-        # The call is gone, and the short line it sat under stays: a fix.
-        gone = "a = 1\n# validate the input first\nb = int(x)\nc = 3\n"
-        for expected, files in (("unchanged", kept), ("fixed", gone)):
-            with self.subTest(expected):
-                self.state = self.root / ("state-" + expected)
+        # The call is gone, and the comment beside it stays: a fix.
+        cases = (
+            ("unchanged", "above", "a = 1\n# validate the input first\nb = unsafe(x)\nc = 3\n"),
+            ("fixed", "above", "a = 1\n# validate the input first\nb = int(x)\nc = 3\n"),
+            ("unchanged", "beside", "a = 1\nb = unsafe(x)  # validate first\nc = 3\n"),
+            ("fixed", "beside", "a = 1\nb = int(x)  # validate first\nc = 3\n"),
+        )
+        for n, (expected, where, files) in enumerate(cases):
+            with self.subTest(expected=expected, where=where):
+                finding, patch_text = quoted[where]
+                self.state = self.root / f"state-{n}"
                 self.state.mkdir()
                 forge = self.setup_forge("github")
                 forge.thread()
                 forge.files = {"demo.py": files}
-                self.record("github", OLD, [finding], old_patch, seen=1.0)
+                self.record("github", OLD, [finding], patch_text, seen=1.0)
                 plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
                 with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
                     report = self.reconcile("github", plan, evidence)

@@ -148,10 +148,11 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     wanted = list(current["source"])
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
-    # Lines of code the quote has: a line whose code, without a comment beside it, is eight or more
-    # characters. Short lines such as `try:` or `return` prove nothing, so a fix that leaves them in
-    # place still reads as one.
-    code = [line for line in wanted if len("".join(code_of(line).split())) >= CODE_LINE]
+    # Lines of code the quote has: the code of a line, without a comment beside it, where that is
+    # eight or more characters. Short lines such as `try:` or `return` prove nothing, so a fix that
+    # leaves them in place still reads as one. What is looked for is the code alone, so a change to
+    # the comment beside it does not hide a line that is still there.
+    code = [part for part in map(code_of, wanted) if len("".join(part.split())) >= CODE_LINE]
     if not code:
         # No line of the quote can be looked for on its own, so nothing tells an edit to a comment
         # beside the code from a fix: too short to tell.
