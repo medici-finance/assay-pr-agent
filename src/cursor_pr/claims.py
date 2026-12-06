@@ -499,29 +499,59 @@ def scan_line(line, state):
 
 
 def string_rows(text):
-    """The lines of a Python file, by number, that begin inside a multi-line string, from Python's own
-    tokenizer; None when the file does not tokenize under the running Python."""
-    inside, openers = set(), []
+    """The lines of a Python file, by number, that begin inside a string's literal text, from Python's own
+    tokenizer; None when the file does not tokenize under the running Python. An f-string's replacement fields
+    and a template string's interpolations are code, so a row that begins in one does not count; under a Python
+    that tokenizes neither (before 3.12), the whole f-string is one string."""
+    inside, lines, openers = set(), text.splitlines(), []
     try:
         for token in tokenize.generate_tokens(io.StringIO(text).readline):
-            # The row a string opens on begins in code; the rows up to and including its close do not.
-            if token.type == tokenize.STRING:
-                inside.update(range(token.start[0] + 1, token.end[0] + 1))
-            elif token.type == getattr(tokenize, "FSTRING_START", None):
+            kind = tokenize.tok_name[token.type]
+            if token.type == tokenize.STRING or kind.endswith("_MIDDLE"):
+                # The row a string opens on begins in code, and so does a row the text ends exactly at the start
+                # of: a replacement field or a closing quote may open it. The rows past that do not begin in code.
+                inside.update(row for row in range(token.start[0] + 1, token.end[0] + 1) if (row, 0) < token.end)
+            elif kind.endswith("_START"):
                 openers.append(token.start[0])
-            elif token.type == getattr(tokenize, "FSTRING_END", None):
-                # An f-string's replacement fields hold strings and f-strings of their own; the outermost
-                # one's close ends it.
-                if len(openers) == 1:
-                    inside.update(range(openers[0] + 1, token.end[0] + 1))
-                if openers:
-                    openers.pop()
-    except (tokenize.TokenError, SyntaxError, IndentationError, RecursionError, ValueError):
+            elif kind.endswith("_END"):
+                first = openers.pop() if openers else token.start[0]
+                if token.start[0] > first and not lines[token.start[0] - 1][:token.start[1]].strip():
+                    inside.add(token.start[0])  # A closing quote alone on its row, of a string opened above it.
+    except (tokenize.TokenError, SyntaxError, IndentationError, RecursionError, ValueError, IndexError):
         return None
     return inside
 
 
-def placed_runs(rows, inside):
+def head_positions(rows, hunk, last_line):
+    """For each row of a hunk, by index, the line of the head it begins at, or None when nothing tells. A row the
+    patch adds has no line of its own: it is inserted before the next row the head keeps, so it begins where that
+    row does; with none after it, one line past the file's last when the hunk reaches the end of the file, and
+    after the last kept row before it otherwise. A hunk with no rows of the head (three lines of context at
+    most, and none when asked for none) places its rows after the line it names. A removed row has None."""
+    positions = [None] * len(rows)
+    end = last_line + 1
+    if hunk.source_start + hunk.source_length == end:
+        following = end  # The hunk's last row of the head is the file's last.
+    elif hunk.source_length == 0 and hunk.source_start > 0:
+        following = min(hunk.source_start + 1, end)  # Rows added after the line the hunk names, and no other.
+    else:
+        following = None
+    for index in range(len(rows) - 1, -1, -1):
+        if rows[index].is_removed:
+            continue
+        if rows[index].is_context:
+            following = rows[index].source_line_no
+        positions[index] = following
+    previous = None
+    for index, row in enumerate(rows):
+        if row.is_context:
+            previous = row.source_line_no
+        elif row.is_added and positions[index] is None and previous is not None:
+            positions[index] = previous + 1
+    return positions
+
+
+def placed_runs(rows, inside, positions):
     """Runs of consecutive added rows, by the file at the head: [start, end) pairs into `rows`. One begins at the
     first added row that starts outside every string. One that began inside a string ends where a row in code
     follows, and another begins there; one that began in code goes on through its string rows and the code after
@@ -529,12 +559,12 @@ def placed_runs(rows, inside):
     them."""
     runs, current, began_inside = [], None, False
     for index, row in enumerate(rows):
-        if not row.is_added or row.target_line_no is None:
+        if not row.is_added:
             if current:
                 runs.append(current)
-            current = None
+            current, began_inside = None, False
             continue
-        if row.target_line_no in inside:
+        if positions[index] in inside:
             if current is None:
                 began_inside = True  # Nothing before these rows to read them with: they are text, unread.
             else:
@@ -578,9 +608,14 @@ def python_stubs(file, head_text=None):
             text = head_text(file.path)
             if text is not None:
                 inside, last_line = string_rows(text), text.count("\n") + (not text.endswith("\n"))
-        if inside is not None and all(row.target_line_no is None or row.target_line_no <= last_line
-                                      for row in rows if not row.is_removed):
-            found.extend(row for run in placed_runs(rows, inside) for row in python_run(rows, *run, False))
+        # A row the head does not have is a patch the head text does not match: the hunk is placed alone.
+        if inside is not None and all(row.source_line_no <= last_line for row in rows if row.is_context):
+            positions = head_positions(rows, hunk, last_line)
+            if None not in positions:
+                # A run whose last row begins one line past the head's last reaches the end of the file.
+                found.extend(row for run in placed_runs(rows, inside, positions)
+                             for row in python_run(rows, *run, positions[run[1] - 1] > last_line))
+                continue
             continue
         kept = [row.value for row in rows if not row.is_removed]
         # The first triple quote of each kind tells whether the hunk starts inside such a string: a closing one
