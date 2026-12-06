@@ -550,6 +550,32 @@ class RefusalTests(Harness):
                     report = self.reconcile("github", plan, evidence)
                 self.assertEqual((report["thread_states"], forge.writes), ({expected: 1}, []))
 
+    def test_a_short_line_of_the_quote_left_in_the_file_proves_nothing(self):
+        # The quote is a setup line and a call too short to be looked for on its own.
+        # (what is expected, the patch the first review was shown, what the head shows)
+        cases = (
+            ("ambiguous", "+setup = load(user_input)\n+eval(x)", "setup = load_checked(user_input)\neval(x)"),
+            # The call is gone with the setup line: a fix.
+            ("fixed", "+setup = load(user_input)\n+eval(x)", "setup = load_checked(user_input)\nvalue = int(x)"),
+            # The call is a line of its own elsewhere in the file: it may be the quoted one.
+            ("ambiguous", "+setup = load(user_input)\n+eval(x)",
+             "setup = load_checked(user_input)\nvalue = int(x)\nif debug:\n    eval(x)"),
+        )
+        for n, (expected, added, files) in enumerate(cases):
+            with self.subTest(expected, files=files):
+                self.state = self.root / f"state-short-{n}"
+                self.state.mkdir()
+                finding = {**FINDING, "line": 1, "end_line": 2}
+                forge = self.setup_forge("github")
+                forge.thread(line=1)
+                forge.files = {"demo.py": files + "\n"}
+                self.record("github", OLD, [finding], f"@@ -0,0 +1,2 @@\n{added}\n", seen=1.0)
+                plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    report = self.reconcile("github", plan, evidence)
+                self.assertEqual(report["thread_states"], {expected: 1})
+                self.assertEqual([w[0] for w in forge.writes], ["reply", "resolve"] if expected == "fixed" else [])
+
     def test_a_line_of_the_quote_still_in_the_file_keeps_the_thread_open(self):
         # The comment is on a line of its own in the quote, or beside the call on the quoted line.
         # (what the head shows, what is expected, the finding, the patch the first review was shown)
@@ -625,10 +651,11 @@ class RefusalTests(Harness):
 
     def test_a_line_of_the_quote_moved_to_another_shown_file_keeps_the_thread_open(self):
         finding = {**FINDING, "line": 2, "end_line": 3}
-        # The call left the file it was quoted in, unchanged, for another file the patch shows; only
-        # the short line under it is gone everywhere, which does not make the call gone.
+        # The call left the file it was quoted in, unchanged, for another file the patch shows, so the
+        # thread is open. When the other file holds no line of the quote, the call is gone, but the short
+        # line under it is still a line of the quoted file: it may be the quoted one, so nothing is sure.
         for expected, other in (("moved", {7: "    b = unsafe(x)\n", 8: "    return b\n"}),
-                                ("fixed", {7: "    a = 1\n", 8: "    c = 3\n"})):
+                                ("ambiguous", {7: "    a = 1\n", 8: "    c = 3\n"})):
             with self.subTest(expected):
                 self.state = self.root / ("state-elsewhere-" + expected)
                 self.state.mkdir()
@@ -640,7 +667,7 @@ class RefusalTests(Harness):
                 with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
                     report = self.reconcile("github", plan, evidence)
                 self.assertEqual(report["thread_states"], {expected: 1})
-                self.assertEqual([w[0] for w in forge.writes], [] if expected == "moved" else ["reply", "resolve"])
+                self.assertEqual(forge.writes, [])
 
     def test_a_raised_again_finding_corrects_an_earlier_fixed_follow_up(self):
         forge = self.setup_forge("github")

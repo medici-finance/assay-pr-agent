@@ -170,11 +170,17 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     content = read(path)
     if content is None:
         return "out-of-scope"
-    text = flat(file_lines(content))
+    lines = file_lines(content)
+    text = flat(lines)
     if contains({}, wanted, prepared=text) or any(contains({}, [line], prepared=text) for line in code):
         # The quote, or a line of code it quoted, is still in the file: a change to one line of it,
         # a comment beside the code, does not make the code it quoted gone.
         return "unchanged"
+    short = {"".join(part.split()) for part in map(code_of, wanted) if 0 < len("".join(part.split())) < CODE_LINE}
+    if any("".join(code_of(row).split()) in short for row in lines.values()):
+        # A line of the quote too short to be looked for is a line of the file. It may be the quoted one,
+        # left as it was beside a change to the rest of the quote, so nothing says the quote is gone.
+        return "ambiguous"
     return "fixed"
 
 
