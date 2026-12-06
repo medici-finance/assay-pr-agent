@@ -472,12 +472,12 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
         resolutions = directory / (change + ".resolved")
         resolved = set(resolutions.read_text().split()) if resolutions.is_file() else set()
         # Resolutions this reviewer began and did not see end. A run stopped around the write leaves
-        # the thread among them: it may never have been resolved, so it is not read as reopened.
+        # the thread here but not among the resolved, since that record is kept only once the write
+        # returned: so the thread is tried again, and a resolution that did return, and was recorded,
+        # stays this reviewer's even if the run then stopped before clearing this record.
         begun = directory / (change + ".begun")
         pending = set(begun.read_text().split()) if begun.is_file() else set()
         if pending:
-            resolved -= pending
-            private_file(resolutions, "\n".join(sorted(resolved)))
             private_file(begun, "")
             pending = set()
         with forge_status.connection(address, report["source"], project.checkout) as (client, _, _, _, headers):

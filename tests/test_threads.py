@@ -545,16 +545,27 @@ class RefusalTests(Harness):
         thread = forge.thread()
         self.assertEqual(self.run_twice("github")["threads_resolved"], 1)
         directory = self.state / "thread-reconciliation"
-        # The write never took effect and the run stopped around it: the thread is among the begun.
+        # The write never took effect and the run stopped around it: the thread is among the begun
+        # and not among the resolved.
         thread["resolved"] = False
         name = hashlib.sha256(thread["id"].encode()).hexdigest()[:24]
         [begun] = directory.glob("*.begun")
+        [record] = directory.glob("*.resolved")
         begun.write_text(name + "\n")
+        record.write_text("\n")
         report = self.run_twice("github")
         self.assertEqual((report["threads_resolved"], [w[0] for w in forge.writes][2:]), (1, ["resolve"]))
         self.assertTrue(thread["resolved"])
         self.assertEqual(begun.read_text().split(), [])
         self.assertEqual([r.read_text().split() for r in directory.glob("*.resolved")], [[name]])
+        # The write returned and was recorded, and the run stopped before it cleared the begun record:
+        # the resolution stands, and a thread reopened since is left to whoever reopened it.
+        thread["resolved"] = False
+        begun.write_text(name + "\n")
+        report = self.run_twice("github")
+        self.assertEqual((report["threads_resolved"], len(forge.writes)), (0, 3))
+        self.assertFalse(thread["resolved"])
+        self.assertEqual(begun.read_text().split(), [])
 
     def test_a_raised_again_finding_corrects_an_earlier_fixed_follow_up(self):
         forge = self.setup_forge("github")
