@@ -8,6 +8,7 @@ import unittest
 from unittest.mock import patch
 
 from cursor_pr import cli, outcomes, poll, usage
+import cursor_pr.attempt as attempt_module  # `attempt` is a variable of a test here
 
 
 def raw(calls, provider_usage=None, **fields):
@@ -371,7 +372,7 @@ class ReviewUsageTests(unittest.TestCase):
             return ({"findings": []}, None, False) if state != "failed" else (None, "timed out", True)
 
         row = {"estimated_input_tokens": 50}
-        with patch.object(cli, "run_attempt", side_effect=attempt):
+        with patch.object(attempt_module, "run_attempt", side_effect=attempt):
             cli.run_pass(row, "prompt", {}, None, None, cap=1, timeout=1, retry_head=lambda: "admitted", remaining=100)
         return row
 

@@ -21,7 +21,7 @@ import tempfile
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import cli, engine
+from cursor_pr import attempt, cli, engine
 
 DEFAULT_BUDGET = "200000"
 # How a capture's output directory is named.
@@ -86,7 +86,7 @@ def main(argv):
     if args.max_input_tokens is None:
         options += ["--max-input-tokens", DEFAULT_BUDGET]
     providers = getattr(cli, "providers", None)
-    for module, label, name in ((cli, "cursor_pr.cli", "review"), (providers, "cursor_pr.cli.providers", "cursor_account"),
+    for module, label, name in ((attempt, "cursor_pr.attempt", "review"), (providers, "cursor_pr.cli.providers", "cursor_account"),
                                 (engine, "cursor_pr.engine", "invoke")):
         if not callable(getattr(module, name, None)):
             return fail(f"{label}.{name} no longer exists; update this script to match cli.py")
@@ -102,7 +102,7 @@ def main(argv):
 
     out = io.StringIO()
     try:
-        with patch.object(cli, "review", side_effect=capture), \
+        with patch.object(attempt, "review", side_effect=capture), \
              patch.object(providers, "cursor_account", contextlib.nullcontext), \
              patch.object(engine, "invoke", side_effect=refuse), \
              patch.object(sys, "argv", ["cursor-review", *options]), \
@@ -125,7 +125,7 @@ def main(argv):
                     f"estimated input tokens: {report.get('estimated_input_tokens')}, "
                     f"limit: {report.get('prompt_limit')}"
                     + (f", error: {report['error']}" if report.get("error") else "") + "); nothing was written"
-                    + ("; if cursor_pr.cli changed how it calls review, update the stand-in in this script"
+                    + ("; if cursor_pr.attempt changed how it calls review, update the stand-in in this script"
                        if report.get("error") == "TypeError" else ""))
     if len(captured) > 1:
         return fail(f"the review sent {len(captured)} prompts; this script expects one")
