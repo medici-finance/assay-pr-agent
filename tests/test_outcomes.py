@@ -11,7 +11,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import attempt, cli, engine, outcomes, source
+from cursor_pr import attempt, cli, comment, engine, outcomes, source
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
 import seams  # noqa: E402
 
@@ -783,14 +783,14 @@ class OutcomeTests(unittest.TestCase):
         for message in ("Short description.", "Details about the finding. " * 40):
             with self.subTest(message_length=len(message)), \
                  patch.object(cli.receipt, "render", return_value=("Cost", "Coverage")), \
-                 patch.object(cli, "RECEIPT_COST_BYTES", cli.size_of("Cost")), \
+                 seams.seam("RECEIPT_COST_BYTES", comment, new=cli.size_of("Cost")), \
                  patch.object(cli, "post_comment") as post:
                 issue = dict(finding("app.py", 1), message=message)
                 report = {"provider": "cursor", "state": "reviewed", "findings": [issue],
                           "checks": [], "omitted": [], "receipt": {}}
                 cli.publish("org/repo#7", head, report)
                 original = post.call_args
-                with patch.object(cli, "FORGE_COMMENT_BYTES", cli.size_of(original.args[3])):
+                with seams.seam("FORGE_COMMENT_BYTES", comment, new=cli.size_of(original.args[3])):
                     cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 0}))
                 self.assertEqual(original, post.call_args)
 

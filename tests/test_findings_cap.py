@@ -3,12 +3,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, forge_status, inline, more_findings, security, source
+from cursor_pr import cli, comment, engine, forge_status, inline, more_findings, security, source
 from cursor_pr.config import project_from
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 def envelope(count):
@@ -196,9 +199,9 @@ class RegularCommentSizeTests(unittest.TestCase):
         decorated = dict(report, findings=[dict(finding, verification_summary=summary)])
         complete = self.post(report)
         self.assertIn("Verification details", self.post(decorated))
-        with patch.object(cli, "FORGE_COMMENT_BYTES", len(complete.encode("utf-8"))):
+        with seams.seam("FORGE_COMMENT_BYTES", comment, new=len(complete.encode("utf-8"))):
             self.assertEqual(self.post(decorated), complete)
-        with patch.object(cli, "FORGE_COMMENT_BYTES", 1024):
+        with seams.seam("FORGE_COMMENT_BYTES", comment, new=1024):
             expected = self.post(report)
             actual = self.post(decorated)
         self.assertIn("check and history rows omitted from this comment", expected)
@@ -1028,7 +1031,7 @@ class MoreFindingsTests(unittest.TestCase):
     def test_findings_past_the_cap_leave_room_to_the_reading_order(self):
         report = self.report(6, 40, message="m" * 900)
         reading = "\n<details><summary>Suggested reading order</summary>\n\nStep 1.\n\n</details>\n"
-        with patch.object(cli, "walkthrough_section",
+        with seams.seam("walkthrough_section", comment,
                           side_effect=lambda report, spare: reading if spare >= len(reading) else ""):
             summary, *follow = self.posts(report)
         self.assertIn(reading, summary)

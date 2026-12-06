@@ -7,12 +7,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import checks, cli, engine, source
+from cursor_pr import checks, cli, comment, engine, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 BASE_SOURCE = ("def mean(items):\n"
                "    count = 0\n"
@@ -299,7 +302,7 @@ class RetryBudgetTest(unittest.TestCase):
         plans = [(row, prompt, {}, [])]
         args = SimpleNamespace(retry_interrupted=True, request=None, expected_head=None, model=None)
         # The request adds exactly 100 tokens.
-        with patch.object(cli, "tokens", side_effect=lambda text, model=None: 100 if engine.PRE_EXISTING_KEY in text else 0):
+        with seams.seam("tokens", comment, side_effect=lambda text, model=None: 100 if engine.PRE_EXISTING_KEY in text else 0):
             lane, _ = cli.plan_model_advisories(plans, [], "regular", 10_000, 10_000, 0, first + proposed, args, 2,
                                                 decisive=first)
         return lane
