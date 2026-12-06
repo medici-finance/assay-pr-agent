@@ -35,7 +35,7 @@ from unittest.mock import patch
 
 import jsonschema
 
-from . import buildinfo, cli, engine, fitting, monthly_budget, providers, receipt, scanners, security, visual
+from . import buildinfo, cli, engine, fitting, monthly_budget, providers, publication, receipt, scanners, security, visual
 from .setup import state_dir
 
 SCHEMAS = Path(__file__).with_name("bench_schema")
@@ -629,8 +629,9 @@ def run_case(case, label, stub, command, options, workdir, allowance):
                                                                   native_requested(options, command)), clear=True))
             if command == "regular":
                 record["native_scan_evidence"]["setting"] = os.environ.get("REVIEW_NATIVE_SCAN_EVIDENCE") == "1"
-            for name in ("publish", "forge_change", "open_change", "post_comment"):
+            for name in ("publish", "forge_change", "open_change"):
                 stack.enter_context(patch.object(cli, name, side_effect=refuse_forge))
+            stack.enter_context(patch.object(publication, "post_comment", side_effect=refuse_forge))  # where publish calls it
             stack.enter_context(patch.object(engine, "invoke", side_effect=invoke))
             if native_requested(options, command):
                 # Read-only, and only in the arm with hints: both return what they always return, and the arm

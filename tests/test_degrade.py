@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, fitting, source
+from cursor_pr import cli, engine, fitting, publication, source
 from cursor_pr.config import project_from
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 FILES = {"src/app.py": "def run(argument):\n    return argument\n",
          "tests/test_app.py": "".join(f"def test_case_{n}():\n    assert run({n}) == {n}\n" for n in range(120)),
@@ -144,7 +147,7 @@ class DegradeTests(unittest.TestCase):
         with patch.object(cli, "load_config", return_value={project.key: project}), \
              patch.object(cli, "forge_credentials"), \
              patch.object(source, "run_forge", side_effect=[detail, files, detail]), \
-             patch.object(cli, "post_comment") as post:
+             seams.seam("post_comment", publication) as post:
             code, report = self.check("--change", "org/repo#1", "--post", "--max-input-tokens", str(limit))
         self.assertEqual((code, report["state"], report["publication"]), (2, "degraded", "posted-or-already-present"))
         lines = post.call_args.args[3].splitlines()
@@ -175,7 +178,7 @@ class DegradeTests(unittest.TestCase):
     def test_long_list_of_unreviewed_files_is_capped_with_a_count(self):
         report = {"provider": "cursor", "state": "degraded", "findings": [], "checks": [], "omitted": [],
                   "full_input_tokens": 9000, "max_input_tokens": 6000, "degraded": [f"t/{n:03}.py" for n in range(53)]}
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         lines = [line for line in post.call_args.args[3].splitlines() if line.startswith("- Not reviewed")]
         self.assertEqual(len(lines), 51)

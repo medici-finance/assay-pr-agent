@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import attempt, cli, edit_evidence, engine, forge_status, inline, source
+from cursor_pr import attempt, cli, edit_evidence, engine, forge_status, inline, publication, source
 from cursor_pr.config import project_from
 from cursor_pr.scanners import fence
 import cursor_pr.automatic as eligibility  # `automatic` is a variable of a test here
@@ -163,7 +163,7 @@ class InlineTests(unittest.TestCase):
         if automatic:
             args.automatic_review_snapshot = object()
         with patch.object(cli, "forge_change", return_value=change), \
-             patch.object(cli, "post_comment", side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
+             seams.seam("post_comment", publication, side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
              patch.object(engine, "invoke", return_value={"findings": findings, "model_usage": None}), \
              (patch.object(attempt, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)

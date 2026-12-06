@@ -7,13 +7,16 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import acknowledge, cli, context, discovery, engine, guidance_target, security, source
+from cursor_pr import acknowledge, cli, context, discovery, engine, guidance_target, publication, security, source
 from cursor_pr.config import DEFAULT_SECURITY_MAX_INPUT_TOKENS, project_from
 from cursor_pr.poll import Jobs, cycle, run_review
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 ATTRIBUTION = "Review by [Assay PR Agent](https://pr-agent.assay.guide/)."
 BASE_POLICY = "Only maintainers may publish review comments. The poller holds no forge write token.\n"
@@ -844,7 +847,7 @@ class SecurityPostTests(unittest.TestCase):
                              agent_version="v0.11.0", models=["gpt-5"], provider_default_model=False)
         report["receipt"] = receipt.build(report)
         bodies = []
-        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: bodies.append(args)):
+        with seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: bodies.append(args)):
             cli.publish("org/repo#7", "a" * 40, report, project=object(), state=Path("/state"))
         body = bodies[0][3]
         self.assertTrue(body.endswith("\n\nReview by [Assay PR Agent](https://pr-agent.assay.guide/) ` v0.11.0 ` · "
@@ -853,7 +856,7 @@ class SecurityPostTests(unittest.TestCase):
 
     def test_publish_posts_one_advisory_comment_for_the_head(self):
         bodies = []
-        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: bodies.append(args)):
+        with seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: bodies.append(args)):
             cli.publish("org/repo#7", "a" * 40, self.report(), project=object(), state=Path("/state"))
         body = bodies[0][3]
         self.assertTrue(body.startswith("Cursor security review of " + "a" * 40 + "\nreviewed\n\nAdvisory: "))

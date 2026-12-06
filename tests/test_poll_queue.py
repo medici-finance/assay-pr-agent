@@ -16,10 +16,12 @@ import time
 import unittest
 from unittest.mock import Mock, patch
 
-from cursor_pr import cli, poll, source
+from cursor_pr import cli, poll, publication, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle, instance_lock, main, run_review, supervised
 from cursor_pr.source import Change, ReviewError
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 HOLDER = """from pathlib import Path
 import sys
@@ -1048,7 +1050,7 @@ class RequestRowTests(unittest.TestCase):
         args.max_input_tokens = 6000
         args.own_row = True  # As the entry point marks a row it has checked against the change.
         with patch("cursor_pr.cli.forge_change", return_value=Change(head, [], url)), \
-             patch("cursor_pr.cli.post_comment", side_effect=[cli.Stopped("before forge acknowledgement"), None]) as publish:
+             seams.seam("post_comment", publication, side_effect=[cli.Stopped("before forge acknowledgement"), None]) as publish:
             # A saved report without a known publication can be replayed after interruption.
             with self.assertRaises(cli.Stopped):
                 cli.run_request(args)
@@ -1074,7 +1076,7 @@ class RequestRowTests(unittest.TestCase):
         args.own_row = True
         write_outcomes = cli.outcomes.commit
         with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}), \
-             patch.object(cli, "forge_change", return_value=Change(head, [], url)), patch.object(cli, "post_comment") as post:
+             patch.object(cli, "forge_change", return_value=Change(head, [], url)), seams.seam("post_comment", publication) as post:
             with patch.object(cli.outcomes, "commit", side_effect=cli.Stopped("before saving finding outcomes")), \
                  self.assertRaises(cli.Stopped):
                 cli.run_request(args)
@@ -1096,7 +1098,7 @@ class RequestRowTests(unittest.TestCase):
         args.max_input_tokens = 6000
         args.own_row = True
         with patch.object(cli, "forge_change", return_value=Change(head, [], url)), \
-             patch.object(cli, "post_comment") as post:
+             seams.seam("post_comment", publication) as post:
             with patch.object(cli.forge_status, "outcome", side_effect=cli.Stopped("before posting status")), \
                  self.assertRaises(cli.Stopped):
                 cli.run_request(args)
@@ -1122,7 +1124,7 @@ class RequestRowTests(unittest.TestCase):
         args.max_input_tokens = 6000
         args.own_row = True
         with patch.object(cli, "forge_change", return_value=Change(head, [], url)), \
-             patch.object(cli, "post_comment"):
+             seams.seam("post_comment", publication):
             with patch.object(cli.forge_status, "outcome", side_effect=cli.Stopped("before posting status")), \
                  self.assertRaises(cli.Stopped):
                 cli.run_request(args)
@@ -1149,7 +1151,7 @@ class RequestRowTests(unittest.TestCase):
         with closing(sqlite3.connect(self.queue)) as db, db:
             db.execute("""CREATE TRIGGER refuse_confirmation BEFORE UPDATE OF fallback_head ON requests
                 WHEN NEW.fallback_head IS NOT NULL BEGIN SELECT RAISE(ABORT, 'checkpoint refused'); END""")
-        with patch.object(cli, "forge_change", return_value=Change(head, [], url)), patch.object(cli, "post_comment"), \
+        with patch.object(cli, "forge_change", return_value=Change(head, [], url)), seams.seam("post_comment", publication), \
              patch.object(cli.forge_status, "outcome", return_value="posted") as check, \
              patch.object(cli.inline, "outcome", return_value={"inline_publication": "posted"}) as notes:
             report, code = cli.run_request(args)
@@ -1305,6 +1307,8 @@ from contextlib import ExitStack
 from pathlib import Path
 from unittest.mock import patch
 from cursor_pr import cli
+sys.path.insert(0, {str(Path(__file__).resolve().parent)!r})  # seams.py, a helper beside the tests; this script has no __file__
+import seams  # noqa: E402
 state = Path({str(self.state)!r})
 def clean():
     (state / "cleaned").touch()

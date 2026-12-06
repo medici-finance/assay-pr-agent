@@ -6,14 +6,17 @@ import io
 import os
 import shutil
 import subprocess
+import sys
 from pathlib import Path
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import acknowledge, cli, failures, forge_status, inline, scanners, source
+from cursor_pr import acknowledge, cli, failures, forge_status, inline, publication, scanners, source
 from cursor_pr.config import project_from
 from cursor_pr.source import ForgeCommentError, ReviewError
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 HEAD = "a" * 40
 # What the forge helper prints for a body its personal-data scan refuses.
@@ -37,7 +40,7 @@ def project(tmp):
 
 class RedactionTests(unittest.TestCase):
     def posted(self, value):
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", HEAD, value)
         return post.call_args.args[3]
 
@@ -449,7 +452,7 @@ class FallbackTests(unittest.TestCase):
 
         value = report(finding(1), finding(2, "It names HELPER-ONLY."), finding(3))
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge), \
-             patch.object(cli, "durable_private_file", side_effect=OSError("disk full")):
+             seams.seam("durable_private_file", publication, side_effect=OSError("disk full")):
             with self.assertRaises(ReviewError) as failed:
                 cli.publish("acme/app#1", HEAD, value, project=project(tmp), state=Path(tmp))
         self.assertIn("could not be recorded", str(failed.exception))
@@ -500,7 +503,7 @@ class FallbackTests(unittest.TestCase):
             entries = sorted(Path(tmp).glob("publications/*.left-out.d/*.json"))
             self.assertEqual(len(entries), 2)
             again = value()
-            with patch.object(cli, "durable_private_file", side_effect=OSError("read-only")):
+            with seams.seam("durable_private_file", publication, side_effect=OSError("read-only")):
                 cli.publish("acme/app#1", HEAD, again, project=project(tmp), state=Path(tmp))
             self.assertEqual(sorted(Path(tmp).glob("publications/*.left-out.d/*.json")), entries)
             self.assertTrue(again["findings"][1].get("refused"))
@@ -541,7 +544,7 @@ class FallbackTests(unittest.TestCase):
 
             said = io.StringIO()
             with patch.object(source, "run_forge", side_effect=recording), \
-                    patch.object(cli, "durable_private_file", side_effect=refusing), redirect_stderr(said):
+                    seams.seam("durable_private_file", publication, side_effect=refusing), redirect_stderr(said):
                 cli.publish("acme/app#1", HEAD, again, project=project(tmp), state=Path(tmp))
             self.assertIn("could not be recorded", said.getvalue())
             self.assertIn("OSError", said.getvalue())
@@ -553,7 +556,7 @@ class FallbackTests(unittest.TestCase):
             # With no record writable at all, the one write a replay tries is the one it reports.
             third = value()
             said = io.StringIO()
-            with patch.object(cli, "add_left_out", side_effect=OSError("read-only")), redirect_stderr(said):
+            with seams.seam("add_left_out", publication, side_effect=OSError("read-only")), redirect_stderr(said):
                 cli.publish("acme/app#1", HEAD, third, project=project(tmp), state=Path(tmp))
             self.assertEqual(said.getvalue().count("could not be recorded"), 1)
             self.assertEqual([bool(issue.get("refused")) for issue in third["findings"]], [False, True, False])
@@ -591,7 +594,7 @@ class FallbackTests(unittest.TestCase):
             entry = next(path.glob("*.json"))
             written = entry.stat().st_mtime_ns
             with patch.object(cli.os, "open", side_effect=recording), \
-                    patch.object(cli, "durable_private_file") as write:
+                    seams.seam("durable_private_file", publication) as write:
                 cli.add_left_out(path, [capped[0]])
             write.assert_not_called()
             self.assertEqual(entry.stat().st_mtime_ns, written)
@@ -615,7 +618,7 @@ class FallbackTests(unittest.TestCase):
         capped = report(finding(1))["findings"]
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "summary.left-out.d"
-            with patch.object(cli, "sync_directory", side_effect=OSError("EIO")), self.assertRaises(OSError):
+            with seams.seam("sync_directory", publication, side_effect=OSError("EIO")), self.assertRaises(OSError):
                 cli.add_left_out(path, [capped[0]])
             self.assertEqual(list(path.glob("*.json")), [])
 
@@ -666,7 +669,7 @@ class FallbackTests(unittest.TestCase):
                     cli.add_left_out(path, [capped[1]])  # The other writer, between this one's read and write.
                 return write(target, text)
 
-            with patch.object(cli, "durable_private_file", side_effect=interleaved):
+            with seams.seam("durable_private_file", publication, side_effect=interleaved):
                 cli.add_left_out(path, [capped[0]])
             cli.mark_left_out("acme/app#1", HEAD, value, project=project(tmp), state=state)
         self.assertEqual([bool(issue.get("refused")) for issue in value["findings"]], [True, True, False])

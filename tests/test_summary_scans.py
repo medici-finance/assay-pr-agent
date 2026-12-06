@@ -18,7 +18,9 @@ import zipfile
 
 import httpx
 
-from cursor_pr import artifacts, cli, engine, scanners, source
+from cursor_pr import artifacts, cli, engine, publication, scanners, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 DOCKER = "services/web/Dockerfile"
@@ -354,7 +356,7 @@ class SummaryScannerTests(unittest.TestCase):
             self.assertNotEqual(tool, "hadolint")
             return scanners.completed(tool, path, "local", [{"line": None, "rule":"LOCAL", "message":"local-marker"}])
         self.start(patch.object(engine, "invoke", side_effect=invoke))
-        self.start(patch.object(cli, "post_comment", side_effect=publish))
+        self.enterContext(seams.seam("post_comment", publication, side_effect=publish))
         self.start(patch.object(cli, "scan_files", return_value=[]))
         self.start(patch.object(scanners, "local", side_effect=local))
         expected = engine.pack(self.files_sorted(), [])[0]

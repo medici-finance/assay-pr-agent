@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import checks, cli, comment, engine, source
+from cursor_pr import checks, cli, comment, engine, publication, source
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
 import seams  # noqa: E402
 
@@ -85,7 +85,7 @@ class ModelAdvisoryLaneTest(unittest.TestCase):
         return [path.read_text() for path in self.prompts.iterdir()]
 
     def body(self, report):
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("example/repo#1", self.head, report)
         return post.call_args.args[3]
 

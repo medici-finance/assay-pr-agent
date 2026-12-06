@@ -2,11 +2,14 @@ import os
 from pathlib import Path
 import re
 import subprocess
+import sys
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, source
+from cursor_pr import cli, publication, source
 from cursor_pr.scanners import fence
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 def outside_code_spans(text):
@@ -39,7 +42,7 @@ class PublishFenceTests(unittest.TestCase):
                   ],
                   "omitted": ["@all", "[ok](https://evil.example)"]}
         bodies = []
-        with patch.object(cli, "post_comment", side_effect=lambda project, number, head, body, state: bodies.append(body)):
+        with seams.seam("post_comment", publication, side_effect=lambda project, number, head, body, state: bodies.append(body)):
             cli.publish("org/repo#7", "a" * 40, report)
         body = bodies[0]
         self.assertIn("- ` @all `:1 — `` @all [click](https://evil.example) `x` ``. ` [link](https://evil.example) `", body)

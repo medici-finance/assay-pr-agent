@@ -1,11 +1,14 @@
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, forge_status, guidance_target, policy, receipt, review_rules, sarif, source
+from cursor_pr import cli, engine, forge_status, guidance_target, policy, publication, receipt, review_rules, sarif, source
 from cursor_pr.source import ReviewError
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 HEAD = "a" * 40
 WORKFLOW = ".github/workflows/ci.yml"
@@ -220,7 +223,7 @@ class ReviewIntegrationTests(unittest.TestCase):
 
         with patch.object(cli, "forge_change", return_value=source.Change(HEAD, files, "org/repo#1")), \
              patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
-             patch.object(cli, "post_comment") as post:
+             seams.seam("post_comment", publication) as post:
             report, code = cli.run_request(args)
         return report, code, prompts, post
 

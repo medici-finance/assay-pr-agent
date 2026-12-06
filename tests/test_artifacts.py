@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -9,7 +10,9 @@ import zipfile
 
 import httpx
 
-from cursor_pr import artifacts, cli, engine, source
+from cursor_pr import artifacts, cli, engine, publication, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 HEAD = "a" * 40
@@ -98,7 +101,7 @@ class ArtifactTests(unittest.TestCase):
             "--cache-dir", str(self.root / "cache"), "--max-input-tokens", str(budget)])
         posts = []
         with patch.object(cli, "forge_change", return_value=change), \
-             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
+             seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: posts.append(args[3])):
             report, status = cli.run_request(args)
         self.assertEqual(len(posts), 1)
         self.lookup.assert_called_with(provider, SLUG, self.root)
