@@ -1,0 +1,15 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "claims-stub-pass-body",
+ "defects": [],
+ "advisories": {
+  "claim-checks": [
+   {
+    "check": "stub",
+    "path": "app/pricing.py",
+    "line": 1,
+    "kind": "a new function whose whole body is pass"
+   }
+  ]
+ }
+}

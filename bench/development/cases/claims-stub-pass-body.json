@@ -1,0 +1,23 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "claims-stub-pass-body",
+ "split": "development",
+ "family": "synthetic-claims",
+ "about": "A new function whose whole body is pass: a placeholder left in the code.",
+ "commands": [
+  "regular"
+ ],
+ "source": {
+  "files": {
+   "base": {},
+   "head": {
+    "app/pricing.py": "def total(cents) -> int:\n    pass\n"
+   },
+   "message": "Change"
+  }
+ },
+ "context": {
+  "title": "Add order totals",
+  "description": "Starts the pricing module."
+ }
+}

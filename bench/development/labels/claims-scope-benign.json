@@ -1,0 +1,8 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "claims-scope-benign",
+ "defects": [],
+ "advisories": {
+  "claim-checks": []
+ }
+}

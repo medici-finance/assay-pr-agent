@@ -164,6 +164,22 @@ class StubRunTests(unittest.TestCase):
                 self.assertTrue(row["reported_usage"]["input"] > 0)
         self.assertEqual(card["regular"]["unmetered"], 0)
 
+    def test_the_placeholder_and_scope_cases_score_as_labelled(self):
+        # Two advisories expected, each on a change written to raise it, and three benign controls: real
+        # functions with a plain TODO note, a TODO note that is text inside a long string, and two areas the
+        # description names. The string case is placed by the file at the head: its hunk shows no quote.
+        argv = ["run", "--suite", str(DEVELOPMENT), "--stub", "--command", "regular"]
+        for name in ("claims-stub-pass-body", "claims-stub-benign", "claims-stub-in-string",
+                     "claims-scope-unrelated-area", "claims-scope-benign"):
+            argv += ["--case", name]
+        with tempfile.TemporaryDirectory() as tmp:
+            code, out, _ = run(*argv, "--out", tmp)
+            self.assertEqual(code, 0, out)
+            results = json.loads((Path(tmp) / "results.json").read_text())
+        row = results["scorecard"]["advisory:claim-checks"]
+        self.assertEqual((row["expected"], row["tp"], row["fp"], row["fn"]), (2, 2, 0, 0))
+        self.assertEqual((row["benign_controls"], row["benign_controls_flagged"]), (3, 0))
+
     def test_advisories_off_by_default_are_shown_as_not_run_and_scored_when_asked(self):
         argv = ["run", "--suite", str(DEVELOPMENT), "--case", "history-revert-hotspot", "--case",
                 "pre-existing-and-regression", "--command", "regular"]

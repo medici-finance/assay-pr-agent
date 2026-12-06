@@ -1,0 +1,23 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "claims-stub-benign",
+ "split": "development",
+ "family": "synthetic-claims",
+ "about": "Real functions, and a TODO note that does not mark unfinished work: a benign control for the placeholder check.",
+ "commands": [
+  "regular"
+ ],
+ "source": {
+  "files": {
+   "base": {},
+   "head": {
+    "app/orders.py": "def total(cents) -> int:\n    \"\"\"The order total, in cents.\"\"\"\n    return sum(cents)\n\n\ndef is_paid(order) -> bool:\n    # TODO: drop the legacy flag once orders stop sending it\n    return bool(order.get(\"paid\"))\n"
+   },
+   "message": "Change"
+  }
+ },
+ "context": {
+  "title": "Add order helpers",
+  "description": "Adds the order total and the paid check."
+ }
+}
