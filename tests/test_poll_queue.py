@@ -1056,6 +1056,7 @@ class RequestRowTests(unittest.TestCase):
                 jobs = Jobs(self.state)
             self.assertEqual(jobs.next(), (self.KEY, 3, 81))
             with patch("cursor_pr.cli.pack", side_effect=AssertionError("review repeated")), \
+                 patch("cursor_pr.fitting.pack", side_effect=AssertionError("review repeated")), \
                  patch.dict(os.environ, {"REVIEW_MAX_FINDINGS": "invalid"}):
                 report, code = cli.run_request(args)
             self.assertEqual((report["head"], report["publication"], code), (head, "posted-or-already-present", 0))

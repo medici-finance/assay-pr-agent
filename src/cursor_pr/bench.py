@@ -35,7 +35,7 @@ from unittest.mock import patch
 
 import jsonschema
 
-from . import buildinfo, cli, engine, monthly_budget, providers, receipt, scanners, security, visual
+from . import buildinfo, cli, engine, fitting, monthly_budget, providers, receipt, scanners, security, visual
 from .setup import state_dir
 
 SCHEMAS = Path(__file__).with_name("bench_schema")
@@ -637,7 +637,7 @@ def run_case(case, label, stub, command, options, workdir, allowance):
                 # without them runs exactly as before.
                 stack.enter_context(patch.object(scanners, "model_checks",
                                                  side_effect=native.model_checks(scanners.model_checks)))
-                stack.enter_context(patch.object(cli, "pack", side_effect=native.pack(cli.pack)))
+                stack.enter_context(patch.object(fitting, "pack", side_effect=native.pack(fitting.pack)))
             if options.mode == "stub" or "scanners" in case.get("artifacts", {}):
                 frozen = case.get("artifacts", {}).get("scanners", [])
                 stack.enter_context(patch.object(cli, "scan_files", side_effect=lambda *a, **k: json.loads(json.dumps(frozen))))

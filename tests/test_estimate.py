@@ -6,7 +6,7 @@ from unittest.mock import patch
 
 from tiktoken import get_encoding
 
-from cursor_pr import cli, context, engine, source
+from cursor_pr import cli, context, engine, fitting, source
 
 
 TEXTS = ["def total(items):", "sum += item  # 🙂", "日本語のテキストです", "x = 1\n" * 50]
@@ -234,7 +234,7 @@ class EstimateTests(unittest.TestCase):
         tests = [change(f"tests/test_{index:03}.py", 30) for index in range(80)]
         files = [large, change("small.py", 1500), *tests]
         limit = engine.tokens(engine.pack([large], [])[0]) + 10
-        with patch.object(cli, "pack", wraps=engine.pack) as pack:
+        with patch.object(fitting, "pack", wraps=engine.pack) as pack:
             _, estimated, _, degraded = cli.fit(files, [], limit)
         self.assertIn("large.py", degraded)
         self.assertGreater(sum(file.path not in degraded for file in tests), 20)

@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, source
+from cursor_pr import cli, engine, fitting, source
 from cursor_pr.config import project_from
 
 FILES = {"src/app.py": "def run(argument):\n    return argument\n",
@@ -117,7 +117,7 @@ class DegradeTests(unittest.TestCase):
         checks = [{"findings": [app_finding, guide_finding]}]
         limit = cli.tokens(cli.pack([guide], checks)[0])
         with patch.object(engine, "section", wraps=engine.section) as section, \
-             patch.object(cli, "pack", wraps=cli.pack) as pack:
+             patch.object(fitting, "pack", wraps=fitting.pack) as pack:
             (prompt, anchors, _, has_text), estimated, _, dropped = cli.fit([app, guide], checks, limit)
         self.assertEqual([call.args[0].path for call in section.call_args_list], [app.path, guide.path])
         single_file_checks = [(files[0].path, file_checks[0]["findings"])
