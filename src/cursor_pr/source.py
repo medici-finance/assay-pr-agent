@@ -130,7 +130,8 @@ def reviewer_token(provider, slug, checkout, *, deadline=None):
     return validate_token(path.read_text().strip())
 
 
-def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None, timeout=45):
+def run_forge(verb, project, *, numbers=(), publication=None, review=None, receipts=None, audit_file=None, timeout=45,
+              extra=None):
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     if project.provider == "gitlab":
@@ -147,6 +148,7 @@ def run_forge(verb, project, *, numbers=(), publication=None, review=None, recei
         request["Publication"] = publication
     if review is not None:
         request["Review"], request["Receipts"], request["AuditFile"] = review, list(receipts or ()), str(audit_file)
+    request.update(extra or {})  # The fields of verbs of their own, by the helper's Go names.
     return json.loads(run(["pr-agent-forge", verb], data=json.dumps(request).encode(), env=env, timeout=timeout))
 
 

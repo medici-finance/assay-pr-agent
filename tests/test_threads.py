@@ -2,6 +2,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -35,31 +36,34 @@ def inline_body(finding=FINDING, head=OLD, prefix="[High] "):
 
 
 class Forge:
-    """A stub forge holding one change's review threads, answering GitHub's and GitLab's APIs."""
+    """A stub of the forge behind the helper. It holds one change's review threads and answers the
+    helper's three thread verbs in the shape Assay's forge library reports, deciding as the library
+    does from what the forge holds. What is still read from the forge's API directly, the file at
+    the head and the reviewer's own account, it answers over HTTP."""
 
     def __init__(self, test, provider):
         self.test, self.provider = test, provider
-        self.threads, self.files, self.requests, self.writes = [], {"demo.py": NEW_FILE}, [], []
-        self.head, self.resolve_status, self.reply_refused, self.graphql_refusal = NEW, 200, set(), False
-        self.reply_status, self.reply_headers = 403, {}
+        self.threads, self.files, self.requests, self.writes, self.calls = [], {"demo.py": NEW_FILE}, [], [], []
+        self.head = NEW
+        self.listed, self.fail_relist = False, False
+        # What the listing says: complete, unless a test cuts it, and `listing` may rewrite the answer.
+        self.listing_complete, self.listing = True, None
+        # What the library decides and the forge answers for a write.
+        self.reply_refused, self.reply_stopped, self.resolve_refused, self.resolve_outcome = set(), set(), False, None
+        self.incomplete, self.vanish = set(), set()  # Thread ids.
         # What happens on the forge between the list read and the re-read before a resolution.
         self.before_resolve = lambda thread: None
-        self.file_status = 200
+        self.file_status, self.file_answer = 200, None
+        self.trace = []  # Every helper verb and forge read, in order.
 
-    def thread(self, *, body=None, author=ME, resolved=False, replies=(), line=2, path="demo.py"):
+    def thread(self, *, body=None, author=ME, resolved=False, replies=(), line=2, path="demo.py", unreadable_id=False):
         replies = [dict(id=500 + i, author=r[0], body=r[1], hidden=r[2] if len(r) > 2 else False)
                    for i, r in enumerate(replies)]
-        row = dict(id=f"T{len(self.threads) + 1}", resolved=resolved, path=path, line=line,
-                   notes=[dict(id=100 + len(self.threads), author=author, body=body or inline_body(), hidden=False), *replies])
+        row = dict(id=f"T{len(self.threads) + 1}", resolved=resolved, path=path, line=line, notes=[
+            dict(id=0 if unreadable_id else 100 + len(self.threads), author=author, body=body or inline_body(),
+                 hidden=False), *replies])
         self.threads.append(row)
         return row
-
-    def respond(self, request):
-        self.requests.append(request)
-        url, method = str(request.url), request.method
-        if self.provider == "github":
-            return self.github(request, url, method)
-        return self.gitlab(request, url, method)
 
     def write(self, kind, thread, body=None):
         self.writes.append((kind, thread["id"], body))
@@ -67,94 +71,117 @@ class Forge:
     def find(self, key, value):
         return next(t for t in self.threads if t[key] == value)
 
-    def github(self, request, url, method):
-        if url.startswith("https://api.github.com/repos/org/project/issues/7/comments"):
-            return httpx.Response(200, json=[{"user": {"id": ME, "type": "Bot"}, "performed_via_github_app": {"id": 85},
-                                              "body": f"Cursor review of {self.head}\nreviewed"}])
-        if url.startswith("https://api.github.com/repos/org/project/contents/"):
+    # The forge's API.
+
+    def respond(self, request):
+        self.requests.append(request)
+        self.trace.append(str(request.url))
+        url = str(request.url)
+        if self.provider == "github":
+            if url.startswith("https://api.github.com/repos/org/project/issues/7/comments"):
+                return httpx.Response(200, json=[{"user": {"id": ME, "type": "Bot"}, "performed_via_github_app": {"id": 85},
+                                                  "body": f"Cursor review of {self.head}\nreviewed"}])
+            self.test.assertTrue(url.startswith("https://api.github.com/repos/org/project/contents/"))
             path = url.split("/contents/", 1)[1].split("?")[0]
             self.test.assertEqual(request.url.params["ref"], self.head)
             self.test.assertEqual(request.headers["Accept"], "application/vnd.github.raw+json")
             if self.file_status != 200:
                 return httpx.Response(self.file_status, json={})
+            if self.file_answer is not None:
+                return self.file_answer()
             if path not in self.files:
                 return httpx.Response(404, json={})
             return httpx.Response(200, content=self.files[path].encode())
-        if method == "POST" and url.endswith("/replies"):
-            comment = int(url.split("/comments/")[1].split("/")[0])
-            thread = next(t for t in self.threads if t["notes"][0]["id"] == comment)
-            if thread["id"] in self.reply_refused:
-                return httpx.Response(self.reply_status, json={"message": "conversation locked"},
-                                      headers=self.reply_headers)
-            body = json.loads(request.content)["body"]
-            self.write("reply", thread, body)
-            thread["notes"].append(dict(id=900, author=ME, body=body, hidden=False))
-            return httpx.Response(201, json={})
-        self.test.assertEqual((method, url), ("POST", "https://api.github.com/graphql"))
-        payload = json.loads(request.content)
-        if payload["query"].startswith("mutation"):
-            thread = self.find("id", payload["variables"]["id"])
-            if self.graphql_refusal:
-                return httpx.Response(200, json={"errors": [{"message": "Resource not accessible by integration"}]})
-            if self.resolve_status != 200:
-                return httpx.Response(self.resolve_status, json={})
-            self.write("resolve", thread)
-            thread["resolved"] = True
-            return httpx.Response(200, json={"data": {"resolveReviewThread": {"thread": {"id": thread["id"], "isResolved": True}}}})
-        if "node(id:" in payload["query"]:
-            self.before_resolve(self.find("id", payload["variables"]["id"]))
-        nodes = [{"id": t["id"], "isResolved": t["resolved"], "path": t["path"], "comments": {
-            "totalCount": len(t["notes"]),
-            "nodes": [{"databaseId": n["id"], "body": n["body"], "isMinimized": n["hidden"], "originalLine": t["line"],
-                       "path": t["path"], "author": {"__typename": "Bot" if n["author"] == ME else "User",
-                                                     "login": "x", "databaseId": n["author"]}}
-                      for n in t["notes"]]}} for t in self.threads]
-        if "node(id:" in payload["query"]:
-            node = next(n for n in nodes if n["id"] == payload["variables"]["id"])
-            return httpx.Response(200, json={"data": {"node": node}})
-        self.test.assertEqual(payload["variables"]["number"], 7)
-        return httpx.Response(200, json={"data": {"repository": {"pullRequest": {"reviewThreads": {
-            "pageInfo": {"hasNextPage": False, "endCursor": None}, "nodes": nodes}}}}})
-
-    def gitlab(self, request, url, method):
-        self.test.assertEqual(request.headers["PRIVATE-TOKEN"], "fixture")
         if url == GITLAB_API + "/user":
             return httpx.Response(200, json={"id": ME})
-        if url.startswith(GITLAB_PROJECT + "/repository/files/"):
-            path = url.split("/files/", 1)[1].split("/raw")[0].replace("%2F", "/")
-            self.test.assertEqual(request.url.params["ref"], self.head)
-            if path not in self.files:
-                return httpx.Response(404, json={})
-            return httpx.Response(200, content=self.files[path].encode())
-        discussions = GITLAB_PROJECT + "/merge_requests/7/discussions"
+        self.test.assertTrue(url.startswith(GITLAB_PROJECT + "/repository/files/"))
+        path = url.split("/files/", 1)[1].split("/raw")[0].replace("%2F", "/")
+        self.test.assertEqual(request.url.params["ref"], self.head)
+        return httpx.Response(404, json={}) if path not in self.files else httpx.Response(200, content=self.files[path].encode())
 
-        def row(t):
-            # GitLab moves an active note's position to the latest version and keeps the first.
-            return {"id": t["id"].lower().replace("t", "f") * 8, "notes": [
-                {"id": n["id"], "body": n["body"], "system": n["hidden"], "author": {"id": n["author"]},
-                 "resolvable": True, "resolved": t["resolved"], "type": "DiffNote",
-                 "position": {"new_path": t["path"], "new_line": t["line"] + 5, "head_sha": self.head},
-                 "original_position": {"new_path": t["path"], "new_line": t["line"], "head_sha": OLD}}
-                for n in t["notes"]]}
-        if method == "GET" and url.startswith(discussions + "?"):
-            rows = [row(t) for t in self.threads] if request.url.params["page"] == "1" else []
-            return httpx.Response(200, json=rows)
-        discussion = url.removeprefix(discussions + "/").split("/")[0].split("?")[0]
-        thread = next(t for t in self.threads if t["id"].lower().replace("t", "f") * 8 == discussion)
-        if method == "GET":
-            self.before_resolve(thread)
-            return httpx.Response(200, json=row(thread))
-        if method == "POST" and url.endswith("/notes"):
-            body = json.loads(request.content)["body"]
-            self.write("reply", thread, body)
-            thread["notes"].append(dict(id=900, author=ME, body=body, hidden=False))
-            return httpx.Response(201, json={})
-        self.test.assertEqual((method, request.url.params["resolved"]), ("PUT", "true"))
-        if self.resolve_status != 200:
-            return httpx.Response(self.resolve_status, json={})
+    # The helper's process.
+
+    def helper(self, args, **options):
+        """Stand where pr-agent-forge's process stands: the verb is its argument, the request its input."""
+        self.test.assertEqual(args[0], "pr-agent-forge")
+        verb, request = args[1], json.loads(options["input"])
+        self.test.assertEqual(request["Numbers"], [7])
+        self.test.assertEqual(request["Forge"], self.provider)
+        self.calls.append(verb)
+        self.trace.append(verb)
+        answer, code = getattr(self, verb.replace("-", "_"))(request)
+        return SimpleNamespace(returncode=code, stdout=json.dumps(answer).encode(), stderr=b"")
+
+    def refused(self, reason):
+        return dict(outcome="refused", error=reason), 0
+
+    def review_threads(self, request):
+        if request["Head"] != self.head:
+            return {"message": "change is not at the reviewed head"}, 1
+        if self.listed and self.fail_relist:
+            return {"message": "forge could not list the review threads"}, 1
+        # The library reads the thread again right before a resolution: everything that happened on
+        # the forge since the list was read shows in this answer.
+        if self.listed:
+            for thread in self.threads:
+                self.before_resolve(thread)
+        self.listed = True
+        rows = [row for thread in self.threads if thread["id"] not in self.vanish
+                for row in [self.library_row(thread)]]
+        answer = dict(complete=self.listing_complete and all(row["complete"] for row in rows), threads=rows)
+        if self.listing is not None:
+            self.listing(answer)
+        return answer, 0
+
+    def library_row(self, thread):
+        notes = [dict(id=n["id"], authorId=n["author"], body=n["body"], createdAt="2026-12-06T00:00:00Z")
+                 for n in thread["notes"]]
+        return dict(id=thread["id"], resolved=thread["resolved"], outdated=False, path=thread["path"],
+                    line=thread["line"], first=notes[0], replies=notes[1:], complete=thread["id"] not in self.incomplete)
+
+    def thread_reply(self, request):
+        reply = request["ThreadReply"]
+        self.test.assertEqual((reply["Head"], reply["Number"], reply["AuthorID"]), (self.head, 7, ME))
+        thread = self.find("id", reply["ThreadID"])
+        if thread["notes"][0]["id"] < 1:
+            return self.refused("forge returned a thread without its first comment's id")
+        if thread["id"] in self.reply_stopped:
+            return dict(outcome="stopped", error="post thread reply: forge answered 503"), 0
+        if thread["id"] in self.reply_refused:
+            return self.refused("forge answered 403 Forbidden")
+        self.write("reply", thread, reply["Body"])
+        # The library ends each reply with its own marker, after the caller's text.
+        key = hashlib.sha256(f"{reply['ThreadID']}{reply['Head']}{reply['Body']}".encode()).hexdigest()[:24]
+        thread["notes"].append(dict(id=900 + len(thread["notes"]), author=ME, hidden=False,
+                                    body=reply["Body"] + f"\n\n<!-- assay:thread-reply key={key} head={reply['Head']} -->"))
+        return dict(outcome="posted"), 0
+
+    def thread_resolve(self, request):
+        resolve = request["ThreadResolve"]
+        thread = self.find("id", resolve["ThreadID"])
+        self.test.assertEqual((resolve["Head"], resolve["Number"], resolve["AuthorID"]), (self.head, 7, ME))
+        self.test.assertEqual(resolve["SeenReplies"], [n["id"] for n in thread["notes"][1:] if n["author"] == ME])
+        # The helper refuses a request field it does not know.
+        self.test.assertEqual(set(resolve), {"Number", "Head", "ThreadID", "AuthorID", "MaxVisibility", "SeenReplies"})
+        if thread["notes"][0]["id"] < 1:
+            return self.refused("forge returned a thread without its first comment's id")
+        if thread["resolved"]:
+            return dict(outcome="already-resolved"), 0
+        if thread["id"] in self.incomplete:
+            return self.refused("thread has more comments than the library reads")
+        if any(n["author"] != ME and n["id"] not in resolve["SeenReplies"] for n in thread["notes"][1:]):
+            return self.refused("someone else replied to the thread since it was read")
+        if self.resolve_outcome == "failed-before-send":
+            # A read before the write failed: nothing was sent.
+            return dict(outcome=self.resolve_outcome, error="read review thread: forge answered 503"), 0
+        if self.resolve_refused:
+            return self.refused("Resource not accessible by integration")
         self.write("resolve", thread)
         thread["resolved"] = True
-        return httpx.Response(200, json={})
+        if self.resolve_outcome:
+            # Sent, and the answer does not confirm it. It landed here, as it may have on the forge.
+            return dict(outcome=self.resolve_outcome, error="resolve review thread: no answer"), 0
+        return dict(outcome="resolved"), 0
 
 
 class Harness(unittest.TestCase):
@@ -167,6 +194,7 @@ class Harness(unittest.TestCase):
         self.start(patch.dict(os.environ, {"GITLAB_API_BASE": GITLAB_API, "REVIEW_FORGE_APP_ID": "85",
                                            "REVIEW_STATE_DIR": str(self.state)}))
         self.start(patch.object(forge_status, "reviewer_token", return_value="fixture"))
+        self.start(patch.object(source, "reviewer_token", return_value="fixture"))
         self.checks = []
         self.start(patch.object(threads, "check_publication",
                                 side_effect=lambda project, number, head, body: self.checks.append((number, head, body))))
@@ -174,7 +202,25 @@ class Harness(unittest.TestCase):
         self.forge = None
         transport = httpx.MockTransport(lambda request: self.forge.respond(request))
         self.start(patch.object(forge_status.httpx, "Client", side_effect=lambda **opts: client(transport=transport, **opts)))
-        self.start(patch("cursor_pr.source.subprocess.run", side_effect=AssertionError("a real forge helper was executed")))
+        self.start(patch.object(source.subprocess, "run", side_effect=self.process))
+
+    def process(self, args, **options):
+        """Only the helper's process runs, and only on the stub forge: nothing real is executed."""
+        if args[0] == "pr-agent-forge" and self.forge is not None:
+            return self.forge.helper(args, **options)
+        raise AssertionError(f"{args[0]} was executed")
+
+    def forge_head(self, sha):
+        """The helper answers a refused check with sha as the change's head, or with nothing for None.
+        Its other verbs go on to the stub forge."""
+        real, asked = threads.run_forge, []
+
+        def run_forge(verb, *args, **kwargs):
+            if verb == "change":
+                asked.append(verb)
+                return {} if sha is None else {"headSha": sha}
+            return real(verb, *args, **kwargs)
+        return patch.object(threads, "run_forge", side_effect=run_forge), asked
 
     def start(self, patcher):
         self.addCleanup(patcher.stop)
@@ -252,12 +298,12 @@ class ReconcileTests(Harness):
         self.record("github", OLD, [FINDING], OLD_PATCH, seen=1.0)
         plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
         forge.thread()
-        forge.resolve_status = 403
+        forge.resolve_refused = True
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             self.reconcile("github", plan, evidence)
         for receipt in (self.state / "thread-reconciliation").glob("*.receipts"):
             receipt.unlink()
-        forge.resolve_status = 200
+        forge.resolve_refused = False
         self.reconcile("github", plan, evidence)
         self.assertEqual([w[0] for w in forge.writes], ["reply", "resolve"])
 
@@ -284,11 +330,6 @@ class ReconcileTests(Harness):
         forge.head = NEWER
         self.reconcile("github", plan, evidence)
         self.assertEqual(len(forge.writes), 1)
-
-    def test_a_minimized_reply_is_not_read(self):
-        forge = self.setup_forge("github")
-        forge.thread(replies=[(HUMAN, "spam", True)])
-        self.assertEqual(self.run_twice("github")["threads_resolved"], 1)
 
     def test_a_resolved_thread_is_left_as_it_is(self):
         forge = self.setup_forge("github")
@@ -392,7 +433,7 @@ class ReconcileTests(Harness):
 
     def test_a_credential_that_cannot_resolve_keeps_the_follow_up_and_goes_on(self):
         forge = self.setup_forge("gitlab")
-        forge.resolve_status = 403
+        forge.resolve_refused = True
         first, second = forge.thread(), forge.thread()
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("gitlab")
@@ -400,7 +441,7 @@ class ReconcileTests(Harness):
                          ("done", 2, 2))
         self.assertEqual([w[0] for w in forge.writes], ["reply", "reply"])
         # Once allowed, the next head resolves without a second follow-up of the same state.
-        forge.resolve_status, forge.head = 200, NEWER
+        forge.resolve_refused, forge.head = False, NEWER
         plan, evidence = self.record("gitlab", NEWER, [], NEW_PATCH, seen=3.0)
         self.reconcile("gitlab", plan, evidence)
         self.assertEqual([w[0] for w in forge.writes], ["reply", "reply", "resolve", "resolve"])
@@ -420,29 +461,18 @@ class RefusalTests(Harness):
         self.assertEqual([(w[0], w[1]) for w in forge.writes], [("reply", open_["id"]), ("resolve", open_["id"])])
         self.assertFalse(locked["resolved"])
 
-    def test_an_expired_credential_or_a_rate_limit_stops_the_run(self):
-        for status, headers in ((401, {}), (429, {}), (403, {"x-ratelimit-remaining": "0"}), (403, {"retry-after": "60"})):
-            with self.subTest(status=status, headers=headers):
-                forge = self.setup_forge("github")
-                first, _ = forge.thread(), forge.thread()
-                forge.reply_refused, forge.reply_status, forge.reply_headers = {first["id"]}, status, headers
-                self.state = self.root / f"state-{status}-{len(headers) and next(iter(headers))}"
-                self.state.mkdir()
-                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}), \
-                        self.assertLogs("cursor_pr.threads", level="WARNING"):
-                    report = self.run_twice("github")
-                self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
 
-    def test_a_minimized_follow_up_is_not_posted_again(self):
+    def test_a_reply_the_helper_stopped_on_ends_the_run(self):
+        # A forge operation did not complete, as on a rate limit or a lost connection: every later
+        # write would fail the same way, so the run stops before the next thread.
         forge = self.setup_forge("github")
-        thread = forge.thread(replies=[(HUMAN, "Not convinced.")])
-        self.run_twice("github")
-        thread["notes"][-1]["hidden"] = True
-        forge.head = NEWER
-        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
-        self.reconcile("github", plan, evidence)
-        self.assertEqual([w[0] for w in forge.writes], ["reply"])
-
+        first, second = forge.thread(), forge.thread()
+        forge.reply_stopped = {first["id"]}
+        with self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_reply_refused"], forge.writes),
+                         ("failed", 0, []))
+        self.assertFalse(second["resolved"])
     def test_a_file_that_cannot_be_compared_is_read_once(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()
@@ -455,51 +485,29 @@ class RefusalTests(Harness):
         forge = self.setup_forge("github")
         forge.thread()
         refuse = source.ReviewError("reviewed head differs from current head")
-        with patch.object(threads, "check_publication", side_effect=refuse), \
-             patch.object(threads, "run_forge", return_value={"headSha": NEWER}), \
+        moved, _ = self.forge_head(NEWER)
+        with patch.object(threads, "check_publication", side_effect=refuse), moved, \
              self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], forge.writes), ("stale", []))
         # A policy refusal at the same head leaves only that thread.
         forge.thread()
-        with patch.object(threads, "check_publication", side_effect=source.ReviewError("withheld identifier")), \
-             patch.object(threads, "run_forge", return_value={"headSha": NEW}), \
+        same, _ = self.forge_head(NEW)
+        with patch.object(threads, "check_publication", side_effect=source.ReviewError("withheld identifier")), same, \
              self.assertLogs("cursor_pr.threads", level="WARNING"):
             plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
             report = self.reconcile("github", plan, evidence)
         self.assertEqual((report["thread_reconciliation"], report["threads_reply_refused"], forge.writes), ("done", 2, []))
 
-    def test_a_thread_with_a_comment_github_could_not_return_is_left_alone(self):
-        forge = self.setup_forge("github")
-        forge.thread()
-        original = forge.github
 
-        def with_null(request, url, method):
-            response = original(request, url, method)
-            if url.endswith("/graphql") and not json.loads(request.content)["query"].startswith("mutation"):
-                data = response.json()
-                data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]["nodes"].append(None)
-                return httpx.Response(200, json=data)
-            return response
-        forge.github = with_null
-        report = self.run_twice("github")
-        self.assertEqual((report["thread_reconciliation"], report["thread_states"], forge.writes), ("done", {}, []))
-
-    def test_a_graphql_rate_limit_stops_the_run(self):
+    def test_a_resolution_stopped_before_it_was_sent_ends_the_run(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()
-        original = forge.github
-
-        def limited(request, url, method):
-            if url.endswith("/graphql") and json.loads(request.content)["query"].startswith("mutation"):
-                return httpx.Response(200, json={"errors": [{"type": "RATE_LIMITED", "message": "limit"}]})
-            return original(request, url, method)
-        forge.github = limited
+        forge.resolve_outcome = "failed-before-send"
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], report["threads_resolve_refused"]), ("failed", 0))
         self.assertEqual([w[0] for w in forge.writes], ["reply"])
-
     def test_a_re_indented_quote_is_still_the_same_code(self):
         forge = self.setup_forge("github")
         forge.thread()
@@ -510,7 +518,7 @@ class RefusalTests(Harness):
     def test_a_raised_again_finding_corrects_an_earlier_fixed_follow_up(self):
         forge = self.setup_forge("github")
         thread = forge.thread()
-        forge.resolve_status = 403
+        forge.resolve_refused = True
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             self.run_twice("github")
         # The finding comes back at a later head: the thread's last word must not stay "fixed".
@@ -521,44 +529,37 @@ class RefusalTests(Harness):
         self.assertIn("raised this finding again", forge.writes[-1][2])
         self.assertFalse(thread["resolved"])
 
+
     def test_a_thread_gone_before_its_resolution_leaves_only_that_thread(self):
         forge = self.setup_forge("github")
         gone, kept = forge.thread(), forge.thread()
-        original = forge.github
-
-        def deleted(request, url, method):
-            if url.endswith("/graphql"):
-                payload = json.loads(request.content)
-                if "node(id:" in payload["query"] and payload["variables"]["id"] == gone["id"]:
-                    return httpx.Response(200, json={"errors": [{"type": "NOT_FOUND", "message": "gone"}]})
-            return original(request, url, method)
-        forge.github = deleted
-        with self.assertLogs("cursor_pr.threads", level="WARNING"):
-            report = self.run_twice("github")
-        self.assertEqual((report["thread_reconciliation"], report["threads_resolve_refused"], report["threads_resolved"]),
-                         ("done", 1, 1))
+        forge.vanish = {gone["id"]}  # Deleted from the forge between the list and the re-read.
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_resolved"]), ("done", 1))
         self.assertTrue(kept["resolved"])
 
-    def test_a_resolution_whose_answer_was_lost_still_respects_a_reopen(self):
-        forge = self.setup_forge("github")
-        thread = forge.thread()
-        original = forge.github
-
-        def lost(request, url, method):
-            response = original(request, url, method)
-            if url.endswith("/graphql") and json.loads(request.content)["query"].startswith("mutation"):
-                raise httpx.ReadTimeout("lost", request=request)
-            return response
-        forge.github = lost
-        with self.assertLogs("cursor_pr.threads", level="WARNING"):
-            self.assertEqual(self.run_twice("github")["thread_reconciliation"], "failed")
-        self.assertTrue(thread["resolved"])
-        thread["resolved"] = False  # Someone reopens it.
-        forge.github, forge.head = original, NEWER
-        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
-        self.reconcile("github", plan, evidence)
-        self.assertFalse(thread["resolved"])
-
+    def test_a_resolution_sent_and_not_confirmed_still_respects_a_reopen(self):
+        # The library names an unconfirmed resolution ambiguous; an outcome it does not name is
+        # read the same way, since the write may have landed.
+        for outcome in ("ambiguous", "settled-later"):
+            with self.subTest(outcome=outcome):
+                forge = self.setup_forge("github")
+                thread = forge.thread()
+                forge.resolve_outcome = outcome
+                self.state = self.root / f"state-lost-{outcome}"
+                self.state.mkdir()
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    with self.assertLogs("cursor_pr.threads", level="WARNING"):
+                        self.assertEqual(self.run_twice("github")["thread_reconciliation"], "failed")
+                    # It counts as the reviewer's resolution, so a later reopen is respected.
+                    self.assertTrue(thread["resolved"])
+                    thread["resolved"] = False
+                    forge.resolve_outcome, forge.head = None, NEWER
+                    plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+                    written = len(forge.writes)
+                    self.reconcile("github", plan, evidence)
+                    self.assertFalse(thread["resolved"])
+                    self.assertEqual(len(forge.writes), written)
     def test_a_quote_of_blank_lines_is_ambiguous(self):
         cited = json.dumps({"source": ["", "  "], "unique": True, "complete": True, "context": ["a", "b"],
                             "anchored": True, "title": "t", "message": "m"})
@@ -575,32 +576,26 @@ class RefusalTests(Harness):
         def check(project, number, head, body):
             if moved:
                 raise source.ReviewError("reviewed head differs from current head")
-        with patch.object(threads, "check_publication", side_effect=check), \
-             patch.object(threads, "run_forge", return_value={"headSha": NEWER}), \
+        pushed, _ = self.forge_head(NEWER)
+        with patch.object(threads, "check_publication", side_effect=check), pushed, \
              self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], [w[0] for w in forge.writes]), ("stale", ["reply"]))
         self.assertFalse(thread["resolved"])
         self.assertEqual(list((self.state / "thread-reconciliation").glob("*.resolved")), [])
 
+
     def test_a_resolution_that_never_left_is_tried_again(self):
         forge = self.setup_forge("github")
         thread = forge.thread()
-        original = forge.github
-
-        def unreachable(request, url, method):
-            if url.endswith("/graphql") and json.loads(request.content)["query"].startswith("mutation"):
-                raise httpx.ConnectError("refused", request=request)
-            return original(request, url, method)
-        forge.github = unreachable
+        forge.resolve_outcome = "failed-before-send"
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             self.assertEqual(self.run_twice("github")["thread_reconciliation"], "failed")
         self.assertFalse(thread["resolved"])
-        forge.github, forge.head = original, NEWER
+        forge.resolve_outcome, forge.head = None, NEWER
         plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
         self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 1)
         self.assertTrue(thread["resolved"])
-
     def test_a_thread_last_told_raised_again_is_not_resolved_at_that_head(self):
         forge = self.setup_forge("github")
         said = f"The review of `{NEW}` raised this finding again.\n\n<!-- assay:thread-followup head={NEW} state=raised-again -->"
@@ -631,70 +626,40 @@ class RefusalTests(Harness):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], report["thread_states"]), ("done", {"ambiguous": 1}))
 
-    def test_a_resolution_refused_by_a_rate_limit_is_tried_again(self):
-        answers = {"429": lambda request: httpx.Response(429, json={}),
-                   "graphql": lambda request: httpx.Response(200, json={"errors": [{"type": "RATE_LIMITED"}]})}
-        for kind, answer in answers.items():
-            with self.subTest(kind):
-                forge = self.setup_forge("github")
-                thread = forge.thread()
-                original = forge.github
 
-                def limited(request, url, method, answer=answer):
-                    if url.endswith("/graphql") and json.loads(request.content)["query"].startswith("mutation"):
-                        return answer(request)
-                    return original(request, url, method)
-                forge.github = limited
-                self.state = self.root / f"state-limit-{kind}"
-                self.state.mkdir()
-                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
-                    with self.assertLogs("cursor_pr.threads", level="WARNING"):
-                        self.assertEqual(self.run_twice("github")["thread_reconciliation"], "failed")
-                    forge.github, forge.head = original, NEWER
-                    plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
-                    self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 1)
-                self.assertTrue(thread["resolved"])
-
-    def test_a_secondary_rate_limit_without_headers_stops_the_run(self):
+    def test_a_resolution_the_forge_refused_is_tried_again(self):
         forge = self.setup_forge("github")
-        first, _ = forge.thread(), forge.thread()
-        forge.reply_refused, forge.reply_status = {first["id"]}, 403
-        original = forge.github
-
-        def secondary(request, url, method):
-            response = original(request, url, method)
-            if response.status_code == 403:
-                return httpx.Response(403, json={"message": "You have exceeded a secondary rate limit."})
-            return response
-        forge.github = secondary
+        thread = forge.thread()
+        forge.resolve_refused = True  # The library counts a 4xx answer, a rate limit included, as a refusal.
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
-            report = self.run_twice("github")
-        self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
-
+            self.assertEqual(self.run_twice("github")["thread_reconciliation"], "done")
+        self.assertFalse(thread["resolved"])
+        self.assertEqual([r.read_text() for r in (self.state / "thread-reconciliation").glob("*.resolved")], ["\n"])
+        # The next head tries again, without a second follow-up.
+        forge.resolve_refused, forge.head = False, NEWER
+        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+        self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 1)
+        self.assertEqual([w[0] for w in forge.writes], ["reply", "resolve"])
+        self.assertTrue(thread["resolved"])
     def test_a_secondary_rate_limit_on_a_file_read_stops_the_run(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()
-        original = forge.github
-
-        def secondary(request, url, method):
-            if "/contents/" in url:
-                # Streamed, as the file read is: the body is not read until someone reads it.
-                return httpx.Response(403, stream=httpx.ByteStream(b'{"message": "You have exceeded a secondary rate limit."}'))
-            return original(request, url, method)
-        forge.github = secondary
+        # Streamed, as the file read is: the body is not read until someone reads it.
+        forge.file_answer = lambda: httpx.Response(
+            403, stream=httpx.ByteStream(b'{"message": "You have exceeded a secondary rate limit."}'))
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
 
-    def test_a_minimized_fixed_follow_up_is_not_resolved_on(self):
-        forge = self.setup_forge("github")
-        said = f"The review of `{NEW}` ...\n\n<!-- assay:thread-followup head={NEW} state=fixed -->"
-        # Already said at this head, then minimized: not said twice at one head, and not resolved on.
-        thread = forge.thread(replies=[(ME, said, True)])
-        report = self.run_twice("github")
-        self.assertEqual((report["thread_states"], forge.writes), ({"fixed": 1}, []))
-        self.assertFalse(thread["resolved"])
 
+    def test_a_fixed_follow_up_already_on_the_thread_is_not_said_twice(self):
+        forge = self.setup_forge("github")
+        said = (f"The review of `{NEW}` did not raise this finding again.\n\n"
+                f"<!-- assay:thread-followup head={NEW} state=fixed -->")
+        thread = forge.thread(replies=[(ME, said)])
+        report = self.run_twice("github")
+        self.assertEqual((report["thread_states"], [w[0] for w in forge.writes]), ({"fixed": 1}, ["resolve"]))
+        self.assertTrue(thread["resolved"])
     def test_rewrapped_code_is_still_the_same_code(self):
         forge = self.setup_forge("github")
         forge.thread()
@@ -713,26 +678,6 @@ class RefusalTests(Harness):
         self.assertEqual(report["threads_resolved"], 0)
         self.assertFalse(thread["resolved"])
         self.assertNotIn("resolve", [w[0] for w in forge.writes])
-
-    def test_an_untyped_graphql_error_keeps_the_resolution_record(self):
-        forge = self.setup_forge("github")
-        thread = forge.thread()
-        original = forge.github
-
-        def timed_out(request, url, method):
-            response = original(request, url, method)
-            if url.endswith("/graphql") and json.loads(request.content)["query"].startswith("mutation"):
-                return httpx.Response(200, json={"errors": [{"message": "Something went wrong while executing your query."}]})
-            return response
-        forge.github = timed_out
-        with self.assertLogs("cursor_pr.threads", level="WARNING"):
-            self.run_twice("github")
-        # The mutation may have applied: it counts as the reviewer's, so a later reopen is respected.
-        self.assertTrue(thread["resolved"])
-        thread["resolved"] = False
-        forge.github, forge.head = original, NEWER
-        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
-        self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 0)
 
     def test_a_partial_re_review_does_not_reconcile(self):
         forge = self.setup_forge("github")
@@ -779,11 +724,11 @@ class RefusalTests(Harness):
     def test_a_head_that_cannot_be_confirmed_after_a_refused_check_stops_the_run(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()
-        with patch.object(threads, "check_publication", side_effect=source.ReviewError("refused")), \
-             patch.object(threads, "run_forge", return_value={}) as head, \
+        nothing, asked = self.forge_head(None)
+        with patch.object(threads, "check_publication", side_effect=source.ReviewError("refused")), nothing, \
              self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("github")
-        self.assertEqual((report["thread_reconciliation"], head.call_count, forge.writes), ("failed", 1, []))
+        self.assertEqual((report["thread_reconciliation"], len(asked), forge.writes), ("failed", 1, []))
 
     def test_one_follow_up_per_thread_and_head_whatever_the_verdict(self):
         forge = self.setup_forge("github")
@@ -796,25 +741,17 @@ class RefusalTests(Harness):
         self.assertEqual(self.reconcile("github", plan, evidence)["thread_states"], {"raised-again": 1})
         self.assertEqual([w[0] for w in forge.writes], ["reply"])
 
-    def test_partial_graphql_data_skips_only_the_unreadable_thread(self):
+
+    def test_a_thread_with_more_comments_than_the_library_reads_is_left_alone(self):
+        # The library marks the listing incomplete for that thread too; the others are still read whole.
         forge = self.setup_forge("github")
         unreadable, readable = forge.thread(), forge.thread()
-        original = forge.github
-
-        def partial(request, url, method):
-            response = original(request, url, method)
-            if url.endswith("/graphql") and "reviewThreads" in json.loads(request.content)["query"]:
-                data = response.json()
-                data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"][0]["comments"]["nodes"].append(None)
-                data["errors"] = [{"type": "FORBIDDEN", "message": "Resource not accessible"}]
-                return httpx.Response(200, json=data)
-            return response
-        forge.github = partial
+        forge.incomplete = {unreadable["id"]}
         report = self.run_twice("github")
-        self.assertEqual((report["thread_reconciliation"], report["threads_resolved"]), ("done", 1))
+        self.assertEqual((report["thread_reconciliation"], report["thread_states"], report["threads_resolved"]),
+                         ("done", {"fixed": 2}, 1))
         self.assertTrue(readable["resolved"])
         self.assertFalse(unreadable["resolved"])
-
     def test_a_current_head_thread_seen_resolved_is_remembered(self):
         forge = self.setup_forge("github")
         thread = forge.thread(body=inline_body(head=NEW), resolved=True)
@@ -822,117 +759,53 @@ class RefusalTests(Harness):
         [record] = (self.state / "thread-reconciliation").glob("*.resolved")
         self.assertIn(hashlib.sha256(thread["id"].encode()).hexdigest()[:24], record.read_text())
 
-    def test_comment_ids_past_32_bits_are_read_from_the_full_id(self):
+
+    def test_a_thread_whose_comment_id_the_library_cannot_read_is_left_alone(self):
+        # GitHub's databaseId is a 32-bit Int that comes back empty past 2^31, and the library reads
+        # no full id: it refuses to write on the thread, and the refusal counts.
         forge = self.setup_forge("github")
-        thread = forge.thread()
-        original = forge.github
-
-        def big(request, url, method):
-            if url.endswith("/replies"):
-                self.assertEqual(int(url.split("/comments/")[1].split("/")[0]), 2**31 + thread["notes"][0]["id"])
-                return original(request, url.replace(str(2**31 + thread["notes"][0]["id"]), str(thread["notes"][0]["id"])), method)
-            response = original(request, url, method)
-            if url.endswith("/graphql") and "comments(first" in json.loads(request.content)["query"]:
-                data = response.json()
-                nodes = (data["data"]["repository"]["pullRequest"]["reviewThreads"]["nodes"]
-                         if "repository" in data["data"] else [data["data"]["node"]])
-                for node in nodes:
-                    for row in node["comments"]["nodes"]:
-                        row["fullDatabaseId"], row["databaseId"] = str(2**31 + row["databaseId"]), None
-                return httpx.Response(200, json=data)
-            return response
-        forge.github = big
-        report = self.run_twice("github")
-        self.assertEqual((report["thread_reconciliation"], report["threads_resolved"]), ("done", 1))
-
-    def test_an_unknown_resolution_or_page_state_is_not_guessed(self):
-        forge = self.setup_forge("github")
-        thread = forge.thread()
-        original = forge.github
-
-        def nulled(field):
-            def answer(request, url, method):
-                response = original(request, url, method)
-                if url.endswith("/graphql") and "reviewThreads" in json.loads(request.content)["query"]:
-                    data = response.json()
-                    listing = data["data"]["repository"]["pullRequest"]["reviewThreads"]
-                    if field == "isResolved":
-                        listing["nodes"][0]["isResolved"] = None
-                    else:
-                        listing["pageInfo"]["hasNextPage"] = None
-                    data["errors"] = [{"message": "field error"}]
-                    return httpx.Response(200, json=data)
-                return response
-            return answer
-        forge.github = nulled("isResolved")
-        report = self.run_twice("github")
-        self.assertEqual((report["thread_states"], forge.writes), ({}, []))
-        self.assertEqual(list((self.state / "thread-reconciliation").glob("*.resolved")), [])
-        forge.github = nulled("hasNextPage")
-        plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+        thread = forge.thread(unreadable_id=True)
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
-            self.assertEqual(self.reconcile("github", plan, evidence)["thread_reconciliation"], "failed")
-        self.assertFalse(thread["resolved"])
-
-    def test_a_gitlab_discussion_of_unknown_resolution_is_left_alone(self):
-        forge = self.setup_forge("gitlab")
-        forge.thread()
-        original = forge.gitlab
-
-        def unknown(request, url, method):
-            response = original(request, url, method)
-            if method == "GET" and "/discussions?" in url:
-                rows = response.json()
-                for row in rows:
-                    row["notes"][0].pop("resolved")
-                return httpx.Response(200, json=rows)
-            return response
-        forge.gitlab = unknown
-        report = self.run_twice("gitlab")
-        self.assertEqual((report["thread_states"], forge.writes), ({}, []))
-        self.assertEqual(list((self.state / "thread-reconciliation").glob("*.resolved")), [])
-
-    def test_a_gitlab_note_that_cannot_be_read_makes_the_thread_incomplete(self):
-        forge = self.setup_forge("gitlab")
-        thread = forge.thread()
-        original = forge.gitlab
-
-        def unreadable(request, url, method):
-            response = original(request, url, method)
-            if method == "GET" and "/discussions?" in url:
-                rows = response.json()
-                for row in rows:
-                    row["notes"].append(None)  # A human reply GitLab could not return.
-                return httpx.Response(200, json=rows)
-            return response
-        forge.gitlab = unreadable
-        self.run_twice("gitlab")
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], report["threads_reply_refused"], report["threads_resolved"]),
+                         ("done", 1, 0))
         self.assertEqual(forge.writes, [])
         self.assertFalse(thread["resolved"])
 
-    def test_a_graphql_outage_on_the_re_read_stops_the_run(self):
+    def test_an_unknown_resolution_or_a_cut_listing_is_not_guessed(self):
+        for provider in ("github", "gitlab"):
+            with self.subTest(provider=provider):
+                forge = self.setup_forge(provider)
+                thread = forge.thread()
+                self.state = self.root / f"state-unknown-{provider}"
+                self.state.mkdir()
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    # Not known whether the thread is resolved: left alone.
+                    forge.listing = lambda answer: answer["threads"][0].__setitem__("resolved", None)
+                    report = self.run_twice(provider)
+                    self.assertEqual((report["thread_states"], forge.writes), ({}, []))
+                    self.assertEqual(list((self.state / "thread-reconciliation").glob("*.resolved")), [])
+                    # A listing cut short, with every thread it has read whole: threads it left out
+                    # cannot be told from absent, so the run stops.
+                    forge.listing = lambda answer: answer.__setitem__("complete", False)
+                    with self.assertLogs("cursor_pr.threads", level="WARNING"):
+                        report = self.run_twice(provider)
+                    self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
+                    # A listing that does not say whether it is whole.
+                    forge.listing = lambda answer: answer.pop("complete")
+                    with self.assertLogs("cursor_pr.threads", level="WARNING"):
+                        report = self.run_twice(provider)
+                    self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
+                    self.assertFalse(thread["resolved"])
+
+    def test_a_forge_outage_on_the_re_read_stops_the_run(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()
-        original = forge.github
-
-        def outage(request, url, method):
-            if url.endswith("/graphql") and "node(id:" in json.loads(request.content)["query"]:
-                return httpx.Response(200, json={"data": None, "errors": [{"message": "Something went wrong"}]})
-            return original(request, url, method)
-        forge.github = outage
+        forge.fail_relist = True
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], report["threads_resolve_refused"]), ("failed", 0))
         self.assertEqual([w[0] for w in forge.writes], ["reply"])
-
-    def test_a_minimized_fixed_follow_up_is_said_again_visibly(self):
-        forge = self.setup_forge("github")
-        said = f"The review of `{OLD}` ...\n\n<!-- assay:thread-followup head={OLD} state=fixed -->"
-        thread = forge.thread(replies=[(ME, said, True)])
-        report = self.run_twice("github")
-        self.assertEqual(([w[0] for w in forge.writes], report["threads_resolved"]), (["reply", "resolve"], 1))
-        self.assertTrue(thread["resolved"])
-
     def test_an_advisory_security_review_reconciles_nothing(self):
         forge = self.setup_forge("github")
         forge.thread()
@@ -951,10 +824,10 @@ class RefusalTests(Harness):
             self.run_twice("github")
         self.assertEqual(len(calls), 1)
 
-    def test_a_graphql_refusal_to_resolve_counts_and_goes_on(self):
+    def test_a_refused_resolution_counts_and_goes_on(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()
-        forge.graphql_refusal = True
+        forge.resolve_refused = True
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], report["threads_resolve_refused"], report["threads_followed_up"]),

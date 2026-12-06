@@ -1,9 +1,9 @@
 """Reconcile the reviewer's own inline threads after an independent re-review. Opt-in per project.
 
 After a re-review of a new head has posted its summary and recorded its findings in the ledger,
-this reads the change's review threads (GitHub) or discussions (GitLab), keeps those the
-reviewer itself opened with an inline comment, and decides from current-head evidence what
-happened to each one's finding:
+this lists the change's review threads (GitHub) or discussions (GitLab) through the forge helper,
+keeps those the reviewer itself opened with an inline comment, and decides from current-head
+evidence what happened to each one's finding:
 
 - fixed: the finding was not raised again, the file was reviewed in full at this head, and the
   quoted code is no longer in the file at this head nor anywhere else the patch shows;
@@ -31,7 +31,7 @@ from .credentials import private_file
 from .inline import reviewer
 from .scanners import fence, safe_path
 from .setup import state_dir
-from .source import ReviewError, check_publication, run_forge, valid_sha
+from .source import ReviewError, check_publication, publication, run_forge, valid_sha
 
 log = logging.getLogger(__name__)
 SHA = r"(?:[0-9a-f]{40}|[0-9a-f]{64})"
@@ -40,9 +40,6 @@ MARKER = re.compile(r"\n\n<!-- assay:inline-comment key=[0-9a-f]{24} head=(" + S
 FOLLOWUP = re.compile(r"<!-- assay:thread-followup head=(" + SHA + r") state=(fixed|raised-again) -->")
 # Caps the library uses for the two code spans of an inline comment (inline.CAPS).
 CAPS = (255, 2000)
-PAGES = 10
-# GitLab lists every discussion of a merge request, system notes included.
-GITLAB_PAGES = 50
 FILE_LIMIT = 1 << 20
 # A partial review left files out, and moved code could be in one of them.
 COMPLETE_STATES = ("reviewed",)
@@ -58,7 +55,11 @@ class Systemic(Exception):
 
 
 class Refused(ReviewError):
-    """GitHub answered a GraphQL write with errors: the forge turned this one write down."""
+    """The library or the forge turned this one write down; the thread is as it was."""
+
+
+class NotSent(ReviewError):
+    """The helper stopped before the resolution was sent, so the thread is as it was."""
 
 
 def enabled(project):
@@ -193,24 +194,17 @@ def plan_action(thread, state, head):
         return None, False
     posted = thread["followups"]
     # One follow-up per head, and none that only repeats what the thread was last told.
-    # A minimized last word on a thread without replies may be said again, visibly, at a new head, so
-    # the thread can still be resolved on it. With replies it only informs, and is not repeated.
-    again = thread["hidden_word"] and not replied
-    if any(at == head for at, _ in posted) or (posted and posted[-1][1] == followup and not again):
+    if any(at == head for at, _ in posted) or (posted and posted[-1][1] == followup):
         followup = None
     # Resolved only when the reviewer's last word on it is, or is about to be, that it was fixed.
-    told = followup == "fixed" or bool(posted and posted[-1][1] == "fixed" and not thread["hidden_word"])
+    told = followup == "fixed" or bool(posted and posted[-1][1] == "fixed")
     return followup, state == "fixed" and not replied and told
 
 
 def unsent(error):
-    """Whether a failed resolution certainly did not take effect: never sent, or answered with a refusal."""
-    if isinstance(error, httpx.HTTPStatusError):
-        return 400 <= error.response.status_code < 500
-    if isinstance(error, ReviewError):
-        # An explicit GraphQL refusal, or an answer saying the thread is not resolved.
-        return getattr(error, "certain", True)
-    return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+    """Whether a failed resolution certainly did not take effect: the helper stopped before it was
+    sent, or the library or the forge turned it down."""
+    return isinstance(error, (NotSent, Refused))
 
 
 def systemic(error):
@@ -234,11 +228,11 @@ def systemic(error):
 # ---- The forge interface ----
 
 class Forge(Protocol):
-    """Every forge call reconciliation makes. The two classes below implement it with direct API
-    calls and the reviewer credential; a forgechange-backed one can replace them here alone.
+    """Every forge call reconciliation makes. Helper implements it for both forges.
 
-    Errors: httpx.HTTPStatusError and transport errors as the API answers; ReviewError for an
-    answer that cannot be used; Refused for a write the forge turned down.
+    Errors: httpx.HTTPStatusError and transport errors as the file read's API answers; ReviewError
+    for an answer that cannot be used; Refused for a write turned down; NotSent for a resolution
+    stopped before it was sent.
     """
 
     def threads(self) -> list:
@@ -257,49 +251,6 @@ class Forge(Protocol):
         """Resolve the thread."""
 
 
-def connect(provider, client, headers, base, slug, number, me) -> Forge:
-    return GitHub(client, headers, slug, number, me) if provider == "github" else GitLab(
-        client, headers, base, slug, number)
-
-
-# ---- GitHub ----
-
-THREAD_FIELDS = """id isResolved path comments(first:100){totalCount nodes{fullDatabaseId databaseId body isMinimized originalLine path
-author{__typename login ... on Bot{databaseId} ... on User{databaseId}}}}"""
-THREADS_QUERY = """query($owner:String!,$name:String!,$number:Int!,$after:String){
-repository(owner:$owner,name:$name){pullRequest(number:$number){
-reviewThreads(first:50,after:$after){pageInfo{hasNextPage endCursor}
-nodes{""" + THREAD_FIELDS + "}}}}}"
-THREAD_QUERY = "query($id:ID!){node(id:$id){... on PullRequestReviewThread{" + THREAD_FIELDS + "}}}"
-RESOLVE_MUTATION = "mutation($id:ID!){resolveReviewThread(input:{threadId:$id}){thread{id isResolved}}}"
-GRAPHQL = "https://api.github.com/graphql"
-REFUSALS = ("FORBIDDEN", "NOT_FOUND", "UNPROCESSABLE", "RATE_LIMITED")
-
-
-def graphql(client, headers, query, variables, *, refusal=ReviewError, partial=False):
-    """The answer's data. A read (`partial`) takes data GitHub returned alongside errors, as for one
-    comment it cannot show; the thread holding it is then skipped as unreadable."""
-    response = client.post(GRAPHQL, headers=headers, json={"query": query, "variables": variables})
-    response.raise_for_status()
-    answer = response.json()
-    errors = answer.get("errors") if isinstance(answer, dict) else None
-    kinds = [e.get("type") if isinstance(e, dict) else None for e in errors] if isinstance(errors, list) else []
-    if "RATE_LIMITED" in kinds:
-        # Every later request would be refused as well.
-        error = ReviewError("GitHub's GraphQL rate limit is exhausted")
-        error.certain = True
-        raise error
-    if partial and isinstance(answer, dict) and isinstance(answer.get("data"), dict):
-        return answer["data"]
-    if not isinstance(answer, dict) or errors or not isinstance(answer.get("data"), dict):
-        error = refusal("GitHub refused the review thread request")
-        # Only an explicit refusal certainly applied nothing; an untyped error or an execution
-        # timeout may come after a mutation took effect.
-        error.certain = bool(kinds) and all(kind in REFUSALS for kind in kinds)
-        raise error
-    return answer["data"]
-
-
 def own_thread(first, me):
     """The forge thread's opening comment, when it is this reviewer's inline comment."""
     body, path, line = first.get("body"), first.get("path"), first.get("line")
@@ -311,78 +262,38 @@ def own_thread(first, me):
     return dict(head=marker[1], path=path, line=line, body=body)
 
 
-def summarize(thread, notes, me, total):
-    """Replies and follow-ups of a thread: notes after the first, visible ones only."""
-    thread.update(replied=False, followups=[], complete=total == len(notes) + 1, hidden_word=False)
+def summarize(thread, notes, me, complete):
+    """Replies and follow-ups of a thread: every listed note after the first is visible."""
+    thread.update(replied=False, followups=[], complete=complete)
     for note in notes:
         if note["author"] == me:
-            # Its own follow-ups count even when someone minimized them, so none is posted again.
-            # A minimized last word is not one the thread can be resolved on.
+            # Its own follow-ups count, so none is posted again.
             if found := FOLLOWUP.search(note["body"]):
                 thread["followups"].append((found[1], found[2]))
-                thread["hidden_word"] = note["hidden"]
-        elif not note["hidden"]:
+        else:
             thread["replied"] = True
     return thread
 
 
-def comment_id(row):
-    """A review comment's REST id. `databaseId` is a 32-bit Int that GitHub nulls once ids pass
-    2^31; `fullDatabaseId` is the BigInt, sent as a decimal string."""
-    full = row.get("fullDatabaseId")
-    if isinstance(full, (str, int)) and not isinstance(full, bool) and re.fullmatch(r"[1-9][0-9]{0,18}", str(full)):
-        return int(full)
-    legacy = row.get("databaseId")
-    return legacy if type(legacy) is int and legacy > 0 else None
-
-
-def github_node(node, me):
-    """A review thread of this reviewer's own, read from its GraphQL node, or None."""
-    comments = (node or {}).get("comments") or {}
-    rows = comments.get("nodes")
-    if not isinstance(rows, list) or not rows or not isinstance(node.get("id"), str):
+def shaped(row, me):
+    """One thread of the library's listing in own_thread() and summarize() shape, or None when it is
+    not this reviewer's inline comment or cannot be read as a thread: left alone, with nothing posted."""
+    if not isinstance(row, dict) or not isinstance(row.get("first"), dict) or not isinstance(row.get("replies"), list):
         return None
-    if not all(isinstance(row, dict) for row in rows):
-        return None  # A comment GitHub could not return: the thread cannot be read whole.
-    notes = []
-    for row in rows:
-        author = row.get("author") or {}
-        notes.append(dict(author=author.get("databaseId") if author.get("__typename") == "Bot" else None,
-                          body=str(row.get("body") or ""), hidden=row.get("isMinimized") is True,
-                          path=row.get("path"), line=row.get("originalLine"), id=comment_id(row)))
-    if notes[0]["hidden"] or type(notes[0]["id"]) is not int:
+    first, replies = row["first"], row["replies"]
+    if (not isinstance(row.get("id"), str) or not all(isinstance(note, dict) for note in replies)
+            or not all(type(note.get(key)) is int for note in [first, *replies] for key in ("id", "authorId"))
+            or not all(isinstance(note.get(key), str) for note in [first, *replies] for key in ("body",))):
         return None
-    thread = own_thread(notes[0], me)
-    if thread is None:
-        return None
-    if not isinstance(node.get("isResolved"), bool):
-        return None  # Not known whether it is resolved: the thread is left alone.
-    thread.update(id=node["id"], reply_to=notes[0]["id"], resolved=node["isResolved"])
-    return summarize(thread, notes[1:], me, comments.get("totalCount"))
-
-
-def github_threads(client, headers, slug, number, me):
-    owner, name = slug.split("/")
-    after, found = None, []
-    for _ in range(PAGES):
-        data = graphql(client, headers, THREADS_QUERY, {"owner": owner, "name": name, "number": number, "after": after},
-                       partial=True)
-        threads = (((data.get("repository") or {}).get("pullRequest") or {}).get("reviewThreads") or {})
-        nodes = threads.get("nodes")
-        if not isinstance(nodes, list):
-            raise ReviewError("Invalid GitHub review thread list")
-        for node in nodes:
-            if thread := github_node(node, me):
-                found.append(thread)
-        info = threads.get("pageInfo") or {}
-        if not isinstance(info.get("hasNextPage"), bool):
-            raise ReviewError("Invalid GitHub review thread list")  # A list that may go on is not taken as whole.
-        if not info["hasNextPage"]:
-            return found
-        after = info.get("endCursor")
-        if not isinstance(after, str):
-            raise ReviewError("Invalid GitHub review thread list")
-    raise ReviewError("Too many GitHub review threads to reconcile")
+    thread = own_thread(dict(body=first["body"], path=row.get("path"), line=row.get("line"), author=first["authorId"]), me)
+    if thread is None or type(row.get("resolved")) is not bool:
+        return None  # Not ours, or not known whether it is resolved: left alone.
+    thread.update(id=row["id"], resolved=row["resolved"],
+                  # What the reviewer read of the replies: the library refuses a resolution on a
+                  # reply by anyone else that is not among them.
+                  reply_ids=[note["id"] for note in replies if note["authorId"] == me])
+    notes = [dict(author=note["authorId"], body=note["body"]) for note in replies]
+    return summarize(thread, notes, me, row.get("complete") is True)
 
 
 def bounded(response):
@@ -409,119 +320,100 @@ def read_file(client, headers, url, params=None, extra=None):
         raise ReviewError("The file is not text") from error
 
 
-class GitHub:
-    def __init__(self, client, headers, slug, number, me):
-        self.client, self.headers, self.slug, self.number, self.me = client, headers, slug, number, me
+# ---- Both forges, through the helper ----
+
+class Helper:
+    """Every forge call reconciliation makes, through pr-agent-forge. Assay's forge library lists,
+    replies to and resolves review threads, with its own checks of the head, the visibility, the
+    outbound text and the thread's owner, and leaves the same checks to the caller for the
+    publication policy before each write (see guard()). The library has no file read, so a file at
+    the head is still read from the forge's API with the reviewer credential.
+
+    What the library reports shapes the threads. It lists visible comments only and says nothing of
+    minimized ones, so a reply someone minimized counts as a reply, and the reviewer's own minimized
+    follow-up as its last word. On GitHub it reports a thread's line on the current diff, and the line
+    it was opened at only once the diff no longer has it; a thread whose file grew above it does not
+    match its sighting and is left alone. Its comment ids are GitHub's 32-bit `databaseId`, which
+    comes back empty past 2^31: the library then refuses to write on the thread, and the refusal counts.
+
+    Errors: ReviewError for an answer that cannot be used, or a reply the helper stopped on, which ends
+    the run; Refused for a write turned down; NotSent for a resolution stopped before it was sent.
+    File reads answer with httpx errors, as the forge's API does.
+    """
+
+    def __init__(self, project, client, headers, base, number, me, head):
+        self.project, self.client, self.headers, self.number, self.me, self.head = project, client, headers, number, me, head
+        self.base = base
+
+    def call(self, verb, **fields):
+        return run_forge(verb, self.project, numbers=[self.number], extra=dict(Head=self.head, **fields))
 
     def threads(self):
-        return github_threads(self.client, self.headers, self.slug, self.number, self.me)
-
-    def read(self, path, head):
-        url = f"https://api.github.com/repos/{self.slug}/contents/{quote(path)}"
-        return read_file(self.client, self.headers, url, {"ref": head}, {"Accept": "application/vnd.github.raw+json"})
-
-    def reply(self, thread, body):
-        url = f"https://api.github.com/repos/{self.slug}/pulls/{self.number}/comments/{int(thread['reply_to'])}/replies"
-        self.client.post(url, headers=self.headers, json={"body": body}).raise_for_status()
-
-    def current(self, thread):
-        """The thread as the forge has it now, or None when it can no longer be read as ours."""
-        try:
-            node = graphql(self.client, self.headers, THREAD_QUERY, {"id": thread["id"]}, refusal=Refused,
-                           partial=True).get("node")
-        except Refused as error:
-            if not error.certain:
-                # An untyped error with no data, as an execution timeout: not about this thread.
-                raise ReviewError("GitHub could not read the review thread") from error
-            raise
-        return github_node(node, self.me) if isinstance(node, dict) else None
-
-    def resolve(self, thread):
-        data = graphql(self.client, self.headers, RESOLVE_MUTATION, {"id": thread["id"]}, refusal=Refused)
-        if (((data.get("resolveReviewThread") or {}).get("thread") or {}).get("isResolved")) is not True:
-            raise Refused("GitHub did not resolve the review thread")
-
-
-# ---- GitLab ----
-
-class GitLab:
-    def __init__(self, client, headers, base, slug, number):
-        self.client, self.headers, self.number = client, headers, number
-        self.project = f"{base}/projects/{quote(slug, safe='')}"
-        response = client.get(f"{base}/user", headers=headers)
-        response.raise_for_status()
-        me = response.json().get("id") if isinstance(response.json(), dict) else None
-        if type(me) is not int or me <= 0:
-            raise ReviewError("Could not identify the reviewer identity on the change")
-        self.me = me
-
-    def discussions(self):
-        url = f"{self.project}/merge_requests/{self.number}/discussions"
-        for page in range(1, GITLAB_PAGES + 1):
-            response = self.client.get(url, headers=self.headers, params={"page": page, "per_page": 100})
-            response.raise_for_status()
-            rows = response.json()
-            if not isinstance(rows, list):
-                raise ReviewError("Invalid GitLab discussion list")
-            yield from (row for row in rows if isinstance(row, dict))
-            if len(rows) < 100:
-                return
-        raise ReviewError("Too many GitLab discussions to reconcile")
-
-    def threads(self):
-        found = []
-        for row in self.discussions():
-            raw = row.get("notes") if isinstance(row.get("notes"), list) else []
-            notes = [note for note in raw if isinstance(note, dict)]
-            if not notes or not isinstance(row.get("id"), str) or not re.fullmatch(r"[0-9a-f]{1,64}", row["id"]):
-                continue
-            if thread := self.parse(row, notes, len(raw)):
-                found.append(thread)
-        return found
-
-    def parse(self, row, notes, total):
-        """`total` counts every note GitLab listed: one it could not return makes the thread incomplete."""
-        first = notes[0]
-        body = str(first.get("body") or "")
-        marker = MARKER.search(body)
-        # GitLab moves an active note's `position` to the latest version; the one it was placed
-        # at is kept as `original_position`. The ledger knows the line at the marker's head.
-        positions = [p for p in (first.get("original_position"), first.get("position")) if isinstance(p, dict)]
-        position = next((p for p in positions if marker and p.get("head_sha") == marker[1]), None)
-        if position is None:
-            return None
-        author = (first.get("author") or {}).get("id")
-        thread = own_thread(dict(body=body, path=position.get("new_path"), line=position.get("new_line"),
-                                 author=author), self.me)
-        if thread is None or first.get("resolvable") is not True or not isinstance(first.get("resolved"), bool):
-            return None  # Not ours, or not known whether it is resolved: left alone.
-        thread.update(id=row["id"], reply_to=row["id"], resolved=first["resolved"])
-        replies = [dict(author=(note.get("author") or {}).get("id"), body=str(note.get("body") or ""),
-                        hidden=note.get("system") is True) for note in notes[1:]]
-        return summarize(thread, replies, self.me, total)
+        answer = self.call("review-threads")
+        rows = answer.get("threads") if isinstance(answer, dict) else None
+        if (not isinstance(rows, list) or type(answer.get("complete")) is not bool
+                or not all(isinstance(row, dict) for row in rows)):
+            raise ReviewError("Invalid review thread list")
+        if not answer["complete"] and all(row.get("complete") is True for row in rows):
+            # The library also marks the listing incomplete for a thread with more comments than it
+            # reads; that thread is left alone and the others go on. With every thread whole, the list
+            # itself was cut, and a thread it left out cannot be told from absent: nothing is written.
+            raise ReviewError("The review thread list is incomplete")
+        return [found for row in rows if (found := shaped(row, self.me))]
 
     def current(self, thread):
-        """The thread as the forge has it now, or None when it can no longer be read as ours."""
-        url = f"{self.project}/merge_requests/{self.number}/discussions/{thread['id']}"
-        response = self.client.get(url, headers=self.headers)
-        response.raise_for_status()
-        row = response.json()
-        raw = row.get("notes") if isinstance(row, dict) and isinstance(row.get("notes"), list) else []
-        notes = [note for note in raw if isinstance(note, dict)]
-        return self.parse(row, notes, len(raw)) if notes and row.get("id") == thread["id"] else None
+        """The thread as the forge has it now, or None when the listing no longer has it as ours.
+        The library has no read of one thread: the change's threads are listed again."""
+        return next((found for found in self.threads() if found["id"] == thread["id"]), None)
 
     def read(self, path, head):
-        url = f"{self.project}/repository/files/{quote(path, safe='')}/raw"
-        return read_file(self.client, self.headers, url, {"ref": head})
+        if self.project.provider == "github":
+            url = f"https://api.github.com/repos/{self.project.slug}/contents/{quote(path)}"
+            return read_file(self.client, self.headers, url, {"ref": head}, {"Accept": "application/vnd.github.raw+json"})
+        project = f"{self.base}/projects/{quote(self.project.slug, safe='')}"
+        return read_file(self.client, self.headers, f"{project}/repository/files/{quote(path, safe='')}/raw", {"ref": head})
+
+    def write(self, verb, field, value):
+        answer = self.call(verb, **{field: value})
+        if not isinstance(answer, dict) or not isinstance(answer.get("outcome"), str):
+            raise ReviewError("Invalid review thread write answer")
+        reason = answer.get("error") if isinstance(answer.get("error"), str) else ""
+        return answer["outcome"], reason
 
     def reply(self, thread, body):
-        url = f"{self.project}/merge_requests/{self.number}/discussions/{thread['id']}/notes"
-        self.client.post(url, headers=self.headers, json={"body": body}).raise_for_status()
+        request = {**publication(self.project, self.number, self.head, body), "ThreadID": thread["id"], "AuthorID": self.me}
+        outcome, reason = self.write("thread-reply", "ThreadReply", request)
+        if outcome == "posted":
+            return
+        if outcome == "refused":
+            raise Refused(reason or "the forge refused the reply")
+        # Stopped on a forge operation that did not complete: the reply was not sent or its answer
+        # was lost. A later read of the thread tells which, by the library's marker.
+        raise ReviewError(f"the reply was not posted ({reason or outcome})")
 
     def resolve(self, thread):
-        url = f"{self.project}/merge_requests/{self.number}/discussions/{thread['id']}"
-        response = self.client.put(url, headers=self.headers, params={"resolved": "true"})
-        response.raise_for_status()
+        request = dict(Number=self.number, Head=self.head, ThreadID=thread["id"], AuthorID=self.me,
+                       MaxVisibility=self.project.visibility, SeenReplies=thread["reply_ids"])
+        outcome, reason = self.write("thread-resolve", "ThreadResolve", request)
+        if outcome in ("resolved", "already-resolved"):
+            return
+        if outcome == "refused":
+            raise Refused(reason or "the forge refused the resolution")
+        if outcome == "failed-before-send":
+            raise NotSent(f"the resolution was not sent ({reason})")
+        # Sent and not confirmed: it may have taken effect, and the record of it stays.
+        raise ReviewError(f"the resolution was not confirmed ({reason or outcome})")
+
+
+def gitlab_user(client, headers, base):
+    """The GitLab account the token posts as: the library takes it on trust there, so the listing
+    needs it from the forge."""
+    response = client.get(f"{base}/user", headers=headers)
+    response.raise_for_status()
+    me = response.json().get("id") if isinstance(response.json(), dict) else None
+    if type(me) is not int or me <= 0:
+        raise ReviewError("Could not identify the reviewer identity on the change")
+    return me
 
 
 # ---- The run ----
@@ -555,9 +447,9 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
         # Threads this reviewer resolved. One found open again was reopened by someone, and stays open.
         resolutions = directory / (change + ".resolved")
         resolved = set(resolutions.read_text().split()) if resolutions.is_file() else set()
-        me = reviewer(project, address, report) if provider == "github" else None
         with forge_status.connection(address, report["source"], project.checkout) as (client, _, _, _, headers):
-            forge = connect(provider, client, headers, base, slug, number, me)
+            me = reviewer(project, address, report) if provider == "github" else gitlab_user(client, headers, base)
+            forge = Helper(project, client, headers, base, number, me, head)
             files = {}
 
             def read(path):
@@ -604,7 +496,7 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                     raise Refused("the publication policy refused it") from None
 
             def refused(write, what, count):
-                """True when this one write was turned down: by the publication policy, a 4xx or a GraphQL refusal.
+                """True when this one write was turned down: by the publication policy, the library or the forge.
 
                 A credential without the right to resolve, as a GitLab Reporter, or a locked
                 conversation: that thread stays as it is, the next head tries again, and the
@@ -612,10 +504,6 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                 """
                 try:
                     write()
-                except httpx.HTTPStatusError as error:
-                    if systemic(error):
-                        raise
-                    reason = f"HTTP {error.response.status_code}"
                 except Refused as error:
                     reason = str(error)
                 else:
@@ -668,7 +556,7 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                             resolved.add(name)
                             private_file(resolutions, "\n".join(sorted(resolved)))
                         if (now is None or now["resolved"] or now["replied"] or not now["complete"]
-                                or not now["followups"] or now["followups"][-1][1] != "fixed" or now["hidden_word"]):
+                                or not now["followups"] or now["followups"][-1][1] != "fixed"):
                             return False
                         # The head and policy checks come after that read, right before the write,
                         # so a push during the read stops the resolution.
@@ -678,11 +566,11 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         resolved.add(name)
                         private_file(resolutions, "\n".join(sorted(resolved)))
                         try:
-                            forge.resolve(thread)
+                            forge.resolve(now)  # With the replies this read saw, which the library holds the thread to.
                         except Exception as error:
-                            # Certainly not applied (never sent, or refused): not this reviewer's
-                            # resolution, so the next run tries again. A read timeout or a server
-                            # error may have applied it, and the record stays.
+                            # Certainly not applied, stopped before it was sent or turned down: not this
+                            # reviewer's resolution, so the next run tries again. Sent and not confirmed,
+                            # it may have applied, and the record stays.
                             if unsent(error):
                                 resolved.discard(name)
                                 private_file(resolutions, "\n".join(sorted(resolved)))
