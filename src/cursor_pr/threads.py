@@ -108,6 +108,24 @@ def flat(lines):
     return "".join(words(lines[n].removesuffix("\n") for n in sorted(lines))).replace(" ", "")
 
 
+def code_of(line):
+    """The code of one line: what stands before a comment that starts outside a string."""
+    quote, at = "", 0
+    while at < len(line):
+        char = line[at]
+        if quote:
+            if char == "\\":
+                at += 1  # An escaped character, of an escaped quote especially, is not the string's end.
+            elif char == quote:
+                quote = ""
+        elif char in "\"'`":
+            quote = char
+        elif line.startswith("#", at) or line.startswith("//", at):
+            return line[:at]
+        at += 1
+    return line
+
+
 def prepare(shown):
     """Each shown file's text as compared, computed once for a run."""
     return {path: flat(lines) for path, lines in shown.items()}
@@ -130,9 +148,14 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     wanted = list(current["source"])
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
-    # Lines of code the quote has: a line of eight or more characters besides spaces. Short lines
-    # such as `try:` or `return` prove nothing, so a fix that leaves them in place still reads as one.
-    code = [line for line in wanted if len("".join(line.split())) >= CODE_LINE]
+    # Lines of code the quote has: a line whose code, without a comment beside it, is eight or more
+    # characters. Short lines such as `try:` or `return` prove nothing, so a fix that leaves them in
+    # place still reads as one.
+    code = [line for line in wanted if len("".join(code_of(line).split())) >= CODE_LINE]
+    if not code:
+        # No line of the quote can be looked for on its own, so nothing tells an edit to a comment
+        # beside the code from a fix: too short to tell.
+        return "ambiguous"
     if any(contains({}, wanted, prepared=text) or any(contains({}, [line], prepared=text) for line in code)
            for other, text in prepared.items() if other != path):
         # The quote, or a line of code it quoted, is in another file the patch shows: the code the

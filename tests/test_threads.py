@@ -127,11 +127,14 @@ class Forge:
             return {"message": "forge could not list the review threads"}, 1
         # The library reads the thread again right before a resolution: everything that happened on
         # the forge since the list was read shows in this answer.
+        first = not self.listed
         if self.listed:
             for thread in self.threads:
                 self.before_resolve(thread)
         self.listed = True
-        rows = [row for thread in self.threads if thread["id"] not in self.vanish
+        # A vanished thread was in the first listing, the one the run walks, and is gone from each
+        # later read: the one before a resolution.
+        rows = [row for thread in self.threads if thread["id"] not in self.vanish or first
                 for row in [self.library_row(thread)]]
         answer = dict(complete=self.listing_complete and all(row["complete"] for row in rows), threads=rows)
         if self.listing is not None:
@@ -626,7 +629,33 @@ class RefusalTests(Harness):
         forge.vanish = {gone["id"]}  # Deleted from the forge between the list and the re-read.
         report = self.run_twice("github")
         self.assertEqual((report["thread_reconciliation"], report["threads_resolved"]), ("done", 1))
+        # The vanished thread was listed, so it got its follow-up; only the kept one was resolved.
+        self.assertEqual([(w[0], w[1]) for w in forge.writes], [("reply", gone["id"]), ("reply", kept["id"]), ("resolve", kept["id"])])
         self.assertTrue(kept["resolved"])
+
+    def test_a_quote_too_short_to_look_for_is_ambiguous(self):
+        short = {**FINDING, "line": 2}
+        old_patch = "@@ -0,0 +1,3 @@\n+a = 1\n+eval(x)  # checked above\n+c = 3\n"
+        for name, files in (("comment-edited", "a = 1\neval(x)  # validated above\nc = 3\n"),
+                            ("fixed", "a = 1\nint(x)  # checked above\nc = 3\n")):
+            with self.subTest(name):
+                self.state = self.root / ("state-" + name)
+                self.state.mkdir()
+                forge = self.setup_forge("github")
+                forge.thread()
+                forge.files = {"demo.py": files}
+                self.record("github", OLD, [short], old_patch, seen=1.0)
+                plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    report = self.reconcile("github", plan, evidence)
+                # The call is shorter than what is looked for on its own, so an edit to the comment
+                # beside it cannot be told from a fix: the thread is left to its participants.
+                self.assertEqual((report["thread_states"], report["threads_resolved"]), ({"ambiguous": 1}, 0))
+                self.assertEqual(forge.writes, [])
+        # The code of a line counts without its comment: this one is long enough to be looked for.
+        self.assertGreaterEqual(len("".join(threads.code_of("b = unsafe(x)  # note").split())), threads.CODE_LINE)
+        self.assertEqual(threads.code_of('print("#")  # note'), "print(\"#\")  ")
+        self.assertEqual(threads.code_of('say("it\\\"s // fine")  # note'), 'say("it\\\"s // fine")  ')
 
     def test_a_resolution_sent_and_not_confirmed_still_respects_a_reopen(self):
         # The library names an unconfirmed resolution ambiguous; an outcome it does not name is
