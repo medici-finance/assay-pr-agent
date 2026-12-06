@@ -525,6 +525,31 @@ class RefusalTests(Harness):
         report = self.run_twice("github")
         self.assertEqual((report["thread_states"], forge.writes), ({"unchanged": 1}, []))
 
+    def test_a_block_comment_on_a_quoted_line_proves_nothing(self):
+        # In C or Java a block comment starts on the quoted line and ends on one of the lines after
+        # it, or is the whole quote: only the comment changed in each, which does not tell a fix.
+        # (what is expected, the finding, the patch the first review was shown, what the head shows)
+        cases = (
+            ("ambiguous", {**FINDING, "line": 2, "end_line": 3},
+             "@@ -0,0 +1,3 @@\n+int a = 1;\n+unsafe(a); /* check the input\n+ */\n",
+             "int a = 1;\nunsafe(a); /* validate the input\n */\n"),
+            ("ambiguous", {**FINDING, "line": 2},
+             "@@ -0,0 +1,3 @@\n+int a = 1;\n+/* check the input first */\n+unsafe(a);\n",
+             "int a = 1;\n/* validate the input first */\nunsafe(a);\n"),
+        )
+        for n, (expected, finding, old_patch, files) in enumerate(cases):
+            with self.subTest(expected):
+                self.state = self.root / f"state-block-{n}"
+                self.state.mkdir()
+                forge = self.setup_forge("github")
+                forge.thread()
+                forge.files = {"demo.py": files}
+                self.record("github", OLD, [finding], old_patch, seen=1.0)
+                plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    report = self.reconcile("github", plan, evidence)
+                self.assertEqual((report["thread_states"], forge.writes), ({expected: 1}, []))
+
     def test_a_line_of_the_quote_still_in_the_file_keeps_the_thread_open(self):
         # The comment is on a line of its own in the quote, or beside the call on the quoted line.
         # (what the head shows, what is expected, the finding, the patch the first review was shown)

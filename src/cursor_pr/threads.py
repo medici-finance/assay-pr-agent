@@ -148,6 +148,11 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     wanted = list(current["source"])
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
+    if any("/*" in part or "*/" in part for part in map(code_of, wanted)):
+        # A block comment is on a quoted line, and one line does not tell where it ends: the code
+        # of the line after it may be in the comment. Nothing tells an edit to the comment from a
+        # fix.
+        return "ambiguous"
     # Lines of code the quote has: the code of a line, without a comment beside it, where that is
     # eight or more characters. Short lines such as `try:` or `return` prove nothing, so a fix that
     # leaves them in place still reads as one. What is looked for is the code alone, so a change to
