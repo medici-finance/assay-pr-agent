@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, comment, engine, forge_status, inline, more_findings, security, source
+from cursor_pr import cli, comment, engine, forge_status, inline, more_findings, publication, security, source
 from cursor_pr.config import project_from
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
 import seams  # noqa: E402
@@ -117,7 +117,7 @@ class RegularCommentSizeTests(unittest.TestCase):
                 "degraded": []}
 
     def post(self, report):
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", "a" * 40, report)
         return post.call_args.args[3]
 
@@ -199,9 +199,9 @@ class RegularCommentSizeTests(unittest.TestCase):
         decorated = dict(report, findings=[dict(finding, verification_summary=summary)])
         complete = self.post(report)
         self.assertIn("Verification details", self.post(decorated))
-        with seams.seam("FORGE_COMMENT_BYTES", comment, new=len(complete.encode("utf-8"))):
+        with seams.seam("FORGE_COMMENT_BYTES", comment, publication, new=len(complete.encode("utf-8"))):
             self.assertEqual(self.post(decorated), complete)
-        with seams.seam("FORGE_COMMENT_BYTES", comment, new=1024):
+        with seams.seam("FORGE_COMMENT_BYTES", comment, publication, new=1024):
             expected = self.post(report)
             actual = self.post(decorated)
         self.assertIn("check and history rows omitted from this comment", expected)
@@ -239,7 +239,7 @@ class UpperBoundCommentTests(unittest.TestCase):
                       max_input_tokens=6000, estimated_input_tokens=4200, model_invocations=1)
         report["receipt"] = cli.receipt.build(report)
         original = json.dumps(report)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", "a" * 40, report)
         self.assertEqual(json.dumps(report), original)
         comment = post.call_args.args[3]
@@ -272,7 +272,7 @@ class UpperBoundCommentTests(unittest.TestCase):
                           "passes": [{"name": "review", "state": "failed"}, {"name": "deep", "state": "failed"}],
                           "verification": {"state": "filtered", "before": 24, "after": cap}, "omitted_findings": 12,
                           "severity_counts": dict(critical=cap, high=0, medium=0, low=0, unknown=0)}
-                with patch.object(cli, "post_comment") as post:
+                with seams.seam("post_comment", publication) as post:
                     cli.publish("org/repo#1", "a" * 40, report)
                 comment = post.call_args.args[3]
                 self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
@@ -281,7 +281,7 @@ class UpperBoundCommentTests(unittest.TestCase):
                 self.assertIn("Model severity counts: 12 critical", comment)
                 report.update(explain_dropped=True, dropped=[dict(path=wide * 300, line=99999, end_line=100000,
                     reason="quoted code does not match the cited lines", diff_markers=True)] * 5)
-                with patch.object(cli, "post_comment") as post:
+                with seams.seam("post_comment", publication) as post:
                     cli.publish("org/repo#1", "a" * 40, report)
                 comment = post.call_args.args[3]
                 self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
@@ -304,7 +304,7 @@ class MoreFindingsTests(unittest.TestCase):
                 "severity_counts": dict(critical=0, high=0, medium=listed + more, low=0, unknown=0)}
 
     def posts(self, report):
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         return [call.args[3] for call in post.call_args_list]
 
@@ -559,7 +559,7 @@ class MoreFindingsTests(unittest.TestCase):
             if len(posts) == 2:
                 raise source.ReviewError("interrupted")
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "post_comment", side_effect=post), \
+        with tempfile.TemporaryDirectory() as tmp, seams.seam("post_comment", publication, side_effect=post), \
                 patch.object(more_findings, "COMMENT_BYTES", more_findings.FOLLOW_UP_RESERVE + 40):
             record = Path(tmp) / "summary.followed"
             cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
@@ -587,7 +587,7 @@ class MoreFindingsTests(unittest.TestCase):
             legacy = record.with_suffix(".body")
             legacy.write_text(summary)
             # The migrating replay gets no answer from the helper: its own screening clears none of the rows.
-            with patch.object(cli, "check_publication", side_effect=subprocess.TimeoutExpired("forge", 15)):
+            with seams.seam("check_publication", publication, side_effect=subprocess.TimeoutExpired("forge", 15)):
                 cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
                             state=Path(tmp))
             self.assertEqual(sent, [summary])
@@ -638,7 +638,7 @@ class MoreFindingsTests(unittest.TestCase):
                 remember(record, ids, key)
 
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge", side_effect=forge):
-            with patch.object(cli, "remember_followed", side_effect=stops_after_the_second_post):
+            with seams.seam("remember_followed", publication, side_effect=stops_after_the_second_post):
                 cli.publish("acme/app#1", self.head, copy.deepcopy(report), project=self.project(tmp),
                             state=Path(tmp))
             first = len(sent)
@@ -685,12 +685,12 @@ class MoreFindingsTests(unittest.TestCase):
         def post(project, number, head, body, state, **options):
             posts.append(options.get("dedupe_body"))
 
-        with tempfile.TemporaryDirectory() as tmp, patch.object(cli, "post_comment", side_effect=post), \
+        with tempfile.TemporaryDirectory() as tmp, seams.seam("post_comment", publication, side_effect=post), \
                 patch.object(more_findings, "COMMENT_BYTES", more_findings.FOLLOW_UP_RESERVE + 40), \
                 patch.object(more_findings, "MAX_FOLLOW_UPS", 2):
             record = Path(tmp) / "summary.followed"
             remember = cli.remember_followed
-            with patch.object(cli, "remember_followed",
+            with seams.seam("remember_followed", publication,
                               side_effect=lambda r, ids, key: None if len(posts) == 2 else remember(r, ids, key)):
                 cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items[:2], 6, record=record)
             cli.post_follow_ups(None, 1, self.head, Path(tmp), "Review", set(), items, 6, record=record)
@@ -881,7 +881,7 @@ class MoreFindingsTests(unittest.TestCase):
         report["findings"][7]["message"] = "The Acme-Internal token leaks."
         self.assertIn("The [withheld] token leaks.", cli.more_row(report["findings"][7], ["acme-internal"]))
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "acme-internal"}), \
-                patch.object(cli, "post_comment") as post, patch.object(cli, "check_publication"):
+                seams.seam("post_comment", publication) as post, seams.seam("check_publication", publication):
             project = project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
                                         checkout=tmp, visibility="public"))
             cli.publish("acme/app#1", self.head, report, project=project, state=Path(tmp))
@@ -902,7 +902,7 @@ class MoreFindingsTests(unittest.TestCase):
         self.assertEqual([bool(row.get("beyond_cap")) for row in answer["findings"]], [False] * 8 + [True] * 2)
         report = {"provider": "cursor", "state": "reviewed", "head": self.head, "findings": answer["findings"],
                   "dropped": [], "omitted": [], "security": {"answered": True}}
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         self.assertEqual(post.call_count, 1)
         body = post.call_args.args[3]
@@ -972,7 +972,7 @@ class MoreFindingsTests(unittest.TestCase):
             if len(calls) == 2:
                 raise source.ForgeCommentError("refused")
 
-        with patch.object(cli, "post_comment", side_effect=post):
+        with seams.seam("post_comment", publication, side_effect=post):
             cli.publish("org/repo#1", self.head, report)
         self.assertEqual(len(calls), 2, "the follow-ups after the failed one are not attempted")
         self.assertEqual(report["follow_ups"]["state"], "failed")
@@ -987,14 +987,14 @@ class MoreFindingsTests(unittest.TestCase):
             if len(checks) == 2:
                 raise source.AutomaticIneligible("automatic review was turned off")
 
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report, before_post=before_post)
         self.assertEqual(post.call_count, 2, "the summary and the first follow-up only")
         self.assertEqual(report["follow_ups"]["state"], "failed")
 
     def test_a_failed_eligibility_read_before_a_follow_up_leaves_the_summary_published(self):
         report = self.report(6, 40, message="m" * 900)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report, before_post=lambda: {}["missing"])
         self.assertEqual(post.call_count, 1)
         self.assertEqual((report["follow_ups"]["state"], report["follow_ups"]["error"]), ("failed", "'missing'"))
@@ -1031,7 +1031,7 @@ class MoreFindingsTests(unittest.TestCase):
     def test_findings_past_the_cap_leave_room_to_the_reading_order(self):
         report = self.report(6, 40, message="m" * 900)
         reading = "\n<details><summary>Suggested reading order</summary>\n\nStep 1.\n\n</details>\n"
-        with seams.seam("walkthrough_section", comment,
+        with seams.seam("walkthrough_section", comment, publication,
                           side_effect=lambda report, spare: reading if spare >= len(reading) else ""):
             summary, *follow = self.posts(report)
         self.assertIn(reading, summary)

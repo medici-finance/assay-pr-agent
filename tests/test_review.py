@@ -5,13 +5,16 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
 from markdown_it import MarkdownIt
 
-from cursor_pr import checks, cli, engine, source
+from cursor_pr import checks, cli, engine, publication, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 class ReviewTest(unittest.TestCase):
@@ -74,7 +77,7 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(report["qualgen"], result)
 
         def publish(history_result):
-            with patch.object(cli, "post_comment") as post:
+            with seams.seam("post_comment", publication) as post:
                 cli.publish("example/repo#1", self.head, dict(report, qualgen=history_result))
             return MarkdownIt("commonmark").render(post.call_args.args[3])
 
@@ -147,14 +150,14 @@ class ReviewTest(unittest.TestCase):
                 if expected:
                     change = source.local_change(self.root, old_head, "HEAD")
                     self.assertIn('"baseline_match": true', engine.pack(change.files, [check])[0])
-                    with patch.object(cli, "post_comment") as post:
+                    with seams.seam("post_comment", publication) as post:
                         cli.publish("example/repo#1", change.head, report)
                     body = post.call_args.args[3]
                     self.assertIn("Scanner diagnostics also reported on the base: 1.", body)
                     self.assertIn(":4 ", body)
                     self.assertIn(":25 ", body)
                     self.assertNotIn(":3 ", body)
-                    with patch.object(cli, "post_comment") as post:
+                    with seams.seam("post_comment", publication) as post:
                         cli.publish("example/repo#1", change.head, dict(report, state="degraded"))
                     self.assertIn(":3 ", post.call_args.args[3])
         with patch.object(checks.shutil, "which", return_value="/scanner"), \
@@ -197,7 +200,7 @@ class ReviewTest(unittest.TestCase):
         self.assertEqual(item["base"], {"commit": self.head, "line": 2, "end_line": 2})
         self.assertEqual(item["head"], {"commit": head, "line": 3, "end_line": 3})
         self.assertFalse(result["checks"][0]["findings"][1].get("baseline_match"))
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("example/repo#1", head, result)
         self.assertIn("Pre-existing scanner advisories: 1", post.call_args.args[3])
         self.assertIn("at base line 2 and head line 3", post.call_args.args[3])
@@ -432,7 +435,7 @@ class ReviewTest(unittest.TestCase):
                  patch.object(source, "run_forge", side_effect=reads) as read, \
                  patch.object(source, "reviewer_token", return_value="fixture"), \
                  patch.object(source.httpx, "get", return_value=branch) as http, \
-                 patch.object(cli, "post_comment") as post:
+                 seams.seam("post_comment", publication) as post:
                 code, result = self.check("--change", "org/repo#1", "--post")
             self.assertEqual(code, 0, result)
             self.assertEqual(result["source"], project.change_url(1))
@@ -463,7 +466,7 @@ class ReviewTest(unittest.TestCase):
              patch.object(source, "run_forge", side_effect=[first, files, last]), \
              patch.object(cli.contracts, "check", return_value=contracts_result) as compare, \
              patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as invoke, \
-             patch.object(cli, "post_comment") as post:
+             seams.seam("post_comment", publication) as post:
             code, report = self.check("--change", "org/repo#1", "--post")
         self.assertEqual(code, 0, report)
         self.assertEqual(report["sibling_contracts"], contracts_result)
@@ -762,7 +765,7 @@ class ReviewTest(unittest.TestCase):
         with patch.object(cli, "load_config", return_value={project.key: project}), \
              patch.object(cli, "forge_credentials"), \
              patch.object(source, "run_forge", side_effect=reads), \
-             patch.object(cli, "post_comment", side_effect=source.ReviewError(reason)):
+             seams.seam("post_comment", publication, side_effect=source.ReviewError(reason)):
             code, report = self.check("--change", "org/repo#1", "--post")
         self.assertEqual((code, report["publication"]), (2, "failed"))
         self.assertEqual(report["publication_error"], reason)

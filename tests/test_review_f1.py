@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -12,7 +13,9 @@ from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cursor_pr import buildinfo, cli, discovery, f1, f1_navigator, poll, settings, setup
+from cursor_pr import buildinfo, cli, discovery, f1, f1_navigator, poll, publication, settings, setup
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 # A subscription CLI double. Drive the shipped navigator over stdio and inspect real Git
@@ -146,7 +149,7 @@ class F1Tests(unittest.TestCase):
         self.assertEqual(len(report["findings"]), 1)
         self.assertEqual(len(report["dropped"]), 2)
         self.assertIsNone(report["max_input_tokens"])
-        with patch.object(cli, "post_comment") as posted:
+        with seams.seam("post_comment", publication) as posted:
             cli.publish("acme/repo#1", report["head"], report)
         self.assertIn("Assay F1", posted.call_args.args[3])
         self.assertIn("200 input", posted.call_args.args[3])
@@ -167,7 +170,7 @@ class F1Tests(unittest.TestCase):
             {"path": "x.py", "line": 1, "end_line": 99, "title": "Regression",
              "reason": "invalid head anchor or message"},
             {"path": "notes.md", "line": 1, "end_line": 1, "title": "Regression", "reason": "not tied"}])
-        with patch.object(cli, "post_comment") as posted:
+        with seams.seam("post_comment", publication) as posted:
             cli.publish("acme/repo#1", report["head"], report)
         # The footer names this build's version: `dev` in a checkout, `dev@<commit>` in an image built for a
         # pull request, a tag in a release image.
@@ -325,7 +328,7 @@ class F1Tests(unittest.TestCase):
         self.assertEqual(code, 2)
         self.assertEqual(report["missing_usage_passes"], ["contracts"])
         self.assertEqual(report["model_usage"]["input_tokens"], 100)
-        with patch.object(cli, "post_comment") as posted:
+        with seams.seam("post_comment", publication) as posted:
             cli.publish("acme/repo#1", report["head"], report)
         self.assertIn("Reported subtotal only (missing usage for contracts)", posted.call_args.args[3])
 
@@ -345,7 +348,7 @@ class F1Tests(unittest.TestCase):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         self.assertIn("cannot be combined", self.call("--scanner-ci", "{}")[1])
         code, report = self.call()
-        with patch.object(cli, "post_comment") as posted:
+        with seams.seam("post_comment", publication) as posted:
             cli.publish("acme/repo#1", report["head"], report)
         self.assertIn("Static scanners and CI reports are not part of Assay F1", posted.call_args.args[3])
         # A project's saved CI report settings are not an explicit option and must not block /review-f1.
@@ -685,7 +688,7 @@ class F1Tests(unittest.TestCase):
         os.environ["REVIEW_F1_ENABLED"] = "1"
         code, report = self.call()
         del report["passes"]
-        with patch.object(cli, "post_comment") as posted:
+        with seams.seam("post_comment", publication) as posted:
             cli.publish("acme/repo#1", report["head"], dict(report, state="model-unavailable"))
         self.assertIn("Assay F1", posted.call_args.args[3])
 
@@ -718,7 +721,7 @@ class F1Tests(unittest.TestCase):
         self.assertTrue(all("the trusted repository review guidance" in prompt for prompt in prompts))
         self.assertEqual(report["review_rules"]["passes"],
                          {name: {"applied": [".assay-review.md"], "omitted": []} for name in ("general", "contracts")})
-        with patch.object(cli, "post_comment") as posted:
+        with seams.seam("post_comment", publication) as posted:
             cli.publish("acme/repo#1", report["head"], report)
         self.assertIn("Repository guidance, general", posted.call_args.args[3])
         # Off the default branch, as for the regular review, the rules are withheld and say why.

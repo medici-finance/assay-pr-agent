@@ -3,13 +3,16 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, source, visual, walkthrough
+from cursor_pr import cli, engine, publication, source, visual, walkthrough
 from cursor_pr.config import project_from
 from cursor_pr.source import File
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 STORE = File("src/app/store.py", "@@ -1,2 +1,5 @@\n import os\n+def save_record(x):\n+    return x\n+\n def other():\n",
@@ -1006,7 +1009,7 @@ def finding(n, message="A finding."):
 
 class PublishTests(unittest.TestCase):
     def post(self, value):
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("acme/app#3", HEAD, value)
         return post.call_args.args[3]
 
@@ -1102,7 +1105,7 @@ class RequestTests(unittest.TestCase):
                 patch.object(cli, "scan_files", return_value=list(checks)), patch.object(engine, "started", 0), \
                 patch.object(engine, "invoke", **({"side_effect": engine.ModelFailure("No answer")} if failure
                                                   else {"return_value": answer})) as model, \
-                patch.object(cli, "post_comment", side_effect=lambda *a, **k: posts.append(a[3])), \
+                seams.seam("post_comment", publication, side_effect=lambda *a, **k: posts.append(a[3])), \
                 patch.object(cli.forge_status, "outcome", return_value="skipped"), \
                 patch.object(cli.inline, "outcome", return_value={}):
             os.environ.pop("REVIEW_STATE_DIR", None)  # The finding ledger is not under test.

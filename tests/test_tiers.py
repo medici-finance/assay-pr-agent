@@ -14,7 +14,7 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from cursor_pr import attempt, cli, context, discovery, engine, forge_status, guidance_target, sarif, source
+from cursor_pr import attempt, cli, context, discovery, engine, forge_status, guidance_target, publication, sarif, source
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
 import seams  # noqa: E402
 from cursor_pr.config import project_from
@@ -730,13 +730,13 @@ class TierTests(unittest.TestCase):
         self.assertEqual([(f["line"], f["title"]) for f in report["findings"]], [(42, "Real")])
         self.assertEqual(report["findings"][0]["verification_status"], "confirmed")
         self.assertEqual(report["findings"][0]["verification_summary"], summary)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertIn("Verification details for finding 1 (head line 42).", comment)
         self.assertIn("Trigger ` Call compute with 1 `. Consequence ` It returns 2 instead of 1 `.", comment)
         with patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "Call compute"}), \
-             patch.object(cli, "post_comment") as post:
+             seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertIn("Verification details unavailable for finding 1.", comment)
@@ -747,7 +747,7 @@ class TierTests(unittest.TestCase):
                                         checkout=str(self.root), visibility=visibility))
             with self.subTest(visibility=visibility), \
                  patch.dict(os.environ, {"REVIEW_WITHHELD_IDENTIFIERS": "Compute"}), \
-                 patch.object(cli, "post_comment") as post:
+                 seams.seam("post_comment", publication) as post:
                 self.assertEqual(cli.withheld_identifiers(project.visibility),
                                  [] if visibility == "private" else ["compute"])
                 cli.publish("org/repo#1", self.head, report, project=project)
@@ -782,7 +782,7 @@ class TierTests(unittest.TestCase):
         self.assertEqual((code, report["state"]), (0, "reviewed"))
         self.assertEqual(report["findings"][0]["verification_status"], "confirmed")
         self.assertIsNone(report["findings"][0]["verification_summary"])
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertIn("Verification details unavailable for finding 1.", comment)
@@ -869,13 +869,13 @@ class TierTests(unittest.TestCase):
         self.assertEqual(report["verification"], {"state": "filtered", "before": 2, "after": 2})
         self.assertEqual([row["verification_status"] for row in report["findings"]], ["confirmed", "unverified"])
         self.assertIsNone(report["findings"][0]["verification_summary"])
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertIn("Some retained findings are unverified.", comment)
         self.assertIn("Verification details unavailable for finding 1.", comment)
         report["findings"][0].pop("verification_summary")
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         self.assertNotIn("Verification details", post.call_args.args[3])
 
@@ -927,7 +927,7 @@ class TierTests(unittest.TestCase):
                          [("review", "cached"), ("deep", "called"), ("verification", "called")])
         self.assertFalse(report["receipt"]["cache_hit"])
         self.assertEqual(report["receipt"]["cached_passes"], 1)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         self.assertIn("Receipt: 2 model calls (1 cached pass).", post.call_args.args[3])
         self.assertEqual(report["passes"][0]["estimated_input_tokens"], engine.tokens(mid_prompt))
@@ -1166,7 +1166,7 @@ class TierTests(unittest.TestCase):
                 self.assertEqual([row["title"] for row in report["findings"]],
                                  [row["issue_header"] for row in first[:4] + deep + first[4:]])
                 self.assertEqual(sum(bool(row.get("beyond_cap")) for row in report["findings"]), 2)
-                with patch.object(cli, "post_comment") as post:
+                with seams.seam("post_comment", publication) as post:
                     cli.publish("org/repo#1", self.head, report)
                 self.assertIn("More findings: 2 past the 10-finding cap", post.call_args.args[3])
 
@@ -1186,7 +1186,7 @@ class TierTests(unittest.TestCase):
         self.assertEqual(titles[6:], ["First 4", "First 5", "First 6", "Deep 4", "Deep 5"])
         self.assertEqual(report["severity_counts"], dict(critical=0, high=0, medium=9, low=2, unknown=0))
         report["receipt"] = cli.receipt.build(report)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         self.assertEqual(post.call_count, 1)
         body = post.call_args.args[3]
@@ -1218,7 +1218,7 @@ class TierTests(unittest.TestCase):
         verifier = self.prompts()[-1][1]
         self.assertNotIn("Medium detail.", verifier)
         self.assertNotIn("Low detail.", verifier)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         self.assertIn("2 more findings were not verified: verification checks only the findings each review "
                       "pass was asked for.", post.call_args.args[3])
@@ -1276,7 +1276,7 @@ class TierTests(unittest.TestCase):
         self.assertEqual([(f["title"], f["severity"], f.get("beyond_cap", False)) for f in report["findings"]],
                          [("Major", "high", False), ("Minor", "low", True)])
         self.assertEqual(report["severity_counts"], dict(critical=0, high=1, medium=0, low=1, unknown=0))
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         body = post.call_args.args[3]
         self.assertIn("Model severity counts: 0 critical, 1 high, 0 medium, 1 low, 0 unknown.", body)
@@ -1379,12 +1379,12 @@ class TierTests(unittest.TestCase):
         self.assertEqual((code, report["state"], report["degraded"]), (2, "degraded", ["src/data.py"]))
         self.assertEqual(report["receipt"]["skipped"], 0)
         self.assertEqual(report["receipt"]["failed"], 1)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertIn("- Not reviewed (pass failed): ` src/data.py `", comment)
         self.assertNotIn("Not reviewed (token limit)", comment)
-        with patch.object(cli, "MAX_DEGRADED_ROWS", 0), patch.object(cli, "post_comment") as post:
+        with seams.seam("MAX_DEGRADED_ROWS", publication, new=0), seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         compact = post.call_args.args[3]
         self.assertNotIn("src/data.py", compact)
@@ -1461,7 +1461,7 @@ class TierTests(unittest.TestCase):
         code, report = self.check("--tier", "mid")
         self.assertEqual((code, report["state"], report["findings"]), (0, "reviewed", []))
         self.assertEqual(report["verification"], {"state": "filtered", "before": 1, "after": 0})
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         body = post.call_args.args[3]
         self.assertIn("Dropped 1 model finding: malformed finding.", body)
@@ -1545,7 +1545,7 @@ class TierTests(unittest.TestCase):
 
     def test_comment_and_report_claim_no_tier_or_context_that_did_not_reach_the_model(self):
         def comment(report):
-            with patch.object(cli, "post_comment") as post:
+            with seams.seam("post_comment", publication) as post:
                 cli.publish("org/repo#1", self.head, dict(report, provider="cursor"))
             return post.call_args.args[3]
         self.answers(review="fail")
@@ -1589,7 +1589,7 @@ class TierTests(unittest.TestCase):
         report["passes"][1]["state"] = "failed"
         report["context"][2]["state"] = "truncated"
         report["context"][4]["state"] = "unavailable"
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         lines = post.call_args.args[3].splitlines()
         self.assertEqual(lines[1], "degraded")
@@ -1609,7 +1609,7 @@ class TierTests(unittest.TestCase):
                     for n in range(1, 11)]
         checks = [{"tool": "fixture", "state": "could-not-check", "path": "src/example.py", "findings": []}]
         report.update(state="reviewed", provider="cursor", findings=findings, checks=checks)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
@@ -1628,7 +1628,7 @@ class TierTests(unittest.TestCase):
         skipped = ["src/skipped.py"] + [f"src/{'long/' * 640}{n}.py" for n in range(52)]
         outside = ["src/outside.py"]
         report.update(state="degraded", provider="cursor", findings=findings, degraded=skipped, omitted=outside)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)
@@ -1644,7 +1644,7 @@ class TierTests(unittest.TestCase):
         outside = [f"{directory}outside_{n}.py" for n in range(25)]
         findings = [dict(path="app.py", line=1, end_line=1, title="Issue", message="多" * 3000)]
         report.update(state="degraded", provider="cursor", findings=findings, degraded=skipped, omitted=outside)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertIn("shortened to fit the forge comment", comment)
@@ -1657,7 +1657,7 @@ class TierTests(unittest.TestCase):
         findings = [dict(path="long_dir/" * 190 + f"module_{n}.py", line=1, end_line=1,
                          title=f"Finding {n}", message="Details" * 100) for n in range(10)]
         report.update(state="reviewed", provider="cursor", findings=findings)
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         comment = post.call_args.args[3]
         self.assertLessEqual(len(comment.encode("utf-8")), cli.FORGE_COMMENT_BYTES)

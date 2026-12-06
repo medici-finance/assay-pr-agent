@@ -5,7 +5,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, source
+from cursor_pr import cli, engine, publication, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 ADDED = source.File("app.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")
@@ -28,7 +30,7 @@ class CoverageStateTests(unittest.TestCase):
         with patch.object(cli, "forge_change", return_value=source.Change(head, files, "org/repo#1", base=base_tip, patch_base=base)), \
              patch.object(cli.drift, "forge", return_value=NO_DRIFT), patch.object(cli, "scan_files", return_value=[]), \
              patch.object(engine, "invoke", side_effect=invoke), \
-             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
+             seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: posts.append(args[3])):
             report, code = cli.run_request(args)
             cli.publish("org/repo#1", report["head"], report)
         return report, code, shown, posts
