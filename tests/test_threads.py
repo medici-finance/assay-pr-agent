@@ -519,6 +519,43 @@ class RefusalTests(Harness):
         report = self.run_twice("github")
         self.assertEqual((report["thread_states"], forge.writes), ({"unchanged": 1}, []))
 
+    def test_a_line_of_the_quote_still_in_the_file_keeps_the_thread_open(self):
+        finding = {**FINDING, "line": 2, "end_line": 3}
+        old_patch = "@@ -0,0 +1,4 @@\n+a = 1\n+# check the input first\n+b = unsafe(x)\n+c = 3\n"
+        # Only the comment beside the call changed: the code the thread quoted is still there.
+        kept = "a = 1\n# validate the input first\nb = unsafe(x)\nc = 3\n"
+        # The call is gone, and the short line it sat under stays: a fix.
+        gone = "a = 1\n# validate the input first\nb = int(x)\nc = 3\n"
+        for expected, files in (("unchanged", kept), ("fixed", gone)):
+            with self.subTest(expected):
+                self.state = self.root / ("state-" + expected)
+                self.state.mkdir()
+                forge = self.setup_forge("github")
+                forge.thread()
+                forge.files = {"demo.py": files}
+                self.record("github", OLD, [finding], old_patch, seen=1.0)
+                plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    report = self.reconcile("github", plan, evidence)
+                self.assertEqual(report["thread_states"], {expected: 1})
+                self.assertEqual([w[0] for w in forge.writes], [] if expected == "unchanged" else ["reply", "resolve"])
+
+    def test_a_resolution_a_stopped_run_began_is_tried_again(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        self.assertEqual(self.run_twice("github")["threads_resolved"], 1)
+        directory = self.state / "thread-reconciliation"
+        # The write never took effect and the run stopped around it: the thread is among the begun.
+        thread["resolved"] = False
+        name = hashlib.sha256(thread["id"].encode()).hexdigest()[:24]
+        [begun] = directory.glob("*.begun")
+        begun.write_text(name + "\n")
+        report = self.run_twice("github")
+        self.assertEqual((report["threads_resolved"], [w[0] for w in forge.writes][2:]), (1, ["resolve"]))
+        self.assertTrue(thread["resolved"])
+        self.assertEqual(begun.read_text().split(), [])
+        self.assertEqual([r.read_text().split() for r in directory.glob("*.resolved")], [[name]])
+
     def test_a_raised_again_finding_corrects_an_earlier_fixed_follow_up(self):
         forge = self.setup_forge("github")
         thread = forge.thread()
@@ -638,7 +675,8 @@ class RefusalTests(Harness):
         with self.assertLogs("cursor_pr.threads", level="WARNING"):
             self.assertEqual(self.run_twice("github")["thread_reconciliation"], "done")
         self.assertFalse(thread["resolved"])
-        self.assertEqual([r.read_text() for r in (self.state / "thread-reconciliation").glob("*.resolved")], ["\n"])
+        # Not this reviewer's resolution: no record of one holds the thread.
+        self.assertEqual([n for r in (self.state / "thread-reconciliation").glob("*.resolved") for n in r.read_text().split()], [])
         # The next head tries again, without a second follow-up.
         forge.resolve_refused, forge.head = False, NEWER
         plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)

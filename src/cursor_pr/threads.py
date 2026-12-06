@@ -44,6 +44,8 @@ FILE_LIMIT = 1 << 20
 # A partial review left files out, and moved code could be in one of them.
 COMPLETE_STATES = ("reviewed",)
 KEPT = ("raised-again", "moved", "out-of-scope", "unchanged", "ambiguous")
+# A quoted line with at least this many characters besides spaces is a line of code.
+CODE_LINE = 8
 
 
 class Stale(ReviewError):
@@ -134,7 +136,11 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     content = read(path)
     if content is None:
         return "out-of-scope"
-    if contains(file_lines(content), wanted):
+    text = flat(file_lines(content))
+    if contains({}, wanted, prepared=text) or any(
+            contains({}, [line], prepared=text) for line in wanted if len(line.strip()) >= CODE_LINE):
+        # The quote, or a line of code it quoted, is still in the file: a change to one line of it,
+        # a comment beside the code, does not make the code it quoted gone.
         return "unchanged"
     return "fixed"
 
@@ -465,6 +471,15 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
         # Threads this reviewer resolved. One found open again was reopened by someone, and stays open.
         resolutions = directory / (change + ".resolved")
         resolved = set(resolutions.read_text().split()) if resolutions.is_file() else set()
+        # Resolutions this reviewer began and did not see end. A run stopped around the write leaves
+        # the thread among them: it may never have been resolved, so it is not read as reopened.
+        begun = directory / (change + ".begun")
+        pending = set(begun.read_text().split()) if begun.is_file() else set()
+        if pending:
+            resolved -= pending
+            private_file(resolutions, "\n".join(sorted(resolved)))
+            private_file(begun, "")
+            pending = set()
         with forge_status.connection(address, report["source"], project.checkout) as (client, _, _, _, headers):
             me = reviewer(project, address, report) if provider == "github" else gitlab_user(client, headers, base)
             forge = Helper(project, client, headers, base, number, me, head)
@@ -579,20 +594,28 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         # The head and policy checks come after that read, right before the write,
                         # so a push during the read stops the resolution.
                         guard(f"Resolved by the review of `{head}`.")
-                        # Recorded before the write: a resolution whose answer is lost still counts
-                        # as this reviewer's, so a later reopen is respected.
-                        resolved.add(name)
-                        private_file(resolutions, "\n".join(sorted(resolved)))
+                        def remember():
+                            resolved.add(name)
+                            private_file(resolutions, "\n".join(sorted(resolved)))
+
+                        # Begun before the write and ended after it, in a record of their own: a run
+                        # stopped around the write leaves the thread there, and the next run tries again.
+                        pending.add(name)
+                        private_file(begun, "\n".join(sorted(pending)))
                         try:
                             forge.resolve(now)  # With the replies this read saw, which the library holds the thread to.
+                            remember()
                         except Exception as error:
+                            if not unsent(error):
+                                # Sent and not confirmed: it may have applied, and it counts as this
+                                # reviewer's all the same, so a later reopen is respected.
+                                remember()
                             # Certainly not applied, stopped before it was sent or turned down: not this
-                            # reviewer's resolution, so the next run tries again. Sent and not confirmed,
-                            # it may have applied, and the record stays.
-                            if unsent(error):
-                                resolved.discard(name)
-                                private_file(resolutions, "\n".join(sorted(resolved)))
+                            # reviewer's, and the next run tries again.
                             raise
+                        finally:
+                            pending.discard(name)
+                            private_file(begun, "\n".join(sorted(pending)))
                         return True
                     done = []
                     if not refused(lambda: done.append(resolution()), "resolution", "resolve_refused") and done[0]:
