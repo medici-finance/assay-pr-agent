@@ -53,6 +53,7 @@ class Forge:
         # What the library decides and the forge answers for a write.
         self.reply_refused, self.reply_stopped, self.resolve_refused, self.resolve_outcome = set(), set(), False, None
         self.incomplete, self.vanish = set(), set()  # Thread ids.
+        self.resolved_in_the_meantime = set()  # Thread ids someone resolves after the re-read, before the forge's own check.
         # What happens on the forge between the list read and the re-read before a resolution.
         self.before_resolve = lambda thread: None
         self.file_status, self.file_answer = 200, None
@@ -169,6 +170,8 @@ class Forge:
         self.test.assertEqual(set(resolve), {"Number", "Head", "ThreadID", "AuthorID", "MaxVisibility", "SeenReplies"})
         if thread["notes"][0]["id"] < 1:
             return self.refused("forge returned a thread without its first comment's id")
+        if thread["id"] in self.resolved_in_the_meantime:
+            thread["resolved"] = True  # After the library's re-read: the forge's own check finds it.
         if thread["resolved"]:
             return dict(outcome="already-resolved"), 0
         if thread["id"] in self.incomplete:
@@ -539,6 +542,25 @@ class RefusalTests(Harness):
                     report = self.reconcile("github", plan, evidence)
                 self.assertEqual(report["thread_states"], {expected: 1})
                 self.assertEqual([w[0] for w in forge.writes], [] if expected == "unchanged" else ["reply", "resolve"])
+
+    def test_a_thread_someone_resolved_before_the_forge_checked_is_not_counted_as_the_reviewers(self):
+        forge = self.setup_forge("github")
+        thread = forge.thread()
+        forge.resolved_in_the_meantime.add(thread["id"])
+        with self.assertLogs("cursor_pr.threads", level="INFO") as said:
+            report = self.run_twice("github")
+        self.assertEqual((report["threads_resolved"], report["thread_states"], [w[0] for w in forge.writes]),
+                         (0, {"fixed": 1}, ["reply"]))  # The follow-up only: the resolution was someone else's.
+        self.assertIn("resolved by someone else", "\n".join(said.output))
+        name = hashlib.sha256(thread["id"].encode()).hexdigest()[:24]
+        [record] = (self.state / "thread-reconciliation").glob("*.resolved")
+        self.assertEqual(record.read_text().split(), [name])
+        # Remembered as resolved, so a reopen stays theirs: no resolution is sent at a later head.
+        thread["resolved"] = False
+        plan, evidence = self.record("github", NEWER, [], NEW_PATCH, seen=3.0)
+        self.assertEqual(self.reconcile("github", plan, evidence)["threads_resolved"], 0)
+        self.assertNotIn("resolve", [w[0] for w in forge.writes])
+        self.assertFalse(thread["resolved"])
 
     def test_a_resolution_a_stopped_run_began_is_not_sent_again(self):
         forge = self.setup_forge("github")

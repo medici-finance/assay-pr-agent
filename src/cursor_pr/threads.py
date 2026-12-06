@@ -424,7 +424,7 @@ class Helper:
                        MaxVisibility=self.project.visibility, SeenReplies=thread["reply_ids"])
         outcome, reason = self.write("thread-resolve", "ThreadResolve", request)
         if outcome in ("resolved", "already-resolved"):
-            return
+            return outcome  # `already-resolved`: someone resolved it between the read and the write.
         if outcome == "refused":
             raise Refused(reason or "the forge refused the resolution")
         if outcome == "failed-before-send":
@@ -610,7 +610,8 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         pending.add(name)
                         private_file(begun, "\n".join(sorted(pending)))
                         try:
-                            forge.resolve(now)  # With the replies this read saw, which the library holds the thread to.
+                            # With the replies this read saw, which the library holds the thread to.
+                            applied = forge.resolve(now)
                             remember()
                         except Exception as error:
                             if not unsent(error):
@@ -623,10 +624,15 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                         finally:
                             pending.discard(name)
                             private_file(begun, "\n".join(sorted(pending)))
-                        return True
+                        return applied
                     done = []
                     if not refused(lambda: done.append(resolution()), "resolution", "resolve_refused") and done[0]:
-                        totals["resolved"] = totals.get("resolved", 0) + 1
+                        if done[0] == "already-resolved":
+                            # Someone resolved it between the read and the forge's own check: remembered
+                            # as resolved, so a reopen stays theirs, and not one of this reviewer's.
+                            log.info("A review thread on %s was resolved by someone else before the review's resolution", address)
+                        else:
+                            totals["resolved"] = totals.get("resolved", 0) + 1
 
 
 def outcome(args, report, plan, *, before_post=None):
