@@ -620,29 +620,50 @@ class HeadPlacementTests(unittest.TestCase):
 
     def test_a_string_closed_on_its_own_row_then_code_is_placed(self):
         # The hunk opens inside an f-string's text, shows its closing quote on a row of its own, then code.
-        head = 'PROMPT = f"""Review:\n{x}\n    """\n\nX = 1\n'
+        head = 'PROMPT = f"""Review:\n{x}\n    more text\n    """\n\ndef total() -> int:\n    pass\nX = 1\n'
         patch_text = ('@@ -2,4 +2,7 @@\n {x}\n+    more text\n     """\n \n+def total() -> int:\n+    pass\n'
                       ' X = 1\n')
         found = [("app/a.py", 6, "a new function whose whole body is pass")]
         self.assertEqual(self.placed(head, patch_text), (found, []))  # From the hunk alone the opening is in doubt.
 
-    def test_added_rows_are_placed_where_the_head_would_hold_them(self):
-        # Three rows added inside a long string: by their own numbers the third lands on the row after the string.
-        head = 'HELP = """\nUse this.\n"""\nX = 1\n'
-        patch_text = '@@ -1,4 +1,7 @@\n HELP = """\n+one\n+two\n+    # TODO: implement the rest\n Use this.\n """\n X = 1\n'
-        self.assertEqual(self.placed(head, patch_text), ([], []))
+    def test_added_rows_are_placed_by_their_number_on_the_patch_new_side(self):
+        # The string the first rows add moves the head's lines past the hunk's old ones: a note added in code
+        # after it is read as code, where its number on the old side would fall inside the string.
+        head = 'X = 1\nHELP = """\nUse this.\n"""\nY = 2\n# TODO: implement the rest\nZ = 3\n'
+        patch_text = ('@@ -1,3 +1,7 @@\n X = 1\n+HELP = """\n+Use this.\n+"""\n Y = 2\n+# TODO: implement the rest\n Z = 3\n')
+        found = [("app/a.py", 6, "a comment marking unfinished work")]
+        self.assertEqual(self.placed(head, patch_text), (found, found))
+
+    def test_a_row_that_replaces_another_is_still_read(self):
+        # A removed row has no line in the head: the hunk is placed by its other rows, not left unread.
+        head = 'def total(items):\n    raise ValueError("TODO")\n'
+        patch_text = '@@ -1,2 +1,2 @@\n def total(items):\n-    return sum(items)\n+    raise ValueError("TODO")\n'
+        found = [("app/a.py", 2, "an error raised as a placeholder")]
+        self.assertEqual(self.placed(head, patch_text), (found, found))
 
     def test_rows_added_at_the_end_of_the_file_are_placed_in_code(self):
-        # Nothing follows them in the head: they begin one line past its last.
-        head = 'X = 1\n'
+        # Nothing follows them in the head: their run is the end of the file, so a function in it is whole.
+        head = 'X = 1\ndef total() -> int:\n    pass\n'
         patch_text = '@@ -1,1 +1,3 @@\n X = 1\n+def total() -> int:\n+    pass\n'
         found = [("app/a.py", 2, "a new function whose whole body is pass")]
         self.assertEqual(self.placed(head, patch_text), (found, []))
 
-    def test_a_hunk_with_no_context_is_placed_after_the_line_it_names(self):
-        head = 'HELP = """\nUse this.\n"""\nX = 1\n'
-        patch_text = '@@ -1,0 +2,1 @@\n+    # TODO: implement the rest\n'
-        self.assertEqual(self.placed(head, patch_text), ([], [("app/a.py", 2, "a comment marking unfinished work")]))
+    def test_a_hunk_with_no_context_rows_is_placed_by_the_head(self):
+        # A diff with no context names only the line its rows follow; the head says what is around them.
+        head = 'HELP = """\nUse this.\n    # TODO: implement the rest\n"""\nX = 1\n'
+        patch_text = '@@ -2,0 +3,1 @@\n+    # TODO: implement the rest\n'
+        note = ("app/a.py", 3, "a comment marking unfinished work")
+        self.assertEqual(self.placed(head, patch_text), ([], [note]))
+        head = 'X = 1\n# TODO: implement the rest\nY = 2\n'
+        found = [("app/a.py", 2, "a comment marking unfinished work")]
+        self.assertEqual(self.placed(head, '@@ -1,0 +2,1 @@\n+# TODO: implement the rest\n'), (found, found))
+
+    def test_a_context_row_the_head_does_not_have_places_the_hunk_alone(self):
+        # The head text is not the file this patch was made from, so its lines are no guide. The hunk alone
+        # cannot say whether its first quote opens or closes, so nothing is read where the head would have read a note.
+        head = 'X = 1\n'
+        patch_text = '@@ -5,2 +5,3 @@\n """\n+    # TODO: implement the rest\n HELP = """\n'
+        self.assertEqual(self.placed(head, patch_text), ([], []))
 
     def test_only_python_files_are_read_at_the_head(self):
         asked = []

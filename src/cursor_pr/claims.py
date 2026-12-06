@@ -522,37 +522,9 @@ def string_rows(text):
     return inside
 
 
-def head_positions(rows, hunk, last_line):
-    """For each row of a hunk, by index, the line of the head it begins at, or None when nothing tells. A row the
-    patch adds has no line of its own: it is inserted before the next row the head keeps, so it begins where that
-    row does; with none after it, one line past the file's last when the hunk reaches the end of the file, and
-    after the last kept row before it otherwise. A hunk with no rows of the head (three lines of context at
-    most, and none when asked for none) places its rows after the line it names. A removed row has None."""
-    positions = [None] * len(rows)
-    end = last_line + 1
-    if hunk.source_start + hunk.source_length == end:
-        following = end  # The hunk's last row of the head is the file's last.
-    elif hunk.source_length == 0 and hunk.source_start > 0:
-        following = min(hunk.source_start + 1, end)  # Rows added after the line the hunk names, and no other.
-    else:
-        following = None
-    for index in range(len(rows) - 1, -1, -1):
-        if rows[index].is_removed:
-            continue
-        if rows[index].is_context:
-            following = rows[index].source_line_no
-        positions[index] = following
-    previous = None
-    for index, row in enumerate(rows):
-        if row.is_context:
-            previous = row.source_line_no
-        elif row.is_added and positions[index] is None and previous is not None:
-            positions[index] = previous + 1
-    return positions
-
-
 def placed_runs(rows, inside, positions):
-    """Runs of consecutive added rows, by the file at the head: [start, end) pairs into `rows`. One begins at the
+    """Runs of consecutive added rows, by the file at the head: [start, end) pairs into `rows`. `positions` is each
+    row's line in the head, its number on the patch's new side, and None for a removed row. One begins at the
     first added row that starts outside every string. One that began inside a string ends where a row in code
     follows, and another begins there; one that began in code goes on through its string rows and the code after
     them, as the parser reads a docstring with the function under it. Rows inside a string stay in the run before
@@ -608,15 +580,15 @@ def python_stubs(file, head_text=None):
             text = head_text(file.path)
             if text is not None:
                 inside, last_line = string_rows(text), text.count("\n") + (not text.endswith("\n"))
-        # A row the head does not have is a patch the head text does not match: the hunk is placed alone.
-        if inside is not None and all(row.source_line_no <= last_line for row in rows if row.is_context):
-            positions = head_positions(rows, hunk, last_line)
-            if None not in positions:
-                # A run whose last row begins one line past the head's last reaches the end of the file.
+        # A context row the head does not have is a patch the head text does not match: the hunk is placed alone.
+        if inside is not None and all(row.target_line_no <= last_line for row in rows if row.is_context):
+            # A row's number on the patch's new side is its line in the head.
+            positions = [row.target_line_no for row in rows]
+            if all(position is not None for position, row in zip(positions, rows) if not row.is_removed):
+                # A run whose last row is the head file's last line reaches the end of the file.
                 found.extend(row for run in placed_runs(rows, inside, positions)
-                             for row in python_run(rows, *run, positions[run[1] - 1] > last_line))
+                             for row in python_run(rows, *run, positions[run[1] - 1] >= last_line))
                 continue
-            continue
         kept = [row.value for row in rows if not row.is_removed]
         # The first triple quote of each kind tells whether the hunk starts inside such a string: a closing one
         # means it does, an opening one that it does not; one that could be either leaves the hunk unread.
