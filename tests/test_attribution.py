@@ -1,13 +1,16 @@
 """The attribution line every posted review ends with: the agent version and the provider and models used."""
 import json
 import re
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cursor_pr import buildinfo, cli, engine, forge_status, providers, receipt, shepherd_worker, source
+from cursor_pr import buildinfo, cli, engine, forge_status, providers, publication, receipt, shepherd_worker, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 APP = source.File("app.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")
 HEAD = "a" * 40
@@ -454,7 +457,7 @@ class ReviewTests(unittest.TestCase):
              patch.object(cli.drift, "forge", return_value=NO_DRIFT), \
              patch.object(cli.buildinfo, "version", return_value=version), \
              patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}), \
-             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
+             seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
             report, _ = cli.run_request(args)
             cli.publish("org/repo#1", report["head"], report)
         self.report = report
@@ -502,7 +505,7 @@ class ReviewTests(unittest.TestCase):
              patch.object(cli.drift, "forge", return_value=NO_DRIFT), \
              patch.object(cli.buildinfo, "version", return_value="v0.11.0"), \
              patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}), \
-             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
+             seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
             report, _ = cli.run_request(args)
             cli.publish("org/repo#1", report["head"], report)
         self.assertEqual((report["state"], report["models"], report["provider_default_model"]),
@@ -559,7 +562,7 @@ class ReviewTests(unittest.TestCase):
              patch.object(cli.drift, "forge", return_value=NO_DRIFT), \
              patch.object(cli.buildinfo, "version", return_value="v0.11.0"), \
              patch.dict("os.environ", {"REVIEW_PROVIDER": "claude"}), \
-             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
+             seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: self.posts.append(args[3])):
             report, _ = cli.run_request(args)
             cli.publish("org/repo#1", report["head"], report)
         return report, self.posts[-1]
@@ -592,7 +595,7 @@ class ReviewTests(unittest.TestCase):
         # The retry keys a summary is posted under do not change with the version or the models it names.
         _, before = self.run_review(reported=["claude-sonnet-5-5"])
         keys = []
-        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: keys.append(kwargs)):
+        with seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: keys.append(kwargs)):
             for version, models in (("v0.11.0", ["claude-sonnet-5-5"]), ("main@c9c6c72", ["claude-opus-5-5"])):
                 report = dict(self.report, agent_version=version, models=models)
                 report["receipt"] = receipt.build(report)
@@ -622,7 +625,7 @@ class ReviewTests(unittest.TestCase):
         keys, bodies = [], []
         for value in variants:
             value = dict(value, receipt=receipt.build(value))
-            with patch.object(cli, "post_comment",
+            with seams.seam("post_comment", publication,
                               side_effect=lambda *args, **kwargs: (bodies.append(args[3]), keys.append(kwargs))):
                 cli.publish("org/repo#1", HEAD, value)
         self.assertTrue(all(len(body.encode()) <= cli.FORGE_COMMENT_BYTES for body in bodies))

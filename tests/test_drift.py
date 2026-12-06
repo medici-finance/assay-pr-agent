@@ -4,12 +4,15 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, context, drift
+from cursor_pr import cli, context, drift, publication
 from cursor_pr.source import Change, File, local_change
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 class DriftTests(unittest.TestCase):
@@ -222,7 +225,7 @@ class DriftTests(unittest.TestCase):
         report = json.loads(out.getvalue())
         self.assertEqual((report["drift"]["base"], report["drift"]["behind"]), (tip, 2))
         report.update(state="reviewed", provider="cursor")
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", self.head, report)
         self.assertIn("- ` README.md `:3 — ` oldtool ` is quoted here but no longer appears on the base.",
                       post.call_args.args[3].splitlines())

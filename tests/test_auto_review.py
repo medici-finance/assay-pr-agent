@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import Mock, patch
 
-from cursor_pr import cli, engine, source
+from cursor_pr import automatic, cli, engine, source
 from cursor_pr.config import AutoReview, load_config, project_from
 from cursor_pr.discovery import automatic_head, discover_automatic, poll_project
 from cursor_pr.poll import Jobs, cycle, run_automatic, run_review
@@ -23,6 +23,7 @@ from cursor_pr.sync import scan_checkout, target_checkout
 from cursor_pr.auto_preferences import pause_line as auto_preferences_pause_line
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import seams  # noqa: E402  (a helper beside the tests)
 import trusted_env  # noqa: E402  (a helper beside the tests)
 
 
@@ -302,7 +303,7 @@ class AutomaticReviewTests(unittest.TestCase):
         def supervised(args, *, cwd, env):
             with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
                  patch("cursor_pr.source.run_forge", side_effect=snapshots), \
-                 patch("cursor_pr.cli.refresh_auto_preferences", return_value=True), \
+                 seams.seam("refresh_auto_preferences", automatic, return_value=True), \
                  patch("cursor_pr.cli.publish", side_effect=publish_error) as summary, \
                  patch("cursor_pr.cli.forge_status.outcome", return_value="skipped") as status, \
                  patch("cursor_pr.cli.inline.outcome", return_value={}) as inline, \
@@ -637,8 +638,8 @@ class AutomaticReviewTests(unittest.TestCase):
                                forge_state=self.state, own_row=True, queue=self.jobs.path, request=job)
         cli.claim_head(args, HEAD)
         first, second = {"estimated_input_tokens": 100}, {"estimated_input_tokens": 200}
-        with patch.object(cli, "automatic_snapshot", side_effect=[(context, NEXT), (context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
-             patch.object(cli, "refresh_auto_preferences", return_value=True), \
+        with seams.seam("automatic_snapshot", automatic, side_effect=[(context, NEXT), (context, NEXT), (context | {"baseRef": "outside-policy"}, NEXT)]) as refresh, \
+             seams.seam("refresh_auto_preferences", automatic, return_value=True), \
              patch.object(cli.monthly_budget, "reserve_project") as reserve, \
              patch.object(engine, "invoke", return_value={"findings": [], "cursor_usage": None}) as provider:
             result, error = cli.run_pass(first, "first prompt", {}, args, context["url"], cap=3, timeout=120)
@@ -664,8 +665,8 @@ class AutomaticReviewTests(unittest.TestCase):
         cli.claim_head(args, HEAD)
         self.jobs.finish(job, "failed")
         row = {"estimated_input_tokens": 100}
-        with patch.object(cli, "automatic_snapshot", return_value=(context, NEXT)), \
-             patch.object(cli, "refresh_auto_preferences", return_value=True), \
+        with seams.seam("automatic_snapshot", automatic, return_value=(context, NEXT)), \
+             seams.seam("refresh_auto_preferences", automatic, return_value=True), \
              patch.object(cli.monthly_budget, "reserve_project") as monthly, \
              patch.object(engine, "invoke") as provider:
             result, error = cli.run_pass(row, "review", {}, args, context["url"], cap=3, timeout=120)
@@ -750,21 +751,21 @@ class AutomaticReviewTests(unittest.TestCase):
         args = SimpleNamespace(change="acme/api#3", expected_change_url=context["url"], forge_project=self.project,
                                expected_head=HEAD)
         snapshot = (context, NEXT)
-        mode = patch.object(cli, "automatic_project", return_value=self.project)
-        mode.start()
-        self.addCleanup(mode.stop)
-        with patch.object(cli, "automatic_snapshot", side_effect=[ReviewError("forge helper timed out"), snapshot]) as read:
-            cli.confirm_automatic_snapshot(args, snapshot)
-            self.assertEqual(read.call_count, 2)
-        with patch.object(cli, "automatic_snapshot", side_effect=[OSError("reset"), ReviewError("still down")]) as read, \
-             self.assertRaisesRegex(ReviewError, "still down"):
-            cli.confirm_automatic_snapshot(args, snapshot)
-        with patch.object(cli, "automatic_snapshot",
-                          side_effect=[source.AutomaticIneligible("Automatic review eligibility or source head changed"),
-                                       snapshot]) as read, \
-             self.assertRaisesRegex(ReviewError, "eligibility or source head changed"):
-            cli.confirm_automatic_snapshot(args, snapshot)
-        self.assertEqual(read.call_count, 1)
+        with seams.seam("automatic_project", automatic, return_value=self.project):
+            with seams.seam("automatic_snapshot", automatic,
+                            side_effect=[ReviewError("forge helper timed out"), snapshot]) as read:
+                cli.confirm_automatic_snapshot(args, snapshot)
+                self.assertEqual(read.call_count, 2)
+            with seams.seam("automatic_snapshot", automatic,
+                            side_effect=[OSError("reset"), ReviewError("still down")]) as read, \
+                 self.assertRaisesRegex(ReviewError, "still down"):
+                cli.confirm_automatic_snapshot(args, snapshot)
+            with seams.seam("automatic_snapshot", automatic,
+                            side_effect=[source.AutomaticIneligible("Automatic review eligibility or source head changed"),
+                                         snapshot]) as read, \
+                 self.assertRaisesRegex(ReviewError, "eligibility or source head changed"):
+                cli.confirm_automatic_snapshot(args, snapshot)
+            self.assertEqual(read.call_count, 1)
 
     def test_a_failed_pin_read_still_settles_the_automatic_job(self):
         self.jobs.enqueue_automatic(self.project.key, 3, HEAD, once=False)
@@ -1153,7 +1154,7 @@ class DeltaReviewTests(unittest.TestCase):
             def supervised(args, *, cwd, env):
                 with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
                      patch("cursor_pr.source.run_forge", side_effect=snapshots), \
-                     patch("cursor_pr.cli.refresh_auto_preferences", return_value=True), \
+                     seams.seam("refresh_auto_preferences", automatic, return_value=True), \
                      patch("cursor_pr.cli.forge_status.outcome", return_value="skipped"), \
                      patch("cursor_pr.cli.inline.outcome", return_value={}), \
                      redirect_stdout(stdout), redirect_stderr(stderr):

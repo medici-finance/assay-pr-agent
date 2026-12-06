@@ -9,9 +9,11 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import cli, engine, forge_status, outcomes, source, threads
+from cursor_pr import cli, engine, forge_status, outcomes, publication, source, threads
 from cursor_pr.config import project_from
 from cursor_pr.scanners import fence
+
+import seams  # noqa: E402
 
 OLD, NEW, NEWER = "a" * 40, "b" * 40, "c" * 40
 SLUG = "org/project"
@@ -1053,7 +1055,7 @@ class ReviewRunTests(Harness):
         args.forge_project = self.project
         self.forge.head = head
         with patch.object(cli, "forge_change", return_value=change), \
-             patch.object(cli, "post_comment"), patch.object(cli, "scan_files", return_value=[]), \
+             seams.seam("post_comment", publication), patch.object(cli, "scan_files", return_value=[]), \
              patch.object(engine, "invoke", return_value={"findings": findings, "model_usage": None}):
             return cli.run_request(args)
 

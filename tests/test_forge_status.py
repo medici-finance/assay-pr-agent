@@ -10,10 +10,13 @@ import unittest
 from unittest.mock import Mock, patch
 
 import httpx
+import sys
 
-from cursor_pr import cli, engine, forge_status, source
+from cursor_pr import attempt, cli, engine, forge_status, publication, source
 from cursor_pr.config import project_from
 from cursor_pr.scanners import fence
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 HEAD = "a" * 40
 SLUG = "org/project"
@@ -183,9 +186,9 @@ class ForgeStatusRequestTests(unittest.TestCase):
                                                requester_ids=[7]))
         posts = []
         with patch.object(cli, "forge_change", return_value=change), \
-             patch.object(cli, "post_comment", side_effect=desk_error or (lambda *call, **kwargs: posts.append(call))) as desk, \
+             seams.seam("post_comment", publication, side_effect=desk_error or (lambda *call, **kwargs: posts.append(call))) as desk, \
              patch.object(engine, "invoke", return_value={"findings": [finding()], "cursor_usage": None}), \
-             (patch.object(cli, "review", side_effect=model) if model else contextlib.nullcontext()):
+             (patch.object(attempt, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)
         return report, code, posts, desk
 
@@ -255,7 +258,7 @@ class ForgeStatusRequestTests(unittest.TestCase):
         with patch.object(cli, "local_change", return_value=source.Change(HEAD, [source.File("demo.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")], str(self.root))):
             args = cli.parser().parse_args(["--base", "b" * 40, "--repo", str(self.root), "--forge-status",
                                             "--cache-dir", str(self.root / "cache"), "--max-input-tokens", "6000"])
-            with patch.object(cli, "review", return_value=(dict(findings=[], cursor_usage=None), False)):
+            with patch.object(attempt, "review", return_value=(dict(findings=[], cursor_usage=None), False)):
                 report, code = cli.run_request(args)
         self.assertEqual((code, report["forge_status"]), (0, "skipped"))
         self.assertEqual(self.requests, [])

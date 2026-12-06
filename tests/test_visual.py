@@ -11,9 +11,11 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import acknowledge, cli, context, discovery, engine, source, visual
+from cursor_pr import acknowledge, cli, context, discovery, engine, publication, source, visual
 from cursor_pr.config import DEFAULT_VISUAL_MAX_INPUT_TOKENS, project_from
 from cursor_pr.poll import Jobs, cycle, run_review
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 from test_hardening import outside_code_spans
 
 ATTRIBUTION = "Review by [Assay PR Agent](https://pr-agent.assay.guide/)."
@@ -814,7 +816,7 @@ class VisualPostTests(unittest.TestCase):
     def test_publish_checks_the_complete_visual_comment_byte_limit(self):
         report = {"map": {}, "checks": []}
         with patch.object(visual, "comment", return_value=["x" * visual.MAX_COMMENT_BYTES]), \
-             patch.object(cli, "post_comment") as post:
+             seams.seam("post_comment", publication) as post:
             with self.assertRaisesRegex(source.ReviewError, "forge comment limit"):
                 cli.publish("org/repo#7", "a" * 40, report, project=object())
         post.assert_not_called()
@@ -826,7 +828,7 @@ class VisualPostTests(unittest.TestCase):
                   "visual": {"summary": "Adds a fee.", "changes": [], "hotspots": []}}
         project, state = object(), Path("/state")
         # The same path as a review: one comment for the reviewed head of the configured project.
-        with patch.object(cli, "post_comment", side_effect=lambda *args: bodies.append(args)) as post:
+        with seams.seam("post_comment", publication, side_effect=lambda *args: bodies.append(args)) as post:
             cli.publish("org/repo#7", "a"*40, report, project=project, state=state)
         post.assert_called_once()
         self.assertEqual(bodies[0][:3], (project, 7, "a"*40))

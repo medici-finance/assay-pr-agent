@@ -4,14 +4,17 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli, monthly_budget, review_rules, settings, setup, source
+from cursor_pr import cli, monthly_budget, publication, review_rules, settings, setup, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import review_options
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 SHIM = """#!/usr/bin/env python3
 import json, pathlib, sys
@@ -438,7 +441,7 @@ class ProposedGuidanceTests(unittest.TestCase):
         # The decisive receipt lines are the same with or without the advisory pass's own line.
         self.assertEqual(cli.receipt.render(value), cli.receipt.render(dict(value, advisory=None)))
         posts = []
-        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
+        with seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: posts.append(args[3])):
             cli.publish("acme/app#3", report["head"], report)
         section = posts[0].split(f"<summary>{cli.PROPOSED_TITLE}</summary>", 1)[1].split("</details>", 1)[0]
         self.assertIn(cli.receipt.advisory_line(value), section)
@@ -548,7 +551,7 @@ class ProposedGuidanceTests(unittest.TestCase):
         _, report = self.check("--proposed-guidance-pass")
         report["receipt"] = cli.receipt.build(report)
         posts = []
-        with patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
+        with seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: posts.append(args[3])):
             cli.publish("acme/app#3", report["head"], report)
         text = posts[0]
         opening = f"<details><summary>{cli.PROPOSED_TITLE}</summary>"

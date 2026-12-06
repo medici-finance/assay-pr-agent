@@ -1,3 +1,4 @@
+import sys
 import os
 import tempfile
 import unittest
@@ -5,7 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, providers, receipt, source
+from cursor_pr import cli, comment, engine, providers, publication, receipt, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 APP = source.File("app.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")
@@ -82,7 +85,7 @@ class ReceiptTests(unittest.TestCase):
                 self.assertEqual(value["receipt"]["coverage"], {"reviewed": 0, "text": 1, "percent": 0})
                 if expected == "model-unavailable":
                     self.assertEqual(value["failed_coverage"], ["app.py"])
-                    with patch.object(cli, "post_comment") as post:
+                    with seams.seam("post_comment", publication) as post:
                         cli.publish("org/repo#1", value["head"], value)
                     self.assertIn("- Not reviewed (pass failed): ` app.py `", post.call_args.args[3])
 
@@ -138,7 +141,7 @@ class ReceiptTests(unittest.TestCase):
              patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
              patch.object(cli.drift, "forge", return_value={"state": "could-not-check", "behind": None, "both": [], "references": []}), \
              patch.object(cli.buildinfo, "version", return_value="v0.11.0"), patch.dict(os.environ, {"REVIEW_PROVIDER": "cursor"}), \
-             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
+             seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: posts.append(args[3])):
             report, code = cli.run_request(args)
             cli.publish("org/repo#1", report["head"], report)
         self.assertEqual((code, report["state"]), (2, "partial"))
@@ -159,9 +162,9 @@ class ReceiptTests(unittest.TestCase):
             result = {"visual": {"summary": "Adds configuration.", "changes": [], "hotspots": []}, "cursor_usage": None}
             with patch.object(cli, "forge_change", return_value=change), \
                  patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", return_value=result), \
-                 patch.object(cli, "evidence", return_value=["line " + "x" * 300] * 100), \
+                 seams.seam("evidence", comment, publication, return_value=["line " + "x" * 300] * 100), \
                  patch.object(cli.buildinfo, "version", return_value="main@c9c6c72"), \
-                 patch.dict(os.environ, {"REVIEW_PROVIDER": "cursor"}), patch.object(cli, "post_comment") as post:
+                 patch.dict(os.environ, {"REVIEW_PROVIDER": "cursor"}), seams.seam("post_comment", publication) as post:
                 value, _ = cli.run_request(args)
         self.assertEqual(value["receipt"]["coverage"], {"reviewed": 1, "text": 2, "percent": 50})
         body = post.call_args.args[3]
@@ -218,13 +221,13 @@ class ReceiptTests(unittest.TestCase):
         rows = [f"evidence {i:03} " + "x" * 200 for i in range(120)]
         diff_map = dict(cli.visual.survey([APP]), shown=[APP.path])
         for mode, extra, evidence_owner, evidence_name in (
-            ("visual", {"map": diff_map}, cli, "evidence"),
+            ("visual", {"map": diff_map}, publication, "evidence"),  # publish reads it where it lives now
             ("regular", {"qualgen": {}}, cli.history, "summary"),
         ):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as tmp, \
                  patch.object(evidence_owner, evidence_name, return_value=rows) as evidence:
                 value = report(head=head, omitted=[], **extra)
-                with patch.object(cli, "post_comment") as post:
+                with seams.seam("post_comment", publication) as post:
                     cli.publish("org/repo#1", head, value)
                     baseline = post.call_args.args[3]
                     value["receipt"] = receipt.build(value)
@@ -273,7 +276,7 @@ class ReceiptTests(unittest.TestCase):
         old_body = "\n".join(cli.visual.comment(value, rows, receipt_lines=receipt.render(value["receipt"]))) + "\n"
         old_key = receipt.dedupe_body(baseline, value)
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge, \
-             patch.object(cli, "evidence", return_value=rows):
+             seams.seam("evidence", comment, publication, return_value=rows):
             source.post_comment(project, 1, head, old_body, Path(tmp), dedupe_body=old_key)
             value.update(model_invocations=0, cache_hit=True)
             value["receipt"] = receipt.build(value)

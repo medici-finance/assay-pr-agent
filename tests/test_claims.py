@@ -1,14 +1,17 @@
 import os
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import claims, cli, engine, forge_status, policy, sarif, settings, setup, source
+from cursor_pr import claims, cli, engine, forge_status, policy, publication, sarif, settings, setup, source
 from cursor_pr.config import project_from
 from cursor_pr.poll import review_options
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 HEAD = "a" * 40
 
@@ -733,7 +736,7 @@ class ReviewIntegrationTests(unittest.TestCase):
 
         with patch.object(cli, "forge_change", return_value=change), \
              patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", side_effect=invoke), \
-             patch.object(cli, "post_comment") as post:
+             seams.seam("post_comment", publication) as post:
             report, code = cli.run_request(args)
         return report, code, prompts, post
 

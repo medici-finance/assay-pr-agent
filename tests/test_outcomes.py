@@ -1,3 +1,4 @@
+import sys
 import contextlib
 import io
 import json
@@ -10,7 +11,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, outcomes, source
+from cursor_pr import attempt, cli, comment, engine, outcomes, publication, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 CHANGE_URL = "https://github.com/org/repo/pull/7"
@@ -80,7 +83,7 @@ class OutcomeTests(unittest.TestCase):
              patch.object(cli, "scan_files", return_value=[]), \
              patch.object(engine, "invoke", return_value={"findings": answer, "dropped": [], "model_usage": None}), \
              patch.object(cli.drift, "forge", return_value={"state": "could-not-check", "behind": None, "both": [], "references": []}), \
-             patch.object(cli, "post_comment", side_effect=post):
+             seams.seam("post_comment", publication, side_effect=post):
             report, code = cli.run_request(args)
             if not args.post:
                 cli.publish("org/repo#7", head, report)
@@ -676,7 +679,7 @@ class OutcomeTests(unittest.TestCase):
             finished.append(time.time())
             return result
 
-        with patch.object(cli, "execute", side_effect=slow), patch.object(cli, "post_comment"), \
+        with patch.object(cli, "execute", side_effect=slow), seams.seam("post_comment", publication), \
              patch.object(outcomes, "commit") as commit:
             cli.run_request(args)
         self.assertLess(commit.call_args.args[1]["seen"], finished[0])
@@ -694,7 +697,7 @@ class OutcomeTests(unittest.TestCase):
             time.sleep(0.01)
             return fetched
 
-        with patch.object(cli, "forge_change", side_effect=wait_then_fetch), patch.object(cli, "post_comment"):
+        with patch.object(cli, "forge_change", side_effect=wait_then_fetch), seams.seam("post_comment", publication):
             cli.run_request(args)
         with sqlite3.connect(self.tmp / outcomes.NAME) as db:
             self.assertEqual([head for head, in db.execute("SELECT head FROM reviewed_heads ORDER BY seen")],
@@ -710,7 +713,7 @@ class OutcomeTests(unittest.TestCase):
         def post(*args, **kwargs):
             events.append("post")
 
-        with patch.object(outcomes, "ledger", side_effect=opened), patch.object(cli, "post_comment", side_effect=post):
+        with patch.object(outcomes, "ledger", side_effect=opened), seams.seam("post_comment", publication, side_effect=post):
             report, code = cli.run_request(self.post_args())
         self.assertEqual(events, ["post", "ledger"])
         self.assertEqual(report["outcomes"], {"open": 1, "repeated": 0})
@@ -722,7 +725,7 @@ class OutcomeTests(unittest.TestCase):
         report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
                   "cursor_invocations": 1, "cursor_usage": None, "_outcome_plan": plan}
         args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
-        with patch.dict(os.environ, {"REVIEW_STATE_DIR": ""}), patch.object(cli, "state_dir", return_value=self.tmp), \
+        with patch.dict(os.environ, {"REVIEW_STATE_DIR": ""}), seams.seam("state_dir", attempt, return_value=self.tmp), \
              patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli.receipt, "build", return_value={}), \
              patch.object(cli, "publish") as publish:
             posted, code = cli.run_request(args)
@@ -768,7 +771,7 @@ class OutcomeTests(unittest.TestCase):
         report = {"provider": "cursor", "state": "reviewed", "findings": [], "checks": [], "omitted": [],
                   "receipt": {}}
         with patch.object(cli.receipt, "render", return_value=("Cost", "Coverage")), \
-             patch.object(cli, "post_comment") as post:
+             seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#7", head, report)
             cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 1}))
         first, later = post.call_args_list
@@ -780,14 +783,14 @@ class OutcomeTests(unittest.TestCase):
         for message in ("Short description.", "Details about the finding. " * 40):
             with self.subTest(message_length=len(message)), \
                  patch.object(cli.receipt, "render", return_value=("Cost", "Coverage")), \
-                 patch.object(cli, "RECEIPT_COST_BYTES", cli.size_of("Cost")), \
-                 patch.object(cli, "post_comment") as post:
+                 seams.seam("RECEIPT_COST_BYTES", comment, new=cli.size_of("Cost")), \
+                 seams.seam("post_comment", publication) as post:
                 issue = dict(finding("app.py", 1), message=message)
                 report = {"provider": "cursor", "state": "reviewed", "findings": [issue],
                           "checks": [], "omitted": [], "receipt": {}}
                 cli.publish("org/repo#7", head, report)
                 original = post.call_args
-                with patch.object(cli, "FORGE_COMMENT_BYTES", cli.size_of(original.args[3])):
+                with seams.seam("FORGE_COMMENT_BYTES", comment, publication, new=cli.size_of(original.args[3])):
                     cli.publish("org/repo#7", head, dict(report, outcomes={"open": 1, "repeated": 0}))
                 self.assertEqual(original, post.call_args)
 
@@ -828,7 +831,7 @@ class OutcomeTests(unittest.TestCase):
             posted.append(time.monotonic())
 
         def run():
-            with patch.object(cli, "post_comment", side_effect=post):
+            with seams.seam("post_comment", publication, side_effect=post):
                 result.append(cli.run_request(self.post_args()))
 
         started = time.monotonic()

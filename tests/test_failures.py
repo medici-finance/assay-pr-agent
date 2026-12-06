@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import acknowledge, cli, engine, failures, monthly_budget, native_rerun, poll, queue, security, source, sync, visual
+from cursor_pr import acknowledge, automatic, cli, engine, failures, monthly_budget, native_rerun, poll, publication, queue, security, source, sync, visual
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
@@ -434,7 +434,7 @@ class CommentTests(unittest.TestCase):
                  patch.object(cli.drift, "forge", return_value=no_drift), patch.object(cli, "scan_files", return_value=[]), \
                  patch.dict(os.environ, env, clear=True), patch.object(engine.shutil, "which", return_value="/bin/claude"), \
                  patch.object(engine.subprocess, "run", return_value=refusal), patch("sys.stderr", stderr), \
-                 patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
+                 seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: posts.append(args[3])):
                 report, code = cli.run_request(args)
                 cli.publish("org/repo#1", report["head"], report)
         self.assertEqual((code, report["state"], report["failure"]["category"]), (2, "model-unavailable", "provider-auth"))
@@ -537,7 +537,7 @@ class NoticeTests(unittest.TestCase):
                     db.execute("UPDATE requests SET status='queued' WHERE comment=81")
                 jobs.next((self.gh.key, 3, 81))
             return real(args)
-        with seams.seam("open_queue", queue, side_effect=opening):
+        with seams.seam("open_queue", queue, automatic, side_effect=opening):
             cli.settle(Args(), "failed", failure=failures.FORGE_AUTH)
         self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))  # Attempt 2 has no category of its own.
 

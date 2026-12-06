@@ -1,3 +1,4 @@
+import sys
 import contextlib
 import fcntl
 import hashlib
@@ -11,9 +12,12 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import cli, edit_evidence, engine, forge_status, inline, source
+from cursor_pr import attempt, cli, edit_evidence, engine, forge_status, inline, publication, source
 from cursor_pr.config import project_from
 from cursor_pr.scanners import fence
+import cursor_pr.automatic as eligibility  # `automatic` is a variable of a test here
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 HEAD = "a" * 40
 SLUG = "org/project"
@@ -75,7 +79,8 @@ class InlineTests(unittest.TestCase):
         self.start(patch.object(forge_status.httpx, "Client", side_effect=lambda **opts: client(transport=transport, **opts)))
         self.start(patch.object(inline, "run_forge", side_effect=self.forge))
         # The retry checks the live head separately from the immutable diff supplied by exercise().
-        self.start(patch.object(cli, "open_change", side_effect=lambda *args: ([7], {"headSha": self.head})))
+        live_head = self.start(patch.object(cli, "open_change", side_effect=lambda *args: ([7], {"headSha": self.head})))
+        self.start(patch.object(attempt, "open_change", live_head))
         # No forge helper may run for real, whatever a later change to the mocks.
         self.start(patch("cursor_pr.source.subprocess.run", side_effect=AssertionError("a real forge helper was executed")))
 
@@ -158,9 +163,9 @@ class InlineTests(unittest.TestCase):
         if automatic:
             args.automatic_review_snapshot = object()
         with patch.object(cli, "forge_change", return_value=change), \
-             patch.object(cli, "post_comment", side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
+             seams.seam("post_comment", publication, side_effect=desk_error or (lambda *call, **kw: self.events.append("summary"))) as desk, \
              patch.object(engine, "invoke", return_value={"findings": findings, "model_usage": None}), \
-             (patch.object(cli, "review", side_effect=model) if model else contextlib.nullcontext()):
+             (patch.object(attempt, "review", side_effect=model) if model else contextlib.nullcontext()):
             report, code = cli.run_request(args)
         self.summary_body = desk.call_args.args[3] if desk.called else ""
         return report, code, desk.call_count
@@ -168,9 +173,9 @@ class InlineTests(unittest.TestCase):
     def test_automatic_gate_runs_for_each_inline_write_and_keeps_the_posted_summary(self):
         verdicts = [None] * 6 + [source.ReviewError("Automatic review eligibility changed")]
         rated = [dict(FINDINGS[0], severity="high"), dict(FINDINGS[1], severity="low")]
-        with patch.object(cli, "confirm_automatic_snapshot", side_effect=verdicts) as guard, \
-             patch.object(cli, "check_automatic_commands") as commands, \
-             patch.object(cli, "reserve_automatic_attempt"), \
+        with seams.seam("confirm_automatic_snapshot", eligibility, side_effect=verdicts) as guard, \
+             seams.seam("check_automatic_commands", eligibility) as commands, \
+             seams.seam("reserve_automatic_attempt", attempt), \
              self.assertLogs(LOG, level="WARNING"):
             report, code, _ = self.exercise("github", "--post", "--inline-comments", findings=rated, automatic=True)
         self.assertEqual(guard.call_count, 7)  # Two checks for the provider and per allowed write, then refusal.
@@ -407,9 +412,9 @@ class InlineTests(unittest.TestCase):
         self.results = {"src/app.py": "already-present"}
         for automatic in (False, True):
             with self.subTest(automatic=automatic), \
-                 patch.object(cli, "confirm_automatic_snapshot", return_value=None), \
-                 patch.object(cli, "check_automatic_commands"), \
-                 patch.object(cli, "reserve_automatic_attempt"), self.assertLogs(LOG, level="WARNING"):
+                 seams.seam("confirm_automatic_snapshot", eligibility, return_value=None), \
+                 seams.seam("check_automatic_commands", eligibility), \
+                 seams.seam("reserve_automatic_attempt", attempt), self.assertLogs(LOG, level="WARNING"):
                 report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], secret],
                                            automatic=automatic, cache=self.root / str(automatic))
                 self.assertEqual(self.inline_keys(report), {"inline_publication": "already-present",

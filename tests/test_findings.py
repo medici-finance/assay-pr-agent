@@ -1,4 +1,5 @@
 import json
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -6,7 +7,9 @@ from unittest.mock import patch
 
 import yaml
 
-from cursor_pr import cli, engine, source
+from cursor_pr import cli, engine, publication, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 ANCHORS = {"a.py": {2, 3, 4}}
@@ -409,7 +412,7 @@ class DroppedSummaryTests(unittest.TestCase):
         dropped = [{"path": "@all", "line": 17, "reason": "cited line outside the reviewed patch"},
                    {"path": "b.py", "line": 3, "reason": "cited line outside the reviewed patch"},
                    {"path": "c.py", "line": None, "reason": "malformed finding"}]
-        with patch.object(cli, "post_comment", side_effect=lambda *args: posts.append(args[3])):
+        with seams.seam("post_comment", publication, side_effect=lambda *args: posts.append(args[3])):
             cli.publish("org/repo#1", "a" * 40, self.report(state="findings-dropped", dropped=dropped,
                                                             comment_request=True))
             cli.publish("org/repo#1", "a" * 40, self.report())
@@ -437,7 +440,7 @@ class DroppedSummaryTests(unittest.TestCase):
         change = source.Change("a" * 40, [source.File("a.py", "@@ -0,0 +1,2 @@\n+x = 1\n+y = 2\n", "added")], "org/repo#1")
         with patch.object(cli, "forge_change", return_value=change), patch.object(cli, "scan_files", return_value=[]), \
              patch.object(engine, "invoke", return_value=parsed), \
-             patch.object(cli, "post_comment", side_effect=lambda *args, **kwargs: posts.append(args[3])):
+             seams.seam("post_comment", publication, side_effect=lambda *args, **kwargs: posts.append(args[3])):
             report, code = cli.run_request(args)
         self.assertEqual((code, report["state"], report["findings"], report["dropped"]), (2, "findings-dropped", [], parsed["dropped"]))
         self.assertIn("Dropped 1 model finding: cited line outside the reviewed patch.", posts[0])
@@ -448,7 +451,7 @@ class DroppedSummaryTests(unittest.TestCase):
         for tier in ("mid", "max"):
             report = self.report(state="findings-dropped", tier=tier, delivered=None, comment_request=True,
                                  base_input_tokens=6000, max_input_tokens=6000 * cli.TIERS[tier])
-            with self.subTest(tier=tier), patch.object(cli, "post_comment") as posted:
+            with self.subTest(tier=tier), seams.seam("post_comment", publication) as posted:
                 cli.publish("org/repo#1", "a" * 40, report)
                 self.assertIn(f"Post `/review-dropped {tier}`", posted.call_args.args[3])
 
@@ -456,7 +459,7 @@ class DroppedSummaryTests(unittest.TestCase):
         report = self.report(explain_dropped=True, tier="mid", delivered="mid", context=[],
                              base_input_tokens=6000, max_input_tokens=12000, estimated_input_tokens=1000,
                              passes=[{"state": "called"}], verification={"state": "filtered", "before": 1, "after": 0})
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", "a" * 40, report)
         body = post.call_args.args[3]
         self.assertIn("No findings failed the citation or quote checks", body)
@@ -470,7 +473,7 @@ class DroppedSummaryTests(unittest.TestCase):
                 parsed = engine.parse_answer(envelope(issues), anchors, 6, explain_dropped=True)
             report = self.report(explain_dropped=True, findings=parsed["findings"], dropped=parsed["dropped"],
                                  passes=[{"state": "called"}])
-            with self.subTest(rejection=shown), patch.object(cli, "post_comment") as post:
+            with self.subTest(rejection=shown), seams.seam("post_comment", publication) as post:
                 cli.publish("org/repo#1", "a" * 40, report)
             body = post.call_args.args[3]
             # The six over-limit findings fill the details if they are not set aside.
@@ -484,7 +487,7 @@ class DroppedSummaryTests(unittest.TestCase):
         repeated = {"path": "a.py", "line": 9, "reason": "cited line outside the reviewed patch"}
         other = {"path": "b.py", "line": 4, "reason": "malformed finding"}
         report = self.report(explain_dropped=True, state="findings-dropped", dropped=[repeated] * 5 + [other])
-        with patch.object(cli, "post_comment") as post:
+        with seams.seam("post_comment", publication) as post:
             cli.publish("org/repo#1", "a" * 40, report)
         body = post.call_args.args[3]
         self.assertIn("Dropped 5 model findings: cited line outside the reviewed patch.", body)
@@ -510,7 +513,7 @@ class DroppedSummaryTests(unittest.TestCase):
             return engine.parse_answer(raw, anchors, limit, explain_dropped=explain)
 
         with patch.object(cli, "forge_change", return_value=change), patch.object(cli, "scan_files", return_value=[]), \
-             patch.object(engine, "invoke", side_effect=invoke) as calls, patch.object(cli, "post_comment") as post:
+             patch.object(engine, "invoke", side_effect=invoke) as calls, seams.seam("post_comment", publication) as post:
             regular = cli.parser().parse_args(argv)
             diagnostic = cli.parser().parse_args(argv + ["--explain-dropped"])
             first, _ = cli.run_request(regular)
@@ -984,7 +987,7 @@ class QuotedEvidenceTests(unittest.TestCase):
         report = {"provider": "cursor", "state": "reviewed", "checks": [], "omitted": [], "findings": [
             {"path": "a.py", "line": 1, "title": "t", "message": "m", "evidence": "unverified"},
             {"path": "a.py", "line": 1, "title": "t", "message": "m", "evidence": "verified"}]}
-        with patch.object(cli, "post_comment", side_effect=lambda *args: posts.append(args[3])):
+        with seams.seam("post_comment", publication, side_effect=lambda *args: posts.append(args[3])):
             cli.publish("org/repo#1", "a" * 40, report)
             cli.publish("org/repo#1", "a" * 40, dict(report, findings=report["findings"][1:]))
         self.assertIn("Could not verify quoted code for 1 model finding.", posts[0])

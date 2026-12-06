@@ -5,6 +5,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
@@ -12,8 +13,10 @@ import warnings
 from dataclasses import replace
 from unittest.mock import patch
 
-from cursor_pr import cli, poll, setting_references
+from cursor_pr import cli, poll, publication, setting_references
 from cursor_pr.source import File, local_change
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 class SettingReferenceTests(unittest.TestCase):
@@ -586,7 +589,7 @@ class SettingReferenceTests(unittest.TestCase):
         self.assertEqual(3, report["setting_references"]["groups"][0]["reference_count"])
 
         posted = dict(report, state="reviewed")
-        with patch.object(cli, "post_comment") as comment:
+        with seams.seam("post_comment", publication) as comment:
             cli.publish("group/repo#19", self.head, posted, state=self.temp / "state")
         body = comment.call_args.args[3]
         self.assertIn("Located 3 direct reads of the old name", body)
