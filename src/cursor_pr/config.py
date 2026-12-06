@@ -227,10 +227,6 @@ def project_from(row):
     reconcile = row.get("reconcile_threads", False)
     if type(reconcile) is not bool:
         raise ValueError("reconcile_threads must be true or false")
-    return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
-                   monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
-                   requester_policy=policy, default_tier=default_tier, security_review=security,
-                   reconcile_threads=reconcile)
     walkthrough = row.get("walkthrough", "off")
     if not isinstance(walkthrough, str) or walkthrough not in WALKTHROUGH_MODES:
         raise ValueError("walkthrough must be off, auto or always")
@@ -241,6 +237,7 @@ def project_from(row):
     return Project(row["provider"], url, slug, checkout, frozenset(ids), visibility, producer, managed, settings,
                    monthly_input_tokens=allocation, auto_review=auto_review_config(row.get("auto_review", {})),
                    requester_policy=policy, default_tier=default_tier, security_review=security,
+                   reconcile_threads=reconcile,
                    walkthrough=walkthrough, default_branch=default_branch, ty=ty)
 
 
