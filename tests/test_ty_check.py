@@ -654,13 +654,14 @@ sys.exit(ended)
 
     @unittest.skipIf(threading.current_thread() is not threading.main_thread(), "handlers are the main thread's")
     def test_the_handlers_the_check_puts_are_taken_back_when_it_returns(self):
+        # The runner's own handlers are what the test leaves behind, whatever they were.
         module = load()
+        names = [name for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+        saved = {name: signal.getsignal(getattr(signal, name)) for name in names}
         ours = lambda number, frame: None
-        for name in ("SIGTERM", "SIGHUP"):
-            number = getattr(signal, name, None)
-            if number is not None:
-                signal.signal(number, ours)
         try:
+            for name in names:
+                signal.signal(getattr(signal, name), ours)
             with tempfile.TemporaryDirectory() as tmp:
                 ty = Path(tmp, "ty")
                 ty.write_text("#!/bin/sh\ncase \"$1\" in --version) echo %s;; *) exit 0;; esac\n" % shlex.quote(VERSION))
@@ -669,15 +670,30 @@ sys.exit(ended)
                     with self.subTest(arguments=arguments):
                         with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
                             module.main(arguments)
-                        for name in ("SIGTERM", "SIGHUP"):
-                            number = getattr(signal, name, None)
-                            if number is not None:
-                                self.assertIs(signal.getsignal(number), ours)
+                        for name in names:
+                            self.assertIs(signal.getsignal(getattr(signal, name)), ours)
         finally:
-            for name in ("SIGTERM", "SIGHUP"):
-                number = getattr(signal, name, None)
-                if number is not None:
-                    signal.signal(number, signal.SIG_DFL)
+            for name, handler in saved.items():
+                signal.signal(getattr(signal, name), handler)
+
+    def test_where_there_is_no_signal_mask_nothing_is_held_and_ty_still_runs(self):
+        # Windows has neither SIG_BLOCK nor pthread_sigmask: nothing is looked for there.
+        module = load()
+        with mock.patch.object(module, "signal", mock.Mock(spec=["SIGTERM", "SIGHUP"])):
+            self.assertEqual(module.run(sys.executable, "-c", "print('ran')").stdout, "ran\n")
+
+    @unittest.skipIf(not hasattr(signal, "SIGHUP") or threading.current_thread() is not threading.main_thread(),
+                     "SIGHUP and handlers are POSIX's and the main thread's")
+    def test_a_hangup_left_ignored_stays_ignored(self):
+        # As nohup leaves it: the check does not take a signal the caller chose not to hear.
+        module = load()
+        saved = signal.getsignal(signal.SIGHUP)
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            module.stop_on_termination()
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, saved)
 
 
 class ConfigurationTests(unittest.TestCase):

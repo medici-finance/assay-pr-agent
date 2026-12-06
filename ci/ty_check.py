@@ -81,7 +81,8 @@ def stop(process):
 def stop_on_termination():
     """A SIGTERM or SIGHUP ends the run this script started on the way out, as an interrupt does: ty is
     in a session of its own, so a signal sent to this script's group does not reach it. Returns the
-    handlers that were there, to be put back; only those this thread could replace."""
+    handlers that were there, to be put back; only those this thread could replace. A signal left
+    ignored, as `nohup` leaves SIGHUP, stays ignored."""
     def leave(number, _frame):
         raise SystemExit(128 + number)
     previous = {}
@@ -89,6 +90,8 @@ def stop_on_termination():
         number = getattr(signal, name, None)
         if number is not None:
             try:
+                if signal.getsignal(number) is signal.SIG_IGN:
+                    continue
                 previous[number] = signal.getsignal(number)
                 signal.signal(number, leave)
             except ValueError:  # not the main thread: the signal keeps its action
@@ -102,12 +105,12 @@ def restore_handlers(previous):
 
 
 def mask(how, signals):
-    """Sets this thread's signal mask and returns the one it replaces, or None where the mask cannot
-    be read or set: not POSIX, or not the main thread."""
-    if not hasattr(signal, "pthread_sigmask"):
+    """Sets this thread's signal mask (`how`, the name of a SIG_ constant) and returns the one it
+    replaces, or None where the mask cannot be read or set: not POSIX, or not the main thread."""
+    if not hasattr(signal, "pthread_sigmask"):  # before SIG_BLOCK is looked for: Windows has neither
         return None
     try:
-        return signal.pthread_sigmask(how, signals)
+        return signal.pthread_sigmask(getattr(signal, how), signals)
     except ValueError:  # not the main thread: signals are delivered as they arrive
         return None
 
@@ -116,13 +119,13 @@ def hold(ended_by):
     """Keeps the signals a run is ended by pending, in the main thread, and returns the mask as it
     was (None when nothing is held). A signal that arrives while ty starts would be acted on after
     the start returned and before there is a run to stop."""
-    return mask(signal.SIG_BLOCK, ended_by)
+    return mask("SIG_BLOCK", ended_by)
 
 
 def unhold(before):
     """Puts back the mask `hold` returned, which delivers what was held; none when nothing was."""
     if before is not None:
-        mask(signal.SIG_SETMASK, before)
+        mask("SIG_SETMASK", before)
 
 
 def run(command, *arguments, timeout=None):
@@ -138,7 +141,7 @@ def run(command, *arguments, timeout=None):
         # sent to ty alone is meant to end it.
         process = subprocess.Popen([command, *arguments], cwd=ROOT, stdout=subprocess.PIPE,
                                    stderr=subprocess.PIPE, start_new_session=True,
-                                   preexec_fn=None if before is None else partial(mask, signal.SIG_SETMASK, before))
+                                   preexec_fn=None if before is None else partial(mask, "SIG_SETMASK", before))
     except BaseException:
         unhold(before)  # nothing runs that a signal would leave behind
         raise
