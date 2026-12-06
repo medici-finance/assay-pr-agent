@@ -130,15 +130,19 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
     wanted = list(current["source"])
     if not any(line.strip() for line in wanted):
         return "ambiguous"  # Blank lines prove nothing either way.
-    prepared = prepare(shown) if prepared is None else prepared
-    if any(contains({}, wanted, prepared=text) for other, text in prepared.items() if other != path):
+    # Lines of code the quote has: a line of eight or more characters besides spaces. Short lines
+    # such as `try:` or `return` prove nothing, so a fix that leaves them in place still reads as one.
+    code = [line for line in wanted if len("".join(line.split())) >= CODE_LINE]
+    if any(contains({}, wanted, prepared=text) or any(contains({}, [line], prepared=text) for line in code)
+           for other, text in prepared.items() if other != path):
+        # The quote, or a line of code it quoted, is in another file the patch shows: the code the
+        # thread quoted is not gone, wherever it went.
         return "moved"
     content = read(path)
     if content is None:
         return "out-of-scope"
     text = flat(file_lines(content))
-    if contains({}, wanted, prepared=text) or any(
-            contains({}, [line], prepared=text) for line in wanted if len("".join(line.split())) >= CODE_LINE):
+    if contains({}, wanted, prepared=text) or any(contains({}, [line], prepared=text) for line in code):
         # The quote, or a line of code it quoted, is still in the file: a change to one line of it,
         # a comment beside the code, does not make the code it quoted gone.
         return "unchanged"
@@ -471,13 +475,15 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
         # Threads this reviewer resolved. One found open again was reopened by someone, and stays open.
         resolutions = directory / (change + ".resolved")
         resolved = set(resolutions.read_text().split()) if resolutions.is_file() else set()
-        # Resolutions this reviewer began and did not see end. A run stopped around the write leaves
-        # the thread here but not among the resolved, since that record is kept only once the write
-        # returned: so the thread is tried again, and a resolution that did return, and was recorded,
-        # stays this reviewer's even if the run then stopped before clearing this record.
+        # Resolutions this reviewer began and did not see end, because a run stopped around the write.
+        # Whether the forge applied one is not known, so it counts as this reviewer's, as a write that
+        # was sent and whose answer was lost does: the thread is not resolved again, and a reopen
+        # since is respected. A write the helper stopped before sending is not left here (see below).
         begun = directory / (change + ".begun")
         pending = set(begun.read_text().split()) if begun.is_file() else set()
         if pending:
+            resolved |= pending
+            private_file(resolutions, "\n".join(sorted(resolved)))
             private_file(begun, "")
             pending = set()
         with forge_status.connection(address, report["source"], project.checkout) as (client, _, _, _, headers):
@@ -599,7 +605,8 @@ def reconcile(address, report, project, plan, evidence_args, state, totals, *, b
                             private_file(resolutions, "\n".join(sorted(resolved)))
 
                         # Begun before the write and ended after it, in a record of their own: a run
-                        # stopped around the write leaves the thread there, and the next run tries again.
+                        # stopped around the write leaves the thread there, and the next run counts it
+                        # among the reviewer's resolutions rather than send it again.
                         pending.add(name)
                         private_file(begun, "\n".join(sorted(pending)))
                         try:

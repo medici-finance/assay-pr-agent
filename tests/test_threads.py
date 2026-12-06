@@ -540,32 +540,48 @@ class RefusalTests(Harness):
                 self.assertEqual(report["thread_states"], {expected: 1})
                 self.assertEqual([w[0] for w in forge.writes], [] if expected == "unchanged" else ["reply", "resolve"])
 
-    def test_a_resolution_a_stopped_run_began_is_tried_again(self):
+    def test_a_resolution_a_stopped_run_began_is_not_sent_again(self):
         forge = self.setup_forge("github")
         thread = forge.thread()
         self.assertEqual(self.run_twice("github")["threads_resolved"], 1)
         directory = self.state / "thread-reconciliation"
-        # The write never took effect and the run stopped around it: the thread is among the begun
-        # and not among the resolved.
-        thread["resolved"] = False
         name = hashlib.sha256(thread["id"].encode()).hexdigest()[:24]
         [begun] = directory.glob("*.begun")
         [record] = directory.glob("*.resolved")
-        begun.write_text(name + "\n")
-        record.write_text("\n")
-        report = self.run_twice("github")
-        self.assertEqual((report["threads_resolved"], [w[0] for w in forge.writes][2:]), (1, ["resolve"]))
-        self.assertTrue(thread["resolved"])
-        self.assertEqual(begun.read_text().split(), [])
-        self.assertEqual([r.read_text().split() for r in directory.glob("*.resolved")], [[name]])
-        # The write returned and was recorded, and the run stopped before it cleared the begun record:
-        # the resolution stands, and a thread reopened since is left to whoever reopened it.
-        thread["resolved"] = False
-        begun.write_text(name + "\n")
-        report = self.run_twice("github")
-        self.assertEqual((report["threads_resolved"], len(forge.writes)), (0, 3))
-        self.assertFalse(thread["resolved"])
-        self.assertEqual(begun.read_text().split(), [])
+        # A run stopped around the write and the thread was reopened since. Whether the forge applied
+        # the resolution is not known, so it counts as the reviewer's, recorded or not: nothing is sent
+        # over the reopen, now or at a later run.
+        for recorded in ("\n", name + "\n"):
+            with self.subTest(recorded=bool(recorded.strip())):
+                thread["resolved"] = False
+                begun.write_text(name + "\n")
+                record.write_text(recorded)
+                writes = len(forge.writes)
+                for _ in range(2):
+                    self.assertEqual(self.run_twice("github")["threads_resolved"], 0)
+                self.assertEqual(len(forge.writes), writes)
+                self.assertFalse(thread["resolved"])
+                self.assertEqual(begun.read_text().split(), [])
+                self.assertEqual(record.read_text().split(), [name])
+
+    def test_a_line_of_the_quote_moved_to_another_shown_file_keeps_the_thread_open(self):
+        finding = {**FINDING, "line": 2, "end_line": 3}
+        # The call left the file it was quoted in, unchanged, for another file the patch shows; only
+        # the short line under it is gone everywhere, which does not make the call gone.
+        for expected, other in (("moved", {7: "    b = unsafe(x)\n", 8: "    return b\n"}),
+                                ("fixed", {7: "    a = 1\n", 8: "    c = 3\n"})):
+            with self.subTest(expected):
+                self.state = self.root / ("state-elsewhere-" + expected)
+                self.state.mkdir()
+                forge = self.setup_forge("github")
+                forge.thread()
+                self.record("github", OLD, [finding], OLD_PATCH, seen=1.0)
+                plan, evidence = self.record("github", NEW, [], NEW_PATCH, seen=2.0)
+                evidence[3]["other.py"] = other
+                with patch.dict(os.environ, {"REVIEW_STATE_DIR": str(self.state)}):
+                    report = self.reconcile("github", plan, evidence)
+                self.assertEqual(report["thread_states"], {expected: 1})
+                self.assertEqual([w[0] for w in forge.writes], [] if expected == "moved" else ["reply", "resolve"])
 
     def test_a_raised_again_finding_corrects_an_earlier_fixed_follow_up(self):
         forge = self.setup_forge("github")
