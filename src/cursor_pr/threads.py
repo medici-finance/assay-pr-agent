@@ -337,7 +337,8 @@ class Helper:
     comes back empty past 2^31: the library then refuses to write on the thread, and the refusal counts.
 
     Errors: ReviewError for an answer that cannot be used, or a reply the helper stopped on, which ends
-    the run; Refused for a write turned down; NotSent for a resolution stopped before it was sent.
+    the run; Refused for a write turned down; NotSent for a resolution stopped before it was sent;
+    Stale for a listing the library refused because the change has left the head, once the forge says so.
     File reads answer with httpx errors, as the forge's API does.
     """
 
@@ -349,7 +350,15 @@ class Helper:
         return run_forge(verb, self.project, numbers=[self.number], extra=dict(Head=self.head, **fields))
 
     def threads(self):
-        answer = self.call("review-threads")
+        try:
+            answer = self.call("review-threads")
+        except ReviewError:
+            # The library refuses to list a change that has left the head. That is the change moving on,
+            # which the review of the new head takes up, when the forge says so. Anything else, a listing
+            # refused at the same head or a forge that cannot say the head, stops the run as failed.
+            if self.moved():
+                raise Stale("the change moved on since the review") from None
+            raise
         rows = answer.get("threads") if isinstance(answer, dict) else None
         if (not isinstance(rows, list) or type(answer.get("complete")) is not bool
                 or not all(isinstance(row, dict) for row in rows)):
@@ -360,6 +369,15 @@ class Helper:
             # itself was cut, and a thread it left out cannot be told from absent: nothing is written.
             raise ReviewError("The review thread list is incomplete")
         return [found for row in rows if (found := shaped(row, self.me))]
+
+    def moved(self):
+        """True when the forge says the change is at another head. False at this head, and when the forge
+        cannot be read: without the head, a refusal cannot be told from a moved change."""
+        try:
+            current = run_forge("change", self.project, numbers=[self.number]).get("headSha")
+        except Exception:
+            return False
+        return valid_sha(current) and current != self.head
 
     def current(self, thread):
         """The thread as the forge has it now, or None when the listing no longer has it as ours.

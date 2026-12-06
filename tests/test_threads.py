@@ -46,6 +46,8 @@ class Forge:
         self.threads, self.files, self.requests, self.writes, self.calls = [], {"demo.py": NEW_FILE}, [], [], []
         self.head = NEW
         self.listed, self.fail_relist = False, False
+        # A listing the forge refuses, and one the library refuses because the change left the head.
+        self.list_refused, self.list_at_other_head = False, False
         # What the listing says: complete, unless a test cuts it, and `listing` may rewrite the answer.
         self.listing_complete, self.listing = True, None
         # What the library decides and the forge answers for a write.
@@ -118,7 +120,9 @@ class Forge:
     def review_threads(self, request):
         if request["Head"] != self.head:
             return {"message": "change is not at the reviewed head"}, 1
-        if self.listed and self.fail_relist:
+        if self.list_at_other_head:
+            return {"message": "change is not at the reviewed head"}, 1
+        if self.list_refused or (self.listed and self.fail_relist):
             return {"message": "forge could not list the review threads"}, 1
         # The library reads the thread again right before a resolution: everything that happened on
         # the forge since the list was read shows in this answer.
@@ -688,11 +692,11 @@ class RefusalTests(Harness):
     def test_a_forge_that_cannot_confirm_the_head_stops_the_run(self):
         forge = self.setup_forge("github")
         forge.thread(), forge.thread()
-        with patch.object(threads, "check_publication", side_effect=source.ReviewError("helper failed")), \
-             patch.object(threads, "run_forge", side_effect=source.ReviewError("helper failed")) as head, \
+        silent, asked = self.forge_head(None)
+        with patch.object(threads, "check_publication", side_effect=source.ReviewError("helper failed")), silent, \
              self.assertLogs("cursor_pr.threads", level="WARNING"):
             report = self.run_twice("github")
-        self.assertEqual((report["thread_reconciliation"], head.call_count, forge.writes), ("failed", 1, []))
+        self.assertEqual((report["thread_reconciliation"], asked, forge.writes), ("failed", ["change"], []))
 
     def test_a_follow_up_on_a_reopened_thread_says_it_is_left_open(self):
         forge = self.setup_forge("github")
@@ -797,6 +801,22 @@ class RefusalTests(Harness):
                         report = self.run_twice(provider)
                     self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
                     self.assertFalse(thread["resolved"])
+
+    def test_a_head_that_moved_before_the_listing_is_stale(self):
+        forge = self.setup_forge("github")
+        forge.thread()
+        forge.list_at_other_head = True
+        moved, asked = self.forge_head(NEWER)
+        with moved, self.assertLogs("cursor_pr.threads", level="WARNING"):
+            report = self.run_twice("github")
+        self.assertEqual((report["thread_reconciliation"], forge.writes, asked), ("stale", [], ["change"]))
+        # The listing refused at the same head: a failure, as is a forge that cannot say the head.
+        forge.list_at_other_head, forge.list_refused = False, True
+        for answer in (NEW, None):
+            confirmed, _ = self.forge_head(answer)
+            with confirmed, self.assertLogs("cursor_pr.threads", level="WARNING"):
+                report = self.run_twice("github")
+            self.assertEqual((report["thread_reconciliation"], forge.writes), ("failed", []))
 
     def test_a_forge_outage_on_the_re_read_stops_the_run(self):
         forge = self.setup_forge("github")
