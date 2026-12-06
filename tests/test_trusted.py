@@ -1,12 +1,14 @@
 import contextlib
 from dataclasses import replace
 from datetime import datetime, timezone
+from html import unescape
 import importlib.util
 import io
 import json
 import re
 import os
 from pathlib import Path
+import shlex
 import subprocess
 import tempfile
 from types import SimpleNamespace
@@ -36,14 +38,27 @@ CHECKED_PUSH_RECIPE = ("git merge-base --is-ancestor <checked head> HEAD && git 
 PUSH_MARKDOWN = MarkdownIt("commonmark").disable("inline")
 INLINE_CODE = re.compile(r"(?<![\\`])(?:\\\\)*(`+)(?!`)(.*?)(?<!`)\1(?!`)", re.DOTALL)
 HTML_CODE = re.compile(r"<code(?:\s[^>]*)?>(.*?)</code\s*>", re.IGNORECASE | re.DOTALL)
-# Recognize literal subcommands. With options before the subcommand, flag ambiguous examples conservatively.
-PUSH_EXAMPLE = re.compile(r"""\bgit(?:-push\b|[ \t]+(?:['"]?-[^\n]*?[ \t]+)?['"]?push\b)""")
+SHELL_QUOTED = r"""'[^'\r\n]*'|"(?:\\[^\r\n]|[^"\\\r\n])*"|\\[^\r\n]"""
+GIT_OPTION_VALUE = rf"""(?>(?:{SHELL_QUOTED}|[^\s'"`;&|\\])+)"""
+GIT_VALUE_OPTIONS = ("-C", "-c", "--git-dir", "--work-tree", "--namespace", "--config-env")
+GIT_VALUE_OPTION = "(?:" + "|".join(re.escape(option) for option in GIT_VALUE_OPTIONS) + ")"
+# Except for options with a separate value, consume only the option word itself.
+GIT_GLOBAL = (
+    rf"""(?>(?:{GIT_VALUE_OPTION}|'{GIT_VALUE_OPTION}'|"{GIT_VALUE_OPTION}")[ \t]+{GIT_OPTION_VALUE}"""
+    rf"""|(?=['"]?-){GIT_OPTION_VALUE})"""
+)
+LITERAL_GIT = re.compile(r"\bgit(?:-push\b|(?=[ \t<>&]))")
+DOC_PLACEHOLDER = re.compile(r"[ \t]+<[\w-]+(?:[ \t]+[\w-]+)*>(?=[ \t]|$)")
+SHELL_WORD = rf"""(?>(?:{SHELL_QUOTED}|[^ \t\r\n'"`;&|\\<>()])+)"""
+LITERAL_WORD = re.compile(rf"[ \t]+({SHELL_WORD})")
+REDIRECT_DESCRIPTOR = r"(?:[0-9]+|\{[A-Za-z_]\w*\})?"
+LITERAL_REDIRECT = re.compile(
+    rf"[ \t]*{REDIRECT_DESCRIPTOR}(?:&>>?|<<<|<<-?|>>|<>|[<>]&|>\||[<>])[ \t]*{SHELL_WORD}"
+)
 
 # Outside code, require a literal history-changing option, config, or refspec on the same line.
 # A URL or conventional remote may stand alone. A custom name requires a separate ref
 # so a phrase such as "git push with --force" is not classified as a recipe.
-PROSE_GIT_VALUE = r"""(?:'[^'\r\n]*'|"[^"\r\n]*"|[^\s'"`;&|]+)"""
-PROSE_GIT_GLOBAL = rf"(?:-[Cc][ \t]*|--(?:git-dir|work-tree)(?:=|[ \t]+)){PROSE_GIT_VALUE}"
 PROSE_REMOTE = r"""(?:origin|upstream|<remote>|(?:https?://|ssh://|[\w.-]+@[\w.-]+:)[^\s<>'"]+)"""
 PROSE_REMOTE_NAME = r"[\w][\w.-]*"
 PROSE_REF = r"(?:[\w./@][\w./@:-]*|<(?:branch|ref)>)"
@@ -56,18 +71,62 @@ PROSE_PUSH_FLAGS = ("force", "force-with-lease", "force-if-includes", "delete", 
 PROSE_PUSH_FLAG_PREFIXES = "|".join(sorted({
     flag[:length] for flag in PROSE_PUSH_FLAGS for length in range(2, len(flag) + 1)
 }))
+PROSE_PUSH_COMMAND = rf"git(?:-push|(?:[ \t]+{GIT_GLOBAL})*[ \t]+push){PROSE_LEADING_PUSH_OPTIONS}"
+PROSE_UNSAFE_ARG = (
+    rf"""['"]?(?:--(?:{PROSE_PUSH_FLAG_PREFIXES})(?![\w-])"""
+    r"|-[A-Za-z]*[fd][A-Za-z]*(?![\w-])|[+:][\w./<])"
+)
 PROSE_PUSH = re.compile(
-    r"(?<![\w.-])git(?:"
+    # Recognize two unmarked refs in standalone instructions. Longer examples belong in code
+    # spans, where the surrounding prose cannot be mistaken for refs.
+    rf"^[ \t]*(?:Run[ \t]+)?{PROSE_PUSH_COMMAND}[ \t]+(?:{PROSE_REMOTE}|{PROSE_REMOTE_NAME})"
+    rf"(?:[ \t]+(?!(?:after|before|with|without)\b){PROSE_REF}){{2}}[ \t]+{PROSE_UNSAFE_ARG}"
     # One literal mirror setting for the same named remote that the push selects.
-    rf"""[ \t]+-c[ \t]*(?P<quote>['"]?)(?i:remote)\.(?P<remote>{PROSE_REMOTE_NAME})"""
+    r"|(?<![\w.-])git"
+    rf"""(?:[ \t]+{GIT_GLOBAL})*[ \t]+-c[ \t]*(?P<quote>['"]?)(?i:remote)\.(?P<remote>{PROSE_REMOTE_NAME})"""
     r"\.(?i:mirror=(?:true|yes|on|1))(?P=quote)[ \t]+push"
     rf"{PROSE_LEADING_PUSH_OPTIONS}[ \t]+(?P=remote)(?=$|\s|[.,:;!?)](?:\s|$))"
-    rf"|(?:-push|(?:[ \t]+{PROSE_GIT_GLOBAL})*[ \t]+push){PROSE_LEADING_PUSH_OPTIONS}"
+    rf"|(?<![\w.-]){PROSE_PUSH_COMMAND}"
     rf"(?:[ \t]+{PROSE_REMOTE}(?:[ \t]+{PROSE_REF})?|[ \t]+{PROSE_REMOTE_NAME}[ \t]+{PROSE_REF})?"
-    rf"""[ \t]+['"]?(?:--(?:{PROSE_PUSH_FLAG_PREFIXES})(?![\w-])"""
-    r"|-[A-Za-z]*[fd][A-Za-z]*(?![\w-])|[+:][\w./<])"
-    r")"
+    rf"[ \t]+{PROSE_UNSAFE_ARG}",
+    re.MULTILINE,
 )
+
+
+def literal_push_examples(source):
+    """Read literal Git subcommands in code examples without evaluating the shell."""
+    for command in LITERAL_GIT.finditer(source):
+        if command.group() == "git-push":
+            yield command.group()
+            continue
+        end = command.end()
+        takes_value = False
+        while True:
+            if takes_value and (placeholder := DOC_PLACEHOLDER.match(source, end)):
+                end = placeholder.end()
+                takes_value = False
+                continue
+            if redirect := LITERAL_REDIRECT.match(source, end):
+                end = redirect.end()
+                continue
+            token = LITERAL_WORD.match(source, end)
+            if token is None:
+                break
+            end = token.end()
+            if takes_value:
+                takes_value = False
+                continue
+            words = shlex.split(token.group(1))
+            if len(words) != 1:
+                break
+            word = words[0]
+            if word == "push":
+                yield source[command.start():end]
+                break
+            elif word in GIT_VALUE_OPTIONS:
+                takes_value = True
+            elif not word.startswith("-"):
+                break
 
 
 def documented_push_recipes(section):
@@ -76,16 +135,18 @@ def documented_push_recipes(section):
     unexpected = []
 
     for token in PUSH_MARKDOWN.parse(section):
-        if token.type in ("fence", "code_block", "html_block"):
-            unexpected.extend(PUSH_EXAMPLE.findall(token.content.replace("\\\n", "")))
+        if token.type in ("fence", "code_block"):
+            unexpected.extend(literal_push_examples(token.content.replace("\\\n", "")))
+        elif token.type == "html_block":
+            unexpected.extend(literal_push_examples(unescape(token.content).replace("\\\n", "")))
         elif token.type == "inline":
             for span in HTML_CODE.findall(token.content):
-                unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
+                unexpected.extend(literal_push_examples(unescape(span).replace("\\\n", "").replace("\n", " ")))
             for ticks, span in INLINE_CODE.findall(token.content):
                 if ticks == "`" and span == CHECKED_PUSH_RECIPE:
                     count += 1
                 else:
-                    unexpected.extend(PUSH_EXAMPLE.findall(span.replace("\\\n", "").replace("\n", " ")))
+                    unexpected.extend(literal_push_examples(span.replace("\\\n", "").replace("\n", " ")))
             prose = INLINE_CODE.sub(" ", HTML_CODE.sub(" ", token.content))
             unexpected.extend(match.group() for match in PROSE_PUSH.finditer(prose))
     return count, unexpected
@@ -635,6 +696,26 @@ class RecipeTests(unittest.TestCase):
     def test_any_other_literal_push_example_needs_review(self):
         allowed = f"then run `{CHECKED_PUSH_RECIPE}`."
         for example in ("git push <remote> HEAD:<branch>",
+                        'git --literal-pathspecs "--no-pager" push origin main',
+                        'git -c user.name="Release Bot" push origin main',
+                        "git '-C' '/release workspace' push origin main",
+                        'git "--git-dir=/tmp/repo" push origin main',
+                        r"git -C release\ workspace push origin main",
+                        r'''git -c core.sshCommand="ssh -i \"/release workspace/key\"" push origin main''',
+                        'git "--git-dir"="/tmp/release workspace" push origin main',
+                        'git --no-"pager" push origin main',
+                        'git -"C" repo push origin main',
+                        'git --no-pager >push.log push origin main',
+                        'git --no-pager>push.log push origin main',
+                        'git>push.log push origin main',
+                        'git --no-pager &>>push.log push origin main',
+                        'git --no-pager <input>output push origin main',
+                        'git --no-pager <input> output push origin main',
+                        'git push<input>output origin main',
+                        '(cd release && git push)',
+                        'git -C <working directory> push origin main',
+                        "git -C /tmp/Release\u00a0Bot push origin main",
+                        'git --no-pager {trace_fd}>trace.log push origin main',
                         "git -C <repo> push <remote> HEAD:<branch>",
                         "git -c 'core.pager=cat;cat' push <remote> HEAD:<branch>",
                         "git-push <remote> HEAD:<branch>"):
@@ -697,7 +778,8 @@ class RecipeTests(unittest.TestCase):
 
     def test_push_in_an_argument_to_a_literal_non_push_subcommand_is_ignored(self):
         allowed = f"`{CHECKED_PUSH_RECIPE}`"
-        for example in ('git commit -m "prepare the next push"', 'git log --grep="push"'):
+        for example in ('git commit -m "prepare the next push"', 'git log --grep="push"',
+                        'git --no-pager log --grep push', 'git --no-pager >push.log log --grep push'):
             with self.subTest(example=example):
                 self.assertEqual(documented_push_recipes(f"{allowed}. See `{example}`."), (1, []))
 
@@ -706,6 +788,8 @@ class RecipeTests(unittest.TestCase):
         quoted = "git -C 'work`tree' push"
         for block, expected in (("<pre><code>git push origin topic</code></pre>", "git push"),
                                 ("Run <code>git push origin topic</code> once.", "git push"),
+                                ("Run <code>git --no-pager &gt;push.log push origin topic</code> once.",
+                                 "git --no-pager >push.log push"),
                                 (f"~~~sh\n{quoted} origin topic\n~~~", quoted)):
             with self.subTest(block=block):
                 self.assertEqual(documented_push_recipes(f"{allowed}\n\n{block}"), (1, [expected]))
@@ -713,6 +797,7 @@ class RecipeTests(unittest.TestCase):
     def test_literal_history_changing_push_in_prose_needs_review(self):
         allowed = f"`{CHECKED_PUSH_RECIPE}`"
         for text in ("Run git push --force upstream topic.",
+                     "Run git push origin main release --force.",
                      "Run git-push upstream topic --delete.",
                      "Run git push upstream +HEAD:topic.",
                      "Run git push https://example.com/team/project.git --force topic.",
@@ -725,6 +810,7 @@ class RecipeTests(unittest.TestCase):
                      "Run git push --mirr origin.",
                      "Run git push --all --force origin.",
                      "Run git -c remote.origin.mirror=true push origin.",
+                     "Run git -C repo -c remote.origin.mirror=true push origin.",
                      "Run git -c 'remote.staging.mirror=ON' push --verbose staging."):
             with self.subTest(text=text):
                 count, unexpected = documented_push_recipes(f"{allowed}\n\n{text}")
@@ -735,6 +821,11 @@ class RecipeTests(unittest.TestCase):
                      "Never use git push with --force.",
                      "Never use git -C repo push with --dele.",
                      "Run git -C repo log --grep push --mirr.",
+                     "The audit compares git push origin main with rm --force.",
+                     "Run git push origin main before running rm --force.",
+                     "Run git push origin main without --force.",
+                     "Run git push origin main after --force has been removed from the script.",
+                     "Run git push origin main with --force disabled.",
                      "Run git push --forceful logging checks.",
                      "Run git push --all origin.",
                      "Run git -c remote.origin.mirror=true push upstream.",
