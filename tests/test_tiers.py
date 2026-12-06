@@ -1,3 +1,4 @@
+import sys
 import contextlib
 from contextlib import nullcontext
 from dataclasses import replace
@@ -13,7 +14,9 @@ from unittest.mock import Mock, patch
 
 import yaml
 
-from cursor_pr import cli, context, discovery, engine, forge_status, guidance_target, sarif, source
+from cursor_pr import attempt, cli, context, discovery, engine, forge_status, guidance_target, sarif, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 from cursor_pr.config import project_from
 from cursor_pr.poll import Jobs, cycle, run_review
 
@@ -546,7 +549,7 @@ class TierTests(unittest.TestCase):
         args.forge_project = project
         args.expected_change_url = project.change_url(3)
         with patch.object(cli, "forge_change", return_value=local), \
-             patch.object(cli, "open_change", return_value=([3], {"headSha": "a" * 40})) as recheck,              patch.object(engine.subprocess, "run", side_effect=provider):
+             seams.seam("open_change", attempt, return_value=([3], {"headSha": "a" * 40})) as recheck,              patch.object(engine.subprocess, "run", side_effect=provider):
             report, code = cli.execute(args)
         self.assertEqual((code, report["state"], len(calls)), (2, "model-unavailable", 1))
         self.assertEqual(report["passes"][0]["retry"]["state"], "head-moved")
@@ -567,7 +570,7 @@ class TierTests(unittest.TestCase):
                     raise second
                 return second
 
-            with self.subTest(want=want), patch.object(cli, "review", side_effect=fake):
+            with self.subTest(want=want), patch.object(attempt, "review", side_effect=fake):
                 _, report = self.check("--retry-interrupted", "--max-input-tokens", "6000")
                 row = report["passes"][0]
                 self.assertEqual(len(attempts), 2)
@@ -609,7 +612,7 @@ class TierTests(unittest.TestCase):
             with self.subTest(allowance=allowance), \
                  patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": str(allowance)}), \
                  patch.object(cli, "forge_change", return_value=local), \
-                 patch.object(cli, "open_change", return_value=([3], {"headSha": local.head})), \
+                 seams.seam("open_change", attempt, return_value=([3], {"headSha": local.head})), \
                  patch.object(engine.subprocess, "run", side_effect=provider):
                 report, code = cli.execute(args)
                 self.assertEqual(report["passes"][0]["retry"]["state"], want)

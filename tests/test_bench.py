@@ -12,7 +12,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import bench, cli, engine, monthly_budget, scanners
+from cursor_pr import attempt, bench, cli, engine, monthly_budget, scanners
 from cursor_pr.source import File
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -415,7 +415,7 @@ class IsolationTests(unittest.TestCase):
                 prompts.append(prompt)
                 return review(prompt, *args, **kwargs)
 
-            with patch.object(cli, "review", side_effect=spy):
+            with patch.object(attempt, "review", side_effect=spy):
                 code, _, _ = run("run", "--suite", str(suite), "--repository", f"origin={source}",
                                  "--command", "regular", "--command", "max", "--command", "security",
                                  "--command", "visual")

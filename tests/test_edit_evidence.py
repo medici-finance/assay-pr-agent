@@ -7,7 +7,7 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-from cursor_pr import cli, edit_evidence, engine, source
+from cursor_pr import attempt, cli, edit_evidence, engine, source
 from cursor_pr.source import local_change
 
 
@@ -134,7 +134,7 @@ class EditEvidenceTest(unittest.TestCase):
         head = self.commit({"app.py": "from lib import calculate\n"})
         args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head,
                                         "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
-        with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model:
+        with patch.object(attempt, "review", return_value=({"findings": [], "dropped": []}, False)) as model:
             report, code = cli.execute(args)
         self.assertEqual(code, 0)
         self.assertEqual(report["regular_evidence_excerpts"], 1)
@@ -407,7 +407,7 @@ class EditEvidenceTest(unittest.TestCase):
         def run():
             args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head,
                                             "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
-            with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model, \
+            with patch.object(attempt, "review", return_value=({"findings": [], "dropped": []}, False)) as model, \
                     patch("sys.stderr", new_callable=io.StringIO) as stderr:
                 report, code = cli.execute(args)
             return report, code, model, stderr.getvalue()
@@ -426,7 +426,7 @@ class EditEvidenceTest(unittest.TestCase):
                 self.assertIn("cursor-review: code evidence skipped: ValueError", stderr)
                 self.assertNotIn("secret", stderr)
             with self.subTest(name, interrupt=True), patch.object(edit_evidence, name, side_effect=KeyboardInterrupt), \
-                    patch.object(cli, "review") as model, self.assertRaises(KeyboardInterrupt):
+                    patch.object(attempt, "review") as model, self.assertRaises(KeyboardInterrupt):
                 cli.execute(cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head,
                                                      "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"]))
             model.assert_not_called()
@@ -438,7 +438,7 @@ class EditEvidenceTest(unittest.TestCase):
                             "internal.py": "def secret(): return 2\n"})
         args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head, "--path", "app.py",
                                         "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
-        with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model:
+        with patch.object(attempt, "review", return_value=({"findings": [], "dropped": []}, False)) as model:
             report, code = cli.execute(args)
         self.assertEqual((code, report["state"], report["omitted"]), (2, "partial", ["internal.py"]))
         self.assertNotIn("regular_evidence_excerpts", report)
@@ -2199,7 +2199,7 @@ class EditEvidenceTest(unittest.TestCase):
         # excerpt of util.js; select() is handed the whole change to read the removed lines from.
         args = cli.parser().parse_args(["--repo", str(self.repo), "--base", base, "--head", head, "--path", "app.js",
                                         "--path", "util.js", "--cache-dir", str(self.repo/"cache"), "--max-input-tokens", "6000"])
-        with patch.object(cli, "review", return_value=({"findings": [], "dropped": []}, False)) as model, \
+        with patch.object(attempt, "review", return_value=({"findings": [], "dropped": []}, False)) as model, \
                 patch.object(edit_evidence, "select", wraps=edit_evidence.select) as chosen:
             report, code = cli.execute(args)
         self.assertEqual({f.path for f in chosen.call_args.kwargs["removed_from"]}, {"app.js", "util.js", "NOTES.md"})

@@ -1,3 +1,4 @@
+import sys
 import contextlib
 import io
 import json
@@ -10,7 +11,9 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, outcomes, source
+from cursor_pr import attempt, cli, engine, outcomes, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 CHANGE_URL = "https://github.com/org/repo/pull/7"
@@ -722,7 +725,7 @@ class OutcomeTests(unittest.TestCase):
         report = {"provider": "cursor", "source": CHANGE_URL, "state": "reviewed", "head": head,
                   "cursor_invocations": 1, "cursor_usage": None, "_outcome_plan": plan}
         args = cli.parser().parse_args(["--change", "org/repo#7", "--post"])
-        with patch.dict(os.environ, {"REVIEW_STATE_DIR": ""}), patch.object(cli, "state_dir", return_value=self.tmp), \
+        with patch.dict(os.environ, {"REVIEW_STATE_DIR": ""}), seams.seam("state_dir", attempt, return_value=self.tmp), \
              patch.object(cli, "execute", return_value=(report, 0)), patch.object(cli.receipt, "build", return_value={}), \
              patch.object(cli, "publish") as publish:
             posted, code = cli.run_request(args)

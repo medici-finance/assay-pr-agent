@@ -11,7 +11,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from cursor_pr import cli
+from cursor_pr import attempt, cli
 
 # CI streams this script next to the tests, as it does k8s/.
 SCRIPT = Path(__file__).resolve().parent.parent / "ci" / "capture-prompt.py"
@@ -176,7 +176,7 @@ class CapturePromptTest(unittest.TestCase):
 
         def changed(*args, **kwargs):
             stand_in = cli.review
-            with patch.object(cli, "review", lambda *a, **k: stand_in(*a[:3], **k)):  # Two arguments fewer.
+            with patch.object(attempt, "review", lambda *a, **k: stand_in(*a[:3], **k)):  # Two arguments fewer.
                 return run_pass(*args, **kwargs)
         with patch.dict(os.environ, self.env, clear=True), patch.object(cli, "run_pass", changed), \
                 contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
@@ -365,11 +365,11 @@ class CapturePromptTest(unittest.TestCase):
     def test_fails_when_the_patched_name_is_gone(self):
         module = self.script("capture_prompt")
         err = io.StringIO()
-        with patch.dict(os.environ, self.env, clear=True), patch.object(cli, "review", None), contextlib.redirect_stderr(err):
+        with patch.dict(os.environ, self.env, clear=True), patch.object(attempt, "review", None), contextlib.redirect_stderr(err):
             code = module.main(["capture-prompt.py", "--repo", str(self.repo),
                                 "--base", self.base])
         self.assertEqual(code, 1)
-        self.assertIn("cursor_pr.cli.review no longer exists", err.getvalue())
+        self.assertIn("cursor_pr.attempt.review no longer exists", err.getvalue())
         self.assertEqual(self.left(), [])
 
 
