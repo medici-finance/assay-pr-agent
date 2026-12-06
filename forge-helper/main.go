@@ -28,6 +28,11 @@ type request struct {
 	// AuditFile receives each review-comments audit record as a JSON line when the library
 	// makes it, so a helper killed partway still leaves the records of what it wrote.
 	AuditFile string
+	// Head is the reviewed head the review threads are listed at.
+	Head string
+	// ThreadReply and ThreadResolve are the inputs to thread-reply and thread-resolve.
+	ThreadReply   forgechange.ThreadReply
+	ThreadResolve forgechange.ThreadResolve
 }
 
 type thread struct {
@@ -157,6 +162,12 @@ func execute(verb string, in request) (any, error) {
 		return nil, err
 	case "review-comments":
 		return publishReviewComments(client, in.Repository, in.Review, in.Receipts, file, &audit, stop), nil
+	case "review-threads":
+		return reviewThreads(client, in)
+	case "thread-reply":
+		return replyToThread(client, in)
+	case "thread-resolve":
+		return resolveThread(client, in)
 	case "issues", "issues-updated", "changes-updated":
 		return triage(verb, client, in.Numbers)
 	default:
