@@ -5,10 +5,13 @@ import io
 import os
 import re
 import shlex
+import signal
 import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 import unittest
 import unittest.mock as mock
@@ -165,7 +168,9 @@ class ReportTests(unittest.TestCase):
         run, written = check(lines([TWO, ONE, ONE]), 1, arguments=["--update-baseline"])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertEqual(written.splitlines()[0][:1], "#")
-        self.assertEqual(written.splitlines()[1:], sorted([KNOWN_ONE, KNOWN_ONE, KNOWN_TWO]))
+        # The header and the count are comments; what follows is the report, sorted.
+        self.assertEqual([entry for entry in written.splitlines() if not entry.startswith("#")],
+                         sorted([KNOWN_ONE, KNOWN_ONE, KNOWN_TWO]))
         self.assertIn("Baseline written: 3 entries.", run.stdout)
         # One line ending, on every system the baseline is written from.
         self.assertNotIn("\r", written)
@@ -429,15 +434,182 @@ class FailedRunTests(unittest.TestCase):
 
     def test_a_hung_ty_reports_what_it_wrote_before_it_stalled(self):
         module = load()
-        module.TIMEOUT = 0.3
+        # A second, not a third of one: the stub must have printed its line before the limit.
+        module.TIMEOUT = 1
         with tempfile.TemporaryDirectory() as tmp:
             ty = Path(tmp, "ty")
             ty.write_text("#!/bin/sh\necho 'ty 9.9.9 (x)'\nsleep 3\n")
             ty.chmod(0o755)
             with contextlib.redirect_stderr(io.StringIO()) as err:
                 self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
-        self.assertIn("did not finish within 0.3 seconds", err.getvalue())
+        self.assertIn("did not finish within 1 seconds", err.getvalue())
         self.assertIn("\n  ty 9.9.9 (x)\n", err.getvalue())
+
+    @staticmethod
+    def module_signals():
+        """The numbers of the signals ci/ty_check.py holds while ty starts."""
+        return {getattr(signal, name, None) for name in ("SIGINT", "SIGTERM", "SIGHUP")} - {None}
+
+    @staticmethod
+    def left_behind(pid):
+        """Whether the process a stub started in its background still runs. A zombie has ended and
+        only waits to be reaped, which the first process of a container does not always do. A process
+        that cannot be signalled or asked about is not ours any more, and so is not running."""
+        try:
+            os.kill(pid, 0)
+            state = Path("/proc", str(pid), "stat")  # Linux
+            if state.exists():
+                return state.read_text().rsplit(")", 1)[1].split()[0] != "Z"
+            listed = subprocess.run(["ps", "-o", "stat=", "-p", str(pid)], capture_output=True, text=True)  # macOS
+        except OSError:
+            return False
+        if listed.returncode == 0:  # any other answer is no answer
+            return bool(listed.stdout.strip()) and not listed.stdout.strip().startswith("Z")
+        return True
+
+    @unittest.skipIf(os.name == "nt", "POSIX process states")
+    def test_a_process_that_ended_and_waits_to_be_reaped_is_not_running(self):
+        ended = subprocess.Popen(["sh", "-c", "exit 0"])
+        for _ in range(50):
+            if not self.left_behind(ended.pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(self.left_behind(ended.pid))
+        self.addCleanup(ended.wait)
+        running = subprocess.Popen(["sh", "-c", "sleep 5"])
+        self.addCleanup(running.wait)  # cleanups run last first: the kill, then the wait
+        self.addCleanup(running.kill)
+        self.assertTrue(self.left_behind(running.pid))
+
+    def ended(self, tmp, name="left-behind"):
+        """The pid a stub wrote for a process it left in its background, and a cleanup that ends it
+        should the test fail before it checks that the check did."""
+        path = Path(tmp, name)
+        for _ in range(50):
+            try:
+                [pid] = map(int, path.read_text().split())
+            except (OSError, ValueError):
+                time.sleep(0.1)
+            else:
+                self.addCleanup(lambda: os.kill(pid, signal.SIGKILL) if self.left_behind(pid) else None)
+                return pid
+        self.fail("%s wrote no pid" % path)
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX")
+    def test_a_timed_out_ty_takes_the_processes_it_started_with_it(self):
+        # ty runs in a session of its own, so the whole group is signalled: a process it started in
+        # the background does not outlive the check, nor hold its pipes open and the check with them.
+        module = load()
+        module.TIMEOUT = 1
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            ty.write_text(f"#!/bin/sh\nsleep 61 &\necho $! > '{tmp}/left-behind'\necho started\nsleep 61\n")
+            ty.chmod(0o755)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
+            pid = self.ended(tmp)
+        self.assertIn("did not finish within 1 seconds", err.getvalue())
+        self.assertIn("\n  started\n", err.getvalue())
+        self.assertLess(time.monotonic() - started, 30)  # not the lifetime of the background process
+        for _ in range(50):  # signalled, and gone a moment later
+            if not self.left_behind(pid):
+                break
+            time.sleep(0.1)
+        self.assertFalse(self.left_behind(pid), f"process {pid} outlived the check")
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX")
+    def test_a_stopped_ty_is_not_waited_for_behind_a_process_that_left_its_session(self):
+        # A process that left ty's session is not signalled with ty, and keeps the pipes: what ty
+        # wrote is still reported, after the drain's limit and not after that process's lifetime.
+        module = load()
+        module.TIMEOUT = 1
+        module.DRAIN = 0.5
+        started = time.monotonic()
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = Path(tmp, "ty")
+            # Through a shell: a shebang with an interpreter path that holds a space does not run.
+            ty.write_text(f"""#!/bin/sh
+exec "{sys.executable}" - <<'PY'
+import os, subprocess, sys, time
+print("ty 9.9.9 (x)")
+subprocess.Popen([sys.executable, "-c", "import os, time; open({str(Path(tmp, 'escaped'))!r}, 'w').write(str(os.getpid())); time.sleep(30)"],
+                 preexec_fn=os.setsid)
+sys.stdout.flush()
+time.sleep(30)
+PY
+""")
+            ty.chmod(0o755)
+            with contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", str(ty), "--baseline", tmp + "/b"]), 2)
+            pid = self.ended(tmp, "escaped")
+        self.assertLess(time.monotonic() - started, module.TIMEOUT + module.DRAIN + 5)
+        self.assertIn("did not finish within 1 seconds", err.getvalue())
+        self.assertIn("\n  ty 9.9.9 (x)\n", err.getvalue())
+        # It was not reached, so the run above says the check did not wait for it.
+        self.assertTrue(self.left_behind(pid), "the process did not leave ty's session")
+
+    @unittest.skipIf(os.name == "nt", "process groups are POSIX")
+    def test_a_run_ended_by_a_signal_stops_ty_too(self):
+        # An interrupt or a termination signal reaches this script alone: the run it started is
+        # stopped before the script leaves. Once the run exists, its background process is gone
+        # afterwards. While ty starts, when the start has returned but nothing holds the run yet,
+        # the signal is held until it can be acted on, and ty is found dead by the script itself.
+        for name, code, moment in (("SIGINT", 3, "running"), ("SIGTERM", 143, "running"),
+                                   ("SIGINT", 3, "starting"), ("SIGTERM", 143, "starting")):
+            with self.subTest(signal=name, moment=moment), tempfile.TemporaryDirectory() as tmp:
+                ty = Path(tmp, "ty")
+                ty.write_text(f"#!/bin/sh\nsleep 61 &\necho $! > '{tmp}/left-behind'\nsleep 61\n")
+                ty.chmod(0o755)
+                script = Path(tmp, "ended.py")
+                script.write_text(f"""
+import os, signal, subprocess, sys, threading, time
+sys.path.insert(0, {str(SCRIPT.parent)!r})
+import ty_check
+ty_check.TIMEOUT = 60
+ty_check.stop_on_termination()
+number = getattr(signal, {name!r})
+started, runs, held = subprocess.Popen, [], []
+def fire():
+    os.kill(os.getpid(), number)
+def armed(*arguments, **options):
+    held.append(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+    if {moment!r} == "starting":
+        fire()
+    process = started(*arguments, **options)
+    runs.append(process)
+    if {moment!r} == "running":
+        threading.Timer(0.5, fire).start()
+    return process
+subprocess.Popen = armed
+ended = 3
+try:
+    ty_check.run({str(ty)!r})
+except KeyboardInterrupt:
+    pass
+except SystemExit as leaving:
+    ended = leaving.code
+for _ in range(50):
+    if all(run.poll() is not None for run in runs):
+        break
+    time.sleep(0.1)
+print("held", sorted(int(one) for one in held[0]), "dead", all(run.poll() is not None for run in runs))
+sys.exit(ended)
+""")
+                run = subprocess.run([sys.executable, str(script)], capture_output=True, text=True, timeout=60)
+                self.assertEqual(run.returncode, code, run.stderr)
+                self.assertIn("dead True", run.stdout)
+                if moment == "running":
+                    pid = self.ended(tmp)
+                    for _ in range(50):
+                        if not self.left_behind(pid):
+                            break
+                        time.sleep(0.1)
+                    self.assertFalse(self.left_behind(pid), f"process {pid} outlived the run ended by {name}")
+                else:
+                    listed = run.stdout.split("held", 1)[1].split("]", 1)[0]
+                    self.assertGreaterEqual({int(one) for one in listed.strip(" []").split(",") if one.strip()},
+                                            self.module_signals())
 
     def test_a_ty_that_cannot_be_run_fails_instead_of_raising(self):
         run, _ = check([], 0, missing=True)
@@ -446,6 +618,82 @@ class FailedRunTests(unittest.TestCase):
         self.assertIn("ty could not be run:", run.stderr)
         self.assertIn("This is not a type diagnostic.", run.stderr)
         self.assertNotIn("Traceback", run.stderr)
+
+    MAIN_THREAD_MASK = (not hasattr(signal, "pthread_sigmask") or threading.current_thread() is not threading.main_thread())
+
+    @staticmethod
+    def blocked():
+        return set(signal.pthread_sigmask(signal.SIG_BLOCK, []))
+
+    @unittest.skipIf(MAIN_THREAD_MASK, "the signal mask is the main thread's")
+    def test_ty_starts_with_the_mask_of_the_caller_and_the_caller_keeps_it(self):
+        # The signals held while ty starts are not ty's to keep: one sent to ty alone ends it. And
+        # a caller that holds a signal itself gets its mask back, after a run and after a failed start.
+        module = load()
+        show = [sys.executable, "-c", "import signal; print(*sorted(int(one) for one in "
+                                               "signal.pthread_sigmask(signal.SIG_BLOCK, [])))"]
+
+        def started_with():
+            return {int(one) for one in module.run(*show).stdout.split()}
+
+        before = self.blocked()
+        try:
+            self.assertEqual(started_with(), before)
+            signal.pthread_sigmask(signal.SIG_BLOCK, {signal.SIGTERM})
+            try:
+                self.assertEqual(started_with(), before | {signal.SIGTERM})
+                self.assertIn(signal.SIGTERM, self.blocked())
+                with tempfile.TemporaryDirectory() as tmp:
+                    with self.assertRaises(FileNotFoundError):
+                        module.run(tmp + "/not-there")
+                self.assertIn(signal.SIGTERM, self.blocked())
+            finally:
+                signal.pthread_sigmask(signal.SIG_SETMASK, before)
+        finally:
+            signal.pthread_sigmask(signal.SIG_SETMASK, before)
+
+    @unittest.skipIf(threading.current_thread() is not threading.main_thread(), "handlers are the main thread's")
+    def test_the_handlers_the_check_puts_are_taken_back_when_it_returns(self):
+        # The runner's own handlers are what the test leaves behind, whatever they were.
+        module = load()
+        names = [name for name in ("SIGTERM", "SIGHUP") if hasattr(signal, name)]
+        saved = {name: signal.getsignal(getattr(signal, name)) for name in names}
+        ours = lambda number, frame: None
+        try:
+            for name in names:
+                signal.signal(getattr(signal, name), ours)
+            with tempfile.TemporaryDirectory() as tmp:
+                ty = Path(tmp, "ty")
+                ty.write_text("#!/bin/sh\ncase \"$1\" in --version) echo %s;; *) exit 0;; esac\n" % shlex.quote(VERSION))
+                ty.chmod(0o755)
+                for arguments in (["--ty", str(ty), "--baseline", tmp + "/none"], ["--ty", tmp + "/not-there"]):
+                    with self.subTest(arguments=arguments):
+                        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                            module.main(arguments)
+                        for name in names:
+                            self.assertIs(signal.getsignal(getattr(signal, name)), ours)
+        finally:
+            for name, handler in saved.items():
+                signal.signal(getattr(signal, name), handler)
+
+    def test_where_there_is_no_signal_mask_nothing_is_held_and_ty_still_runs(self):
+        # Windows has neither SIG_BLOCK nor pthread_sigmask: nothing is looked for there.
+        module = load()
+        with mock.patch.object(module, "signal", mock.Mock(spec=["SIGTERM", "SIGHUP"])):
+            self.assertEqual(module.run(sys.executable, "-c", "print('ran')").stdout, "ran\n")
+
+    @unittest.skipIf(not hasattr(signal, "SIGHUP") or threading.current_thread() is not threading.main_thread(),
+                     "SIGHUP and handlers are POSIX's and the main thread's")
+    def test_a_hangup_left_ignored_stays_ignored(self):
+        # As nohup leaves it: the check does not take a signal the caller chose not to hear.
+        module = load()
+        saved = signal.getsignal(signal.SIGHUP)
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+            module.stop_on_termination()
+            self.assertIs(signal.getsignal(signal.SIGHUP), signal.SIG_IGN)
+        finally:
+            signal.signal(signal.SIGHUP, saved)
 
 
 class ConfigurationTests(unittest.TestCase):
@@ -565,6 +813,107 @@ class ConfigurationTests(unittest.TestCase):
             os.umask(mask)
             self.assertEqual(stat.S_IMODE(baseline.stat().st_mode) & 0o777, 0o666 & ~mask)
 
+    @staticmethod
+    def counted_root(tmp):
+        """A root with the repository's ty configuration and two Python files under `src/`: the
+        image the tests run in holds no `src/` of its own."""
+        root = Path(tmp, "root")
+        root.mkdir()
+        (root / "pyproject.toml").write_bytes((ROOT / "pyproject.toml").read_bytes())
+        for name in ("src/a.py", "src/pkg/b.pyi", "src/c.txt", "src/.hidden/d.py"):
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_text("")
+        return root
+
+    def check_in(self, root, *entries):
+        """The check run in `root` against a baseline of `entries`: its stdout and the exit code."""
+        module = load()
+        ty = write_ty(str(root), lines([ONE]))
+        baseline = root / "baseline.txt"
+        baseline.write_text("# known\n" + "".join(entry + "\n" for entry in entries))
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(module, "ROOT", root), contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = module.main(["--ty", ty, "--baseline", str(baseline)])
+        self.assertNotIn("Traceback", err.getvalue())
+        return code, out.getvalue()
+
+    def test_an_updated_baseline_records_how_many_python_files_the_configuration_names(self):
+        # By path, where the configuration says to look, and without walking into a hidden directory.
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.counted_root(tmp)
+            ty = write_ty(str(root), lines([ONE]))
+            baseline = root / "baseline.txt"
+            with mock.patch.object(module, "ROOT", root), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 0)
+            written = baseline.read_text()
+        self.assertEqual(written.split("\n")[1], "# python files: 2")
+        self.assertEqual(written.split("\n")[2], KNOWN_ONE)
+
+    def test_a_baseline_written_for_another_number_of_python_files_says_so(self):
+        # A narrower include takes files out of the report, and their diagnostics are listed as
+        # resolved: the count is what tells that apart from progress. It is said, and does not fail.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = self.counted_root(tmp)
+            code, out = self.check_in(root, KNOWN_ONE, "# python files: 3")
+            self.assertEqual(code, 0)
+            self.assertIn("The configuration now names 2 Python files; the baseline was written for 3. If the "
+                          "`include` under `[tool.ty.src]` got narrower, the resolved list holds what it left out "
+                          "beside any fix", out)
+            code, out = self.check_in(root, KNOWN_ONE, "# python files: 2")
+            self.assertEqual(code, 0)
+            self.assertNotIn("Python files", out)
+            # More files than the baseline knew is said too, and is not a narrowing.
+            code, out = self.check_in(root, KNOWN_ONE, "# python files: 1")
+            self.assertIn("The configuration names 2 Python files; the baseline was written for 1. That is a "
+                          "net change: read the resolved list", out)
+            self.assertNotIn("got narrower", out)
+            # A baseline from before the count says nothing about it.
+            code, out = self.check_in(root, KNOWN_ONE)
+            self.assertNotIn("Python files", out)
+        # A count line read from a checkout with CRLF endings is the same count.
+        module = load()
+        with tempfile.TemporaryDirectory() as tmp:
+            baseline = Path(tmp, "baseline.txt")
+            baseline.write_bytes(("# h\r\n# python files: 7\r\nsrc/a.py: error[x] y\r\n").encode())
+            self.assertEqual(module.recorded_files(baseline), 7)
+
+    def test_the_count_is_taken_only_from_an_include_written_as_paths(self):
+        module = load()
+        self.assertEqual(module.included({"src": {"include": ["src"]}}), ["src"])
+        configuration = {"src": {"include": ["src", "lib/x.py"]}, "environment": {"python-version": "3.12"}}
+        self.assertEqual(module.included(configuration), ["src", "lib/x.py"])
+        # An exclude narrows the check as an include does, so a configuration with one records no count.
+        for configuration in (None, {}, {"src": {}}, {"src": "src"}, {"src": {"include": "src"}},
+                              {"src": {"include": []}}, {"src": {"include": ["src/**/*.py"]}},
+                              {"src": {"include": ["src"]}, "tests": {}}, {"src": {"include": [None]}},
+                              {"src": {"include": ["src"], "exclude": ["src/vendored.py"]}}):
+            self.assertIsNone(module.included(configuration), configuration)
+        with tempfile.TemporaryDirectory() as tmp:
+            for name in ("a.py", "b.pyi", "c.txt", ".hidden/d.py", "sub/e.py", "sub/.venv/f.py"):
+                Path(tmp, name).parent.mkdir(parents=True, exist_ok=True)
+                Path(tmp, name).write_text("")
+            self.assertEqual(module.python_files([tmp]), 3)
+            self.assertEqual(module.python_files([tmp + "/a.py"]), 1)
+            self.assertEqual(module.python_files([tmp, tmp + "/sub", tmp + "/a.py"]), 3)  # each once
+            self.assertEqual(module.python_files([tmp, tmp + "/sub/../a.py"]), 3)
+            self.assertEqual(module.python_files([tmp + "/c.txt"]), 0)
+            self.assertEqual(module.python_files([tmp + "/gone.py"]), 0)  # named, but not there
+            self.assertEqual(module.python_files([tmp + "/nowhere"]), 0)
+
+    def test_a_configuration_the_count_is_not_taken_from_leaves_the_check_alone(self):
+        # No count is not an error: the report is compared and the baseline written as before.
+        module = load()
+        module.ty_configuration = lambda: None
+        with tempfile.TemporaryDirectory() as tmp:
+            ty = write_ty(tmp, lines([ONE]))
+            baseline = Path(tmp, "baseline.txt")
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+                self.assertEqual(module.main(["--ty", ty, "--baseline", str(baseline), "--update-baseline"]), 0)
+            self.assertNotIn("Traceback", err.getvalue())
+            self.assertNotIn("# python files", baseline.read_text())
+            self.assertIn("Baseline written: 1 entries.", out.getvalue())
+
     def test_a_version_line_a_runner_would_read_as_a_command_is_refused_and_not_echoed(self):
         # The pinned version in a line that does not begin with ty's name is not ty's line.
         run, _ = check(lines([ONE]), 1, version="::warning:: " + VERSION.split()[1])
@@ -614,7 +963,8 @@ class ConfigurationTests(unittest.TestCase):
         run, written = check([whole, "Found 1 diagnostic"], 1, baseline=(), arguments=["--update-baseline",])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertTrue(written.endswith("\n" + entry + "\n"), written)
-        self.assertEqual(len(written.rstrip("\n").split("\n")), 2, written)  # the header and the entry
+        # Two comment lines (the header and the count), and the entry as one line.
+        self.assertEqual(len(written.rstrip("\n").split("\n")), 3, written)
         run, _ = check([whole, "Found 1 diagnostic"], 1, baseline=[entry])
         self.assertEqual(run.returncode, 0, run.stderr)
         self.assertIn("1 diagnostics (1 errors, 0 warnings); 0 new, 0 resolved, 1 in ", run.stdout)

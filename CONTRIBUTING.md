@@ -96,7 +96,11 @@ uv run --frozen --python 3.12 python ci/ty_check.py --update-baseline
 
 The baseline keeps a diagnostic without its position, so moving code does not churn it. The cost:
 a change that removes one occurrence of a diagnostic and adds another of the same kind in the same
-file is not reported, so read the diff of a file whose count stays the same. A ty upgrade changes
+file is not reported, so read the diff of a file whose count stays the same. The baseline also records how many
+Python files the configuration names, and the check says when that number changes, since a narrower
+`include` under `[tool.ty.src]` shows up only as diagnostics no longer reported. The count is by
+path, not ty's own: it does not read an ignore file, and an `include` with a pattern in it, an
+`exclude`, or a `ty.toml` records none. A ty upgrade changes
 what is reported: update the baseline in the upgrade's own pull request and read the difference.
 A shrinking baseline is progress. Making the check required is a separate decision, for when new
 diagnostics are rare.
