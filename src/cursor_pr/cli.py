@@ -2409,10 +2409,13 @@ def execute_review(args, verification_resources):
         # Before the walkthrough, which records the checks the review ran at the head as its evidence.
         report["static_checks"] = [static[key] for key in sorted(static)]
     offer_walkthrough(args, report, all_files, change, (checkout, patch_base, base_checkout))
-    # The change's own claims, checked the same way: from the diff and description alone, as advisories.
+    # The change's own claims, checked the same way: from the diff and description alone, as advisories. The
+    # placeholder check also reads each changed Python file at the head, to place its hunks' rows; nothing of
+    # it enters the prompt.
     try:
         report["change_claims"] = (claims.disabled(claims_off) if (claims_off := claim_checks_off(args)) else
-                                   claims.check(all_files, change.title, change.description, claim_kind(args, change)))
+                                   claims.check(all_files, change.title, change.description, claim_kind(args, change),
+                                                head_text=claim_head_text(checkout, change.head)))
     except Exception as error:  # noqa: BLE001 - an advisory never decides whether the review itself runs.
         report["change_claims"] = {"state": "failed", "claims": "failed", "reason": f"the claim checks failed: {type(error).__name__}",
                                    "advisories": []}
@@ -2745,6 +2748,21 @@ def claim_checks_off(args):
     if os.getenv(claims.SETTING, "1").strip() == "0":
         return f"turned off by {claims.SETTING}=0"
     return None
+
+
+def claim_head_text(root, head):
+    """A reader of a changed file's content at the head, for the placeholder check; None when `head` is not a
+    commit. Ten seconds over all reads, as the Python syntax check takes: a file not read by then, one Git
+    cannot supply, one over the blob limit or one the time ran out on comes back None, and its hunks are
+    placed from the patch alone."""
+    if not valid_sha(head):
+        return None
+    deadline = time.monotonic() + 10
+
+    def read(path):
+        content = blob(root, head, path, deadline=deadline)
+        return None if content is None else content.decode("utf-8", errors="replace")
+    return read
 
 
 def claim_kind(args, change):
