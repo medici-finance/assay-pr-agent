@@ -12,7 +12,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import acknowledge, cli, engine, failures, monthly_budget, native_rerun, poll, queue, security, source, sync, visual
+from cursor_pr import acknowledge, automatic, cli, engine, failures, monthly_budget, native_rerun, poll, queue, security, source, sync, visual
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
@@ -537,7 +537,7 @@ class NoticeTests(unittest.TestCase):
                     db.execute("UPDATE requests SET status='queued' WHERE comment=81")
                 jobs.next((self.gh.key, 3, 81))
             return real(args)
-        with seams.seam("open_queue", queue, side_effect=opening):
+        with seams.seam("open_queue", queue, automatic, side_effect=opening):
             cli.settle(Args(), "failed", failure=failures.FORGE_AUTH)
         self.assertIsNone(jobs.failure((self.gh.key, 3, 81)))  # Attempt 2 has no category of its own.
 

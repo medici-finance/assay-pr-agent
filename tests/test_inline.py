@@ -1,3 +1,4 @@
+import sys
 import contextlib
 import fcntl
 import hashlib
@@ -14,6 +15,9 @@ import httpx
 from cursor_pr import cli, edit_evidence, engine, forge_status, inline, source
 from cursor_pr.config import project_from
 from cursor_pr.scanners import fence
+import cursor_pr.automatic as eligibility  # `automatic` is a variable of a test here
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 HEAD = "a" * 40
 SLUG = "org/project"
@@ -168,8 +172,8 @@ class InlineTests(unittest.TestCase):
     def test_automatic_gate_runs_for_each_inline_write_and_keeps_the_posted_summary(self):
         verdicts = [None] * 6 + [source.ReviewError("Automatic review eligibility changed")]
         rated = [dict(FINDINGS[0], severity="high"), dict(FINDINGS[1], severity="low")]
-        with patch.object(cli, "confirm_automatic_snapshot", side_effect=verdicts) as guard, \
-             patch.object(cli, "check_automatic_commands") as commands, \
+        with seams.seam("confirm_automatic_snapshot", eligibility, side_effect=verdicts) as guard, \
+             seams.seam("check_automatic_commands", eligibility) as commands, \
              patch.object(cli, "reserve_automatic_attempt"), \
              self.assertLogs(LOG, level="WARNING"):
             report, code, _ = self.exercise("github", "--post", "--inline-comments", findings=rated, automatic=True)
@@ -407,8 +411,8 @@ class InlineTests(unittest.TestCase):
         self.results = {"src/app.py": "already-present"}
         for automatic in (False, True):
             with self.subTest(automatic=automatic), \
-                 patch.object(cli, "confirm_automatic_snapshot", return_value=None), \
-                 patch.object(cli, "check_automatic_commands"), \
+                 seams.seam("confirm_automatic_snapshot", eligibility, return_value=None), \
+                 seams.seam("check_automatic_commands", eligibility), \
                  patch.object(cli, "reserve_automatic_attempt"), self.assertLogs(LOG, level="WARNING"):
                 report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], secret],
                                            automatic=automatic, cache=self.root / str(automatic))

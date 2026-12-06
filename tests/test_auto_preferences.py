@@ -15,7 +15,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import auto_preferences, cli, context, gitlab_note
+from cursor_pr import automatic, auto_preferences, cli, context, gitlab_note
 from cursor_pr.config import AutoReview, project_from
 from cursor_pr.discovery import auto_preference_commands, poll_project, refresh_auto_preferences
 from cursor_pr.discovery import change_closed as read_change_closed  # Before setUp replaces it.
@@ -23,6 +23,7 @@ from cursor_pr.poll import Jobs, cycle, verify_deferred_preferences
 from cursor_pr.source import ReviewError
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import seams  # noqa: E402  (a helper beside the tests)
 import trusted_env  # noqa: E402  (a helper beside the tests)
 
 
@@ -164,7 +165,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ReviewError, "Automatic review was disabled"):
             cli.reserve_automatic_attempt(args, HEAD)
         self.assertFalse(self.jobs.automatic_spent(project.key, 3))
-        with patch("cursor_pr.cli.automatic_snapshot") as snapshot:
+        with seams.seam("automatic_snapshot", automatic) as snapshot:
             with self.assertRaisesRegex(ReviewError, "Automatic review has been disabled"):
                 cli.confirm_automatic_snapshot(args, (self.change(project), HEAD))
             snapshot.assert_not_called()
@@ -204,7 +205,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
             return {3: [self.note("/review unsubscribe", 2)]}, True
 
         with patch("cursor_pr.cli.scan_checkout", side_effect=checkout), \
-                patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
+                seams.seam("automatic_snapshot", automatic, return_value=(self.change(project, head), base)), \
                 patch("cursor_pr.discovery.comment_threads", side_effect=comments), \
                 patch("cursor_pr.cli.review") as model, patch("cursor_pr.cli.publish") as publish:
             with self.assertRaisesRegex(ReviewError, "Automatic review has been disabled"):
@@ -223,7 +224,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
             notes.append(self.note("/review unsubscribe", 2))
             return dict(findings=[], dropped=[], cursor_usage={"input_tokens": 30})
 
-        with patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
+        with seams.seam("automatic_snapshot", automatic, return_value=(self.change(project, head), base)), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
                 patch("cursor_pr.engine.invoke", side_effect=inference) as model, \
                 patch("cursor_pr.cli.publish") as publish, patch("cursor_pr.cli.forge_status.outcome") as status, \
@@ -240,7 +241,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
 
     def test_incomplete_child_command_read_defers_attempt(self):
         project, base, head, args = self.child_args()
-        with patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
+        with seams.seam("automatic_snapshot", automatic, return_value=(self.change(project, head), base)), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({}, False)) as comments, \
                 patch("cursor_pr.cli.review") as model, patch("cursor_pr.cli.publish") as publish:
             with self.assertRaisesRegex(ReviewError, "Could not verify automatic review commands"):
@@ -260,7 +261,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
                 notes.append(self.note("/review unsubscribe", 2))
             return self.change(project, head), base
 
-        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+        with seams.seam("automatic_snapshot", automatic, side_effect=snapshot), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
                 patch("cursor_pr.engine.invoke", return_value=dict(findings=[], dropped=[])) as model, \
                 patch("cursor_pr.cli.publish") as publish:
@@ -293,7 +294,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
                 notes.append(self.note("/review unsubscribe", 2))
             return self.change(project, head), base
 
-        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+        with seams.seam("automatic_snapshot", automatic, side_effect=snapshot), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
                 patch("cursor_pr.engine.invoke") as model, patch("cursor_pr.cli.publish") as publish:
             report, code = cli.run_request(args)
@@ -568,7 +569,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
                 branch = "release"
             return {3: []}, True
 
-        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+        with seams.seam("automatic_snapshot", automatic, side_effect=snapshot), \
                 patch("cursor_pr.discovery.comment_threads", side_effect=comments), \
                 patch("cursor_pr.engine.invoke") as model, patch("cursor_pr.cli.publish") as publish:
             report, code = cli.run_request(args)
@@ -1044,7 +1045,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
                 branch = "release"
             return {3: []}, True
 
-        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+        with seams.seam("automatic_snapshot", automatic, side_effect=snapshot), \
                 patch("cursor_pr.discovery.comment_threads", side_effect=comments), \
                 patch("cursor_pr.engine.invoke", return_value=dict(findings=[], dropped=[])) as model, \
                 patch("cursor_pr.cli.publish") as publish:
@@ -1067,7 +1068,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
                     auto_preferences.record(db, project, 3, 2, "auto-unsubscribe", 9, 20)
             return self.change(project, head), base
 
-        with patch("cursor_pr.cli.automatic_snapshot", side_effect=snapshot), \
+        with seams.seam("automatic_snapshot", automatic, side_effect=snapshot), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: []}, True)), \
                 patch("cursor_pr.cli.monthly_budget.reserve_project") as monthly, \
                 patch("cursor_pr.engine.invoke") as model, patch("cursor_pr.cli.publish") as publish:
@@ -1094,7 +1095,7 @@ class AutomaticPreferenceTests(unittest.TestCase):
                 before_post()
             return {"inline_publication": "stale"}
 
-        with patch("cursor_pr.cli.automatic_snapshot", return_value=(self.change(project, head), base)), \
+        with seams.seam("automatic_snapshot", automatic, return_value=(self.change(project, head), base)), \
                 patch("cursor_pr.discovery.comment_threads", return_value=({3: notes}, True)), \
                 patch("cursor_pr.engine.invoke", return_value=dict(findings=[], dropped=[])), \
                 patch("cursor_pr.cli.publish") as summary, \
