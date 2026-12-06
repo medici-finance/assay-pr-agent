@@ -138,7 +138,7 @@ def evidence(sighting, cited, *, head, digests, shown, complete, read, prepared=
         return "out-of-scope"
     text = flat(file_lines(content))
     if contains({}, wanted, prepared=text) or any(
-            contains({}, [line], prepared=text) for line in wanted if len(line.strip()) >= CODE_LINE):
+            contains({}, [line], prepared=text) for line in wanted if len("".join(line.split())) >= CODE_LINE):
         # The quote, or a line of code it quoted, is still in the file: a change to one line of it,
         # a comment beside the code, does not make the code it quoted gone.
         return "unchanged"
