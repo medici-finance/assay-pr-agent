@@ -498,8 +498,67 @@ def scan_line(line, state):
     return state
 
 
-def python_stubs(file):
+def string_rows(text):
+    """The lines of a Python file, by number, that begin inside a string's literal text, from Python's own
+    tokenizer; None when the file does not tokenize under the running Python. An f-string's replacement fields
+    and a template string's interpolations are code, so a row that begins in one does not count; under a Python
+    that tokenizes neither (before 3.12), the whole f-string is one string."""
+    inside, lines, openers = set(), text.splitlines(), []
+    try:
+        for token in tokenize.generate_tokens(io.StringIO(text).readline):
+            kind = tokenize.tok_name[token.type]
+            if token.type == tokenize.STRING or kind.endswith("_MIDDLE"):
+                # The row a string opens on begins in code, and so does a row the text ends exactly at the start
+                # of: a replacement field or a closing quote may open it. The rows past that do not begin in code.
+                inside.update(row for row in range(token.start[0] + 1, token.end[0] + 1) if (row, 0) < token.end)
+            elif kind.endswith("_START"):
+                openers.append(token.start[0])
+            elif kind.endswith("_END"):
+                first = openers.pop() if openers else token.start[0]
+                if token.start[0] > first and not lines[token.start[0] - 1][:token.start[1]].strip():
+                    inside.add(token.start[0])  # A closing quote alone on its row, of a string opened above it.
+    except (tokenize.TokenError, SyntaxError, IndentationError, RecursionError, ValueError, IndexError):
+        return None
+    return inside
+
+
+def placed_runs(rows, inside, positions):
+    """Runs of consecutive added rows, by the file at the head: [start, end) pairs into `rows`. `positions` is each
+    row's line in the head, its number on the patch's new side, and None for a removed row. One begins at the
+    first added row that starts outside every string. One that began inside a string ends where a row in code
+    follows, and another begins there; one that began in code goes on through its string rows and the code after
+    them, as the parser reads a docstring with the function under it. Rows inside a string stay in the run before
+    them."""
+    runs, current, began_inside = [], None, False
+    for index, row in enumerate(rows):
+        if not row.is_added:
+            if current:
+                runs.append(current)
+            current, began_inside = None, False
+            continue
+        if positions[index] in inside:
+            if current is None:
+                began_inside = True  # Nothing before these rows to read them with: they are text, unread.
+            else:
+                current[1] = index + 1
+            continue
+        if current is None or began_inside:
+            if current:
+                runs.append(current)
+            current, began_inside = [index, index + 1], False
+        else:
+            current[1] = index + 1
+    if current:
+        runs.append(current)
+    return runs
+
+
+def python_stubs(file, head_text=None):
+    """Placeholder rows in a Python file's patch. `head_text` is a reader of a path's content at the head, which
+    places each hunk's rows exactly; without it a hunk of an existing file is placed from the hunk alone."""
     found = []
+    inside = last_line = None
+    read = False
     for hunk in hunks(file):
         rows = list(hunk)
         whole_file = file.status == "added" or (hunk.source_start == 0 and hunk.source_length == 0)
@@ -514,6 +573,23 @@ def python_stubs(file):
                     found.extend(python_run(rows, start, index, True))
                 else:
                     index += 1
+            continue
+        if not read and head_text is not None:
+            # Asked for at the first hunk of existing content: a file the patch adds whole needs no head.
+            read = True
+            text = head_text(file.path)
+            if text is not None:
+                lines = text.split("\n")
+                inside, last_line = string_rows(text), len(lines) - (text.endswith("\n"))
+        kept_rows = [(row, row.target_line_no) for row in rows if row.is_added or row.is_context]
+        # The head places the hunk only where it is the file the patch was made from: every row it adds or keeps
+        # is the head's line at the row's number on the patch's new side. Else the hunk is placed alone.
+        if inside is not None and all(number is not None and number <= last_line for row, number in kept_rows) \
+                and all(lines[number - 1].removesuffix("\r") == row.value.removesuffix("\n").removesuffix("\r")
+                        for row, number in kept_rows):
+            # A run whose last row is the head file's last line reaches the end of the file.
+            found.extend(row for run in placed_runs(rows, inside, [row.target_line_no for row in rows])
+                         for row in python_run(rows, *run, rows[run[1] - 1].target_line_no >= last_line))
             continue
         kept = [row.value for row in rows if not row.is_removed]
         # The first triple quote of each kind tells whether the hunk starts inside such a string: a closing one
@@ -580,9 +656,9 @@ def split_comment(text, hash_comments=True, slash_comments=True):  # Lines of la
     return text, ""
 
 
-def file_stubs(file):
+def file_stubs(file, head_text=None):
     if file.path.endswith(".py"):
-        return python_stubs(file)
+        return python_stubs(file, head_text)
     rows_found = []
     # A Rust file whose patch touches a test module may fill a mock's unused methods with placeholders.
     if file.path.endswith(".rs") and "cfg(test)" in (file.patch or ""):
@@ -647,8 +723,9 @@ def added_text(file):
     return text
 
 
-def stubs(files):
-    """(advisories, paths whose patch could not be read, advisories left out by the bound)."""
+def stubs(files, head_text=None):
+    """(advisories, paths whose patch could not be read, advisories left out by the bound). `head_text`, when
+    given, reads a path's content at the head, or None when it cannot be read."""
     found, unread = [], []
     moved = removed_lines(files)
     # Code can move out of a file whose patch was not supplied; then no added line can be told from a moved one.
@@ -665,7 +742,7 @@ def stubs(files):
                 unread.append(file.path)
             continue
         try:
-            rows = file_stubs(file)
+            rows = file_stubs(file, head_text)
             if rows and moved:
                 text = added_text(file)
                 rows = [row for row in rows if text.get(row["line"]) not in moved]
@@ -679,7 +756,7 @@ def stubs(files):
 
 # ---- The report ----
 
-def check(files, title, description, kind):
+def check(files, title, description, kind, *, head_text=None):
     """The `change_claims` report. `kind` is how the description reached the review: `author` when a forge
     description is complete, `truncated`, `missing` (a forge change without one) or `history`."""
     if kind == "author" and any(text.endswith(TRUNCATED) for text in (title, description)):
@@ -708,7 +785,7 @@ def check(files, title, description, kind):
             result["scope_reason"] = reason
         if advisory:
             advisories.append(advisory)
-    found, unread, omitted = stubs(files)
+    found, unread, omitted = stubs(files, head_text)
     advisories.extend(found)
     result["advisories"] = advisories
     if unread:

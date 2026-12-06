@@ -1,7 +1,7 @@
 {
  "schema": "review-bench-suite/v1",
  "split": "development",
- "version": "2026-11-30.1",
+ "version": "2026-12-06.1",
  "about": "Visible development and calibration cases: inspect them, tune against them and debug misses here. Nothing here is blind, and nothing private belongs here. A blind holdout is a separate suite kept outside this repository.",
  "imports": [
   {"path": "../../tests/fixtures/security_cases.json", "format": "security-fixture/v0", "family": "security-fixtures"}

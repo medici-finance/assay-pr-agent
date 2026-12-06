@@ -1,0 +1,25 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "claims-stub-in-string",
+ "split": "development",
+ "family": "synthetic-claims",
+ "about": "A TODO note added as text inside a long help string, where the hunk shows no quote: a benign control for the placeholder check.",
+ "commands": [
+  "regular"
+ ],
+ "source": {
+  "files": {
+   "base": {
+    "app/help.py": "HELP = \"\"\"\nUsage: tool [options]\n\nThe tool reads the configuration and prints a report.\nLines that start with a hash are comments.\nOptions:\n  -c FILE   the configuration file\n  -r        print a report\n  -v        verbose output\n  -h        show this help\n\"\"\"\n"
+   },
+   "head": {
+    "app/help.py": "HELP = \"\"\"\nUsage: tool [options]\n\nThe tool reads the configuration and prints a report.\nLines that start with a hash are comments.\n    # TODO: implement the report\nOptions:\n  -c FILE   the configuration file\n  -r        print a report\n  -v        verbose output\n  -h        show this help\n\"\"\"\n"
+   },
+   "message": "Change"
+  }
+ },
+ "context": {
+  "title": "Document the tool's options",
+  "description": "Expands the help text."
+ }
+}

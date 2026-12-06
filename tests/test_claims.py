@@ -1,4 +1,5 @@
 import os
+import subprocess
 import sys
 import tempfile
 import time
@@ -22,6 +23,11 @@ def added(path, *lines, status="modified"):
 
 def stub_kinds(*files):
     return [(row["path"], row["line"], row["kind"]) for row in claims.check(list(files), "", "", "history")["advisories"]]
+
+
+def stub_kinds_with(file, head_text):
+    return [(row["path"], row["line"], row["kind"])
+            for row in claims.check([file], "", "", "history", head_text=head_text)["advisories"]]
 
 
 def checks(result, name):
@@ -555,6 +561,163 @@ class StubTests(unittest.TestCase):
         self.assertIn("- 22 more placeholder rows not shown; the JSON report lists 12 of them.", rows)
 
 
+class HeadPlacementTests(unittest.TestCase):
+    """A hunk of an existing file is placed by the file at the head, read with Python's own tokenizer; without
+    it the hunk alone places its rows, with the limits the README states."""
+
+    def placed(self, head, patch_text):
+        """(what the head's text gives, what the hunk gives alone)."""
+        file = source.File("app/a.py", patch_text, "modified")
+
+        def kinds(head_text):
+            report = claims.check([file], "", "", "history", head_text=head_text)
+            self.assertNotIn("stubs_unchecked", report)
+            return [(row["path"], row["line"], row["kind"]) for row in report["advisories"]]
+        return kinds(lambda path: head), kinds(None)
+
+    def test_rows_added_inside_a_long_string_are_text(self):
+        # The hunk shows no quote of the string's kind, so the hunk alone reads its rows as code.
+        head = 'HELP = """\ndef render(items):\n    # TODO: implement streaming\n    pass\n"""\n'
+        patch_text = "@@ -2,2 +2,3 @@\n def render(items):\n+    # TODO: implement streaming\n     pass\n"
+        self.assertEqual(self.placed(head, patch_text),
+                         ([], [("app/a.py", 3, "a comment marking unfinished work")]))
+
+    def test_rows_added_inside_a_multi_line_f_string_are_text(self):
+        head = 'PROMPT = f"""Review:\n{x}\n    # TODO: implement the review\n"""\n'
+        patch_text = "@@ -2,1 +2,2 @@\n {x}\n+    # TODO: implement the review\n"
+        self.assertEqual(self.placed(head, patch_text),
+                         ([], [("app/a.py", 3, "a comment marking unfinished work")]))
+
+    def test_a_string_continued_with_a_backslash_does_not_stop_the_reading(self):
+        # The hunk opens on a one-line string left open, which the hunk alone cannot follow.
+        head = 'PROMPT = "Review the \\\nchange carefully."\n\ndef total(items) -> int:\n    pass\nX = 1\n'
+        patch_text = ('@@ -1,4 +1,6 @@\n PROMPT = "Review the \\\n change carefully."\n \n'
+                      "+def total(items) -> int:\n+    pass\n X = 1\n")
+        self.assertEqual(self.placed(head, patch_text),
+                         ([("app/a.py", 4, "a new function whose whole body is pass")], []))
+
+    def test_a_hunk_that_opens_at_a_docstrings_first_quote_is_read(self):
+        # A bare quote alone on the hunk's first row could open or close the docstring.
+        head = 'def load():\n    """\n    Load the file.\n    """\n\ndef save() -> bool:\n    pass\nX = 1\n'
+        patch_text = '@@ -2,5 +2,7 @@\n     """\n     Load the file.\n     """\n \n+def save() -> bool:\n+    pass\n X = 1\n'
+        self.assertEqual(self.placed(head, patch_text),
+                         ([("app/a.py", 6, "a new function whose whole body is pass")], []))
+
+    def test_a_function_before_a_string_its_run_opens_is_read_with_the_string(self):
+        # The rows inside the string stay in the run before them. Cut off at the string's opening row, the
+        # function would end a run of its own with an indented row after it, and its body would be in doubt.
+        head = ('X = 1\n\ndef total(items) -> int:\n    pass\nTEXT = textwrap.dedent("""\\\n    text\n'
+                '    """).strip()\nY = 2\n')
+        patch_text = ('@@ -1,3 +1,8 @@\n X = 1\n \n+def total(items) -> int:\n+    pass\n'
+                      '+TEXT = textwrap.dedent("""\\\n+    text\n+    """).strip()\n Y = 2\n')
+        self.assertEqual(self.placed(head, patch_text),
+                         ([("app/a.py", 3, "a new function whose whole body is pass")],
+                          [("app/a.py", 3, "a new function whose whole body is pass")]))
+
+    def test_a_comment_inside_an_f_strings_replacement_field_is_code(self):
+        # From 3.12 the tokenizer separates an f-string's text from its fields: the field is code.
+        head = 'PROMPT = f"""Review:\n{\n    total(items)  # TODO: implement the sum\n}\n"""\nX = 1\n'
+        patch_text = '@@ -2,2 +2,3 @@\n {\n+    total(items)  # TODO: implement the sum\n }\n'
+        found = [("app/a.py", 3, "a comment marking unfinished work")]
+        self.assertEqual(self.placed(head, patch_text), (found, found))
+
+    def test_a_string_closed_on_its_own_row_then_code_is_placed(self):
+        # The hunk opens inside an f-string's text, shows its closing quote on a row of its own, then code.
+        head = 'PROMPT = f"""Review:\n{x}\n    more text\n    """\n\ndef total() -> int:\n    pass\nX = 1\n'
+        patch_text = ('@@ -2,4 +2,7 @@\n {x}\n+    more text\n     """\n \n+def total() -> int:\n+    pass\n'
+                      ' X = 1\n')
+        found = [("app/a.py", 6, "a new function whose whole body is pass")]
+        self.assertEqual(self.placed(head, patch_text), (found, []))  # From the hunk alone the opening is in doubt.
+
+    def test_added_rows_are_placed_by_their_number_on_the_patch_new_side(self):
+        # The string the first rows add moves the head's lines past the hunk's old ones: a note added in code
+        # after it is read as code, where its number on the old side would fall inside the string.
+        head = 'X = 1\nHELP = """\nUse this.\n"""\nY = 2\n# TODO: implement the rest\nZ = 3\n'
+        patch_text = ('@@ -1,3 +1,7 @@\n X = 1\n+HELP = """\n+Use this.\n+"""\n Y = 2\n+# TODO: implement the rest\n Z = 3\n')
+        found = [("app/a.py", 6, "a comment marking unfinished work")]
+        self.assertEqual(self.placed(head, patch_text), (found, found))
+
+    def test_a_row_that_replaces_another_is_still_read(self):
+        # A removed row has no line in the head: the hunk is placed by its other rows, not left unread.
+        head = 'def total(items):\n    raise ValueError("TODO")\n'
+        patch_text = '@@ -1,2 +1,2 @@\n def total(items):\n-    return sum(items)\n+    raise ValueError("TODO")\n'
+        found = [("app/a.py", 2, "an error raised as a placeholder")]
+        self.assertEqual(self.placed(head, patch_text), (found, found))
+
+    def test_rows_added_at_the_end_of_the_file_are_placed_in_code(self):
+        # Nothing follows them in the head: their run is the end of the file, so a function in it is whole.
+        head = 'X = 1\ndef total() -> int:\n    pass\n'
+        patch_text = '@@ -1,1 +1,3 @@\n X = 1\n+def total() -> int:\n+    pass\n'
+        found = [("app/a.py", 2, "a new function whose whole body is pass")]
+        self.assertEqual(self.placed(head, patch_text), (found, []))
+
+    def test_a_hunk_with_no_context_rows_is_placed_by_the_head(self):
+        # A diff with no context names only the line its rows follow; the head says what is around them.
+        head = 'HELP = """\nUse this.\n    # TODO: implement the rest\n"""\nX = 1\n'
+        patch_text = '@@ -2,0 +3,1 @@\n+    # TODO: implement the rest\n'
+        note = ("app/a.py", 3, "a comment marking unfinished work")
+        self.assertEqual(self.placed(head, patch_text), ([], [note]))
+        head = 'X = 1\n# TODO: implement the rest\nY = 2\n'
+        found = [("app/a.py", 2, "a comment marking unfinished work")]
+        self.assertEqual(self.placed(head, '@@ -1,0 +2,1 @@\n+# TODO: implement the rest\n'), (found, found))
+
+    def test_a_context_row_the_head_does_not_have_places_the_hunk_alone(self):
+        # The head text is not the file this patch was made from, so its lines are no guide. The hunk alone
+        # cannot say whether its first quote opens or closes, so nothing is read where the head would have read a note.
+        head = 'X = 1\n'
+        patch_text = '@@ -5,2 +5,3 @@\n """\n+    # TODO: implement the rest\n HELP = """\n'
+        self.assertEqual(self.placed(head, patch_text), ([], []))
+
+    def test_a_patch_from_another_state_of_the_file_is_placed_from_the_patch_alone(self):
+        # Every row is in range, but the head's line at the context row's number is not that row: the patch was
+        # not made from this file, so its line numbers say nothing, and a note the head would call string text is read.
+        head = 'HELP = """\nUse this.\n"""\nX = 1\n'
+        patch_text = '@@ -1,2 +1,3 @@\n X = 1\n+# TODO: implement the rest\n Y = 2\n'
+        found = [("app/a.py", 2, "a comment marking unfinished work")]
+        self.assertEqual(self.placed(head, patch_text), (found, found))
+
+    def test_a_file_without_a_final_newline_is_placed_by_the_head(self):
+        # Git marks the last row of such a file with a row of its own, which is neither added nor kept.
+        head = 'PROMPT = "Review the \\\nchange carefully."\n\ndef total(items) -> int:\n    pass'
+        patch_text = ('@@ -1,2 +1,5 @@\n PROMPT = "Review the \\\n change carefully."\n+\n+def total(items) -> int:\n'
+                      '+    pass\n\\\\ No newline at end of file\n')
+        found = [("app/a.py", 4, "a new function whose whole body is pass")]
+        self.assertEqual(self.placed(head, patch_text), (found, []))
+
+    def test_only_python_files_are_read_at_the_head(self):
+        asked = []
+        changed = source.File("app/b.py", "@@ -1,1 +1,2 @@\n x = 1\n+y = 2\n", "modified")
+        files = [added("app/a.ts", "throw new Error('TODO')"), changed, added("app/c.py", "z = 1")]
+        claims.check(files, "", "", "history", head_text=lambda path: asked.append(path) or "x = 1\n")
+        self.assertEqual(asked, ["app/b.py"])  # A file the patch adds whole needs no head.
+
+    def test_a_function_is_read_whole_with_its_docstring(self):
+        # The rows in code after the docstring are its body: cut off there, the body would be in doubt.
+        head = 'X = 1\n\ndef save() -> bool:\n    """Save the file.\n\n    Returns True when written.\n    """\n    pass\nY = 2\n'
+        patch_text = ('@@ -1,3 +1,9 @@\n X = 1\n \n+def save() -> bool:\n+    """Save the file.\n+\n'
+                      '+    Returns True when written.\n+    """\n+    pass\n Y = 2\n')
+        found = [("app/a.py", 3, "a new function whose whole body is pass")]
+        self.assertEqual(self.placed(head, patch_text), (found, found))
+
+    def test_a_run_that_begins_inside_a_string_ends_where_code_follows(self):
+        # Without the cut, the string's rows and the function after them are not one text to parse.
+        head = 'HELP = """\nUse this.\n"""\n\ndef total() -> int:\n    pass\nX = 1\n'
+        patch_text = '@@ -2,4 +2,6 @@\n Use this.\n """\n \n+def total() -> int:\n+    pass\n X = 1\n'
+        found = [("app/a.py", 5, "a new function whose whole body is pass")]
+        self.assertEqual(self.placed(head, patch_text), (found, []))  # From the hunk alone the quote leaves the start in doubt.
+
+    def test_a_head_that_cannot_be_read_or_tokenized_leaves_the_hunk_alone(self):
+        head = 'HELP = """\ndef render(items):\n    # TODO: implement streaming\n    pass\n"""\n'
+        patch_text = "@@ -2,2 +2,3 @@\n+    # TODO: implement streaming\n def render(items):\n     pass\n"
+        file = source.File("app/a.py", patch_text, "modified")
+        alone = stub_kinds_with(file, None)
+        self.assertEqual(alone, [("app/a.py", 2, "a comment marking unfinished work")])
+        # Not under the reviewer's Python; a row past the file's last line; a path the reader cannot supply.
+        for text in ("def broken(:\n", "x = 1\n", None):
+            with self.subTest(text=text):
+                self.assertEqual(stub_kinds_with(file, lambda path: text), alone)
+
+
 class SummaryTests(unittest.TestCase):
     def test_a_clean_result_adds_nothing_to_the_comment(self):
         self.assertEqual(claims.summary(claims.check([added("app/a.py", "x = 1")], "Fix a", "Fixes a.", "author")), [])
@@ -619,6 +782,30 @@ class ReviewIntegrationTests(unittest.TestCase):
         self.assertIn("- Scope: 1 changed file outside the areas the title and description name: "
                       "` src/billing/charge.py `.", body)
         self.assertIn("- Placeholder code at ` src/app/cache.py `:1 — a new function whose whole body is pass.", body)
+
+    def test_the_review_reads_each_changed_python_file_at_the_head(self):
+        def git(*args):
+            return subprocess.check_output(["git", "-C", str(self.root), "-c", "user.name=Fixture",
+                                            "-c", "user.email=test@example.invalid", *args], text=True).strip()
+        git("init", "-q")
+        (Path(self.root) / "app").mkdir()
+        (Path(self.root) / "app" / "a.py").write_text(
+            'HELP = """\ndef render(items):\n    # TODO: implement streaming\n    pass\n"""\n')
+        git("add", "app/a.py")
+        git("commit", "-qm", "Render")
+        patch_text = "@@ -2,2 +2,3 @@\n def render(items):\n+    # TODO: implement streaming\n     pass\n"
+        file = source.File("app/a.py", patch_text, "modified")
+        # With the head the checkout holds, and with a head it does not: the hunk is then placed alone.
+        for seen, expected in ((git("rev-parse", "HEAD"), []),
+                               ("a" * 40, [("app/a.py", 3, "a comment marking unfinished work")])):
+            with self.subTest(head=seen[:7]):
+                change = source.Change(seen, [file], "org/repo#1", title="Render items", description="Renders.")
+                report, code, _, _ = self.review(change)
+                self.assertEqual(report["change_claims"]["state"], "checked")
+                self.assertNotIn("stubs_unchecked", report["change_claims"])
+                self.assertEqual([(row["path"], row["line"], row["kind"])
+                                  for row in report["change_claims"]["advisories"]], expected)
+                self.assertEqual(code, 0)
 
     def test_a_truncated_description_states_why_the_claim_checks_did_not_run(self):
         report, code, _, post = self.review(self.change("Adds regression tests" + source.TRUNCATED, truncated=True),

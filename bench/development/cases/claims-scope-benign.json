@@ -1,0 +1,26 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "claims-scope-benign",
+ "split": "development",
+ "family": "synthetic-claims",
+ "about": "Two areas, both named in the description: a benign control for the scope check.",
+ "commands": [
+  "regular"
+ ],
+ "source": {
+  "files": {
+   "base": {
+    "app/cache.py": "CACHE = {}\n\n\ndef evict(key):\n    return key not in CACHE\n"
+   },
+   "head": {
+    "app/cache.py": "CACHE = {}\n\n\ndef remove(key):\n    return key not in CACHE\n",
+    "tools/migrate_old.py": "import sqlite3\n\n\ndef main():\n    sqlite3.connect(\"legacy.db\")\n"
+   },
+   "message": "Change"
+  }
+ },
+ "context": {
+  "title": "Rename cache.evict to cache.remove",
+  "description": "Renames the eviction call in the cache, and adds tools/migrate_old.py for the old database."
+ }
+}
