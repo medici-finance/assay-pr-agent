@@ -1,5 +1,5 @@
 # ty diagnostics known on main, as `ci/ty_check.py --update-baseline` writes them: one per line, without positions.
-# python files: 88
+# python files: 89
 src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
 src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
 src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
@@ -82,9 +82,6 @@ src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment wit
 src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `list[dict[str, Unknown | str]]`
 src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `int` and value of type `float` on object of type `list[int]`
 src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `int` and value of type `float` on object of type `list[int]`
-src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
-src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
-src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
 src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `list[Unknown] & ~AlwaysFalsy`, `str & ~AlwaysFalsy`, `list[Unknown | dict[str, str]] & ~AlwaysFalsy`, `list[dict[Unknown, Unknown]] & ~AlwaysFalsy`, `list[dict[str, Unknown | str]] & ~AlwaysFalsy`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]] & ~AlwaysFalsy`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]] & ~AlwaysFalsy`, `int & ~AlwaysFalsy`, `list[Divergent] & ~AlwaysFalsy` in union `(Unknown & ~AlwaysFalsy) | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 14 union elements`
 src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `list[Unknown] & ~AlwaysFalsy`, `str & ~AlwaysFalsy`, `list[Unknown | dict[str, str]] & ~AlwaysFalsy`, `list[dict[Unknown, Unknown]] & ~AlwaysFalsy`, `list[dict[str, Unknown | str]] & ~AlwaysFalsy`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]] & ~AlwaysFalsy`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]] & ~AlwaysFalsy`, `int & ~AlwaysFalsy`, `list[Divergent] & ~AlwaysFalsy` in union `(Unknown & ~AlwaysFalsy) | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 14 union elements`
 src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `update` is not defined on `list[Unknown]`, `str`, `list[Unknown | dict[str, str]]`, `None`, `list[dict[Unknown, Unknown]]`, `list[dict[str, Unknown | str]]`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `int`, `list[Divergent]` in union `Unknown | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 15 union elements`
@@ -93,14 +90,17 @@ src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `update` is not d
 src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `update` is not defined on `list[Unknown]`, `str`, `list[Unknown | dict[str, str]]`, `None`, `list[dict[Unknown, Unknown]]`, `list[dict[str, Unknown | str]]`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `int`, `list[Divergent]` in union `Unknown | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 15 union elements`
 src/cursor_pr/cli.py: error[not-iterable] Object of type `None` is not iterable
 src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
-src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
-src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
-src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
 src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
 src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
 src/cursor_pr/cli.py: error[unsupported-operator] Operator `in` is not supported between objects of type `Literal["pass"]` and `Unknown | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 15 union elements`
 src/cursor_pr/cli.py: warning[redundant-condition] Expression `args.outcome_evidence` is always falsy (has type `None`)
 src/cursor_pr/cli.py: warning[redundant-condition] Expression `args.outcome_evidence` is always falsy (has type `None`)
+src/cursor_pr/comment.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/comment.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/comment.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/comment.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/comment.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/comment.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
 src/cursor_pr/context.py: error[missing-union-attribute] Attribute `readline` is not defined on `None` in union `IO[bytes] | None`
 src/cursor_pr/contracts.py: error[invalid-argument-type] Argument is incorrect: Expected `str`, found `Unknown | None`
 src/cursor_pr/dialog.py: warning[redundant-condition] `None` is always falsy

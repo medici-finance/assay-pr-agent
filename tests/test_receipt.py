@@ -1,3 +1,4 @@
+import sys
 import os
 import tempfile
 import unittest
@@ -5,7 +6,9 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 
-from cursor_pr import cli, engine, providers, receipt, source
+from cursor_pr import cli, comment, engine, providers, receipt, source
+sys.path.insert(0, str(Path(__file__).resolve().parent))  # seams.py, a helper beside the tests
+import seams  # noqa: E402
 
 
 APP = source.File("app.py", "@@ -0,0 +1 @@\n+x = 1\n", "added")
@@ -159,7 +162,7 @@ class ReceiptTests(unittest.TestCase):
             result = {"visual": {"summary": "Adds configuration.", "changes": [], "hotspots": []}, "cursor_usage": None}
             with patch.object(cli, "forge_change", return_value=change), \
                  patch.object(cli, "scan_files", return_value=[]), patch.object(engine, "invoke", return_value=result), \
-                 patch.object(cli, "evidence", return_value=["line " + "x" * 300] * 100), \
+                 seams.seam("evidence", comment, return_value=["line " + "x" * 300] * 100), \
                  patch.object(cli.buildinfo, "version", return_value="main@c9c6c72"), \
                  patch.dict(os.environ, {"REVIEW_PROVIDER": "cursor"}), patch.object(cli, "post_comment") as post:
                 value, _ = cli.run_request(args)
@@ -273,7 +276,7 @@ class ReceiptTests(unittest.TestCase):
         old_body = "\n".join(cli.visual.comment(value, rows, receipt_lines=receipt.render(value["receipt"]))) + "\n"
         old_key = receipt.dedupe_body(baseline, value)
         with tempfile.TemporaryDirectory() as tmp, patch.object(source, "run_forge") as forge, \
-             patch.object(cli, "evidence", return_value=rows):
+             seams.seam("evidence", comment, return_value=rows):
             source.post_comment(project, 1, head, old_body, Path(tmp), dedupe_body=old_key)
             value.update(model_invocations=0, cache_hit=True)
             value["receipt"] = receipt.build(value)
