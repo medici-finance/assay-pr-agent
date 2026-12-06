@@ -578,9 +578,9 @@ class HeadPlacementTests(unittest.TestCase):
     def test_rows_added_inside_a_long_string_are_text(self):
         # The hunk shows no quote of the string's kind, so the hunk alone reads its rows as code.
         head = 'HELP = """\ndef render(items):\n    # TODO: implement streaming\n    pass\n"""\n'
-        patch_text = "@@ -2,2 +2,3 @@\n+    # TODO: implement streaming\n def render(items):\n     pass\n"
+        patch_text = "@@ -2,2 +2,3 @@\n def render(items):\n+    # TODO: implement streaming\n     pass\n"
         self.assertEqual(self.placed(head, patch_text),
-                         ([], [("app/a.py", 2, "a comment marking unfinished work")]))
+                         ([], [("app/a.py", 3, "a comment marking unfinished work")]))
 
     def test_rows_added_inside_a_multi_line_f_string_are_text(self):
         head = 'PROMPT = f"""Review:\n{x}\n    # TODO: implement the review\n"""\n'
@@ -667,6 +667,22 @@ class HeadPlacementTests(unittest.TestCase):
         head = 'X = 1\n'
         patch_text = '@@ -5,2 +5,3 @@\n """\n+    # TODO: implement the rest\n HELP = """\n'
         self.assertEqual(self.placed(head, patch_text), ([], []))
+
+    def test_a_patch_from_another_state_of_the_file_is_placed_from_the_patch_alone(self):
+        # Every row is in range, but the head's line at the context row's number is not that row: the patch was
+        # not made from this file, so its line numbers say nothing, and a note the head would call string text is read.
+        head = 'HELP = """\nUse this.\n"""\nX = 1\n'
+        patch_text = '@@ -1,2 +1,3 @@\n X = 1\n+# TODO: implement the rest\n Y = 2\n'
+        found = [("app/a.py", 2, "a comment marking unfinished work")]
+        self.assertEqual(self.placed(head, patch_text), (found, found))
+
+    def test_a_file_without_a_final_newline_is_placed_by_the_head(self):
+        # Git marks the last row of such a file with a row of its own, which is neither added nor kept.
+        head = 'PROMPT = "Review the \\\nchange carefully."\n\ndef total(items) -> int:\n    pass'
+        patch_text = ('@@ -1,2 +1,5 @@\n PROMPT = "Review the \\\n change carefully."\n+\n+def total(items) -> int:\n'
+                      '+    pass\n\\\\ No newline at end of file\n')
+        found = [("app/a.py", 4, "a new function whose whole body is pass")]
+        self.assertEqual(self.placed(head, patch_text), (found, []))
 
     def test_only_python_files_are_read_at_the_head(self):
         asked = []
@@ -777,11 +793,11 @@ class ReviewIntegrationTests(unittest.TestCase):
             'HELP = """\ndef render(items):\n    # TODO: implement streaming\n    pass\n"""\n')
         git("add", "app/a.py")
         git("commit", "-qm", "Render")
-        patch_text = "@@ -2,2 +2,3 @@\n+    # TODO: implement streaming\n def render(items):\n     pass\n"
+        patch_text = "@@ -2,2 +2,3 @@\n def render(items):\n+    # TODO: implement streaming\n     pass\n"
         file = source.File("app/a.py", patch_text, "modified")
         # With the head the checkout holds, and with a head it does not: the hunk is then placed alone.
         for seen, expected in ((git("rev-parse", "HEAD"), []),
-                               ("a" * 40, [("app/a.py", 2, "a comment marking unfinished work")])):
+                               ("a" * 40, [("app/a.py", 3, "a comment marking unfinished work")])):
             with self.subTest(head=seen[:7]):
                 change = source.Change(seen, [file], "org/repo#1", title="Render items", description="Renders.")
                 report, code, _, _ = self.review(change)

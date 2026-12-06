@@ -579,16 +579,18 @@ def python_stubs(file, head_text=None):
             read = True
             text = head_text(file.path)
             if text is not None:
-                inside, last_line = string_rows(text), text.count("\n") + (not text.endswith("\n"))
-        # A context row the head does not have is a patch the head text does not match: the hunk is placed alone.
-        if inside is not None and all(row.target_line_no <= last_line for row in rows if row.is_context):
-            # A row's number on the patch's new side is its line in the head.
-            positions = [row.target_line_no for row in rows]
-            if all(position is not None for position, row in zip(positions, rows) if not row.is_removed):
-                # A run whose last row is the head file's last line reaches the end of the file.
-                found.extend(row for run in placed_runs(rows, inside, positions)
-                             for row in python_run(rows, *run, positions[run[1] - 1] >= last_line))
-                continue
+                lines = text.split("\n")
+                inside, last_line = string_rows(text), len(lines) - (text.endswith("\n"))
+        kept_rows = [(row, row.target_line_no) for row in rows if row.is_added or row.is_context]
+        # The head places the hunk only where it is the file the patch was made from: every row it adds or keeps
+        # is the head's line at the row's number on the patch's new side. Else the hunk is placed alone.
+        if inside is not None and all(number is not None and number <= last_line for row, number in kept_rows) \
+                and all(lines[number - 1].removesuffix("\r") == row.value.removesuffix("\n").removesuffix("\r")
+                        for row, number in kept_rows):
+            # A run whose last row is the head file's last line reaches the end of the file.
+            found.extend(row for run in placed_runs(rows, inside, [row.target_line_no for row in rows])
+                         for row in python_run(rows, *run, rows[run[1] - 1].target_line_no >= last_line))
+            continue
         kept = [row.value for row in rows if not row.is_removed]
         # The first triple quote of each kind tells whether the hunk starts inside such a string: a closing one
         # means it does, an opening one that it does not; one that could be either leaves the hunk unread.
