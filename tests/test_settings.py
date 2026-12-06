@@ -61,6 +61,19 @@ def saved(state, checkout, *, values=SAVED, projects=None, secrets=None):
     (state / "setup").symlink_to(bundle.name)
 
 
+class AskingLock:
+    """A lock that says when an ask has reached it, so a test waits for that and not for a guessed time."""
+    def __init__(self):
+        self.lock, self.asking = threading.Lock(), threading.Event()
+
+    def acquire(self, *args, **options):
+        self.asking.set()
+        return self.lock.acquire(*args, **options)
+
+    def release(self):
+        self.lock.release()
+
+
 def item(view, name):
     return next(row for section in view["sections"] for row in section["settings"] if row["name"] == name)
 
@@ -73,6 +86,7 @@ def wizard(state, answers, secrets):
 
 class SettingsTests(unittest.TestCase):
     def setUp(self):
+        settings._listed.clear()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -408,7 +422,7 @@ class SettingsTests(unittest.TestCase):
         with patch.object(providers, "team_command", return_value={"teams": teams}) as command:
             self.assertEqual(item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")["value"], "")
             settings.save(self.state, {"name": "REVIEW_CURSOR_TEAM_ID", "value": "2"})
-            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])  # The page lists nothing on its own.
             self.assertEqual(command.call_args.args[:2], (["list"], "fixture-cursor"))
             self.assertEqual(self.document()["settings"]["REVIEW_CURSOR_TEAM_ID"], "2")
             with self.assertRaisesRegex(ValueError, "not eligible"):
@@ -426,6 +440,237 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual(self.document()["settings"]["REVIEW_LOGIN_PROFILE"], profile)
         self.assertEqual(self.document()["settings"]["REVIEW_CURSOR_TEAM_ID"], "1")
 
+    def test_the_team_row_is_listed_only_when_the_page_asks_for_it(self):
+        teams = [{"id": i, "name": n, "isSelectable": True, "isActive": i == 1} for i, n in [(1, "Personal team"), (2, "Engineering")]]
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", return_value={"teams": teams}) as command:
+            view = settings.view(self.state)
+            command.assert_not_called()  # Opening or saving the rest of the settings asks Cursor for nothing.
+            row = item(view, "REVIEW_CURSOR_TEAM_ID")
+            self.assertEqual((row["kind"], row.get("choices"), row["teams"], row["value"]), ("text", None, "/teams", ""))
+            choices, reason = settings.team_choices(self.state)
+            self.assertEqual((choices, reason), ([("1", "Personal team (1)"), ("2", "Engineering (2)")], None))
+            self.assertEqual(command.call_args.args[:2], (["list"], "fixture-cursor"))
+            self.assertEqual(command.call_args.kwargs.get("timeout"), settings.TEAM_LIST_SECONDS)
+            settings.save(self.state, {"name": "REVIEW_CURSOR_TEAM_ID", "value": "2"})
+            self.assertEqual(self.document()["settings"]["REVIEW_CURSOR_TEAM_ID"], "2")
+            self.assertEqual(settings.team_choices(self.state), ([("1", "Personal team (1)"), ("2", "Engineering (2)")], None))
+        self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]] * 3)  # Listed, never switched.
+        # The page's JSON never carries the key.
+        self.assertNotIn("fixture-cursor", json.dumps(view))
+
+    def test_the_team_list_is_read_once_per_saved_setup_within_a_minute(self):
+        teams = [{"id": 2, "name": "Engineering", "isSelectable": True}]
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        # At this timestamp, subtracting the start from its deadline rounds down.
+        read_at = 32.12500000000001
+        with patch.object(settings.time, "monotonic", return_value=read_at), \
+                patch.object(providers, "team_command", return_value={"teams": teams}) as command:
+            self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team"), ("2", "Engineering (2)")], None))
+            command.side_effect = ValueError("Cursor CLI is missing")  # A second ask inside the minute reuses the first.
+            self.assertEqual(settings.team_choices(self.state)[0][1], ("2", "Engineering (2)"))
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+            settings.save(self.state, {"name": "REVIEW_OPERATOR", "value":"bob:5"})  # Another saved setup is listed again.
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing"))  # The save would refuse an ID alike.
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing"))  # A failed listing stands too.
+            self.assertEqual(len(command.call_args_list), 2)
+        with patch.object(providers, "team_command", return_value={"teams": teams}) as command, \
+                patch.object(settings.time, "monotonic", return_value=read_at + settings.TEAM_LIST_MEMO_SECONDS):
+            self.assertEqual(settings.team_choices(self.state)[0][0], ("", "Automatic: personal scope, or the only team"))
+            self.assertEqual(len(command.call_args_list), 1)
+
+    def test_a_refreshed_team_list_asks_cursor_again_within_the_minute(self):
+        engineering = {"id": 2, "name": "Engineering", "isSelectable": True}
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", return_value={"teams": [engineering]}) as command:
+            self.assertEqual(settings.team_choices(self.state)[0][1], ("2", "Engineering (2)"))
+            # A team made selectable just after the listing: a plain ask keeps the list of the minute, a refresh reads again.
+            command.return_value = {"teams": [engineering, {"id": 3, "name": "Platform", "isSelectable": True}]}
+            self.assertEqual(settings.team_choices(self.state)[0][1:], [("2", "Engineering (2)")])
+            self.assertEqual([c[1] for c in settings.team_choices(self.state, refresh=True)[0]], ["Engineering (2)", "Platform (3)"])
+            self.assertEqual([c[1] for c in settings.team_choices(self.state)[0]], ["Engineering (2)", "Platform (3)"])  # The fresh one is kept.
+            self.assertEqual(len(command.call_args_list), 2)
+            # A failure kept for the minute is asked again by a refresh too, and its answer is kept.
+            command.side_effect = ValueError("Cursor CLI is missing")
+            self.assertEqual(settings.team_choices(self.state, refresh=True), (None, "Cursor CLI is missing"))
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor CLI is missing"))
+            self.assertEqual(len(command.call_args_list), 3)
+            # A refresh that waited for another listing of the same setup takes that listing, not a new run.
+            command.side_effect = None
+            self.assertEqual(settings._team_choices(self.state, True, asked=-1.0), (None, "Cursor CLI is missing"))
+            self.assertEqual(len(command.call_args_list), 3)  # The failure was kept just before the ask: reused.
+            written = settings._listed[next(iter(settings._listed))][0]
+            self.assertEqual(settings._team_choices(self.state, True, asked=written + 1.0)[1], None)  # Kept before the ask: run again.
+            self.assertEqual(len(command.call_args_list), 4)
+        row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+        self.assertIn("Refresh the list", row["help"])
+        # An ask that would wait longer than the page waits for it says so, and runs nothing.
+        settings._listed.clear()
+        with patch.object(settings, "TEAM_LIST_WAIT_SECONDS", 0), patch.object(settings, "_listing", threading.Lock()):
+            settings._listing.acquire()
+            self.assertEqual(settings.team_choices(self.state, refresh=True), (None, settings.TEAM_STILL_READING))
+            self.assertEqual(len(command.call_args_list), 4)
+            settings._listing.release()
+
+    def test_a_slow_cursor_is_not_reported_as_a_bad_key(self):
+        self.assertEqual(providers.team_command.__name__, "team_command")
+        with patch.object(providers.shutil, "which", return_value="/usr/bin/cursor-agent"), \
+                patch.object(providers.subprocess, "run", side_effect=subprocess.TimeoutExpired(["cursor-agent", "team", "list"], 10)):
+            with self.assertRaisesRegex(ValueError, "Cursor did not answer in time"):
+                providers.team_command(["list"], "key", Path("."), timeout=10)
+
+    def test_the_team_row_takes_the_id_when_the_list_cannot_be_read(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", side_effect=ValueError("Cursor could not verify team membership. Check the key and network access.")):
+            self.assertEqual(settings.team_choices(self.state),
+                             (None, "Cursor could not verify team membership. Check the key and network access. " + settings.TEAM_ENTER_ID))
+        settings._listed.clear()  # A slow answer may not repeat: an ID may be checked through the list again.
+        with patch.object(providers, "team_command", side_effect=ValueError("Cursor did not answer in time. Check the network access and try again.")):
+            self.assertEqual(settings.team_choices(self.state),
+                             (None, "Cursor did not answer in time. Check the network access and try again. " + settings.TEAM_ENTER_ID))
+        settings._listed.clear()  # A list Cursor cannot shape comes back from the save as it is.
+        with patch.object(providers, "team_command", side_effect=ValueError("Cursor returned invalid team details")):
+            self.assertEqual(settings.team_choices(self.state), (None, "Cursor returned invalid team details"))
+        settings._listed.clear()  # Each case below is a fresh ask.
+        with patch.object(settings.tempfile, "TemporaryDirectory", side_effect=PermissionError("no writable temp")):
+            self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        settings._listed.clear()
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"})  # No key anywhere: nothing of this setup is echoed.
+        self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: ""})  # A blank key is no key.
+        with patch.object(providers, "team_command") as command:
+            self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+            command.assert_not_called()
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_AUTH_MODE": "login", "REVIEW_LOGIN_PROFILE": "a" * 32})
+        with patch.object(settings, "login_env", side_effect=PermissionError("unreadable sign-in home")):
+            self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        # A saved setup that cannot be read, or is gone while the page is open, still gets the row's reason.
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        bundle = setup.active_bundle(self.state)
+        (bundle / "settings.json").write_text("{not json")
+        settings._listed.clear()
+        self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+        self.assertEqual(settings._listed, {})  # Nothing was read of the setup, so nothing is kept.
+        shutil.rmtree(bundle)
+        self.assertEqual(settings.team_choices(self.state), (None, settings.TEAM_UNLISTED))
+
+    def test_the_team_list_is_read_by_one_ask_at_a_time(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        entered, release, peak, calls = threading.Semaphore(0), threading.Event(), [0], []
+
+        def command(*args, **kwargs):
+            calls.append(1); peak[0] = max(peak[0], len(calls))
+            entered.release(); release.wait(timeout=5)
+            calls.pop()
+            return {"teams": []}
+
+        answers = []
+        with patch.object(providers, "team_command", side_effect=command):
+            asks = [threading.Thread(target=lambda: answers.append(settings.team_choices(self.state))) for _ in range(2)]
+            asks[0].start(); self.assertTrue(entered.acquire(timeout=5))
+            asks[1].start(); self.assertFalse(entered.acquire(timeout=0.2))  # The second ask waits for the first.
+            release.set()
+            for ask in asks:
+                ask.join(timeout=5)
+        self.assertEqual([ask.is_alive() for ask in asks], [False, False])
+        self.assertEqual(peak, [1])
+        self.assertEqual(calls, [])
+        self.assertEqual(answers[0], answers[1])  # The second reuses what the first read.
+
+    def test_a_refresh_that_waits_for_a_listing_takes_its_answer(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        entered, release, calls = threading.Semaphore(0), threading.Event(), []
+        lock = AskingLock()  # Says when an ask is at the lock, so the test need not sleep and guess.
+
+        def command(*args, **kwargs):
+            calls.append(1); entered.release(); release.wait(timeout=5)
+            return {"teams": [{"id": 2, "name": "Engineering", "isSelectable": True}]}
+
+        answers = []
+        with patch.object(providers, "team_command", side_effect=command), patch.object(settings, "_listing", lock):
+            opener = threading.Thread(target=lambda: answers.append(settings.team_choices(self.state)))
+            refresher = threading.Thread(target=lambda: answers.append(settings.team_choices(self.state, refresh=True)))
+            opener.start(); self.assertTrue(entered.acquire(timeout=5)); lock.asking.clear()
+            refresher.start(); self.assertTrue(lock.asking.wait(timeout=5))  # The refresh waits for the listing that runs.
+            release.set()
+            for ask in (opener, refresher):
+                ask.join(timeout=5)
+        self.assertEqual([ask.is_alive() for ask in (opener, refresher)], [False, False])
+        self.assertEqual((len(calls), answers[0], answers[1]), (1, answers[0], answers[0]))  # One listing, both answers.
+
+    def test_an_ordinary_ask_waits_for_a_listing_however_long_the_refreshs_wait_is(self):
+        # Cancel, then reopen while a slow listing runs: the reopen is shown the list, not "still reading".
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        entered, release, calls = threading.Semaphore(0), threading.Event(), []
+        lock = AskingLock()
+
+        def command(*args, **kwargs):
+            calls.append(1); entered.release(); release.wait(timeout=5)
+            return {"teams": [{"id": 2, "name": "Engineering", "isSelectable": True}]}
+
+        answers = []
+        with patch.object(providers, "team_command", side_effect=command), patch.object(settings, "TEAM_LIST_WAIT_SECONDS", 0.1), \
+                patch.object(settings, "_listing", lock):
+            first = threading.Thread(target=lambda: settings.team_choices(self.state))
+            again = threading.Thread(target=lambda: answers.append(settings.team_choices(self.state)))
+            first.start(); self.assertTrue(entered.acquire(timeout=5)); lock.asking.clear()
+            again.start(); self.assertTrue(lock.asking.wait(timeout=5)); time.sleep(0.3)  # Longer than a refresh would wait.
+            self.assertTrue(again.is_alive())  # Still waiting: an ordinary ask is not capped.
+            release.set()
+            for ask in (first, again):
+                ask.join(timeout=5)
+        self.assertFalse(again.is_alive())
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(answers, [([("", "Automatic: personal scope, or the only team"), ("2", "Engineering (2)")], None)])
+
+    def test_the_team_list_offers_no_saved_team_that_is_no_longer_listed_and_automatic_for_one_team(self):
+        # A saved ID the account does not list could not be saved again (the save checks it), so it is not offered.
+        one = [{"id": 3, "name": "Only", "isSelectable": True}]
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_CURSOR_TEAM_ID": "9"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", return_value={"teams": one}):
+            self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team"), ("3", "Only (3)")], None))
+
+    def test_the_team_list_is_read_again_for_a_key_file_changed_in_place(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        bundle = setup.active_bundle(self.state)
+        key_file = bundle / self.document()["secrets"][setup.CURSOR]
+        with patch.object(providers, "team_command", return_value={"teams": [{"id": 1, "name": "One", "isSelectable": True}]}) as command:
+            settings.team_choices(self.state)
+            settings.team_choices(self.state)  # The same saved setup and key: reused.
+            key_file.write_text("rotated-cursor\n")
+            settings.team_choices(self.state)  # The key file changed under the same document.
+        self.assertEqual([call.args[1] for call in command.call_args_list], ["fixture-cursor", "rotated-cursor"])
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.object(providers, "team_command", return_value={"teams": []}) as command:
+            self.assertEqual(settings.team_choices(self.state), ([("", "Automatic: personal scope, or the only team")], None))
+        self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+        # An account whose memberships are all ineligible has no list and no automatic choice.
+        settings._listed.clear()
+        with patch.object(providers, "team_command", return_value={"teams": [{"id": 4, "name": "Locked", "isSelectable": False}]}):
+            self.assertEqual(settings.team_choices(self.state), (None, "This Cursor account has no eligible team"))
+
+    def test_a_team_set_by_the_environment_is_shown_read_only_and_not_listed(self):
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor"}, secrets={setup.CURSOR: "fixture-cursor"})
+        with patch.dict(os.environ, {"REVIEW_CURSOR_TEAM_ID": "2"}), patch.object(providers, "team_command") as command:
+            row = item(settings.view(self.state), "REVIEW_CURSOR_TEAM_ID")
+            self.assertEqual(settings.team_choices(self.state),
+                             (None, "The team is set by the container environment, so there is nothing to choose."))
+        command.assert_not_called()
+        self.assertEqual((row["kind"], row.get("choices"), row.get("teams"), row["locked"], row["value"]), ("text", None, None, True, "2"))
+        self.assertIn("environment", row["help"])
+
+    def test_the_team_list_for_a_sign_in_reads_the_sign_in_home_without_switching(self):
+        teams = [{"id": i, "name": n, "isSelectable": True, "isActive": i == 1} for i, n in [(1, "Personal team"), (2, "Engineering")]]
+        profile = "a" * 32
+        self.seed(values={**SAVED, "REVIEW_PROVIDER": "cursor", "REVIEW_AUTH_MODE": "login", "REVIEW_LOGIN_PROFILE": profile})
+        with patch.object(providers, "team_command", return_value={"teams": teams}) as command, \
+                patch.object(settings.tempfile, "TemporaryDirectory", side_effect=PermissionError("no writable temp")):
+            self.assertEqual(settings.team_choices(self.state), ([("1", "Personal team (1)"), ("2", "Engineering (2)")], None))
+        self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+        self.assertIsNone(command.call_args.args[1])
+        self.assertTrue(command.call_args.args[2].is_relative_to(self.state / "provider-login"))
+        self.assertEqual(self.document()["settings"]["REVIEW_LOGIN_PROFILE"], profile)
+
     def test_cursor_team_change_with_an_overriding_key_also_checks_the_saved_key(self):
         team_seven = {"id": 7, "name": "Seven", "isSelectable": True}
         team_eight = {"id": 8, "name": "Eight", "isSelectable": True}
@@ -435,7 +680,7 @@ class SettingsTests(unittest.TestCase):
                   secrets={setup.CURSOR: "working-key"})
         old = setup.active_bundle(self.state)
 
-        def list_teams(args, key, _):
+        def list_teams(args, key, _home, **_options):
             self.assertEqual(args, ["list"])
             return {"teams": [team_seven] if key == "working-key" else [team_seven, team_eight]}
 
@@ -566,11 +811,21 @@ class SettingsTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "CERTIFICATE data"):
             settings.save(self.state, {"name": setup.gitlab_tls.CA, "value": "not a certificate"})
         before = (setup.active_bundle(self.state) / "settings.json").read_bytes()
-        with self.assertRaisesRegex(ValueError, "could not be loaded for TLS"):
+        with self.assertRaisesRegex(ValueError, "CERTIFICATE data"):
             settings.save(self.state, {"name": setup.gitlab_tls.CA, "value": NOT_A_CERTIFICATE})
+        with self.assertRaisesRegex(ValueError, "could not be loaded for TLS"):
+            settings.save(self.state, {"name": setup.gitlab_tls.CRL, "value": NOT_A_CERTIFICATE.replace("CERTIFICATE", "X509 CRL")})
         self.assertEqual((setup.active_bundle(self.state) / "settings.json").read_bytes(), before)
         self.assertEqual([p.name for p in self.state.iterdir() if p.name.startswith(".review-setup-")],
                          [setup.active_bundle(self.state).name])
+
+    def test_a_commented_ca_bundle_is_stored_as_its_certificates_only(self):
+        gitlab = dict(provider="gitlab", url="https://gitlab.com/org/repo", checkout=str(self.checkout), requester_ids=[13])
+        self.seed(projects=[gitlab], secrets={"REVIEW_GITLAB_TOKEN": "fixture-pat"})
+        settings.save(self.state, {"name": setup.gitlab_tls.CA, "value": "# Issuer: CN=fixture-ca\n" + CERTIFICATE + "\n"})
+        stored = (setup.active_bundle(self.state) / "gitlab-ca.pem").read_text()
+        self.assertEqual(ssl.PEM_cert_to_DER_cert(stored), ssl.PEM_cert_to_DER_cert(CERTIFICATE))
+        self.assertNotIn("Issuer", stored)
 
     def test_a_mounted_credential_stays_a_reference_until_replaced(self):
         external = self.root / "gitlab-pat"
@@ -610,6 +865,20 @@ class SettingsTests(unittest.TestCase):
             self.assertEqual((setup.active_bundle(self.state) / "settings.json").read_bytes(), before)
         with self.assertRaisesRegex(ValueError, "Unknown repository"):
             settings.save(self.state, {"project": "https://github.com/org/other", "name": "visibility", "value": "internal"})
+
+    def test_project_ty_is_opt_in_and_round_trips(self):
+        self.seed()
+        url = "https://github.com/org/repo"
+        field = next(row for row in settings.view(self.state)["projects"][0]["settings"] if row["name"] == "ty")
+        self.assertEqual(field["kind"], "json")
+        settings.save(self.state, {"project": url, "name": "ty", "value": '{"python": "/opt/reviewer/ty-env", "exclude": ["tests/"]}'})
+        self.assertEqual(self.document()["projects"][0]["ty"], {"python": "/opt/reviewer/ty-env", "exclude": ["tests/"]})
+        settings.save(self.state, {"project": url, "name": "ty", "value": "{}"})
+        self.assertNotIn("ty", self.document()["projects"][0])
+        for value, message in (("{nope", "JSON object"), ("[]", "JSON object"), ('{"root": "src"}', "ty python must be"),
+                               ('{"python": "env"}', "ty python must be")):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, message):
+                settings.save(self.state, {"project": url, "name": "ty", "value": value})
 
     def test_project_requester_policy_is_opt_in_and_round_trips(self):
         self.seed()
@@ -651,12 +920,70 @@ class SettingsTests(unittest.TestCase):
                 settings.save(self.state, {"project": url, "name": "default_tier", "value": "regular"})
         self.assertEqual(field()["value"], "mid")
 
+    def test_the_suggested_reading_order_is_saved_per_repository(self):
+        self.seed()
+        url = self.document()["projects"][0]["url"]
+
+        def field():
+            return next(item for item in settings.view(self.state)["projects"][0]["settings"]
+                        if item["name"] == "walkthrough")
+
+        self.assertEqual(field()["value"], "off")
+        self.assertEqual([value for value, _ in field()["choices"]], ["off", "auto", "always"])
+        settings.save(self.state, {"project": url, "name": "walkthrough", "value": "auto"})
+        self.assertEqual(self.document()["projects"][0]["walkthrough"], "auto")
+        with self.assertRaisesRegex(ValueError, "walkthrough must be"):
+            settings.save(self.state, {"project": url, "name": "walkthrough", "value": "on"})
+        self.assertEqual(field()["value"], "auto")
+
+    def test_security_reviews_are_turned_on_per_repository(self):
+        self.seed()
+        url = self.document()["projects"][0]["url"]
+
+        def field():
+            return next(item for item in settings.view(self.state)["projects"][0]["settings"]
+                        if item["name"] == "security_review")
+
+        self.assertEqual((field()["value"], field()["label"]), ("0", "Security reviews"))
+        self.assertEqual(field()["choices"], settings.SECURITY_REVIEWS)
+        self.assertNotIn("security_review", self.document()["projects"][0])
+        settings.save(self.state, {"project": url, "name": "security_review", "value": "1"})
+        self.assertIs(self.document()["projects"][0]["security_review"], True)  # What the project entry takes.
+        self.assertEqual(field()["value"], "1")
+        with self.assertRaisesRegex(ValueError, "Select one of the displayed options"):
+            settings.save(self.state, {"project": url, "name": "security_review", "value": "true"})
+        settings.save(self.state, {"project": url, "name": "security_review", "value": "0"})
+        self.assertNotIn("security_review", self.document()["projects"][0])  # Off leaves no key behind.
+        self.assertEqual(field()["value"], "0")
+
+    def test_interval_and_token_settings_are_refused_beyond_their_bound(self):
+        self.seed()
+        document = (setup.active_bundle(self.state) / "settings.json").read_bytes()
+        refused = {"Enter an integer from 1 to 31536000": ("REVIEW_POLL_SECONDS", "REVIEW_POLL_IDLE_MAX_SECONDS",
+                                                           "REVIEW_SYNC_SECONDS"),
+                   "Enter an integer from 0 to 31536000": ("REVIEW_QUALGEN_INTERVAL_SECONDS",),
+                   f"Enter an integer from 1 to {2**63 - 1}": ("REVIEW_MAX_INPUT_TOKENS", "REVIEW_VISUAL_MAX_INPUT_TOKENS")}
+        for message, names in refused.items():
+            limit = int(message.rpartition(" ")[2])
+            for name in names:
+                for value in (str(limit + 1), "99999999999999999999", "9" * 5000):
+                    with self.subTest(name=name, value=value[:20]), self.assertRaisesRegex(ValueError, f"^{message}$"):
+                        settings.save(self.state, {"name": name, "value": value})
+        self.assertEqual((setup.active_bundle(self.state) / "settings.json").read_bytes(), document)
+        for name, value, saved in (("REVIEW_POLL_SECONDS", "031536000", "31536000"),
+                                   ("REVIEW_QUALGEN_INTERVAL_SECONDS", "0", "0"),
+                                   ("REVIEW_MAX_INPUT_TOKENS", "0" * 5000 + str(2**63 - 1), str(2**63 - 1))):
+            settings.save(self.state, {"name": name, "value": value})
+            self.assertEqual(self.document()["settings"][name], saved)
+        self.assertEqual(setup.max_input_tokens(self.state), 2**63 - 1)
+
     def test_findings_caps_are_edited_per_tier_within_the_bound(self):
         self.seed()
         view = settings.view(self.state)
-        for name in ("REVIEW_MAX_FINDINGS", "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX"):
+        # #314: the regular cap defaults to twelve; mid and max keep six.
+        for name, default in (("REVIEW_MAX_FINDINGS", "12"), ("REVIEW_MAX_FINDINGS_MID", "6"), ("REVIEW_MAX_FINDINGS_MAX", "6")):
             row = item(view, name)
-            self.assertEqual((row["kind"], row["source"], row["value"], row["locked"]), ("number", "default", "6", False))
+            self.assertEqual((row["kind"], row["source"], row["value"], row["locked"]), ("number", "default", default, False))
         # The max row says what it bounds: its passes ask for the mid cap.
         self.assertIn("/review-max asks for this many too", item(view, "REVIEW_MAX_FINDINGS_MID")["help"])
         self.assertIn("each of which asks for the mid cap", item(view, "REVIEW_MAX_FINDINGS_MAX")["help"])
@@ -666,7 +993,7 @@ class SettingsTests(unittest.TestCase):
         self.assertEqual((saved["REVIEW_MAX_FINDINGS_MID"], saved["REVIEW_MAX_FINDINGS_MAX"]), ("9", "12"))
         self.assertNotIn("REVIEW_MAX_FINDINGS", saved)
         self.assertEqual((item(settings.view(self.state), "REVIEW_MAX_FINDINGS_MID")["source"]), "saved")
-        self.assertEqual(setup.max_findings(self.state), {"regular": 6, "mid": 9, "max": 12})
+        self.assertEqual(setup.max_findings(self.state), {"regular": 12, "mid": 9, "max": 12})
         for value, saved in (("00009", "9"), ("012", "12"), ("0" * 5000 + "7", "7")):
             settings.save(self.state, {"name": "REVIEW_MAX_FINDINGS", "value": value})
             self.assertEqual(self.document()["settings"]["REVIEW_MAX_FINDINGS"], saved)
@@ -720,7 +1047,7 @@ class SettingsTests(unittest.TestCase):
 
     def test_a_wizard_rerun_keeps_what_only_the_settings_page_edits(self):
         wizard(self.state, ["gitlab", "", "https://gitlab.com/org/repo", str(self.checkout), "13,27", "public", "", "n",
-                            "owner:13", "", "", "", "", "codex", "", "", "paste"], ["fixture-forge"])
+                            "owner:13", "", "", "", "", "codex", "", "", "", "paste"], ["fixture-forge"])
         settings.save(self.state, {"name": "REVIEW_SYNC_SECONDS", "value": "300"})
         settings.save(self.state, {"name": "REVIEW_OSV_DOWNLOAD_DATABASES", "value": "0"})
         settings.save(self.state, {"name": "REVIEW_POLL_IDLE_MAX_SECONDS", "value": "60"})
@@ -739,7 +1066,7 @@ class SettingsTests(unittest.TestCase):
             return remove(path)
 
         with patch.object(shutil, "rmtree", side_effect=remove_bundle), contextlib.redirect_stderr(io.StringIO()) as warning:
-            wizard(self.state, ["y", "", "", "", "", "", "", "", "", "keep"], [])
+            wizard(self.state, ["y", "", "", "", "", "", "", "", "", "", "keep"], [])
         self.assertIn("Settings were saved", warning.getvalue())
         self.assertNotEqual(setup.active_bundle(self.state), old)
         kept = self.document()["settings"]
@@ -750,6 +1077,7 @@ class SettingsTests(unittest.TestCase):
 
 class SettingsSessionTests(unittest.TestCase):
     def setUp(self):
+        settings._listed.clear()
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name).resolve()
@@ -889,7 +1217,7 @@ class SettingsSessionTests(unittest.TestCase):
         session.show(settings.view(self.state))
         before = (self.state / "setup").readlink()
         code, reply = change_setting(session, self.state, {"id": session.view["id"], "name": "REVIEW_MAX_INPUT_TOKENS", "value": "0"})
-        self.assertEqual((code, reply), (400, {"error": "Enter a positive integer"}))
+        self.assertEqual((code, reply), (400, {"error": f"Enter an integer from 1 to {2**63 - 1}"}))
         self.assertEqual((self.state / "setup").readlink(), before)
         with patch.object(settings, "save", side_effect=RuntimeError("internal detail")):
             code, reply = change_setting(session, self.state, {"id": session.view["id"], "name": "REVIEW_MAX_INPUT_TOKENS", "value": "9"})
@@ -994,6 +1322,115 @@ class SettingsSessionTests(unittest.TestCase):
             self.assertEqual(request("POST", "/step", "127.0.0.1:18765", quit_step, cookie=True)[0], 200)
             thread.join(timeout=5)
             self.assertFalse(thread.is_alive())
+
+    @contextlib.contextmanager
+    def settings_page(self, *extra):
+        """The setup page served from a saved setup that has a Cursor key; yields how to ask it and what Cursor was asked."""
+        for bundle in self.state.glob(".review-setup-*"):
+            shutil.rmtree(bundle)
+        (self.state / "setup").unlink()
+        saved(self.state, self.checkout, values={**SAVED, "REVIEW_PROVIDER": "cursor"},
+              secrets={"CURSOR_API_KEY": "fixture-cursor", setup.KEY: "fixture-pem"})
+        key = "fixture-setup-key"
+
+        def run():
+            try:
+                web_setup.serve(self.state)
+            except dialog.QuitSetup:
+                pass
+
+        console = io.StringIO()
+        with patch.object(web_setup.secrets, "token_urlsafe", return_value=key), \
+             patch.object(providers, "team_command", return_value={"teams": [{"id": 2, "name": "Engineering", "isSelectable": True}]}) as command, \
+             patch.dict(os.environ, {"REVIEW_SETUP_PORT": "0"}), patch("sys.stdin", io.StringIO()), \
+             contextlib.ExitStack() as stack, contextlib.redirect_stdout(console):
+            for patcher in extra:
+                stack.enter_context(patcher)
+            os.environ.pop("REVIEW_SETUP_PUBLIC_PORT", None)  # Reached on the port it binds; patch.dict restores it.
+            server = threading.Thread(target=run, daemon=True)
+            server.start()
+            deadline = time.monotonic() + 10
+            while not (printed := re.search(r"Open http://127\.0\.0\.1:(\d+)/", console.getvalue())):
+                self.assertTrue(server.is_alive(), "the settings server ended before it printed its address")
+                self.assertLess(time.monotonic(), deadline, "the settings server printed no address within 10s")
+                time.sleep(0.02)
+            port = int(printed[1])
+
+            def request(method, path, body=None, origin=True, cookie=True):
+                headers = {"Content-Type": "application/json"}
+                if origin:
+                    headers["Origin"] = f"http://127.0.0.1:{port}"
+                if cookie:
+                    headers["Cookie"] = f"pr_agent_setup={key}"
+                conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+                try:
+                    conn.request(method, path, headers=headers, body=body)
+                    res = conn.getresponse()
+                    return res.status, res.read()
+                finally:
+                    conn.close()
+
+            yield request, command
+            # The page still ends as before.
+            page_id = json.loads(request("GET", "/step")[1])["id"]
+            self.assertEqual(request("POST", "/step", json.dumps({"id": page_id, "action": "quit"}))[0], 200)
+            server.join(timeout=5)
+            self.assertFalse(server.is_alive())
+
+    def test_the_page_reads_the_cursor_teams_only_when_the_team_row_asks(self):
+        with self.settings_page() as (request, command):
+            # The page opens without asking Cursor, and names the route its team row posts to.
+            command.assert_not_called()
+            self.assertEqual(request("POST", "/login", json.dumps({"key": "fixture-setup-key"}))[0], 200)
+            page = json.loads(request("GET", "/step")[1])
+            self.assertEqual(item(page, "REVIEW_CURSOR_TEAM_ID")["teams"], "/teams")
+            command.assert_not_called()
+            # The same guards as a save: the key, the same origin, and a JSON body.
+            self.assertEqual(request("POST", "/teams", "{}", cookie=False)[0], 401)
+            self.assertEqual(request("POST", "/teams", "{}", origin=False)[0], 403)
+            self.assertEqual(request("GET", "/teams")[0], 403)
+            command.assert_not_called()
+            status, body = request("POST", "/teams", "{}")
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), {"choices": [["", "Automatic: personal scope, or the only team"], ["2", "Engineering (2)"]],
+                                                "reason": None})
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+            command.side_effect = ValueError("Cursor CLI is missing")
+            settings._listed.clear()  # A fresh ask after the minute, or for another saved setup.
+            status, body = request("POST", "/teams", "{}")
+            self.assertEqual((status, json.loads(body)), (200, {"choices": None, "reason": "Cursor CLI is missing"}))
+            self.assertEqual(len(command.call_args_list), 2)  # The failure was kept: a plain ask did not run Cursor.
+            # The page's Refresh the list asks Cursor again within the minute. Anything else is not a refresh.
+            command.side_effect = None
+            status, body = request("POST", "/teams", json.dumps({"refresh": True}))
+            self.assertEqual((status, json.loads(body)["reason"]), (200, None))
+            status, body = request("POST", "/teams", json.dumps({"refresh": "yes"}))
+            self.assertEqual(json.loads(body)["reason"], None)  # Not a refresh: the listing just made is reused.
+            self.assertEqual(len(command.call_args_list), 3)
+            # A route that is not the page's own is refused, and the page still ends as before.
+            self.assertEqual(request("POST", "/elsewhere", "{}")[0], 403)
+
+    def test_the_teams_route_refuses_while_the_settings_page_is_not_showing(self):
+        waiting = []
+
+        def not_yet_shown(session, page, *notices):  # The server is up before its settings are showing.
+            waiting.append((session, page))
+
+        shown = Session.show
+        with self.settings_page(patch.object(Session, "show", not_yet_shown)) as (request, command):
+            self.assertEqual(request("POST", "/login", json.dumps({"key": "fixture-setup-key"}))[0], 200)
+            self.assertEqual(request("POST", "/teams", "{}")[0], 409)
+            command.assert_not_called()  # Nothing is asked of Cursor while the row cannot be open.
+            shown(*waiting[0])  # The settings show: the route answers.
+            self.assertEqual(request("POST", "/teams", "{}")[0], 200)
+            self.assertEqual([c.args[0] for c in command.call_args_list], [["list"]])
+
+    def test_the_teams_route_answers_a_reason_for_an_unexpected_failure(self):
+        with self.settings_page(patch.object(settings, "team_choices", side_effect=RuntimeError("fixture-private-detail"))) as (request, command):
+            self.assertEqual(request("POST", "/login", json.dumps({"key": "fixture-setup-key"}))[0], 200)
+            status, body = request("POST", "/teams", "{}")
+            self.assertEqual((status, json.loads(body)), (200, {"choices": None, "reason": settings.TEAM_UNLISTED}))
+            self.assertNotIn("fixture-private-detail", body.decode())
 
     def test_the_allowed_hosts_are_the_bound_port_and_bare_names_only_on_port_80(self):
         self.assertEqual(web_setup.allowed_hosts(8765), {"127.0.0.1:8765", "localhost:8765"})

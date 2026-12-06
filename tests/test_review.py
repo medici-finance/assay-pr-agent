@@ -9,6 +9,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from markdown_it import MarkdownIt
+
 from cursor_pr import checks, cli, engine, source
 
 
@@ -58,6 +60,41 @@ class ReviewTest(unittest.TestCase):
         with patch("sys.argv",argv),contextlib.redirect_stdout(out):
             code = cli.main()
         return code,json.loads(out.getvalue())
+
+    def test_published_qualgen_actions_and_coverage_keep_repository_text_literal(self):
+        path = "src/[@owner]`draft`.py"
+        detail = "often changed alongside **notes** @maintainer\n[cited evidence](https://example.test)"
+        advisory = {"path": path, "kind": "coupling-partner", "detail": detail}
+        mined = "a" * 40
+        result = {"state": "partial", "history_head": mined, "advisories": [advisory],
+                  "unscreened": ["new.py", "generated.py"]}
+        with patch.object(cli.history, "screen", return_value=result):
+            code, report = self.check("--base", self.base, "--estimate", "--qualgen-store", str(self.root))
+        self.assertEqual(code, 0)
+        self.assertEqual(report["qualgen"], result)
+
+        def publish(history_result):
+            with patch.object(cli, "post_comment") as post:
+                cli.publish("example/repo#1", self.head, dict(report, qualgen=history_result))
+            return MarkdownIt("commonmark").render(post.call_args.args[3])
+
+        comment = publish(result)
+        self.assertIn("mined commit " + mined[:12], comment)
+        self.assertEqual(comment.count("History screening was partial."), 1)
+        self.assertIn("could not screen 2 selected files", comment)
+        self.assertNotIn("generated.py", comment)
+        self.assertIn("<strong>Check related files.</strong>", comment)
+        self.assertIn(f"<code>{path}</code>", comment)
+        self.assertIn(f"<code>{' '.join(detail.splitlines())}</code>", comment)
+        self.assertNotIn('<a href="https://example.test">', comment)
+        self.assertEqual(report["qualgen"], result)
+
+        unavailable = dict(result, state="unavailable", advisories=[], unscreened=[])
+        comment = publish(unavailable)
+        self.assertIn("Qualgen history unavailable for this review.", comment)
+        self.assertIn("mined commit " + mined[:12], comment)
+        clean = dict(unavailable, state="complete")
+        self.assertIn("History screening completed with no advisories", publish(clean))
 
     def test_budget_and_reuse(self):
         args = ["--base",self.base]
@@ -280,7 +317,7 @@ class ReviewTest(unittest.TestCase):
         with patch("sys.argv", ["cursor-review", "--repo", str(self.root), "--base", self.base]), \
              contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             self.assertEqual(cli.main(), 2)
-        self.assertIn("REVIEW_MAX_INPUT_TOKENS must be a positive integer", out.getvalue())
+        self.assertIn("REVIEW_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807", out.getvalue())
 
     def test_go_coverage_and_gate(self):
         report = self.root/"go.json"
@@ -293,6 +330,40 @@ class ReviewTest(unittest.TestCase):
         for mismatched in [dict(expected_scans=2), dict(exit_code=0), dict(coverage=[{"state":"could-not-check"}])]:
             report.write_text(json.dumps(dict(value, **mismatched)))
             self.assertEqual(cli.go_report(report, self.head)["state"], "could-not-check")
+
+    def test_malformed_go_report_is_could_not_check(self):
+        report = self.root/"go.json"
+        row = dict(path="example.go", line=4, rule="unused", analyzer="lint", disposition="new")
+        value = dict(schema="go-analysis/v1", source_sha=self.head, state="complete", errors=[],
+                     coverage=[{"state": "complete"}], expected_scans=1, findings=[row],
+                     totals=dict(new=1, worsened=0, existing=0, resolved=0), gate="fail", exit_code=1)
+        unchecked = {"tool": "go-analysis", "state": "could-not-check", "findings": [],
+                     "reason": "Could not read a valid Go analysis report"}
+        no_line = {k: v for k, v in row.items() if k != "line"}
+        for malformed in [[value], "report", dict(value, findings=["x"]), dict(value, findings=[no_line]),
+                          dict(value, findings=[no_line], totals={}),
+                          dict(value, findings=[dict(row, disposition=["new"])]), dict(value, findings={"x": 1}),
+                          dict(value, coverage=["s"]), dict(value, expected_scans="1"),
+                          {k: v for k, v in dict(value, findings=[no_line]).items() if k != "expected_scans"}]:
+            with self.subTest(malformed=malformed):
+                report.write_text(json.dumps(malformed))
+                self.assertEqual(cli.go_report(report, self.head), unchecked)
+        for malformed in [b"{", b"\xff", b"[" * 100_000, json.dumps(dict(value, findings=[
+                dict(row, disposition="bogus"), dict(row, disposition=5)])).encode()]:
+            with self.subTest(malformed=malformed[:20]):
+                report.write_bytes(malformed)
+                self.assertEqual(cli.go_report(report, self.head), unchecked)
+        # A failed or partial run is incomplete, not malformed, whatever it left in its findings.
+        incomplete = {k: v for k, v in unchecked.items() if k != "reason"}
+        for partial in [dict(value, state="failed", findings=None, coverage=None),
+                        dict(value, expected_scans=2, findings=[no_line]),
+                        dict(value, coverage=[{"state": "failed"}], findings=["x"])]:
+            with self.subTest(partial=partial):
+                report.write_text(json.dumps(partial))
+                self.assertEqual(cli.go_report(report, self.head), incomplete)
+        report.write_text(json.dumps(dict(value, findings=[no_line])))
+        code, result = self.check("--base", self.base, "--go-report", str(report))
+        self.assertIn(unchecked, result["checks"], result)
 
     def test_ci_refs(self):
         event = self.root/"event"
@@ -308,6 +379,36 @@ class ReviewTest(unittest.TestCase):
                 self.assertEqual((code,report["head"]),(0,self.head),report)
         self.assertEqual(len(self.calls.read_text().splitlines()),1)
 
+    def test_a_file_that_becomes_a_directory_is_reviewed_locally_and_in_ci(self):
+        # The file's own patch must not take in the diff of the files under the new directory.
+        path = self.root/"config[old]"
+        path.write_text("before = 1\n")
+        self.git("add", "--", path.name)
+        self.git("commit", "-qm", "file")
+        base = self.git("rev-parse", "HEAD")
+        path.unlink()
+        path.mkdir()
+        (path/"option.py").write_text("after = 1\n")
+        self.git("add", "-A", "--", path.name)
+        self.git("commit", "-qm", "directory")
+        head = self.git("rev-parse", "HEAD")
+        # Git settings in the environment must not turn the exact pathspecs back into plain names.
+        for env in ({}, {"GIT_LITERAL_PATHSPECS": "1"}, {"GIT_ICASE_PATHSPECS": "1"}):
+            with self.subTest(env=env), patch.dict(os.environ, env):
+                files = source.local_change(self.root, base, head).files
+                self.assertEqual([(f.path, f.status) for f in files],
+                                 [(path.name, "D"), (f"{path.name}/option.py", "A")])
+                self.assertIn("-before = 1", files[0].patch)
+                self.assertNotIn("after = 1", files[0].patch)
+                self.assertIn("+after = 1", files[1].patch)
+        event = self.root/"event"
+        event.write_text(json.dumps({"pull_request":{"head":{"sha":head},"base":{"sha":base}}}))
+        ci = {"GITHUB_ACTIONS":"true","GITHUB_EVENT_NAME":"pull_request","GITHUB_EVENT_PATH":str(event)}
+        for args, env in ((["--base", base, "--head", head], {}), (["--ci"], ci)):
+            with self.subTest(args=args), patch.dict(os.environ, env):
+                code, report = self.check(*args, "--estimate")
+                self.assertEqual((code, report["state"]), (0, "estimate"), report)
+
     def forge_fixture(self, provider):
         from cursor_pr.config import project_from
         project = project_from(dict(provider=provider, url=f"https://{provider}.com/org/repo",
@@ -320,20 +421,28 @@ class ReviewTest(unittest.TestCase):
         return project, [detail, files, detail]
 
     def test_forge_read_and_post_arguments(self):
+        from unittest.mock import Mock
+        branch = Mock()
+        branch.json.return_value = {"name": "main", "commit": {"id": "b" * 40}}
         for provider in ("github", "gitlab"):
             project, reads = self.forge_fixture(provider)
             with patch.object(cli, "load_config", return_value={project.key: project}), \
                  patch.object(cli, "forge_credentials"), \
+                 patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.com/api/v4"}), \
                  patch.object(source, "run_forge", side_effect=reads) as read, \
+                 patch.object(source, "reviewer_token", return_value="fixture"), \
+                 patch.object(source.httpx, "get", return_value=branch) as http, \
                  patch.object(cli, "post_comment") as post:
                 code, result = self.check("--change", "org/repo#1", "--post")
-                self.assertEqual(code, 0, result)
-                self.assertEqual(result["source"], project.change_url(1))
-                self.assertEqual([call.args[0] for call in read.call_args_list],
-                                 ["change", "change-files", "change-with-description"])
-                self.assertTrue(all(call.args[1] == project and call.kwargs["numbers"] == [1]
-                                    for call in read.call_args_list))
-                self.assertEqual(post.call_args.args[:3], (project, 1, self.head))
+            self.assertEqual(code, 0, result)
+            self.assertEqual(result["source"], project.change_url(1))
+            self.assertEqual([call.args[0] for call in read.call_args_list],
+                             ["change", "change-files", "change-with-description"])
+            self.assertTrue(all(call.args[1] == project and call.kwargs["numbers"] == [1]
+                                for call in read.call_args_list))
+            self.assertEqual(post.call_args.args[:3], (project, 1, self.head))
+            # Only a merge request needs its target branch read for the base commit.
+            self.assertEqual(http.call_count, 2 if provider == "gitlab" else 0)
 
     def test_forge_summary_includes_sibling_contract_evidence_without_model_context(self):
         project, (first, files, last) = self.forge_fixture("github")
@@ -395,6 +504,67 @@ class ReviewTest(unittest.TestCase):
         with patch.object(source, "run_forge", side_effect=[first, files, moved]):
             with self.assertRaisesRegex(source.ReviewError, "Change moved during the forge read"):
                 source.forge_change("org/repo#1", project=project, with_description=True)
+
+    def test_gitlab_base_is_the_target_branch_tip_read_around_the_other_reads(self):
+        from unittest.mock import Mock
+        tip, merge_base = "c" * 40, "d" * 40
+        for provider in ("github", "gitlab"):
+            project, (first, files, last) = self.forge_fixture(provider)
+            # A merge request reports its merge base as baseSha; GitHub's base is the target tip.
+            reported = tip if provider == "github" else merge_base
+            first = dict(first, baseRef="release/stable", baseSha=reported, diffBaseSha=merge_base)
+            last = dict(last, baseRef="release/stable", baseSha=reported, diffBaseSha=merge_base)
+            branch = Mock()
+            branch.json.return_value = {"name": "release/stable", "commit": {"id": tip}}
+            reads, events = [first, files, last, last], []
+
+            def forge_read(verb, *args, **kwargs):
+                events.append(verb)
+                return reads.pop(0)
+
+            def branch_read(*args, **kwargs):
+                events.append("branch")
+                return branch
+
+            with self.subTest(provider=provider), \
+                 patch.dict(os.environ, {"GITLAB_API_BASE": "https://gitlab.com/api/v4"}), \
+                 patch.object(source, "run_forge", side_effect=forge_read), \
+                 patch.object(source, "reviewer_token", return_value="fixture"), \
+                 patch.object(source.httpx, "get", side_effect=branch_read) as http:
+                change = source.forge_change("org/repo#1", project=project, with_description=True)
+                self.assertEqual((change.base, change.base_ref, change.patch_base),
+                                 (tip, "release/stable", merge_base))
+                if provider == "github":
+                    self.assertEqual(events, ["change", "change-files", "change-with-description"])
+                    self.assertEqual(http.call_count, 0)
+                    continue
+                # The merge request names no target tip: the branch is read before the files and after
+                # the last merge request read, and only a tip both reads give is used.
+                self.assertEqual(events, ["change", "branch", "change-files", "change-with-description", "branch"])
+                self.assertEqual(http.call_count, 2)
+                self.assertEqual(http.call_args.args[0],
+                                 "https://gitlab.com/api/v4/projects/org%2Frepo/repository/branches/release%2Fstable")
+                self.assertEqual(http.call_args.kwargs["headers"], {"PRIVATE-TOKEN": "fixture"})
+                self.assertFalse(http.call_args.kwargs["follow_redirects"])
+                moved = Mock()
+                moved.json.return_value = {"name": "release/stable", "commit": {"id": "e" * 40}}
+                for later in (moved, source.httpx.ConnectError("down")):
+                    with self.subTest(later=later), \
+                         patch.object(source, "run_forge", side_effect=[first, files, last, last]), \
+                         patch.object(source.httpx, "get", side_effect=[branch, later]):
+                        change = source.forge_change("org/repo#1", project=project, with_description=True)
+                    # A tip that moved during the read, or a branch that could not be read, is no
+                    # evidence; the merge base the forge reported still is.
+                    self.assertEqual((change.base, change.patch_base, change.head), ("", merge_base, self.head))
+        # A merge request that names no target branch has no target commit: its merge base is not one.
+        project, (first, files, last) = self.forge_fixture("gitlab")
+        first = dict(first, baseRef=None, baseSha="d" * 40, diffBaseSha="d" * 40)
+        last = dict(last, baseRef=None, baseSha="d" * 40, diffBaseSha="d" * 40)
+        with patch.object(source, "run_forge", side_effect=[first, files, last]), \
+             patch.object(source.httpx, "get") as http:
+            change = source.forge_change("org/repo#1", project=project)
+        self.assertEqual((change.base, change.base_ref, change.patch_base), ("", "", "d" * 40))
+        self.assertEqual(http.call_count, 0)
 
     def test_force_push_rebuilds_the_diff_before_posting_inline(self):
         from cursor_pr import inline, poll

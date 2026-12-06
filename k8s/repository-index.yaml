@@ -1,0 +1,64 @@
+# Companion to k8s/pr-agent.yaml. Apply after setup has created projects.json
+# and the review cache; see k8s/README.md under Repository index.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: pr-agent-repository-index
+  namespace: pr-agent
+spec:
+  schedule: "17 2 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 3600
+      template:
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          # The reviewer's state and repos PVCs are ReadWriteOnce.
+          affinity:
+            podAffinity:
+              requiredDuringSchedulingIgnoredDuringExecution:
+                - labelSelector:
+                    matchLabels:
+                      app.kubernetes.io/name: pr-agent
+                  topologyKey: kubernetes.io/hostname
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: index
+              image: ghcr.io/medici-finance/assay-pr-agent:main
+              imagePullPolicy: Always
+              command: ["cursor-review-index"]
+              # Below activeDeadlineSeconds, so the run ends on its own and releases removed projects.
+              args: ["--projects", "/config/projects.json", "--cache-dir", "/cache", "--time-limit", "3300"]
+              resources:
+                requests: {cpu: 100m, memory: 128Mi}
+                limits: {cpu: "1", memory: 512Mi}
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                # SQLite spills sorts and statement journals to temporary files.
+                - {name: tmp, mountPath: /tmp}
+                - {name: state, mountPath: /config/projects.json, subPath: projects.json, readOnly: true}
+                - {name: state, mountPath: /cache, subPath: cache}
+                - {name: repos, mountPath: /repos, readOnly: true}
+          volumes:
+            - name: tmp
+              emptyDir:
+                sizeLimit: 1Gi
+            - name: state
+              persistentVolumeClaim: {claimName: pr-agent-state}
+            - name: repos
+              persistentVolumeClaim: {claimName: pr-agent-repos, readOnly: true}

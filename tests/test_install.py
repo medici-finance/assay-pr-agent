@@ -111,8 +111,9 @@ else:
 
     def test_browser_auth_origin_and_stale_answers(self):
         with tempfile.TemporaryDirectory() as tmp:
+            # No terminal on stdin: the installer then prints no hint about typing q, which this test never types.
             child = subprocess.Popen(["cursor-review-container", "setup", "--web", "--state-dir", tmp],
-                                     stdout=subprocess.PIPE, text=True, env=FREE_PORT)
+                                     stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, env=FREE_PORT)
             try:
                 # The console prints a fresh random key per wizard session; the URL carries nothing.
                 def read_line():
@@ -182,8 +183,9 @@ else:
         (bundle / "settings.json").write_text(json.dumps({"settings": {"REVIEW_PROVIDER": "codex", "REVIEW_AUTH_MODE": "api-key"},
                                                           "projects": [], "secrets": {"CODEX_API_KEY": "codex.key"}}))
         (state / "setup").symlink_to(bundle.name)
+        # No terminal on stdin, so the installer prints no hint about typing q; these tests never type it.
         child = subprocess.Popen(["cursor-review-container", "setup", "--web", "--state-dir", str(state)],
-                                 stdout=subprocess.PIPE, text=True, env=FREE_PORT)
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True, env=FREE_PORT)
         self.addCleanup(child.stdout.close)
         self.addCleanup(child.wait, timeout=5)
         self.addCleanup(child.terminate)
@@ -339,7 +341,7 @@ document.addEventListener("DOMContentLoaded", async () => {
         self.assertEqual(request("POST", "/setting", {k: v for k, v in headers.items() if k != "Cookie"}, change)[0], 401)
         self.assertEqual(request("POST", "/setting", headers, stale)[0], 409)
         rejected = json.dumps({"id": view["id"], "name": "REVIEW_MAX_INPUT_TOKENS", "value": "0"})
-        self.assertEqual(request("POST", "/setting", headers, rejected), (400, b'{"error": "Enter a positive integer"}', None))
+        self.assertEqual(request("POST", "/setting", headers, rejected), (400, f'{{"error": "Enter an integer from 1 to {2**63 - 1}"}}'.encode(), None))
         bundle = (state / "setup").readlink()
         status, body, _ = request("POST", "/setting", headers, change)
         self.assertEqual(status, 200)

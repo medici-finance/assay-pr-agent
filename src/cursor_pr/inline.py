@@ -22,7 +22,7 @@ import httpx
 
 from . import forge_status, providers, severity
 from .credentials import private_file
-from .scanners import fence, safe_path
+from .scanners import fence, redact, safe_path
 from .setup import state_dir
 from .source import ReviewError, publication, reviewer_token, run_forge, valid_sha, withheld_identifiers
 
@@ -51,21 +51,31 @@ class Progress:
 
 def comments(value, *, withheld=()):
     """(path, line, body, display prefix) per placeable model finding, plus the refusal count."""
-    rows, seen, left = [], set(), 0
-    for f in sorted(value["findings"], key=severity.rank):
+    rows, seen, placed, left = [], set(), set(), 0
+    # The cap is the line-comment budget: a finding past it is in the summary and its follow-ups only.
+    # A finding the forge helper refused in the summary is not sent again here.
+    for f in sorted((f for f in value["findings"] if not f.get("beyond_cap") and not f.get("refused")),
+                    key=severity.rank):
         line = f["line"]
-        if not (safe_path(f["path"]) and type(line) is int and line > 0 and isinstance(f["title"], str) and f["title"].strip()
+        # An F1 finding whose path the forge cannot represent is reported only in the summary.
+        if not (f.get("anchored", True) and safe_path(f["path"]) and type(line) is int and line > 0
+                and isinstance(f["title"], str) and f["title"].strip()
                 and isinstance(f["message"], str) and f["message"].strip()):
             left += 1
             continue
-        body = "\n\n".join(fence(part, cap) for part, cap in zip((f["title"], f["message"]), CAPS))
+        body = "\n\n".join(fence(redact(part, withheld), cap) for part, cap in zip((f["title"], f["message"]), CAPS))
         identity = (f["path"], line, body)
         # Two findings can read the same on one line, for example when only their end lines differ
-        # or titles share the capped prefix. A severity label does not create a new thread.
+        # or titles share the capped prefix. A severity label does not create a new thread. A twin
+        # whose own title and message the placed comment already carries is neither refused nor
+        # left out; one whose text was cut to match is left out.
+        text = (f["path"], line, *(fence(redact(part, withheld)) for part in (f["title"], f["message"])))
         if identity in seen:
-            left += 1
+            left += text not in placed
+            placed.add(text)
             continue
         seen.add(identity)
+        placed.add(text)
         rows.append((*identity, severity.label(f, withheld=withheld)))
     return rows, left
 

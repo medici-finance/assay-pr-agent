@@ -9,8 +9,9 @@ from urllib.parse import quote, urlsplit
 import httpx
 
 from . import severity
+from .receipt import attribution as footer_line
 from .gitlab_tls import client_options
-from .scanners import fence, safe_path
+from .scanners import fence, redact, safe_path
 from .source import ReviewError, check_publication, reviewer_token, withheld_identifiers
 
 log = logging.getLogger(__name__)
@@ -78,20 +79,25 @@ def annotation_rows(findings, withheld):
     rows = []
     for f in sorted(findings, key=severity.rank):
         line, end, title, message = f["line"], f.get("end_line"), f["title"], f["message"]
-        if not (safe_path(f["path"]) and type(line) is int and line > 0
+        # An annotation carries the real path, which cannot be redacted: a path redaction would change gets none.
+        if not (f.get("anchored", True) and safe_path(f["path"]) and redact(f["path"], withheld) == f["path"]
+                and type(line) is int and line > 0
                 and isinstance(title, str) and title.strip() and isinstance(message, str) and message.strip()):
             continue
         label = severity.label(f, withheld=withheld)
         rows.append({"path": f["path"], "start_line": line, "end_line": end if type(end) is int and end >= line else line,
                      "annotation_level": ANNOTATION_LEVELS.get(severity.value(f), "warning"),
-                     "message": f"{label}{fence(title, 255)}. {fence(message, 700)}"})
+                     "message": f"{label}{fence(redact(title, withheld), 255)}. {fence(redact(message, withheld), 700)}"})
     # GitHub renders annotations as Markdown, so each untrusted value sits in its own code span.
     return rows
 
 
 def annotations(value, *, withheld=()):
-    """Model annotations ranked and capped as they always were; policy findings take only the slots left over."""
-    rows = annotation_rows(value["findings"], withheld)[:ANNOTATIONS]
+    """Model annotations ranked and capped as they always were; policy findings take only the slots left over.
+    Only the findings within the cap: the ones past it are in the review comment, the JSON report and SARIF, and
+    as annotations they could take the check run past what the forge helper publishes."""
+    rows = annotation_rows([f for f in value["findings"] if not f.get("beyond_cap") and not f.get("refused")],
+                           withheld)[:ANNOTATIONS]
     spare = ANNOTATIONS - len(rows)
     return rows + annotation_rows(value.get("policy_findings", []), withheld)[:spare]
 
@@ -109,10 +115,32 @@ def request_external_id(args, head):
     return rerun_external_id(-int(request[2]), head)
 
 
+def attribution(value):
+    """The posted comment's attribution line: the agent version and the models the review used, names quoted."""
+    receipt = value.get("receipt")
+    return "\n\n" + footer_line(receipt) if isinstance(receipt, dict) and "agent_version" in receipt else ""
+
+
+def limit_note(value):
+    """Fixed text and counts, when model findings past the cap have no annotation, and when a review could post
+    some of them in no comment because its summary already had every follow-up it may have."""
+    past = sum(bool(f.get("beyond_cap")) for f in value["findings"])
+    if not past:
+        return ""
+    note = (f"\n\nAnnotations mark the model findings within the cap only; the {past} past it have none. "
+            "The JSON report and the SARIF log list every finding.")
+    follow_ups = value.get("follow_ups")
+    if isinstance(follow_ups, dict) and type(left := follow_ups.get("not_posted")) is int and left > 0:
+        note += (f" {left} of them {'were' if left > 1 else 'was'} not posted in any comment: the review comment "
+                 "already has its follow-up comments.")
+    return note
+
+
 def github(value, url, title, detail, head, *, withheld=(), external_id=None):
     body = {"name": NAME, "head_sha": head, "status": "completed",
             "conclusion": "success" if value["state"] in COMPLETE else "failure", "details_url": url,
-            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}",
+            "output": {"title": title, "summary": f"Assay PR Agent review of {head}\n\n{detail}{limit_note(value)}"
+                                                  f"{attribution(value)}",
                        "annotations": annotations(value, withheld=withheld)}}
     if external_id is not None:
         body["external_id"] = external_id  # Lets a failed rerun tell its own check from another review's.

@@ -4,17 +4,20 @@ import logging
 import os
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
 import time
 
+from . import code_intel_warm, failures
 from .manager import ConfigurationWatch
 from .gitlab_tls import local_url
-from .config import load_config
+from .config import MAX_INTERVAL_SECONDS, load_config
 from .credentials import forge_credentials
-from .setup import apply_saved_setup, state_dir
+from .setup import apply_saved_setup, saved_integer, state_dir
 from .source import complete_history, git, reviewer_token_file, ReviewError
 
 log = logging.getLogger(__name__)
+SYNC = failures.Throttle()
 # History fetched with a change head, so its merge base with the synced branch can be found.
 CHANGE_DEPTH = 50
 
@@ -118,20 +121,37 @@ def main():
     state = state_dir().resolve()
     marker = Path("/tmp/sync-ready")
     marker.unlink(missing_ok=True)
+    # The watch starts before any setting is read, so a save made meanwhile is either read or seen as a change.
     watch = ConfigurationWatch(state)
+    try:
+        seconds = saved_integer(state, "REVIEW_SYNC_SECONDS", 120, MAX_INTERVAL_SECONDS)
+    except ValueError as err:
+        print(f"Sync configuration: {err}", file=sys.stderr)
+        return 2
     apply_saved_setup(state, sync_only=True)
-    projects = load_config(state)
-    seconds = int(os.getenv("REVIEW_SYNC_SECONDS", "120"))
-    if seconds < 1:
-        raise ValueError("REVIEW_SYNC_SECONDS must be positive")
+    try:
+        projects = load_config(state)
+    except ValueError as err:
+        print(f"Sync configuration: {err}", file=sys.stderr)
+        return 2
+    # Off unless configured: each synced head is then handed to code-intel to index ahead of review.
+    warmer = code_intel_warm.warmer()
     with forge_credentials(projects):
         while not watch.changed():
             for project in projects.values():
                 try:
                     sync_project(project, state)
+                    SYNC.recovered(project.key)
+                    if warmer is not None and project.managed:
+                        warmer.submit(project, code_intel_warm.head(project.checkout))
                 except (OSError, subprocess.SubprocessError, ReviewError) as err:
-                    # str() names the cause: a ReviewError carries the forge helper's reason.
-                    log.warning("Repository sync failed for %s (%s: %s); retrying", project.key, type(err).__name__, err)
+                    # The detail names the cause: a ReviewError carries the forge helper's reason. An outage
+                    # fails every cycle, so it is said once, and again when its cause changes or it lasts.
+                    category, detail = failures.classify(err)
+                    # An unnamed failure is logged every time, as before: its cause may change from one to the next.
+                    # Each failure is noted, so that the same cause after another one is said again.
+                    if SYNC(project.key, category) or category == failures.INTERNAL:
+                        log.warning("Repository sync failed for %s: %s (%s); retrying", project.key, category, detail)
             if all(p.checkout.is_dir() for p in projects.values()):
                 marker.touch(mode=0o600)
             watch.wait(seconds)

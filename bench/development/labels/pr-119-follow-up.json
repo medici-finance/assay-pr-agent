@@ -1,0 +1,20 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "pr-119-follow-up",
+ "defects": [
+  {
+   "id": "D1",
+   "path": "src/cursor_pr/forge_status.py",
+   "lines": [
+    79,
+    79
+   ],
+   "severity": "medium",
+   "note": "Policy findings sorted together with model findings before the annotation cap could displace a model annotation."
+  }
+ ],
+ "later_fix": {
+  "pull_request": 128,
+  "review": "https://github.com/medici-finance/assay-pr-agent/pull/119"
+ }
+}

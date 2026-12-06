@@ -7,6 +7,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from markdown_it import MarkdownIt
+
 from cursor_pr import history
 
 COUPLED = "historically coupled to beta.py, gamma.py, not in this screened set — check that partner too"
@@ -82,6 +84,15 @@ class HistoryTests(unittest.TestCase):
         with patch.dict(os.environ, {"REVIEW_QUALGEN_INTERVAL_SECONDS": "0"}):
             self.assertEqual(history.interval(), 0)
 
+    def test_interval_longer_than_a_year_is_refused(self):
+        # Accepted, a huge interval would end the miner thread at its first sleep.
+        with patch.dict(os.environ, {"REVIEW_QUALGEN_INTERVAL_SECONDS": "31536000"}):
+            self.assertEqual(history.interval(), 31536000)
+        for value in ("31536001", str(10**10), "-1", "daily", "9" * 5000):
+            with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_QUALGEN_INTERVAL_SECONDS": value}), \
+                 self.assertRaisesRegex(ValueError, "^REVIEW_QUALGEN_INTERVAL_SECONDS must be an integer from 0 to 31536000$"):
+                history.interval()
+
     def answer(self, head, *files, **more):
         return json.dumps({"schema_version": "qualgen-check-v1", "repo_head": head, "files": list(files), "extensions": {}} | more)
 
@@ -105,7 +116,14 @@ class HistoryTests(unittest.TestCase):
         self.assertEqual(result["advisories"], [
             dict(coupled, path="-source[1].py"), dict(rot, path="-source[1].py"), dict(rot, path="gone[1].py"),
             {"path": "partner.py", "kind": "kind-of-a-later-release", "detail": "shown as it is"}])
-        self.assertEqual(history.summary(result)[-1], "- ` gone[1].py — insufficient history or unable to screen `")
+        lines = history.summary(result)
+        self.assertEqual(lines[1], "History screening was partial. Qualgen could not screen 1 selected file.")
+        self.assertTrue(lines[2].startswith("- **Check related files.**"))
+        self.assertIn(COUPLED, lines[2])
+        self.assertIn("**Check broken references.**", lines[3])
+        self.assertIn("**Review this history notice.**", lines[5])
+        self.assertIn("` kind-of-a-later-release — shown as it is `", lines[5])
+        self.assertEqual(len(lines), 6)
         # reference-rot was read from the checkout, which is at another commit than the one reviewed.
         with patch.object(history, "qualgen", return_value=self.answer("b" * 40, *files)):
             elsewhere = history.screen(self.repo, self.store, paths, head)
@@ -121,7 +139,161 @@ class HistoryTests(unittest.TestCase):
         with patch.object(history, "qualgen", return_value=self.answer(head, dict(path="partner.py", could_not_screen=False, advisories=[]))):
             quiet = history.screen(self.repo, self.store, {"partner.py"}, head)
         self.assertEqual((quiet["state"], quiet["unscreened"]), ("complete", []))
-        self.assertEqual(history.summary(quiet)[-1], "No historical advisories for the selected files.")
+        self.assertEqual(history.summary(quiet)[-1], "History screening completed with no advisories for the selected files.")
+
+    def test_summary_limits_rows_and_evidence_and_explains_the_hotspot(self):
+        detail = "hotspot percentile 0.70 (above the median) — use a stronger execution tier on this change"
+        hotspot = {"kind": "stronger-tier", "path": "hot.py", "detail": detail}
+        coverage = {"kind": "add-coverage", "path": "src.py", "detail": "x" * 600}
+        result = {"state": "complete", "unscreened": [], "advisories": [hotspot, *[coverage] * 23]}
+        lines = history.summary(result)
+        self.assertEqual(lines[1], "History screening completed for the selected files.")
+        self.assertIn("ranked above the median for this screen. Choose the review tier based on the change itself.", lines[2])
+        self.assertIn(f"Qualgen reported ` {detail} `", lines[2])
+        self.assertIn("Check regression coverage", lines[3])
+        self.assertLess(len(lines[3]), 510)
+        self.assertEqual(len(lines), 23)
+        self.assertEqual(lines[-1], "4 additional Qualgen entries omitted from this comment.")
+        self.assertEqual(result["advisories"][1]["detail"], "x" * 600)
+
+    def test_coupling_summary_keeps_the_last_partner_when_the_action_would_clip_it(self):
+        partners = [f"tests/integration/test_partner_{index}_flows.py" for index in range(8)]
+        partners.append("tests/test_last_partner.py")
+        detail = f"historically coupled to {', '.join(partners)}, not in this screened set — check that partner too"
+        advisory = {"kind": "coupling-partner", "path": "history.py", "detail": detail}
+        result = {"state": "complete", "unscreened": [], "advisories": [advisory]}
+
+        row = history.summary(result)[2]
+        self.assertEqual(row, f"- Check related files: ` history.py ` — ` {detail} `")
+        self.assertLessEqual(len(row), 500)
+        self.assertEqual(result["advisories"][0]["detail"], detail)
+
+        advisory["detail"] += " " + "`" * 500
+        row = history.summary(result)[2]
+        spans = [child.content for token in MarkdownIt("commonmark").parse(row)
+                 for child in (token.children or ()) if child.type == "code_inline"]
+        self.assertEqual(len(spans), 2)
+        self.assertIn(partners[-1], spans[1])
+        self.assertLessEqual(len(row), 500)
+
+    def test_summary_distinguishes_long_paths(self):
+        for depth in (9, 40):
+            common = "a-deep-directory/" * depth
+            paths = [common + name for name in ("first.py", "second.py")]
+            advices = [{"kind": "reference-rot", "path": path, "detail": "names gone.md"} for path in paths]
+            result = {"state": "complete", "unscreened": [], "advisories": advices}
+
+            for path, row in zip(paths, history.summary(result)[2:]):
+                with self.subTest(path=path):
+                    if depth == 9:
+                        self.assertIn(f"` {path} `", row)
+                    else:
+                        self.assertIn(f"/{Path(path).name} `", row)
+                        self.assertIn("` a-deep-directory/", row)
+                        self.assertIn("…", row)
+                    self.assertIn("names gone.md", row)
+                    self.assertLessEqual(len(row), 500)
+
+    def test_summary_distinguishes_long_paths_with_a_shared_tail(self):
+        for kind, detail in (("reference-rot", "names gone.md"), ("coupling-partner", COUPLED * 5)):
+            for marks in ("", "`" * 90):
+                tail = "a-deep-directory/" * 40 + (marks + "/" if marks else "") + "same.py"
+                roots = ("first/", "second/")
+                advisories = [{"kind": kind, "path": root + tail, "detail": detail} for root in roots]
+                result = {"state": "complete", "unscreened": [], "advisories": advisories}
+
+                for root, row in zip(roots, history.summary(result)[2:]):
+                    with self.subTest(kind=kind, root=root, backticks=bool(marks)):
+                        spans = [child.content for token in MarkdownIt("commonmark").parse(row)
+                                 for child in (token.children or ()) if child.type == "code_inline"]
+                        self.assertTrue(spans[0].startswith(root), spans[0])
+                        self.assertTrue(spans[0].endswith("/same.py"), spans[0])
+                        self.assertIn("…", spans[0])
+                        self.assertLessEqual(len(row), 500)
+
+    def test_summary_distinguishes_paths_that_differ_only_in_the_middle(self):
+        detail = "names " + "removed-target.md, " * 16
+        for depth in (5, 40):
+            prefix = "shared-start/" * depth
+            suffix = "/shared-end" * depth + "/source.py"
+            paths = [prefix + directory + suffix for directory in ("first", "second")]
+            advisories = [{"kind": "reference-rot", "path": path, "detail": detail} for path in paths]
+            result = {"state": "complete", "unscreened": [], "advisories": advisories}
+
+            rows = history.summary(result)[2:]
+            self.assertNotEqual(rows[0], rows[1])
+            for path, row in zip(paths, rows):
+                self.assertIn(detail.strip(), row)
+                self.assertLessEqual(len(row), 500)
+                if depth == 5:
+                    self.assertIn(f"` {path} `", row)
+                else:
+                    self.assertIn("…", row)
+                    self.assertIn("/source.py", row)
+                    self.assertRegex(row, r"\(path [0-9a-f]{10}\)")
+
+    def test_reference_rot_summary_reserves_space_for_a_short_stale_target(self):
+        path = "nested-directory/" * 26 + "source.md"
+        detail = "names removed-reference-target.md"
+        advisory = {"kind": "reference-rot", "path": path, "detail": detail}
+        result = {"state": "complete", "unscreened": [], "advisories": [advisory]}
+
+        row = history.summary(result)[2]
+        self.assertIn(f"` {detail} `", row)
+        self.assertIn("/source.md", row)
+        self.assertRegex(row, r"[(]path [0-9a-f]{10}[)]")
+        self.assertLessEqual(len(row), 500)
+        self.assertEqual(result["advisories"][0]["detail"], detail)
+
+    def test_reference_rot_summary_keeps_late_targets_in_long_evidence(self):
+        first = "docs/[stale-guide](missing.md)"
+        last = "docs/removed-`last-reference.md"
+        detail = f"names {first}, " + "docs/another-removed-reference.md, " * 20 + last
+        advisory = {"kind": "reference-rot", "path": "guide.md", "detail": detail}
+        result = {"state": "complete", "unscreened": [], "advisories": [advisory]}
+
+        row = history.summary(result)[2]
+        tokens = [child for token in MarkdownIt("commonmark").parse(row) for child in (token.children or ())]
+        spans = [child.content for child in tokens if child.type == "code_inline"]
+        self.assertEqual(len(spans), 2)
+        self.assertIn(first, spans[1])
+        self.assertTrue(spans[1].endswith(last), spans[1])
+        self.assertIn("…", spans[1])
+        self.assertFalse(any(child.type == "link_open" for child in tokens))
+        self.assertLessEqual(len(row), 500)
+        self.assertEqual(result["advisories"][0]["detail"], detail)
+
+    def test_coupling_summary_keeps_partner_evidence_when_the_source_path_is_long(self):
+        path = "a-deep-directory/" * 40 + "distinct_source.py"
+        for count, last_partner in ((8, "tests/test_last_partner.py"), (9, "tests/test_last`_partner.py")):
+            partners = [f"tests/integration/test_partner_{index}_flows.py" for index in range(count)]
+            detail = f"historically coupled to {', '.join([*partners, last_partner])}, not in this screened set"
+            result = {"state": "complete", "unscreened": [], "advisories": [
+                {"kind": "coupling-partner", "path": path, "detail": detail}
+            ]}
+
+            with self.subTest(last_partner=last_partner):
+                row = history.summary(result)[2]
+                self.assertIn("distinct_source.py", row)
+                self.assertIn(partners[0], row)
+                self.assertIn(last_partner, row)
+                self.assertLessEqual(len(row), 500)
+
+    def test_coupling_summary_keeps_a_readable_source_path_with_long_evidence(self):
+        path = "packages/review_agent/scanners/qualgen_signals/fixtures/open_request/metadata.py"
+        first = "tests/test_first_partner.py"
+        last = "tests/test_last_partner.py"
+        detail = f"historically coupled to {first}, " + "tests/test_other_partner.py, " * 24 + last
+        result = {"state": "complete", "unscreened": [], "advisories": [
+            {"kind": "coupling-partner", "path": path, "detail": detail}
+        ]}
+
+        row = history.summary(result)[2]
+        self.assertIn(f"` {path} `", row)
+        self.assertIn(first, row)
+        self.assertIn(last, row)
+        self.assertIn("…", row)
+        self.assertLessEqual(len(row), 500)
 
     def test_an_answer_in_another_format_leaves_the_screen_unavailable(self):
         head = self.snapshot()
@@ -150,7 +322,7 @@ class HistoryTests(unittest.TestCase):
                 # None of it is used: not the entries that would have been readable either.
                 self.assertEqual(result, {"state": "unavailable", "advisories": [], "unscreened": [], "history_head": head,
                                           "reason": "unsupported-format"})
-                self.assertEqual(history.summary(result), [
+                self.assertEqual(history.summary(result), [f"Qualgen history advisories (mined commit {head[:12]})",
                     "Qualgen history unavailable for this review. The installed Qualgen does not answer in the format this reviewer reads."])
                 # One warning, and neither it nor the summary repeats what Qualgen printed.
                 self.assertEqual(len(logs.output), 1)
@@ -173,7 +345,8 @@ class HistoryTests(unittest.TestCase):
                     self.assertNoLogs(history.log, level="WARNING"):
                 result = history.screen(self.repo, self.store, {"partner.py"}, head)
             self.assertEqual(result, {"state": "unavailable", "advisories": [], "unscreened": [], "history_head": head})
-        self.assertEqual(history.summary(result), ["Qualgen history unavailable for this review."])
+        self.assertEqual(history.summary(result), [f"Qualgen history advisories (mined commit {head[:12]})",
+                                                   "Qualgen history unavailable for this review."])
 
     def test_only_an_entry_for_exactly_the_path_asked_about_counts(self):
         head = self.snapshot()

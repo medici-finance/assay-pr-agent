@@ -1,0 +1,24 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "pr-123-follow-up",
+ "split": "development",
+ "family": "assay-pr-agent#123",
+ "about": "Head of merged pull request #123 of this repository, whose deployed review raised a finding fixed later. The title is the one the change carried; its description is left out because it was edited after review.",
+ "commands": [
+  "regular",
+  "mid",
+  "max"
+ ],
+ "source": {
+  "git": {
+   "repository": "self",
+   "base": "8b707b896fc7076b7a67dab6454f27906b0d386d",
+   "head": "9254e79f58c1b21c2d867a9a07fdd3f3d3a78520"
+  }
+ },
+ "context": {
+  "title": "Follow-ups from #36",
+  "target_is_default_branch": true
+ },
+ "history_cutoff": "9254e79f58c1b21c2d867a9a07fdd3f3d3a78520"
+}

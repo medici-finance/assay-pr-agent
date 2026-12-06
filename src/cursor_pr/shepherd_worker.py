@@ -16,11 +16,11 @@ import time
 
 import httpx
 
-from . import gitlab_tls, shepherd_behavior
+from . import buildinfo, failures, gitlab_tls, providers, receipt, shepherd_behavior
 from .setting_references import repeated_notice, resolved_groups
-from .config import load_config
+from .config import MAX_INTERVAL_SECONDS, load_config, shepherd_input_tokens
 from .credentials import private_directory, durable_private_file, validate_token
-from .setup import max_input_tokens, state_dir
+from .setup import max_input_tokens, saved_integer, state_dir
 from .shepherd_evidence import FIELDS, complete_review, corroborated, open_policy_findings
 from .shepherd_forge import Budget, Forge, Handoff
 from .shepherd_git import Workspace
@@ -34,6 +34,25 @@ from .shepherd_settings import SettingsUnavailable, ensure_current, locked_setti
 
 log = logging.getLogger(__name__)
 
+
+
+def repair_agent(commit, result):
+    """What the repair notice names: the agent version, the provider and the model(s) that proposed `commit`."""
+    models = result.models if isinstance(getattr(result, "models", None), tuple) else ()
+    names = [name for name in models if isinstance(name, str) and name]
+    configured = providers.public_model(os.getenv("REVIEW_MODEL") or "") or ""
+    if not names and configured and configured.lower() != "auto":
+        names = [configured]
+    return {"commit": commit, "agent_version": buildinfo.version(), "provider": providers.provider(),
+            **receipt.models_record(names or [None])}
+
+
+def repair_attribution(record, commit, kind):
+    """The notice's last line for a pushed repair whose proposal the journal recorded, else None."""
+    agent = record.get("repair_agent")
+    if kind != "repair" or not isinstance(agent, dict) or agent.get("commit") != commit:
+        return None
+    return receipt.attribution(agent, lead="Repair proposed by")
 
 class Worker:
     def __init__(self, queue, forge, directory, workspace, budget, total, attempts, paths):
@@ -233,6 +252,15 @@ class Worker:
                         reason = {"over-budget": "The attempt or token budget is exhausted.",
                                   "needs-human": "The findings require a maintainer's edit.",
                                   "unavailable": "The configured repair provider is unavailable."}
+                        if result.status == "unavailable":
+                            # The cause in fixed words on the change; its detail only in this log.
+                            category, detail = result.failure
+                            failures.report(category, log, provider=os.getenv("REVIEW_PROVIDER", "cursor"),
+                                            forge=self.forge.project.provider,
+                                            change=f"{self.forge.project.slug}#{job[1]}", detail=detail,
+                                            subject="repair failed")
+                            if cause := failures.sentence(category):
+                                raise Handoff(reason["unavailable"] + " " + cause)
                         raise Handoff(reason[result.status])
                     if isinstance(self.queue, RemoteQueue):
                         if not isinstance(result.patch, bytes) or not 0 < len(result.patch) <= MAX_DIFF:
@@ -251,7 +279,8 @@ class Worker:
                     kind = "repair"
                     resolved = resolved_groups(groups, repo.repo, snap.head, commit, result.path)
                     update = {"repaired_feedback": feedback_keys,
-                              "repaired_setting_groups": sorted(known_groups | resolved)}
+                              "repaired_setting_groups": sorted(known_groups | resolved),
+                              "repair_agent": repair_agent(commit, result)}
                 # Each parent read has its own bounded budget, which starts after its required reads.
                 parent_deadline = Budget(Forge.TARGETED_SECONDS) if self.forge.targeted else None
                 verified = self.check(job, snap, parent_deadline)
@@ -331,7 +360,8 @@ class Worker:
                        if self.queue.requester(job) is not None else "Adoption ended.")
         self.queue.settle_push(job, commit)
         self.remember_push(job, record, commit, kind)
-        self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.")
+        self.notify(job, f"Pushed {kind} commit `{commit}`. {disposition} Undo with `{undo}`.",
+                    footer=repair_attribution(record, commit, kind))
 
     def observation_path(self, job, candidate):
         project = hashlib.sha256(job[0].encode()).hexdigest()
@@ -443,11 +473,12 @@ class Worker:
             except (Handoff, httpx.HTTPError, ValueError, TypeError, KeyError, OSError, RecursionError, sqlite3.Error):
                 log.warning("Could not reconcile inactive shepherd push on %s %s", project, number)
 
-    def notify(self, job, message, *, usage=None):
+    def notify(self, job, message, *, usage=None, footer=None):
         try:
             attempts, tokens = usage if usage is not None else self.queue.usage(job)
             self.forge.notice(job[1], f"Assay PR Shepherd · request {job[2]}\n\n{message}\n\n"
-                              f"Repair attempts: {attempts}. Reserved input tokens: {tokens}.")
+                              f"Repair attempts: {attempts}. Reserved input tokens: {tokens}."
+                              + (f"\n\n{footer}" if footer else ""))
             return True
         except (ValueError, KeyError, TypeError, Handoff, httpx.HTTPError, sqlite3.Error):
             log.warning("Could not publish shepherd receipt for %s %s", *job[:2])
@@ -459,6 +490,7 @@ class Worker:
         for number, comment, state, reason, head in self.queue.pending_receipts():
             job = self.forge.project.key, number, comment
             recovery = state in RECOVERY_RECEIPTS
+            footer = None
             if recovery:
                 event, message = f"{state}:{head}", reason
             else:
@@ -474,6 +506,7 @@ class Worker:
                         record = {}
                     if pushed:
                         self.remember_push(job, record, head, state)
+                        footer = repair_attribution(record, head, state)
                     else:
                         record.update(state=state, reason=reason)
                         self.save(job, record)
@@ -486,7 +519,7 @@ class Worker:
             if recovery and not self.queue.receipt_current(job, event):
                 continue
             # Handoff state can still change after the fence while the forge accepts the post.
-            if self.notify(job, message, usage=usage):
+            if self.notify(job, message, usage=usage, footer=footer):
                 self.queue.delivered(job, event)
 
     def finish(self, job, record, state, reason, snap):
@@ -550,8 +583,14 @@ def main():
     args = parser.parse_args()
     if args.recheck and not all(positive(n) for n in args.recheck):
         parser.error("--recheck expects positive GitHub change and adoption comment IDs")
-    directory = private_directory(os.environ["SHEPHERD_STATE_DIR"])
     state = state_dir()
+    if not (args.once or args.recheck):
+        # Only the continuous loop waits; a single poll or a recheck never reads the interval.
+        try:
+            interval = saved_integer(state, "REVIEW_POLL_SECONDS", 120, MAX_INTERVAL_SECONDS)
+        except ValueError as err:
+            parser.exit(2, f"Shepherd configuration: {err}\n")
+    directory = private_directory(os.environ["SHEPHERD_STATE_DIR"])
     project = load_config(state)[os.environ["SHEPHERD_PROJECT"]]
     prefix = os.environ["SHEPHERD_BRANCH_PREFIX"]
     if not prefix.endswith("/") or prefix.startswith("/") or prefix == "refs/heads/":
@@ -563,10 +602,10 @@ def main():
     if targeted is None:
         raise ValueError(f"{shepherd_behavior.CONFIG} must be a JSON object")
     budget = max_input_tokens(state)
-    total = int(os.getenv("SHEPHERD_MAX_INPUT_TOKENS", budget * 5))
+    total = shepherd_input_tokens(budget)
     attempts = int(os.getenv("SHEPHERD_MAX_ATTEMPTS", "2"))
-    if not 0 < attempts <= 5 or not 0 < total < 2**63:
-        raise ValueError("Use a positive token ceiling and one to five repair attempts")
+    if not 0 < attempts <= 5:
+        raise ValueError("Use one to five repair attempts")
     paths = json.loads(os.getenv("SHEPHERD_REPAIR_PATHS", "[]"))
     if not isinstance(paths, list) or any(not isinstance(path, str) or not path for path in paths):
         raise ValueError("SHEPHERD_REPAIR_PATHS must be a JSON list of approved source paths")
@@ -630,7 +669,7 @@ def main():
                     raise
             if args.once:
                 break
-            time.sleep(max(1, int(os.getenv("REVIEW_POLL_SECONDS", "120"))))
+            time.sleep(interval)
 
 
 if __name__ == "__main__":

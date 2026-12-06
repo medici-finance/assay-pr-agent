@@ -8,7 +8,8 @@ import json
 import re
 import unicodedata
 
-from . import receipt
+from . import failures, receipt
+from .more_findings import plural
 from .engine import model_text
 from .providers import LABELS
 from .scanners import fence
@@ -26,11 +27,13 @@ composer.lock Package.resolved Podfile.lock flake.lock pubspec.lock mix.lock gra
 packages.lock.json yarn.lock bun.lock bun.lockb pnpm-lock.yaml package-lock.json npm-shrinkwrap.json
 deno.lock stack.yaml.lock renv.lock cabal.project.freeze""".split()
 
-# Extensions of hand-written code, in any case. No name rule may hide or reclassify one of these.
+# Extensions of hand-written code, in any case. No name rule may hide or reclassify one of these:
+# category() gives a file with one only a kind that is code (CODE), whatever its name or directory.
 SOURCE_EXTENSIONS = """py pyi pyx go rs js mjs cjs jsx ts tsx mts cts rb kt kts java scala groovy swift m mm
 c h cc cpp cxx hpp hh hxx cs fs vb php pl pm lua sh bash zsh ps1 r jl ex exs erl clj cljs dart elm hs ml
 nim zig sol vue svelte""".split()
 SOURCE = r"(?i:" + "|".join(SOURCE_EXTENSIONS) + r")"
+SOURCE_FILE = re.compile(r"\." + SOURCE + "$")
 
 
 # A project meta document such as README, LICENSE-MIT, LICENSE.Apache-2.0 or SECURITY.md. A source
@@ -56,8 +59,8 @@ CATEGORIES = (
     # content instead (see generated()): a name such as query_string.go or api.pb.go proves nothing.
     ("Generated", VENDORED, False),
     # A directory of fixtures holds data; hand-written code kept in one (Go's testdata packages,
-    # fixture factories) is still read.
-    ("Fixtures", r"(^|/)(fixtures?|testdata|test-data|__fixtures__|__snapshots__)/(?!.*\." + SOURCE + r"$)"
+    # fixture factories) is still read, as category() keeps every source file out of this kind.
+    ("Fixtures", r"(^|/)(fixtures?|testdata|test-data|__fixtures__|__snapshots__)/"
                  r"|\.(snap|shot|golden|fixture|har|pcapng?|pickle|pkl|npy|npz|parquet)$"
                  r"|\.(png|jpe?g|gif|webp|avif|bmp|ico|icns|svg|pdf|psd|ai|eps|woff2?|eot|ttf|otf|ttc"
                  r"|mp[34]|m4[av]|webm|wav|ogg|flac|aac|zip|gz|tgz|bz2|xz|7z|rar|tar|jar|war"
@@ -86,6 +89,10 @@ CATEGORIES = (
 # Every comment lists the kinds in this order: what to read, then tests, then everything else.
 DISPLAY = ("Logic", "Schema", "Tests", "Config & CI", "Docs", "Dependencies", "Generated", "Fixtures")
 READ = frozenset(label for label, _, read in CATEGORIES if read)
+# The kinds a source file may have: what its code is for (tests, migrations), or code a tool wrote
+# (vendored, or declared generated in its header). A doc/ or fixtures directory, or a name that starts
+# like Dockerfile or README, says nothing about a .py or .go file in it, so it stays Logic.
+CODE = frozenset(("Generated", "Tests", "Schema", "Logic"))
 # Counted in the map but never shown to the model: nothing in them is worth the budget.
 COUNTED_ONLY = frozenset(("Dependencies", "Generated", "Fixtures"))
 RULES = tuple((label, re.compile(pattern, re.I), read) for label, pattern, read in CATEGORIES)
@@ -197,7 +204,10 @@ def generated(path, patch="", status=""):
 
 
 def category(path, patch="", status=""):
+    code = SOURCE_FILE.search(path)
     for label, pattern, _ in RULES:
+        if code and label not in CODE:
+            continue
         if pattern.search(path) or label == "Generated" and generated(path, patch, status):
             return label
 
@@ -214,7 +224,7 @@ def narrated(path, patch="", status=""):
 
 def unknown_kind(f):
     """Whether a file is Logic only because no rule knows its name, and so is not known to be code."""
-    return category(f.path, f.patch, f.status) == "Logic" and not re.search(r"\." + SOURCE + "$", f.path)
+    return category(f.path, f.patch, f.status) == "Logic" and not SOURCE_FILE.search(f.path)
 
 
 def shows_hunks(f):
@@ -269,11 +279,13 @@ def survey(files):
     return {"lines": sum(row["added"] + row["deleted"] for row in rows),
             "to_read": sum(k["added"] + k["deleted"] for k in kinds if k["read"]),
             "categories": kinds, "files": rows, "no_text": sorted(f.path for f in files if f.absent),
+            # A deleted file with no patch can still have unknown line counts, even though it has no head text to review.
+            "line_counts_unavailable": sorted(f.path for f in files if f.absent and not f.known_no_text),
             # A file that is gone is not shown to the model, and the panels name only what is read
             # first and the tests. A deleted workflow or document would be named nowhere.
             "deleted": sorted(f.path for f in files if gone(f.status)
                               and category(f.path, f.patch, f.status) not in READ | {"Tests"}),
-            "unread_unknown": sorted(f.path for f in files if f.absent and not gone(f.status) and unknown_kind(f)),
+            "unread_unknown": sorted(f.path for f in files if f.patch_unavailable and unknown_kind(f)),
             "generated": sorted(f.path for f in files if by_content(f.path, f.patch, f.status)),
             # A file moved without a changed line has no row in the chart, which counts lines. Said
             # only where the forge sent the patch and it is empty: a patch it left out can hold edits.
@@ -297,7 +309,7 @@ def pack(files):
         # extensionless binary) is not known to be code: with no text patch it is most likely a
         # binary, and the forge does not say. It is named in the comment as having no text, and
         # does not make the review partial. A name with a source extension still does.
-        if f.absent and read and not gone(f.status) and not unknown_kind(f):
+        if f.patch_unavailable and read and not unknown_kind(f):
             unseen.append(f.path)
         shown = shows_hunks(f)
         row = f"{f.path} | {kind} | " + ("no text patch" if f.absent else f"+{added} -{deleted}")
@@ -412,7 +424,7 @@ def chart(report):
     count = len(diff_map["files"])
     head = (f"{number(diff_map['to_read'])} lines to read of {number(diff_map['lines'])} changed" if diff_map["lines"]
             else "No changed lines to read")
-    unknown = len(diff_map["no_text"])
+    unknown = len(diff_map.get("line_counts_unavailable", diff_map["no_text"]))
     if unknown:
         head = (f"{number(diff_map['to_read'])} lines to read of {number(diff_map['lines'])} counted"
                 if diff_map["lines"] else "No text lines counted")
@@ -469,11 +481,12 @@ def limited_rows(rows, allowance):
             kept.append(row)
             remaining -= size
     if len(kept) != len(rows):
-        kept.append(f"{len(rows) - len(kept)} additional entries omitted to fit the comment limit.")
+        kept.append(f"{plural(len(rows) - len(kept), 'additional entry', 'additional entries')} omitted to fit "
+                    "the comment limit.")
     return kept
 
 
-def comment(report, evidence=(), *, receipt_lines=()):
+def comment(report, evidence=(), *, receipt_lines=(), attribution=True):
     """The posted comment: the map, then the model's reading of it, then the zero-token evidence."""
     label = LABELS[report.get("provider", "cursor")]
     body = [f"{label} visual review of {report['head']}", report["state"], ""]
@@ -505,10 +518,11 @@ def comment(report, evidence=(), *, receipt_lines=()):
     elif report.get("monthly_budget"):
         body.append("Monthly input-token allowance skipped the provider call.")
     elif report["state"] == "model-unavailable":
-        body += ["", f"{label} could not complete the review."]
+        body += ["", f"{label} could not complete the review." + failures.cause(report)]
     else:
         body += ["", "No changed file has text the model can read."]
-    footer = receipt.footer(receipt_lines)
+    # attribution=False: the plain line, which the retry keys are fitted with.
+    footer = receipt.footer(receipt_lines, report.get("receipt") if attribution else None)
     diff_map = report.get("map", {})
     # Each list names what was kept from the model or is named nowhere else: a file outside the
     # review, one its own header kept back, one sent without text and not known to be code, a

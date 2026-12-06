@@ -1,0 +1,366 @@
+# ty diagnostics known on main, as `ci/ty_check.py --update-baseline` writes them: one per line, without positions.
+# python files: 84
+src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
+src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
+src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
+src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `items` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
+src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `microseconds` is not defined on `None` in union `timedelta | None`
+src/cursor_pr/bench.py: error[missing-union-attribute] Attribute `seconds` is not defined on `None` in union `timedelta | None`
+src/cursor_pr/checks.py: error[missing-union-attribute] Attribute `previous` is not defined on `None` in union `Unknown | None`
+src/cursor_pr/checks.py: error[missing-union-attribute] Attribute `previous` is not defined on `None` in union `Unknown | None`
+src/cursor_pr/checks.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `int | list[Unknown] | Counter[Unknown]`, found `Literal["omitted"]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `int | list[Unknown] | Counter[Unknown]`, found `Literal["omitted"]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `int | list[Unknown] | Counter[Unknown]`, found `Literal["omitted"]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `int | list[Unknown] | Counter[Unknown]`, found `Literal["the answer holds no advisory list"]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `int | list[Unknown] | Counter[Unknown]`, found `Literal["the base and head evidence could not be read"]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `int | list[Unknown] | Counter[Unknown]`, found `Literal["the first review pass did not complete"]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `int | list[Unknown] | Counter[Unknown]`, found `str`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `set[Unknown]`, found `() -> Unknown`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `str | int`, found `Counter[Unknown]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `str | int`, found `list[Unknown]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `str | list[Unknown]`, found `Counter[Unknown]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `str`, found `Counter[Unknown]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `str`, found `list[Unknown]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Divergent, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Divergent]]` cannot be called with key of type `Literal["pass"]` on object of type `list[Divergent]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str], (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]]` cannot be called with key of type `Literal["pass"]` on object of type `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown | dict[str, str], (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown | dict[str, str]]]` cannot be called with key of type `Literal["pass"]` on object of type `list[Unknown | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["model_invocations"]` on object of type `list[Unknown]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["pass"]` on object of type `list[Unknown]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> dict[Unknown, Unknown], (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[dict[Unknown, Unknown]]]` cannot be called with key of type `Literal["pass"]` on object of type `list[dict[Unknown, Unknown]]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str], (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]]` cannot be called with key of type `Literal["pass"]` on object of type `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> dict[str, Unknown | str], (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[dict[str, Unknown | str]]]` cannot be called with key of type `Literal["pass"]` on object of type `list[dict[str, Unknown | str]]`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["model_invocations"]` on object of type `str`
+src/cursor_pr/cli.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["pass"]` on object of type `str`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `None`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `None`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `None`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `None`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `int`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `int`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `int`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `int`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `str`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `str`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `str`
+src/cursor_pr/cli.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `str`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `dict[str, str | list[Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `dict[str, str]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `list[Divergent]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `list[Unknown | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `list[Unknown]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `list[dict[Unknown, Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["carried_findings"]` and value of type `int` on object of type `list[dict[str, Unknown | str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["coverage"]` and value of type `Unknown` on object of type `list[Divergent]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["coverage"]` and value of type `Unknown` on object of type `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["coverage"]` and value of type `Unknown` on object of type `list[Unknown | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["coverage"]` and value of type `Unknown` on object of type `list[Unknown]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["coverage"]` and value of type `Unknown` on object of type `list[dict[Unknown, Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["coverage"]` and value of type `Unknown` on object of type `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["coverage"]` and value of type `Unknown` on object of type `list[dict[str, Unknown | str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]` on object of type `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[Unknown, Unknown]` on object of type `list[dict[Unknown, Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, Unknown | str | bool] | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]` on object of type `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, Unknown | str]` on object of type `list[dict[str, Unknown | str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, Unknown]` on object of type `dict[str, int | list[Unknown] | Counter[Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, Unknown]` on object of type `dict[str, str | int]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, Unknown]` on object of type `dict[str, str | list[Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, Unknown]` on object of type `dict[str, str]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, Unknown]` on object of type `list[Divergent]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, Unknown]` on object of type `list[Unknown]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["decisive_totals"]` and value of type `dict[str, str]` on object of type `list[Unknown | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["pre_existing"]` and value of type `Literal[True]` on object of type `dict[str, set[Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `dict[str, int | list[Unknown] | Counter[Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `list[Divergent]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `list[Unknown | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `list[Unknown]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `list[dict[Unknown, Unknown]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["state"]` and value of type `Literal["complete"]` on object of type `list[dict[str, Unknown | str]]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `int` and value of type `float` on object of type `list[int]`
+src/cursor_pr/cli.py: error[invalid-assignment] Invalid subscript assignment with key of type `int` and value of type `float` on object of type `list[int]`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `list[Unknown] & ~AlwaysFalsy`, `str & ~AlwaysFalsy`, `list[Unknown | dict[str, str]] & ~AlwaysFalsy`, `list[dict[Unknown, Unknown]] & ~AlwaysFalsy`, `list[dict[str, Unknown | str]] & ~AlwaysFalsy`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]] & ~AlwaysFalsy`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]] & ~AlwaysFalsy`, `int & ~AlwaysFalsy`, `list[Divergent] & ~AlwaysFalsy` in union `(Unknown & ~AlwaysFalsy) | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 14 union elements`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `get` is not defined on `list[Unknown] & ~AlwaysFalsy`, `str & ~AlwaysFalsy`, `list[Unknown | dict[str, str]] & ~AlwaysFalsy`, `list[dict[Unknown, Unknown]] & ~AlwaysFalsy`, `list[dict[str, Unknown | str]] & ~AlwaysFalsy`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]] & ~AlwaysFalsy`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]] & ~AlwaysFalsy`, `int & ~AlwaysFalsy`, `list[Divergent] & ~AlwaysFalsy` in union `(Unknown & ~AlwaysFalsy) | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 14 union elements`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `update` is not defined on `list[Unknown]`, `str`, `list[Unknown | dict[str, str]]`, `None`, `list[dict[Unknown, Unknown]]`, `list[dict[str, Unknown | str]]`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `int`, `list[Divergent]` in union `Unknown | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 15 union elements`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `update` is not defined on `list[Unknown]`, `str`, `list[Unknown | dict[str, str]]`, `None`, `list[dict[Unknown, Unknown]]`, `list[dict[str, Unknown | str]]`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `int`, `list[Divergent]` in union `Unknown | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 15 union elements`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `update` is not defined on `list[Unknown]`, `str`, `list[Unknown | dict[str, str]]`, `None`, `list[dict[Unknown, Unknown]]`, `list[dict[str, Unknown | str]]`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `int`, `list[Divergent]` in union `Unknown | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 15 union elements`
+src/cursor_pr/cli.py: error[missing-union-attribute] Attribute `update` is not defined on `list[Unknown]`, `str`, `list[Unknown | dict[str, str]]`, `None`, `list[dict[Unknown, Unknown]]`, `list[dict[str, Unknown | str]]`, `list[Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `list[dict[str, Unknown | str | bool] | Unknown | dict[Unknown, Unknown] | dict[str, Unknown | str] | dict[str, str]]`, `int`, `list[Divergent]` in union `Unknown | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 15 union elements`
+src/cursor_pr/cli.py: error[not-iterable] Object of type `None` is not iterable
+src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
+src/cursor_pr/cli.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
+src/cursor_pr/cli.py: error[unsupported-operator] Operator `in` is not supported between objects of type `Literal["pass"]` and `Unknown | dict[str, Unknown] | dict[Unknown, Unknown] | ... omitted 15 union elements`
+src/cursor_pr/cli.py: warning[redundant-condition] Expression `args.outcome_evidence` is always falsy (has type `None`)
+src/cursor_pr/cli.py: warning[redundant-condition] Expression `args.outcome_evidence` is always falsy (has type `None`)
+src/cursor_pr/context.py: error[missing-union-attribute] Attribute `readline` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/contracts.py: error[invalid-argument-type] Argument is incorrect: Expected `str`, found `Unknown | None`
+src/cursor_pr/dialog.py: warning[redundant-condition] `None` is always falsy
+src/cursor_pr/dialog.py: warning[redundant-condition] `None` is always falsy
+src/cursor_pr/discovery.py: error[not-callable] Object of type `None` is not callable
+src/cursor_pr/drift.py: error[not-iterable] Object of type `IO[bytes] | None` may not be iterable
+src/cursor_pr/edit_evidence.py: error[invalid-argument-type] Argument to bound method `list.append` is incorrect: Expected `tuple[Unknown, tuple[()]]`, found `tuple[Any & stmt, tuple[(Any & FunctionDef) | (Any & AsyncFunctionDef) | (Any & ClassDef)] | tuple[()]]`
+src/cursor_pr/edit_evidence.py: error[invalid-argument-type] Argument to bound method `list.append` is incorrect: Expected `tuple[Unknown, tuple[Unknown], tuple[Unknown]]`, found `tuple[AST, tuple[Unknown, Unknown] | tuple[Unknown], tuple[Unknown]]`
+src/cursor_pr/edit_evidence.py: error[invalid-argument-type] Argument to bound method `list.append` is incorrect: Expected `tuple[Unknown, tuple[Unknown], tuple[Unknown]]`, found `tuple[AST, tuple[Unknown, Unknown], tuple[Unknown, Unknown]] | tuple[AST, tuple[Unknown], tuple[Unknown]]`
+src/cursor_pr/edit_evidence.py: error[invalid-argument-type] Argument to bound method `list.append` is incorrect: Expected `tuple[Unknown, tuple[Unknown], tuple[Unknown]]`, found `tuple[expr, tuple[Unknown], tuple[Unknown]] | tuple[expr, tuple[dict[Unknown, Unknown], Unknown], tuple[dict[Unknown, Unknown], Unknown]]`
+src/cursor_pr/edit_evidence.py: error[invalid-argument-type] Argument to bound method `list.append` is incorrect: Expected `tuple[Unknown, tuple[Unknown], tuple[Unknown]]`, found `tuple[expr, tuple[dict[Unknown, Unknown], Unknown], tuple[dict[Unknown, Unknown], Unknown]]`
+src/cursor_pr/edit_evidence.py: error[invalid-argument-type] Argument to bound method `list.extend` is incorrect: Expected `Iterable[tuple[Unknown, None | Unknown, tuple[()], tuple[()], None | Unknown]]`, found `GeneratorType[tuple[Unknown, Unknown, tuple[()] | tuple[Unknown | Literal[""]], tuple[()] | tuple[Unknown], None | Unknown], None, None]`
+src/cursor_pr/edit_evidence.py: error[invalid-argument-type] Argument to bound method `list.extend` is incorrect: Expected `Iterable[tuple[Unknown, tuple[Unknown], tuple[Unknown]]]`, found `GeneratorType[tuple[Any & ~None, tuple[dict[Unknown, Unknown], Unknown], tuple[dict[Unknown, Unknown], Unknown]], None, None]`
+src/cursor_pr/edit_evidence.py: error[invalid-argument-type] Argument to bound method `list.extend` is incorrect: Expected `Iterable[tuple[Unknown, tuple[Unknown], tuple[Unknown]]]`, found `GeneratorType[tuple[expr, tuple[dict[Unknown, Unknown], Unknown], tuple[dict[Unknown, Unknown], Unknown]], None, None]`
+src/cursor_pr/edit_evidence.py: error[missing-union-attribute] Attribute `search` is not defined on `None` in union `Unknown | None`
+src/cursor_pr/edit_evidence.py: error[not-iterable] Object of type `tuple[Unknown, Unknown] | None` may not be iterable
+src/cursor_pr/engine.py: error[missing-attribute] Unresolved attribute `answered` on type `Exception`
+src/cursor_pr/engine.py: error[missing-attribute] Unresolved attribute `models` on type `Exception`
+src/cursor_pr/engine.py: error[not-iterable] Object of type `None` is not iterable
+src/cursor_pr/engine.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/engine.py: error[not-subscriptable] Cannot subscript object of type `object` with no `__getitem__` method
+src/cursor_pr/engine.py: error[unsupported-operator] Operator `not in` is not supported between objects of type `Literal["relevant_code"]` and `Unknown | None`
+src/cursor_pr/f1.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["model_invocations"]` on object of type `str`
+src/cursor_pr/f1.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["model_invocations"]` on object of type `str`
+src/cursor_pr/f1.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["model_usage"]` on object of type `str`
+src/cursor_pr/f1.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["name"]` on object of type `str`
+src/cursor_pr/f1.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["state"]` on object of type `str`
+src/cursor_pr/f1.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["state"]` on object of type `str`
+src/cursor_pr/f1.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["unopened"]` on object of type `str`
+src/cursor_pr/f1.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["seconds"]` and value of type `float | Unknown` on object of type `dict[str, int]`
+src/cursor_pr/f1.py: error[missing-union-attribute] Attribute `append` is not defined on `str`, `None`, `int` in union `str | Unknown | None | int | list[Unknown]`
+src/cursor_pr/f1.py: error[missing-union-attribute] Attribute `extend` is not defined on `str`, `None`, `int` in union `str | Unknown | None | int | list[Unknown]`
+src/cursor_pr/f1.py: error[missing-union-attribute] Attribute `get` is not defined on `str` in union `str | Unknown`
+src/cursor_pr/f1.py: error[missing-union-attribute] Attribute `get` is not defined on `str` in union `str | Unknown`
+src/cursor_pr/f1.py: error[not-iterable] Object of type `str | Unknown | None | int | list[Unknown]` may not be iterable
+src/cursor_pr/f1.py: error[not-iterable] Object of type `str | Unknown | None | int | list[Unknown]` may not be iterable
+src/cursor_pr/f1.py: error[not-iterable] Object of type `str | Unknown | None | int | list[Unknown]` may not be iterable
+src/cursor_pr/f1.py: error[not-iterable] Object of type `str | Unknown | None | int | list[Unknown]` may not be iterable
+src/cursor_pr/f1.py: error[not-iterable] Object of type `str | Unknown | None | int | list[Unknown]` may not be iterable
+src/cursor_pr/f1_navigator.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["content"]` on object of type `str`
+src/cursor_pr/f1_navigator.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["text"]` on object of type `str`
+src/cursor_pr/f1_navigator.py: error[missing-union-attribute] Attribute `append` is not defined on `None` in union `array[int] | None`
+src/cursor_pr/f1_navigator.py: error[missing-union-attribute] Attribute `close` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/f1_navigator.py: error[missing-union-attribute] Attribute `close` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/f1_navigator.py: error[missing-union-attribute] Attribute `get` is not defined on `str & ~AlwaysFalsy` in union `(Unknown & ~AlwaysFalsy) | (str & ~AlwaysFalsy) | dict[str, int | str]`
+src/cursor_pr/f1_navigator.py: error[missing-union-attribute] Attribute `read` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/f1_navigator.py: error[missing-union-attribute] Attribute `read` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/f1_navigator.py: error[missing-union-attribute] Attribute `readline` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/f1_navigator.py: error[missing-union-attribute] Attribute `readline` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/f1_navigator.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
+src/cursor_pr/history_signals.py: error[invalid-argument-type] Argument to function `len` is incorrect: Expected `Sized`, found `int | set[Unknown]`
+src/cursor_pr/history_signals.py: error[missing-union-attribute] Attribute `add` is not defined on `int` in union `int | set[Unknown]`
+src/cursor_pr/history_signals.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `set[Unknown]` and `Literal[1]`
+src/cursor_pr/history_signals.py: error[unsupported-operator] Operator `>=` is not supported between objects of type `int | set[Unknown]` and `Literal[8]`
+src/cursor_pr/outcomes.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
+src/cursor_pr/outcomes.py: error[missing-union-attribute] Attribute `get` is not defined on `None` in union `Unknown | None | dict[Unknown, Unknown]`
+src/cursor_pr/poll.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["base"]` on object of type `list[Unknown]`
+src/cursor_pr/poll.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["default_branch"]` on object of type `list[Unknown]`
+src/cursor_pr/poll.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["guidance"]` on object of type `list[Unknown]`
+src/cursor_pr/poll.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["inputs"]` on object of type `list[Unknown]`
+src/cursor_pr/poll.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["base"]` on object of type `str`
+src/cursor_pr/poll.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["default_branch"]` on object of type `str`
+src/cursor_pr/poll.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["guidance"]` on object of type `str`
+src/cursor_pr/poll.py: error[invalid-argument-type] Method `__getitem__` of type `bound method str.__getitem__(key: SupportsIndex | slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> str` cannot be called with key of type `Literal["inputs"]` on object of type `str`
+src/cursor_pr/poll.py: error[missing-union-attribute] Attribute `close` is not defined on `None` in union `IO[str] | None`
+src/cursor_pr/poll.py: error[missing-union-attribute] Attribute `fileno` is not defined on `None` in union `IO[str] | None`
+src/cursor_pr/python_calls.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[Never]` and `list[expr]`
+src/cursor_pr/repo_index.py: error[invalid-assignment] Object of type `Literal[""]` is not assignable to attribute `isolation_level` of type `Literal["DEFERRED", "EXCLUSIVE", "IMMEDIATE"] | None`
+src/cursor_pr/repo_index.py: error[missing-attribute] Object of type `IndexLimit` has no attribute `released`
+src/cursor_pr/repo_index.py: error[missing-attribute] Unresolved attribute `released` on type `IndexLimit`
+src/cursor_pr/repo_index.py: error[missing-attribute] Unresolved attribute `released` on type `IndexLimit`
+src/cursor_pr/repo_index.py: warning[deprecated] The overload of `__init__` is deprecated: int argument support is deprecated
+src/cursor_pr/review_rules.py: error[missing-union-attribute] Attribute `start` is not defined on `None` in union `Match[str] | None`
+src/cursor_pr/scanners.py: error[invalid-argument-type] Argument to function `len` is incorrect: Expected `Sized`, found `Unknown | str | bool`
+src/cursor_pr/scanners.py: error[missing-attribute] Object of type `SpawnProcess` has no attribute `_popen`
+src/cursor_pr/scanners.py: error[missing-union-attribute] Attribute `isprintable` is not defined on `bool` in union `Unknown | str | bool`
+src/cursor_pr/scanners.py: warning[redundant-condition] Variable `prefix` is always falsy (has type `Literal[""]`)
+src/cursor_pr/setting_references.py: error[invalid-argument-type] Argument to function `len` is incorrect: Expected `Sized`, found `list[Unknown] | int | list[dict[str, str | Unknown | list[Unknown] | int]]`
+src/cursor_pr/setting_references.py: error[invalid-argument-type] Argument to function `len` is incorrect: Expected `Sized`, found `list[Unknown] | int | list[dict[str, str | Unknown | list[Unknown] | int]]`
+src/cursor_pr/setting_references.py: error[invalid-argument-type] Argument to function `len` is incorrect: Expected `Sized`, found `list[Unknown] | int`
+src/cursor_pr/setting_references.py: error[invalid-argument-type] Argument to function `len` is incorrect: Expected `Sized`, found `str | Unknown | list[Unknown] | int`
+src/cursor_pr/setting_references.py: error[missing-union-attribute] Attribute `append` is not defined on `int` in union `list[Unknown] | int | list[dict[str, str | Unknown | list[Unknown] | int]]`
+src/cursor_pr/setting_references.py: error[missing-union-attribute] Attribute `append` is not defined on `int` in union `list[Unknown] | int | list[dict[str, str | Unknown | list[Unknown] | int]]`
+src/cursor_pr/setting_references.py: error[missing-union-attribute] Attribute `append` is not defined on `int` in union `list[Unknown] | int`
+src/cursor_pr/setting_references.py: error[missing-union-attribute] Attribute `append` is not defined on `int` in union `list[Unknown] | int`
+src/cursor_pr/setting_references.py: error[missing-union-attribute] Attribute `append` is not defined on `str`, `int` in union `str | Unknown | list[Unknown] | int`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[Unknown]` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[Unknown]` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[Unknown]` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[Unknown]` and `int`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[Unknown]` and `int`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[dict[str, str | Unknown | list[Unknown] | int]]` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[dict[str, str | Unknown | list[Unknown] | int]]` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `list[dict[str, str | Unknown | list[Unknown] | int]]` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `str` and `int`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+` is not supported between objects of type `list[Unknown] | int` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+` is not supported between objects of type `list[Unknown] | int` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+` is not supported between objects of type `list[Unknown] | int` and `Literal[1]`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+` is not supported between objects of type `list[Unknown] | int` and `int`
+src/cursor_pr/setting_references.py: error[unsupported-operator] Operator `+` is not supported between two objects of type `list[Unknown] | int | list[dict[str, str | Unknown | list[Unknown] | int]]`
+src/cursor_pr/settings.py: error[invalid-argument-type] Method `__getitem__` of type `bound method _Environ[str].__getitem__(key: str) -> str` cannot be called with key of type `bool` on object of type `_Environ[str]`
+src/cursor_pr/settings.py: error[invalid-argument-type] Method `__getitem__` of type `bound method _Environ[str].__getitem__(key: str) -> str` cannot be called with key of type `tuple[tuple[str, str], tuple[str, str]]` on object of type `_Environ[str]`
+src/cursor_pr/settings.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `bool` and `Literal[" The list is read when the row is opened and kept for a minute; Refresh the list asks Cursor again."]`
+src/cursor_pr/settings.py: error[unsupported-operator] Operator `+=` is not supported between objects of type `tuple[tuple[str, str], tuple[str, str]]` and `Literal[" The list is read when the row is opened and kept for a minute; Refresh the list asks Cursor again."]`
+src/cursor_pr/setup.py: warning[redundant-condition] Expression `dialog.browser.get()` is always falsy (has type `None`)
+src/cursor_pr/setup.py: warning[redundant-condition] Expression `dialog.browser.get()` is always falsy (has type `None`)
+src/cursor_pr/setup.py: warning[redundant-condition] Expression `dialog.browser.get()` is always falsy (has type `None`)
+src/cursor_pr/setup.py: warning[redundant-condition] Expression `dialog.browser.get()` is always falsy (has type `None`)
+src/cursor_pr/setup.py: warning[redundant-condition] Variable `session` is always falsy (has type `None`)
+src/cursor_pr/setup.py: warning[redundant-condition] Variable `session` is always falsy (has type `None`)
+src/cursor_pr/setup.py: warning[redundant-condition] `None` is always falsy
+src/cursor_pr/setup.py: warning[redundant-condition] `None` is always falsy
+src/cursor_pr/setup.py: warning[redundant-condition] `None` is always falsy
+src/cursor_pr/setup.py: warning[redundant-condition] `None` is always falsy
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `AsyncBaseTransport | None`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `Cookies | CookieJar | dict[str, str] | list[tuple[str, str]] | None`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `Limits`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `Mapping[str, Sequence[str | float | None] | float | None] | list[tuple[str, str | float | None]] | tuple[tuple[str, str | float | None], ...] | ... omitted 3 union elements`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `Mapping[str, str] | Mapping[bytes, bytes] | Sequence[tuple[str, str]] | Sequence[tuple[bytes, bytes]] | None`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `None | Mapping[str, AsyncBaseTransport | None]`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `None | Mapping[str, list[(...) -> Any]]`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `SSLContext | str | bool`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `URL | str | Proxy | None`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `URL | str`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `bool`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `bool`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `bool`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `bool`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `float | None | tuple[float | None, float | None, float | None, float | None] | Timeout`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `int`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `str | ((bytes, /) -> str)`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `str | tuple[str, str] | tuple[str, str, str] | None`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_forge.py: error[invalid-argument-type] Argument to `AsyncClient.__init__` is incorrect: Expected `tuple[str | bytes, str | bytes] | ((Request, /) -> Request) | Auth | None`, found `dict[str, Unknown] | Unknown | int`
+src/cursor_pr/shepherd_handoff.py: error[missing-attribute] Object of type `BaseServer` has no attribute `identities`
+src/cursor_pr/shepherd_handoff.py: error[missing-attribute] Object of type `BaseServer` has no attribute `service`
+src/cursor_pr/shepherd_handoff.py: error[missing-attribute] Object of type `BaseServer` has no attribute `service`
+src/cursor_pr/shepherd_handoff.py: error[missing-attribute] Unresolved attribute `context` on type `Server`
+src/cursor_pr/shepherd_handoff.py: error[missing-attribute] Unresolved attribute `identities` on type `Server`
+src/cursor_pr/shepherd_handoff.py: error[missing-attribute] Unresolved attribute `service` on type `Server`
+src/cursor_pr/shepherd_handoff.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_queue.py: error[missing-union-attribute] Attribute `execute` is not defined on `None` in union `None | Unknown`
+src/cursor_pr/shepherd_settings_setup.py: error[missing-attribute] Object of type `BaseServer` has no attribute `store`
+src/cursor_pr/shepherd_settings_setup.py: error[missing-attribute] Object of type `BaseServer` has no attribute `store`
+src/cursor_pr/shepherd_settings_setup.py: error[missing-attribute] Unresolved attribute `store` on type `HTTPServer`
+src/cursor_pr/shepherd_settings_setup.py: error[missing-attribute] Unresolved attribute `token` on type `HTTPServer`
+src/cursor_pr/shepherd_tls_server.py: error[missing-attribute] Object of type `Self@finish_request` has no attribute `context`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Argument to `set.__init__` is incorrect: Expected `Iterable[Unknown]`, found `Unknown | float | list[Unknown] | tuple[()]`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Argument to `set.__init__` is incorrect: Expected `Iterable[Unknown]`, found `Unknown | float | list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Argument to bound method `MutableMapping.update` is incorrect: Expected `float | list[Unknown]`, found `dict[str, str | Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Argument to bound method `list.pop` is incorrect: Expected `SupportsIndex`, found `Literal["inference_head"]`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Argument to bound method `list.pop` is incorrect: Expected `SupportsIndex`, found `Literal["inference_head"]`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["base"]` on object of type `list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["candidate"]` on object of type `list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["head"]` on object of type `list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-argument-type] Method `__getitem__` of type `Overload[(i: SupportsIndex, /) -> Unknown, (s: slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None], /) -> list[Unknown]]` cannot be called with key of type `Literal["started"]` on object of type `list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `float*`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `float*`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `float*`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `float*`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `int`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `int`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `int`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Cannot assign to a subscript on an object of type `int`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["behavior_parent"]` and value of type `dict[Unknown, Unknown]` on object of type `dict[str, bool]`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["behavior_parent"]` and value of type `dict[str, Unknown | list[Unknown]]` on object of type `dict[str, bool]`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["current"]` and value of type `list[Unknown]` on object of type `list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["inference_head"]` and value of type `Unknown` on object of type `list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["proposal"]` and value of type `dict[str, Unknown | str]` on object of type `dict[str, float | list[Unknown]]`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["proposal"]` and value of type `dict[str, Unknown | str]` on object of type `list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[invalid-assignment] Invalid subscript assignment with key of type `Literal["remaining_setting_groups"]` and value of type `list[Unknown] & ~AlwaysFalsy` on object of type `list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `get` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy`, `list[Unknown] & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 3 union elements`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `get` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy`, `list[Unknown] & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 3 union elements`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `get` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy`, `list[Unknown] & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 3 union elements`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `get` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy`, `list[Unknown] & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 3 union elements`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `get` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy`, `list[Unknown] & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 3 union elements`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `get` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy`, `list[Unknown] & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 3 union elements`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `get` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy`, `list[Unknown] & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 3 union elements`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `pop` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 3 union elements`
+src/cursor_pr/shepherd_worker.py: error[missing-union-attribute] Attribute `pop` is not defined on `int & ~AlwaysFalsy`, `float* & ~AlwaysFalsy` in union `Unknown | dict[str, float | list[Unknown]] | (int & ~AlwaysFalsy) | ... omitted 4 union elements`
+src/cursor_pr/shepherd_worker.py: error[no-matching-overload] No overload of `dict.__init__` matches arguments
+src/cursor_pr/shepherd_worker.py: error[no-matching-overload] No overload of `dict.__init__` matches arguments
+src/cursor_pr/shepherd_worker.py: error[not-subscriptable] Cannot subscript object of type `float*` with no `__getitem__` method
+src/cursor_pr/shepherd_worker.py: error[not-subscriptable] Cannot subscript object of type `float*` with no `__getitem__` method
+src/cursor_pr/shepherd_worker.py: error[not-subscriptable] Cannot subscript object of type `float*` with no `__getitem__` method
+src/cursor_pr/shepherd_worker.py: error[not-subscriptable] Cannot subscript object of type `float*` with no `__getitem__` method
+src/cursor_pr/shepherd_worker.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
+src/cursor_pr/shepherd_worker.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
+src/cursor_pr/shepherd_worker.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
+src/cursor_pr/shepherd_worker.py: error[not-subscriptable] Cannot subscript object of type `int` with no `__getitem__` method
+src/cursor_pr/shepherd_worker.py: error[too-many-positional-arguments] Too many positional arguments to bound method `list.pop`: expected 2, got 3
+src/cursor_pr/shepherd_worker.py: error[too-many-positional-arguments] Too many positional arguments to bound method `list.pop`: expected 2, got 3
+src/cursor_pr/shepherd_worker.py: error[unsupported-operator] Operator `+` is not supported between objects of type `Unknown | float | list[Unknown]` and `Literal[1]`
+src/cursor_pr/shepherd_worker.py: error[unsupported-operator] Operator `-` is not supported between objects of type `float` and `Unknown | float | list[Unknown]`
+src/cursor_pr/shepherd_worker.py: error[unsupported-operator] Operator `<` is not supported between objects of type `Unknown | float | list[Unknown]` and `Literal[3]`
+src/cursor_pr/source.py: error[invalid-argument-type] Argument is incorrect: Expected `str`, found `Unknown | None | Literal[""]`
+src/cursor_pr/source.py: error[invalid-argument-type] Argument is incorrect: Expected `str`, found `Unknown | None | Literal[""]`
+src/cursor_pr/source.py: error[invalid-argument-type] Argument to bound method `_BaseSelectorImpl.register` is incorrect: Expected `int | HasFileno`, found `IO[bytes] | None`
+src/cursor_pr/source.py: error[missing-union-attribute] Attribute `fileno` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/source.py: error[missing-union-attribute] Attribute `provider` is not defined on `None` in union `Unknown | None`
+src/cursor_pr/source.py: error[missing-union-attribute] Attribute `provider` is not defined on `None` in union `Unknown | None`
+src/cursor_pr/triage.py: error[invalid-argument-type] Argument to bound method `_BaseSelectorImpl.register` is incorrect: Expected `int | HasFileno`, found `IO[bytes] | None`
+src/cursor_pr/triage.py: error[missing-union-attribute] Attribute `end` is not defined on `None` in union `Match[bytes] | None`
+src/cursor_pr/triage.py: error[missing-union-attribute] Attribute `fileno` is not defined on `None` in union `IO[bytes] | None`
+src/cursor_pr/triage.py: error[not-callable] Object of type `None` is not callable
+src/cursor_pr/triage.py: error[not-subscriptable] Cannot subscript object of type `bool` with no `__getitem__` method
+src/cursor_pr/trusted.py: error[invalid-argument-type] Method `__getitem__` of type `bound method Top[dict[Unknown, Unknown]].__getitem__(key: Never, /) -> object` cannot be called with key of type `object` on object of type `Top[dict[Unknown, Unknown]]`
+src/cursor_pr/trusted.py: error[invalid-argument-type] Method `__getitem__` of type `bound method _Environ[str].__getitem__(key: str) -> str` cannot be called with key of type `object` on object of type `_Environ[str]`
+src/cursor_pr/trusted.py: error[invalid-assignment] Invalid subscript assignment with key of type `object` and value of type `Unknown` on object of type `dict[str, str]`
+src/cursor_pr/trusted.py: error[invalid-raise] Cannot raise object of type `str | (Unknown & ~None)`: Not an instance or subclass of `BaseException`
+src/cursor_pr/visual.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/visual.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/visual.py: error[not-subscriptable] Cannot subscript object of type `None` with no `__getitem__` method
+src/cursor_pr/visual.py: error[unsupported-operator] Operator `+` is not supported between two objects of type `str | int | Unknown`
+src/cursor_pr/walkthrough.py: error[missing-attribute] Unresolved attribute `base` on type `def read(side, paths) -> Unknown`
+src/cursor_pr/walkthrough.py: error[missing-attribute] Unresolved attribute `head` on type `def read(side, paths) -> Unknown`
+src/cursor_pr/walkthrough.py: error[not-callable] Object of type `None` is not callable
+src/cursor_pr/web_setup.py: error[incompatible-method-override] Invalid override of method `log_message`: Definition is incompatible with `BaseHTTPRequestHandler.log_message`
+src/cursor_pr/web_setup.py: error[invalid-argument-type] Argument to bound method `ContextVar.set` is incorrect: Expected `None`, found `Self@run`
+src/cursor_pr/web_setup.py: error[missing-attribute] Unresolved attribute `callback_url` on type `Session`
+src/cursor_pr/web_setup.py: error[unsupported-operator] Operator `+` is not supported between objects of type `int | str | Unknown | ... omitted 3 union elements` and `Literal[1]`
+src/cursor_pr/web_setup.py: error[unsupported-operator] Operator `+` is not supported between objects of type `int | str | Unknown | ... omitted 3 union elements` and `Literal[1]`
+src/cursor_pr/web_setup.py: error[unsupported-operator] Operator `+` is not supported between objects of type `int | str | Unknown | ... omitted 3 union elements` and `Literal[1]`
+src/cursor_pr/web_setup.py: error[unsupported-operator] Operator `+` is not supported between objects of type `int | str | Unknown | ... omitted 3 union elements` and `Literal[1]`
+src/cursor_pr/web_setup.py: error[unsupported-operator] Operator `+` is not supported between objects of type `int | str | Unknown | ... omitted 3 union elements` and `Literal[1]`

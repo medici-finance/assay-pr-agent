@@ -17,7 +17,7 @@ from . import accounts, dialog, providers, provision, gitlab_tls
 from .login import auth_mode, ensure_session, login_directory, login_env
 from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_SECURITY_MAX_INPUT_TOKENS,
                      DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
-                     MAX_FINDINGS_LIMIT, parse_projects, project_base, prompt_config)
+                     MAX_FINDINGS_LIMIT, MAX_INTERVAL_SECONDS, MAX_TOKENS, integer_setting, parse_projects, project_base, prompt_config)
 from .credentials import APP_ID, INSTALL_ID, KEY, TOKEN, private_file, read_secret, validate_pem, validate_token
 
 CURSOR = "CURSOR_API_KEY"
@@ -25,10 +25,10 @@ SECRETS = {CURSOR: "cursor.key", "ANTHROPIC_API_KEY": "claude.key", "CODEX_API_K
 # Carry saved settings that the wizard does not ask for into the next bundle.
 PRESERVED_SETTINGS = (*FINDINGS_SETTINGS.values(), "REVIEW_SYNC_SECONDS", "REVIEW_OSV_DOWNLOAD_DATABASES",
                       "REVIEW_POLL_IDLE_MAX_SECONDS", "REVIEW_PROPOSED_GUIDANCE_PASS",
-                      "REVIEW_HISTORY_SIGNALS", "REVIEW_SECURITY_MAX_INPUT_TOKENS")
+                      "REVIEW_HISTORY_SIGNALS", "REVIEW_CLAIM_CHECKS", "REVIEW_SECURITY_MAX_INPUT_TOKENS")
 SETTINGS = ("REVIEW_OPERATOR", APP_ID, INSTALL_ID, "REVIEW_MODEL", "REVIEW_MAX_INPUT_TOKENS",
             "REVIEW_VISUAL_MAX_INPUT_TOKENS", "REVIEW_POLL_SECONDS", "REVIEW_QUALGEN_INTERVAL_SECONDS", "REVIEW_PROVIDER",
-            "REVIEW_CURSOR_TEAM_ID", "REVIEW_AUTH_MODE", "REVIEW_LOGIN_PROFILE", *PRESERVED_SETTINGS)
+            "REVIEW_CURSOR_TEAM_ID", "REVIEW_AUTH_MODE", "REVIEW_LOGIN_PROFILE", "REVIEW_F1_ENABLED", *PRESERVED_SETTINGS)
 
 
 def state_dir():
@@ -140,8 +140,8 @@ def apply_saved_setup(state, *, sync_only=False):
             os.environ.setdefault(k, v)
 
 
-def saved_integer(state, name, default, upper=None):
-    """Effective integer setting: container environment, then saved setup, then the default.
+def saved_integer(state, name, default, upper, lower=1):
+    """Effective integer setting from lower to upper: container environment, then saved setup, then the default.
 
     Environment values keep the int() syntax the CLI has always accepted, such as
     "6_000" or "+6000"; the saved setting is written by the wizard as plain digits.
@@ -154,37 +154,29 @@ def saved_integer(state, name, default, upper=None):
         value = settings.get(name)
     if value is None:
         return default
-    if isinstance(value, str):
-        value = value.strip()
-        try:
-            value = int(value) if not saved or (value.isascii() and value.isdecimal()) else None
-        except ValueError:
-            value = None
-    if type(value) is not int or value < 1 or (upper is not None and value > upper):
-        raise ValueError(f"{name} must be " + (f"an integer from 1 to {upper}" if upper else "a positive integer"))
-    return value
+    return integer_setting(name, value, upper, lower, digits_only=saved)
 
 
 def max_input_tokens(state):
     """Effective prompt budget."""
-    return saved_integer(state, "REVIEW_MAX_INPUT_TOKENS", DEFAULT_MAX_INPUT_TOKENS)
+    return saved_integer(state, "REVIEW_MAX_INPUT_TOKENS", DEFAULT_MAX_INPUT_TOKENS, MAX_TOKENS)
 
 
 def visual_max_input_tokens(state):
     """Effective prompt budget of a visual review, which is its own."""
-    return saved_integer(state, "REVIEW_VISUAL_MAX_INPUT_TOKENS", DEFAULT_VISUAL_MAX_INPUT_TOKENS)
+    return saved_integer(state, "REVIEW_VISUAL_MAX_INPUT_TOKENS", DEFAULT_VISUAL_MAX_INPUT_TOKENS, MAX_TOKENS)
 
 
 def security_max_input_tokens(state):
     """Effective prompt budget of a security review, which is its own."""
-    return saved_integer(state, "REVIEW_SECURITY_MAX_INPUT_TOKENS", DEFAULT_SECURITY_MAX_INPUT_TOKENS)
+    return saved_integer(state, "REVIEW_SECURITY_MAX_INPUT_TOKENS", DEFAULT_SECURITY_MAX_INPUT_TOKENS, MAX_TOKENS)
 
 
 def max_findings(state, *, tier=None, override=None):
     """Resolve the caps used by one request, or check every tier at poller startup."""
     requested = FINDINGS_SETTINGS if tier is None else (("mid", "max") if tier == "max" else (tier,))
     return {name: override if name == tier and override is not None else
-            saved_integer(state, FINDINGS_SETTINGS[name], DEFAULT_MAX_FINDINGS, MAX_FINDINGS_LIMIT)
+            saved_integer(state, FINDINGS_SETTINGS[name], DEFAULT_MAX_FINDINGS[name], MAX_FINDINGS_LIMIT)
             for name in requested}
 
 
@@ -193,24 +185,29 @@ def ask(label, default=""):
     return dialog.prompt(f"{label}{suffix}: ").strip() or default
 
 
-def number(value):
-    if not value.isascii() or not value.isdecimal() or int(value) <= 0:
-        raise ValueError("Enter a positive integer")
-    return value
+def number(value, upper=MAX_TOKENS, lower=1):
+    """A count as the settings page and the wizard save it: plain digits within the bound."""
+    # Leading zeros are dropped before the number is read, and what is left must be short: Python
+    # refuses to convert a very long run of digits, with a message of its own.
+    digits = value.lstrip("0") if value.isascii() and value.isdecimal() else None
+    if digits is None or len(digits) > len(str(upper)) or not lower <= int(digits or "0") <= upper:
+        raise ValueError(f"Enter an integer from {lower} to {upper}")
+    return digits or "0"
+
+
+def seconds(value):
+    """An interval as the settings page and the wizard save it."""
+    return number(value, MAX_INTERVAL_SECONDS)
 
 
 def findings_cap(value):
-    """A findings cap as the settings page saves it: plain digits within the bound."""
-    # Leading zeros are dropped before the number is read, and what is left must be short: Python
-    # refuses to convert a very long run of digits, with a message of its own.
-    digits = value.lstrip("0") if value.isascii() and value.isdecimal() else ""
-    if not digits or len(digits) > 2 or not 1 <= int(digits) <= MAX_FINDINGS_LIMIT:
-        raise ValueError(f"Enter an integer from 1 to {MAX_FINDINGS_LIMIT}")
-    return digits
+    """A findings cap as the settings page saves it."""
+    return number(value, MAX_FINDINGS_LIMIT)
 
 
 def nonnegative(value):
-    return "0" if value == "0" else number(value)
+    """An interval that 0 turns off."""
+    return number(value, MAX_INTERVAL_SECONDS, lower=0)
 
 
 def retry(reader):
@@ -408,7 +405,7 @@ def configure_locked(state, force_login):
                                    "refresh)? (y/n)", "y").lower() in ("y", "yes"):
         settings.update(defaults)
     else:
-        setting("REVIEW_POLL_SECONDS", "Seconds between polls", number, "120")
+        setting("REVIEW_POLL_SECONDS", "Seconds between polls", seconds, "120")
         setting("REVIEW_MAX_INPUT_TOKENS", "Maximum estimated input tokens per review", number, default_limit)
         setting("REVIEW_VISUAL_MAX_INPUT_TOKENS", "Maximum estimated input tokens per visual review", number,
                 str(DEFAULT_VISUAL_MAX_INPUT_TOKENS))
@@ -425,6 +422,11 @@ def configure_locked(state, force_login):
         default_mode = previous.get("REVIEW_AUTH_MODE", "api-key")
     mode = retry(lambda: auth_mode(backend, ask("Authentication method (login/api-key)", default_mode)))
     settings["REVIEW_AUTH_MODE"] = mode
+    settings["REVIEW_F1_ENABLED"] = "0"
+    if backend == "codex" and mode == "login":
+        default = "y" if previous.get("REVIEW_F1_ENABLED") == "1" else "n"
+        answer = ask("Enable /review-f1 (two Codex passes with no input-token budget)? (y/n)", default)
+        settings["REVIEW_F1_ENABLED"] = "1" if answer.lower() in ("y", "yes") else "0"
     bundle = Path(tempfile.mkdtemp(dir=state, prefix=".review-setup-"))
     committed = False
     pending = []

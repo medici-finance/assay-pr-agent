@@ -11,7 +11,7 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import cli, engine, forge_status, inline, source
+from cursor_pr import cli, edit_evidence, engine, forge_status, inline, source
 from cursor_pr.config import project_from
 from cursor_pr.scanners import fence
 
@@ -64,6 +64,8 @@ class InlineTests(unittest.TestCase):
         scanner = {"tool": "shellcheck", "path": "demo.py", "state": "complete",
                    "findings": [{"path": "demo.py", "rule": "SC2086", "line": 1, "message": "Quote it."}]}
         self.start(patch.object(cli, "scan_files", return_value=[scanner]))
+        # Regular's code evidence reads pinned blobs with git, which the guard below forbids; it has its own tests.
+        self.evidence = self.start(patch.object(edit_evidence, "select", autospec=True, return_value=[]))
         self.requests, self.events, self.calls = [], [], []
         self.head, self.comments, self.status, self.error = HEAD, [summary()], 200, None
         # What the library does with each comment, by path; posted unless named here.
@@ -337,8 +339,22 @@ class InlineTests(unittest.TestCase):
             report, *_ = self.exercise("github", "--post", "--inline-comments", findings=[FINDINGS[0], twin, *long])
         self.assertEqual([c["Path"] for c in self.calls[0]["review"]["Comments"]], ["src/app.py", "src/util.py"])
         self.assertEqual(self.calls[0]["review"]["Comments"][0]["DisplayPrefix"], "[High] ")
-        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 2})
-        self.assertIn("2 posted, 2 refused", logs.output[0])
+        # The exact twin is carried by the comment placed; the title whose tail the cap cut is left out.
+        self.assertEqual(self.inline_keys(report), {"inline_publication": "posted", "inline_posted": 2, "inline_refused": 1})
+        self.assertIn("2 posted, 1 refused", logs.output[0])
+        rows, refused = inline.comments({"findings": [FINDINGS[0], twin, FINDINGS[1]]})
+        self.assertEqual((len(rows), refused), (2, 0))
+        # A third copy of a cut title is no more left out than the second.
+        rows, refused = inline.comments({"findings": [*long, long[1]]})
+        self.assertEqual((len(rows), refused), (1, 1))
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0])]})
+        self.assertEqual((len(rows), refused), (1, 0))
+        # A line break the comment shows as a space leaves nothing out.
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0], title="Unchecked\ninput")]})
+        self.assertEqual((len(rows), refused), (1, 0))
+        # A folded twin does not hide a finding that is left out.
+        rows, refused = inline.comments({"findings": [FINDINGS[0], dict(FINDINGS[0]), UNPLACEABLE[0]]})
+        self.assertEqual((len(rows), refused), (1, 1))
 
     def test_severity_is_display_metadata_and_reuses_legacy_receipts(self):
         for provider in ("github", "gitlab"):

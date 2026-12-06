@@ -1,0 +1,293 @@
+{
+  "updated": "2026-12-03 22:37 CST",
+  "public_prs": 219,
+  "paired_scored": 219,
+  "reviewer_model": "Codex GPT-6.2 Sol",
+  "judge_model": "Codex GPT-6.2 Sol",
+  "reviewbench_commit": "86b8fd643e7bbcf41d1cdddd54cc450a420075d1",
+  "assay_commit": "14d0db62bfb9",
+  "tiers": {
+    "regular": {
+      "completed": 219,
+      "scored": 219,
+      "paired_findings": 366,
+      "paired_model_calls": 217,
+      "paired_outcomes": {
+        "reviewed": 69,
+        "degraded": 148,
+        "over-budget": 2
+      },
+      "delivered_tiers": {
+        "regular": 217,
+        "None": 2
+      },
+      "median_seconds": 19.47,
+      "reported_tokens": {
+        "input_tokens": 4401328,
+        "cached_input_tokens": 2882944,
+        "output_tokens": 87848
+      },
+      "grounded": {
+        "all": {
+          "goldenTP": 2565,
+          "coveredTP": 156,
+          "matched": 173,
+          "matchedTP": 139,
+          "micro": {
+            "precision": 0.8034682080924855,
+            "recall": 0.0608187134502924,
+            "f1": 0.11307796403344779
+          },
+          "macro": {
+            "precision": 0.7782874617737003,
+            "recall": 0.0793800647642009,
+            "f1": 0.14406633621806297
+          }
+        },
+        "high": {
+          "goldenTP": 175,
+          "coveredTP": 15,
+          "matched": 13,
+          "matchedTP": 13,
+          "micro": {
+            "precision": 1.0,
+            "recall": 0.08571428571428572,
+            "f1": 0.15789473684210528
+          },
+          "macro": {
+            "precision": 1.0,
+            "recall": 0.13095238095238096,
+            "f1": 0.23157894736842108
+          }
+        },
+        "medium": {
+          "goldenTP": 872,
+          "coveredTP": 74,
+          "matched": 76,
+          "matchedTP": 68,
+          "micro": {
+            "precision": 0.8947368421052632,
+            "recall": 0.08486238532110092,
+            "f1": 0.15502156500308073
+          },
+          "macro": {
+            "precision": 0.8836206896551724,
+            "recall": 0.11356143122016138,
+            "f1": 0.20125757987899673
+          }
+        },
+        "low": {
+          "goldenTP": 1518,
+          "coveredTP": 67,
+          "matched": 84,
+          "matchedTP": 58,
+          "micro": {
+            "precision": 0.6904761904761905,
+            "recall": 0.04413702239789196,
+            "f1": 0.08297036467674437
+          },
+          "macro": {
+            "precision": 0.6818181818181818,
+            "recall": 0.056176252634413365,
+            "f1": 0.10380021486466881
+          }
+        }
+      },
+      "accounting": {
+        "findings": 366,
+        "matchedTP": 139,
+        "unmatched": 193,
+        "strict_precision": 0.3797814207650273,
+        "dropped": {
+          "total": 2,
+          "without": 2
+        },
+        "dropped_by_reason": {
+          "cited line outside the reviewed patch": {
+            "total": 2,
+            "without": 2
+          },
+          "quoted code does not match the cited lines": {
+            "total": 0,
+            "without": 2
+          }
+        },
+        "omitted": {
+          "total": 3,
+          "without": 0
+        },
+        "degraded_files": {
+          "total": 4222,
+          "without": 0
+        },
+        "verification": {
+          "verification_before": {
+            "total": null,
+            "without": 219
+          },
+          "verification_after": {
+            "total": null,
+            "without": 219
+          },
+          "states": {
+            "not-needed": 219
+          }
+        },
+        "unverified": {
+          "total": 36,
+          "without": 0
+        },
+        "unlabelled": {
+          "total": 330,
+          "without": 0
+        },
+        "cap_omitted": {
+          "total": null,
+          "without": 219
+        }
+      }
+    },
+    "max": {
+      "completed": 219,
+      "scored": 219,
+      "paired_findings": 961,
+      "paired_model_calls": 637,
+      "paired_outcomes": {
+        "reviewed": 163,
+        "degraded": 55,
+        "partial": 1
+      },
+      "delivered_tiers": {
+        "max": 192,
+        "mid": 17,
+        "regular": 10
+      },
+      "median_seconds": 69.95,
+      "reported_tokens": {
+        "input_tokens": 19234979,
+        "cached_input_tokens": 8476672,
+        "output_tokens": 513439
+      },
+      "grounded": {
+        "all": {
+          "goldenTP": 2565,
+          "coveredTP": 392,
+          "matched": 428,
+          "matchedTP": 355,
+          "micro": {
+            "precision": 0.8294392523364486,
+            "recall": 0.15282651072124756,
+            "f1": 0.2580977807782438
+          },
+          "macro": {
+            "precision": 0.8106813996316758,
+            "recall": 0.17332565690370316,
+            "f1": 0.28559121644006574
+          }
+        },
+        "high": {
+          "goldenTP": 175,
+          "coveredTP": 39,
+          "matched": 38,
+          "matchedTP": 36,
+          "micro": {
+            "precision": 0.9473684210526315,
+            "recall": 0.22285714285714286,
+            "f1": 0.36083269082498076
+          },
+          "macro": {
+            "precision": 0.9666666666666667,
+            "recall": 0.32373219373219375,
+            "f1": 0.48503006351238975
+          }
+        },
+        "medium": {
+          "goldenTP": 872,
+          "coveredTP": 221,
+          "matched": 213,
+          "matchedTP": 199,
+          "micro": {
+            "precision": 0.9342723004694836,
+            "recall": 0.25344036697247707,
+            "f1": 0.3987198607440583
+          },
+          "macro": {
+            "precision": 0.9304,
+            "recall": 0.28386045905887175,
+            "f1": 0.43500349391772397
+          }
+        },
+        "low": {
+          "goldenTP": 1518,
+          "coveredTP": 132,
+          "matched": 177,
+          "matchedTP": 120,
+          "micro": {
+            "precision": 0.6779661016949152,
+            "recall": 0.08695652173913043,
+            "f1": 0.15414258188824664
+          },
+          "macro": {
+            "precision": 0.6666666666666666,
+            "recall": 0.10362955694770111,
+            "f1": 0.17937611319007063
+          }
+        }
+      },
+      "accounting": {
+        "findings": 961,
+        "matchedTP": 355,
+        "unmatched": 533,
+        "strict_precision": 0.36940686784599375,
+        "dropped": {
+          "total": 11,
+          "without": 0
+        },
+        "dropped_by_reason": {
+          "cited line outside the reviewed patch": {
+            "total": 4,
+            "without": 0
+          },
+          "quoted code does not match the cited lines": {
+            "total": 7,
+            "without": 0
+          }
+        },
+        "omitted": {
+          "total": 3,
+          "without": 0
+        },
+        "degraded_files": {
+          "total": 2025,
+          "without": 0
+        },
+        "verification": {
+          "verification_before": {
+            "total": 1295,
+            "without": 8
+          },
+          "verification_after": {
+            "total": 1247,
+            "without": 8
+          },
+          "states": {
+            "filtered": 211,
+            "not-needed": 8
+          }
+        },
+        "unverified": {
+          "total": 618,
+          "without": 0
+        },
+        "unlabelled": {
+          "total": 0,
+          "without": 0
+        },
+        "cap_omitted": {
+          "total": 286,
+          "without": 128
+        }
+      }
+    }
+  }
+}

@@ -22,13 +22,31 @@ class HelpTextTests(unittest.TestCase):
     def test_every_command_has_a_help_line(self):
         # A command added to the table without a description fails here, before it can fail a request.
         self.assertEqual(set(discovery.HELP), set(discovery.COMMANDS.values()))
-        rows = [line for line in discovery.help_text().splitlines() if line.startswith("- ")]
+        with patch.dict(os.environ, {"REVIEW_F1_ENABLED": "1"}):
+            rows = [line for line in discovery.help_text().splitlines() if line.startswith("- ")]
         self.assertEqual([re.match(r"- `(/[\w-]+(?: \w+)?)`: \S", row).group(1) for row in rows], list(discovery.COMMANDS))
         with patch.dict(discovery.COMMANDS, {"/review-huge": "huge"}), self.assertRaises(KeyError):
             discovery.help_text()
 
+    def test_regular_names_its_default_cap(self):
+        # #314: the help names regular's cap, which is twelve by default where mid and max keep six.
+        row = next(line for line in discovery.help_text().splitlines() if line.startswith("- `/review-regular`: "))
+        self.assertIn("asking for up to REVIEW_MAX_FINDINGS findings (12 by default)", row)
+        for tier in ("mid", "max"):
+            self.assertNotIn("12 by default", next(line for line in discovery.help_text().splitlines()
+                                                   if line.startswith(f"- `/review-{tier}`: ")))
+        helped = cli.parser().format_help()
+        self.assertIn("Findings cap of the requested tier, 1 to 12 (default 12 for regular, 6 for mid, 6 for max, "
+                      "or the saved REVIEW_MAX_FINDINGS, REVIEW_MAX_FINDINGS_MID, REVIEW_MAX_FINDINGS_MAX setting for that tier)",
+                      " ".join(helped.split()))
+
+    def test_disabled_f1_is_not_advertised(self):
+        with patch.dict(os.environ, {"REVIEW_F1_ENABLED": "0"}):
+            self.assertNotIn("/review-f1", discovery.help_text())
+
     def test_the_text_is_fixed_and_closes_like_a_review(self):
-        text = discovery.help_text()
+        with patch.dict(os.environ, {"REVIEW_F1_ENABLED": "1"}):
+            text = discovery.help_text()
         self.assertEqual((text.splitlines()[0], text.splitlines()[-1]), (discovery.HELP_HEADING, ATTRIBUTION))
         self.assertEqual(sorted(set(re.findall(r"`(/[\w-]+(?: \w+)?)`", text))), sorted(discovery.COMMANDS))
         self.assertLess(len(text.encode()), cli.FORGE_COMMENT_BYTES)

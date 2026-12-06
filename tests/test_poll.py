@@ -1,8 +1,10 @@
 from contextlib import closing
 import json
 import os
+import re
 import sqlite3
 import subprocess
+import sys
 from datetime import datetime, timezone
 from pathlib import Path
 import tempfile
@@ -11,10 +13,13 @@ from unittest.mock import patch
 
 import httpx
 
-from cursor_pr import history
+from cursor_pr import buildinfo, history
 from cursor_pr.config import load_config, project_from
 from cursor_pr.discovery import is_request, public_gitlab_request
 from cursor_pr.poll import Jobs, cycle, run_review
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_env  # noqa: E402  (a helper beside the tests)
 
 
 class PollTests(unittest.TestCase):
@@ -129,6 +134,46 @@ class PollTests(unittest.TestCase):
             cycle(self.projects,self.state,Jobs(self.state),since,review)
             self.assertEqual(reviews, [(self.gl.key,3),(self.gh.key,3)])
             visibility.assert_called_once()
+
+    def test_a_list_that_appears_while_polling_is_remembered_for_the_next_start(self):
+        from cursor_pr import trusted
+        trusted_env.isolate(self, self.state)
+        jobs = Jobs(self.state)
+        trusted.note_configuration(self.state)  # started without a list
+        self.assertFalse((self.state / trusted.MARKER).exists())
+        # The list appears while the poller runs, and the next cycle applies it: it is remembered.
+        with patch.dict(os.environ, {trusted.NAME: "a:1@github.com"}):
+            cycle({}, self.state, jobs, {})
+        self.assertTrue((self.state / trusted.MARKER).exists())
+        # Restarted after the list was removed: said, as for a list configured at startup.
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            trusted.note_configuration(self.state)
+        self.assertIn("was configured at an earlier start and is not now", logs.output[0])
+
+    def test_a_list_seen_by_an_eligibility_check_mid_cycle_is_remembered(self):
+        # The list can appear after a cycle has begun: the first trust query that sees it records it, so
+        # a stop before the next cycle and a restart without the list is still said.
+        from types import SimpleNamespace
+        from cursor_pr import trusted
+        trusted_env.isolate(self, self.state)
+        Jobs(self.state)
+        trusted.note_configuration(self.state)  # started without a list
+        project = SimpleNamespace(url="https://github.com/acme/api", slug="acme/api",
+                                  auto_review=SimpleNamespace(contributors=None))
+        self.assertEqual(trusted.automatic_contributors(project), frozenset())
+        self.assertFalse((self.state / trusted.MARKER).exists())
+        with patch.dict(os.environ, {trusted.NAME: "a:1@github.com"}):
+            self.assertEqual(trusted.automatic_contributors(project), {1})  # no cycle start in between
+        self.assertTrue((self.state / trusted.MARKER).exists())
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            trusted.note_configuration(self.state)
+        self.assertIn("was configured at an earlier start and is not now", logs.output[0])
+        # A list that is set but unusable counts as configured too, as at startup.
+        trusted.note_configuration(self.state)
+        self.assertFalse((self.state / trusted.MARKER).exists())
+        with patch.dict(os.environ, {trusted.NAME: "broken"}):
+            trusted.automatic_contributors(project)
+        self.assertTrue((self.state / trusted.MARKER).exists())
 
     def test_worker_passes_configured_ci_producer_to_review(self):
         from dataclasses import replace
@@ -267,5 +312,12 @@ print(json.dumps(dict(type='result',subtype='success',is_error=False,
         self.assertEqual(posts.read_text().count("Rejection details for request 82."), 2)
         self.assertEqual(posts.read_text().count("No findings failed the citation or quote checks in this rerun."), 2)
         self.assertEqual(posts.read_text().count("Skipped Cursor"),2)
-        self.assertEqual(posts.read_text().count("Review by [Assay PR Agent](https://pr-agent.assay.guide/)."), 8)
+        footers = [line for line in posts.read_text().splitlines() if "pr-agent.assay.guide" in line]
+        self.assertEqual(len(footers), 8)
+        # The image's build record names the version; the stub CLI reports no model and none is configured.
+        version = re.escape(buildinfo.version())
+        for line in footers:
+            self.assertRegex(line, rf"^Review by \[Assay PR Agent\]\(https://pr-agent\.assay\.guide/\) ` {version} ` · Cursor Agent, "
+                                   r"(provider default model|no model call)\.$")
+        self.assertEqual(sum(line.endswith(", no model call.") for line in footers), 2)
         self.assertNotIn("the-pr-agent", posts.read_text())

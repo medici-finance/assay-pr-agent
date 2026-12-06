@@ -1,0 +1,171 @@
+# Two containers in one pod, sharing only the index volume:
+#   api     answers the HTTP API. It holds the pod's ServiceAccount token (for TokenReview and
+#           SubjectAccessReview) and reads indexes; it never sees a snapshot or the fetch secret.
+#   worker  runs the indexers on snapshots of commits that the fetch service (fetch.yaml, a pod
+#           of its own) streams to it. It holds no token or forge credential, only the shared
+#           secret that the fetch service asks for, and its memory limit caps the one indexer it
+#           runs at a time.
+# Neither has forge or model credentials, and the pod mounts no volume of the reviewer's. The pod
+# has no process namespace sharing, so the worker's children cannot read the api container's
+# files through /proc.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: code-intel
+  labels:
+    app.kubernetes.io/name: code-intel
+spec:
+  replicas: 1
+  strategy:
+    # The index volume is ReadWriteOnce.
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: code-intel
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: code-intel
+    spec:
+      serviceAccountName: code-intel
+      # The token is mounted into the api container only, below.
+      automountServiceAccountToken: false
+      # The worker finds the fetch service by the CODE_INTEL_FETCH_SERVICE_HOST and _PORT
+      # variables Kubernetes sets: the pod has no DNS. The code-intel-fetch Service must exist
+      # before the pod starts (kubectl apply -k creates Services before Deployments).
+      enableServiceLinks: true
+      shareProcessNamespace: false
+      terminationGracePeriodSeconds: 30
+      # Pin a published ghcr.io/medici-finance/assay-pr-agent-code-intel digest (or your own
+      # build) here. The GHCR package is private until made public: see k8s/README.md.
+      # imagePullSecrets:
+      #   - name: ghcr-pull
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: api
+          image: ghcr.io/medici-finance/assay-pr-agent-code-intel:spike
+          imagePullPolicy: IfNotPresent
+          args: ["serve"]
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            # Callers' tokens must carry this audience (reviewer-client.yaml requests it).
+            - name: CODE_INTEL_AUDIENCE
+              value: code-intel.assay.medici-finance.dev
+            - name: CODE_INTEL_NAMESPACE
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.namespace
+            # The one ServiceAccount of this namespace that may call (rbac.yaml). Every other
+            # subject is refused, whatever RBAC grants it. Without it the service does not start:
+            # a Deployment written before this setting needs it added before its image is changed
+            # to one that reads it (k8s/README.md).
+            - name: CODE_INTEL_CALLER_SERVICEACCOUNT
+              value: pr-agent
+            - name: CODE_INTEL_QUERY_TIMEOUT_MS
+              value: "2000"
+            - name: CODE_INTEL_MAX_RESULTS
+              value: "100"
+            # Heads (or Go modules of a head loaded module by module) kept decoded in memory,
+            # bounded by their estimated heap. A load reads at most 160 MiB of index and peaks at
+            # about 3 times that; a loaded head keeps about 1.3 times its index (measured, see
+            # code-intel/README.md). Keep the memory limit in step if you raise either.
+            - name: CODE_INTEL_MAX_RESIDENT_MB
+              value: "1024"
+            - name: CODE_INTEL_MAX_LOADED
+              value: "128"
+            # Go does not read the cgroup limit: without this the GC lets the heap grow to twice
+            # the live set before collecting, past the limit.
+            - name: GOMEMLIMIT
+              value: 2400MiB
+          resources:
+            requests: {cpu: 250m, memory: 512Mi}
+            limits: {cpu: "1", memory: 3Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: indexes, mountPath: /data}
+            - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
+            - {name: api-token, mountPath: /var/run/secrets/kubernetes.io/serviceaccount, readOnly: true}
+          readinessProbe:
+            httpGet: {path: /readyz, port: http}
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: {path: /healthz, port: http}
+            periodSeconds: 20
+        - name: worker
+          image: ghcr.io/medici-finance/assay-pr-agent-code-intel:spike
+          imagePullPolicy: IfNotPresent
+          args: ["worker"]
+          env:
+            # Per indexer run, and for a whole commit (snapshot plus every language).
+            - name: CODE_INTEL_INDEX_TIMEOUT_SECONDS
+              value: "900"
+            - name: CODE_INTEL_REQUEST_TIMEOUT_SECONDS
+              value: "3600"
+            # Heap given to Node (--max-old-space-size) and the JVM (-Xmx), half the limit: the
+            # rest covers what those flags do not cap (V8 young space and buffers, metaspace)
+            # and the worker itself. rust-analyzer and scip-go have no heap flag; if one
+            # outgrows the limit the kernel kills the container, and the worker marks that
+            # head failed on restart instead of running it again. Measured peaks: 1.6 GiB
+            # (scip-go, 3,082 files), 1.4 GiB (scip-python, this repository).
+            - name: CODE_INTEL_MEMORY_MB
+              value: "2048"
+            # The worker's own heap: it decodes each index once (up to 160 MiB) to check it.
+            - name: GOMEMLIMIT
+              value: 1GiB
+            # How long the fetch service may take for one commit (keep it equal to fetch.yaml's).
+            # The worker waits up to three times this, plus 2 min: for a fetch of the same
+            # repository already running, its own, and streaming the snapshot.
+            - name: CODE_INTEL_FETCH_TIMEOUT_SECONDS
+              value: "600"
+          resources:
+            requests: {cpu: "1", memory: 2Gi}
+            limits: {cpu: "2", memory: 4Gi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - {name: indexes, mountPath: /data}
+            - {name: repos-config, mountPath: /etc/code-intel, readOnly: true}
+            # The secret the fetch service asks for. The api container does not mount it.
+            - {name: fetch-auth, mountPath: /etc/code-intel-fetch-auth, readOnly: true}
+            - {name: scratch, mountPath: /scratch}
+            # The JVM and Node write small files under /tmp regardless of TMPDIR.
+            - {name: tmp, mountPath: /tmp}
+      volumes:
+        - name: indexes
+          persistentVolumeClaim: {claimName: code-intel-indexes}
+        - name: repos-config
+          configMap: {name: code-intel-repos}
+        - name: scratch
+          emptyDir: {sizeLimit: 8Gi}
+        - name: tmp
+          emptyDir: {sizeLimit: 512Mi}
+        - name: fetch-auth
+          secret:
+            secretName: code-intel-fetch-auth
+            defaultMode: 0440
+        # The service's own token, for the API server's default audience, in the api container only.
+        - name: api-token
+          projected:
+            sources:
+              - serviceAccountToken:
+                  path: token
+                  expirationSeconds: 3600
+              - configMap:
+                  name: kube-root-ca.crt
+                  items:
+                    - {key: ca.crt, path: ca.crt}

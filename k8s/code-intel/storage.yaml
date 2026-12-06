@@ -1,0 +1,41 @@
+# Indexes, by (repository, commit, indexer versions), and the request queue.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: code-intel-indexes
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+---
+# code-intel's own bare clones of the configured repositories, one commit deep per fetched
+# commit. Its own volume, not a directory of the index volume: the api container never mounts
+# it, and a large fetch fills this volume, not the one every index shares. Clones are never
+# garbage-collected; size it for the commits you index.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: code-intel-clones
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 20Gi
+---
+# The repositories callers may name, and the https remote each is fetched from. A private
+# repository adds "token": "<key>", a key of the code-intel-fetch-credentials Secret holding a
+# read-only token (k8s/README.md). Remotes carry no credentials.
+# List each name in the code-intel-client Role's resourceNames too (rbac.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: code-intel-repos
+data:
+  repos.json: |
+    {"repos": [
+      {"name": "github.com/medici-finance/assay-pr-agent",
+       "remote": "https://github.com/medici-finance/assay-pr-agent.git"}
+    ]}

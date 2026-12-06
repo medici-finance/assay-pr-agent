@@ -50,7 +50,10 @@ AWKWARD = {
     "context-only hunk": "@@ -1 +1 @@\n-a\n+b\n@@ -5,1 +5,1 @@\n c\n",
     "long and non-ASCII lines": "@@ -1,2 +1,2 @@\n é\n-ü\n+日本語" + "x" * 5000 + "\n",
 }
-RUBRIC = "97410f70e821998570c7851bd5c575a97b48ec53f36b9949d3026f7f4e0cebf4"
+# The prompt file itself, which every tier sends with only its cap filled in, and the file rendered at
+# engine.MAX_FINDINGS. The first changes only when the prompt text does (#314 raised the cap without touching it).
+PROMPT_FILE = "9159002c0ad218f930b5499c41a2c7a4168b234733beea3cd01d623a43ca3088"
+RUBRIC = "7ff89fda43c72bc74f996a7cb21787b35be8623cfde8af9be5f20b50cc425097"
 
 
 def digest(text):
@@ -59,6 +62,8 @@ def digest(text):
 
 class VendoredTests(unittest.TestCase):
     def test_the_rubric_is_pinned(self):
+        self.assertEqual(hashlib.sha256(engine.RUBRIC.encode()).hexdigest(), PROMPT_FILE)
+        self.assertEqual(engine.RUBRIC_ID, PROMPT_FILE)
         instructions = engine.RUBRIC.replace("__MAX_FINDINGS__", str(engine.MAX_FINDINGS))
         self.assertEqual(hashlib.sha256(instructions.encode()).hexdigest(), RUBRIC)
         prompt = engine.pack([source.File("a.sh", "@@ -0,0 +1 @@\n+x\n", "added")], [])[0]

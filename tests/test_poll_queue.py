@@ -44,7 +44,7 @@ class Offline(unittest.TestCase):
         return patcher.start()
 
 
-def poller(state, *, cycle=None, env=()):
+def poller(state, *, cycle=None, env=(), base=6000):
     """Run main() through one poll cycle with everything external replaced. Returns the stand-in for cycle."""
     (state / "projects.json").write_text("{}")
     watch = Mock(enabled=False)
@@ -54,7 +54,7 @@ def poller(state, *, cycle=None, env=()):
          patch("cursor_pr.poll.setup.apply_saved_setup"), \
          patch("cursor_pr.poll.providers.provider", return_value="cursor"), \
          patch("cursor_pr.poll.auth_mode", return_value="api-key"), \
-         patch("cursor_pr.poll.setup.max_input_tokens", return_value=6000), \
+         patch("cursor_pr.poll.setup.max_input_tokens", return_value=base), \
          patch("cursor_pr.poll.history.interval", return_value=0), \
          patch("cursor_pr.poll.load_config", return_value={}), \
          patch("cursor_pr.poll.providers.cursor_account", side_effect=lambda: nullcontext()), \
@@ -1111,6 +1111,33 @@ class RequestRowTests(unittest.TestCase):
             notes.assert_called_once()
             post.assert_called_once()
 
+    def test_a_replay_that_skips_the_confirmed_summary_marks_the_findings_it_left_out(self):
+        # The summary is not posted again, so its left-out findings are marked from their record before the
+        # line comments and the check run, as publish marked them.
+        head = "b" * 40
+        url = "https://github.com/acme/api/pull/3"
+        args = cli.parser().parse_args(["--change", "acme/api#3", "--expected-change-url", url,
+                                       "--post", "--inline-comments", *self.options])
+        args.max_input_tokens = 6000
+        args.own_row = True
+        with patch.object(cli, "forge_change", return_value=Change(head, [], url)), \
+             patch.object(cli, "post_comment"):
+            with patch.object(cli.forge_status, "outcome", side_effect=cli.Stopped("before posting status")), \
+                 self.assertRaises(cli.Stopped):
+                cli.run_request(args)
+            with self.assertLogs("cursor_pr.poll", level="WARNING"):
+                Jobs(self.state).next()
+            order = []
+            with patch.object(cli, "mark_left_out", side_effect=lambda *a, **k: order.append("mark")) as mark, \
+                 patch.object(cli.forge_status, "outcome", side_effect=lambda *a, **k: order.append("check") or "posted"), \
+                 patch.object(cli.inline, "outcome",
+                              side_effect=lambda *a, **k: order.append("inline") or {"inline_publication": "posted"}):
+                cli.run_request(args)
+        mark.assert_called_once()
+        self.assertEqual(mark.call_args.args[:2], ("acme/api#3", head))
+        self.assertEqual(order[0], "mark")
+        self.assertEqual(sorted(order[1:]), ["check", "inline"])
+
     def test_a_refused_confirmation_does_not_skip_an_ordinary_reviews_forge_writes(self):
         head = "b" * 40
         url = "https://github.com/acme/api/pull/3"
@@ -1232,7 +1259,9 @@ class RequestRowTests(unittest.TestCase):
             with self.subTest(request=request):
                 code, review, err = self.enter("--queue", str(self.queue), "--request", *request)
                 review.assert_not_called()
-                self.assertEqual((code, err), (2, "cursor-review: --request names another change than --change\n"))
+                self.assertEqual((code, err), (2, "cursor-review: --request names another change than --change\n"
+                                                  "cursor-review: review failed: internal project=acme/api change=#3: "
+                                                  "ReviewError\n"))
         with closing(sqlite3.connect(self.queue)) as db:
             self.assertEqual(db.execute("SELECT number, comment, status, head FROM requests ORDER BY rowid").fetchall(),
                              [(3, 81, "started", ""), (4, 82, "started", ""), (3, 83, "started", "")])
@@ -2011,12 +2040,86 @@ class ReadScheduleTests(Offline):
         self.assertEqual(self.tick(60), [3])
 
     def test_setting_that_is_no_time_is_refused_at_startup(self):
-        for value in ("0", "-5", "soon"):
+        for value in ("0", "-5", "soon", "31536001", str(10**19)):
             with self.subTest(value=value), patch.dict(os.environ, {"REVIEW_POLL_IDLE_MAX_SECONDS": value}), \
                  patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as stopped:
                 poller(self.state, env={"REVIEW_POLL_SECONDS": "120"})
             self.assertEqual(stopped.exception.code, 2)
-            self.assertTrue(err.getvalue().startswith("Polling configuration: "))
+            self.assertEqual(err.getvalue(), "Polling configuration: REVIEW_POLL_IDLE_MAX_SECONDS must be an integer "
+                                             "from 1 to 31536000\n")
+
+    def test_poll_interval_longer_than_a_year_is_refused_at_startup(self):
+        # Accepted, it would overflow the first sleep (`OverflowError: timestamp too large`) and the schedule's SQLite row.
+        for value in ("31536001", str(10**10), str(10**19), "9" * 5000):
+            with self.subTest(value=value), patch("sys.stderr", new_callable=io.StringIO) as err, \
+                 self.assertRaises(SystemExit) as stopped:
+                poller(self.state, env={"REVIEW_POLL_SECONDS": value})
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertEqual(err.getvalue(), "Polling configuration: REVIEW_POLL_SECONDS must be an integer from 1 to 31536000\n")
+        self.assertTrue(poller(self.state, env={"REVIEW_POLL_SECONDS": "31536000"}).called)
+
+    def test_shepherd_token_ceiling_beyond_sqlite_is_refused_at_startup(self):
+        with tempfile.TemporaryDirectory() as shepherd, patch("sys.stderr", new_callable=io.StringIO) as err, \
+             self.assertRaises(SystemExit) as stopped:
+            poller(self.state, env={"REVIEW_POLL_SECONDS": "120", "SHEPHERD_STATE_DIR": shepherd,
+                                    "SHEPHERD_MAX_INPUT_TOKENS": str(2**63)})
+        self.assertEqual(stopped.exception.code, 2)
+        self.assertEqual(err.getvalue(), f"Polling configuration: SHEPHERD_MAX_INPUT_TOKENS must be an integer from 1 to {2**63 - 1}\n")
+
+    def test_poller_handoff_and_worker_agree_on_the_shepherd_ceiling_at_its_bound(self):
+        # With SHEPHERD_MAX_INPUT_TOKENS unset the ceiling is five review budgets, capped at MAX_TOKENS.
+        # All three services start with it, and with the same value.
+        from cursor_pr import config, shepherd_handoff, shepherd_worker
+
+        class Reached(Exception):
+            pass
+
+        for base, ceiling in ((6000, 30000), (config.MAX_TOKENS // 5 + 1, config.MAX_TOKENS),
+                              (config.MAX_TOKENS, config.MAX_TOKENS)):
+            seen = []
+
+            def spy(budget):
+                seen.append(config.shepherd_input_tokens(budget))
+                return seen[-1]
+
+            with self.subTest(base=base), tempfile.TemporaryDirectory() as shepherd, \
+                 patch.dict(os.environ, {"REVIEW_MAX_INPUT_TOKENS": str(base), "SHEPHERD_STATE_DIR": shepherd}):
+                os.environ.pop("SHEPHERD_MAX_INPUT_TOKENS", None)
+                with patch("cursor_pr.poll.shepherd_input_tokens", side_effect=spy):
+                    self.assertTrue(poller(self.state, base=base, env={"REVIEW_POLL_SECONDS": "120"}).called)
+                row = dict(provider="github", url="https://github.com/org/repo", requester_ids=[7])
+                with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row])}), \
+                     patch.object(shepherd_handoff, "ShepherdQueue"), \
+                     patch.object(shepherd_handoff, "Service", wraps=shepherd_handoff.Service) as service, \
+                     patch.object(shepherd_handoff.ssl, "SSLContext", side_effect=Reached), self.assertRaises(Reached):
+                    shepherd_handoff.main()
+                seen.append(service.call_args.args[3])
+                token = Path(shepherd, "token")
+                token.write_text("unused")
+                with patch.dict(os.environ, {"SHEPHERD_PROJECT": "p", "SHEPHERD_BRANCH_PREFIX": "work/",
+                                             "SHEPHERD_TOKEN_FILE": str(token)}), \
+                     patch("sys.argv", ["shepherd_worker", "--once"]), \
+                     patch.object(shepherd_worker, "private_directory", return_value=Path(shepherd)), \
+                     patch.object(shepherd_worker, "load_config", return_value={"p": Mock()}), \
+                     patch.object(shepherd_worker, "max_input_tokens", return_value=base), \
+                     patch.object(shepherd_worker, "shepherd_input_tokens", side_effect=spy), \
+                     patch.object(shepherd_worker, "validate_token", side_effect=Reached), self.assertRaises(Reached):
+                    shepherd_worker.main()
+                self.assertEqual(seen, [ceiling] * 3)
+
+    def test_monthly_allowance_that_is_not_a_positive_integer_is_refused_at_startup(self):
+        for value in ("1e6", "0", "-5", "", str(2**63)):
+            with self.subTest(value=value):
+                with patch.dict(os.environ, {"REVIEW_MONTHLY_INPUT_TOKENS": value}), \
+                     patch("sys.stderr", new_callable=io.StringIO) as err, self.assertRaises(SystemExit) as stopped:
+                    poller(self.state, env={"REVIEW_POLL_SECONDS": "120"})
+                self.assertEqual(stopped.exception.code, 2)
+                self.assertEqual(err.getvalue(), "Polling configuration: REVIEW_MONTHLY_INPUT_TOKENS must be "
+                                                 f"an integer from 1 to {2**63 - 1}\n")
+
+    def test_valid_monthly_allowance_starts_the_poller(self):
+        self.assertTrue(poller(self.state, env={"REVIEW_POLL_SECONDS": "120",
+                                                "REVIEW_MONTHLY_INPUT_TOKENS": "1000000"}).called)
 
 
 if __name__ == "__main__":

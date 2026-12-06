@@ -1,0 +1,25 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "regular-benign-rename",
+ "defects": [],
+ "assertions": {
+  "visual": [
+   {
+    "field": "state",
+    "equals": "reviewed"
+   },
+   {
+    "field": "map.files[*].path",
+    "contains": "greet.py"
+   },
+   {
+    "field": "coverage.reviewed",
+    "at_least": 1
+   },
+   {
+    "field": "visual.hotspots[*].path",
+    "contains": "greet.py"
+   }
+  ]
+ }
+}

@@ -35,13 +35,14 @@ class InteractiveSetupTests(unittest.TestCase):
         for backend in ("codex", "claude", "cursor"):
             with self.subTest(backend=backend):
                 self.state = self.root / backend
-                self.configure(self.project("gitlab") + ["owner:13", "", "", "", "", backend, "", "", "paste"],
+                self.configure(self.project("gitlab") + ["owner:13", "", "", "", "", backend, "", "", *(["y"] if backend == "codex" else []), "paste"],
                                ["fixture-forge"])
                 config = json.loads((self.state/"setup/settings.json").read_text())
                 self.assertEqual(config["settings"]["REVIEW_AUTH_MODE"], "login")
                 self.assertEqual(config["settings"]["REVIEW_VISUAL_MAX_INPUT_TOKENS"], "12000")
                 self.assertEqual(set(config["secrets"]), {"REVIEW_GITLAB_TOKEN"})
-                self.configure(["y", "", "", "", "", "", "", "", "", "keep"])
+                self.assertEqual(config["settings"]["REVIEW_F1_ENABLED"], "1" if backend == "codex" else "0")
+                self.configure(["y", "", "", "", "", "", "", "", "", *([""] if backend == "codex" else []), "keep"])
                 edited = json.loads((self.state/"setup/settings.json").read_text())
                 if backend == "cursor":
                     self.assertNotEqual(config["settings"].pop("REVIEW_LOGIN_PROFILE"),
@@ -84,7 +85,7 @@ class InteractiveSetupTests(unittest.TestCase):
         pem = subprocess.check_output(["openssl", "genrsa", "2048"], stderr=subprocess.DEVNULL).decode()
         with patch.object(accounts, "github_id", return_value=13) as github:
             self.configure(self.project("github", requesters="alice,27")
-                           + ["owner", "41", "42", "", "", "", "", "codex", "", "", "paste"], [pem])
+                           + ["owner", "41", "42", "", "", "", "", "codex", "", "", "", "paste"], [pem])
         self.assertEqual([c.args for c in github.call_args_list], [("alice",), ("owner",)])
         config = json.loads((self.state/"setup/settings.json").read_text())
         self.assertEqual(config["projects"][0]["requester_ids"], [13, 27])
@@ -93,7 +94,7 @@ class InteractiveSetupTests(unittest.TestCase):
     def test_gitlab_usernames_resolve_after_the_reviewer_token_is_pasted(self):
         from cursor_pr import accounts
         with patch.object(accounts, "gitlab_id", return_value=13) as gitlab:
-            self.configure(self.project("gitlab", requesters="alice") + ["owner", "", "", "", "", "codex", "", "", "paste"],
+            self.configure(self.project("gitlab", requesters="alice") + ["owner", "", "", "", "", "codex", "", "", "", "paste"],
                            ["fixture-forge"])
         self.assertEqual([c.args for c in gitlab.call_args_list],
                          [("alice", "https://gitlab.com", "fixture-forge"), ("owner", "https://gitlab.com", "fixture-forge")])
@@ -128,21 +129,23 @@ class InteractiveSetupTests(unittest.TestCase):
         self.assertEqual(setup.max_input_tokens(self.state), 5000)
         path = self.state/"setup/settings.json"
         document = json.loads(path.read_text())
-        for saved, expected in (("7000", 7000), (8000, 8000), (None, 6000), ("bad", None), (0, None), ("6_000", None)):
+        for saved, expected in (("7000", 7000), (8000, 8000), (None, 6000), ("bad", None), (0, None), ("6_000", None),
+                                (2**63, None), (str(2**63), None), ("9" * 5000, None)):
             document["settings"]["REVIEW_MAX_INPUT_TOKENS"] = saved
             path.write_text(json.dumps(document))
             if expected is None:
-                with self.assertRaisesRegex(ValueError, "REVIEW_MAX_INPUT_TOKENS must be a positive integer"):
+                with self.assertRaisesRegex(ValueError, "REVIEW_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807"):
                     setup.max_input_tokens(self.state)
             else:
                 self.assertEqual(setup.max_input_tokens(self.state), expected)
         document["settings"].pop("REVIEW_MAX_INPUT_TOKENS")
         path.write_text(json.dumps(document))
         self.assertEqual(setup.max_input_tokens(self.state), 6000)
-        for legacy, expected in (("9000", 9000), ("6_000", 6000), ("+6000", 6000), ("bad", None), ("-6000", None), ("6.0", None)):
+        for legacy, expected in (("9000", 9000), ("6_000", 6000), ("+6000", 6000), (str(2**63 - 1), 2**63 - 1),
+                                 (str(2**63), None), ("9" * 5000, None), ("bad", None), ("-6000", None), ("6.0", None)):
             os.environ["REVIEW_MAX_INPUT_TOKENS"] = legacy
             if expected is None:
-                with self.assertRaisesRegex(ValueError, "REVIEW_MAX_INPUT_TOKENS must be a positive integer"):
+                with self.assertRaisesRegex(ValueError, "REVIEW_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807"):
                     setup.max_input_tokens(self.state)
             else:
                 self.assertEqual(setup.max_input_tokens(self.state), expected)
@@ -154,14 +157,14 @@ class InteractiveSetupTests(unittest.TestCase):
         self.assertEqual(setup.visual_max_input_tokens(self.state), 9000)
         document["settings"]["REVIEW_VISUAL_MAX_INPUT_TOKENS"] = "6_000"
         path.write_text(json.dumps(document))
-        with self.assertRaisesRegex(ValueError, "REVIEW_VISUAL_MAX_INPUT_TOKENS must be a positive integer"):
+        with self.assertRaisesRegex(ValueError, "REVIEW_VISUAL_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807"):
             setup.visual_max_input_tokens(self.state)
         document["settings"].pop("REVIEW_VISUAL_MAX_INPUT_TOKENS")
         path.write_text(json.dumps(document))
         for legacy, expected in (("6_000", 6000), ("bad", None)):
             os.environ["REVIEW_VISUAL_MAX_INPUT_TOKENS"] = legacy
             if expected is None:
-                with self.assertRaisesRegex(ValueError, "REVIEW_VISUAL_MAX_INPUT_TOKENS must be a positive integer"):
+                with self.assertRaisesRegex(ValueError, "REVIEW_VISUAL_MAX_INPUT_TOKENS must be an integer from 1 to 9223372036854775807"):
                     setup.visual_max_input_tokens(self.state)
             else:
                 self.assertEqual(setup.visual_max_input_tokens(self.state), expected)
@@ -173,14 +176,21 @@ class InteractiveSetupTests(unittest.TestCase):
     def test_max_findings_prefers_env_then_saved_setup_then_default_for_each_tier(self):
         for name in ("REVIEW_MAX_FINDINGS", "REVIEW_MAX_FINDINGS_MID", "REVIEW_MAX_FINDINGS_MAX"):
             os.environ.pop(name, None)
-        self.assertEqual(setup.max_findings(self.state), {"regular": 6, "mid": 6, "max": 6})
+        # #314: regular's default is twelve; mid and max keep six.
+        self.assertEqual(setup.max_findings(self.state), {"regular": 12, "mid": 6, "max": 6})
         self.configure(self.project("gitlab")+["owner:13","","5000","","","","","api-key","paste","paste"],["ck","pat"])
-        self.assertEqual(setup.max_findings(self.state), {"regular": 6, "mid": 6, "max": 6})
+        self.assertEqual(setup.max_findings(self.state), {"regular": 12, "mid": 6, "max": 6})
         path = self.state/"setup/settings.json"
         document = json.loads(path.read_text())
         document["settings"].update(REVIEW_MAX_FINDINGS="4", REVIEW_MAX_FINDINGS_MID="8", REVIEW_MAX_FINDINGS_MAX="12")
         path.write_text(json.dumps(document))
         self.assertEqual(setup.max_findings(self.state), {"regular": 4, "mid": 8, "max": 12})
+        # A stored cap wins over the default, even one equal to the default regular used to have.
+        document["settings"].update(REVIEW_MAX_FINDINGS="6", REVIEW_MAX_FINDINGS_MAX="6")
+        path.write_text(json.dumps(document))
+        self.assertEqual(setup.max_findings(self.state), {"regular": 6, "mid": 8, "max": 6})
+        document["settings"].update(REVIEW_MAX_FINDINGS="4", REVIEW_MAX_FINDINGS_MAX="12")
+        path.write_text(json.dumps(document))
         os.environ["REVIEW_MAX_FINDINGS_MID"] = "+3"
         self.assertEqual(setup.max_findings(self.state), {"regular": 4, "mid": 3, "max": 12})
         for bad in ("0", "13", "bad", "-1"):

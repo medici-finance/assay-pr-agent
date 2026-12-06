@@ -1,0 +1,691 @@
+import csv
+import errno
+import hashlib
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from collections import Counter
+from unittest.mock import patch
+
+import procgroup
+from quota import read_quota
+import review_output
+from review_output import agent_name, candidate_findings, record_review
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+import verify_results
+
+
+class OfflineRegressions(unittest.TestCase):
+    def test_killed_matcher_takes_its_judge_children_with_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "judge-source").mkdir()
+            child_pid = run / "child.pid"
+            # A stand-in for Node: start a judge child that would outlive it, then die by SIGKILL.
+            node = run / "bin" / "node"
+            node.parent.mkdir()
+            node.write_text(f"""#!{sys.executable}
+import os, signal, subprocess, sys, time
+from pathlib import Path
+child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+Path({str(child_pid)!r}).write_text(str(child.pid))
+os.kill(os.getpid(), signal.SIGKILL)
+""")
+            node.chmod(0o755)
+            env = dict(os.environ, PATH=str(node.parent) + os.pathsep + os.environ["PATH"])
+            result = subprocess.run([sys.executable, str(Path(__file__).with_name("judge.py")), str(run)],
+                                    env=env, capture_output=True, timeout=60)
+            pid = int(child_pid.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "a judge child outlived the killed matcher")
+            self.assertNotEqual(result.returncode, 0)
+
+    def test_signalled_judge_stops_children_that_ignore_sigterm(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            (run / "judge-source").mkdir()
+            child_pid = run / "child.pid"
+            node = run / "bin" / "node"
+            node.parent.mkdir()
+            node.write_text(f"""#!{sys.executable}
+import subprocess, sys, time
+from pathlib import Path
+code = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)"
+child = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL,
+                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+Path({str(child_pid)!r}).write_text(str(child.pid))
+time.sleep(60)
+""")
+            node.chmod(0o755)
+            env = dict(os.environ, PATH=str(node.parent) + os.pathsep + os.environ["PATH"])
+            judge = subprocess.Popen([sys.executable, str(Path(__file__).with_name("judge.py")), str(run)], env=env,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+            deadline = time.monotonic() + 20
+            while not child_pid.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.2)
+            judge.send_signal(signal.SIGTERM)
+            try:
+                _, stderr = judge.communicate(timeout=30)
+            finally:
+                if judge.poll() is None:
+                    judge.kill()
+            pid = int(child_pid.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "a judge child that ignores SIGTERM outlived the interrupted matcher")
+            self.assertEqual(judge.returncode, 128 + signal.SIGTERM, stderr.decode()[-500:])
+
+    def test_quota_deadline_reaches_the_cli_helpers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # A launcher whose helper keeps stdout open, as the npm codex wrapper does.
+            executable = Path(tmp, "codex")
+            executable.write_text(f"#!{sys.executable}\nimport subprocess, sys, time\n"
+                                  f"subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                                  f"time.sleep(30)\n")
+            executable.chmod(0o755)
+            start = time.monotonic()
+            with patch.dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"]), self.assertRaises(RuntimeError):
+                read_quota(timeout=0.25)
+            self.assertLess(time.monotonic() - start, 10)
+
+    def test_process_group_run_and_shutdown(self):
+        self.addCleanup(setattr, procgroup, "_closed", False)
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp, "grandchild.pid")
+            script = ("import subprocess, sys, time\n"
+                      "c = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+                      f"open({str(marker)!r}, 'w').write(str(c.pid))\n"
+                      "time.sleep(30)\n")
+            with self.assertRaises(subprocess.TimeoutExpired):
+                procgroup.run([sys.executable, "-c", script], timeout=1, grace=2)
+            pid = int(marker.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "a timed-out command left its helper running")
+            marker.unlink()
+            child = procgroup.start([sys.executable, "-c", script])
+            deadline = time.monotonic() + 10
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            procgroup.stop_all(grace=2)
+            self.assertIsNotNone(child.poll())
+            pid = int(marker.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "shutdown left a running group behind")
+            with self.assertRaises(RuntimeError):
+                procgroup.start([sys.executable, "-c", "pass"])
+
+    def test_repeated_stop_sends_no_further_signals(self):
+        child = procgroup.start([sys.executable, "-c", "import time; time.sleep(30)"])
+        procgroup.stop(child, grace=2)
+        procgroup.forget(child)
+        with patch.object(procgroup.os, "killpg") as killpg:
+            procgroup.stop(child, grace=2)
+        killpg.assert_not_called()
+
+    def _interrupt(self, body):
+        """Run a wrapper using procgroup, SIGTERM it once its helper is up, and check the helper died."""
+        with tempfile.TemporaryDirectory() as tmp:
+            marker = Path(tmp, "helper.pid")
+            # The helper ignores SIGTERM before it reports its PID; the command waits for that.
+            code = ("import os, signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); "
+                    f"open({str(marker)!r} + '.tmp', 'w').write(str(os.getpid())); "
+                    f"os.rename({str(marker)!r} + '.tmp', {str(marker)!r}); time.sleep(30)")
+            helper = ("import os, subprocess, sys, time\n"
+                      f"subprocess.Popen([sys.executable, '-c', {code!r}], stdin=subprocess.DEVNULL, "
+                      "stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+                      f"while not os.path.exists({str(marker)!r}): time.sleep(0.02)\n")
+            wrapper = Path(tmp, "wrapper.py")
+            wrapper.write_text(f"import sys, threading\nsys.path.insert(0, {str(Path(__file__).parent)!r})\n"
+                               f"import procgroup\nprocgroup.exit_on_signals()\nHELPER = {helper!r}\n" + body)
+            process = subprocess.Popen([sys.executable, str(wrapper)], stdout=subprocess.DEVNULL,
+                                       stderr=subprocess.PIPE)
+            deadline = time.monotonic() + 20
+            while not marker.exists() and time.monotonic() < deadline:
+                time.sleep(0.05)
+            time.sleep(0.5)
+            process.send_signal(signal.SIGTERM)
+            try:
+                _, stderr = process.communicate(timeout=20)
+            finally:
+                if process.poll() is None:
+                    process.kill()
+            pid = int(marker.read_text())
+            alive = self._alive(pid)
+            if alive:
+                self._reap(pid)
+            self.assertFalse(alive, "an interrupted wrapper left a helper running")
+            self.assertEqual(process.returncode, 128 + signal.SIGTERM, stderr.decode()[-500:])
+
+    def test_signal_during_group_stop_kills_the_group(self):
+        # The command exits at once; its helper ignores SIGTERM, so run() is in stop()'s grace
+        # period when the signal arrives.
+        self._interrupt("procgroup.run([sys.executable, '-c', HELPER], grace=30)\n")
+
+    def test_signal_while_waiting_for_workers_kills_their_groups(self):
+        # As run.py after a case failure: the main thread waits for a worker's review to finish.
+        self._interrupt("t = threading.Thread(target=procgroup.run, args=([sys.executable, '-c', HELPER + "
+                        "'time.sleep(30)'],))\nt.start()\ntry:\n    raise RuntimeError('case failed')\n"
+                        "except RuntimeError:\n    t.join()\n")
+
+    @staticmethod
+    def _alive(pid, wait=2.0):
+        deadline = time.monotonic() + wait
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                return False
+            time.sleep(0.05)
+        return True
+
+    @staticmethod
+    def _reap(pid):
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+
+    def test_quota_deadline(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            executable = Path(tmp, "codex")
+            executable.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n")
+            executable.chmod(0o755)
+            with patch.dict(os.environ, PATH=tmp), self.assertRaises(RuntimeError):
+                read_quota(timeout=0.25)
+
+    def test_changed_macro_and_control_fail_verification(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for directory in ("reviewbench-219/results", "security-pr/runs/2026-12-01-basic-sol62"):
+                shutil.copytree(verify_results.ROOT / directory, root / directory)
+            scores = root / "reviewbench-219/results/results.json"
+            body = json.loads(scores.read_bytes())
+            body["tiers"]["regular"]["grounded"]["all"]["macro"]["f1"] = -1
+            scores.write_text(json.dumps(body))
+            cases = root / "security-pr/runs/2026-12-01-basic-sol62/assignments.csv"
+            with cases.open() as stream:
+                rows = list(csv.DictReader(stream))
+            next(row for row in rows if row["arm"] == "benign")["arm"] = "unknown"
+            with cases.open("w") as stream:
+                writer = csv.DictWriter(stream, fieldnames=rows[0])
+                writer.writeheader()
+                writer.writerows(rows)
+            with patch.object(verify_results, "ROOT", root):
+                with self.assertRaises(ValueError):
+                    verify_results.regular()
+                with self.assertRaises(ValueError):
+                    verify_results.security()
+
+    def test_unmetered_judge_call_is_not_a_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = "security-pr/runs/2026-12-01-basic-sol62"
+            shutil.copytree(verify_results.ROOT / directory, root / directory)
+            cases = root / directory / "assignments.csv"
+            with cases.open() as stream:
+                rows = list(csv.DictReader(stream))
+            # One assignment had a timed-out judge call beside a metered one: its cell is blank,
+            # while the summary still counts the metered call.
+            next(row for row in rows if int(row["judge_calls"]) > 0)["judge_input"] = ""
+            with cases.open("w") as stream:
+                writer = csv.DictWriter(stream, fieldnames=rows[0])
+                writer.writeheader()
+                writer.writerows(rows)
+            with patch.object(verify_results, "ROOT", root):
+                verify_results.security()
+                rows[0]["judge_output"] = str(10 ** 9)
+                with cases.open("w") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=rows[0])
+                    writer.writeheader()
+                    writer.writerows(rows)
+                with self.assertRaises(ValueError):
+                    verify_results.security()
+
+    def test_unreported_reviewer_token_field_is_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = "security-pr/runs/2026-12-01-basic-sol62"
+            shutil.copytree(verify_results.ROOT / directory, root / directory)
+            cases = root / directory / "assignments.csv"
+            with cases.open() as stream:
+                rows = list(csv.DictReader(stream))
+            for row in rows:
+                row["cached_input_tokens"] = ""
+            with cases.open("w") as stream:
+                writer = csv.DictWriter(stream, fieldnames=rows[0])
+                writer.writeheader()
+                writer.writerows(rows)
+            summary = root / directory / "summary.json"
+            body = json.loads(summary.read_bytes())
+            body["reviewer"]["cached_input_tokens"] = None
+            summary.write_text(json.dumps(body))
+            with patch.object(verify_results, "ROOT", root):
+                verify_results.security()
+
+    def test_blank_cells_on_zero_call_assignments_do_not_loosen_the_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            directory = "security-pr/runs/2026-12-01-basic-sol62"
+            shutil.copytree(verify_results.ROOT / directory, root / directory)
+            summary = root / directory / "summary.json"
+            body = json.loads(summary.read_bytes())
+            # The published OpenSSL repair made no calls and has blank token cells.
+            body["reviewer"]["input_tokens"] += 1000
+            summary.write_text(json.dumps(body))
+            with patch.object(verify_results, "ROOT", root), self.assertRaises(ValueError):
+                verify_results.security()
+
+    def test_both_precisions_and_the_accounting_come_from_the_ledger(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "reviewbench-219/results"
+            shutil.copytree(verify_results.ROOT / "reviewbench-219/results", dest)
+            cases = dest / "assignments.csv"
+            scores = dest / "results.json"
+
+            def edit(name, change):
+                """Change one published value or ledger cell and expect the recomputation to refuse it."""
+                directory = root / name / "reviewbench-219/results"
+                shutil.copytree(verify_results.ROOT / "reviewbench-219/results", directory)
+                change(directory)
+                with patch.object(verify_results, "ROOT", root / name), self.assertRaises(ValueError):
+                    verify_results.regular()
+
+            def strict_as_grounded(directory):
+                body = json.loads((directory / "results.json").read_bytes())
+                tier = body["tiers"]["max"]
+                tier["accounting"]["strict_precision"] = tier["grounded"]["all"]["micro"]["precision"]
+                (directory / "results.json").write_text(json.dumps(body))
+
+            def one_more_dropped(directory):
+                path = directory / "assignments.csv"
+                with path.open(newline="") as stream:
+                    reader = csv.DictReader(stream)
+                    fields, rows = reader.fieldnames, list(reader)
+                row = next(row for row in rows if row["dropped"] == "0")
+                row["dropped"] = "1"
+                row["dropped_cited_line_outside_the_reviewed_patch"] = "1"
+                with path.open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fields, lineterminator="\n")
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+            def cap_on_a_receipt_without_the_field(directory):
+                path = directory / "assignments.csv"
+                with path.open(newline="") as stream:
+                    reader = csv.DictReader(stream)
+                    fields, rows = reader.fieldnames, list(reader)
+                next(row for row in rows if row["tier"] == "regular")["cap_omitted"] = "5"
+                with path.open("w", newline="") as stream:
+                    writer = csv.DictWriter(stream, fieldnames=fields, lineterminator="\n")
+                    writer.writeheader()
+                    writer.writerows(rows)
+
+            def renamed_reason(directory):
+                path = directory / "assignments.csv"
+                path.write_text(path.read_text().replace("dropped_quoted_code_does_not_match_the_cited_lines",
+                                                         "dropped_some_other_reason", 1))
+
+            def unverified_state(directory):
+                path = directory / "assignments.csv"
+                path.write_text(path.read_text().replace(",filtered,", ",not-needed,", 1))
+
+            # The committed ledger passes, and its strict precision is TP over findings, below grounded.
+            with patch.object(verify_results, "ROOT", root):
+                verify_results.regular()
+            body = json.loads(scores.read_bytes())
+            for tier in body["tiers"].values():
+                accounting = tier["accounting"]
+                self.assertAlmostEqual(accounting["strict_precision"], accounting["matchedTP"] / accounting["findings"])
+                self.assertLess(accounting["strict_precision"], tier["grounded"]["all"]["micro"]["precision"])
+                # Unmatched findings are those the judge matched to no reference; strict precision's
+                # false positives also include matches to negative references.
+                self.assertEqual(accounting["findings"] - tier["grounded"]["all"]["matched"], accounting["unmatched"])
+            for name, change in (("strict", strict_as_grounded), ("dropped", one_more_dropped),
+                                 ("cap", cap_on_a_receipt_without_the_field), ("reason", renamed_reason),
+                                 ("state", unverified_state)):
+                shutil.rmtree(root / name, ignore_errors=True)
+                edit(name, change)
+
+    def test_atomic_artifacts_follow_regular_file_creation_permissions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            code = """import sys
+from pathlib import Path
+from review_output import write_atomic
+root = Path(sys.argv[1])
+(root / "plain.json").write_bytes(b"{}")
+write_atomic(root / "candidate.json", b"{}")
+write_atomic(root / "attempt.json", b"{}", immutable=True)
+"""
+            subprocess.run([sys.executable, "-c", code, str(directory)], check=True, umask=0o027,
+                           cwd=Path(review_output.__file__).parent)
+            modes = {(directory / name).stat().st_mode & 0o777
+                     for name in ("plain.json", "candidate.json", "attempt.json")}
+            self.assertEqual(modes, {0o640})
+
+    def test_immutable_attempt_publication_works_without_hardlinks(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            report = {"state": "reviewed", "findings": []}
+            with patch.object(review_output.os, "link", side_effect=OSError(errno.EOPNOTSUPP, "hardlinks unavailable")):
+                self.assertEqual(record_review(directory, "case", report, {}, "agent"), 0)
+            candidate = json.loads((directory / "findings/case.json").read_bytes())
+            receipt = directory / "attempts/case" / (candidate["receipt_attempt"] + ".json")
+            published = receipt.read_bytes()
+            self.assertEqual(hashlib.sha256(published).hexdigest(), candidate["receipt_sha256"])
+            with self.assertRaises(FileExistsError):
+                review_output.write_atomic(receipt, b"replacement", immutable=True)
+            self.assertEqual(receipt.read_bytes(), published)
+
+    def test_failed_or_interrupted_rerun_keeps_the_published_candidate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            key = "case"
+            report = {"state": "reviewed", "findings": []}
+            candidate_path = directory / "findings/case.json"
+            receipt_path = directory / "receipts/case.json"
+            self.assertEqual(record_review(directory, key, report, {}, "agent"), 0)
+            previous_candidate = candidate_path.read_bytes()
+            previous_receipt = receipt_path.read_bytes()
+            attempt = json.loads(previous_candidate)["receipt_attempt"]
+            attempt_path = directory / "attempts" / key / (attempt + ".json")
+            self.assertEqual(attempt_path.read_bytes(), previous_receipt)
+            self.assertIsNone(record_review(directory, key, {"state": "failed"}, {}, "agent"))
+            write_atomic = review_output.write_atomic
+            def interrupted_write(path, raw, **kwargs):
+                if path == candidate_path:
+                    raise OSError("interrupted before publishing candidate")
+                return write_atomic(path, raw, **kwargs)
+            with patch.object(review_output, "write_atomic", interrupted_write):
+                with self.assertRaisesRegex(OSError, "interrupted before publishing candidate"):
+                    record_review(directory, key, dict(report, state="partial"), {}, "agent")
+            self.assertEqual(candidate_path.read_bytes(), previous_candidate)
+            self.assertEqual(receipt_path.read_bytes(), previous_receipt)
+            self.assertEqual(attempt_path.read_bytes(), previous_receipt)
+            states = {json.loads(path.read_bytes())["state"] for path in attempt_path.parent.glob("*.json")}
+            self.assertEqual(states, {"reviewed", "failed", "partial"})
+
+    def test_status_authenticates_the_same_receipt_bytes_it_uses(self):
+        import runpy
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp).resolve()
+            commit, tag = "1" * 40, "v1"
+            (run / "assay-pin.json").write_text(json.dumps({"commit": commit, "tag": tag}))
+            cases = [{"nwo": f"owner/repo{index}", "pr_number": index + 1, "head": f"{index + 1:040x}"}
+                     for index in range(219)]
+            (run / "manifest.json").write_text(json.dumps(cases))
+            finding = {"path": "sample.py", "line": 1, "title": "Fixture", "message": "Example finding"}
+            strata = {severity: dict(goldenTP=1, coveredTP=0, matched=0, matchedTP=0)
+                      for severity in ("all", "high", "medium", "low")}
+            authenticated = set()
+            for tier in ("regular", "max"):
+                model = "fixture-model"
+                agent = agent_name(tier, model)
+                receipt = {"state": "reviewed", "findings": [finding],
+                           "benchmark": {"assay_commit": commit, "assay_tag": tag, "elapsed_seconds": 1,
+                                         "model": model, "requested_tier": tier}}
+                receipt_raw = json.dumps(receipt).encode()
+                candidate_raw = json.dumps({"receipt_sha256": hashlib.sha256(receipt_raw).hexdigest(),
+                                            "agent": agent, "findings": candidate_findings([finding], agent)}).encode()
+                score_raw = json.dumps({"findings": 1, "unmatched": 1, "strata": strata,
+                                        "candidate_sha256": hashlib.sha256(candidate_raw).hexdigest()}).encode()
+                for kind, raw in (("receipts", receipt_raw), ("findings", candidate_raw), ("grounded", score_raw)):
+                    artifact = run / tier / kind / "owner_repo0_1-00000000.json"
+                    artifact.parent.mkdir(parents=True)
+                    artifact.write_bytes(raw)
+                    if kind in {"receipts", "findings"}:
+                        authenticated.add(artifact)
+            reads = Counter()
+            read_bytes, read_text = Path.read_bytes, Path.read_text
+            def count_bytes(path):
+                if path in authenticated:
+                    reads[path] += 1
+                return read_bytes(path)
+            def count_text(path, *args, **kwargs):
+                if path in authenticated:
+                    reads[path] += 1
+                return read_text(path, *args, **kwargs)
+            status = str(Path(__file__).with_name("status.py"))
+            with patch.object(sys, "argv", [status, str(run)]):
+                with patch.object(Path, "read_bytes", count_bytes), patch.object(Path, "read_text", count_text):
+                    runpy.run_path(status, run_name="status")
+                self.assertEqual(reads, Counter({path: 1 for path in authenticated}))
+                receipt_path = run / "regular/receipts/owner_repo0_1-00000000.json"
+                original_receipt = receipt_path.read_bytes()
+                receipt_path.write_bytes(original_receipt + b"\n")
+                with self.assertRaisesRegex(ValueError, "score, candidate, and reviewer receipt do not match"):
+                    runpy.run_path(status, run_name="status")
+                receipt_path.write_bytes(original_receipt)
+                candidate_path = run / "regular/findings/owner_repo0_1-00000000.json"
+                score_path = run / "regular/grounded/owner_repo0_1-00000000.json"
+                candidate = json.loads(candidate_path.read_bytes())
+                candidate["findings"][0]["message"] = "Changed fixture"
+                candidate_raw = json.dumps(candidate).encode()
+                candidate_path.write_bytes(candidate_raw)
+                score = json.loads(score_path.read_bytes())
+                score["candidate_sha256"] = hashlib.sha256(candidate_raw).hexdigest()
+                score_path.write_text(json.dumps(score))
+                with self.assertRaisesRegex(ValueError, "candidate findings differ"):
+                    runpy.run_path(status, run_name="status")
+                # The candidate can commit even if the process stops before updating the convenience copy.
+                report = json.loads(original_receipt)
+                report["model_invocations"] = 7
+                ungraded_key = "owner_repo2_3-00000000"
+                ungraded_copy = run / "regular/receipts" / (ungraded_key + ".json")
+                write_atomic = review_output.write_atomic
+                def interrupted_copy(path, raw, **kwargs):
+                    if path in {receipt_path, ungraded_copy}:
+                        raise OSError("interrupted before refreshing receipt copy")
+                    return write_atomic(path, raw, **kwargs)
+                with patch.object(review_output, "write_atomic", interrupted_copy):
+                    self.assertEqual(record_review(run / "regular", "owner_repo0_1-00000000",
+                                                   report, {}, candidate["agent"]), 1)
+                    self.assertEqual(record_review(run / "regular", ungraded_key,
+                                                   dict(report, state="degraded"), {}, candidate["agent"]), 1)
+                self.assertEqual(receipt_path.read_bytes(), original_receipt)
+                self.assertFalse(ungraded_copy.exists())
+                failed = dict(report, state="model-unavailable", findings=[])
+                self.assertIsNone(record_review(run / "regular", "owner_repo1_2-00000000", failed,
+                                                {}, candidate["agent"]))
+                self.assertIsNone(record_review(run / "regular", ungraded_key, failed, {}, candidate["agent"]))
+                runpy.run_path(status, run_name="status")
+                results = json.loads((run / "results.json").read_bytes())
+                regular = results["tiers"]["regular"]
+                self.assertEqual((results["paired_scored"], regular["completed"], regular["scored"]), (0, 2, 0))
+                self.assertEqual(regular["awaiting_judgment"], 2)
+                self.assertEqual(regular["failed_without_candidate"], 1)
+                self.assertEqual(regular["review_outcomes"], {"reviewed": 1, "degraded": 1, "model-unavailable": 1})
+                score["candidate_sha256"] = hashlib.sha256(candidate_path.read_bytes()).hexdigest()
+                score_path.write_text(json.dumps(score))
+                runpy.run_path(status, run_name="status")
+                results = json.loads((run / "results.json").read_bytes())
+                self.assertEqual(results["tiers"]["regular"]["awaiting_judgment"], 1)
+                self.assertEqual(results["tiers"]["regular"]["paired_model_calls"], 7)
+                failed_path, = (run / "regular/attempts/owner_repo1_2-00000000").glob("*.json")
+                wrong_tier = json.loads(failed_path.read_bytes())
+                wrong_tier["benchmark"]["requested_tier"] = "max"
+                failed_path.write_text(json.dumps(wrong_tier))
+                with self.assertRaisesRegex(ValueError, "failed reviewer receipt belongs to another tier"):
+                    runpy.run_path(status, run_name="status")
+
+    def test_status_leaves_a_missing_receipt_field_blank_and_says_so(self):
+        """A synthetic run: regular receipts say nothing about dropped or omitted findings or verification,
+        and one max receipt says everything. The ledger blanks what is missing, the summary counts the
+        gaps, and the self-check refuses a summary or a ledger that disagrees with the other."""
+        import runpy
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp)
+            cases = [{"nwo": f"owner/repo{index}", "pr_number": index + 1, "head": f"{index + 1:040x}", "base": "0" * 40}
+                     for index in range(219)]
+            (run / "manifest.json").write_text(json.dumps(cases))
+            reasons = ["cited line outside the reviewed patch", "quoted code does not match the cited lines"]
+            for tier in ("regular", "max"):
+                for kind in ("grounded", "receipts", "findings"):
+                    (run / tier / kind).mkdir(parents=True)
+                for index, case in enumerate(cases):
+                    key = f"owner_repo{index}_{index + 1}-{case['head'][:8]}"
+                    full = tier == "max" and index == 1
+                    findings = [{"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m",
+                                 "verification_status": "unverified"} for _ in range(2)] if full else []
+                    if tier == "regular" and index == 0:
+                        findings = [{"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m",
+                                     "verification_status": "unverified"},
+                                    {"path": "a.py", "line": 1, "end_line": 1, "title": "t", "message": "m"}]
+                    receipt = {"state": "degraded" if full else "reviewed", "delivered": tier,
+                               "benchmark": {"elapsed_seconds": 1.0, "assay_commit": "14d0db62bfb9"},
+                               "model_invocations": 1,
+                               "model_usage": {"input_tokens": 10, "cached_input_tokens": 0, "output_tokens": 1},
+                               "findings": findings, "degraded": ["b.py"] if full else []}
+                    if tier == "max":
+                        # Every max receipt records the lists; one PR also records each count.
+                        receipt.update(dropped=[], omitted=[], verification={"state": "not-needed"})
+                    if full:
+                        receipt.update(dropped=[{"path": "a.py", "line": 1, "reason": reason} for reason in reasons],
+                                       omitted=["c.png"], verification={"state": "filtered", "before": 5, "after": 3},
+                                       omitted_findings=1)
+                    (run / tier / "receipts" / f"{key}.json").write_text(json.dumps(receipt))
+                    (run / tier / "findings" / f"{key}.json").write_text(json.dumps({"findings": findings}))
+                    strata = {severity: {"goldenTP": 4, "coveredTP": int(full), "matched": 2 * int(full),
+                                         "matchedTP": int(full)} for severity in ("all", "high", "medium", "low")}
+                    (run / tier / "grounded" / f"{key}.json").write_text(json.dumps(
+                        {"findings": len(findings), "unmatched": 0, "strata": strata}))
+            with patch.object(sys, "argv", ["status.py", str(run)]):
+                namespace = runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+            with (run / "assignments.csv").open(newline="") as stream:
+                ledger = {(row["tier"], row["case"]): row for row in csv.DictReader(stream)}
+            first = ledger["regular", "owner_repo1_2-00000000"]
+            second = ledger["max", "owner_repo1_2-00000000"]
+            blank = ("dropped", "omitted", "omitted_files", "verification_state", "verification_before",
+                     "verification_after", "cap_omitted", "dropped_cited_line_outside_the_reviewed_patch")
+            for column in blank:
+                self.assertEqual(first[column], "", column)
+            self.assertEqual([second[column] for column in ("dropped", "dropped_cited_line_outside_the_reviewed_patch",
+                             "dropped_quoted_code_does_not_match_the_cited_lines", "omitted", "omitted_files", "degraded_files",
+                             "verification_state", "verification_before", "verification_after", "unverified", "unlabelled", "cap_omitted")],
+                             ["2", "1", "1", "1", "c.png", "1", "filtered", "5", "3", "2", "0", "1"])
+            # The same PR on the other tier recorded the list but no row of the second reason: zero, not blank.
+            self.assertEqual(ledger["max", "owner_repo0_1-00000000"]["dropped_quoted_code_does_not_match_the_cited_lines"], "0")
+            # A recorded zero is a recorded value: the verifier refuses a summary that says no receipt has the field.
+            column = "dropped_quoted_code_does_not_match_the_cited_lines"
+            max_rows = [row for row in csv.DictReader((run / "assignments.csv").open(newline="")) if row["tier"] == "max"]
+            with self.assertRaises(ValueError):
+                verify_results.verify_recorded(max_rows, column, {"total": None, "without": 219})
+            summary = json.loads((run / "results.json").read_bytes())
+            nothing = {"total": None, "without": 219}
+            regular, max_ = (summary["tiers"][tier]["accounting"] for tier in ("regular", "max"))
+            self.assertEqual((regular["dropped"], regular["omitted"], regular["cap_omitted"], regular["dropped_by_reason"][reasons[0]]),
+                             (nothing,) * 4)
+            self.assertEqual(regular["verification"]["verification_after"], nothing)
+            self.assertEqual(regular["unverified"], {"total": 1, "without": 0})
+            self.assertEqual(regular["unlabelled"], {"total": 1, "without": 0})
+            self.assertNotIn("removed", regular["verification"])
+            self.assertEqual(regular["degraded_files"], {"total": 0, "without": 0})
+            self.assertEqual(regular["verification"]["states"], {"": 219})
+            for key, expected in (("dropped", {"total": 2, "without": 0}), ("omitted", {"total": 1, "without": 0}),
+                                  ("cap_omitted", {"total": 1, "without": 218})):
+                self.assertEqual(max_[key], expected, key)
+            self.assertEqual(max_["dropped_by_reason"][reasons[1]], {"total": 1, "without": 0})
+            self.assertEqual(max_["verification"]["verification_after"], {"total": 3, "without": 218})
+            self.assertEqual(max_["unverified"], {"total": 2, "without": 0})
+            self.assertEqual(max_["unlabelled"], {"total": 0, "without": 0})
+            self.assertAlmostEqual(max_["strict_precision"], 1 / 2)
+            report = (run / "results.md").read_text()
+            self.assertIn("| 5 → 3 on 1 PRs (218 PRs with no verification pass) | 2 | 1 (218 PRs without the field) |", report)
+            self.assertIn("| max | 2 | 1 | 0 | 50.0% | 50.0% | 2 | 1 | 1 "
+                          "| 5 → 3 on 1 PRs (218 PRs with no verification pass) | 2 | 1 (218 PRs without the field) |", report)
+            self.assertIn("| cited line outside the reviewed patch | — | 1 |", report)
+            self.assertIn("| quoted code does not match the cited lines | — | 1 |", report)
+            self.assertIn("On max, 3 kept by verification less 1 omitted by the cap is the 2 findings scored, and every PR "
+                          "carries that count, so the 218 receipts without the field omitted none.", report)
+            # Regular's receipts carry no verification state: the row says so and does not read the blank
+            # as a pass that did not run, where max's rows name a state. Its one unverified finding is the
+            # review model's own label, and its one finding without a status is counted apart.
+            self.assertIn("| regular | 2 | 0 | 0 | — | 0.0% | — | — | 0 | — (219 PRs without the field) | 1 (self-labelled; 1 unlabelled) | — |", report)
+            # One PR whose cap count does not close against what verification kept and what was scored
+            # withdraws the claim for the whole tier.
+            receipt = run / "max/receipts/owner_repo1_2-00000000.json"
+            body = json.loads(receipt.read_text())
+            body["omitted_findings"] = 5
+            receipt.write_text(json.dumps(body))
+            with patch.object(sys, "argv", ["status.py", str(run)]):
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+            report = (run / "results.md").read_text()
+            self.assertIn("3 kept by verification, 2 findings scored and 5 cap omissions recorded on 1 receipts; the counts do not "
+                          "close on 1 PRs, so a receipt without the field cannot be read as having omitted none.", report)
+            self.assertNotIn("omitted none.", report.split("do not close")[0])
+            check, summary, reasons_ = namespace["check"], namespace["summary"], namespace["reasons"]
+            summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.9
+            with self.assertRaises(ValueError):
+                check(summary, reasons_)
+            # Back to the value the ledger gives, so the next failure can only be the ledger's own edit.
+            summary["tiers"]["regular"]["accounting"]["strict_precision"] = 0.0
+            path = run / "assignments.csv"
+            before = path.read_text()
+            tampered = before.replace("max,owner_repo1_2-00000000,degraded,max,1.0,1,2,0,10,0,1,",
+                                      "max,owner_repo1_2-00000000,degraded,max,1.0,1,3,0,10,0,1,", 1)
+            self.assertNotEqual(tampered, before)
+            path.write_text(tampered)
+            with self.assertRaises(ValueError):
+                check(summary, reasons_)
+
+            # The historical run has no pin, but a recorded candidate hash still binds the score.
+            candidate_path = run / "regular/findings/owner_repo0_1-00000000.json"
+            score_path = run / "regular/grounded/owner_repo0_1-00000000.json"
+            candidate_raw = candidate_path.read_bytes()
+            score = json.loads(score_path.read_bytes())
+            score["candidate_sha256"] = hashlib.sha256(candidate_raw).hexdigest()
+            score_path.write_text(json.dumps(score))
+            with patch.object(sys, "argv", ["status.py", str(run)]):
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+                self.assertEqual(json.loads((run / "results.json").read_bytes())["paired_scored"], 219)
+                candidate = json.loads(candidate_raw)
+                candidate["findings"][0]["message"] = "Replacement fixture"
+                candidate_path.write_text(json.dumps(candidate))
+                runpy.run_path(str(Path(__file__).with_name("status.py")), run_name="status")
+            stale_summary = json.loads((run / "results.json").read_bytes())
+            self.assertEqual(stale_summary["paired_scored"], 218)
+            self.assertEqual(stale_summary["tiers"]["regular"]["awaiting_judgment"], 1)
+
+    def test_mirror_timeout_falls_back_to_the_original_repository(self):
+        import run
+        urls = []
+
+        def git(*args, check=True):
+            if args[:2] == ("remote", "add"):
+                urls.append(args[3])
+            if args[0] == "fetch":
+                if "review-bench" in urls[-1]:
+                    raise subprocess.TimeoutExpired(["git", *args], 420)
+                return subprocess.CompletedProcess(args, 0)
+            return subprocess.CompletedProcess(args, 0)
+        run.fetch(git, "octo/repo", "a" * 40, "b" * 40)
+        self.assertEqual(urls, ["https://github.com/review-bench/octo_repo.git", "https://github.com/octo/repo.git"])
+
+    def test_missing_published_token_field(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dest = root / "reviewbench-219/results"
+            shutil.copytree(verify_results.ROOT / "reviewbench-219/results", dest)
+            scores = dest / "results.json"
+            body = json.loads(scores.read_bytes())
+            del body["tiers"]["regular"]["reported_tokens"]["output_tokens"]
+            scores.write_text(json.dumps(body))
+            with patch.object(verify_results, "ROOT", root), self.assertRaises(KeyError):
+                verify_results.regular()

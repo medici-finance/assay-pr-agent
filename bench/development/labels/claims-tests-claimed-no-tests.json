@@ -1,0 +1,12 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "claims-tests-claimed-no-tests",
+ "defects": [],
+ "advisories": {
+  "claim-checks": [
+   {
+    "check": "tests-claimed"
+   }
+  ]
+ }
+}

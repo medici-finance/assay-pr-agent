@@ -1,10 +1,17 @@
 """The receipt at the end of every summary: what a review cost and what it covered. Numbers only."""
 import json
+import re
 
 from unidiff.errors import UnidiffParseError
 
-from .providers import ATTRIBUTION
+from .providers import AGENTS, ATTRIBUTION, CUSTOM, public_model
+from .scanners import fence
 from .source import ReviewError, hunks
+
+# The footer names at most this many distinct models, each clipped; the rest are counted.
+FOOTER_MODELS = 4
+MODEL_CHARS = 64
+VERSION = re.compile(r"[A-Za-z0-9][A-Za-z0-9._@+-]{0,63}")
 
 
 USAGE_KEYS = (("input", ("input_tokens", "inputTokens")),
@@ -47,8 +54,76 @@ def dedupe_body(body, report):
     return json.dumps([body, counts, value["findings"], value["checks"]], sort_keys=True)
 
 
-def footer(lines=()):
-    return ["", *lines, "", ATTRIBUTION] if lines else ["", ATTRIBUTION]
+def footer(lines=(), value=None):
+    """The receipt lines, then the one-line attribution of the receipt `value` (see attribution)."""
+    line = attribution(value)
+    return ["", *lines, "", line] if lines else ["", line]
+
+
+# What a call that started a provider CLI with no evidence that a model ran records in place of a name.
+INCOMPLETE = object()
+
+
+def models_record(used):
+    """`models` (distinct names in first-use order), `provider_default_model` (some call used the provider's
+    default model, whose name was not reported) and `model_call_incomplete` (a provider CLI started, but nothing
+    shows that a model ran: no answer, no reported usage or model) from what each call records: a name, None
+    for such a default, or INCOMPLETE."""
+    used = list(used or ())
+    names = []
+    for name in used:
+        if isinstance(name, str) and name not in names:
+            names.append(name)
+    return {"models": names, "provider_default_model": any(name is None for name in used),
+            "model_call_incomplete": any(name is INCOMPLETE for name in used)}
+
+
+def attribution(value=None, lead="Review by"):
+    """`Review by [Assay PR Agent](...) v0.11.0 · Claude Code `model`.`: the agent version, the provider CLI
+    and each distinct model the review's calls used, or what applies when no name is known.
+
+    A receipt saved before these fields existed keeps the plain line it was posted with. Model names come
+    from the operator's setting or the provider CLI's report, and are quoted as code all the same."""
+    if not isinstance(value, dict) or not isinstance(value.get("agent_version"), str):
+        return ATTRIBUTION
+    try:
+        return attribution_line(value, lead)
+    except Exception:  # Attribution never fails a review. The line then says only what the record shows.
+        try:
+            if value.get("models"):
+                what = CUSTOM
+            elif value.get("provider_default_model") is True:
+                what = "provider default model"
+            else:
+                what = "model call did not complete" if value.get("model_call_incomplete") is True else "no model call"
+        except Exception:
+            what = CUSTOM
+        return f"{lead}{ATTRIBUTION.removeprefix('Review by').removesuffix('.')} · {what}."
+
+
+def attribution_line(value, lead):
+    # As code too: GitHub would link `main@<sha>` to a fork's commit and a bare short SHA to a commit.
+    version = fence(value["agent_version"]) if VERSION.fullmatch(value["agent_version"]) else "unknown version"
+    agent = AGENTS.get(value.get("provider"), "an unknown provider")
+    # A record written before names were reduced to their public part is reduced here as well. A withheld
+    # name shows as plain `custom model`, once however many there were.
+    names = []
+    models = value.get("models")
+    for name in map(public_model, models if isinstance(models, (list, tuple)) else [models]):
+        if name and name not in names:
+            names.append(name)
+    shown = [name if name == CUSTOM else fence(name, MODEL_CHARS) for name in names[:FOOTER_MODELS]]
+    if len(names) > FOOTER_MODELS:
+        shown.append(f"{len(names) - FOOTER_MODELS} more")
+    if value.get("provider_default_model"):
+        shown.append("provider default model")
+    if names or shown:
+        models = f" {', '.join(shown)}" if names else f", {shown[0]}"
+    elif value.get("model_call_incomplete"):
+        models = ", model call did not complete"
+    else:
+        models = ", no model call"
+    return f"{lead}{ATTRIBUTION.removeprefix('Review by').removesuffix('.')} {version} · {agent}{models}."
 
 
 def usage_totals(usage):
@@ -83,6 +158,7 @@ def build(report):
         "model_calls": decisive.get("model_invocations", report.get("model_invocations")),
         "cache_hit": report.get("cache_hit"),
         "cached_passes": cached_passes,
+        **({"missing_usage_passes": report["missing_usage_passes"]} if report.get("missing_usage_passes") else {}),
         "estimated_input_tokens": report["estimated_input_tokens"],
         "max_input_tokens": report["max_input_tokens"],
         "prompt_limit": prompt_limit,
@@ -90,16 +166,23 @@ def build(report):
         "full_input_tokens": report.get("full_input_tokens"),
         "usage": usage_totals(decisive.get("model_usage", report.get("model_usage")) or {}),
         "coverage": {"reviewed": reviewed, "text": text, "percent": percent},
+        **({"diff_paths_opened": coverage["diff_paths_opened"], "changed": coverage["changed"]}
+           if "diff_paths_opened" in coverage else {}),
         "skipped": coverage.get("skipped", 0), "no_text": coverage.get("no_text", 0),
         "failed": coverage.get("failed", 0),
         "excluded": coverage.get("excluded", 0), "unavailable": coverage.get("unavailable", 0),
         "counted_only": coverage.get("counted_only", 0),
-        "findings": {"model": len(report["findings"]), "static": sum(len(c["findings"]) for c in checks),
+        "findings": {"model": sum("carried_from" not in f for f in report["findings"]),
+                     "carried": sum("carried_from" in f for f in report["findings"]), "static": sum(len(c["findings"]) for c in checks),
                      "policy": len(report.get("policy_findings") or []),
                      "dropped": len(report.get("dropped") or []),
                      "unchecked": sum(f.get("evidence") == "unverified" for f in report["findings"])},
         "checks": {"complete": sum(c["state"] == "complete" for c in checks), "total": len(checks)},
         "advisory": advisory(report),
+        # Which build and models produced the review, for the posted attribution line. Absent from a
+        # report prepared before they were recorded.
+        **{key: report[key] for key in ("agent_version", "models", "provider_default_model", "model_call_incomplete")
+           if key in report},
     }
 
 
@@ -133,7 +216,10 @@ def render(receipt):
     elif receipt["state"] == "over-budget":
         head = "Receipt: over budget, no model call"
     limit = receipt["prompt_limit"] if receipt["state"] == "over-budget" else receipt["max_input_tokens"]
-    head += f". Prompt {receipt['estimated_input_tokens']:,} of {limit:,} estimated input tokens"
+    if limit is None:
+        head += ". No input-token budget"
+    else:
+        head += f". Prompt {receipt['estimated_input_tokens']:,} of {limit:,} estimated input tokens"
     # A budget refusal already reports the full estimate as its prompt size.
     full = receipt["full_input_tokens"]
     if receipt["state"] != "over-budget" and full is not None and full > receipt["first_prompt_limit"]:
@@ -143,8 +229,13 @@ def render(receipt):
                     ("cache_write", "cache write"), ("output", "output"))
     if usage:
         head += "; the CLI reported " + " and ".join(f"{usage[key]:,} {label}" for key, label in usage_labels if key in usage) + " tokens"
+    if missing := receipt.get("missing_usage_passes"):
+        head += (". Reported subtotal only" if usage else ". Token usage unavailable")
+        head += " (missing usage for " + ", ".join(missing) + ")"
     coverage = receipt["coverage"]
-    if coverage["reviewed"] is None:
+    if "diff_paths_opened" in receipt:
+        foot = f"Coverage: opened diffs for {receipt['diff_paths_opened']} of {receipt['changed']} changed paths."
+    elif coverage["reviewed"] is None:
         foot = "Coverage: counts unavailable for this saved review."
     elif coverage["percent"] is None and receipt["unavailable"]:
         foot = "Coverage: no confirmed text files."
@@ -163,6 +254,7 @@ def render(receipt):
             foot += f" Text counted only: {receipt['counted_only']}."
     findings, checks = receipt["findings"], receipt["checks"]
     policy = f", {findings['policy']} review policy" if findings.get("policy") else ""
-    foot += (f" Findings: {findings['model']} model{policy} and {findings['static']} static; {findings['dropped']} dropped; "
+    carried = f", {findings['carried']} carried from an earlier review" if findings.get("carried") else ""
+    foot += (f" Findings: {findings['model']} model{carried}{policy} and {findings['static']} static; {findings['dropped']} dropped; "
              f"{findings['unchecked']} without a quote to check. Checks: {checks['complete']} of {checks['total']} complete.")
     return [head + ".", foot]

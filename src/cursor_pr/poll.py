@@ -19,23 +19,24 @@ import re
 import threading
 import time
 
-from .config import FINDINGS_SETTINGS, load_config
+from .config import FINDINGS_SETTINGS, MAX_INTERVAL_SECONDS, integer_setting, load_config, shepherd_input_tokens
 from .shepherd_evidence import diagnostic_finding, model_finding
 from .shepherd_recheck import policy as recheck_policy, review_parameters
 from .source import valid_sha
 from .shepherd_queue import ShepherdQueue
 from .shepherd_settings import SettingsUnavailable, locked_settings
+from .f1 import deadline as f1_deadline
 from .credentials import SETUP_INPUTS, forge_credentials
 from .discovery import (auto_preference_commands, discover_automatic, poll_project, refresh_auto_preferences,
                         refresh_shepherd_commands, retry_command, writer_reads)
-from . import discovery
+from . import discovery, trusted
 from .forge_status import review_outcome
 from .manager import ConfigurationWatch
 from .source import receipt_state, replacement_receipt, valid_sha
 from .login import auth_mode, ensure_session, login_directory
 from .source import open_change, post_comment
-from . import (acknowledge, auto_preferences, buildinfo, history, native_rerun, requester_access, setting_references,
-               setup, providers)
+from . import (acknowledge, auto_preferences, buildinfo, failures, history, monthly_budget, native_rerun,
+               requester_access, setting_references, setup, providers)
 
 log = logging.getLogger(__name__)
 
@@ -54,6 +55,9 @@ DRAIN_SECONDS = 2
 # with its review's supervisor for the few seconds that takes to end the review.
 LOCK_WAIT_SECONDS = 15
 SUPERVISOR = Path(__file__).with_name("supervise.py")
+
+# Operational failures of the poller's own forge reads, logged at most once a period per project and cause.
+LISTING = failures.Throttle()
 
 # The instance lock's descriptor while this process holds it. A review's supervisor and the review
 # inherit it, so the lock is not free again until a review that outlived its poller has been ended.
@@ -125,6 +129,7 @@ class Jobs:
                 last_failed REAL NOT NULL DEFAULT 0, PRIMARY KEY(project, number, head))""")
             if "last_failed" not in {row[1] for row in db.execute("PRAGMA table_info(automatic_review_failures)")}:
                 db.execute("ALTER TABLE automatic_review_failures ADD COLUMN last_failed REAL NOT NULL DEFAULT 0")
+            failures.ensure_schema(db)
             db.execute(auto_preferences.SCHEMA)
             db.execute(auto_preferences.CLOSURES)
             db.execute(auto_preferences.UNVERIFIED)
@@ -159,10 +164,13 @@ class Jobs:
                 notice_sent INTEGER NOT NULL DEFAULT 0, tries INTEGER NOT NULL DEFAULT 0,
                 retry_at REAL NOT NULL DEFAULT 0, cleared INTEGER NOT NULL DEFAULT 0,
                 notice_tries INTEGER NOT NULL DEFAULT 0, notice_retry_at REAL NOT NULL DEFAULT 0,
+                thanked INTEGER NOT NULL DEFAULT 0, thanked_tries INTEGER NOT NULL DEFAULT 0,
+                thanked_retry_at REAL NOT NULL DEFAULT 0,
                 PRIMARY KEY(project, number, comment))""")
             columns = {row[1] for row in db.execute("PRAGMA table_info(acknowledgements)")}
             for column, kind in (("tries", "INTEGER"), ("retry_at", "REAL"), ("cleared", "INTEGER"),
-                                 ("notice_tries", "INTEGER"), ("notice_retry_at", "REAL")):
+                                 ("notice_tries", "INTEGER"), ("notice_retry_at", "REAL"),
+                                 ("thanked", "INTEGER"), ("thanked_tries", "INTEGER"), ("thanked_retry_at", "REAL")):
                 if column not in columns:
                     db.execute(f"ALTER TABLE acknowledgements ADD COLUMN {column} {kind} NOT NULL DEFAULT 0")
             db.execute(self.TIERS)
@@ -462,13 +470,31 @@ class Jobs:
     def next(self, job=None, *, automatic=None):
         with closing(sqlite3.connect(self.path)) as db, db:
             if job is not None:
-                return db.execute("""UPDATE requests SET status='started', attempts=attempts+1
+                started = db.execute("""UPDATE requests SET status='started', attempts=attempts+1
                     WHERE project=? AND number=? AND comment=? AND status='queued'
                     RETURNING project, number, comment""", job).fetchone()
-            return db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
-                SELECT rowid FROM requests WHERE status='queued' AND (?1 IS NULL OR (comment=0)=?1)
-                ORDER BY comment=0, rowid LIMIT 1)
-                RETURNING project, number, comment""", (automatic,)).fetchone()
+            else:
+                started = db.execute("""UPDATE requests SET status='started', attempts=attempts+1 WHERE rowid=(
+                    SELECT rowid FROM requests WHERE status='queued' AND (?1 IS NULL OR (comment=0)=?1)
+                    ORDER BY comment=0, rowid LIMIT 1)
+                    RETURNING project, number, comment""", (automatic,)).fetchone()
+            # An earlier attempt's failure is not why this one ends, and nothing needs clearing for that:
+            # a category is read only under the attempt that wrote it.
+            return started
+
+    def failure(self, job):
+        """The category the request's review failed with, or None when none was recorded or it cannot be
+        read: a notice then has its generic text, and is never held back for it."""
+        try:
+            with closing(sqlite3.connect(self.path)) as db:
+                row = db.execute("""SELECT request_failures.category FROM request_failures
+                    JOIN requests USING (project, number, comment)
+                    WHERE project=? AND number=? AND comment=?
+                    AND request_failures.attempt=requests.attempts""", job).fetchone()
+        except sqlite3.Error:
+            log.warning("Could not read why %s #%d comment %d failed; its notice has the generic text", *job)
+            return None
+        return row[0] if row and row[0] in failures.PLAIN else None
 
     def retry_native_validation(self, jobs):
         # Keep these rows outside the dispatch loop until the next cycle. A request gets one
@@ -527,26 +553,39 @@ class Jobs:
                            (project, number, comments, newest, min(previous[2] * 2, cap) if quiet else interval, now))
                 self.read[project, number] = time.monotonic()
 
-    # What a finished request owes the forge is two things, each with its own tries and its own time
-    # of the next one: the marker's removal (cleared, tries, retry_at) and, after a failure, the
-    # notice (notice_sent, notice_tries, notice_retry_at).
-    PARTS = {"cleared": ("tries", "retry_at"), "notice_sent": ("notice_tries", "notice_retry_at")}
+    # What a finished request owes the forge is up to three things, each with its own tries and its
+    # own time of the next one: the marker's removal (cleared, tries, retry_at), the thumbs-up that
+    # replaces it on a request that was answered (thanked, thanked_tries, thanked_retry_at), and after
+    # a failure the notice (notice_sent, notice_tries, notice_retry_at).
+    PARTS = {"cleared": ("tries", "retry_at"), "notice_sent": ("notice_tries", "notice_retry_at"),
+             "thanked": ("thanked_tries", "thanked_retry_at")}
+    # The requests that were not answered, and so owe no thumbs-up, as SQL literals for the queries below.
+    UNANSWERED = ",".join("'%s'" % status for status in acknowledge.UNANSWERED)
 
     def unfinished_acknowledgements(self, now=None):
-        """Finished requests that still owe the forge something; with a time, only those with a part due by then."""
+        """Finished requests that still owe the forge something; with a time, only those with a part due by then.
+        A failure notice still due comes first, so that a pass over many thumbs-ups cannot put it off, then a
+        request whose marker is still to be removed: a thumbs-up ahead of it would cost the removal its time."""
         with closing(sqlite3.connect(self.path)) as db:
             return db.execute("""SELECT project, number, comment, status FROM requests JOIN acknowledgements
                 USING (project, number, comment) WHERE status NOT IN ('queued','started')
                 AND (?1 IS NULL OR (cleared=0 AND retry_at <= ?1)
-                     OR (status='failed' AND notice_sent=0 AND notice_retry_at <= ?1))""", (now,)).fetchall()
+                     OR (status='failed' AND notice_sent=0 AND notice_retry_at <= ?1)
+                     OR (status NOT IN ({UNANSWERED}) AND cleared=1 AND thanked=0 AND thanked_retry_at <= ?1))
+                ORDER BY status='failed' AND notice_sent=0 AND (?1 IS NULL OR notice_retry_at <= ?1) DESC,
+                         cleared, requests.rowid""".format(
+                        UNANSWERED=self.UNANSWERED),
+                (now,)).fetchall()
 
     def owed(self, job):
         """The request's record as a dict of each part, its tries and its next time, or None when it has none."""
         with closing(sqlite3.connect(self.path)) as db:
-            row = db.execute("""SELECT cleared, tries, retry_at, notice_sent, notice_tries, notice_retry_at
+            row = db.execute("""SELECT cleared, tries, retry_at, notice_sent, notice_tries, notice_retry_at,
+                thanked, thanked_tries, thanked_retry_at
                 FROM acknowledgements WHERE project=? AND number=? AND comment=?""", job).fetchone()
         return row and dict(zip(("cleared", "cleared_tries", "cleared_retry_at",
-                                 "notice_sent", "notice_sent_tries", "notice_sent_retry_at"), row))
+                                 "notice_sent", "notice_sent_tries", "notice_sent_retry_at",
+                                 "thanked", "thanked_tries", "thanked_retry_at"), row))
 
     def retry_acknowledgement(self, job, part, at):
         tries, retry_at = self.PARTS[part]
@@ -560,7 +599,10 @@ class Jobs:
         assert part in self.PARTS
         with closing(sqlite3.connect(self.path)) as db, db:
             db.execute(f"UPDATE acknowledgements SET {part}=1 WHERE project=? AND number=? AND comment=?", job)
-            db.execute("""DELETE FROM acknowledgements WHERE project=?1 AND number=?2 AND comment=?3 AND cleared=1
+            # A request that was not answered owes no thumbs-up, so that column's 0 must not keep its record.
+            db.execute(f"""DELETE FROM acknowledgements WHERE project=?1 AND number=?2 AND comment=?3 AND cleared=1
+                AND (thanked=1 OR EXISTS (SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=?3
+                                          AND status IN ({self.UNANSWERED})))
                 AND (notice_sent=1 OR EXISTS (SELECT 1 FROM requests WHERE project=?1 AND number=?2 AND comment=?3
                                               AND status NOT IN ('queued','started','failed')))""", job)
 
@@ -735,6 +777,8 @@ def check_security_budget(state, projects):
 
 
 def review_options(project, state, tier, private_budget=None):
+    if tier == "f1":
+        return ["--f1"]
     argv = []
     if history.interval():
         argv.extend(["--qualgen-store", str(history.store_for(state, project))])
@@ -742,6 +786,8 @@ def review_options(project, state, tier, private_budget=None):
         argv.extend(["--scanner-ci", json.dumps(project.scanner_ci)])
     if project.go_analysis:
         argv.extend(["--go-analysis-producer", project.go_analysis])
+    if project.ty:
+        argv.extend(["--ty", json.dumps(project.ty)])
     # A visual or security review has a budget of its own and no findings setting to cap. The child
     # resolves a saved value when the environment is silent.
     visual, secure = tier == "visual", tier == "security"
@@ -760,6 +806,8 @@ def review_options(project, state, tier, private_budget=None):
         argv.append("--pre-existing-advisories")
     if not own and os.getenv("REVIEW_PROPOSED_GUIDANCE_PASS") == "1":
         argv.append("--proposed-guidance-pass")
+    if not own and os.getenv("REVIEW_CLAIM_CHECKS", "1").strip() == "0":
+        argv.append("--no-claim-checks")
     if not own and os.getenv("REVIEW_HISTORY_SIGNALS") == "1":
         argv.append("--history-signals")
     if own:
@@ -814,19 +862,21 @@ def run_review(project, number, state, tier="regular", comment=None, *, private_
         managed=project.managed, checkout=str(project.checkout), requester_ids=sorted(project.requesters),
         visibility=project.visibility, monthly_input_tokens=project.monthly_input_tokens,
         requester_policy=project.requester_policy, security_review=project.security_review,
+        walkthrough=project.walkthrough,
         gitlab_base=project.url.removesuffix("/" + project.slug),
-        auto_review=dict(mode=policy.mode, contributors=sorted(policy.contributors),
-                         target_branches=sorted(policy.target_branches))))
+        auto_review=dict(mode=policy.mode, target_branches=sorted(policy.target_branches), scope=policy.scope)
+        | ({} if policy.contributors is None else dict(contributors=sorted(policy.contributors)))))
     for key in ("REVIEW_PROJECTS", *SETUP_INPUTS):
         env.pop(key, None)
     for key in list(env):
         if key.startswith("REVIEW_SECRET_"):
             del env[key]
-    stdout = supervised(argv, cwd=project.checkout, env=env)
+    deadline = f1_deadline() if tier == "f1" else REVIEW_SECONDS
+    stdout = supervised(argv, cwd=project.checkout, env=env, **({"seconds": deadline} if tier == "f1" else {}))
     if private_head is not None:
         return private_result(stdout, private_head)
     if stdout is None:
-        log.warning("Review %s did not end within %d seconds and was stopped", address, REVIEW_SECONDS + STOP_SECONDS)
+        log.warning("Review %s did not end within %d seconds and was stopped", address, deadline + STOP_SECONDS)
     try:
         report = json.loads(stdout or b"{}")
     except ValueError:
@@ -928,7 +978,7 @@ def shepherd_reviews(queue, projects, state, pending):
         job = key, number, comment
         project = projects[key]
         base = setup.max_input_tokens(state)
-        limit = int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base))
+        limit = shepherd_input_tokens(base)
         if (key, number) not in fresh:
             try:
                 # The cycle's command read is from before its public reviews, which can take long.
@@ -978,7 +1028,7 @@ def shepherd_reviews(queue, projects, state, pending):
         return
 
 
-def supervised(argv, **options):
+def supervised(argv, *, seconds=None, **options):
     """Run a review under its supervisor and return what it printed, or None if it had to be given up on.
 
     The supervisor ends the review, and whatever the review started, when this process is gone, when
@@ -989,6 +1039,7 @@ def supervised(argv, **options):
     The supervisor, the review and all the review starts are one process group, which has the
     supervisor's number. If the supervisor is stuck or was killed, this process ends that group.
     """
+    seconds = REVIEW_SECONDS if seconds is None else seconds
     lifeline, hold = os.pipe()
     # The supervisor holds the other end of this one for as long as it runs, and gives it to nobody.
     # It says that the supervisor has ended without the poller having to wait for it, which would
@@ -1000,12 +1051,12 @@ def supervised(argv, **options):
         # Without the poller's input: the group is not the terminal's foreground one, and a command
         # that read from the terminal there would be stopped by it and hang.
         process = subprocess.Popen(
-            [sys.executable, "-I", str(SUPERVISOR), str(lifeline), str(REVIEW_SECONDS),
+            [sys.executable, "-I", str(SUPERVISOR), str(lifeline), str(seconds),
              ",".join(map(str, keep)), *argv], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
             pass_fds=(lifeline, running, *keep), process_group=0, **options)
         os.close(running)
         running = None
-        return read_report(process.stdout.fileno(), over, REVIEW_SECONDS + STOP_SECONDS)
+        return read_report(process.stdout.fileno(), over, seconds + STOP_SECONDS)
     finally:
         # Closing the poller's end is what tells the supervisor to end the review: on a timeout,
         # on an interrupt, and on any other way out of here.
@@ -1146,7 +1197,10 @@ def answer_auto_preference(project, state, jobs, number, comment, kind):
     name = preference[0] if preference else "project default"
     mode = jobs.auto_mode(project, number)
     retry = auto_preferences.RETRY_COMMANDS.get(kind)
-    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project), retry=retry)
+    # One read of the list for both answers, so the receipt cannot say permitted and paused at once.
+    once = trusted.pinned()
+    text = auto_preferences.receipt(comment, name, mode, auto_preferences.permitted(project, once), retry=retry,
+                                    paused=trusted.pause(project, once))
     post_comment(project, number, change["headSha"], text, state)
     return "undecided" if retry else "reviewed"
 
@@ -1217,11 +1271,12 @@ def dispatch_review(project, state, jobs, job, runner, ack, *, allowed):
         # report (it may have posted its check, or reported its own failure), changes nothing here.
         # A timed-out or 5xx publication may have created the check: the notice then checks first.
         native_rerun.notify_failure(jobs.path, project, job, "check" if outcome.get("check_failed") else "review",
-                                    verify=outcome.get("check_uncertain", False))
+                                    verify=outcome.get("check_uncertain", False), category=jobs.failure(job))
     return status
 
 
 def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, setup_changed=lambda: False):
+    trusted.remember_configuration(state)  # a list that appeared while running applies from this cycle on
     if ack is not None:
         ack.settle(projects)
     queue = jobs.shepherd
@@ -1262,8 +1317,17 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
                                   writer_intake=writer_intake, defer_closures=True, **options)
             if idle is not None:
                 polled = [total + count for total, count in zip(polled, counts)]
-        except Exception:
-            log.exception("Poll failed for %s; will retry next cycle", project.key)
+            LISTING.recovered(project.key)
+        except Exception as err:
+            category, detail = failures.classify(err)
+            # Noted first, also an internal one, so that the same named cause after another is said again.
+            fresh = LISTING(project.key, category)
+            if category == failures.INTERNAL:
+                log.exception("Poll failed for %s; will retry next cycle", project.key)
+            elif fresh:
+                # An outage repeats every cycle: said once, and again when its cause changes or it lasts.
+                log.warning("forge listing failed: %s (%s) project=%s: %s; will retry next cycle",
+                            category, project.provider, project.slug, detail)
             # A stop may have been observed but not committed: no private review of this project
             # runs this cycle. Other projects keep their command intake and their reviews.
             seen = {change for change in seen if change[0] != project.key}
@@ -1271,8 +1335,7 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
     pending = [row for row in pending if (row[0], row[1]) in seen]
     if idle is not None:
         log.info("Read the comments of %d open changes; %d quiet ones are due in a later cycle", *polled)
-    if ack is not None:
-        ack.mark(projects)
+    mark_waiting = ack.mark(projects) if ack is not None else None
     revalidations = []
     def requeue(in_flight):
         # Even if a later request fails the loop, a started row must not wait for a restart.
@@ -1325,7 +1388,8 @@ def cycle(projects, state, jobs, since, runner=None, ack=None, idle=None, *, set
         try:
             writer_reads(jobs, writer_intake, ack is not None, writers,
                          lambda project, job, allowed: dispatch_review(project, state, jobs, job, runner, ack,
-                                                                       allowed=allowed))
+                                                                       allowed=allowed),
+                         mark_waiting=mark_waiting)
         except Exception:
             log.exception("Writer authorization unavailable; will retry next cycle")
     # Closure reads come after every request has been handled, within one budget for the cycle.
@@ -1412,23 +1476,20 @@ def main():
                     stack.enter_context(setup.locked(directory, fcntl.LOCK_SH))
                 ensure_session(backend, directory, interactive=first_install)
             if args.interval is None:
-                args.interval = int(os.getenv("REVIEW_POLL_SECONDS", "120"))
-            if args.interval < 1:
-                raise ValueError("poll interval must be positive")
-            idle_max = int(os.getenv("REVIEW_POLL_IDLE_MAX_SECONDS", "900"))
-            if idle_max < 1:
-                raise ValueError("REVIEW_POLL_IDLE_MAX_SECONDS must be positive")
+                args.interval = setup.saved_integer(state, "REVIEW_POLL_SECONDS", 120, MAX_INTERVAL_SECONDS)
+            integer_setting("--interval", args.interval, MAX_INTERVAL_SECONDS)
+            idle_max = setup.saved_integer(state, "REVIEW_POLL_IDLE_MAX_SECONDS", 900, MAX_INTERVAL_SECONDS)
             base_tokens = setup.max_input_tokens(state)
             shepherd_directory = None
             if directory := os.getenv("SHEPHERD_STATE_DIR"):
                 resolved = Path(directory).resolve()
                 if state.is_relative_to(resolved) or resolved.is_relative_to(state):
                     raise ValueError("SHEPHERD_STATE_DIR and reviewer state must be disjoint directories")
-                if not 0 < int(os.environ.get("SHEPHERD_MAX_INPUT_TOKENS", 5 * base_tokens)) < 2**63:
-                    raise ValueError("SHEPHERD_MAX_INPUT_TOKENS must be a positive SQLite integer")
+                shepherd_input_tokens(base_tokens)
                 shepherd_directory = ShepherdQueue.directory(directory)
             setup.visual_max_input_tokens(state)
             setup.max_findings(state)
+            monthly_budget.installation_cap()
             mine_seconds = history.interval()
             projects = load_config(state)
             stack.enter_context(providers.cursor_account())
@@ -1437,7 +1498,10 @@ def main():
             parser.exit(2, f"Polling configuration: {err}\n")
         logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
         check_security_budget(state, projects)
+        # A project whose automatic reviews would review nobody is paused and said so; nothing else stops.
+        trusted.warn_paused(projects)
         jobs = Jobs(state)
+        trusted.note_configuration(state)  # after Jobs, which creates the state directory
         jobs.shepherd_directory = shepherd_directory
         ack = acknowledge.Acknowledgement(jobs, state)
         since = {key: jobs.activated(key) for key in projects}
@@ -1458,6 +1522,7 @@ def main():
                 if watch.enabled and any(p.managed and not p.checkout.is_dir() for p in projects.values()):
                     watch.wait(2)
                     continue
+                trusted.warn_paused(projects)
                 cycle(projects, state, jobs, since, ack=ack, idle=idle, setup_changed=watch.changed)
                 watch.wait(args.interval)
         finally:

@@ -1,4 +1,4 @@
-from contextlib import contextmanager, redirect_stderr, redirect_stdout
+from contextlib import contextmanager, nullcontext, redirect_stderr, redirect_stdout
 import io
 import json
 from dataclasses import replace
@@ -6,6 +6,7 @@ from pathlib import Path
 import os
 import sqlite3
 import subprocess
+import sys
 import time
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
@@ -19,6 +20,11 @@ from cursor_pr.poll import Jobs, cycle, run_automatic, run_review
 from cursor_pr.source import ReviewError, automatic_git_change, automatic_snapshot
 from cursor_pr.sync import scan_checkout, target_checkout
 
+from cursor_pr.auto_preferences import pause_line as auto_preferences_pause_line
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import trusted_env  # noqa: E402  (a helper beside the tests)
+
 
 HEAD = "a" * 40
 NEXT = "b" * 40
@@ -29,6 +35,7 @@ class AutomaticReviewTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.state = Path(temp.name)
+        trusted_env.isolate(self, temp.name)
         self.row = dict(provider="github", url="https://github.com/acme/api", checkout=temp.name,
                         requester_ids=[9], auto_review=dict(mode="on-push", contributors=[7], target_branches=["main"]))
         self.project = project_from(self.row)
@@ -59,7 +66,7 @@ class AutomaticReviewTests(unittest.TestCase):
         # Every field is optional, so the message names the shape and the allowed keys, not required ones.
         for invalid in (None, [], {"contribute": [7]}):
             with self.subTest(invalid=invalid), self.assertRaisesRegex(
-                    ValueError, r"^auto_review must be an object with only mode, contributors and target_branches$"):
+                    ValueError, r"^auto_review must be an object with only mode, contributors, target_branches and scope$"):
                 project_from(self.row | {"auto_review": invalid})
 
     def test_policy_denies_forks_drafts_unknown_metadata_and_other_repositories(self):
@@ -77,6 +84,185 @@ class AutomaticReviewTests(unittest.TestCase):
         with patch("cursor_pr.discovery.run_forge") as forge:
             self.assertIsNone(automatic_head(replace(self.project, auto_review=AutoReview()), 3))
             forge.assert_not_called()
+
+    def test_a_trusted_list_narrows_the_contributors_and_fills_them_when_the_project_lists_none(self):
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        self.assertIsNone(unlisted.auto_review.contributors)
+        # With no trusted list, the project's own contributors decide, and a project without them reviews nobody.
+        with patch.dict(os.environ), patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent"):
+            os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
+            os.environ.pop("REVIEW_TRUSTED_FILE", None)
+            self.assertTrue(source.eligible_automatic_context(self.project, 3, self.detail()))
+            self.assertFalse(source.eligible_automatic_context(unlisted, 3, self.detail()))
+        gitlab = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api"))
+        # An explicit contributors list is narrowed by the entries of its own host only.
+        self_hosted = project_from(self.row | dict(provider="gitlab", url="https://gitlab.example.com:8443/acme/api"))
+        prefixed = project_from(self.row | dict(provider="gitlab", url="https://gitlab.example.com/gitlab/acme/api",
+                                                gitlab_base="https://gitlab.example.com/gitlab"))
+        cases = [
+            ("alice:7@github.com", self.project, True),
+            ("bob:8@github.com", self.project, False),         # listed contributor, not trusted
+            ("alice:7@gitlab.com", self.project, False),       # trusted on the other forge only
+            ("alice:7@github.com", gitlab, False),
+            ("alice:7@gitlab.com", gitlab, True),
+            ("alice:7@github.com,bob:8@github.com", unlisted, True),
+            ("bob:8@github.com", unlisted, False),
+            ("alice:7@github.com,broken", self.project, False),  # a malformed list trusts nobody
+            ("github:alice:7", self.project, False),  # a forge name, not a host: the list is refused
+            # The same ID on another GitLab host is another account.
+            ("alice:7@gitlab.example.com", gitlab, False),
+            ("alice:7@gitlab.example.com", self_hosted, False),  # same host, another port
+            ("alice:7@gitlab.example.com:8443", self_hosted, True),
+            ("alice:7@gitlab.example.com:8443", prefixed, False),
+            ("alice:7@gitlab.example.com", prefixed, False),  # same host, another path prefix
+            ("alice:7@gitlab.example.com/gitlab", prefixed, True),
+            ("alice:7@gitlab.com", self_hosted, False),
+            ("", self.project, False),
+        ]
+        for value, project, eligible in cases:
+            with self.subTest(value=value, provider=project.provider), \
+                    patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": value}), patch("cursor_pr.trusted._reported", {"last": None}):
+                with self.assertLogs("cursor_pr.trusted", "ERROR") if value in ("", "alice:7@github.com,broken", "github:alice:7") else nullcontext():
+                    self.assertIs(bool(source.eligible_automatic_context(project, 3, self.detail(project))), eligible)
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "alice:7@github.com"}):
+            self.assertEqual(project_from(self.row | {"auto_review": dict(
+                mode="on-push", contributors=[7, 8], target_branches=["main"])}).auto_review.contributors, {7, 8})
+            with self.assertRaisesRegex(ValueError, "contributors"):
+                project_from(self.row | {"auto_review": dict(mode="on-push", contributors=None, target_branches=["main"])})
+            # An explicit empty list is still refused: it would review nobody.
+            with self.assertRaisesRegex(ValueError, "contributors"):
+                project_from(self.row | {"auto_review": dict(mode="on-push", contributors=[], target_branches=["main"])})
+
+    def without_list(self):
+        stack = patch.dict(os.environ)
+        stack.start()
+        self.addCleanup(stack.stop)
+        default = patch("cursor_pr.trusted.DEFAULT_FILE", self.state / "absent")
+        default.start()
+        self.addCleanup(default.stop)
+        os.environ.pop("REVIEW_TRUSTED_SUBMITTERS", None)
+        os.environ.pop("REVIEW_TRUSTED_FILE", None)
+        paused = patch("cursor_pr.trusted._paused", {})
+        paused.start()
+        self.addCleanup(paused.stop)
+
+    def test_an_automatic_project_that_would_review_nobody_is_paused_and_said_so(self):
+        from cursor_pr import trusted
+        self.without_list()
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        gitlab = project_from(self.row | dict(provider="gitlab", url="https://gitlab.com/acme/api",
+                                              auto_review=dict(mode="on-push", target_branches=["main"])))
+        manual = project_from(self.row | {"auto_review": dict(mode="manual", target_branches=["main"])})
+        self.assertEqual(trusted.pause(unlisted), "no-list")
+        self.assertIsNone(trusted.pause(self.project))  # its own contributors, no list: as before
+        self.assertIsNone(trusted.pause(manual))
+        # The last github.com entry is removed: that project pauses, the GitLab one keeps reviewing.
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+        self.assertEqual(trusted.pause(unlisted), "no-entry")
+        self.assertIsNone(trusted.pause(gitlab))
+        self.assertTrue(source.eligible_automatic_context(gitlab, 3, self.detail(gitlab)))
+        self.assertFalse(source.eligible_automatic_context(unlisted, 3, self.detail(unlisted)))
+        # Contributors listed, but the list has nobody for this forge: the forge is what to fix.
+        self.assertEqual(trusted.pause(self.project), "no-entry")
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com,bob:8@github.com"
+        self.assertEqual(trusted.pause(self.project), "no-contributor")
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "broken"
+        with patch("cursor_pr.trusted._reported", {"last": None}), self.assertLogs("cursor_pr.trusted", "ERROR"):
+            self.assertEqual(trusted.pause(unlisted), "unusable")
+        # One warning per paused project, again on a new reason or an hour later, and one on resuming.
+        os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com"
+        projects = {unlisted.key: unlisted, gitlab.key: gitlab}
+        with self.assertLogs("cursor_pr.trusted", "WARNING") as logs:
+            trusted.warn_paused(projects, now=0)
+            trusted.warn_paused(projects, now=10)
+            trusted.warn_paused(projects, now=10 + trusted.PAUSE_LOG_SECONDS)
+            os.environ["REVIEW_TRUSTED_SUBMITTERS"] = "alice:7@gitlab.com,bob:8@github.com"
+            trusted.warn_paused(projects, now=20 + trusted.PAUSE_LOG_SECONDS)
+        self.assertEqual(len(logs.output), 3, logs.output)
+        self.assertIn("github.com/acme/api are paused: the trusted list has no entry for this project's forge "
+                      "(github.com); manual reviews still work", logs.output[0])
+        self.assertIn("resumed", logs.output[2])
+
+    def test_the_poller_starts_with_a_paused_project(self):
+        from cursor_pr import poll
+        self.without_list()
+        row = self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])}
+
+        class Started(Exception):
+            pass
+
+        import logging
+        root = logging.getLogger()
+        before = (root.level, list(root.handlers))
+        with patch.dict(os.environ, {"REVIEW_PROJECTS": json.dumps([row]), "REVIEW_STATE_DIR": str(self.state)}), \
+                patch("sys.argv", ["cursor-review-poll"]), \
+                patch("cursor_pr.poll.load_config", return_value={"p": project_from(row)}), \
+                patch("cursor_pr.poll.providers.cursor_account", return_value=nullcontext()), \
+                patch("cursor_pr.poll.forge_credentials", return_value=nullcontext()), \
+                patch("cursor_pr.poll.check_security_budget"), patch("cursor_pr.poll.Jobs", side_effect=Started), \
+                patch("cursor_pr.poll.logging.basicConfig") as configured, \
+                self.assertLogs("cursor_pr.trusted", "WARNING") as logs, self.assertRaises(Started):
+            poll.main()
+        self.assertIn("are paused: the project lists no contributors and no trusted list is configured", logs.output[0])
+        # The poller's own logging set-up is not run in the test process, where it would print every
+        # later test's INFO lines (each HTTP request to the fake servers) for the rest of the run.
+        configured.assert_called_once()
+        self.assertEqual((root.level, list(root.handlers)), before)
+
+    def test_the_fake_servers_requests_are_not_logged(self):
+        # Every test's HTTP requests to the fake servers would otherwise print once INFO logging is on.
+        import logging
+        for name in ("httpx", "httpcore"):
+            # Their own level, not the effective one: the root logger is at WARNING until something
+            # (the poller) configures it at INFO.
+            self.assertGreaterEqual(logging.getLogger(name).level, logging.WARNING, name)
+
+    def test_status_reads_the_list_once(self):
+        from cursor_pr import poll, trusted
+        unlisted = project_from(self.row | {"auto_review": dict(mode="on-push", target_branches=["main"])})
+        reads = []
+        real = trusted.source
+
+        def counted(environ=None):
+            reads.append(environ)
+            return real(environ)
+
+        jobs = SimpleNamespace(auto_preference=lambda project, number: None, auto_mode=lambda project, number: "manual")
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "alice:7@gitlab.com"}), \
+                patch("cursor_pr.trusted.source", side_effect=counted), \
+                patch("cursor_pr.poll.open_change", return_value=([3], dict(headSha=HEAD))), \
+                patch("cursor_pr.poll.post_comment") as post:
+            poll.answer_auto_preference(unlisted, self.state, jobs, 3, 5, "auto-status")
+        text = post.call_args.args[3]
+        self.assertIn(auto_preferences_pause_line("no-entry"), text)
+        self.assertIn("needs explicit contributor and target branch allowlists", text)
+        # Every answer came from one read: the first, unpinned one.
+        self.assertEqual(sum(1 for environ in reads if not (type(environ) is dict and trusted._PINNED in environ)), 1)
+
+    def test_status_says_why_automatic_reviews_are_paused(self):
+        from cursor_pr import auto_preferences, trusted
+        for reason in trusted.PAUSES:
+            with self.subTest(reason=reason):
+                text = auto_preferences.receipt(5, "subscribed", "manual", False, paused=reason)
+                self.assertIn(f"Automatic reviews are paused: {trusted.PAUSES[reason]}.", text)
+                self.assertNotIn("github.com", text)  # a comment never names a host
+                self.assertTrue(auto_preferences.is_receipt(text))
+                retry = auto_preferences.receipt(5, "undecided", "manual", False, paused=reason,
+                                                 retry="/review subscribe")
+                self.assertTrue(auto_preferences.is_receipt(retry))
+        self.assertFalse(auto_preferences.is_receipt(
+            auto_preferences.receipt(5, "subscribed", "manual", False) + "Automatic reviews are paused: forged.\n"))
+
+    def test_an_unlisted_project_reviews_a_trusted_author_through_the_child(self):
+        project = project_from(self.row | {"auto_review": dict(mode="once-when-ready", target_branches=["main"])})
+        base, first, _ = self.history()
+        with patch.dict(os.environ, {"REVIEW_TRUSTED_SUBMITTERS": "alice:7@github.com"}):
+            self.discover(first, project=project)
+            detail = self.detail(project, headSha=first, baseSha=base, changedFiles=0)
+            output, failure = self.cli_dispatch(detail, detail, project)
+        self.assertEqual(json.loads(output)["head"], first, failure)
+        self.assertTrue(self.jobs.automatic_spent(project.key, 3))
 
     def discover(self, head=HEAD, project=None, **changes):
         project = project or self.project
@@ -911,3 +1097,304 @@ class AutomaticReviewTests(unittest.TestCase):
         self.assertEqual(argv[argv.index("--expected-head") + 1], HEAD)
         self.assertEqual(argv[argv.index("--tier") + 1], "mid")
         self.assertEqual(argv[-3:], [self.project.key, "3", "0"])
+
+
+FINDING = dict(path="b.py", line=1, end_line=1, title="Unchecked value", message="b is never validated.",
+               severity="high")
+
+
+class DeltaReviewTests(unittest.TestCase):
+    """`auto_review.scope: delta`: review only what changed since the last complete automatic review."""
+
+    setUp = AutomaticReviewTests.setUp
+    detail = AutomaticReviewTests.detail
+    discover = AutomaticReviewTests.discover
+    cli_dispatch = AutomaticReviewTests.cli_dispatch
+    git = AutomaticReviewTests.git
+    history = AutomaticReviewTests.history
+
+    def project_with(self, scope="delta", **changes):
+        return replace(self.project, auto_review=replace(self.project.auto_review, scope=scope), **changes)
+
+    def commit(self, message, **files):
+        for name, text in files.items():
+            (self.state / name).write_text(text)
+            self.git("add", name)
+        self.git("commit", "-qm", message)
+        return self.git("rev-parse", "HEAD")
+
+    def review(self, project, head, base, findings=(), failure=None, scans=None):
+        """One automatic review through the poller and the CLI. Returns its report, its prompts and its comment."""
+        detail = self.detail(project, headSha=head, baseSha=base)
+        self.discover(head, project=project)
+        prompts, comments = [], []
+
+        def invoke(prompt, *args, **kwargs):
+            prompts.append(prompt)
+            if failure is not None:
+                raise failure
+            return {"findings": [dict(finding) for finding in findings], "cursor_usage": None}
+
+        def publish(address, head, report, **options):
+            comments.append(report)
+
+        real_scan = cli.scan_files
+
+        def scan(checkout, head, files, **options):
+            if scans is not None:
+                scans.append(sorted(file.path for file in files))
+            return real_scan(checkout, head, files, **options)
+
+        with patch.dict(os.environ, {"XDG_CACHE_HOME": str(self.cache)}), patch.object(cli, "scan_files", side_effect=scan), \
+             patch.object(engine, "invoke", side_effect=invoke), patch.object(cli, "publish", side_effect=publish) as posted:
+            stdout, stderr = io.StringIO(), io.StringIO()
+            snapshots = [detail, detail, detail, detail, detail, detail]
+
+            def supervised(args, *, cwd, env):
+                with patch.dict(os.environ, env, clear=True), patch("sys.argv", ["cursor-review", *args[4:]]), \
+                     patch("cursor_pr.source.run_forge", side_effect=snapshots), \
+                     patch("cursor_pr.cli.refresh_auto_preferences", return_value=True), \
+                     patch("cursor_pr.cli.forge_status.outcome", return_value="skipped"), \
+                     patch("cursor_pr.cli.inline.outcome", return_value={}), \
+                     redirect_stdout(stdout), redirect_stderr(stderr):
+                    cli.main()
+                return stdout.getvalue()
+
+            with patch("cursor_pr.poll.poll_project"), patch("cursor_pr.poll.refresh_auto_preferences", return_value=True), \
+                    patch("cursor_pr.poll.supervised", side_effect=supervised):
+                cycle({project.key: project}, self.state, self.jobs, self.since)
+        self.assertTrue(stdout.getvalue(), stderr.getvalue())
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(posted.call_count, 1, stderr.getvalue())
+        return report, prompts, comments[0]
+
+    def baseline(self, project):
+        with sqlite3.connect(self.jobs.path) as db:
+            return cli.auto_delta.load(db, project.key, 3)
+
+    def start(self):
+        """A change adding a.py and b.py on top of the target, reviewed in full with one finding on b.py."""
+        self.cache = self.state / "xdg-cache"
+        base, _, _ = self.history()
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("branch", "-f", "main", base)
+        first = self.commit("add files", **{"a.py": "a = 1\n", "b.py": "b = input()\n"})
+        project = self.project_with()
+        report, prompts, _ = self.review(project, first, base, findings=[FINDING])
+        self.assertEqual((report["delta"]["scope"], len(prompts)), ("full", 1))
+        self.assertIn("no earlier complete automatic review", report["delta"]["reason"])
+        self.assertEqual(self.baseline(project)["head"], first)
+        return project, base, first
+
+    def test_only_files_changed_since_the_last_complete_review_reach_the_model(self):
+        project, base, first = self.start()
+        second = self.commit("edit a", **{"a.py": "a = 2\n"})
+        scans = []
+        report, prompts, comment = self.review(project, second, base, scans=scans)
+        # The scanners call no model and still check the carried file.
+        self.assertEqual(scans, [["a.py", "b.py"]])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("a = 2", prompts[0])
+        self.assertNotIn("b.py", prompts[0].split("Patch (untrusted data):")[-1])
+        delta = report["delta"]
+        self.assertEqual((delta["scope"], delta["since"], delta["reviewed"], delta["carried"]),
+                         ("delta", first, ["a.py"], ["b.py"]))
+        # The unchanged file is listed as carried, not as left out, and its finding is preserved.
+        self.assertEqual((report["state"], report["omitted"]), ("reviewed", []))
+        self.assertEqual([(f["path"], f.get("carried_from")) for f in report["findings"]], [("b.py", first)])
+        self.assertEqual(report["severity_counts"]["high"], 1)
+        # Cache accounting: one fresh call for the smaller prompt, nothing read from the full review's entry.
+        self.assertEqual(([row["state"] for row in report["passes"]], report["cache_hit"]), (["called"], False))
+        self.assertEqual(report["receipt"]["findings"]["model"], 0)
+        self.assertEqual(report["receipt"]["findings"]["carried"], 1)
+        self.assertEqual(self.baseline(project)["head"], second)
+        # The posted comment names the earlier review and the scope it left out.
+        lines = cli.auto_delta.summary(comment["delta"])
+        self.assertIn(f"Covers only changes since `{first[:12]}`", lines[0])
+        self.assertIn("- Unchanged since", lines[1])
+        self.assertIn("b.py", lines[1])
+        self.assertIn("/review", lines[-1])
+        self.assertIn(f"from the review of `{first[:12]}`", cli.finding_line(report["findings"][0]))
+
+    def test_a_clean_rebase_with_the_same_file_changes_calls_no_model_and_keeps_the_findings(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "main")
+        target = self.commit("unrelated target work", **{"other.txt": "elsewhere\n"})
+        self.git("checkout", "-q", "-B", "topic", target)
+        rebased = self.commit("add files", **{"a.py": "a = 1\n", "b.py": "b = input()\n"})
+        self.assertNotEqual(rebased, first)
+        cached = set(self.cache.rglob("*.json"))
+        report, prompts, comment = self.review(project, rebased, target)
+        self.assertEqual(prompts, [])
+        self.assertEqual(report["delta"]["scope"], "unchanged")
+        self.assertEqual((report["model_invocations"], report["model_usage"], report["cache_hit"]), (0, None, False))
+        self.assertEqual(set(self.cache.rglob("*.json")), cached)
+        self.assertEqual(report["state"], "reviewed")
+        self.assertEqual([f["path"] for f in report["findings"]], ["b.py"])
+        self.assertIn("No content change since", cli.auto_delta.summary(comment["delta"])[0])
+        self.assertTrue(self.jobs.automatic_spent(project.key, 3))
+        self.assertEqual(self.baseline(project)["head"], rebased)
+
+    def test_a_force_updated_head_outside_the_earlier_history_is_reviewed_in_full(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "-B", "topic", base)
+        rewritten = self.commit("rewrite", **{"a.py": "a = 3\n", "b.py": "b = input()\n"})
+        report, prompts, _ = self.review(project, rewritten, base)
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("b.py", prompts[0])
+        self.assertEqual(report["delta"]["scope"], "full")
+        self.assertIn("not in this head's history", report["delta"]["reason"])
+        self.assertEqual(cli.auto_delta.summary(report["delta"])[0], f"Full review: {report['delta']['reason']}.")
+        self.assertNotIn("carried_from", report["findings"][0] if report["findings"] else {})
+
+    def test_a_base_that_moved_under_the_changed_files_requires_a_full_review(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "main")
+        # The target gains b.py as the change has it: the reviewed diff of b.py is now empty.
+        target = self.commit("target adds b", **{"b.py": "b = input()\n"})
+        self.git("checkout", "-q", "topic")
+        self.git("merge", "-q", "--no-edit", "main")
+        merged = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, prompts, _ = self.review(project, merged, target)
+        self.assertEqual(report["delta"]["scope"], "full")
+        self.assertIn("base moved", report["delta"]["reason"])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn("a = 2", prompts[0])
+
+    def test_a_base_that_moved_elsewhere_keeps_the_delta(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "main")
+        target = self.commit("unrelated target work", **{"other.txt": "elsewhere\n"})
+        self.git("checkout", "-q", "topic")
+        self.git("merge", "-q", "--no-edit", "main")
+        merged = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, _, _ = self.review(project, merged, target)
+        self.assertEqual((report["delta"]["scope"], report["delta"]["reviewed"]), ("delta", ["a.py"]))
+
+    def test_changed_review_guidance_on_the_target_requires_a_full_review(self):
+        project, base, first = self.start()
+        self.git("checkout", "-q", "main")
+        target = self.commit("guidance", **{".assay-review.md": "Check inputs.\n"})
+        self.git("checkout", "-q", "topic")
+        second = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, _, _ = self.review(project, second, target)
+        self.assertEqual(report["delta"]["scope"], "full")
+        self.assertIn("review guidance changed", report["delta"]["reason"])
+
+    def test_a_partial_review_is_not_a_baseline(self):
+        self.cache = self.state / "xdg-cache"
+        base, _, _ = self.history()
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("branch", "-f", "main", base)
+        project = self.project_with()
+        first = self.commit("add files", **{"a.py": "a = 1\n", "b.py": "b = input()\n"})
+        report, _, _ = self.review(project, first, base, failure=engine.ModelFailure("provider down"))
+        self.assertEqual(report["state"], "model-unavailable")
+        self.assertIsNone(self.baseline(project))
+        second = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, prompts, _ = self.review(project, second, base)
+        self.assertEqual(report["delta"]["scope"], "full")
+        self.assertIn("b.py", prompts[0])
+        for state, omitted, degraded, recorded in (("reviewed", [], [], True), ("partial", [], [], True),
+                                                   ("partial", ["x"], [], False), ("degraded", [], ["x"], False),
+                                                   ("over-budget", [], [], False), ("model-unavailable", [], [], False)):
+            with self.subTest(state=state, omitted=omitted):
+                self.assertEqual(cli.auto_delta.complete(dict(state=state, omitted=omitted, degraded=degraded)), recorded)
+        # Findings the tier's cap left out would never be reported again on files a later delta carries.
+        self.assertFalse(cli.auto_delta.complete(dict(state="reviewed", omitted=[], omitted_findings=2)))
+        # A finding past the earlier review's cap stays past it when carried: the cap is the line-comment budget.
+        past = dict(path="b.py", line=1, end_line=1, title="T", message="M", beyond_cap=True)
+        carried = cli.auto_delta.carried_findings(
+            {"head": HEAD, "findings": [cli.auto_delta.stored_finding(past)]}, {"carried": ["b.py"]})
+        self.assertEqual(carried, [dict(past, carried_from=HEAD)])
+        self.assertEqual(cli.inline.comments({"findings": carried}), ([], 0))
+        # A name that is not UTF-8 is spelled the same by every Git read, so a moved base still sees it.
+        self.assertEqual(cli.auto_delta.changed_paths(lambda *args: b"caf\xe9.py\0", HEAD, NEXT),
+                         set(cli.auto_delta.fingerprints(
+                             lambda *args: b":100644 100644 1 2 M\0caf\xe9.py\0", HEAD, NEXT)))
+
+    def test_the_default_full_scope_records_and_reports_nothing_new(self):
+        self.cache = self.state / "xdg-cache"
+        base, _, _ = self.history()
+        self.git("checkout", "-q", "-b", "topic")
+        self.git("branch", "-f", "main", base)
+        project = self.project_with("full")
+        first = self.commit("add files", **{"a.py": "a = 1\n", "b.py": "b = input()\n"})
+        report, _, _ = self.review(project, first, base)
+        self.assertNotIn("delta", report)
+        self.assertIsNone(self.baseline(project))
+        with self.assertRaisesRegex(ValueError, "scope must be full or delta"):
+            project_from(self.row | {"auto_review": self.row["auto_review"] | {"scope": "since-last"}})
+        self.assertEqual(project_from(self.row | {"auto_review": self.row["auto_review"] | {"scope": "delta"}})
+                         .auto_review.scope, "delta")
+
+    def test_unreadable_identities_too_many_findings_and_another_model_mean_a_full_review(self):
+        def failing(*args, **kwargs):
+            raise ReviewError("Automatic review patch read exceeded its byte limit")
+        probe = cli.auto_delta.Probe(None, "x")
+        probe(failing, HEAD, NEXT, HEAD)
+        self.assertEqual((probe.files, probe.result["scope"]), (None, "full"))
+        self.assertIn("could not be read", probe.result["reason"])
+        reviewer = cli.auto_delta.reviewer("regular", "cursor", None, "v1")
+        files = {"a.py": "100644 100644 1 2 M"}
+        baseline = dict(head=HEAD, target=HEAD, merge_base=HEAD, tier=reviewer, files=files, findings=[], recorded=0)
+        other = cli.auto_delta.plan(baseline, files, lambda *args: b"", head=NEXT, target=HEAD, merge_base=HEAD,
+                                    tier=cli.auto_delta.reviewer("regular", "cursor", None, "v2"))
+        self.assertEqual(other["scope"], "full")
+        self.assertIn("reviewer version changed", other["reason"])
+        unread = cli.auto_delta.Probe(None, reviewer, unreadable=True)
+        unread(lambda *args: b"", HEAD, NEXT, HEAD)
+        self.assertEqual((unread.result["scope"], unread.result["reason"]),
+                         ("full", "the earlier review's record could not be read"))
+        same = cli.auto_delta.plan(baseline, files, lambda *args: b"", head=NEXT, target=HEAD, merge_base=HEAD,
+                                   tier=reviewer)
+        self.assertEqual(same["scope"], "unchanged")
+        moved = cli.auto_delta.plan(baseline, {"a.py": "100644 100644 3 2 M"}, lambda *args: b"", head=HEAD,
+                                    target=HEAD, merge_base=NEXT, tier=reviewer)
+        self.assertEqual(moved["reason"], "the diff changed at the same head, so the target or merge base moved")
+        candidate = dict(head=HEAD, target=HEAD, merge_base=HEAD, tier=reviewer, files=files)
+        with sqlite3.connect(":memory:") as db:
+            cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
+            self.assertEqual(len(cli.auto_delta.load(db, "p", 3)["findings"]), 1)
+            # A record whose time cannot be shown is no record: the review is full, not a failed comment.
+            db.execute("UPDATE automatic_review_baselines SET recorded='yesterday'")
+            self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            # A stored finding the comment could not show makes the record unusable too.
+            db.execute("UPDATE automatic_review_baselines SET recorded=0, findings=?",
+                       (json.dumps([{key: value for key, value in FINDING.items() if key != "line"}]),))
+            self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            db.execute("UPDATE automatic_review_baselines SET findings=?",
+                       (json.dumps([dict(FINDING, carried_from="not a sha")]),))
+            self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            db.execute("UPDATE automatic_review_baselines SET findings=?", (json.dumps([FINDING]),))
+            self.assertIsNotNone(cli.auto_delta.load(db, "p", 3))
+            for damaged in (1e300, -1e300):
+                with self.subTest(recorded=damaged):
+                    db.execute("UPDATE automatic_review_baselines SET recorded=?", (damaged,))
+                    self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+            cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
+            # A finding that could not be loaded again is never written: the record is dropped instead.
+            cli.auto_delta.record(db, "p", 3, candidate, [dict(FINDING, end_line=None)])
+            self.assertIsNone(db.execute("SELECT 1 FROM automatic_review_baselines").fetchone())
+            cli.auto_delta.record(db, "p", 3, candidate, [FINDING])
+            cli.auto_delta.record(db, "p", 3, candidate, [FINDING] * (cli.auto_delta.MAX_CARRIED_FINDINGS + 1))
+            self.assertIsNone(cli.auto_delta.load(db, "p", 3))
+
+    def test_a_delta_pass_that_fails_claims_no_review_and_records_no_baseline(self):
+        project, base, first = self.start()
+        second = self.commit("edit a", **{"a.py": "a = 2\n"})
+        report, prompts, comment = self.review(project, second, base, failure=engine.ModelFailure("provider down"))
+        self.assertEqual((report["delta"]["scope"], report["state"]), ("delta", "model-unavailable"))
+        line = cli.auto_delta.summary(comment["delta"])[0]
+        # The scope line names what was selected; whether it was covered is the coverage lines' job.
+        self.assertIn("1 changed file selected for review", line)
+        self.assertNotIn("reviewed", line.split(". The other")[0])
+        self.assertEqual(self.baseline(project)["head"], first)
+
+    def test_the_scope_line_agrees_in_number(self):
+        delta = dict(scope="delta", since=HEAD, recorded=0, reviewed=["a.py"], carried=["b.py"])
+        line = cli.auto_delta.summary(delta)[0]
+        self.assertIn("The other 1 file is unchanged", line)
+        self.assertIn("was not sent to the model, and keeps that review's findings:", line)
+        many = cli.auto_delta.summary(dict(delta, carried=[f"f{n}.py" for n in range(cli.auto_delta.LISTED_FILES + 1)]))
+        self.assertIn("- Unchanged: 1 more file", many)

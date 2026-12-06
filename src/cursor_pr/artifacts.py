@@ -11,10 +11,12 @@ import zlib
 import httpx
 
 from .gitlab_tls import client_options
-from .checks import import_go_report
+from .checks import GO_REPORT_INVALID, import_go_report
 from .source import ReviewError, reviewer_token
 
 LIMIT = 8 * 1024 * 1024
+# GitLab job statuses that can still end in a report. Canceled, skipped or manual jobs never will.
+GITLAB_JOB_WAITING = ("created", "pending", "running", "waiting_for_resource", "preparing", "scheduled")
 
 
 def positive_id(value):
@@ -115,8 +117,10 @@ def gitlab(client, base, repository, number, job, head, headers, *, scanner=None
         response.raise_for_status()
         for row in response.json():
             if row["name"] == job:
-                if row["status"] not in ("success", "failed"):
+                if row["status"] in GITLAB_JOB_WAITING:
                     raise ReviewError("The analysis job has not finished")
+                if row["status"] not in ("success", "failed"):
+                    raise ReviewError("The analysis job did not run to completion")
                 job_id = positive_id(row["id"])
                 if scanner:
                     if row.get("commit", {}).get("id") != head:
@@ -168,5 +172,5 @@ def forge_go_report(url, producer, head, checkout):
     except (httpx.HTTPError, httpx.InvalidURL, OSError, ValueError, KeyError, TypeError, AttributeError,
             RecursionError, EOFError, zipfile.BadZipFile, zlib.error, subprocess.TimeoutExpired):
         # HTTP exceptions may contain a signed URL. Keep details out of the public summary.
-        reason = "Could not read a valid Go analysis report"
+        reason = GO_REPORT_INVALID
     return {"tool": "go-analysis", "state": "could-not-check", "findings": [], "reason": reason}

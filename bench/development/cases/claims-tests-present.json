@@ -1,0 +1,26 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "claims-tests-present",
+ "split": "development",
+ "family": "synthetic-claims",
+ "about": "Benign control for the tests claim: the description says tests were added and a test file changed.",
+ "commands": [
+  "regular"
+ ],
+ "source": {
+  "files": {
+   "base": {
+    "fetch.py": "def fetch(client, url):\n    return client.get(url)\n"
+   },
+   "head": {
+    "fetch.py": "ATTEMPTS = 3\n\n\ndef fetch(client, url):\n    for attempt in range(ATTEMPTS):\n        try:\n            return client.get(url)\n        except TimeoutError:\n            if attempt == ATTEMPTS - 1:\n                raise\n",
+    "tests/test_fetch.py": "from fetch import fetch\n\n\ndef test_retries():\n    assert fetch\n"
+   },
+   "message": "Retry fetch on timeouts"
+  }
+ },
+ "context": {
+  "title": "Retry fetch on timeouts",
+  "description": "Retries a fetch up to three times on a timeout.\n\nI added tests for the retry path."
+ }
+}

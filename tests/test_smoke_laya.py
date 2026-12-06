@@ -1,13 +1,17 @@
 """ci/smoke-laya.py gates the Laya image push; it must refuse a malformed answer."""
 import contextlib
+import http.client
 import http.server
 import importlib.util
+import io
 import json
 import os
 import re
 import threading
 import types
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest import mock
 
@@ -24,16 +28,18 @@ GOOD = {
 }
 
 
-def load_smoke(url):
+def load_smoke(url, **env):
     spec = importlib.util.spec_from_file_location("smoke_laya", ROOT / "ci" / "smoke-laya.py")
     module = importlib.util.module_from_spec(spec)
-    with mock.patch.dict(os.environ, {"LAYA_SMOKE_URL": url}):
+    with mock.patch.dict(os.environ, {"LAYA_SMOKE_URL": url, **env}):
+        if "LAYA_SMOKE_INFERENCE_SECONDS" not in env:
+            os.environ.pop("LAYA_SMOKE_INFERENCE_SECONDS", None)
         spec.loader.exec_module(module)
     return module
 
 
 @contextlib.contextmanager
-def service(answer, ready=200):
+def service(answer, ready=200, status=200):
     class Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, *args):
             pass
@@ -51,7 +57,7 @@ def service(answer, ready=200):
 
         def do_POST(self):
             self.rfile.read(int(self.headers["Content-Length"]))
-            self.reply(200, answer)
+            self.reply(status, answer)
 
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     # A short poll interval: shutdown() waits for the serving loop to notice, 0.5s per service by default.
@@ -117,6 +123,69 @@ class SmokeTests(unittest.TestCase):
         self.assertEqual(pauses, [2, 2, 2])
 
 
+class DeadlineTests(unittest.TestCase):
+    """The smoke run's inference deadline: ci/smoke-laya.sh passes it to the service and here."""
+
+    def classify_timeout(self, **env):
+        timeouts = []
+        real = urllib.request.urlopen
+
+        def urlopen(request, timeout):
+            if not isinstance(request, str):
+                timeouts.append(timeout)
+            return real(request, timeout=timeout)
+
+        with service(GOOD) as url:
+            smoke = load_smoke(url, **env)
+            with mock.patch.object(smoke.urllib.request, "urlopen", urlopen), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                smoke.main(ready_seconds=3)
+        [timeout] = timeouts
+        return timeout
+
+    def test_the_checker_waits_longer_than_the_service_deadline(self):
+        # The service answers 504 itself when its deadline passes; the checker must not give up
+        # first, or a slow but working image would fail with a bare socket timeout.
+        # It may wait that long for a slot and again for the inference.
+        self.assertGreater(self.classify_timeout(LAYA_SMOKE_INFERENCE_SECONDS="300"), 2 * 300)
+        self.assertGreater(self.classify_timeout(LAYA_SMOKE_INFERENCE_SECONDS="45"), 2 * 45)
+
+    def test_without_a_setting_it_waits_for_the_service_default(self):
+        # Unset, or empty as ci/smoke-laya.sh passes it by default: the service's own 30 s applies.
+        self.assertGreater(self.classify_timeout(), 2 * 30)
+        self.assertGreater(self.classify_timeout(LAYA_SMOKE_INFERENCE_SECONDS=""), 2 * 30)
+
+    def test_the_pull_request_jobs_keep_the_production_deadline(self):
+        laya = yaml.safe_load((ROOT / ".github" / "workflows" / "laya-container.yml").read_text())
+        for job in ("test", "test-arm64"):
+            self.assertNotIn("SMOKE_INFERENCE_SECONDS", yaml.safe_dump(laya["jobs"][job]))
+
+    def test_a_gateway_timeout_still_fails_and_says_how_long_it_took(self):
+        with service({"error": "inference did not finish in time"}, status=504) as url, \
+                self.assertRaisesRegex(SystemExit, r"/v1/classify returned 504 after \d+\.\d s"):
+            load_smoke(url).main(ready_seconds=3)
+
+    def test_a_checker_timeout_or_lost_connection_fails_and_says_how_long_it_took(self):
+        # The checker gave up, or the service died mid-request: a clear failure, not a traceback.
+        for error in (TimeoutError("timed out"), ConnectionResetError("reset"),
+                      urllib.error.URLError("refused"), http.client.IncompleteRead(b"{")):
+            def urlopen(request, timeout):
+                if isinstance(request, str):
+                    return real(request, timeout=timeout)
+                raise error
+            real = urllib.request.urlopen
+            with self.subTest(error=type(error).__name__), service(GOOD) as url:
+                smoke = load_smoke(url)
+                with mock.patch.object(smoke.urllib.request, "urlopen", urlopen), \
+                        self.assertRaisesRegex(SystemExit, r"/v1/classify failed after \d+\.\d s: "):
+                    smoke.main(ready_seconds=3)
+
+    def test_a_pass_reports_how_long_classify_took(self):
+        with service(GOOD) as url, contextlib.redirect_stdout(io.StringIO()) as out:
+            load_smoke(url).main(ready_seconds=3)
+        self.assertRegex(out.getvalue(), r"^smoke test passed in \d+\.\d s: severity=low real=yes$")
+
+
 class PublishOrderTests(unittest.TestCase):
     def test_the_smoke_test_runs_before_any_push(self):
         script = (ROOT / "ci" / "publish-image.sh").read_text()
@@ -135,12 +204,12 @@ class PublishOrderTests(unittest.TestCase):
         self.assertEqual(laya[True]["push"], {"branches": ["main"], "tags": ["**"]})
 
     def test_only_pushes_to_main_or_a_tag_reach_the_publishing_job(self):
-        # The push trigger is main and tags only. Laya's pull-request job never gets the write
-        # token; the reviewer workflow has no pull_request trigger at all.
+        # The push trigger is main and tags only. Each workflow's pull-request job builds and
+        # tests without the write token; only a push reaches the publishing job.
         laya, reviewer = self.workflows()
-        self.assertEqual(laya["jobs"]["publish"]["if"], "github.event_name == 'push'")
-        self.assertEqual(set(laya[True]), {"push", "pull_request"})
-        self.assertEqual(set(reviewer[True]), {"push"})
+        for workflow in (laya, reviewer):
+            self.assertEqual(workflow["jobs"]["publish"]["if"], "github.event_name == 'push'")
+            self.assertEqual(set(workflow[True]), {"push", "pull_request"})
         for workflow in (laya, reviewer):
             self.assertEqual(workflow["permissions"], {"contents": "read"})
             self.assertEqual(workflow["jobs"]["publish"]["permissions"], {"contents": "read", "packages": "write"})
@@ -149,7 +218,9 @@ class PublishOrderTests(unittest.TestCase):
         laya, reviewer = self.workflows()
         step = lambda wf: next(s for s in wf["jobs"]["publish"]["steps"] if "ci/publish-image.sh" in s.get("run", ""))
         laya_step, reviewer_step = step(laya), step(reviewer)
-        extra = {"BUILD_CONTEXT": "laya-service", "RUN_SUITE": "0", "SMOKE_TEST": "ci/smoke-laya.sh"}
+        # The publishing runner is CPU-limited; the pull-request jobs keep the production deadline.
+        extra = {"BUILD_CONTEXT": "laya-service", "RUN_SUITE": "0", "SMOKE_TEST": "ci/smoke-laya.sh",
+                 "SMOKE_INFERENCE_SECONDS": "300"}
         self.assertEqual(laya_step["env"], {**reviewer_step["env"], **extra})
         self.assertEqual(laya_step["run"].replace('${GITHUB_REPOSITORY,,}-laya"', '${GITHUB_REPOSITORY,,}"'),
                          reviewer_step["run"])

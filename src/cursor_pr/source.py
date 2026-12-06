@@ -18,8 +18,9 @@ import httpx
 from unidiff import PatchSet
 
 from .credentials import SECRET_INPUTS, durable_private_file, private_file, validate_token
-from .gitlab_tls import client_options
+from .gitlab_tls import client_options, local_url
 from .providers import KEYS
+from . import trusted
 
 log = logging.getLogger(__name__)
 
@@ -163,8 +164,8 @@ def publication(project, number, head, body, posted=False):
         WithheldIdentifiers=withheld_identifiers())
 
 
-def check_publication(project, number, head, body):
-    run_forge("check-publication", project, publication=publication(project, number, head, body))
+def check_publication(project, number, head, body, timeout=45):
+    run_forge("check-publication", project, publication=publication(project, number, head, body), timeout=timeout)
 
 
 def replacement_receipt(state, request, head):
@@ -224,16 +225,28 @@ def posted_marker(path, fitted_key, marker_key):
     return record.get("fitted_key", marker_key) == fitted_key, True
 
 
-def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None):
+def publication_keys(project, number, head, body, dedupe_body=None, legacy_dedupe_body=None):
+    """The deduplication keys of a comment: its fitted key first, then a legacy alias when there is one."""
+    key_bodies = [body if dedupe_body is None else dedupe_body]
+    if legacy_dedupe_body is not None:
+        key_bodies.append(legacy_dedupe_body)
+    return [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
+            for key_body in key_bodies]
+
+
+def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy_dedupe_body=None, recovery=None,
+                 keep=None):
+    """Publish `body` once per change and head.
+
+    `keep` is a short record about this body (the findings it holds), written beside the receipt under the same
+    lock before the forge call. The call returns the record that goes with the comment the change shows: `keep`
+    when this call posts it, the one kept when it was posted earlier, "" when it was posted with none kept, and
+    None when no `keep` was given."""
     if project is None:
         raise ReviewError("Use a --change address from the configured review projects")
     directory = state / "publications"
     directory.mkdir(parents=True, exist_ok=True, mode=0o700)
-    key_bodies = [body if dedupe_body is None else dedupe_body]
-    if legacy_dedupe_body is not None:
-        key_bodies.append(legacy_dedupe_body)
-    keys = [hashlib.sha256(json.dumps([project.key, number, head, key_body]).encode()).hexdigest()
-            for key_body in key_bodies]
+    keys = publication_keys(project, number, head, body, dedupe_body, legacy_dedupe_body)
     primary = directory / (keys[0] + ".posted")
     legacy = directory / (keys[1] + ".posted") if len(keys) == 2 and keys[0] != keys[1] else None
     with ExitStack() as locks:
@@ -245,6 +258,29 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         legacy_owned = False
         if not posted and legacy is not None:
             posted, legacy_owned = posted_marker(legacy, keys[0], keys[1])
+        kept, published = directory / (keys[0] + ".shown"), keep
+        legacy_body = directory / (keys[0] + ".body")  # What the released build kept in place of a record.
+        if keep is not None and posted:
+            try:
+                published = kept.read_text(encoding="utf-8")
+            except OSError:
+                try:  # Handed over once, so the caller can record what that summary shows.
+                    published = json.dumps({"legacy_body": legacy_body.read_text(encoding="utf-8")})
+                except OSError:
+                    published = ""  # Posted, but with no record: not this call's.
+        elif keep is not None:
+            try:
+                private_file(kept, keep)
+            except OSError as err:  # A replay then posts every finding past the cap again: twice, never nowhere.
+                log.warning("Could not keep the publication record (%s)", type(err).__name__)
+                try:  # An earlier attempt's record would not describe this body.
+                    kept.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            try:  # An earlier attempt's body would not describe this one either.
+                legacy_body.unlink(missing_ok=True)
+            except OSError:
+                pass
         marker = None
         if recovery is not None and not posted:
             path, outcome = recovery
@@ -270,7 +306,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
                     private_file(primary, marker)
                 except OSError as err:
                     log.warning("Could not record the confirmed replacement summary (%s)", type(err).__name__)
-                    return
+                    return published
         elif recovery is not None and recovery[0] is not None:
             # The forge only checked a previously posted summary. Keep that shared marker intact.
             path, outcome = recovery
@@ -292,6 +328,7 @@ def post_comment(project, number, head, body, state, *, dedupe_body=None, legacy
         except OSError as err:
             log.warning("Summary is confirmed, but a deduplication marker could not be saved (%s)",
                         type(err).__name__)
+        return published
 
 
 def valid_sha(value):
@@ -384,14 +421,17 @@ class Change:
 
 
 def eligible_automatic_context(project, number, context):
-    """An automatic request requires known author, open state, readiness and same-repository IDs."""
+    """An automatic request requires known author, open state, readiness and same-repository IDs.
+
+    The author must be one of the project's automatic contributors, which a configured trusted list
+    narrows or, when the project lists none, supplies."""
     policy = project.auto_review
     author = context.get("authorId")
     source, target = context.get("sourceRepoId"), context.get("targetRepoId")
     head, base = context.get("headSha"), context.get("baseRef")
     return (policy.mode != "manual" and context.get("url") == project.change_url(number)
             and context.get("state") in ("open", "opened") and context.get("draft") is False
-            and type(author) is int and author in policy.contributors
+            and type(author) is int and author in trusted.automatic_contributors(project)
             and type(source) is int and type(target) is int and source == target and target > 0
             and isinstance(base, str) and base in policy.target_branches and valid_sha(head))
 
@@ -413,26 +453,36 @@ def open_change(address, expected_url, project, *, automatic=False):
     return numbers, first
 
 
+def target_tip(project, branch):
+    """The commit a GitLab target branch's head is at, or None when the branch read gives no commit.
+
+    A merge request names its merge base but not its target's tip, which GitHub's base does.
+    The read goes where the forge helper's do: the configured instance, or its validating loopback.
+    """
+    base = os.getenv("GITLAB_API_BASE", "").rstrip("/")
+    if base != project.url.removesuffix("/" + project.slug) + "/api/v4":
+        raise ReviewError("GITLAB_API_BASE must match the project's HTTPS instance /api/v4")
+    url = f"{base}/projects/{quote(project.slug, safe='')}/repository/branches/{quote(branch, safe='')}"
+    if "REVIEW_GITLAB_LOCAL_CA" in os.environ:
+        url = local_url(url)
+    token = reviewer_token(project.provider, project.slug, project.checkout)
+    try:
+        response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=10,
+                             **client_options())
+        response.raise_for_status()
+        row = response.json()
+        return row["commit"]["id"] if row.get("name") == branch else None
+    except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError):
+        return None
+
+
 def automatic_snapshot(address, expected_url, project, expected_head):
     numbers, context = open_change(address, expected_url, project, automatic=True)
     if context["headSha"] != expected_head or not eligible_automatic_context(project, numbers[0], context):
         raise AutomaticIneligible("Automatic review eligibility or source head changed")
     target = context.get("baseSha")
     if project.provider == "gitlab":
-        base = os.getenv("GITLAB_API_BASE", "").rstrip("/")
-        if base != project.url.removesuffix("/" + project.slug) + "/api/v4":
-            raise ReviewError("GITLAB_API_BASE must match the project's HTTPS instance /api/v4")
-        branch = context["baseRef"]
-        url = f"{base}/projects/{quote(project.slug, safe='')}/repository/branches/{quote(branch, safe='')}"
-        token = reviewer_token(project.provider, project.slug, project.checkout)
-        try:
-            response = httpx.get(url, headers={"PRIVATE-TOKEN": token}, follow_redirects=False, timeout=10,
-                                 **client_options())
-            response.raise_for_status()
-            row = response.json()
-            target = row["commit"]["id"] if row.get("name") == branch else None
-        except (httpx.HTTPError, ValueError, KeyError, AttributeError, TypeError) as err:
-            raise ReviewError("Could not read the automatic review target branch") from err
+        target = target_tip(project, context["baseRef"])
         # The MR and its target branch require separate reads. Confirm the MR was still
         # eligible for that exact comparison after the branch lookup.
         _, current = open_change(address, expected_url, project, automatic=True)
@@ -448,6 +498,12 @@ def automatic_snapshot(address, expected_url, project, expected_head):
 def forge_change(address, expected_url=None, *, project=None, with_description=False):
     numbers, first = open_change(address, expected_url, project)
     head = first["headSha"]
+    base_ref = first.get("baseRef")
+    # GitHub's base is the target tip, read with the change. A merge request names only its merge
+    # base, so its target branch is read here before the files and again after the last read of the
+    # change, and kept only when both reads give one commit, as the head is bracketed.
+    branch_read = project.provider == "gitlab" and isinstance(base_ref, str) and bool(base_ref)
+    tip = target_tip(project, base_ref) if branch_read else None
     result = run_forge("change-files", project, numbers=numbers)
     if result.get("headSha") != head:
         raise ReviewError("Forge files do not match the reviewed head")
@@ -475,21 +531,33 @@ def forge_change(address, expected_url=None, *, project=None, with_description=F
             raise ReviewError("Missing patch coverage")
         files.append(File(row["filename"], row.get("patch", ""), row.get("status", ""),
                           row["patchAbsent"], row.get("previousFilename", "")))
-    base_ref = first.get("baseRef")
     # The description is context, not evidence, so it is read once and never bracketed like the head.
     title = bounded_text(last.get("title"), TITLE_LIMIT)
     description = bounded_text(last.get("body"), DESCRIPTION_LIMIT)
     truncated = last.get("descriptionTruncated") is True or any(text.endswith(TRUNCATED) for text in (title, description))
     # Evidence from the old side is usable only when both reads agree around the patch fetch.
-    base = first.get("baseSha") if first.get("baseSha") == last.get("baseSha") else None
+    # A merge request reports its merge base as baseSha. Its base is the target tip read above, or
+    # nothing when the branch was not read or moved: the merge base is not the target.
+    if project.provider == "gitlab":
+        base = tip if tip and tip == target_tip(project, base_ref) else None
+    else:
+        base = first.get("baseSha") if first.get("baseSha") == last.get("baseSha") else None
     patch_base = first.get("diffBaseSha") if first.get("diffBaseSha") == last.get("diffBaseSha") else None
     return Change(head, files, first.get("url") or address, base=base if valid_sha(base) else "",
                   base_ref=base_ref if isinstance(base_ref, str) else "", title=title, description=description,
                   description_truncated=truncated, patch_base=patch_base if valid_sha(patch_base) else "")
 
 
-def git(root, *args, timeout=45):
-    return run(["git", "--literal-pathspecs", "-C", str(root), *args], timeout=timeout)
+# Settings in the environment that change how Git reads a pathspec, the magic in it among them.
+PATHSPEC_SETTINGS = {"GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS"}
+
+
+def git(root, *args, timeout=45, literal=True):
+    if literal:
+        return run(["git", "--literal-pathspecs", "-C", str(root), *args], timeout=timeout)
+    # Pathspecs that carry their own magic, read as written whatever the environment says.
+    env = {key: value for key, value in os.environ.items() if key not in PATHSPEC_SETTINGS}
+    return run(["git", "-C", str(root), *args], timeout=timeout, env=env)
 
 
 def commit(root, ref):
@@ -640,7 +708,9 @@ def local_change(root, base, head):
     head = commit(root, head)
     tip = commit(root, base)
     base = git(root, "merge-base", tip, head).decode().strip()
-    files = read_local_patches(lambda *args: git(root, *args), base, head)
+    # The exact pathspecs keep each path literal themselves; --literal-pathspecs would turn off their magic.
+    files = read_local_patches(lambda *args: git(root, *args, literal=False), base, head,
+                               pathspecs=exact_file_pathspecs)
     return Change(head, files, str(root.resolve()), base=tip, description=local_description(root, base, head),
                   patch_base=base)
 
@@ -652,7 +722,7 @@ def exact_file_pathspecs(path):
     return f":(top,literal){path}", f":(top,exclude,glob){escaped}/**"
 
 
-def automatic_git_change(root, checkout, context, target):
+def automatic_git_change(root, checkout, context, target, *, delta=None):
     # A mutable change-files endpoint can return an inventory for a brief same-head retarget.
     # Read the patch by object IDs from the confirmed target and source instead.
     deadline = time.monotonic() + 45
@@ -712,6 +782,9 @@ def automatic_git_change(root, checkout, context, target):
     base = bases[0]
     files = read_local_patches(read_git, base, head, inspect_blob=inspect_blob,
                               pathspecs=exact_file_pathspecs, force_text=True)
+    if delta is not None:
+        # After the patch, so its reads never take bytes the patch needs. Same bounded, verified objects.
+        delta(read_git, base, head, target)
     return Change(head, files, context["url"], base=target, base_ref=context["baseRef"], patch_base=base,
                   title=bounded_text(context.get("title"), TITLE_LIMIT),
                   description=bounded_text(context.get("body"), DESCRIPTION_LIMIT),

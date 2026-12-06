@@ -1,0 +1,20 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "pr-117-follow-up",
+ "defects": [
+  {
+   "id": "D1",
+   "path": "AGENTS.md",
+   "lines": [
+    87,
+    87
+   ],
+   "severity": "medium",
+   "note": "The opening exception let a push that only fixes low findings keep the previous review at any revision count, while the rules below require a fresh review before three revisions."
+  }
+ ],
+ "later_fix": {
+  "pull_request": 121,
+  "review": "https://github.com/medici-finance/assay-pr-agent/pull/117"
+ }
+}

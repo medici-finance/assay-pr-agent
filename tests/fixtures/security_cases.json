@@ -1,12 +1,12 @@
 [
   {
-    "name": "shell-injection-flagged-by-a-scanner",
-    "about": "A scanner candidate the change introduces, which the reviewer confirms. Scanners alone also catch it.",
+    "name": "argument-injection-flagged-by-a-scanner",
+    "about": "A scanner candidate the change introduces, which the reviewer confirms. ShellCheck reports SC2086 on the unquoted argument, so scanners alone also flag it, though not as a security defect.",
     "base": {
       "run.sh": "#!/bin/sh\nexec git log -- \"$1\"\n"
     },
     "head": {
-      "run.sh": "#!/bin/sh\neval \"git log -- $1\"\n"
+      "run.sh": "#!/bin/sh\nexec git log $1\n"
     },
     "scanners": [
       {
@@ -17,8 +17,8 @@
           {
             "path": "run.sh",
             "line": 2,
-            "rule": "SC2294",
-            "message": "eval negates the benefit of arrays"
+            "rule": "SC2086",
+            "message": "Double quote to prevent globbing and word splitting."
           }
         ]
       }
@@ -30,11 +30,11 @@
             "file": "run.sh",
             "line": 2,
             "end_line": 2,
-            "relevant_code": "eval \"git log -- $1\"",
+            "relevant_code": "exec git log $1",
             "severity": "high",
-            "rule": "Untrusted input never reaches a shell",
-            "title": "Argument is evaluated by the shell",
-            "introduced": "The change replaced exec with eval on the caller's argument.",
+            "rule": "Untrusted input is never parsed as options",
+            "title": "Argument can inject git options",
+            "introduced": "The change dropped the quotes and the -- separator, so an argument such as --output=FILE becomes an option.",
             "uncertain": "Who calls the script with what argument."
           }
         ],
@@ -42,7 +42,7 @@
           {
             "id": "C1",
             "verdict": "confirmed",
-            "reason": "The argument reaches eval unquoted."
+            "reason": "The unquoted argument is split and read as git options."
           }
         ]
       }

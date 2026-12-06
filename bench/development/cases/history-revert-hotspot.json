@@ -1,0 +1,41 @@
+{
+ "schema": "review-bench-case/v1",
+ "id": "history-revert-hotspot",
+ "split": "development",
+ "family": "synthetic-history",
+ "about": "A file that earlier commits reverted and hot-fixed. Scored only when the run asks for --history-signals.",
+ "commands": [
+  "regular"
+ ],
+ "source": {
+  "files": {
+   "history": [
+    {
+     "message": "Add the rate limit",
+     "files": {
+      "limits.py": "RATE = 2\n"
+     }
+    },
+    {
+     "message": "Revert \"Raise the rate limit\"",
+     "files": {
+      "limits.py": "RATE = 3\n"
+     }
+    },
+    {
+     "message": "Hotfix: restore the rate limit",
+     "files": {
+      "limits.py": "RATE = 4\n"
+     }
+    }
+   ],
+   "base": {
+    "limits.py": "RATE = 5\n"
+   },
+   "head": {
+    "limits.py": "RATE = 50\n"
+   },
+   "message": "Raise the rate limit"
+  }
+ }
+}

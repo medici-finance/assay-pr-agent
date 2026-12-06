@@ -1,12 +1,16 @@
 """Change one setting of a saved setup without re-running the setup wizard."""
 import copy
+from contextlib import ExitStack
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
 import shutil
 import ssl
 import tempfile
+import threading
+import time
 
 from . import accounts, gitlab_tls, providers, setup
 from .config import (DEFAULT_MAX_FINDINGS, DEFAULT_MAX_INPUT_TOKENS, DEFAULT_VISUAL_MAX_INPUT_TOKENS, FINDINGS_SETTINGS,
@@ -15,6 +19,10 @@ from .credentials import APP_ID, INSTALL_ID, KEY, TOKEN, private_file, read_secr
 from .login import login_directory, login_env
 
 FIELDS = (
+    {"name": "REVIEW_F1_ENABLED", "section": "Timing and limits", "label": "Enable /review-f1",
+     "help": "Two independent General and Contracts passes can read the frozen repository without an input-token "
+             "budget. Requires a Codex subscription login and no monthly input allowance.",
+     "kind": "choice", "default": "0", "choices": (("0", "No"), ("1", "Yes"))},
     {"name": "REVIEW_MAX_INPUT_TOKENS", "section": "Timing and limits", "label": "Maximum input tokens per review",
      "help": "Reviews whose estimated prompt exceeds this many tokens are skipped as over-budget.",
      "default": str(DEFAULT_MAX_INPUT_TOKENS)},
@@ -24,7 +32,7 @@ FIELDS = (
      "default": str(DEFAULT_VISUAL_MAX_INPUT_TOKENS)},
     # A max review asks each of its two passes for the mid cap and reports up to the max cap.
     *({"name": FINDINGS_SETTINGS[tier], "section": "Timing and limits", "label": label,
-       "help": f"{text} From 1 to {MAX_FINDINGS_LIMIT}.", "default": str(DEFAULT_MAX_FINDINGS)}
+       "help": f"{text} From 1 to {MAX_FINDINGS_LIMIT}.", "default": str(DEFAULT_MAX_FINDINGS[tier])}
       for tier, label, text in (
           ("regular", "Findings per review", "The most findings /review asks the model for and reports."),
           ("mid", "Findings per mid review", "The most findings /review-mid asks the model for and reports. "
@@ -49,9 +57,14 @@ FIELDS = (
      "help": "When a change edits an applicable .assay-review.md, one more model pass uses the change's own rules and "
              "the comment shows how its findings differ. It never affects the result and uses tokens of its own.",
      "kind": "choice", "default": "0", "choices": (("0", "Off"), ("1", "Run the advisory pass"))},
-    {"name": "REVIEW_HISTORY_SIGNALS", "section": "Timing and limits", "label": "Churn and revert history signals",
+    {"name": "REVIEW_CLAIM_CHECKS", "section": "Timing and limits", "label": "Checks of a change's own claims",
+     "help": "Deterministic advisories, at no model tokens, when a description claims tests that are missing, the "
+             "change edits areas its description does not name, or added code is a placeholder. They never affect the result.",
+     "kind": "choice", "default": "1", "choices": (("1", "On"), ("0", "Off"))},
+    {"name": "REVIEW_HISTORY_SIGNALS", "section": "Timing and limits", "label": "Churn, revert and broke-before history signals",
      "help": "Experimental. Adds advisories about changed files with many recent commits or authors, or with recent "
-             "revert or hot-fix commits, read from at most 90 days of local Git history up to the change's base. "
+             "revert or hot-fix commits, or with recent commits that the next commit to the file fixed, "
+             "read from at most 90 days of local Git history up to the change's base. "
              "They share the history advisories' room in the prompt.",
      "kind": "choice", "default": "0", "choices": (("0", "Off"), ("1", "Add history signals"))},
     {"name": "REVIEW_PROVIDER", "section": "Review provider", "label": "Review provider", "wizard": True,
@@ -59,7 +72,8 @@ FIELDS = (
     {"name": "REVIEW_MODEL", "section": "Review provider", "label": "Model", "kind": "text", "default": "auto",
      "help": "A model the selected provider offers. auto uses its default model."},
     {"name": "REVIEW_CURSOR_TEAM_ID", "section": "Review provider", "label": "Cursor billing team", "kind": "text",
-     "when": "cursor", "help": "Numeric ID of the team that pays for reviews. Leave blank for personal scope or a single team."},
+     "when": "cursor", "help": "The team that pays for reviews, chosen from the account's teams where they can be read. "
+             "Leave blank for personal scope or a single team."},
     {"name": "REVIEW_AUTH_MODE", "section": "Review provider", "label": "Sign-in method", "wizard": True,
      "help": "Switching between CLI sign-in and an API key needs a sign-in or a key, so change it in the setup wizard."},
     {"name": "REVIEW_OPERATOR", "section": "Operator", "label": "Responsible human", "kind": "text",
@@ -71,14 +85,22 @@ FIELDS = (
 )
 VISIBILITIES = (("private", "Private"), ("internal", "Internal"), ("public", "Public"))
 GITLAB_CREDENTIALS = (TOKEN, *gitlab_tls.NAMES)
-PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci", "requester_policy", "default_tier")
+PROJECT_FIELDS = ("requester_ids", "visibility", "go_analysis", "scanner_ci", "requester_policy", "default_tier",
+                  "walkthrough", "security_review", "ty")
+WALKTHROUGHS = (("off", "Off"), ("auto", "When the change has a cross-file sequence"), ("always", "Always"))
+SECURITY_REVIEWS = (("0", "Off"), ("1", "On"))
 PROJECT_ROW_FIELDS = (
     ("requester_ids", "Who can request reviews", "text", "GitHub or GitLab usernames or numeric account IDs, separated by commas."),
     ("requester_policy", "Requester authorization", "choice", "Choose numeric account IDs or current target repository write access."),
     ("visibility", "Visibility", "choice", "Set the actual visibility to authorize posting on internal or public projects."),
     ("default_tier", "Default review depth", "choice", "Applies to /review and command-line reviews of a change without --tier."),
+    ("walkthrough", "Suggested reading order", "choice",
+     "A collapsed reading order below the findings of a change's first regular review, made from the diff without a model."),
+    ("security_review", "Security reviews", "choice",
+     "Lets the accounts allowed to request reviews ask for an advisory /security-review of a change. It is off by default."),
     ("go_analysis", "Trusted Go analysis producer", "text", "A GitHub Actions workflow filename or ID, or a GitLab CI job name. Leave blank to skip."),
-    ("scanner_ci", "Scanner CI reports", "json", "JSON overrides per scanner (hadolint, zizmor, osv-scanner) that reuse your CI reports. Leave blank for defaults."))
+    ("scanner_ci", "Scanner CI reports", "json", "JSON overrides per scanner (hadolint, zizmor, osv-scanner) that reuse your CI reports. Leave blank for defaults."),
+    ("ty", "Python type check (ty)", "json", "JSON with python (an absolute path on the reviewer to a Python environment), and optional root, python_version and exclude. Leave blank to skip."))
 LOCATION_HELP = {
     "stored": "Stored on the state volume. Replace it by pasting a new value; it is never shown.",
     "mounted": "Read from the mounted file shown here. Replace it to keep a copy on the state volume instead.",
@@ -170,15 +192,100 @@ def check_cursor_team(account, value):
         return providers.eligible_team(key, value, Path(temp))
 
 
+def listing_account(config, state, old):
+    """The account whose teams are listed: the key in use, or the sign-in home. The home is never switched."""
+    saved = config["settings"]
+    backend, mode = setup.effective_backend(saved)
+    profile = os.getenv("REVIEW_LOGIN_PROFILE", saved.get("REVIEW_LOGIN_PROFILE", "") if backend == saved.get("REVIEW_PROVIDER", "cursor") else "")
+    account = ((stored(config, old, setup.CURSOR), None) if mode == "api-key"
+               else (None, cursor_login_home(state, profile)))
+    if account[1] is None and not account[0]:
+        raise ValueError(f"Set {setup.CURSOR} or {setup.CURSOR}_FILE")  # A blank key is no key.
+    return account
+
+
+# How long the page waits for Cursor's team list before the row takes the team's ID instead.
+TEAM_LIST_SECONDS = 10
+TEAM_UNLISTED = "The list of teams could not be read."
+# The save checks a typed ID through the same list, so only a refusal that may not repeat is worth
+# the advice to enter one; the others come back from the save as they are.
+TEAM_ID_MAY_WORK = ("Cursor did not answer in time", "Cursor could not verify team membership")
+TEAM_ENTER_ID = "Enter the team's numeric ID instead."
+# How long the last listing of a saved setup stands, so that opening the row again, or after a
+# failed attempt, asks Cursor once more only after this. The page's Refresh the list asks now.
+TEAM_LIST_MEMO_SECONDS = 60
+# How long a refresh waits for the listing before it. The page stops waiting after 15 s; a listing is bounded by
+# TEAM_LIST_SECONDS, so a refresh that waits longer than this could not be answered in time (it would run Cursor
+# again after the wait). It then says so. An ordinary ask only reuses what the listing before it keeps, so it waits.
+TEAM_LIST_WAIT_SECONDS = 4
+TEAM_STILL_READING = "The installer is still reading the teams. Try again in a moment."
+_listed = {}  # saved setup (its settings document) -> (when read, choices, reason)
+_listing = threading.Lock()
+
+
+def team_choices(state, refresh=False):
+    """The billing teams the page offers when its team row is opened, and why not as a list otherwise.
+
+    The page asks for this only then, so opening or saving the rest of the settings calls no one.
+    Returns the choices as (value, label) pairs, or None and the reason the row takes the ID.
+    One listing runs at a time; a second ask for the same saved setup within the minute reuses it,
+    unless the page asks again (refresh: the operator pressed Refresh the list). A listing that
+    finished while this ask waited for the lock is that ask's answer: it is not run over.
+    """
+    if "REVIEW_CURSOR_TEAM_ID" in os.environ:
+        return None, "The team is set by the container environment, so there is nothing to choose."
+    asked = time.monotonic()
+    if not _listing.acquire(timeout=TEAM_LIST_WAIT_SECONDS if refresh else -1):
+        return None, TEAM_STILL_READING  # The listing before this one runs long: the row takes the ID for now.
+    try:
+        return _team_choices(state, refresh, asked)
+    finally:
+        _listing.release()
+
+
+def _team_choices(state, refresh=False, asked=None):
+    saved = None  # The saved setup once read; an answer about an unreadable one is not kept.
+    try:
+        with setup.locked(state, fcntl.LOCK_SH):
+            bundle = setup.active_bundle(state)
+            if not bundle:
+                raise ValueError("Run setup before changing its settings.")
+            config = json.loads((bundle / "settings.json").read_text())
+        saved = [bundle.name, json.dumps(config, sort_keys=True)]  # Another save is listed again.
+        key, home = listing_account(config, state, bundle)
+        saved.append(hashlib.sha256((key or "").encode()).digest())  # Another key too, one a file changed in place.
+        memo = _listed.get(tuple(saved))
+        if memo and refresh and (asked is None or memo[0] < asked):
+            memo = None  # Asked again: only a listing that ran meanwhile stands.
+        if memo and time.monotonic() < memo[0] + TEAM_LIST_MEMO_SECONDS:
+            return memo[1], memo[2]
+        with ExitStack() as stack:
+            if home is None:  # An API key: the list is read in a configuration of this call's own.
+                home = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="review-team-list-")))
+            teams = providers.memberships(key, home, timeout=TEAM_LIST_SECONDS)
+    except ValueError as err:
+        # Cursor's own refusals say what to check; nothing else about this setup does.
+        text = str(err)
+        answer = (None, text + (" " + TEAM_ENTER_ID if text.startswith(TEAM_ID_MAY_WORK) else "")
+                  if text.startswith(("Cursor ", "This Cursor")) else TEAM_UNLISTED)
+    except (OSError, KeyError, TypeError):
+        answer = (None, TEAM_UNLISTED)
+    else:
+        # A blank team is saved only where it needs no choice: personal scope, or the only team.
+        choices = [("", "Automatic: personal scope, or the only team")] if len(teams) <= 1 else []
+        choices += [(team_id, f"{team['name']} ({team_id})") for team_id, team in teams.items()]
+        answer = (choices, None)
+    if saved is not None:
+        _listed.clear()  # One saved setup is listed at a time.
+        _listed[tuple(saved)] = (time.monotonic(), *answer)
+    return answer
+
+
 def cursor_team(value, config, state, old):
     saved = config["settings"]
     saved_backend = saved.get("REVIEW_PROVIDER", "cursor")
     saved_profile = saved.get("REVIEW_LOGIN_PROFILE", "")
-    backend, mode = setup.effective_backend(saved)
-    profile = os.getenv("REVIEW_LOGIN_PROFILE", saved_profile if backend == saved_backend else "")
-    # Inspect team membership without switching the live sign-in profile.
-    effective = ((stored(config, old, setup.CURSOR), None) if mode == "api-key"
-                 else (None, cursor_login_home(state, profile)))
+    effective = listing_account(config, state, old)
     chosen = check_cursor_team(effective, value)
     if saved_backend != "cursor" or chosen == saved.get("REVIEW_CURSOR_TEAM_ID", ""):
         return chosen
@@ -215,12 +322,14 @@ def operator(value, config, state, old):
 
 
 VALIDATORS = {
-    "REVIEW_MAX_INPUT_TOKENS": plain(setup.number), "REVIEW_POLL_SECONDS": plain(setup.number),
-    "REVIEW_VISUAL_MAX_INPUT_TOKENS": plain(setup.number), "REVIEW_POLL_IDLE_MAX_SECONDS": plain(setup.number),
+    "REVIEW_MAX_INPUT_TOKENS": plain(setup.number), "REVIEW_POLL_SECONDS": plain(setup.seconds),
+    "REVIEW_VISUAL_MAX_INPUT_TOKENS": plain(setup.number), "REVIEW_POLL_IDLE_MAX_SECONDS": plain(setup.seconds),
     **dict.fromkeys(FINDINGS_SETTINGS.values(), plain(setup.findings_cap)),
-    "REVIEW_SYNC_SECONDS": plain(setup.number), "REVIEW_QUALGEN_INTERVAL_SECONDS": plain(setup.nonnegative),
+    "REVIEW_SYNC_SECONDS": plain(setup.seconds), "REVIEW_QUALGEN_INTERVAL_SECONDS": plain(setup.nonnegative),
     "REVIEW_OSV_DOWNLOAD_DATABASES": plain(choice(("1", "0"))), "REVIEW_PROPOSED_GUIDANCE_PASS": plain(choice(("0", "1"))),
+    "REVIEW_F1_ENABLED": plain(choice(("0", "1"))),
     "REVIEW_HISTORY_SIGNALS": plain(choice(("0", "1"))), "REVIEW_MODEL": model,
+    "REVIEW_CLAIM_CHECKS": plain(choice(("1", "0"))),
     "REVIEW_CURSOR_TEAM_ID": cursor_team, "REVIEW_OPERATOR": operator,
     APP_ID: plain(lambda value: setup.number(value).lstrip("0")),
     INSTALL_ID: plain(lambda value: setup.number(value).lstrip("0"))}
@@ -255,6 +364,9 @@ def global_rows(config):
                        value=os.environ[field["name"]] if env else saved.get(field["name"], field.get("default", "")))
             if "choices" in field:
                 row["choices"] = field["choices"]
+            elif field["name"] == "REVIEW_CURSOR_TEAM_ID" and not env:
+                row["teams"] = "/teams"  # The page posts here for the account's teams when this row is opened.
+                row["help"] += " The list is read when the row is opened and kept for a minute; Refresh the list asks Cursor again."
         rows.append(row)
     return rows
 
@@ -300,9 +412,10 @@ def project_rows(config):
     projects = []
     for row in setup.effective_projects(config):
         values = {"requester_ids": ", ".join(map(str, row["requester_ids"])), "visibility": row.get("visibility", "private"),
-                  "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2),
+                  "go_analysis": row.get("go_analysis", ""), "scanner_ci": json.dumps(row.get("scanner_ci", {}), indent=2), "ty": json.dumps(row.get("ty", {}), indent=2),
                   "requester_policy": row.get("requester_policy", "allowlist"),
-                  "default_tier": row.get("default_tier", "regular")}
+                  "default_tier": row.get("default_tier", "regular"), "walkthrough": row.get("walkthrough", "off"),
+                  "security_review": "1" if row.get("security_review", False) else "0"}
         fields = []
         for name, label, kind, help in PROJECT_ROW_FIELDS:
             field = {"name": name, "label": label, "kind": kind, "locked": locked, "value": values[name],
@@ -313,6 +426,10 @@ def project_rows(config):
                 field["choices"] = list(zip(REQUESTER_POLICIES, ("Numeric account IDs", "Current forge write access"), strict=True))
             if name == "default_tier":
                 field["choices"] = [(tier, tier.capitalize()) for tier in FINDINGS_SETTINGS]
+            if name == "walkthrough":
+                field["choices"] = WALKTHROUGHS
+            if name == "security_review":
+                field["choices"] = SECURITY_REVIEWS
             fields.append(field)
         projects.append({"url": row["url"], "provider": row["provider"], "settings": fields})
     return projects
@@ -364,6 +481,21 @@ def edit_project(config, state, old, url, name, value):
             raise ValueError("Scanner CI settings must be a JSON object")
         if not row["scanner_ci"]:
             row.pop("scanner_ci")
+    elif name == "ty":
+        try:
+            row["ty"] = json.loads(value or "{}")
+        except ValueError:
+            raise ValueError("ty settings must be a JSON object") from None
+        if not isinstance(row["ty"], dict):
+            raise ValueError("ty settings must be a JSON object")
+        if not row["ty"]:
+            row.pop("ty")
+    elif name == "security_review":
+        if value not in ("0", "1"):
+            raise ValueError("Select one of the displayed options")
+        row["security_review"] = value == "1"  # Stored as the boolean the project entry takes; off removes the key.
+        if not row["security_review"]:
+            row.pop("security_review")
     elif value or name != "go_analysis":
         row[name] = value
     else:

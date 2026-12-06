@@ -1,0 +1,36 @@
+# Opt-in patch: the trusted submitters list (README, "Trusted submitters"). The bundled manifest
+# does not use it, so without it nothing changes. It is a patch, not a manifest: it lives in its own
+# directory so that `kubectl apply -f k8s/` never applies it as one. To opt in:
+#   1. Uncomment the `patches` lines in ../kustomization.yaml and apply it (kubectl apply -k k8s).
+#   2. Create the Secret from the REVIEW_TRUSTED_SUBMITTERS=login:123@github.com,... line of the
+#      git-ignored .env, and nothing else from it:
+#        python3 ci/trusted.py validate .env &&
+#        line="$(grep -E '^[[:space:]]*(export[[:space:]]+)?REVIEW_TRUSTED_SUBMITTERS[[:space:]]*=' .env)" && test -n "$line" &&
+#          kubectl -n pr-agent create secret generic pr-agent-trusted --from-literal=trusted.env="$line"
+#      Until it exists, nobody is trusted for automatic reviews.
+# The reviewer reads the file at every check, and Kubernetes updates a mounted Secret in place, so
+# adding or removing an account takes effect within a minute or two, without a rollout. Once
+# applied, a missing Secret or a broken list trusts nobody for automatic reviews.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pr-agent
+  namespace: pr-agent
+spec:
+  template:
+    spec:
+      containers:
+        - name: reviewer
+          env:
+            - name: REVIEW_TRUSTED_FILE
+              value: /run/pr-agent-trusted/trusted.env
+          volumeMounts:
+            - name: trusted
+              mountPath: /run/pr-agent-trusted
+              readOnly: true
+      volumes:
+        - name: trusted
+          secret:
+            secretName: pr-agent-trusted
+            optional: true
+            defaultMode: 0440

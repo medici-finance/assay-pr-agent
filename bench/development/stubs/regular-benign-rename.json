@@ -1,0 +1,31 @@
+{
+ "schema": "review-bench-stub/v1",
+ "case": "regular-benign-rename",
+ "answers": {
+  "visual": [
+   {
+    "visual": {
+     "summary": "Renames a local variable in greet.",
+     "changes": [
+      {
+       "title": "Rename message to greeting",
+       "files": [
+        "greet.py"
+       ]
+      }
+     ],
+     "hotspots": [
+      {
+       "file": "greet.py",
+       "line": 2,
+       "end_line": 3,
+       "severity": "look",
+       "title": "Renamed local",
+       "why": "Both uses are renamed together."
+      }
+     ]
+    }
+   }
+  ]
+ }
+}

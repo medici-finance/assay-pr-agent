@@ -1,4 +1,5 @@
-"""Mark a queued review request on the forge, and tell the requester when nothing was posted."""
+"""Mark a queued review request on the forge, thank the comment once its command is done, and tell
+the requester when nothing was posted."""
 import logging
 import os
 import queue
@@ -8,6 +9,7 @@ from urllib.parse import quote, urlsplit
 
 import httpx
 
+from . import failures
 from .auto_preferences import RETRY_COMMANDS
 from .discovery import retry_command
 from .gitlab_tls import client_options
@@ -16,20 +18,29 @@ from .source import ReviewError, post_comment, reviewer_token, run_forge, valid_
 log = logging.getLogger(__name__)
 # The forge helper has no reaction operation, so the marker goes straight to each forge's API.
 MARK = {"github": ("eyes", "content"), "gitlab": ("hourglass", "name")}
+# What a completed command leaves on its comment, in the marker's place: a thumbs-up on either forge.
+DONE = {"github": "+1", "gitlab": "thumbsup"}
+# A request that ended in one of these was not answered, so its comment is not thanked: a failed one
+# gets the notice below, an ignored one (a GitLab note that is not public) is left alone, and an
+# undecided one (a retry command posted after its change closed) gets a receipt that says to post again.
+UNANSWERED = ("failed", "ignored", "undecided")
 # Names its request, so that a second request failing at the same head gets a notice of its own:
 # the helper posts a given text once per head.
 # The request is not named by the command: a plain /review was frozen at its project's depth, and
 # the retry names that depth so a changed default cannot change what is retried.
 NOTICE = ("The request {request} was not completed: its answer could not be finished or "
           "published. Post `{command}` to retry it.\n")
+# The notice of a request that failed for a named operational reason: `cause` is that category's fixed
+# sentence from failures.PLAIN, never an error's text. Its dedupe key is the same as the plain notice's.
+CAUSE_NOTICE = "The request {request} was not completed. {cause} Post `{command}` to retry it.\n"
 # The text earlier versions posted, which named a plain /review by its command. A notice is recorded
 # once per head under its request, not its text, and a notice recorded under this text is not posted again.
 LEGACY_NOTICE = ("The `{command}` request {request} was not completed: the review could not be finished or "
                  "published. Post `{command}` again to retry it.\n")
 NOTE = {"github": "#issuecomment-", "gitlab": "#note_"}
 # A removal or a notice that failed is tried again after this long, then after twice as long each
-# time up to an hour, and given up after this many tries, about six hours in all. Each of the two
-# has its own count and its own time: neither can use up the other's tries. A try is one that
+# time up to an hour, and given up after this many tries, about six hours in all. Each of the three
+# has its own count and its own time: none can use up another's tries. A try is one that
 # reached the forge or the helper, however it ended; a call never started for lack of time is none.
 RETRY_SECONDS = 60
 RETRY_CAP_SECONDS = 3600
@@ -40,7 +51,7 @@ TRIES = 12
 BUDGET_SECONDS = 20
 # The marker of one request, written just before its review if the pass did not get to it:
 START_SECONDS = 5
-# The removal and the notice of one request, right after its review:
+# The removal, the notice and the thumbs-up of one request, right after its review:
 FINISH_SECONDS = 20
 TIMEOUT_SECONDS = 15
 SHORTEST_SECONDS = 1
@@ -92,7 +103,7 @@ def request(project, method, url, headers, deadline=None, **options):
     and no other forge's calls.
 
     The limit of it: a thread cannot be stopped from outside. For as long as a forge keeps such a
-    response open, the markers and removals for that host wait, uncounted, and are made when it ends.
+    response open, the markers, removals and thumbs-ups for that host wait, uncounted, and are made when it ends.
     """
     # One reading of the clock for both, so that nothing between them moves the cutoff past the deadline.
     now = time.monotonic()
@@ -169,8 +180,8 @@ def reviewer(project, number, comment):
     return root, markers, {"PRIVATE-TOKEN": token}
 
 
-def own_award(project, root, markers, headers, deadline=None):
-    """ID of this credential's GitLab award, if present."""
+def own_award(project, root, markers, headers, deadline=None, name="hourglass"):
+    """ID of this credential's GitLab award of `name`, if present."""
     response = request(project, "GET", root + "/user", headers, deadline)
     response.raise_for_status()
     account = response.json()
@@ -185,22 +196,22 @@ def own_award(project, root, markers, headers, deadline=None):
         for row in rows:
             if (isinstance(row, dict) and type(row.get("id")) is int and row["id"] > 0
                     and isinstance(row.get("user"), dict) and type(row["user"].get("id")) is int
-                    and row["user"]["id"] == account["id"] and row.get("name") == "hourglass"):
+                    and row["user"]["id"] == account["id"] and row.get("name") == name):
                 return row["id"]
         if len(rows) < 100:
             return None
     raise ReviewError("Too many markers to search")
 
 
-def react(project, markers, headers, deadline=None):
+def react(project, markers, headers, deadline=None, content=MARK["github"][0]):
     """Ask GitHub for the reviewer's reaction and return the answer. It creates one only if there is none."""
-    return request(project, "POST", markers, headers, deadline, json={"content": MARK["github"][0]})
+    return request(project, "POST", markers, headers, deadline, json={"content": content})
 
 
-def reaction_id(response):
-    response.raise_for_status()  # GitHub answers 200 when this account has already reacted.
+def reaction_id(response, content=MARK["github"][0]):
+    response.raise_for_status()  # GitHub answers 200 when this account has already reacted with that content.
     row = response.json()
-    if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1 or row.get("content") != MARK["github"][0]:
+    if not isinstance(row, dict) or type(row.get("id")) is not int or row["id"] < 1 or row.get("content") != content:
         raise ReviewError("The forge did not identify the reviewer's reaction")
     return row["id"]
 
@@ -214,6 +225,22 @@ def add(project, number, comment, deadline=None):
         request(project, "POST", markers, headers, deadline, params={"name": MARK["gitlab"][0]}).raise_for_status()
     else:
         reaction_id(react(project, markers, headers, deadline))
+
+
+def thank(project, number, comment, deadline=None):
+    """Give the comment a thumbs-up: its command is done. Thanking twice is the same as once, on either forge.
+
+    Both go on the comment itself: GitHub's reactions on it, and a GitLab award on the note, which an
+    account can give once, like the merge request's marker.
+    """
+    root, awards, headers = reviewer(project, number, comment)
+    if project.provider == "gitlab":
+        awards = f"{root}/projects/{quote(project.slug, safe='')}/merge_requests/{number}/notes/{comment}/award_emoji"
+        if own_award(project, root, awards, headers, deadline, name=DONE["gitlab"]):
+            return
+        request(project, "POST", awards, headers, deadline, params={"name": DONE["gitlab"]}).raise_for_status()
+    else:
+        reaction_id(react(project, awards, headers, deadline, DONE["github"]), DONE["github"])
 
 
 def remove(project, number, comment, deadline=None, said=False):
@@ -264,7 +291,7 @@ def legacy_command(tier):
     return "/review" if tier == "regular" else retry_command(tier)
 
 
-def notify(project, number, comment, state, deadline=None, command="/review", legacy=None):
+def notify(project, number, comment, state, deadline=None, command="/review", legacy=None, category=None):
     # The helper publishes only on the change's current head. The notice is about the request, not a
     # head, so it goes on whatever head the change has now, once per head like any comment.
     left = HELPER_SECONDS if deadline is None else min(HELPER_SECONDS, deadline - time.monotonic())
@@ -279,7 +306,10 @@ def notify(project, number, comment, state, deadline=None, command="/review", le
     # Started within the deadline and then never cut short: a helper stopped just after the forge
     # took the comment would leave no receipt, and the next try would post the notice again.
     request = f"{project.change_url(number)}{NOTE[project.provider]}{comment}"
-    post_comment(project, number, head, NOTICE.format(command=command, request=request), state,
+    cause = failures.sentence(category)
+    body = (CAUSE_NOTICE.format(command=command, request=request, cause=cause) if cause
+            else NOTICE.format(command=command, request=request))
+    post_comment(project, number, head, body, state,
                  dedupe_body="failure notice " + request,
                  legacy_dedupe_body=LEGACY_NOTICE.format(command=legacy or command, request=request))
 
@@ -289,8 +319,8 @@ class Acknowledgement:
 
     Nothing is kept about a marker. Whether a request is marked, and under which ID, is the forge's
     to say, and writing a marker twice or removing one that is not there does no harm. A request's
-    record holds only what it still owes once its review has finished: the marker's removal and,
-    after a failure, the notice.
+    record holds only what it still owes once its review has finished: the marker's removal, with the
+    thumbs-up that replaces it unless the review failed or was ignored, and after a failure the notice.
     """
 
     def __init__(self, jobs, state):
@@ -335,23 +365,43 @@ class Acknowledgement:
             else:
                 remove(project, number, comment, deadline, said)
 
+        def thumbs_up():
+            try:
+                thank(project, number, comment, deadline)
+            except httpx.HTTPStatusError as err:
+                if not refused(err.response):
+                    raise
+                # Refused for good, as without the Issues permission: not to be asked for again.
+                if err.response.status_code not in (404, 410):  # Gone with its comment: nothing to say.
+                    log.warning("The thumbs-up on %s#%d comment %d may be left out: HTTP %d",
+                                project.slug, number, comment, err.response.status_code)
+
         def report_failure():
             # Named for what was asked: posting another command would start another kind of review.
             tier = self.jobs.tier(job)
+            category = self.jobs.failure(job)
             if tier in RETRY_COMMANDS:
-                notify(project, number, comment, self.state, deadline, RETRY_COMMANDS[tier])
+                notify(project, number, comment, self.state, deadline, RETRY_COMMANDS[tier], category=category)
             else:
-                notify(project, number, comment, self.state, deadline, retry_command(tier), legacy_command(tier))
+                notify(project, number, comment, self.state, deadline, retry_command(tier), legacy_command(tier),
+                       category=category)
 
         # Kept apart: each is done, tried again and given up by itself, and while only one is owed
-        # the other is left alone. The notice goes first and has the whole of the time. A removal
+        # the others are left alone. The notice goes first and has the whole of the time. A removal
         # it leaves none for is not a try and is due at once, in a cycle where the notice is not;
         # the other way round, a slow removal would leave the notice a moment each time until
-        # both were given up together.
+        # both were given up together. The thumbs-up, which only a request that was answered owes,
+        # comes last the same way: one the removal leaves no time for is not a try, and the removal
+        # is not made again for it. It also waits for the removal: it takes the marker's place, and
+        # is not put beside a marker that says the request is still queued. A removal that is given
+        # up does not hold it back: the request was answered.
         parts = (("notice_sent", report_failure, "report the failed review on", None, "failure notice", status == "failed"),
-                 ("cleared", clear, "clear the queued marker on", comment, "removal of the queued marker", True))
+                 ("cleared", clear, "clear the queued marker on", comment, "removal of the queued marker", True),
+                 ("thanked", thumbs_up, "give a thumbs-up to", comment, "thumbs-up", status not in UNANSWERED))
         for part, action, verb, shown, name, wanted in parts:
             if owed[part] or not wanted:
+                continue
+            if part == "thanked" and not owed["cleared"]:  # Read now: the removal above may have done it.
                 continue
             if due is not None and owed[part + "_retry_at"] > due:
                 continue
@@ -365,11 +415,12 @@ class Acknowledgement:
             if done is not None:
                 self.jobs.record_acknowledgement(job, part)
                 owed[part] = 1
-        if owed["cleared"] and (owed["notice_sent"] or status != "failed"):
+        if all(owed[part] or not wanted for part, _, _, _, _, wanted in parts):
             self.jobs.clear_acknowledgement(job)  # Also one a poller that stopped left with nothing owed.
 
     def settle(self, projects):
-        """Try again what a finished request still owes the forge and is due: its marker's removal, its notice."""
+        """Try again what a finished request still owes the forge and is due: its marker's removal, its
+        notice, its thumbs-up."""
         deadline = time.monotonic() + BUDGET_SECONDS
         now = time.time()
         for key, number, comment, status in self.jobs.unfinished_acknowledgements(now):
@@ -379,12 +430,30 @@ class Acknowledgement:
     def mark(self, projects):
         """Mark the waiting requests: the new ones, and those a poller that stopped left unmarked.
 
-        All of it ends within the budget. A request left unmarked is marked when its review starts.
+        Return a pass for requests queued later in the cycle, sharing the same time budget.
+        A request left unmarked is marked when its review starts.
         """
-        deadline = time.monotonic() + BUDGET_SECONDS
-        for key, number, comment in self.jobs.waiting_acknowledgements():
-            if key in projects and (key, number, comment) not in self.marked and time.monotonic() < deadline:
-                self.queued(projects[key], number, comment, deadline)
+        remaining = BUDGET_SECONDS
+
+        def mark_waiting(requests):
+            nonlocal remaining
+            if remaining <= 0:
+                return
+            deadline = time.monotonic() + remaining
+            for project, number, comment in requests:
+                if time.monotonic() >= deadline:
+                    break
+                if (project.key, number, comment) not in self.marked:
+                    self.queued(project, number, comment, deadline)
+            remaining = max(0, deadline - time.monotonic())
+
+        def waiting():
+            for key, number, comment in self.jobs.waiting_acknowledgements():
+                if key in projects:
+                    yield projects[key], number, comment
+
+        mark_waiting(waiting())
+        return mark_waiting
 
     def starting(self, project, number, comment):
         """Mark a request whose review is about to start, if nothing has marked it yet. It is given a short time."""

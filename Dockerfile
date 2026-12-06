@@ -1,7 +1,12 @@
 ARG GIT_VERSION=2.56.1
-FROM golang:1.27.4-bookworm AS forge
-ENV GOTOOLCHAIN=local
-ARG ASSAY_FORGE_COMMIT=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf
+# Published for linux/amd64 and linux/arm64. The Go tools are pure Go (CGO_ENABLED=0), so their
+# stages run on the build host and cross-compile for the target, which keeps an emulated arm64
+# build from compiling them under QEMU. Everything else runs on the target platform.
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS forge
+ARG TARGETOS TARGETARCH
+ENV GOTOOLCHAIN=local GOOS=$TARGETOS GOARCH=$TARGETARCH
+# Assay v1.0.98, whose forge library adds review-thread operations.
+ARG ASSAY_FORGE_COMMIT=a53feb25f75a6c755b13516e26b39bc9e8b64c7f
 RUN git init -q /assay \
     && git -C /assay fetch --depth=1 https://github.com/medici-finance/assay.git "$ASSAY_FORGE_COMMIT" \
     && test "$(git -C /assay rev-parse FETCH_HEAD)" = "$ASSAY_FORGE_COMMIT" \
@@ -19,8 +24,9 @@ RUN qualgen_commit=3d25f1e0856cbfa4a294235d5488fb1fbfb938cf \
        -ldflags="-X main.qualgenVersion=v1.0.96" -o /out/qualgen .
 
 # The published binaries still embed affected Go versions or modules.
-FROM golang:1.27.4-bookworm AS scanners
-ENV GOTOOLCHAIN=local CGO_ENABLED=0
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS scanners
+ARG TARGETOS TARGETARCH
+ENV GOTOOLCHAIN=local CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH
 WORKDIR /src/scanners
 RUN go mod init assay-pr-agent/scanners \
     && go get github.com/google/osv-scanner/v2/cmd/osv-scanner@v2.7.1 \
@@ -40,6 +46,7 @@ FROM registry.k8s.io/git-sync/git-sync:v4.8.1@sha256:6eabb33faf08810811756f364a8
 FROM node:22-bookworm-slim AS models
 RUN npm install --prefix /opt/model-clis @openai/codex@0.171.0 @anthropic-ai/claude-code@2.1.331
 # Build the pinned upstream release with Debian Git's GnuTLS-backed HTTP transport.
+# Built from source on purpose (#56): Debian ships no Git this new, and the upstream tarball is pinned and checksum-verified.
 FROM python:3.12-slim-trixie AS git-build
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG GIT_VERSION
@@ -63,7 +70,8 @@ FROM python:3.12-slim-trixie
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 ARG TARGETARCH
 ARG GIT_VERSION
-RUN test "$TARGETARCH" = amd64 || (echo 'Assay release requires --platform linux/amd64' >&2 && exit 1)
+RUN case "$TARGETARCH" in amd64|arm64) ;; \
+      *) echo 'Assay release requires --platform linux/amd64 or linux/arm64' >&2; exit 1 ;; esac
 # System packages track the base image's Debian security updates; the tools whose
 # exact versions matter are digest-pinned below.
 # hadolint ignore=DL3008
@@ -73,13 +81,33 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     && rm -rf /var/lib/apt/lists/*
 COPY --from=git-build /git-root/usr/local/ /usr/local/
 RUN test "$(git --version)" = "git version ${GIT_VERSION}"
-RUN curl -fsSL --retry 3 https://github.com/hadolint/hadolint/releases/download/v2.15.1/hadolint-linux-x86_64 -o /usr/local/bin/hadolint \
-    && echo 'c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507  /usr/local/bin/hadolint' | sha256sum -c - \
-    && curl -fsSL --retry 3 https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-x86_64-unknown-linux-gnu.tar.gz -o /tmp/zizmor.tgz \
-    && echo '3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43  /tmp/zizmor.tgz' | sha256sum -c - \
+# One SHA-256 per architecture, each the digest the upstream release publishes for that asset:
+# Hadolint's checksums.sha256, and the GitHub release asset digests for zizmor and ty.
+RUN case "$TARGETARCH" in \
+      amd64) hadolint_asset=hadolint-linux-x86_64 \
+             hadolint_sha256=c7187db94eeeeca956519a6af171adc31453941a1e777961f6e680f697c8c507 \
+             zizmor_target=x86_64-unknown-linux-gnu \
+             zizmor_sha256=3e6a301c7a820a2501915f5a9de8c0486da82bdec7965f068477538a98743d43 \
+             ty_target=x86_64-unknown-linux-musl \
+             ty_sha256=3be5556dde298328e670db4f4088618e8e1a5666acb67ba1c4f48c7c8ffcb6bf ;; \
+      arm64) hadolint_asset=hadolint-linux-arm64 \
+             hadolint_sha256=f6198ef8090f404dbb771abfee086eb8c48ac177f30da7fd3510aca35b344b5d \
+             zizmor_target=aarch64-unknown-linux-gnu \
+             zizmor_sha256=aa487c792a7cbbe86e4f8dccd3b66de33b3b51813c090aaa0842d7ea08a3fc35 \
+             ty_target=aarch64-unknown-linux-musl \
+             ty_sha256=54ff3bf523f798b4204606bd43ca31dccec21eddfa4b36a7da0c7caa8eb36c5f ;; \
+    esac \
+    && curl -fsSL --retry 3 "https://github.com/hadolint/hadolint/releases/download/v2.15.1/${hadolint_asset}" -o /usr/local/bin/hadolint \
+    && echo "${hadolint_sha256}  /usr/local/bin/hadolint" | sha256sum -c - \
+    && curl -fsSL --retry 3 "https://github.com/zizmorcore/zizmor/releases/download/v1.33.1/zizmor-${zizmor_target}.tar.gz" -o /tmp/zizmor.tgz \
+    && echo "${zizmor_sha256}  /tmp/zizmor.tgz" | sha256sum -c - \
     && tar -xOzf /tmp/zizmor.tgz zizmor > /usr/local/bin/zizmor && rm /tmp/zizmor.tgz \
-    && chmod 0755 /usr/local/bin/hadolint /usr/local/bin/zizmor \
-    && hadolint --version && zizmor --version
+    && curl -fsSL --retry 3 "https://github.com/astral-sh/ty/releases/download/1.2.0/ty-${ty_target}.tar.gz" -o /tmp/ty.tgz \
+    && echo "${ty_sha256}  /tmp/ty.tgz" | sha256sum -c - \
+    && tar -xOzf /tmp/ty.tgz "ty-${ty_target}/ty" > /usr/local/bin/ty && rm /tmp/ty.tgz \
+    && chmod 0755 /usr/local/bin/hadolint /usr/local/bin/zizmor /usr/local/bin/ty \
+    && hadolint --version && zizmor --version \
+    && test "$(ty --version | cut -d' ' -f1,2)" = "ty 1.2.0"
 COPY --from=forge /out/pr-agent-forge /usr/local/bin/pr-agent-forge
 COPY --from=forge /out/qualgen /usr/local/bin/qualgen
 COPY --from=scanners /out/actionlint /out/osv-scanner /usr/local/bin/
@@ -107,11 +135,16 @@ RUN python -m pip uninstall --yes pip \
 ENV HOME=/home/reviewer XDG_CACHE_HOME=/tmp/.cache PATH=/opt/model-clis/node_modules/.bin:/opt/reviewer/.venv/bin:/home/reviewer/.local/bin:$PATH REVIEW_STATE_DIR=/state
 USER 10001
 # cursor.com/install always fetches the current release, so download that release's
-# tarball by version and digest instead, in the layout the installer produces.
+# tarball by version and digest instead, in the layout the installer produces. Each digest is
+# the one Cursor publishes beside the tarball (agent-cli-package.tar.gz.sha256).
 ARG CURSOR_AGENT_VERSION=2026.11.22-e9042b2
-RUN curl -fsSL --retry 3 \
-        "https://downloads.cursor.com/lab/${CURSOR_AGENT_VERSION}/linux/x64/agent-cli-package.tar.gz" -o /tmp/agent-cli.tgz \
-    && echo '7663b1c5d1b56e095ef8e23bef38d66df6cfd665c4873470214e0e411f0f97b3  /tmp/agent-cli.tgz' | sha256sum -c - \
+RUN case "$TARGETARCH" in \
+      amd64) cursor_arch=x64 cursor_sha256=7663b1c5d1b56e095ef8e23bef38d66df6cfd665c4873470214e0e411f0f97b3 ;; \
+      arm64) cursor_arch=arm64 cursor_sha256=7b7dd0020fb9a2a9e1e7e3f39e2f9f512d1dd9577174ecda8aa82ac31dbc9565 ;; \
+    esac \
+    && curl -fsSL --retry 3 \
+        "https://downloads.cursor.com/lab/${CURSOR_AGENT_VERSION}/linux/${cursor_arch}/agent-cli-package.tar.gz" -o /tmp/agent-cli.tgz \
+    && echo "${cursor_sha256}  /tmp/agent-cli.tgz" | sha256sum -c - \
     && mkdir -p "$HOME/.local/share/cursor-agent/versions/${CURSOR_AGENT_VERSION}" "$HOME/.local/bin" \
     && tar --strip-components=1 -xzf /tmp/agent-cli.tgz -C "$HOME/.local/share/cursor-agent/versions/${CURSOR_AGENT_VERSION}" \
     && rm /tmp/agent-cli.tgz \

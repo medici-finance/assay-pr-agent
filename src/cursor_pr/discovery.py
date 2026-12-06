@@ -47,7 +47,7 @@ COMMAND_LIST_SECONDS = 15
 # "dropped-<tier>" reruns a review at that tier and explains why its findings failed validation.
 # The queue stores the requested mode alongside the tier.
 DROPPED_COMMANDS = {"regular": "/review-dropped", "mid": "/review-dropped mid", "max": "/review-dropped max"}
-COMMANDS = {"/review": "default", "/review-regular": "regular", "/review-mid": "mid", "/review-max": "max",
+COMMANDS = {"/review": "default", "/review-regular": "regular", "/review-mid": "mid", "/review-max": "max", "/review-f1": "f1",
             "/visual-review": "visual",
             "/security-review": "security",
             **{command: "dropped-" + tier for tier, command in DROPPED_COMMANDS.items()},
@@ -56,10 +56,12 @@ COMMANDS = {"/review": "default", "/review-regular": "regular", "/review-mid": "
 # What the /help comment says of each kind. The facts are the README's: keep the two in step.
 HELP = {
     "default": "Uses the project's default depth (regular for projects with no default).",
-    "regular": "Reviews the patch and scanner evidence in one model call within the configured token limit.",
+    "regular": "Reviews the patch and scanner evidence in one model call within the configured token limit, "
+               "asking for up to REVIEW_MAX_FINDINGS findings (12 by default).",
     "mid": "Reviews more context and verifies findings at 2 times the regular limit, in up to 2 model calls.",
     "max": "Adds a deep pass over changed files, tests and earlier comments, then verifies findings. "
            "Up to 3 calls at 10 times the regular limit.",
+    "f1": "Opt-in Assay F1 review. General and Contracts independently inspect the frozen change without an input-token budget.",
     "visual": "Explains where the diff is, what changed and what to check in at most one call with its own limit.",
     "security": "Advisory security review of the patch, scanner candidates and the target's trust boundary, in at most "
                 "one call with its own limit. Never a merge gate. Answered only where the project enables it.",
@@ -78,9 +80,11 @@ def retry_command(tier):
     return next((name for name, value in COMMANDS.items() if value == tier), "/review")
 
 
-def help_text():
-    """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it."""
-    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items()]
+def help_text(f1=None):
+    """The /help comment. Fixed text: nothing of the change or of what a requester wrote is in it.
+    It lists /review-f1 only where F1 is enabled, or as f1 says."""
+    f1 = os.getenv("REVIEW_F1_ENABLED") == "1" if f1 is None else f1
+    rows = [f"- `{command}`: {HELP[kind]}" for command, kind in COMMANDS.items() if kind != "f1" or f1]
     return "\n".join([HELP_HEADING, "", "Post a new comment that holds one of these commands and nothing else. "
                       "Only the accounts configured as requesters are answered.", "", *rows, "", ATTRIBUTION]) + "\n"
 
@@ -191,6 +195,8 @@ def is_request(project, number, note, since, commands=COMMANDS):
             or type(comment) is not int or not 0 < comment < 2**63 or not isinstance(note.get("body"), str)
             or note["body"].strip() not in commands or not note.get("createdAt")
             or note["createdAt"] != note.get("updatedAt")):
+        return False
+    if commands is COMMANDS and note["body"].strip() == "/review-f1" and os.getenv("REVIEW_F1_ENABLED") != "1":
         return False
     if (commands is COMMANDS and COMMANDS[note["body"].strip()] == "security"
             and not getattr(project, "security_review", False)):
@@ -519,7 +525,7 @@ def record_review(project, jobs, number, note, acknowledge, *, bounded=False):
     return True
 
 
-def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
+def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None, *, mark_waiting=None):
     """Check current writer access for new and queued writer requests, in one fair queue with one cap.
 
     intake holds (project, candidates, listed, still_open) per project read this cycle; queued holds
@@ -528,7 +534,8 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
     counting from when it was first seen, and every item that gets a read moves to the back. At most
     REQUESTS_PER_CYCLE forge API requests run, each check charged the most requests it can send: role checks,
     author recoveries and GitLab note reads. The rest wait
-    for the next cycle. dispatch(project, job, allowed) settles or starts a queued request."""
+    for the next cycle. dispatch(project, job, allowed) settles or starts a queued request.
+    mark_waiting marks the requests this turn accepted before it dispatches a new one."""
     order = jobs.read_order
     present, notes = {}, {}  # Dicts, so arrival turns follow the listing order.
     for project, candidates, _, _ in intake:
@@ -599,6 +606,7 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
             # Within the group, notes are served by when each was last read, new ones from their arrival.
             ordered = sorted(comments, key=lambda comment: order[key + (comment,)]) if gitlab else list(comments)
             noted = 0
+            accepted = []
             for comment in ordered:
                 note_key = key + (comment,)
                 if decision is False:
@@ -620,10 +628,14 @@ def writer_reads(jobs, intake, acknowledge, queued=(), dispatch=None):
                         settled = False
                     else:
                         order.pop(note_key, None)
-                        if recorded and gitlab:
-                            # The new review waits for its own read: the group keeps its turn as a dispatch
-                            # item instead of arriving again behind newer work.
-                            settled = False
+                        if recorded:
+                            accepted.append((project, number, comment))
+                            if gitlab:
+                                # The new review waits for its own read: the group keeps its turn as a dispatch
+                                # item instead of arriving again behind newer work.
+                                settled = False
+            if accepted and mark_waiting is not None:
+                mark_waiting(accepted)
             if not gitlab and decision is not None and dispatch is not None:
                 dispatch_queued()
             if settled:

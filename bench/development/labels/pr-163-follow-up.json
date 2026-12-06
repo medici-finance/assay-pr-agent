@@ -1,0 +1,20 @@
+{
+ "schema": "review-bench-label/v1",
+ "case": "pr-163-follow-up",
+ "defects": [
+  {
+   "id": "D1",
+   "path": "src/cursor_pr/cli.py",
+   "lines": [
+    633,
+    633
+   ],
+   "severity": "medium",
+   "note": "The retry check counted the proposed-guidance prompt in `spent`, so a regular review with --retry-interrupted and the proposed-guidance pass could lose its retry."
+  }
+ ],
+ "later_fix": {
+  "pull_request": 172,
+  "review": "https://github.com/medici-finance/assay-pr-agent/pull/163"
+ }
+}

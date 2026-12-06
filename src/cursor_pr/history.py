@@ -9,6 +9,7 @@ import shutil
 import subprocess
 import time
 
+from .config import MAX_INTERVAL_SECONDS, environment_integer
 from .scanners import fence
 from .setup import locked
 from .source import valid_sha
@@ -26,10 +27,7 @@ REFUSALS = ("qualgen: unknown flag: --json", "qualgen: unknown flag: --literal-p
 
 
 def interval():
-    seconds = int(os.getenv("REVIEW_QUALGEN_INTERVAL_SECONDS", DEFAULT_INTERVAL))
-    if seconds < 0:
-        raise ValueError("REVIEW_QUALGEN_INTERVAL_SECONDS must be nonnegative")
-    return seconds
+    return environment_integer("REVIEW_QUALGEN_INTERVAL_SECONDS", DEFAULT_INTERVAL, MAX_INTERVAL_SECONDS, lower=0)
 
 
 def store_for(state, project):
@@ -196,20 +194,102 @@ def screen(repo, store, paths, head):
     return result
 
 
+# The upstream detail is evidence, including any advice it happens to contain. The action
+# comes from the kind alone, so a change in Qualgen's wording does not change our advice.
+ACTIONS = {
+    "stronger-tier": ("Examine this change more closely",
+                      "{path} ranked above the median for this screen. Choose the review tier based on the change itself."),
+    "add-coverage": ("Check regression coverage", "Check whether tests cover the affected behavior in {path}."),
+    "coupling-partner": ("Check related files", "Check whether this change affects files that often changed with {path}."),
+    "reference-rot": ("Check broken references", "Check the reported references in {path} and update any stale targets."),
+}
+
+
+ADVISORY_ROW_CHARS = 500
+COMPACT_EXCERPT_CHARS = 64
+
+
+def fenced_excerpt(value, room, *, keep_ends=False):
+    """Fit a code span in the available space, including its Markdown delimiters."""
+    text = " ".join(value.splitlines())
+    limit = room - len("`  `")
+    while limit > 0:
+        excerpt = text[:limit]
+        if keep_ends and len(text) > limit:
+            # Rebalance on each pass so a wider code fence cannot consume the prefix.
+            tail = (limit - 1) // 2
+            excerpt = text[:limit - tail - 1] + "…" + text[len(text) - tail:]
+        rendered = fence(excerpt)
+        if len(rendered) <= room:
+            return rendered
+        # Shorter text can need fewer backticks. A third of the space also fits if every character is a backtick.
+        marks = len(rendered.partition(" ")[0])
+        limit = max(room - 2 * marks - 2, (room - len("`  `")) // 3)
+    return ""
+
+
+def advisory_row(advisory):
+    kind, path, detail = advisory["kind"], advisory["path"], advisory["detail"]
+    title, action = ACTIONS.get(kind, ("Review this history notice", "Check how this notice applies to {path}."))
+    if kind not in ACTIONS:
+        detail = f"{kind} — {detail}" if detail else kind
+    quoted_path = fence(path, ADVISORY_ROW_CHARS)
+    quoted_detail = fence(detail, ADVISORY_ROW_CHARS)
+    row = f"- **{title}.** {action.format(path=quoted_path)}"
+    evidence = f" Qualgen reported {quoted_detail}." if quoted_detail else ""
+    if len(row) + len(evidence) <= ADVISORY_ROW_CHARS:
+        return row + evidence
+
+    lead = f"- {title}: "
+    separator = " — "
+    room = ADVISORY_ROW_CHARS - len(lead) - (len(separator) if quoted_detail else 0)
+    coupled = kind == "coupling-partner" and bool(quoted_detail)
+    evidence_reserve = len(quoted_detail)
+    if not coupled and len(quoted_path) <= room:
+        # Keep a short detail intact, or reserve enough space for an excerpt.
+        evidence_reserve = min(COMPACT_EXCERPT_CHARS, evidence_reserve)
+    # When coupling evidence fills the row, keep a quarter of the compact space for the source.
+    source_share = room // 4 if coupled else COMPACT_EXCERPT_CHARS
+    path_room = max(source_share, room - evidence_reserve)
+    if len(quoted_path) > path_room:
+        identifier = f" (path {hashlib.sha256(path.encode()).hexdigest()[:10]})"
+        quoted_path = fenced_excerpt(path, path_room - len(identifier), keep_ends=True) + identifier
+
+    evidence_room = room - len(quoted_path)
+    if len(quoted_detail) > evidence_room:
+        keep_ends = kind in ("coupling-partner", "reference-rot")
+        if keep_ends:
+            # A terminal run larger than the tail budget would crowd out the reported names.
+            without_ticks = detail.rstrip("`")
+            if len(detail) - len(without_ticks) > evidence_room // 2:
+                detail = without_ticks + "…"
+        quoted_detail = fenced_excerpt(detail, evidence_room, keep_ends=keep_ends)
+    return lead + quoted_path + (separator + quoted_detail if quoted_detail else "")
+
+
 def summary(result):
-    if result["state"] == "unavailable":
-        return ["Qualgen history unavailable for this review." +
-                (" The installed Qualgen does not answer in the format this reviewer reads."
-                 if result.get("reason") == UNSUPPORTED else "")]
-    rows = [f"- {a['path']} — {a['kind']}: {a['detail']}" for a in result["advisories"]]
-    rows.extend(f"- {p} — insufficient history or unable to screen" for p in result["unscreened"])
     head = result.get("history_head", "")[:12]
-    lines = [f"Qualgen history advisories (baseline {head})" if head else "Qualgen history advisories"]
-    if not rows:
-        return lines + ["No historical advisories for the selected files."]
-    # Leave room in the forge comment for scanner and model findings.
-    for row in rows[:20]:
-        lines.append(f"- {fence(row[2:], 500)}")
-    if len(rows) > 20:
-        lines.append(f"{len(rows) - 20} additional Qualgen entries omitted from this comment.")
+    heading = f"Qualgen history advisories (mined commit {head})" if head else "Qualgen history advisories"
+    if result["state"] == "unavailable":
+        note = "Qualgen history unavailable for this review."
+        if result.get("reason") == UNSUPPORTED:
+            note += " The installed Qualgen does not answer in the format this reviewer reads."
+        return [heading, note] if head else [note]
+
+    advisories = result["advisories"]
+    if result["state"] == "partial":
+        missing = len(result["unscreened"])
+        noun = "file" if missing == 1 else "files"
+        coverage = f"History screening was partial. Qualgen could not screen {missing} selected {noun}."
+    elif advisories:
+        coverage = "History screening completed for the selected files."
+    else:
+        coverage = "History screening completed with no advisories for the selected files."
+
+    lines = [heading, coverage]
+    # Leave room in the forge comment for scanner and model findings. Only the report
+    # carries unbounded detail and the individual names of files without coverage.
+    lines.extend(advisory_row(advisory) for advisory in advisories[:20])
+    if len(advisories) > 20:
+        lines.append(f"{len(advisories) - 20} additional Qualgen entries omitted from this comment.")
     return lines
