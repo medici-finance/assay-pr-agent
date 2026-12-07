@@ -102,11 +102,31 @@ func execute(verb string, in request) (any, error) {
 	}
 	switch verb {
 	case "open":
-		numbers, capped, err := client.OpenChanges()
+		var numbers []int
+		var capped bool
+		if in.Forge == "github" {
+			// Discovery needs only numbers. The full listing reads check runs,
+			// which the reviewer App may lack permission to see.
+			rows, truncated, err := client.OpenChangeRows()
+			if err != nil {
+				return nil, err
+			}
+			numbers = make([]int, 0, len(rows))
+			for _, row := range rows {
+				numbers = append(numbers, row.Number)
+			}
+			capped = truncated
+		} else {
+			var err error
+			numbers, capped, err = client.OpenChanges()
+			if err != nil {
+				return nil, err
+			}
+		}
 		return struct {
 			Numbers []int `json:"numbers"`
 			Capped  bool  `json:"capped"`
-		}{numbers, capped}, err
+		}{numbers, capped}, nil
 	case "comments", "context-comments":
 		if verb == "context-comments" && (in.Forge != "github" || len(in.Numbers) != 1) {
 			return nil, errors.New("expected one GitHub change for context comments")
