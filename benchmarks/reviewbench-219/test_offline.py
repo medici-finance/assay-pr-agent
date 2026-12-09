@@ -752,6 +752,10 @@ class ReviewerConfiguration(unittest.TestCase):
             ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": []}))', None),
             ("claude", 'print(json.dumps(["loggedIn", True]))', None),
             ("claude", 'print(json.dumps({"loggedIn": False, "authMethod": "none"}))', None),
+            # The method of a subscription login, without a login.
+            ("claude", 'print(json.dumps({"loggedIn": False, "authMethod": "claude.ai"}))', None),
+            ("claude", 'print(json.dumps({"authMethod": "claude.ai"}))', None),
+            ("claude", 'print(json.dumps({"loggedIn": "yes", "authMethod": "claude.ai"}))', None),
             ("claude", 'import sys; print(json.dumps({"loggedIn": True}), file=sys.stderr)', None),
             ("claude", "print('not json')", None),
         ):
@@ -892,6 +896,7 @@ class ReviewerConfiguration(unittest.TestCase):
                "Prepare a new run directory for another reviewer."
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
             # An empty run: the first reviewer claims it, and the claim is the file's from then on.
             self.assertFalse((root / review_output.BOUND).exists())
             review_output.bind_reviewer(root, sonnet)
@@ -940,17 +945,20 @@ class ReviewerConfiguration(unittest.TestCase):
             # A claimer killed between writing the tie and publishing it leaves only its staging file.
             (root / review_output.BOUND).unlink()
             (root / ("." + review_output.BOUND + ".pending")).write_text('{"provider": "cl')
+            (root / "reviewer.json").write_text(json.dumps(sol))
             review_output.bind_reviewer(root, sol)
             self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sol)
             self.assertFalse((root / ("." + review_output.BOUND + ".pending")).exists())
         with tempfile.TemporaryDirectory() as tmp:
             # A run directory with reviews from before it could be tied is judged by those reviews.
             root = Path(tmp)
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
             self.published(root, legacy=True)
             with self.assertRaises(ValueError) as refused:
                 review_output.bind_reviewer(root, sonnet)
             self.assertTrue(str(refused.exception).startswith("this run's reviews were written by Codex CLI gpt-6.2-sol"))
             self.assertFalse((root / review_output.BOUND).exists())
+            (root / "reviewer.json").write_text(json.dumps(sol))
             review_output.bind_reviewer(root, sol)
             # A tie that is not a reviewer is refused, not overwritten.
             (root / review_output.BOUND).write_text("not json")
@@ -972,8 +980,9 @@ class ReviewerConfiguration(unittest.TestCase):
                 with self.assertRaises(ValueError) as refused:
                     review_output.check_run(root, sol)
                 self.assertTrue(str(refused.exception).startswith(
-                    "the receipt of octo_cat_1-bbbbbbbb under regular is missing or unreadable, so the reviewer that wrote it "
-                    "is unknown. Restore it, or remove that case's findings and attempts to review it again."), str(refused.exception))
+                    "the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not the one its findings were scored "
+                    "from, so the reviewer that wrote it is unknown. Restore it, or remove that case's findings and attempts "
+                    "to review it again."), str(refused.exception))
                 # A tied run is known by its tie, and its receipts are not read.
                 (root / review_output.BOUND).write_text(json.dumps(sol))
                 with patch.object(review_output, "reviewers_so_far", side_effect=AssertionError("the receipts were read")):
@@ -981,12 +990,43 @@ class ReviewerConfiguration(unittest.TestCase):
                     with self.assertRaises(ValueError) as refused:
                         review_output.check_run(root, {"provider": "claude", "model": "claude-sonnet-5-5"})
                 self.assertIn("this run is tied to Codex CLI gpt-6.2-sol", str(refused.exception))
+        with tempfile.TemporaryDirectory() as tmp:
+            # A restored run that pairs a published review with another receipt where its own should be:
+            # not the one its findings were scored from, so not evidence of any reviewer.
+            root = Path(tmp)
+            self.published(root)
+            foreign = json.dumps({"benchmark": {"provider": "Claude Code", "model": "claude-sonnet-5-5"}, "findings": [], "state": "empty"})
+            (root / "regular" / "attempts" / ("octo_cat_1-" + "b" * 8) / ("a" * 32 + ".json")).write_text(foreign)
+            with self.assertRaises(ValueError) as refused:
+                review_output.reviewers_so_far(root)
+            self.assertTrue(str(refused.exception).startswith("the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not"))
+
+    def test_the_reviewer_is_read_again_under_the_claim(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        sol = {"provider": "codex", "model": "gpt-6.2-sol"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
+            # reviewer.json changed while the first review was starting: the run is tied to neither.
+            with patch.object(review_output, "load_reviewer", return_value=sol), self.assertRaises(ValueError) as refused:
+                review_output.bind_reviewer(root, sonnet)
+            self.assertEqual(str(refused.exception),
+                             "reviewer.json changed while this review was starting, so its reviews would not all come from "
+                             "one reviewer. Start the review again.")
+            self.assertFalse((root / review_output.BOUND).exists())
+            review_output.bind_reviewer(root, sonnet)
+            # A tied run is judged by its tie; reviewer.json is not read again for it.
+            with patch.object(review_output, "load_reviewer", side_effect=AssertionError("reviewer.json was read again")):
+                review_output.bind_reviewer(root, sonnet)
+                with self.assertRaises(ValueError):
+                    review_output.bind_reviewer(root, sol)
 
     def test_a_tie_being_claimed_is_waited_for_and_then_honoured(self):
         sol = {"provider": "codex", "model": "gpt-6.2-sol"}
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            (root / "reviewer.json").write_text(json.dumps(sol))
             claiming = threading.Event()
             def claimer():
                 with (root / review_output.CLAIM).open("a") as claim:
@@ -1149,7 +1189,7 @@ class ReviewerConfiguration(unittest.TestCase):
             # The provider CLI is a stand-in on the review's PATH that reports a subscription login.
             provider = Path(tmp, "provider")
             provider.mkdir()
-            (provider / "claude").write_text("#!/bin/sh\necho '{\"authMethod\": \"claude.ai\"}'\n")
+            (provider / "claude").write_text("#!/bin/sh\necho '{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}'\n")
             (provider / "claude").chmod(0o755)
             def review(signed_in=True, checkout=repo, *chosen):
                 path = f"{provider}:/usr/bin:/bin" if signed_in else "/usr/bin:/bin"

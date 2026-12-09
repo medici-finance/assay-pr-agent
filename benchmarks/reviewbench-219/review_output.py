@@ -52,12 +52,16 @@ def reviewers_so_far(root):
             else:
                 receipt_path = Path(root) / tier / "receipts" / candidate_path.name
             try:
-                benchmark = json.loads(receipt_path.read_text())["benchmark"]
+                raw = receipt_path.read_bytes()
+                # The receipt a run is judged by is the one its findings were scored from.
+                if digest(raw) != candidate["receipt_sha256"]:
+                    raise ValueError
+                benchmark = json.loads(raw)["benchmark"]
                 written.add((benchmark["provider"], benchmark["model"]))
             except (OSError, ValueError, KeyError, TypeError):
-                raise ValueError(f"the receipt of {candidate_path.stem} under {tier} is missing or unreadable, so the reviewer "
-                                 "that wrote it is unknown. Restore it, or remove that case's findings and attempts to "
-                                 "review it again.") from None
+                raise ValueError(f"the receipt of {candidate_path.stem} under {tier} is missing or is not the one its findings "
+                                 "were scored from, so the reviewer that wrote it is unknown. Restore it, or remove that "
+                                 "case's findings and attempts to review it again.") from None
     return written
 
 
@@ -91,13 +95,19 @@ CLAIM = "reviewer-bound.lock"
 def bind_reviewer(root, reviewer):
     """Tie a run to one reviewer before a review starts in it, and refuse to add another.
 
-    A run directory that holds reviews from before it was tied is judged by those."""
+    The run's reviewer.json must still name that reviewer when the tie is claimed. A run directory
+    that holds reviews from before it was tied is judged by those."""
     path = Path(root) / BOUND
     # One claimer at a time. The system releases the lock if a claimer is killed, and the tie is
     # published whole or not at all, so an interruption leaves no partial claim to repair.
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
         if not path.exists():
+            # reviewer.json is read again under the claim, so a choice changed while this review was
+            # starting ties the run to neither the old reviewer nor the new one.
+            if load_reviewer(root) != reviewer:
+                raise ValueError("reviewer.json changed while this review was starting, so its reviews would not all come "
+                                 "from one reviewer. Start the review again.")
             # A run directory with reviews from before it was tied is judged by those, once.
             check_reviewer(root, reviewer)
             temporary = path.with_name("." + BOUND + ".pending")
@@ -146,7 +156,9 @@ def signed_in(provider, env):
         # A run reviews on a subscription, never on a billed API key. Claude Code signs in from a
         # Claude.ai subscription, an API key, a Console account or a token in the environment, and
         # says which; only the first is one.
-        if result.returncode == 0 and isinstance(info, dict) and info.get("authMethod") == "claude.ai":
+        # Both have to be said: that there is a login, and that it is a Claude.ai one.
+        if result.returncode == 0 and isinstance(info, dict) and info.get("loggedIn") is True \
+                and info.get("authMethod") == "claude.ai":
             return "Claude Code login (claude.ai)"
     return None
 
