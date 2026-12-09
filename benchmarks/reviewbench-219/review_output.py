@@ -23,8 +23,8 @@ KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "TMPD
 def validate_reviewer(value):
     """Check a reviewer description and return it."""
     if (not isinstance(value, dict) or set(value) != {"provider", "model"}
-            or value["provider"] not in REVIEWERS or not isinstance(value["model"], str)
-            or not MODEL.fullmatch(value["model"])):
+            or not isinstance(value["provider"], str) or value["provider"] not in REVIEWERS
+            or not isinstance(value["model"], str) or not MODEL.fullmatch(value["model"])):
         raise ValueError("reviewer.json must hold a provider (codex or claude) and a plain model ID")
     return dict(value)
 
@@ -40,7 +40,8 @@ def kept_environment():
 
 
 def signed_in(provider, env):
-    """How the provider CLI is signed in, or None when it is missing or has no subscription login."""
+    """The subscription the provider CLI is signed in with, or None when it is missing, cannot be
+    read, or is signed in some other way than a subscription."""
     try:
         if provider == "codex":
             result = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, env=env, timeout=60)
@@ -51,17 +52,19 @@ def signed_in(provider, env):
                                     stdin=subprocess.DEVNULL, timeout=60)
         else:
             return None
-    except OSError:
-        # The CLI is not installed.
+    except (OSError, subprocess.TimeoutExpired):
+        # The CLI is not installed, or did not answer.
         return None
     if provider == "claude":
         try:
             info = json.loads(result.stdout)
         except ValueError:
             return None
-        if result.returncode == 0 and isinstance(info, dict) and info.get("loggedIn") is True:
-            # The CLI reports how its account was signed in; the receipt keeps what it said.
-            return f"Claude Code login ({info.get('authMethod', 'unreported')})"
+        # A run reviews on a subscription, never on a billed API key. Claude Code signs in from a
+        # Claude.ai subscription, an API key, a Console account or a token in the environment, and
+        # says which; only the first is one.
+        if result.returncode == 0 and isinstance(info, dict) and info.get("authMethod") == "claude.ai":
+            return "Claude Code login (claude.ai)"
     return None
 
 

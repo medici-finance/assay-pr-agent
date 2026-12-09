@@ -703,6 +703,8 @@ class ReviewerConfiguration(unittest.TestCase):
         for bad in ({"provider": "cursor", "model": "m"}, {"provider": "claude", "model": "a/b"},
                     {"provider": "claude", "model": "../m"}, {"provider": "claude", "model": "m model"},
                     {"provider": "claude", "model": ""}, {"provider": "claude", "model": "m", "effort": "high"},
+                    {"provider": ["claude"], "model": "m"}, {"provider": "claude", "model": ["m"]},
+                    {"provider": None, "model": "m"}, {"provider": "claude", "model": None},
                     ["claude", "m"]):
             with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
                 Path(tmp, "reviewer.json").write_text(json.dumps(bad))
@@ -731,7 +733,16 @@ class ReviewerConfiguration(unittest.TestCase):
             ("codex", "print('logged in using chatgpt')", "ChatGPT subscription"),
             ("codex", "import sys; print('not logged in'); sys.exit(1)", None),
             ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))', "Claude Code login (claude.ai)"),
-            ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": "oauth_token"}))', "Claude Code login (oauth_token)"),
+            ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": "claude.ai", "email": "operator@example.com"}))',
+             "Claude Code login (claude.ai)"),
+            # Signed in, but on something the run does not review with: a token in the environment,
+            # a billed API key or a Console account.
+            ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": "oauth_token"}))', None),
+            ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": "api_key"}))', None),
+            ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": "console"}))', None),
+            ("claude", 'print(json.dumps({"loggedIn": True}))', None),
+            ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": []}))', None),
+            ("claude", 'print(json.dumps(["loggedIn", True]))', None),
             ("claude", 'print(json.dumps({"loggedIn": False, "authMethod": "none"}))', None),
             ("claude", 'import sys; print(json.dumps({"loggedIn": True}), file=sys.stderr)', None),
             ("claude", "print('not json')", None),
@@ -742,6 +753,34 @@ class ReviewerConfiguration(unittest.TestCase):
                 fake.chmod(0o755)
                 env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
                 self.assertEqual(review_output.signed_in(provider, env), expected)
+
+    def test_a_login_check_that_does_not_answer_has_no_login(self):
+        # A stuck CLI must not stop the run with a traceback or wait forever.
+        for provider in ("codex", "claude"):
+            with self.subTest(provider=provider), \
+                    patch.object(review_output.subprocess, "run", side_effect=subprocess.TimeoutExpired(["cli"], 60)) as run:
+                self.assertIsNone(review_output.signed_in(provider, {}))
+                self.assertEqual(run.call_args.kwargs["timeout"], 60)
+
+    def test_preparing_a_claude_run_without_a_model_stops_before_creating_anything(self):
+        prepare = Path(review_output.__file__).with_name("prepare.sh")
+        for arguments, code, message in (
+                (["--provider", "claude"], 2, "supply --model with --provider claude"),
+                (["--provider", "claude", "--tag", "v0.12.0"], 2, "supply --model with --provider claude"),
+                (["--from-pin", "/elsewhere/assay-pin.json", "--provider", "claude"], 2,
+                 "supply --model with --provider claude"),
+                (["--effort", "high"], 2, "unknown option: --effort"),
+                (["--provider", "cursor", "--model", "m"], 1,
+                 "reviewer.json must hold a provider (codex or claude) and a plain model ID")):
+            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp, "run")
+                result = subprocess.run(["sh", str(prepare), str(target), *arguments], capture_output=True, text=True,
+                                        stdin=subprocess.DEVNULL, timeout=60)
+                self.assertEqual(result.returncode, code, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn(message, result.stderr)
+                # Each check comes before the run directory and the pin.
+                self.assertFalse(target.exists())
 
     def test_a_provider_whose_cli_is_not_installed_has_no_login(self):
         empty = Path(tempfile.mkdtemp())
