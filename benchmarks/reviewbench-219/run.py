@@ -106,16 +106,17 @@ def main():
     login = signed_in(provider, env)
     if login is None:
         sys.exit(f"{REVIEWERS[provider]} subscription login required.")
-    # Before any review starts: a resume continues one run, whose reviews all come from one reviewer.
-    try:
-        bind_reviewer(root, reviewer)
-    except ValueError as error:
-        sys.exit(str(error))
     args = sys.argv[1:]
     indices = range(1, len(cases)) if args == ["--remaining"] else ([int(i) for i in args] if args else range(len(cases)))
     indices = list(dict.fromkeys(indices))
     if not all(0 <= index < len(cases) for index in indices):
         sys.exit("case index outside frozen roster")
+    # Before any review starts, and after the cases are known to be reviewable: a resume continues
+    # one run, whose reviews all come from one reviewer.
+    try:
+        bind_reviewer(root, reviewer)
+    except ValueError as error:
+        sys.exit(str(error))
     lock = (root / "review.lock").open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

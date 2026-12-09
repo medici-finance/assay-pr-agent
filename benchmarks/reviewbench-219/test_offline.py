@@ -1,5 +1,6 @@
 import csv
 import errno
+import fcntl
 import hashlib
 import json
 import os
@@ -9,6 +10,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from collections import Counter
@@ -893,15 +895,34 @@ class ReviewerConfiguration(unittest.TestCase):
             (root / "assay-pin.json").write_text("{}")
             (root / "manifest.json").write_text(json.dumps([{}] * 219))
             (root / review_output.BOUND).unlink()
-            for chosen, message in ((sonnet, "case index outside frozen roster"), (sol, tied)):
-                with self.subTest(chosen=chosen), patch.object(run, "root", root), \
-                        patch.object(run, "load_reviewer", return_value=chosen), \
-                        patch.object(run, "signed_in", return_value="ChatGPT subscription"), \
-                        patch.object(sys, "argv", ["run.py", "500"]), self.assertRaises(SystemExit) as stopped:
-                    run.main()
-                run.cases.clear()
-                self.assertEqual(stopped.exception.code, message)
+            def start(chosen, *arguments):
+                # A completed runner leaves its stop flag set for the reviews it started.
+                run.stop.clear()
+                outcome = None
+                try:
+                    with patch.object(run, "root", root), patch.object(run, "load_reviewer", return_value=chosen), \
+                            patch.object(run, "signed_in", return_value="ChatGPT subscription"), \
+                            patch.object(run, "review", lambda index: None), patch.object(run.procgroup, "exit_on_signals"), \
+                            patch.object(sys, "argv", ["run.py", *arguments]):
+                        try:
+                            run.main()
+                        except SystemExit as stopped:
+                            outcome = stopped.code
+                finally:
+                    run.cases.clear()
+                return outcome
+            # A case outside the roster is refused first, and ties nothing: no review could start.
+            self.assertEqual(start(sol, "500"), "case index outside frozen roster")
+            self.assertFalse((root / review_output.BOUND).exists())
+            self.assertEqual(start(sonnet, "0"), None)
             self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
+            self.assertEqual(start(sol, "0"), tied)
+            # A claimer killed between writing the tie and publishing it leaves only its staging file.
+            (root / review_output.BOUND).unlink()
+            (root / ("." + review_output.BOUND + ".pending")).write_text('{"provider": "cl')
+            review_output.bind_reviewer(root, sol)
+            self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sol)
+            self.assertFalse((root / ("." + review_output.BOUND + ".pending")).exists())
         with tempfile.TemporaryDirectory() as tmp:
             # A run directory with reviews from before it could be tied is judged by those reviews.
             root = Path(tmp)
@@ -917,6 +938,27 @@ class ReviewerConfiguration(unittest.TestCase):
                 review_output.bind_reviewer(root, sol)
             self.assertEqual(str(refused.exception),
                              "reviewer-bound.json in this run is not a reviewer. Restore it, or prepare a new run directory.")
+
+    def test_a_tie_being_claimed_is_waited_for_and_then_honoured(self):
+        sol = {"provider": "codex", "model": "gpt-6.2-sol"}
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claiming = threading.Event()
+            def claimer():
+                with (root / review_output.CLAIM).open("a") as claim:
+                    fcntl.flock(claim, fcntl.LOCK_EX)
+                    claiming.set()
+                    time.sleep(0.3)
+                    (root / review_output.BOUND).write_text(json.dumps(sonnet))
+            thread = threading.Thread(target=claimer)
+            thread.start()
+            claiming.wait(5)
+            time.sleep(0.05)
+            with self.assertRaises(ValueError) as refused:
+                review_output.bind_reviewer(root, sol)
+            thread.join(5)
+            self.assertIn("this run is tied to Claude Code claude-sonnet-5-5", str(refused.exception))
 
     def test_a_review_invoked_alone_reads_its_reviewer_and_checks_its_login(self):
         with tempfile.TemporaryDirectory() as tmp:

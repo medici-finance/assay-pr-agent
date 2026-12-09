@@ -1,5 +1,6 @@
 """Name the run's reviewer, publish its results and normalize findings for the ReviewBench matcher."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -7,7 +8,6 @@ from pathlib import Path
 import re
 import subprocess
 import sys
-import time
 import uuid
 
 # A run staged before reviewer.json existed reviewed with Codex Sol on a ChatGPT subscription.
@@ -67,9 +67,11 @@ def check_reviewer(root, reviewer):
                          "Prepare a new run directory for another reviewer.")
 
 
-# The file that ties a run to the first reviewer to start a review in it. It is claimed before
-# any model work, so two reviews of one empty run cannot each be the first.
+# The file that ties a run to the first reviewer to start a review in it, and the lock a claimer
+# holds while it writes it. The tie is claimed before any model work, so two reviews of one empty
+# run cannot each be the first.
 BOUND = "reviewer-bound.json"
+CLAIM = "reviewer-bound.lock"
 
 
 def bind_reviewer(root, reviewer):
@@ -78,20 +80,18 @@ def bind_reviewer(root, reviewer):
     A run directory that holds reviews from before it was tied is judged by those."""
     check_reviewer(root, reviewer)
     path = Path(root) / BOUND
+    # One claimer at a time. The system releases the lock if a claimer is killed, and the tie is
+    # published whole or not at all, so an interruption leaves no partial claim to repair.
+    with (Path(root) / CLAIM).open("a") as claim:
+        fcntl.flock(claim, fcntl.LOCK_EX)
+        if not path.exists():
+            temporary = path.with_name("." + BOUND + ".pending")
+            temporary.write_bytes(json_bytes(reviewer))
+            os.replace(temporary, path)
     try:
-        with path.open("xb") as stream:
-            stream.write(json_bytes(reviewer))
-    except FileExistsError:
-        pass
-    # The process that claimed the file may still be writing it.
-    for attempt in range(40):
-        try:
-            bound = validate_reviewer(json.loads(path.read_text()))
-            break
-        except ValueError:
-            time.sleep(0.05)
-    else:
-        raise ValueError(f"{BOUND} in this run is not a reviewer. Restore it, or prepare a new run directory.")
+        bound = validate_reviewer(json.loads(path.read_text()))
+    except ValueError:
+        raise ValueError(f"{BOUND} in this run is not a reviewer. Restore it, or prepare a new run directory.") from None
     if bound != reviewer:
         raise ValueError(f"this run is tied to {REVIEWERS[bound['provider']]} {bound['model']}, and its reviewer is now "
                          f"{REVIEWERS[reviewer['provider']]} {reviewer['model']}. "
