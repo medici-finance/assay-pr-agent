@@ -57,7 +57,7 @@ def reviewers_so_far(root):
 
 
 def check_reviewer(root, reviewer):
-    """Refuse to add reviews from another reviewer to a run that already has some."""
+    """Refuse a reviewer other than the one that wrote a run's published reviews."""
     wanted = (REVIEWERS[reviewer["provider"]], reviewer["model"])
     others = sorted(reviewers_so_far(root) - {wanted})
     if others:
@@ -78,13 +78,14 @@ def bind_reviewer(root, reviewer):
     """Tie a run to one reviewer before a review starts in it, and refuse to add another.
 
     A run directory that holds reviews from before it was tied is judged by those."""
-    check_reviewer(root, reviewer)
     path = Path(root) / BOUND
     # One claimer at a time. The system releases the lock if a claimer is killed, and the tie is
     # published whole or not at all, so an interruption leaves no partial claim to repair.
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
         if not path.exists():
+            # A run directory with reviews from before it was tied is judged by those, once.
+            check_reviewer(root, reviewer)
             temporary = path.with_name("." + BOUND + ".pending")
             temporary.write_bytes(json_bytes(reviewer))
             os.replace(temporary, path)
@@ -128,33 +129,35 @@ def signed_in(provider, env):
 
 
 USAGE = "usage: review.py INDEX TIER REPO"
-# The setting through which the runner of a run hands the reviews it starts the reviewer and the
-# login it verified at startup. It is plumbing between those two scripts, not a way to skip a check.
-STARTED = "REVIEW_STARTED_STATE"
 
 
-def review_of(state, root):
-    """The reviewer and the login a review runs on.
+def review_setup(root, arguments):
+    """Everything a review needs before any model work, in the order that leaves nothing behind
+    when it is refused: its command line, its run's reviewer, its case, the provider's login, and
+    only then the run's tie to that reviewer.
 
-    Invoked alone, a review reads its run's reviewer and checks the login here. Started by the
-    runner of a run, it is handed the reviewer and the login that runner verified at startup, and
-    refuses a `reviewer.json` changed since, so one run's reviews come from one reviewer."""
-    if state is None:
-        reviewer = load_reviewer(root)
-        return reviewer, signed_in(reviewer["provider"], kept_environment())
+    Every review asks the provider CLI itself, whether the runner of its run started it or it was
+    invoked alone, so its receipt names the login the CLI reported before it and nothing else."""
+    if len(arguments) != 3:
+        raise ValueError(USAGE)
+    index, tier, repo = arguments
+    if tier not in ("regular", "max"):
+        raise ValueError(USAGE)
+    reviewer = load_reviewer(root)
+    manifest = json.loads((Path(root) / "manifest.json").read_text())
     try:
-        handed = json.loads(state)
-        if not isinstance(handed, dict) or set(handed) != {"reviewer", "login"}:
-            raise ValueError
-        reviewer = validate_reviewer(handed["reviewer"])
+        number = int(index)
     except ValueError:
-        raise ValueError("the runner passed no valid reviewer") from None
-    if not isinstance(handed["login"], str) or not handed["login"]:
-        raise ValueError("the runner passed no login")
-    if reviewer != load_reviewer(root):
-        raise ValueError("reviewer.json changed since this run started, so its reviews would not all come "
-                         "from one reviewer. Restore it, or prepare a new run directory for another reviewer.")
-    return reviewer, handed["login"]
+        raise ValueError("case index outside frozen roster") from None
+    if not 0 <= number < len(manifest):
+        raise ValueError("case index outside frozen roster")
+    case = manifest[number]
+    login = signed_in(reviewer["provider"], kept_environment())
+    if login is None:
+        raise ValueError(f"{REVIEWERS[reviewer['provider']]} subscription login required.")
+    # Before any model work: one run directory holds the reviews of one reviewer.
+    bind_reviewer(root, reviewer)
+    return reviewer, case, login, tier, repo
 
 
 def subscription_env(provider, directory):

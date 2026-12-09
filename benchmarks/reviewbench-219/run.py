@@ -12,7 +12,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, STARTED, bind_reviewer, kept_environment, load_reviewer, signed_in
+from review_output import REVIEWERS, bind_reviewer, kept_environment, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -23,7 +23,6 @@ env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_P
 stop = threading.Event()
 # The reviewer a run was prepared with, read once at startup so a resume cannot change it.
 reviewer = None
-login = None
 quota_lock = threading.Lock()
 quota_until = 0
 
@@ -82,18 +81,15 @@ def review(index):
                 return
             print(f"[{index + 1}/{len(cases)}] {key} {tier} {REVIEWERS[provider]} {model}",flush=True)
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
-            # The reviewer and the login this run verified at startup are handed over in the environment:
-            # a review does not read the one from disk again or ask its CLI again, and refuses a changed
-            # reviewer.json.
-            handed = dict(env, **{STARTED: json.dumps({"reviewer": reviewer, "login": login})})
-            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=handed, cwd=root,
-                                 timeout=2000)
+            # The review asks the provider CLI for the login itself, so its receipt names what the CLI
+            # reported before it, and refuses a reviewer.json that changed since this run started.
+            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=env, cwd=root, timeout=2000)
             if code:
                 stop.set()
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
 
 def main():
-    global reviewer, login
+    global reviewer
     if not (root / "assay-pin.json").exists():
         sys.exit(
             "This run has no assay-pin.json. Resume a historical run with the scripts staged "
@@ -103,8 +99,8 @@ def main():
     assert len(cases) == 219
     reviewer = load_reviewer(root)
     provider = reviewer["provider"]
-    login = signed_in(provider, env)
-    if login is None:
+    # An early refusal before any checkout; each review then asks the provider CLI itself.
+    if signed_in(provider, env) is None:
         sys.exit(f"{REVIEWERS[provider]} subscription login required.")
     args = sys.argv[1:]
     indices = range(1, len(cases)) if args == ["--remaining"] else ([int(i) for i in args] if args else range(len(cases)))

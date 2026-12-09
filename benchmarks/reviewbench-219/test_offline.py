@@ -14,7 +14,7 @@ import threading
 import time
 import unittest
 from collections import Counter
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import procgroup
 from quota import read_quota
@@ -694,6 +694,12 @@ write_atomic(root / "attempt.json", b"{}", immutable=True)
 
 
 class ReviewerConfiguration(unittest.TestCase):
+    def setUp(self):
+        # The runner is one module shared by every test; a run that finished left its stop flag set.
+        import run
+        run.cases.clear()
+        run.stop.clear()
+
     def test_a_run_without_a_choice_reviews_with_the_historical_codex(self):
         with tempfile.TemporaryDirectory() as tmp:
             self.assertEqual(review_output.load_reviewer(tmp), {"provider": "codex", "model": "gpt-6.2-sol"})
@@ -861,18 +867,22 @@ class ReviewerConfiguration(unittest.TestCase):
                 self.assertTrue(stopped.exception.code.startswith("this run's reviews were written by "), stopped.exception.code)
                 self.assertIn("Codex CLI gpt-6.2-sol", stopped.exception.code)
                 self.assertIn("Claude Code claude-sonnet-5-5", stopped.exception.code)
-            # The reviewer that wrote every review so far resumes the run.
+            # The reviewer that wrote every review so far resumes the run: its reviews start, under its tie.
             shutil.rmtree(root / "max")
             self.published(root, provider="Claude Code", model="claude-sonnet-5-5")
             shutil.rmtree(root / "regular")
+            worker = Mock(return_value=None)
+            run.stop.clear()
             with patch.object(run, "root", root), \
                     patch.object(run, "load_reviewer", return_value={"provider": "claude", "model": "claude-sonnet-5-5"}), \
                     patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)"), \
-                    patch.object(sys, "argv", ["run.py", "500"]), self.assertRaises(SystemExit) as stopped:
+                    patch.object(run, "review", worker), patch.object(run.procgroup, "exit_on_signals"), \
+                    patch.object(sys, "argv", ["run.py", "0", "1"]):
                 run.main()
             run.cases.clear()
-            # Past the reviewer check; the case index is the next refusal.
-            self.assertEqual(stopped.exception.code, "case index outside frozen roster")
+            self.assertEqual(sorted(call.args[0] for call in worker.call_args_list), [0, 1])
+            self.assertEqual(json.loads((root / review_output.BOUND).read_text()),
+                             {"provider": "claude", "model": "claude-sonnet-5-5"})
 
     def test_a_run_is_tied_to_its_first_reviewer_before_any_review(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -960,46 +970,51 @@ class ReviewerConfiguration(unittest.TestCase):
             thread.join(5)
             self.assertIn("this run is tied to Claude Code claude-sonnet-5-5", str(refused.exception))
 
-    def test_a_review_invoked_alone_reads_its_reviewer_and_checks_its_login(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            with patch.object(review_output, "signed_in", return_value="ChatGPT subscription") as check:
-                self.assertEqual(review_output.review_of(None, root),
-                                 ({"provider": "codex", "model": "gpt-6.2-sol"}, "ChatGPT subscription"))
-                check.assert_called_once_with("codex", review_output.kept_environment())
-            with patch.object(review_output, "signed_in", return_value=None) as check:
-                self.assertIsNone(review_output.review_of(None, root)[1])
-                check.assert_called_once()
-            # What the runner hands over is one reviewer and one login, nothing else.
-            for state in ("", "not json", "[]", "{}", '{"reviewer": {"provider": "codex", "model": "gpt-6.2-sol"}}',
-                          '{"reviewer": {"provider": "codex", "model": "gpt-6.2-sol"}, "login": ""}',
-                          '{"reviewer": {"provider": "codex", "model": "gpt-6.2-sol"}, "login": ["ChatGPT subscription"]}',
-                          '{"reviewer": {"provider": "codex", "model": "gpt-6.2-sol"}, "login": "x", "effort": "high"}',
-                          '{"reviewer": {"provider": "cursor", "model": "m"}, "login": "x"}',
-                          '{"reviewer": {"provider": "codex", "model": "a/b"}, "login": "x"}'):
-                with self.subTest(state=state), patch.object(review_output, "signed_in") as check, \
-                        self.assertRaises(ValueError) as refused:
-                    review_output.review_of(state, root)
-                check.assert_not_called()
-                self.assertIn("the runner passed no", str(refused.exception))
-
-    def test_a_review_started_by_the_runner_keeps_the_startup_reviewer_and_login(self):
-        # The runner checks once. A review it starts neither reads the choice again nor asks its CLI again.
+    def test_a_review_checks_its_command_line_reviewer_case_and_login_before_it_ties_the_run(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
-        handed = json.dumps({"reviewer": sonnet, "login": "Claude Code login (claude.ai)"})
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             (root / "reviewer.json").write_text(json.dumps(sonnet))
-            with patch.object(review_output.subprocess, "run", side_effect=AssertionError("the CLI was asked again")):
-                self.assertEqual(review_output.review_of(handed, root), (sonnet, "Claude Code login (claude.ai)"))
-                # reviewer.json changed since the run started: the review is refused, not run with either reviewer.
-                for changed in ({"provider": "codex", "model": "gpt-6.2-sol"}, {"provider": "claude", "model": "claude-opus-4-5"}):
-                    (root / "reviewer.json").write_text(json.dumps(changed))
-                    with self.subTest(changed=changed), self.assertRaises(ValueError) as refused:
-                        review_output.review_of(handed, root)
-                    self.assertTrue(str(refused.exception).startswith("reviewer.json changed since this run started"))
+            (root / "manifest.json").write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 7}, {}]))
+            # A case, a tier and a checkout, and nothing else: any other command line is refused before
+            # the review reads its reviewer or asks its provider.
+            for bad in ([], ["0", "regular"], ["0", "regular", "/tmp/repo", "--provider", "claude"], ["0", "draft", "/tmp/repo"]):
+                with self.subTest(arguments=bad), patch.object(review_output, "load_reviewer") as read, \
+                        patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                    review_output.review_setup(root, bad)
+                self.assertEqual(str(refused.exception), review_output.USAGE)
+                read.assert_not_called()
+                asked.assert_not_called()
+            # A case outside the frozen roster is refused before the provider is asked.
+            for outside in ("2", "-1", "x"):
+                with self.subTest(index=outside), patch.object(review_output, "signed_in") as asked, \
+                        self.assertRaises(ValueError) as refused:
+                    review_output.review_setup(root, [outside, "max", "/tmp/repo"])
+                self.assertEqual(str(refused.exception), "case index outside frozen roster")
+                asked.assert_not_called()
+            self.assertFalse((root / review_output.BOUND).exists())
+            # Without the provider's subscription login the review is refused, and still nothing is tied.
+            with patch.object(review_output, "signed_in", return_value=None) as asked, \
+                    self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["0", "max", "/tmp/repo"])
+            self.assertEqual(str(refused.exception), "Claude Code subscription login required.")
+            asked.assert_called_once_with("claude", review_output.kept_environment())
+            self.assertFalse((root / review_output.BOUND).exists())
+            # Signed in: the review has its reviewer, its case and the login the CLI reported, and
+            # only then is the run tied to that reviewer.
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"), \
+                    patch.object(review_output, "reviewers_so_far") as scan:
+                self.assertEqual(review_output.review_setup(root, ["1", "regular", "/tmp/repo"]),
+                                 (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo"))
+                scan.assert_called_once()
+            self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
+            # A tied run is not scanned for receipts again on every review.
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"), \
+                    patch.object(review_output, "reviewers_so_far") as scan:
+                review_output.review_setup(root, ["1", "regular", "/tmp/repo"])
+                scan.assert_not_called()
 
-    def test_the_runner_hands_its_startup_check_to_each_review(self):
+    def test_the_runner_starts_each_review_with_three_arguments_and_no_login(self):
         import run
         case = {"nwo": "octo/cat", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
         sol = {"provider": "codex", "model": "gpt-6.2-sol"}
@@ -1009,21 +1024,18 @@ class ReviewerConfiguration(unittest.TestCase):
             options_seen.append(options)
             return 0
         with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
-                patch.object(run, "reviewer", sol), patch.object(run, "login", "ChatGPT subscription"), \
-                patch.object(run, "cases", [case]), patch.object(run, "fetch"), patch.object(run, "wait_for_subscription"), \
+                patch.object(run, "reviewer", sol), patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
+                patch.object(run, "wait_for_subscription"), \
                 patch.object(run.subprocess, "run", return_value=type("Done", (), {"returncode": 0})()), \
                 patch.object(run.procgroup, "run", side_effect=start):
             run.review(0)
-        # Three arguments, as for a review invoked alone. The reviewer and the login the run verified
-        # at startup travel in the environment of the review alone.
+        # Three arguments, as for a review invoked alone. Nothing about the reviewer or its login
+        # travels to a review: it asks its provider CLI itself.
         script = str(Path(tmp) / "review.py")
-        self.assertEqual([args[1:3] for args in started], [[script, "0"], [script, "0"]])
-        self.assertEqual([args[3] for args in started], ["regular", "max"])
-        self.assertTrue(all(args[4].endswith("/repo") and len(args) == 5 for args in started))
-        self.assertEqual([options["env"][review_output.STARTED] for options in options_seen],
-                         [json.dumps({"reviewer": sol, "login": "ChatGPT subscription"})] * 2)
-        # The runner's own environment, which also reaches Git, does not carry it.
-        self.assertNotIn(review_output.STARTED, run.env)
+        self.assertEqual([args[:4] for args in started], [[sys.executable, script, "0", "regular"], [sys.executable, script, "0", "max"]])
+        self.assertTrue(all(len(args) == 5 and args[4].endswith("/repo") for args in started))
+        self.assertEqual([options["env"] for options in options_seen], [run.env, run.env])
+        self.assertNotIn("login", json.dumps(run.env))
 
     def test_the_review_names_the_configured_provider_and_model(self):
         case = {"base": "a" * 40, "head": "b" * 40}

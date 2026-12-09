@@ -17,33 +17,25 @@ if not (root / "assay-pin.json").exists():
     )
 
 from assay_pin import load_pin, verify_package, verify_tree
-from review_output import (REVIEWERS, STARTED, USAGE, agent_name, bind_reviewer, record_review, review_arguments,
-                              review_of, subscription_env)
+from review_output import (REVIEWERS, agent_name, record_review, review_arguments, review_setup, subscription_env)
 # A restored source tree can share mtimes with stale bytecode from a different revision.
 _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
 sys.dont_write_bytecode = True
 
+# Before the pinned package is loaded or anything else is read: a review that is refused here
+# has tied its run to nothing.
+try:
+    reviewer, case, login, index, tier, repo = review_setup(root, sys.argv[1:])
+except ValueError as error:
+    sys.exit(str(error))
 
 pin = load_pin(root / "assay-pin.json")
 if pin["tag"] is not None:
     verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
 commit = verify_package(pin)
 from cursor_pr import bench, cli, engine
-index, tier, repo, *arguments = sys.argv[1:]
-assert tier in ("regular", "max")
-if arguments:
-    sys.exit(USAGE)
-try:
-    reviewer, login = review_of(os.environ.get(STARTED), root)
-    # Before any model work: one run directory holds the reviews of one reviewer.
-    bind_reviewer(root, reviewer)
-except ValueError as error:
-    sys.exit(str(error))
-if login is None:
-    sys.exit(f"{REVIEWERS[reviewer['provider']]} subscription login required.")
 provider, model = reviewer["provider"], reviewer["model"]
-case = json.loads((root / "manifest.json").read_text())[int(index)]
 agent = agent_name(tier, model)
 key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
 
