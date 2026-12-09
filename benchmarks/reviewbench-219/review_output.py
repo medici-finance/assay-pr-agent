@@ -89,6 +89,15 @@ def bind_reviewer(root, reviewer):
             temporary = path.with_name("." + BOUND + ".pending")
             temporary.write_bytes(json_bytes(reviewer))
             os.replace(temporary, path)
+    check_tie(root, reviewer)
+
+
+def check_tie(root, reviewer):
+    """Refuse a reviewer other than the one a run is tied to. Reads only; a run that is not tied
+    passes."""
+    path = Path(root) / BOUND
+    if not path.exists():
+        return
     try:
         bound = validate_reviewer(json.loads(path.read_text()))
     except ValueError:
@@ -132,9 +141,8 @@ USAGE = "usage: review.py INDEX TIER REPO"
 
 
 def review_setup(root, arguments):
-    """Everything a review needs before any model work, in the order that leaves nothing behind
-    when it is refused: its command line, its run's reviewer, its case, the provider's login, and
-    only then the run's tie to that reviewer.
+    """Everything a review reads before any model work and before its run is tied to a reviewer:
+    its command line, its run's reviewer, its case and the provider's login.
 
     Every review asks the provider CLI itself, whether the runner of its run started it or it was
     invoked alone, so its receipt names the login the CLI reported before it and nothing else."""
@@ -155,8 +163,6 @@ def review_setup(root, arguments):
     login = signed_in(reviewer["provider"], kept_environment())
     if login is None:
         raise ValueError(f"{REVIEWERS[reviewer['provider']]} subscription login required.")
-    # Before any model work: one run directory holds the reviews of one reviewer.
-    bind_reviewer(root, reviewer)
     return reviewer, case, login, tier, repo
 
 

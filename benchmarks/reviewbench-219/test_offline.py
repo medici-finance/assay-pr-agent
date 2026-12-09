@@ -881,8 +881,8 @@ class ReviewerConfiguration(unittest.TestCase):
                 run.main()
             run.cases.clear()
             self.assertEqual(sorted(call.args[0] for call in worker.call_args_list), [0, 1])
-            self.assertEqual(json.loads((root / review_output.BOUND).read_text()),
-                             {"provider": "claude", "model": "claude-sonnet-5-5"})
+            # The runner checks; the tie is written by a review, and these were stand-ins.
+            self.assertFalse((root / review_output.BOUND).exists())
 
     def test_a_run_is_tied_to_its_first_reviewer_before_any_review(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -900,8 +900,8 @@ class ReviewerConfiguration(unittest.TestCase):
             with self.assertRaises(ValueError) as refused:
                 review_output.bind_reviewer(root, sol)
             self.assertEqual(str(refused.exception), tied)
-            # The runner ties a run before it starts any review, so a second reviewer is refused with
-            # nothing published yet.
+            # The runner only checks. It starts reviews without writing a tie, so a run whose every
+            # fetch failed is left untied for another reviewer.
             (root / "assay-pin.json").write_text("{}")
             (root / "manifest.json").write_text(json.dumps([{}] * 219))
             (root / review_output.BOUND).unlink()
@@ -925,8 +925,18 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(start(sol, "500"), "case index outside frozen roster")
             self.assertFalse((root / review_output.BOUND).exists())
             self.assertEqual(start(sonnet, "0"), None)
-            self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
+            self.assertFalse((root / review_output.BOUND).exists())
+            # A run that a review has tied is refused by another reviewer before any checkout, and the
+            # tie is not touched.
+            review_output.bind_reviewer(root, sonnet)
             self.assertEqual(start(sol, "0"), tied)
+            self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
+            # A tie that is not a reviewer is refused, not overwritten.
+            (root / review_output.BOUND).write_text("not json")
+            with self.assertRaises(ValueError) as refused:
+                review_output.check_tie(root, sonnet)
+            self.assertEqual(str(refused.exception),
+                             "reviewer-bound.json in this run is not a reviewer. Restore it, or prepare a new run directory.")
             # A claimer killed between writing the tie and publishing it leaves only its staging file.
             (root / review_output.BOUND).unlink()
             (root / ("." + review_output.BOUND + ".pending")).write_text('{"provider": "cl')
@@ -1000,19 +1010,19 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(str(refused.exception), "Claude Code subscription login required.")
             asked.assert_called_once_with("claude", review_output.kept_environment())
             self.assertFalse((root / review_output.BOUND).exists())
-            # Signed in: the review has its reviewer, its case and the login the CLI reported, and
-            # only then is the run tied to that reviewer.
-            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"), \
-                    patch.object(review_output, "reviewers_so_far") as scan:
+            # Signed in: the review has its reviewer, its case and the login the CLI reported.
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
                 self.assertEqual(review_output.review_setup(root, ["1", "regular", "/tmp/repo"]),
                                  (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo"))
+            # Nothing is tied yet: the review ties its run after this, once the pinned package is checked.
+            self.assertFalse((root / review_output.BOUND).exists())
+            # The tie is created once, and a tied run is not scanned for receipts again.
+            with patch.object(review_output, "reviewers_so_far") as scan:
+                review_output.bind_reviewer(root, sonnet)
+                scan.assert_called_once()
+                review_output.bind_reviewer(root, sonnet)
                 scan.assert_called_once()
             self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
-            # A tied run is not scanned for receipts again on every review.
-            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"), \
-                    patch.object(review_output, "reviewers_so_far") as scan:
-                review_output.review_setup(root, ["1", "regular", "/tmp/repo"])
-                scan.assert_not_called()
 
     def test_the_runner_starts_each_review_with_three_arguments_and_no_login(self):
         import run
@@ -1036,6 +1046,98 @@ class ReviewerConfiguration(unittest.TestCase):
         self.assertTrue(all(len(args) == 5 and args[4].endswith("/repo") for args in started))
         self.assertEqual([options["env"] for options in options_seen], [run.env, run.env])
         self.assertNotIn("login", json.dumps(run.env))
+
+    def test_a_review_runs_from_a_staged_run_and_ties_it_only_once_it_can_review(self):
+        # `review.py` as the runner starts it, from a staged run. The pinned reviewer and the provider
+        # CLI are stand-ins, so this is the whole script without a model call.
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        case = {"nwo": "octo/cat", "pr_number": 7, "repo": "https://github.com/octo/cat", "base": "a" * 40, "head": "b" * 40,
+                "title": "A pull request", "body": "Its description"}
+        key = "octo_cat_7-" + "b" * 8
+        with tempfile.TemporaryDirectory() as tmp:
+            run, repo = Path(tmp, "run"), Path(tmp, "checkout", "repo")
+            run.mkdir()
+            repo.mkdir(parents=True)
+            for name in ("review.py", "review_output.py"):
+                shutil.copy(Path(__file__).resolve().parent / name, run / name)
+            (run / "manifest.json").write_text(json.dumps([case]))
+            (run / "reviewer.json").write_text(json.dumps(sonnet))
+            pin = run / "assay-pin.json"
+            pin.write_text("{}")
+            (run / "assay_pin.py").write_text(
+                "import json, sys\n"
+                "def load_pin(path):\n"
+                "    pin = json.loads(path.read_text()); pin.setdefault('tag', None)\n"
+                "    return pin\n"
+                "def verify_tree(source, pin):\n"
+                "    pass\n"
+                "def verify_package(pin):\n"
+                "    if pin.get('broken'):\n"
+                "        sys.exit('the installed package is not the pinned one')\n"
+                "    return 'c' * 40\n")
+            (run / "cursor_pr").mkdir()
+            (run / "cursor_pr" / "bench.py").write_text(
+                "import contextlib\n"
+                "case = {}\n"
+                "def described(description):\n"
+                "    case.update(description)\n"
+                "    return contextlib.nullcontext()\n")
+            (run / "cursor_pr" / "engine.py").write_text("login_env = None\n")
+            (run / "cursor_pr" / "cli.py").write_text(
+                "import json, os, sys\n"
+                "from . import bench\n"
+                "def main():\n"
+                "    print(json.dumps({'state': 'reviewed', 'model_invocations': 1, 'argv': sys.argv[1:], 'case': bench.case,\n"
+                "                      'settings': {k: os.environ.get(k) for k in ('REVIEW_PROVIDER', 'REVIEW_AUTH_MODE', 'REVIEW_MODEL')},\n"
+                "                      'findings': [{'path': 'a.py', 'line': 3, 'title': 'Unused import', 'message': 'Remove it.'}]}))\n"
+                "    return 0\n")
+            # The provider CLI is a stand-in on the review's PATH that reports a subscription login.
+            provider = Path(tmp, "provider")
+            provider.mkdir()
+            (provider / "claude").write_text("#!/bin/sh\necho '{\"authMethod\": \"claude.ai\"}'\n")
+            (provider / "claude").chmod(0o755)
+            def review(signed_in=True):
+                path = f"{provider}:/usr/bin:/bin" if signed_in else "/usr/bin:/bin"
+                return subprocess.run([sys.executable, str(run / "review.py"), "0", "regular", str(repo)], cwd=tmp,
+                                      env={"PATH": path, "HOME": tmp}, capture_output=True, text=True, timeout=120)
+            def attempts():
+                return list((run / "regular" / "attempts").glob("*/*.json"))
+            bound = run / review_output.BOUND
+            # A staged package that is not the pinned one: refused with nothing written and nothing tied.
+            pin.write_text('{"broken": true}')
+            refused = review()
+            self.assertEqual((refused.returncode, refused.stderr.strip()), (1, "the installed package is not the pinned one"))
+            pin.write_text("{}")
+            # Without the provider's subscription login: the same.
+            refused = review(signed_in=False)
+            self.assertEqual((refused.returncode, refused.stderr.strip()), (1, "Claude Code subscription login required."))
+            self.assertEqual(attempts(), [])
+            self.assertFalse(bound.exists())
+            # Reviewed with the configured model on the case's revisions, under the login the CLI reported.
+            done = review()
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, f"{key} regular: reviewed, 1 findings"))
+            state = repo.parent / "state-regular"
+            receipt = json.loads(attempts()[0].read_text())
+            # What the reviewer was asked: the checkout, the case's revisions, the tier and the configured model.
+            self.assertEqual(receipt["argv"], ["--repo", str(repo), "--base", "a" * 40, "--head", "b" * 40,
+                                               "--tier", "regular", "--model", "claude-sonnet-5-5", "--cache-dir", str(state / "cache")])
+            self.assertEqual((receipt["case"], receipt["settings"]),
+                             ({"title": "A pull request", "description": "Its description"},
+                              {"REVIEW_PROVIDER": "claude", "REVIEW_AUTH_MODE": "login", "REVIEW_MODEL": "claude-sonnet-5-5"}))
+            self.assertEqual({name: receipt["benchmark"][name] for name in
+                              ("provider", "model", "authentication", "requested_tier", "assay_commit")},
+                             {"provider": "Claude Code", "model": "claude-sonnet-5-5", "authentication": "Claude Code login (claude.ai)",
+                              "requested_tier": "regular", "assay_commit": "c" * 40})
+            candidate = json.loads((run / "regular" / "findings" / (key + ".json")).read_text())
+            self.assertEqual((candidate["agent"], candidate["findings"][0]["producer"]),
+                             ("assay-regular-claude-sonnet-5-5", "assay-regular-claude-sonnet-5-5"))
+            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            # reviewer.json changed once the run is tied: refused before the reviewer runs again.
+            (run / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
+            refused = review()
+            self.assertEqual(refused.returncode, 1)
+            self.assertIn("this run is tied to Claude Code claude-sonnet-5-5", refused.stderr)
+            self.assertEqual(len(attempts()), 1)
 
     def test_the_review_names_the_configured_provider_and_model(self):
         case = {"base": "a" * 40, "head": "b" * 40}
