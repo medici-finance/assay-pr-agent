@@ -871,10 +871,11 @@ class ReviewerConfiguration(unittest.TestCase):
                 self.assertTrue(stopped.exception.code.startswith("this run's reviews were written by "), stopped.exception.code)
                 self.assertIn("Codex CLI gpt-6.2-sol", stopped.exception.code)
                 self.assertIn("Claude Code claude-sonnet-5-5", stopped.exception.code)
-            # The reviewer that wrote every review so far resumes the run: its reviews start, under its tie.
+            # The reviewer that wrote every review so far resumes the run: its reviews start. Only its
+            # review is left in the run.
             shutil.rmtree(root / "max")
-            self.published(root, provider="Claude Code", model="claude-sonnet-5-5")
             shutil.rmtree(root / "regular")
+            self.published(root, provider="Claude Code", model="claude-sonnet-5-5")
             worker = Mock(return_value=None)
             run.stop.clear()
             with patch.object(run, "root", root), \
@@ -902,6 +903,8 @@ class ReviewerConfiguration(unittest.TestCase):
             review_output.bind_reviewer(root, sonnet)
             self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
             review_output.bind_reviewer(root, sonnet)
+            # Another reviewer is now the run's choice; the tie refuses it.
+            (root / "reviewer.json").write_text(json.dumps(sol))
             with self.assertRaises(ValueError) as refused:
                 review_output.bind_reviewer(root, sol)
             self.assertEqual(str(refused.exception), tied)
@@ -933,7 +936,9 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertFalse((root / review_output.BOUND).exists())
             # A run that a review has tied is refused by another reviewer before any checkout, and the
             # tie is not touched.
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
             review_output.bind_reviewer(root, sonnet)
+            (root / "reviewer.json").write_text(json.dumps(sol))
             self.assertEqual(start(sol, "0"), tied)
             self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
             # A tie that is not a reviewer is refused, not overwritten.
@@ -1015,11 +1020,19 @@ class ReviewerConfiguration(unittest.TestCase):
                              "one reviewer. Start the review again.")
             self.assertFalse((root / review_output.BOUND).exists())
             review_output.bind_reviewer(root, sonnet)
-            # A tied run is judged by its tie; reviewer.json is not read again for it.
-            with patch.object(review_output, "load_reviewer", side_effect=AssertionError("reviewer.json was read again")):
+            self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
+            # A tied run reads the choice again as well: a review that started on one reviewer and
+            # finds another stops here, whatever the tie says.
+            (root / "reviewer.json").write_text(json.dumps(sol))
+            with self.assertRaises(ValueError) as refused:
                 review_output.bind_reviewer(root, sonnet)
-                with self.assertRaises(ValueError):
-                    review_output.bind_reviewer(root, sol)
+            self.assertTrue(str(refused.exception).startswith("reviewer.json changed while this review was starting"),
+                            str(refused.exception))
+            self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
+            # A review of the new reviewer itself meets the tie.
+            with self.assertRaises(ValueError) as refused:
+                review_output.bind_reviewer(root, sol)
+            self.assertIn("this run is tied to Claude Code claude-sonnet-5-5", str(refused.exception))
 
     def test_a_tie_being_claimed_is_waited_for_and_then_honoured(self):
         sol = {"provider": "codex", "model": "gpt-6.2-sol"}

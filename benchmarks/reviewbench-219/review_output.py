@@ -95,19 +95,20 @@ CLAIM = "reviewer-bound.lock"
 def bind_reviewer(root, reviewer):
     """Tie a run to one reviewer before a review starts in it, and refuse to add another.
 
-    The run's reviewer.json must still name that reviewer when the tie is claimed. A run directory
-    that holds reviews from before it was tied is judged by those."""
+    The run's reviewer.json must still name that reviewer when the tie is claimed, whether the run
+    is tied there or already was. A run directory that holds reviews from before it was tied is
+    judged by those."""
     path = Path(root) / BOUND
     # One claimer at a time. The system releases the lock if a claimer is killed, and the tie is
     # published whole or not at all, so an interruption leaves no partial claim to repair.
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
+        # reviewer.json is read again under the claim, in a tied run as in an untied one, so a choice
+        # changed while this review was starting stops it.
+        if load_reviewer(root) != reviewer:
+            raise ValueError("reviewer.json changed while this review was starting, so its reviews would not all come "
+                             "from one reviewer. Start the review again.")
         if not path.exists():
-            # reviewer.json is read again under the claim, so a choice changed while this review was
-            # starting ties the run to neither the old reviewer nor the new one.
-            if load_reviewer(root) != reviewer:
-                raise ValueError("reviewer.json changed while this review was starting, so its reviews would not all come "
-                                 "from one reviewer. Start the review again.")
             # A run directory with reviews from before it was tied is judged by those, once.
             check_reviewer(root, reviewer)
             temporary = path.with_name("." + BOUND + ".pending")
