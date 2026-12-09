@@ -1315,26 +1315,23 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
     @lru_cache(maxsize=64)
     def package_exports(path):
         if path not in changed_packages or not readable(path):
-            return frozenset(), False
+            return frozenset()
         _, parsed = blobs.parsed(path)
         if parsed is None or not parsed.python:
-            return frozenset(), False
+            return frozenset()
+        # Count an explicit import from another relative module only when it is the package's
+        # sole binding for that name. Leave dynamic exports, assignments and re-exports alone.
         bindings = scope_bindings(parsed.tree)
-        dynamic = "__getattr__" in bindings or "*" in bindings
-        imports_by_alias = {id(alias): node for node in ast.walk(parsed.tree)
-                            if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
-        packages = module_names(path)
-
-        def reexports(name, alias):
-            statement = imports_by_alias.get(id(alias))
-            if isinstance(statement, ast.ImportFrom):
-                return statement.level == 1 and statement.module is None and alias.name == name
-            return isinstance(statement, ast.Import) and alias.asname == name and any(
-                alias.name == f"{package}.{name}" for package in packages
-            )
-
-        shadowing = {name for name, nodes in bindings.items() if any(not reexports(name, node) for node in nodes)}
-        return frozenset(shadowing), dynamic
+        if "*" in bindings:
+            return frozenset()
+        return frozenset(
+            name
+            for statement in parsed.tree.body
+            if isinstance(statement, ast.ImportFrom) and statement.level and statement.module
+            for alias in statement.names
+            if statement.module.split(".")[0] != (name := alias.asname or alias.name)
+            and bindings.get(name) == [alias]
+        )
 
     def package_shadows(importer, level, name):
         package = posixpath.normpath(posixpath.join(posixpath.dirname(importer), *([".."] * (level - 1))))
@@ -1342,8 +1339,7 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
         if package != "." and not all(part.isidentifier() for part in parts):
             return False
         path = posixpath.normpath(posixpath.join(package, "__init__.py"))
-        bindings, dynamic = package_exports(path)
-        return dynamic or name in bindings
+        return name in package_exports(path)
 
     def calls(target, term, source):
         """Lines of the head `target` that call `term` from `source`, computed once per file and name."""

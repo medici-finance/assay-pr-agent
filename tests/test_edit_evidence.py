@@ -2002,7 +2002,12 @@ class EditEvidenceTest(unittest.TestCase):
         unshadowed = self.commit({"pkg/__init__.py": ""})
         self.assertEqual(self.evidence(base, unshadowed, shown="pkg/config.py"),
                          ["Possible caller pkg/sub/run.py:2: cfg = config.load(name)"])
-        for initializer in ("from . import config\n", "import pkg.config as config\n"):
+        for initializer in (
+            "from . import config\n",
+            "config = None\nimport pkg.config as config\n",
+            "from . import config as _config\nconfig = _config\n",
+            "from . import config\ndef __getattr__(name): raise AttributeError(name)\n",
+        ):
             reexported = self.commit({"pkg/__init__.py": initializer})
             self.assertEqual(self.evidence(base, reexported, shown="pkg/config.py"),
                              ["Possible caller pkg/sub/run.py:2: cfg = config.load(name)"])
