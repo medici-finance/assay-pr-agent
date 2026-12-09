@@ -689,3 +689,97 @@ write_atomic(root / "attempt.json", b"{}", immutable=True)
             scores.write_text(json.dumps(body))
             with patch.object(verify_results, "ROOT", root), self.assertRaises(KeyError):
                 verify_results.regular()
+
+
+class ReviewerConfiguration(unittest.TestCase):
+    def test_a_run_without_a_choice_reviews_with_the_historical_codex(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(review_output.load_reviewer(tmp), {"provider": "codex", "model": "gpt-6.2-sol"})
+        chosen = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "reviewer.json").write_text(json.dumps(chosen))
+            self.assertEqual(review_output.load_reviewer(tmp), chosen)
+        # The model reaches agent names, receipts and state directories, so it is a plain ID.
+        for bad in ({"provider": "cursor", "model": "m"}, {"provider": "claude", "model": "a/b"},
+                    {"provider": "claude", "model": "../m"}, {"provider": "claude", "model": "m model"},
+                    {"provider": "claude", "model": ""}, {"provider": "claude", "model": "m", "effort": "high"},
+                    ["claude", "m"]):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
+                Path(tmp, "reviewer.json").write_text(json.dumps(bad))
+                with self.assertRaises(ValueError):
+                    review_output.load_reviewer(tmp)
+
+    def test_a_review_sees_the_operators_login_and_nothing_else(self):
+        with patch.dict(os.environ, {"HOME": "/Users/operator", "PATH": "/bin", "CODEX_HOME": "/elsewhere/codex",
+                                     "ANTHROPIC_API_KEY": "key", "GH_TOKEN": "token", "REVIEW_FORGE_PROJECT": "project"}):
+            codex = review_output.subscription_env("codex", None)
+            self.assertEqual(codex["CODEX_HOME"], "/elsewhere/codex")
+            os.environ.pop("CODEX_HOME")
+            kept = review_output.kept_environment()
+            claude = review_output.subscription_env("claude", None)
+            default_codex = review_output.subscription_env("codex", None)
+        # Only the kept settings, the operator's own home and, for Codex, its own configuration.
+        self.assertEqual(claude, dict(kept, HOME="/Users/operator"))
+        self.assertEqual(default_codex, dict(kept, HOME="/Users/operator", CODEX_HOME="/Users/operator/.codex"))
+        self.assertEqual(codex, dict(kept, HOME="/Users/operator", CODEX_HOME="/elsewhere/codex"))
+        # No provider key, forge token or project reaches the review, whichever provider it runs on.
+        for env in (codex, claude):
+            self.assertFalse({"ANTHROPIC_API_KEY", "GH_TOKEN", "REVIEW_FORGE_PROJECT"} & set(env))
+
+    def test_login_check_reads_what_the_provider_cli_reports(self):
+        for provider, script, expected in (
+            ("codex", "print('logged in using chatgpt')", "ChatGPT subscription"),
+            ("codex", "import sys; print('not logged in'); sys.exit(1)", None),
+            ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": "claude.ai"}))', "Claude Code login (claude.ai)"),
+            ("claude", 'print(json.dumps({"loggedIn": True, "authMethod": "oauth_token"}))', "Claude Code login (oauth_token)"),
+            ("claude", 'print(json.dumps({"loggedIn": False, "authMethod": "none"}))', None),
+            ("claude", 'import sys; print(json.dumps({"loggedIn": True}), file=sys.stderr)', None),
+            ("claude", "print('not json')", None),
+        ):
+            with self.subTest(provider=provider, script=script), tempfile.TemporaryDirectory() as tmp:
+                fake = Path(tmp, provider)
+                fake.write_text(f"#!{sys.executable}\nimport json, sys\n{script}\n")
+                fake.chmod(0o755)
+                env = dict(os.environ, PATH=tmp + os.pathsep + os.environ["PATH"])
+                self.assertEqual(review_output.signed_in(provider, env), expected)
+
+    def test_a_provider_whose_cli_is_not_installed_has_no_login(self):
+        empty = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, empty)
+        env = dict(os.environ, PATH=str(empty))
+        self.assertIsNone(review_output.signed_in("codex", env))
+        self.assertIsNone(review_output.signed_in("claude", env))
+
+    def test_a_run_stops_before_any_review_without_its_providers_login(self):
+        import run
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assay-pin.json").write_text("{}")
+            (root / "manifest.json").write_text(json.dumps([{}] * 219))
+            for provider in ("codex", "claude"):
+                reviewer = {"provider": provider, "model": "m"}
+                with self.subTest(provider=provider), patch.object(run, "root", root), \
+                        patch.object(run, "load_reviewer", return_value=reviewer), \
+                        patch.object(run, "signed_in", return_value=None), patch.object(sys, "argv", ["run.py"]), \
+                        self.assertRaises(SystemExit) as stopped:
+                    run.main()
+                run.cases.clear()
+                self.assertEqual(stopped.exception.code, f"{review_output.REVIEWERS[provider]} subscription login required.")
+                with patch.object(run, "root", root), patch.object(run, "load_reviewer", return_value=reviewer), \
+                        patch.object(run, "signed_in", return_value="ChatGPT subscription") as login, patch.object(sys, "argv", ["run.py", "219"]), \
+                        self.assertRaises(SystemExit):
+                    run.main()
+                run.cases.clear()
+                login.assert_called_once()
+                # The login was read; the case index was refused before any checkout or review.
+
+    def test_the_review_names_the_configured_provider_and_model(self):
+        case = {"base": "a" * 40, "head": "b" * 40}
+        settings, args = review_output.review_arguments({"provider": "claude", "model": "claude-sonnet-5-5"}, "regular",
+                                                        Path("/run/state-regular"), Path("/tmp/repo"), case)
+        self.assertEqual(settings, {"REVIEW_PROVIDER": "claude", "REVIEW_AUTH_MODE": "login",
+                                    "REVIEW_MODEL": "claude-sonnet-5-5", "REVIEW_STATE_DIR": "/run/state-regular"})
+        self.assertEqual(args, ["cursor-review", "--repo", "/tmp/repo", "--base", "a" * 40, "--head", "b" * 40,
+                                "--tier", "regular", "--model", "claude-sonnet-5-5",
+                                "--cache-dir", "/run/state-regular/cache"])
+

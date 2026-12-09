@@ -17,7 +17,8 @@ if not (root / "assay-pin.json").exists():
     )
 
 from assay_pin import load_pin, verify_package, verify_tree
-from review_output import agent_name, record_review
+from review_output import (REVIEWERS, agent_name, kept_environment, load_reviewer, record_review, review_arguments, signed_in,
+                              subscription_env)
 # A restored source tree can share mtimes with stale bytecode from a different revision.
 _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
@@ -32,28 +33,26 @@ from cursor_pr import bench, cli, engine
 index, tier, repo = sys.argv[1:]
 assert tier in ("regular", "max")
 case = json.loads((root / "manifest.json").read_text())[int(index)]
-model = "gpt-6.2-sol"
+reviewer = load_reviewer(root)
+provider, model = reviewer["provider"], reviewer["model"]
 agent = agent_name(tier, model)
 key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
+login = signed_in(provider, kept_environment())
+if login is None:
+    sys.exit(f"{REVIEWERS[provider]} subscription login required.")
 
-# Use the installed Codex CLI's normal ChatGPT login discovery. Its child
-# receives the narrow login-mode environment and runs in an empty working tree.
-native_home = Path.home()
-native_codex = os.environ.get("CODEX_HOME", str(native_home / ".codex"))
-def subscription_env(_provider, _directory):
-    env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY") if k in os.environ}
-    return dict(env, HOME=str(native_home), CODEX_HOME=native_codex)
-
+# The review runs on the operator's own provider login, not in the per-run login directory
+# the engine would otherwise create. Its child receives that narrow environment and runs in
+# a disposable checkout.
 state = Path(repo).parent / ("state-" + tier)
-os.environ.update(REVIEW_PROVIDER="codex", REVIEW_AUTH_MODE="login", REVIEW_MODEL=model, REVIEW_STATE_DIR=str(state))
-args = ["cursor-review", "--repo", repo, "--base", case["base"], "--head", case["head"],
-        "--tier", tier, "--model", model, "--cache-dir", str(state / "cache")]
+settings, args = review_arguments(reviewer, tier, state, repo, case)
+os.environ.update(settings)
 output = io.StringIO()
 started = time.monotonic()
 with patch.object(sys, "argv", args), patch.object(engine, "login_env", subscription_env), bench.described({"title":case.get("title") or "", "description":case.get("body") or ""}), contextlib.redirect_stdout(output):
     code = cli.main()
 report = json.loads(output.getvalue())
-report.update(benchmark={"model": model, "provider": "Codex CLI", "authentication": "ChatGPT subscription",
+report.update(benchmark={"model": model, "provider": REVIEWERS[provider], "authentication": login,
                          "requested_tier": tier, "assay_commit": commit, "assay_tag": pin["tag"], "elapsed_seconds": round(time.monotonic()-started, 2)})
 pr = {name: case[name] for name in ("repo", "base", "head")} | {"pr_number": int(case["pr_number"])}
 findings = record_review(root / tier, key, report, pr, agent)

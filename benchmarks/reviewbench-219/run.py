@@ -12,6 +12,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
+from review_output import REVIEWERS, kept_environment, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -53,6 +54,7 @@ def fetch(git, nwo, base, head):
 
 def review(index):
     case = cases[index]
+    provider, model = (load_reviewer(root)[name] for name in ("provider","model"))
     nwo, base, head = (case[k] for k in ("nwo","base","head"))
     assert re.fullmatch(r"[\w.-]+/[\w.-]+", nwo) and all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base,head))
     key = f"{nwo.replace('/', '_')}_{case['pr_number']}-{head[:8]}"
@@ -69,10 +71,12 @@ def review(index):
         git("merge-base",base,head)
         git("checkout","-q","--detach",head)
         for tier in tiers:
-            wait_for_subscription()
+            # Only the Codex CLI reports its subscription windows here.
+            if provider == "codex":
+                wait_for_subscription()
             if stop.is_set():
                 return
-            print(f"[{index + 1}/219] {key} {tier} Codex GPT-6.2 Sol",flush=True)
+            print(f"[{index + 1}/{len(cases)}] {key} {tier} {REVIEWERS[provider]} {model}",flush=True)
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
             code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=env, cwd=root, timeout=2000)
             if code:
@@ -87,9 +91,9 @@ def main():
         )
     cases.extend(json.loads((root / "manifest.json").read_text()))
     assert len(cases) == 219
-    login = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, env=env, timeout=60)
-    if login.returncode or "logged in using chatgpt" not in (login.stdout+login.stderr).lower():
-        sys.exit("Codex ChatGPT subscription login required.")
+    provider = load_reviewer(root)["provider"]
+    if signed_in(provider, env) is None:
+        sys.exit(f"{REVIEWERS[provider]} subscription login required.")
     args = sys.argv[1:]
     indices = range(1, len(cases)) if args == ["--remaining"] else ([int(i) for i in args] if args else range(len(cases)))
     indices = list(dict.fromkeys(indices))

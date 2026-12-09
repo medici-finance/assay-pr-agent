@@ -1,12 +1,91 @@
-"""Publish reviewer results and normalize findings for the ReviewBench matcher."""
+"""Name the run's reviewer, publish its results and normalize findings for the ReviewBench matcher."""
 
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import subprocess
 import sys
 import uuid
+
+# A run staged before reviewer.json existed reviewed with Codex Sol on a ChatGPT subscription.
+DEFAULT_REVIEWER = {"provider": "codex", "model": "gpt-6.2-sol"}
+# The provider CLI behind each provider, with the login each one needs.
+REVIEWERS = {"codex": "Codex CLI", "claude": "Claude Code"}
+# A model ID reaches the agent name, a receipt and a state directory.
+MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}")
+# What a login check or a review keeps from the operator's environment. No forge token or other
+# setting is passed: the review could not reach a forge even if a code path tried.
+KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
+
+
+def validate_reviewer(value):
+    """Check a reviewer description and return it."""
+    if (not isinstance(value, dict) or set(value) != {"provider", "model"}
+            or value["provider"] not in REVIEWERS or not isinstance(value["model"], str)
+            or not MODEL.fullmatch(value["model"])):
+        raise ValueError("reviewer.json must hold a provider (codex or claude) and a plain model ID")
+    return dict(value)
+
+
+def load_reviewer(root):
+    """The reviewer a run uses: its reviewer.json, or the historical default."""
+    path = Path(root) / "reviewer.json"
+    return validate_reviewer(DEFAULT_REVIEWER if not path.exists() else json.loads(path.read_text()))
+
+
+def kept_environment():
+    return {key: os.environ[key] for key in KEPT if key in os.environ}
+
+
+def signed_in(provider, env):
+    """How the provider CLI is signed in, or None when it is missing or has no subscription login."""
+    try:
+        if provider == "codex":
+            result = subprocess.run(["codex", "login", "status"], capture_output=True, text=True, env=env, timeout=60)
+            if result.returncode == 0 and "logged in using chatgpt" in (result.stdout + result.stderr).lower():
+                return "ChatGPT subscription"
+        elif provider == "claude":
+            result = subprocess.run(["claude", "auth", "status", "--json"], capture_output=True, text=True, env=env,
+                                    stdin=subprocess.DEVNULL, timeout=60)
+        else:
+            return None
+    except OSError:
+        # The CLI is not installed.
+        return None
+    if provider == "claude":
+        try:
+            info = json.loads(result.stdout)
+        except ValueError:
+            return None
+        if result.returncode == 0 and isinstance(info, dict) and info.get("loggedIn") is True:
+            # The CLI reports how its account was signed in; the receipt keeps what it said.
+            return f"Claude Code login ({info.get('authMethod', 'unreported')})"
+    return None
+
+
+def subscription_env(provider, directory):
+    """The environment of a review on the operator's own provider login, in place of the
+    per-run login directory the engine would otherwise use."""
+    home = Path.home()
+    env = kept_environment()
+    env["HOME"] = str(home)
+    if provider == "codex":
+        env["CODEX_HOME"] = os.environ.get("CODEX_HOME", str(home / ".codex"))
+    else:
+        env.pop("CODEX_HOME", None)
+    return env
+
+
+def review_arguments(reviewer, tier, state, repo, case):
+    """The environment settings and command line of one review of the pinned Assay package."""
+    model = reviewer["model"]
+    settings = dict(REVIEW_PROVIDER=reviewer["provider"], REVIEW_AUTH_MODE="login", REVIEW_MODEL=model,
+                    REVIEW_STATE_DIR=str(state))
+    args = ["cursor-review", "--repo", str(repo), "--base", case["base"], "--head", case["head"],
+            "--tier", tier, "--model", model, "--cache-dir", str(state / "cache")]
+    return settings, args
 
 
 def digest(raw):

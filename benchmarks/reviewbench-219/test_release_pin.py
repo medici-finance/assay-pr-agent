@@ -15,7 +15,7 @@ class TestReleasePin(unittest.TestCase):
     def test_unpinned_run_exits_before_login_or_review(self):
         benchmark = Path(__file__).resolve().parent
         for entrypoint, files in (
-            ("run.py", ("run.py", "procgroup.py", "quota.py")),
+            ("run.py", ("run.py", "procgroup.py", "quota.py", "review_output.py")),
             ("review.py", ("review.py",)),
         ):
             with self.subTest(entrypoint=entrypoint), tempfile.TemporaryDirectory() as temp:
