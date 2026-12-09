@@ -82,8 +82,11 @@ def review(index):
             print(f"[{index + 1}/{len(cases)}] {key} {tier} {REVIEWERS[provider]} {model}",flush=True)
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
             # The review asks the provider CLI for the login itself, so its receipt names what the CLI
-            # reported before it, and refuses a reviewer.json that changed since this run started.
-            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=env, cwd=root, timeout=2000)
+            # reported before it. It is given the reviewer this run started with, and refuses a
+            # reviewer.json changed since.
+            started = [str(provider), str(model)]
+            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo),*started], env=env, cwd=root,
+                                 timeout=2000)
             if code:
                 stop.set()
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")

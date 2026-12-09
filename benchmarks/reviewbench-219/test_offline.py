@@ -986,15 +986,30 @@ class ReviewerConfiguration(unittest.TestCase):
             root = Path(tmp)
             (root / "reviewer.json").write_text(json.dumps(sonnet))
             (root / "manifest.json").write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 7}, {}]))
-            # A case, a tier and a checkout, and nothing else: any other command line is refused before
-            # the review reads its reviewer or asks its provider.
-            for bad in ([], ["0", "regular"], ["0", "regular", "/tmp/repo", "--provider", "claude"], ["0", "draft", "/tmp/repo"]):
+            # A case, a tier and a checkout, then the reviewer a run started with or nothing: any other
+            # command line is refused before the review reads its reviewer or asks its provider.
+            for bad in ([], ["0", "regular"], ["0", "regular", "/tmp/repo", "claude"], ["0", "regular", "/tmp/repo", "claude", "m", "x"],
+                        ["0", "draft", "/tmp/repo"]):
                 with self.subTest(arguments=bad), patch.object(review_output, "load_reviewer") as read, \
                         patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
                     review_output.review_setup(root, bad)
                 self.assertEqual(str(refused.exception), review_output.USAGE)
                 read.assert_not_called()
                 asked.assert_not_called()
+            # Started by the runner of a run, the review is given that run's reviewer. A reviewer.json
+            # changed since is refused before the provider is asked, as is a reviewer that is not one.
+            changed = "reviewer.json changed since this run started, so its reviews would not all come from one reviewer. " \
+                      "Restore it, or prepare a new run directory for another reviewer."
+            for started in (("codex", "gpt-6.2-sol"), ("claude", "claude-opus-4-5")):
+                with self.subTest(started=started), patch.object(review_output, "signed_in") as asked, \
+                        self.assertRaises(ValueError) as refused:
+                    review_output.review_setup(root, ["1", "regular", "/tmp/repo", *started])
+                self.assertEqual(str(refused.exception), changed)
+                asked.assert_not_called()
+            for unknown in (("cursor", "m"), ("claude", "a/b"), ("claude", ["m"])):
+                with self.subTest(started=unknown), self.assertRaises(ValueError) as refused:
+                    review_output.review_setup(root, ["1", "regular", "/tmp/repo", *unknown])
+                self.assertEqual(str(refused.exception), "the runner passed no valid reviewer")
             # A case outside the frozen roster is refused before the provider is asked.
             for outside in ("2", "-1", "x"):
                 with self.subTest(index=outside), patch.object(review_output, "signed_in") as asked, \
@@ -1014,6 +1029,10 @@ class ReviewerConfiguration(unittest.TestCase):
             with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
                 self.assertEqual(review_output.review_setup(root, ["1", "regular", "/tmp/repo"]),
                                  (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo"))
+            # The reviewer the run started with is this one: the review goes on.
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                self.assertEqual(review_output.review_setup(root, ["1", "regular", "/tmp/repo", "claude", "claude-sonnet-5-5"]),
+                                 (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo"))
             # Nothing is tied yet: the review ties its run after this, once the pinned package is checked.
             self.assertFalse((root / review_output.BOUND).exists())
             # The tie is created once, and a tied run is not scanned for receipts again.
@@ -1024,7 +1043,7 @@ class ReviewerConfiguration(unittest.TestCase):
                 scan.assert_called_once()
             self.assertEqual(json.loads((root / review_output.BOUND).read_text()), sonnet)
 
-    def test_the_runner_starts_each_review_with_three_arguments_and_no_login(self):
+    def test_the_runner_starts_each_review_with_the_reviewer_it_started_with_and_no_login(self):
         import run
         case = {"nwo": "octo/cat", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
         sol = {"provider": "codex", "model": "gpt-6.2-sol"}
@@ -1039,11 +1058,12 @@ class ReviewerConfiguration(unittest.TestCase):
                 patch.object(run.subprocess, "run", return_value=type("Done", (), {"returncode": 0})()), \
                 patch.object(run.procgroup, "run", side_effect=start):
             run.review(0)
-        # Three arguments, as for a review invoked alone. Nothing about the reviewer or its login
-        # travels to a review: it asks its provider CLI itself.
+        # A case, a tier and a checkout, then the reviewer this run started with. No login travels to
+        # a review: it asks its provider CLI itself.
         script = str(Path(tmp) / "review.py")
         self.assertEqual([args[:4] for args in started], [[sys.executable, script, "0", "regular"], [sys.executable, script, "0", "max"]])
-        self.assertTrue(all(len(args) == 5 and args[4].endswith("/repo") for args in started))
+        self.assertEqual([args[5:] for args in started], [["codex", "gpt-6.2-sol"]] * 2)
+        self.assertTrue(all(len(args) == 7 and args[4].endswith("/repo") for args in started))
         self.assertEqual([options["env"] for options in options_seen], [run.env, run.env])
         self.assertNotIn("login", json.dumps(run.env))
 
@@ -1051,13 +1071,25 @@ class ReviewerConfiguration(unittest.TestCase):
         # `review.py` as the runner starts it, from a staged run. The pinned reviewer and the provider
         # CLI are stand-ins, so this is the whole script without a model call.
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
-        case = {"nwo": "octo/cat", "pr_number": 7, "repo": "https://github.com/octo/cat", "base": "a" * 40, "head": "b" * 40,
-                "title": "A pull request", "body": "Its description"}
-        key = "octo_cat_7-" + "b" * 8
+        started = ("claude", "claude-sonnet-5-5")
         with tempfile.TemporaryDirectory() as tmp:
             run, repo = Path(tmp, "run"), Path(tmp, "checkout", "repo")
             run.mkdir()
             repo.mkdir(parents=True)
+            def git(*arguments):
+                return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                       "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *arguments],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            revisions = []
+            for n in range(2):
+                (repo / f"file{n}").write_text(str(n))
+                git("add", ".")
+                git("commit", "-q", "-m", f"revision {n}")
+                revisions.append(git("rev-parse", "HEAD"))
+            case = {"nwo": "octo/cat", "pr_number": 7, "repo": "https://github.com/octo/cat", "base": revisions[0],
+                    "head": revisions[1], "title": "A pull request", "body": "Its description"}
+            key = "octo_cat_7-" + revisions[1][:8]
             for name in ("review.py", "review_output.py"):
                 shutil.copy(Path(__file__).resolve().parent / name, run / name)
             (run / "manifest.json").write_text(json.dumps([case]))
@@ -1096,9 +1128,9 @@ class ReviewerConfiguration(unittest.TestCase):
             provider.mkdir()
             (provider / "claude").write_text("#!/bin/sh\necho '{\"authMethod\": \"claude.ai\"}'\n")
             (provider / "claude").chmod(0o755)
-            def review(signed_in=True):
+            def review(signed_in=True, checkout=repo, *chosen):
                 path = f"{provider}:/usr/bin:/bin" if signed_in else "/usr/bin:/bin"
-                return subprocess.run([sys.executable, str(run / "review.py"), "0", "regular", str(repo)], cwd=tmp,
+                return subprocess.run([sys.executable, str(run / "review.py"), "0", "regular", str(checkout), *chosen], cwd=tmp,
                                       env={"PATH": path, "HOME": tmp}, capture_output=True, text=True, timeout=120)
             def attempts():
                 return list((run / "regular" / "attempts").glob("*/*.json"))
@@ -1111,15 +1143,25 @@ class ReviewerConfiguration(unittest.TestCase):
             # Without the provider's subscription login: the same.
             refused = review(signed_in=False)
             self.assertEqual((refused.returncode, refused.stderr.strip()), (1, "Claude Code subscription login required."))
+            # A path that is not the checkout of this case: refused the same way.
+            empty = Path(tmp, "checkout", "empty")
+            empty.mkdir()
+            refused = review(True, empty, *started)
+            self.assertEqual((refused.returncode, refused.stderr.strip()),
+                             (1, f"{empty} is not a Git checkout holding both revisions of this case"))
+            # Given a reviewer other than the one it was started with, so a reviewer.json changed since.
+            refused = review(True, repo, "codex", "gpt-6.2-sol")
+            self.assertEqual(refused.returncode, 1)
+            self.assertTrue(refused.stderr.startswith("reviewer.json changed since this run started"), refused.stderr)
             self.assertEqual(attempts(), [])
             self.assertFalse(bound.exists())
             # Reviewed with the configured model on the case's revisions, under the login the CLI reported.
-            done = review()
-            self.assertEqual((done.returncode, done.stdout.strip()), (0, f"{key} regular: reviewed, 1 findings"))
+            done = review(True, repo, *started)
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, f"{key} regular: reviewed, 1 findings"), done.stderr)
             state = repo.parent / "state-regular"
             receipt = json.loads(attempts()[0].read_text())
             # What the reviewer was asked: the checkout, the case's revisions, the tier and the configured model.
-            self.assertEqual(receipt["argv"], ["--repo", str(repo), "--base", "a" * 40, "--head", "b" * 40,
+            self.assertEqual(receipt["argv"], ["--repo", str(repo), "--base", revisions[0], "--head", revisions[1],
                                                "--tier", "regular", "--model", "claude-sonnet-5-5", "--cache-dir", str(state / "cache")])
             self.assertEqual((receipt["case"], receipt["settings"]),
                              ({"title": "A pull request", "description": "Its description"},

@@ -137,21 +137,30 @@ def signed_in(provider, env):
     return None
 
 
-USAGE = "usage: review.py INDEX TIER REPO"
+# A review takes a case, a tier and a checkout. The runner of a run adds the reviewer that run read
+# at startup, which is all it passes on: the login is the provider CLI's own answer, asked by the
+# review itself.
+USAGE = "usage: review.py INDEX TIER REPO [PROVIDER MODEL]"
 
 
 def review_setup(root, arguments):
     """Everything a review reads before any model work and before its run is tied to a reviewer:
-    its command line, its run's reviewer, its case and the provider's login.
-
-    Every review asks the provider CLI itself, whether the runner of its run started it or it was
-    invoked alone, so its receipt names the login the CLI reported before it and nothing else."""
-    if len(arguments) != 3:
+    its command line, its run's reviewer, its case and the provider's login."""
+    if len(arguments) not in (3, 5):
         raise ValueError(USAGE)
-    index, tier, repo = arguments
+    index, tier, repo, *started = arguments
     if tier not in ("regular", "max"):
         raise ValueError(USAGE)
     reviewer = load_reviewer(root)
+    if started:
+        # One run's reviews all come from the reviewer it was started with.
+        try:
+            chosen = validate_reviewer({"provider": started[0], "model": started[1]})
+        except ValueError:
+            raise ValueError("the runner passed no valid reviewer") from None
+        if reviewer != chosen:
+            raise ValueError("reviewer.json changed since this run started, so its reviews would not all come "
+                             "from one reviewer. Restore it, or prepare a new run directory for another reviewer.")
     manifest = json.loads((Path(root) / "manifest.json").read_text())
     try:
         number = int(index)
@@ -164,6 +173,20 @@ def review_setup(root, arguments):
     if login is None:
         raise ValueError(f"{REVIEWERS[reviewer['provider']]} subscription login required.")
     return reviewer, case, login, tier, repo
+
+
+def checkout_holds(repo, case):
+    """Whether `repo` is a Git checkout that holds both revisions of `case`."""
+    for revision in ("base", "head"):
+        try:
+            # One revision a call: `--verify` takes exactly one.
+            held = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "rev-parse", "--verify", "--quiet",
+                                   case[revision] + "^{commit}"], capture_output=True, timeout=120)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        if held.returncode:
+            return False
+    return True
 
 
 def subscription_env(provider, directory):
