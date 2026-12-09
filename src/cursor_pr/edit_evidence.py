@@ -1310,17 +1310,31 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
             yield ancestor
 
     callers = {}
+    changed_packages = {file.path for file in files if file.path.rsplit("/", 1)[-1] == "__init__.py"}
 
     @lru_cache(maxsize=64)
     def package_exports(path):
-        if not readable(path):
+        if path not in changed_packages or not readable(path):
             return frozenset(), False
         _, parsed = blobs.parsed(path)
         if parsed is None or not parsed.python:
             return frozenset(), False
         bindings = scope_bindings(parsed.tree)
         dynamic = "__getattr__" in bindings or "*" in bindings
-        return frozenset(bindings), dynamic
+        imports_by_alias = {id(alias): node for node in ast.walk(parsed.tree)
+                            if isinstance(node, (ast.Import, ast.ImportFrom)) for alias in node.names}
+        packages = module_names(path)
+
+        def reexports(name, alias):
+            statement = imports_by_alias.get(id(alias))
+            if isinstance(statement, ast.ImportFrom):
+                return statement.level == 1 and statement.module is None and alias.name == name
+            return isinstance(statement, ast.Import) and alias.asname == name and any(
+                alias.name == f"{package}.{name}" for package in packages
+            )
+
+        shadowing = {name for name, nodes in bindings.items() if any(not reexports(name, node) for node in nodes)}
+        return frozenset(shadowing), dynamic
 
     def package_shadows(importer, level, name):
         package = posixpath.normpath(posixpath.join(posixpath.dirname(importer), *([".."] * (level - 1))))
