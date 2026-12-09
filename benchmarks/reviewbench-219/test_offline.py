@@ -959,6 +959,29 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(str(refused.exception),
                              "reviewer-bound.json in this run is not a reviewer. Restore it, or prepare a new run directory.")
 
+    def test_a_published_review_whose_receipt_is_missing_is_named_unless_the_run_is_tied(self):
+        sol = {"provider": "codex", "model": "gpt-6.2-sol"}
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.published(root, legacy=legacy)
+                # A restored run that kept a published review and lost its receipt: the reviewer that
+                # wrote it is unknown, and the run says which review and what to do.
+                for gone in ("receipts", "attempts"):
+                    shutil.rmtree(root / "regular" / gone, ignore_errors=True)
+                with self.assertRaises(ValueError) as refused:
+                    review_output.check_run(root, sol)
+                self.assertTrue(str(refused.exception).startswith(
+                    "the receipt of octo_cat_1-bbbbbbbb under regular is missing or unreadable, so the reviewer that wrote it "
+                    "is unknown. Restore it, or remove that case's findings and attempts to review it again."), str(refused.exception))
+                # A tied run is known by its tie, and its receipts are not read.
+                (root / review_output.BOUND).write_text(json.dumps(sol))
+                with patch.object(review_output, "reviewers_so_far", side_effect=AssertionError("the receipts were read")):
+                    review_output.check_run(root, sol)
+                    with self.assertRaises(ValueError) as refused:
+                        review_output.check_run(root, {"provider": "claude", "model": "claude-sonnet-5-5"})
+                self.assertIn("this run is tied to Codex CLI gpt-6.2-sol", str(refused.exception))
+
     def test_a_tie_being_claimed_is_waited_for_and_then_honoured(self):
         sol = {"provider": "codex", "model": "gpt-6.2-sol"}
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -1143,12 +1166,22 @@ class ReviewerConfiguration(unittest.TestCase):
             # Without the provider's subscription login: the same.
             refused = review(signed_in=False)
             self.assertEqual((refused.returncode, refused.stderr.strip()), (1, "Claude Code subscription login required."))
-            # A path that is not the checkout of this case: refused the same way.
+            # A path that is not a working checkout of this case at its head: refused the same way.
+            not_checkout = f" is not a working checkout of this case at its head that holds its base"
             empty = Path(tmp, "checkout", "empty")
             empty.mkdir()
             refused = review(True, empty, *started)
-            self.assertEqual((refused.returncode, refused.stderr.strip()),
-                             (1, f"{empty} is not a Git checkout holding both revisions of this case"))
+            self.assertEqual((refused.returncode, refused.stderr.strip()), (1, str(empty) + not_checkout))
+            # A bare mirror of the checkout holds both revisions and has no working tree.
+            bare = Path(tmp, "checkout", "bare")
+            subprocess.run(["git", "clone", "--quiet", "--bare", str(repo), str(bare)], check=True, capture_output=True)
+            refused = review(True, bare, *started)
+            self.assertEqual((refused.returncode, refused.stderr.strip()), (1, str(bare) + not_checkout))
+            # A working checkout that is not at the head of the case.
+            git("checkout", "-q", "--detach", revisions[0])
+            refused = review(True, repo, *started)
+            self.assertEqual((refused.returncode, refused.stderr.strip()), (1, str(repo) + not_checkout))
+            git("checkout", "-q", "--detach", revisions[1])
             # Given a reviewer other than the one it was started with, so a reviewer.json changed since.
             refused = review(True, repo, "codex", "gpt-6.2-sol")
             self.assertEqual(refused.returncode, 1)

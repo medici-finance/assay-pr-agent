@@ -12,7 +12,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, check_reviewer, check_tie, kept_environment, load_reviewer, signed_in
+from review_output import REVIEWERS, check_run, kept_environment, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -111,11 +111,11 @@ def main():
     if not all(0 <= index < len(cases) for index in indices):
         sys.exit("case index outside frozen roster")
     # Before any checkout: a resume continues one run, whose reviews all come from one reviewer.
-    # Read only. A run is tied by the first review that gets as far as reviewing; a run whose
-    # every fetch failed has no tie, so another reviewer may take it.
+    # Read only. A run is known by its tie when it has one, else by its published reviews. A run is
+    # tied by the first review that gets as far as reviewing; a run whose every fetch failed has no
+    # tie, so another reviewer may take it.
     try:
-        check_reviewer(root, reviewer)
-        check_tie(root, reviewer)
+        check_run(root, reviewer)
     except ValueError as error:
         sys.exit(str(error))
     lock = (root / "review.lock").open("a")

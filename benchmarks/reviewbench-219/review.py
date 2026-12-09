@@ -35,9 +35,9 @@ pin = load_pin(root / "assay-pin.json")
 if pin["tag"] is not None:
     verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
 commit = verify_package(pin)
-# The checkout holds both revisions of the case, so a path that is not that checkout ties nothing.
+# The checkout is a working checkout of the case at its head, so a path that is not one ties nothing.
 if not checkout_holds(repo, case):
-    sys.exit(f"{repo} is not a Git checkout holding both revisions of this case")
+    sys.exit(f"{repo} is not a working checkout of this case at its head that holds its base")
 # Before any model work, and after everything a review reads has been checked: one run directory
 # holds the reviews of one reviewer. The first review to get here ties its run.
 try:

@@ -51,8 +51,13 @@ def reviewers_so_far(root):
                 receipt_path = Path(root) / tier / "attempts" / candidate_path.stem / (candidate["receipt_attempt"] + ".json")
             else:
                 receipt_path = Path(root) / tier / "receipts" / candidate_path.name
-            benchmark = json.loads(receipt_path.read_text())["benchmark"]
-            written.add((benchmark["provider"], benchmark["model"]))
+            try:
+                benchmark = json.loads(receipt_path.read_text())["benchmark"]
+                written.add((benchmark["provider"], benchmark["model"]))
+            except (OSError, ValueError, KeyError, TypeError):
+                raise ValueError(f"the receipt of {candidate_path.stem} under {tier} is missing or unreadable, so the reviewer "
+                                 "that wrote it is unknown. Restore it, or remove that case's findings and attempts to "
+                                 "review it again.") from None
     return written
 
 
@@ -65,6 +70,15 @@ def check_reviewer(root, reviewer):
         raise ValueError(f"this run's reviews were written by {named}, and its reviewer is now "
                          f"{REVIEWERS[reviewer['provider']]} {reviewer['model']}. "
                          "Prepare a new run directory for another reviewer.")
+
+
+def check_run(root, reviewer):
+    """Refuse, reading only, a reviewer other than the one this run belongs to: its tie when it has
+    one, else the reviews already published in it."""
+    if (Path(root) / BOUND).exists():
+        check_tie(root, reviewer)
+    else:
+        check_reviewer(root, reviewer)
 
 
 # The file that ties a run to the first reviewer to start a review in it, and the lock a claimer
@@ -176,17 +190,23 @@ def review_setup(root, arguments):
 
 
 def checkout_holds(repo, case):
-    """Whether `repo` is a Git checkout that holds both revisions of `case`."""
-    for revision in ("base", "head"):
+    """Whether `repo` is a Git working checkout, at the head of `case`, that holds its base too. A
+    bare mirror holds both revisions and is still not a checkout."""
+    if not (Path(repo) / ".git").exists():
+        return False
+    def answer(*arguments):
         try:
-            # One revision a call: `--verify` takes exactly one.
-            held = subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "rev-parse", "--verify", "--quiet",
-                                   case[revision] + "^{commit}"], capture_output=True, timeout=120)
+            return subprocess.run(["git", "--no-replace-objects", "-C", str(repo), "rev-parse", *arguments],
+                                  capture_output=True, timeout=120)
         except (OSError, subprocess.TimeoutExpired):
+            return None
+    for revision in (case["base"], case["head"]):
+        # One revision a call: `--verify` takes exactly one.
+        held = answer("--verify", "--quiet", revision + "^{commit}")
+        if held is None or held.returncode:
             return False
-        if held.returncode:
-            return False
-    return True
+    at = answer("--verify", "HEAD^{commit}")
+    return at is not None and at.returncode == 0 and at.stdout.decode(errors="replace").strip() == case["head"]
 
 
 def subscription_env(provider, directory):
