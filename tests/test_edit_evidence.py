@@ -1989,6 +1989,7 @@ class EditEvidenceTest(unittest.TestCase):
     def test_a_relative_package_attribute_does_not_prove_a_submodule_caller(self):
         base = self.commit({
             "pkg/__init__.py": "from .settings import config\n",
+            "pkg/settings.py": "config = object()\n",
             "pkg/config.py": "def load(path):\n    if not path:\n        return\n    return read(path)\n",
             "pkg/sub/run.py": "pass\n",
         })
@@ -1997,6 +1998,9 @@ class EditEvidenceTest(unittest.TestCase):
             "pkg/sub/run.py": "from .. import config\ncfg = config.load(name)\n",
         })
         self.assertEqual(self.evidence(base, head, shown="pkg/config.py"), [])
+        unshadowed = self.commit({"pkg/__init__.py": ""})
+        self.assertEqual(self.evidence(base, unshadowed, shown="pkg/config.py"),
+                         ["Possible caller pkg/sub/run.py:2: cfg = config.load(name)"])
         explicit = self.commit({"pkg/sub/run.py": "from ..config import load\ncfg = load(name)\n"})
         self.assertEqual(self.evidence(base, explicit, shown="pkg/config.py"),
                          ["Possible caller pkg/sub/run.py:2: cfg = load(name)"])

@@ -723,7 +723,7 @@ def imported_module(alias, importer, parents):
     return None
 
 
-def call_lines(parsed, name, source):
+def call_lines(parsed, name, source, *, package_shadows=None):
     """Lines that call the module-level function `name` defined in `source`, read with Python's scopes.
 
     A bare call counts when the name is not bound in the calling scope, or is imported from that
@@ -747,6 +747,7 @@ def call_lines(parsed, name, source):
     # A star import from another module can bind any name: an unbound name there is not known to be ours.
     stars = not starred <= own
     verdicts = {}
+    package_attributes = {}
 
     def ours(bindings, rest=None):
         """Whether what binds a called name (rest is None) or a dotted chain's root is the source's.
@@ -761,19 +762,23 @@ def call_lines(parsed, name, source):
         if id(bindings) not in verdicts:
             modules = [imported_module(item, parsed.path, parents) if isinstance(item, ast.alias) else None
                        for item in bindings]
-            # A package can export an attribute that shadows its submodule. Without inspecting
-            # package exports, a relative "from . import config" cannot identify config.load.
-            package_attribute = any(isinstance(parent := parents.get(id(item)), ast.ImportFrom)
-                                    and parent.level and parent.module is None for item in bindings)
-            verdicts[id(bindings)] = (set() if package_attribute else set(modules)), (
+            verdicts[id(bindings)] = set(modules), (
                 all(isinstance(item, FUNCTIONS) and id(item) in top for item in bindings) if parsed.path == source
                 else all(module is not None and item.name.rsplit(".", 1)[-1] == name and module.rsplit(".", 1)[0] in own
                          for item, module in zip(bindings, modules)))
         modules, bare = verdicts[id(bindings)]
         # Every module the root may be, followed by the rest of the chain, must be a name of the source.
-        return bare if rest is None else bool(modules) and modules <= {
-            module.removesuffix(rest) for module in own if module.endswith(rest)
-        }
+        if rest is None:
+            return bare
+        if not modules <= {module.removesuffix(rest) for module in own if module.endswith(rest)}:
+            return False
+        if package_shadows is not None and id(bindings) not in package_attributes:
+            package_attributes[id(bindings)] = any(
+                isinstance(item, ast.alias) and isinstance(parent := parents.get(id(item)), ast.ImportFrom)
+                and parent.level and parent.module is None and package_shadows(parsed.path, parent.level, item.name)
+                for item in bindings
+            )
+        return not package_attributes.get(id(bindings), False)
     found = set()
     for node, envs in sites:
         function = node.func
@@ -1306,11 +1311,31 @@ def select(checkout, base, head, cache_dir, files, anchors, *, base_checkout=Non
 
     callers = {}
 
+    @lru_cache(maxsize=64)
+    def package_exports(path):
+        if not readable(path):
+            return frozenset(), False
+        _, parsed = blobs.parsed(path)
+        if parsed is None or not parsed.python:
+            return frozenset(), False
+        bindings = scope_bindings(parsed.tree)
+        dynamic = "__getattr__" in bindings or "*" in bindings
+        return frozenset(bindings), dynamic
+
+    def package_shadows(importer, level, name):
+        package = posixpath.normpath(posixpath.join(posixpath.dirname(importer), *([".."] * (level - 1))))
+        parts = package.split("/")
+        if package != "." and not all(part.isidentifier() for part in parts):
+            return False
+        path = posixpath.normpath(posixpath.join(package, "__init__.py"))
+        bindings, dynamic = package_exports(path)
+        return dynamic or name in bindings
+
     def calls(target, term, source):
         """Lines of the head `target` that call `term` from `source`, computed once per file and name."""
         if (target, term, source) not in callers:
             parsed = blobs.parsed(target)[1]
-            callers[target, term, source] = (call_lines(parsed, term, source), parsed)
+            callers[target, term, source] = (call_lines(parsed, term, source, package_shadows=package_shadows), parsed)
         return callers[target, term, source]
 
     def shadowed(target, source):
