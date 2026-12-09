@@ -17,8 +17,8 @@ if not (root / "assay-pin.json").exists():
     )
 
 from assay_pin import load_pin, verify_package, verify_tree
-from review_output import (REVIEWERS, agent_name, check_reviewer, record_review, review_arguments, review_of,
-                              subscription_env)
+from review_output import (REVIEWERS, STARTED, USAGE, agent_name, bind_reviewer, record_review, review_arguments,
+                              review_of, subscription_env)
 # A restored source tree can share mtimes with stale bytecode from a different revision.
 _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
@@ -32,9 +32,12 @@ commit = verify_package(pin)
 from cursor_pr import bench, cli, engine
 index, tier, repo, *arguments = sys.argv[1:]
 assert tier in ("regular", "max")
+if arguments:
+    sys.exit(USAGE)
 try:
-    reviewer, login = review_of(arguments, root)
-    check_reviewer(root, reviewer)
+    reviewer, login = review_of(os.environ.get(STARTED), root)
+    # Before any model work: one run directory holds the reviews of one reviewer.
+    bind_reviewer(root, reviewer)
 except ValueError as error:
     sys.exit(str(error))
 if login is None:

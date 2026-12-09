@@ -7,6 +7,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 import uuid
 
 # A run staged before reviewer.json existed reviewed with Codex Sol on a ChatGPT subscription.
@@ -66,6 +67,37 @@ def check_reviewer(root, reviewer):
                          "Prepare a new run directory for another reviewer.")
 
 
+# The file that ties a run to the first reviewer to start a review in it. It is claimed before
+# any model work, so two reviews of one empty run cannot each be the first.
+BOUND = "reviewer-bound.json"
+
+
+def bind_reviewer(root, reviewer):
+    """Tie a run to one reviewer before a review starts in it, and refuse to add another.
+
+    A run directory that holds reviews from before it was tied is judged by those."""
+    check_reviewer(root, reviewer)
+    path = Path(root) / BOUND
+    try:
+        with path.open("xb") as stream:
+            stream.write(json_bytes(reviewer))
+    except FileExistsError:
+        pass
+    # The process that claimed the file may still be writing it.
+    for attempt in range(40):
+        try:
+            bound = validate_reviewer(json.loads(path.read_text()))
+            break
+        except ValueError:
+            time.sleep(0.05)
+    else:
+        raise ValueError(f"{BOUND} in this run is not a reviewer. Restore it, or prepare a new run directory.")
+    if bound != reviewer:
+        raise ValueError(f"this run is tied to {REVIEWERS[bound['provider']]} {bound['model']}, and its reviewer is now "
+                         f"{REVIEWERS[reviewer['provider']]} {reviewer['model']}. "
+                         "Prepare a new run directory for another reviewer.")
+
+
 def signed_in(provider, env):
     """The subscription the provider CLI is signed in with, or None when it is missing, cannot be
     read, or is signed in some other way than a subscription."""
@@ -95,30 +127,34 @@ def signed_in(provider, env):
     return None
 
 
-USAGE = "usage: review.py INDEX TIER REPO [--started REVIEWER_JSON LOGIN]"
+USAGE = "usage: review.py INDEX TIER REPO"
+# The setting through which the runner of a run hands the reviews it starts the reviewer and the
+# login it verified at startup. It is plumbing between those two scripts, not a way to skip a check.
+STARTED = "REVIEW_STARTED_STATE"
 
 
-def review_of(arguments, root):
-    """The reviewer and the login a review runs on, from what follows its three arguments.
+def review_of(state, root):
+    """The reviewer and the login a review runs on.
 
     Invoked alone, a review reads its run's reviewer and checks the login here. Started by the
-    runner of a run, it is given the reviewer and the login that runner verified at startup, and
+    runner of a run, it is handed the reviewer and the login that runner verified at startup, and
     refuses a `reviewer.json` changed since, so one run's reviews come from one reviewer."""
-    if not arguments:
+    if state is None:
         reviewer = load_reviewer(root)
         return reviewer, signed_in(reviewer["provider"], kept_environment())
-    if arguments[0] == "--started" and len(arguments) == 3:
-        try:
-            reviewer = validate_reviewer(json.loads(arguments[1]))
-        except ValueError as error:
-            raise ValueError(f"the runner passed no valid reviewer: {error}") from None
-        if reviewer != load_reviewer(root):
-            raise ValueError("reviewer.json changed since this run started, so its reviews would not all come "
-                             "from one reviewer. Restore it, or prepare a new run directory for another reviewer.")
-        if not arguments[2]:
-            raise ValueError("the runner passed no login")
-        return reviewer, arguments[2]
-    raise ValueError(USAGE)
+    try:
+        handed = json.loads(state)
+        if not isinstance(handed, dict) or set(handed) != {"reviewer", "login"}:
+            raise ValueError
+        reviewer = validate_reviewer(handed["reviewer"])
+    except ValueError:
+        raise ValueError("the runner passed no valid reviewer") from None
+    if not isinstance(handed["login"], str) or not handed["login"]:
+        raise ValueError("the runner passed no login")
+    if reviewer != load_reviewer(root):
+        raise ValueError("reviewer.json changed since this run started, so its reviews would not all come "
+                         "from one reviewer. Restore it, or prepare a new run directory for another reviewer.")
+    return reviewer, handed["login"]
 
 
 def subscription_env(provider, directory):

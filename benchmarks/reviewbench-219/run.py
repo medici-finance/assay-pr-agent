@@ -12,7 +12,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, check_reviewer, kept_environment, load_reviewer, signed_in
+from review_output import REVIEWERS, STARTED, bind_reviewer, kept_environment, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -82,10 +82,12 @@ def review(index):
                 return
             print(f"[{index + 1}/{len(cases)}] {key} {tier} {REVIEWERS[provider]} {model}",flush=True)
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
-            # The reviewer and the login this run verified at startup are passed along: a review does not
-            # read the one from disk again or ask its CLI again, and refuses a reviewer.json that changed.
-            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo),
-                                  "--started", json.dumps(reviewer), login], env=env, cwd=root, timeout=2000)
+            # The reviewer and the login this run verified at startup are handed over in the environment:
+            # a review does not read the one from disk again or ask its CLI again, and refuses a changed
+            # reviewer.json.
+            handed = dict(env, **{STARTED: json.dumps({"reviewer": reviewer, "login": login})})
+            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=handed, cwd=root,
+                                 timeout=2000)
             if code:
                 stop.set()
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
@@ -104,9 +106,9 @@ def main():
     login = signed_in(provider, env)
     if login is None:
         sys.exit(f"{REVIEWERS[provider]} subscription login required.")
-    # A resume continues one run; its reviews all come from the reviewer it was prepared with.
+    # Before any review starts: a resume continues one run, whose reviews all come from one reviewer.
     try:
-        check_reviewer(root, reviewer)
+        bind_reviewer(root, reviewer)
     except ValueError as error:
         sys.exit(str(error))
     args = sys.argv[1:]
