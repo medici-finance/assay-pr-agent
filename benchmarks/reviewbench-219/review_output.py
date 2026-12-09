@@ -95,10 +95,30 @@ def signed_in(provider, env):
     return None
 
 
-def review_login(startup, provider):
-    """The login a review runs on: the one the runner of its run checked at startup, or, for a
-    review invoked alone, a check made here."""
-    return startup[0] if startup else signed_in(provider, kept_environment())
+USAGE = "usage: review.py INDEX TIER REPO [--started REVIEWER_JSON LOGIN]"
+
+
+def review_of(arguments, root):
+    """The reviewer and the login a review runs on, from what follows its three arguments.
+
+    Invoked alone, a review reads its run's reviewer and checks the login here. Started by the
+    runner of a run, it is given the reviewer and the login that runner verified at startup, and
+    refuses a `reviewer.json` changed since, so one run's reviews come from one reviewer."""
+    if not arguments:
+        reviewer = load_reviewer(root)
+        return reviewer, signed_in(reviewer["provider"], kept_environment())
+    if arguments[0] == "--started" and len(arguments) == 3:
+        try:
+            reviewer = validate_reviewer(json.loads(arguments[1]))
+        except ValueError as error:
+            raise ValueError(f"the runner passed no valid reviewer: {error}") from None
+        if reviewer != load_reviewer(root):
+            raise ValueError("reviewer.json changed since this run started, so its reviews would not all come "
+                             "from one reviewer. Restore it, or prepare a new run directory for another reviewer.")
+        if not arguments[2]:
+            raise ValueError("the runner passed no login")
+        return reviewer, arguments[2]
+    raise ValueError(USAGE)
 
 
 def subscription_env(provider, directory):

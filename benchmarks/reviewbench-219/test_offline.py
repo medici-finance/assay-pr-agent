@@ -872,15 +872,41 @@ class ReviewerConfiguration(unittest.TestCase):
             # Past the reviewer check; the case index is the next refusal.
             self.assertEqual(stopped.exception.code, "case index outside frozen roster")
 
-    def test_a_review_started_by_the_runner_keeps_its_startup_login_check(self):
-        # The runner checks once. A review it starts does not ask the provider CLI again.
-        with patch.object(review_output.subprocess, "run", side_effect=AssertionError("the CLI was asked again")):
-            self.assertEqual(review_output.review_login(["ChatGPT subscription"], "codex"), "ChatGPT subscription")
-        with patch.object(review_output, "signed_in", return_value="ChatGPT subscription") as check:
-            self.assertEqual(review_output.review_login([], "codex"), "ChatGPT subscription")
-            check.assert_called_once_with("codex", review_output.kept_environment())
-        # An empty report from the runner is no login either.
-        self.assertEqual(review_output.review_login([""], "codex"), "")
+    def test_a_review_invoked_alone_reads_its_reviewer_and_checks_its_login(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with patch.object(review_output, "signed_in", return_value="ChatGPT subscription") as check:
+                self.assertEqual(review_output.review_of([], root), ({"provider": "codex", "model": "gpt-6.2-sol"}, "ChatGPT subscription"))
+                check.assert_called_once_with("codex", review_output.kept_environment())
+            with patch.object(review_output, "signed_in", return_value=None) as check:
+                self.assertEqual(review_output.review_of([], root)[1], None)
+                check.assert_called_once()
+            # Any other command line is refused before a review: the base entry point took three arguments.
+            for arguments in (["ChatGPT subscription"], ["--started"], ["--started", "{}"], ["--started", "{}", "login", "extra"],
+                              ["--started", '{"provider": "codex", "model": "gpt-6.2-sol"}', ""],
+                              ["--started", '{"provider": "cursor", "model": "m"}', "login"],
+                              ["--started", "not json", "login"], ["--else", "{}", "login"]):
+                with self.subTest(arguments=arguments), patch.object(review_output, "signed_in") as check, \
+                        self.assertRaises(ValueError) as refused:
+                    review_output.review_of(arguments, root)
+                check.assert_not_called()
+                self.assertTrue(str(refused.exception))
+
+    def test_a_review_started_by_the_runner_keeps_the_startup_reviewer_and_login(self):
+        # The runner checks once. A review it starts neither reads reviewer.json again nor asks its CLI again.
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
+            with patch.object(review_output.subprocess, "run", side_effect=AssertionError("the CLI was asked again")):
+                self.assertEqual(review_output.review_of(["--started", json.dumps(sonnet), "Claude Code login (claude.ai)"], root),
+                                 (sonnet, "Claude Code login (claude.ai)"))
+                # reviewer.json changed since the run started: the review is refused, not run with either reviewer.
+                for changed in ({"provider": "codex", "model": "gpt-6.2-sol"}, {"provider": "claude", "model": "claude-opus-4-5"}):
+                    (root / "reviewer.json").write_text(json.dumps(changed))
+                    with self.subTest(changed=changed), self.assertRaises(ValueError) as refused:
+                        review_output.review_of(["--started", json.dumps(sonnet), "Claude Code login (claude.ai)"], root)
+                    self.assertTrue(str(refused.exception).startswith("reviewer.json changed since this run started"))
 
     def test_the_runner_passes_its_startup_check_to_each_review(self):
         import run
@@ -895,8 +921,10 @@ class ReviewerConfiguration(unittest.TestCase):
             run.review(0)
         script = str(Path(tmp) / "review.py")
         self.assertEqual([args[1:4] for args in started], [[script, "0", "regular"], [script, "0", "max"]])
-        self.assertEqual([args[5] for args in started], ["ChatGPT subscription", "ChatGPT subscription"])
-        self.assertTrue(all(len(args) == 6 for args in started))
+        # The reviewer and the login the run verified at startup follow the three arguments.
+        self.assertTrue(all(len(args) == 8 for args in started))
+        self.assertEqual([args[5:7] for args in started], [["--started", '{"provider": "codex", "model": "gpt-6.2-sol"}']] * 2)
+        self.assertEqual([args[7] for args in started], ["ChatGPT subscription"] * 2)
 
     def test_the_review_names_the_configured_provider_and_model(self):
         case = {"base": "a" * 40, "head": "b" * 40}

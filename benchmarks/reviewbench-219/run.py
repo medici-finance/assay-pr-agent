@@ -12,11 +12,12 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, check_reviewer, load_reviewer, signed_in
+from review_output import REVIEWERS, check_reviewer, kept_environment, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
-env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY") if k in os.environ}
+# The same settings a review started by hand keeps, so both find the provider's configuration.
+env = kept_environment()
 env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_LFS_SKIP_SMUDGE="1",
            PYTHONPATH=str(root / "reviewer/src"), PYTHONNOUSERSITE="1")
 stop = threading.Event()
@@ -81,8 +82,10 @@ def review(index):
                 return
             print(f"[{index + 1}/{len(cases)}] {key} {tier} {REVIEWERS[provider]} {model}",flush=True)
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
-            # The startup check of this run is passed along, so each review does not ask its CLI again.
-            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo),login], env=env, cwd=root, timeout=2000)
+            # The reviewer and the login this run verified at startup are passed along: a review does not
+            # read the one from disk again or ask its CLI again, and refuses a reviewer.json that changed.
+            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo),
+                                  "--started", json.dumps(reviewer), login], env=env, cwd=root, timeout=2000)
             if code:
                 stop.set()
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
