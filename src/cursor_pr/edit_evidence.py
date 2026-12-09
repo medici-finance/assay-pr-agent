@@ -761,13 +761,19 @@ def call_lines(parsed, name, source):
         if id(bindings) not in verdicts:
             modules = [imported_module(item, parsed.path, parents) if isinstance(item, ast.alias) else None
                        for item in bindings]
-            verdicts[id(bindings)] = set(modules), (
+            # A package can export an attribute that shadows its submodule. Without inspecting
+            # package exports, a relative "from . import config" cannot identify config.load.
+            package_attribute = any(isinstance(parent := parents.get(id(item)), ast.ImportFrom)
+                                    and parent.level and parent.module is None for item in bindings)
+            verdicts[id(bindings)] = (set() if package_attribute else set(modules)), (
                 all(isinstance(item, FUNCTIONS) and id(item) in top for item in bindings) if parsed.path == source
                 else all(module is not None and item.name.rsplit(".", 1)[-1] == name and module.rsplit(".", 1)[0] in own
                          for item, module in zip(bindings, modules)))
         modules, bare = verdicts[id(bindings)]
         # Every module the root may be, followed by the rest of the chain, must be a name of the source.
-        return bare if rest is None else modules <= {module.removesuffix(rest) for module in own if module.endswith(rest)}
+        return bare if rest is None else bool(modules) and modules <= {
+            module.removesuffix(rest) for module in own if module.endswith(rest)
+        }
     found = set()
     for node, envs in sites:
         function = node.func
