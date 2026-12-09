@@ -39,6 +39,33 @@ def kept_environment():
     return {key: os.environ[key] for key in KEPT if key in os.environ}
 
 
+def reviewers_so_far(root):
+    """The provider CLIs and models that wrote the reviews already published in a run."""
+    written = set()
+    for tier in ("regular", "max"):
+        for candidate_path in sorted((Path(root) / tier / "findings").glob("*.json")):
+            candidate = json.loads(candidate_path.read_text())
+            # Each publication names the exact receipt it was scored from.
+            if "receipt_attempt" in candidate:
+                receipt_path = Path(root) / tier / "attempts" / candidate_path.stem / (candidate["receipt_attempt"] + ".json")
+            else:
+                receipt_path = Path(root) / tier / "receipts" / candidate_path.name
+            benchmark = json.loads(receipt_path.read_text())["benchmark"]
+            written.add((benchmark["provider"], benchmark["model"]))
+    return written
+
+
+def check_reviewer(root, reviewer):
+    """Refuse to add reviews from another reviewer to a run that already has some."""
+    wanted = (REVIEWERS[reviewer["provider"]], reviewer["model"])
+    others = sorted(reviewers_so_far(root) - {wanted})
+    if others:
+        named = " and ".join(f"{provider} {model}" for provider, model in others)
+        raise ValueError(f"this run's reviews were written by {named}, and its reviewer is now "
+                         f"{REVIEWERS[reviewer['provider']]} {reviewer['model']}. "
+                         "Prepare a new run directory for another reviewer.")
+
+
 def signed_in(provider, env):
     """The subscription the provider CLI is signed in with, or None when it is missing, cannot be
     read, or is signed in some other way than a subscription."""
@@ -66,6 +93,12 @@ def signed_in(provider, env):
         if result.returncode == 0 and isinstance(info, dict) and info.get("authMethod") == "claude.ai":
             return "Claude Code login (claude.ai)"
     return None
+
+
+def review_login(startup, provider):
+    """The login a review runs on: the one the runner of its run checked at startup, or, for a
+    review invoked alone, a check made here."""
+    return startup[0] if startup else signed_in(provider, kept_environment())
 
 
 def subscription_env(provider, directory):

@@ -12,7 +12,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, kept_environment, load_reviewer, signed_in
+from review_output import REVIEWERS, check_reviewer, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -20,6 +20,9 @@ env = {k: os.environ[k] for k in ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME"
 env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_PROMPT="0", GIT_LFS_SKIP_SMUDGE="1",
            PYTHONPATH=str(root / "reviewer/src"), PYTHONNOUSERSITE="1")
 stop = threading.Event()
+# The reviewer a run was prepared with, read once at startup so a resume cannot change it.
+reviewer = None
+login = None
 quota_lock = threading.Lock()
 quota_until = 0
 
@@ -54,7 +57,7 @@ def fetch(git, nwo, base, head):
 
 def review(index):
     case = cases[index]
-    provider, model = (load_reviewer(root)[name] for name in ("provider","model"))
+    provider, model = reviewer["provider"], reviewer["model"]
     nwo, base, head = (case[k] for k in ("nwo","base","head"))
     assert re.fullmatch(r"[\w.-]+/[\w.-]+", nwo) and all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base,head))
     key = f"{nwo.replace('/', '_')}_{case['pr_number']}-{head[:8]}"
@@ -78,12 +81,14 @@ def review(index):
                 return
             print(f"[{index + 1}/{len(cases)}] {key} {tier} {REVIEWERS[provider]} {model}",flush=True)
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
-            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo)], env=env, cwd=root, timeout=2000)
+            # The startup check of this run is passed along, so each review does not ask its CLI again.
+            code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo),login], env=env, cwd=root, timeout=2000)
             if code:
                 stop.set()
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
 
 def main():
+    global reviewer, login
     if not (root / "assay-pin.json").exists():
         sys.exit(
             "This run has no assay-pin.json. Resume a historical run with the scripts staged "
@@ -91,9 +96,16 @@ def main():
         )
     cases.extend(json.loads((root / "manifest.json").read_text()))
     assert len(cases) == 219
-    provider = load_reviewer(root)["provider"]
-    if signed_in(provider, env) is None:
+    reviewer = load_reviewer(root)
+    provider = reviewer["provider"]
+    login = signed_in(provider, env)
+    if login is None:
         sys.exit(f"{REVIEWERS[provider]} subscription login required.")
+    # A resume continues one run; its reviews all come from the reviewer it was prepared with.
+    try:
+        check_reviewer(root, reviewer)
+    except ValueError as error:
+        sys.exit(str(error))
     args = sys.argv[1:]
     indices = range(1, len(cases)) if args == ["--remaining"] else ([int(i) for i in args] if args else range(len(cases)))
     indices = list(dict.fromkeys(indices))
