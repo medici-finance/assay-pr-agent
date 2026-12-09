@@ -735,6 +735,23 @@ class ReviewerConfiguration(unittest.TestCase):
         # No provider key, forge token or project reaches the review, whichever provider it runs on.
         for env in (codex, claude):
             self.assertFalse({"ANTHROPIC_API_KEY", "GH_TOKEN", "REVIEW_FORGE_PROJECT"} & set(env))
+        # Nor the login check: with a key or a token exported, the Claude CLI is asked without them,
+        # so it reports the login a review would run on, and not the credential it cannot see.
+        with tempfile.TemporaryDirectory() as tmp, \
+                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "key", "CLAUDE_CODE_OAUTH_TOKEN": "token"}):
+            fake = Path(tmp, "claude")
+            fake.write_text(f"#!{sys.executable}\nimport json, os\n"
+                            "print(json.dumps({'loggedIn': 'ANTHROPIC_API_KEY' not in os.environ and "
+                            "'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ, 'authMethod': 'claude.ai'}))\n")
+            fake.chmod(0o755)
+            path = dict(PATH=tmp + os.pathsep + os.environ["PATH"])
+            # The runner's early check and a review's own check, each with the environment it keeps.
+            self.assertEqual(review_output.signed_in("claude", dict(review_output.kept_environment(), **path)),
+                             "Claude Code login (claude.ai)")
+            self.assertEqual(review_output.signed_in("claude", dict(review_output.subscription_env("claude", None), **path)),
+                             "Claude Code login (claude.ai)")
+            # Asked with the whole environment, it would not report a subscription login.
+            self.assertIsNone(review_output.signed_in("claude", dict(os.environ, **path)))
 
     def test_login_check_reads_what_the_provider_cli_reports(self):
         for provider, script, expected in (
@@ -842,6 +859,24 @@ class ReviewerConfiguration(unittest.TestCase):
                              receipt_sha256=review_output.digest(raw.encode()))
         (root / tier / "findings").mkdir(parents=True, exist_ok=True)
         (root / tier / "findings" / (key + ".json")).write_text(json.dumps(candidate))
+
+    def test_a_run_whose_reviewer_json_is_not_a_reviewer_says_so(self):
+        import run
+        for bad in ("not json", json.dumps({"provider": "cursor", "model": "m"}), json.dumps({"provider": "claude"})):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "assay-pin.json").write_text("{}")
+                (root / "manifest.json").write_text(json.dumps([{}] * 219))
+                (root / "reviewer.json").write_text(bad)
+                with patch.object(run, "root", root), patch.object(run, "signed_in") as login, \
+                        patch.object(sys, "argv", ["run.py"]), self.assertRaises(SystemExit) as stopped:
+                    run.main()
+                run.cases.clear()
+                # One sentence that names the file, and no traceback.
+                self.assertTrue(stopped.exception.code.startswith("reviewer.json in this run is not a reviewer ("),
+                                str(stopped.exception.code))
+                self.assertTrue(stopped.exception.code.endswith("). Fix it, or prepare a new run directory."))
+                login.assert_not_called()
 
     def test_a_run_with_reviews_is_not_resumed_by_another_reviewer(self):
         import run
@@ -1235,6 +1270,12 @@ class ReviewerConfiguration(unittest.TestCase):
             refused = review(True, repo, *started)
             self.assertEqual((refused.returncode, refused.stderr.strip()), (1, str(repo) + not_checkout))
             git("checkout", "-q", "--detach", revisions[1])
+            # A repository configured as bare has a `.git` directory, resolves both revisions and HEAD,
+            # and has no working tree.
+            git("config", "core.bare", "true")
+            refused = review(True, repo, *started)
+            self.assertEqual((refused.returncode, refused.stderr.strip()), (1, str(repo) + not_checkout))
+            git("config", "core.bare", "false")
             # Given a reviewer other than the one it was started with, so a reviewer.json changed since.
             refused = review(True, repo, "codex", "gpt-6.2-sol")
             self.assertEqual(refused.returncode, 1)

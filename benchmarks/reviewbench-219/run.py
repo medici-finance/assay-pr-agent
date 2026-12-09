@@ -100,7 +100,10 @@ def main():
         )
     cases.extend(json.loads((root / "manifest.json").read_text()))
     assert len(cases) == 219
-    reviewer = load_reviewer(root)
+    try:
+        reviewer = load_reviewer(root)
+    except ValueError as error:
+        sys.exit(f"reviewer.json in this run is not a reviewer ({error}). Fix it, or prepare a new run directory.")
     provider = reviewer["provider"]
     # An early refusal before any checkout; each review then asks the provider CLI itself.
     if signed_in(provider, env) is None:

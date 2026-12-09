@@ -157,7 +157,9 @@ def signed_in(provider, env):
         # A run reviews on a subscription, never on a billed API key. Claude Code signs in from a
         # Claude.ai subscription, an API key, a Console account or a token in the environment, and
         # says which; only the first is one.
-        # Both have to be said: that there is a login, and that it is a Claude.ai one.
+        # Both have to be said: that there is a login, and that it is a Claude.ai one. The CLI is
+        # asked with the same environment a review gets, which leaves out an API key or a token in
+        # the operator's environment, so it reports the login the review would run on.
         if result.returncode == 0 and isinstance(info, dict) and info.get("loggedIn") is True \
                 and info.get("authMethod") == "claude.ai":
             return "Claude Code login (claude.ai)"
@@ -213,6 +215,11 @@ def checkout_holds(repo, case):
                                   capture_output=True, timeout=120)
         except (OSError, subprocess.TimeoutExpired):
             return None
+    # Git's own word on whether there is a working tree here: a repository configured as bare has
+    # a `.git` directory and none.
+    working = answer("--is-inside-work-tree")
+    if working is None or working.returncode or working.stdout.decode(errors="replace").strip() != "true":
+        return False
     for revision in (case["base"], case["head"]):
         # One revision a call: `--verify` takes exactly one.
         held = answer("--verify", "--quiet", revision + "^{commit}")
