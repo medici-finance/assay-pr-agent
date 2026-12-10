@@ -26,6 +26,13 @@ MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}")
 # configuration directory is kept, as that is where its login is. `USER` is kept too: Claude Code
 # reads it to find the Keychain item its login is kept in, and without it the CLI reports no login.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
+# Where each provider keeps its login. A login check and the review it precedes do not run in one
+# directory: the review changes into its checkout before its provider CLI is given its environment.
+# Neither CLI reads `~` as the home directory: Claude Code keeps a directory of that name where it
+# runs, and Codex looks for one there. So each directory is resolved once, where it is first read:
+# against the home directory where it is named with `~`, and against the working directory otherwise.
+# It is passed on as that absolute path.
+DIRECTORIES = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
 
 
 def validate_reviewer(value):
@@ -49,7 +56,18 @@ def load_reviewer(root):
 
 
 def kept_environment():
-    return {key: os.environ[key] for key in KEPT if key in os.environ}
+    """What a login check or a review keeps from the operator's environment. Each provider's
+    configuration directory is resolved once, where it is first read, and is kept so in this
+    process's environment, so that a later call from another directory, as a review's is, passes the
+    same path."""
+    env = {key: os.environ[key] for key in KEPT if key in os.environ}
+    for key in DIRECTORIES:
+        if env.get(key):
+            named = os.path.expanduser(env[key])
+            # A `~` that names no home directory is passed on as it was named.
+            if not named.startswith("~"):
+                env[key] = os.environ[key] = os.path.abspath(named)
+    return env
 
 
 def reviewers_so_far(root):

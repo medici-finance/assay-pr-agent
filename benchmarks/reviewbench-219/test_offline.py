@@ -785,6 +785,68 @@ class ReviewerConfiguration(unittest.TestCase):
             # Asked with the whole environment, it would not report a subscription login.
             self.assertIsNone(review_output.signed_in("claude", dict(os.environ, **path)))
 
+    def test_a_login_directory_named_relative_is_read_from_where_it_is_first_read(self):
+        # A login check and the review it precedes do not run in one directory: the review changes into
+        # its checkout before its provider CLI is given its environment. A sign-in kept in a directory
+        # named relative to the working one is found by both, as one absolute directory.
+        with tempfile.TemporaryDirectory() as tmp:
+            start, checkout = Path(tmp, "start"), Path(tmp, "checkout")
+            start.mkdir()
+            checkout.mkdir()
+            (start / "sign-in" / "claude").mkdir(parents=True)
+            (start / "sign-in" / "codex").mkdir()
+            # Each CLI reports a login where its setting says, read from the directory it runs in.
+            (Path(tmp, "claude")).write_text(
+                f"#!{sys.executable}\nimport json, os\n"
+                "print(json.dumps({'loggedIn': os.path.isdir(os.path.join(os.environ['CLAUDE_CONFIG_DIR'], 'claude')), "
+                "'authMethod': 'claude.ai'}))\n")
+            (Path(tmp, "codex")).write_text(
+                f"#!{sys.executable}\nimport os, sys\n"
+                "found = os.path.isdir(os.path.join(os.environ['CODEX_HOME'], 'codex'))\n"
+                "print('logged in using chatgpt' if found else 'not logged in')\n"
+                "sys.exit(0 if found else 1)\n")
+            (Path(tmp, "claude")).chmod(0o755)
+            (Path(tmp, "codex")).chmod(0o755)
+            settings = {"CLAUDE_CONFIG_DIR": "sign-in", "CODEX_HOME": "sign-in", "USER": "operator",
+                        "PATH": tmp + os.pathsep + os.environ["PATH"]}
+            previous = os.getcwd()
+            os.chdir(start)
+            try:
+                named = os.getcwd()
+                with patch.dict(os.environ, settings):
+                    # The login check, where the runner or the review is started: both providers are signed in.
+                    checked = review_output.kept_environment()
+                    self.assertEqual(review_output.signed_in("claude", checked), "Claude Code login (claude.ai)")
+                    self.assertEqual(review_output.signed_in("codex", checked), "ChatGPT subscription")
+                    # The review's environment is read once the review has changed into its checkout, where
+                    # nothing is kept: it names the directory the check read, and finds the same sign-ins.
+                    os.chdir(checkout)
+                    claude, codex = review_output.subscription_env("claude", None), review_output.subscription_env("codex", None)
+                    self.assertEqual(claude["CLAUDE_CONFIG_DIR"], os.path.join(named, "sign-in"))
+                    self.assertEqual(codex["CODEX_HOME"], os.path.join(named, "sign-in"))
+                    self.assertEqual(review_output.signed_in("claude", claude), "Claude Code login (claude.ai)")
+                    self.assertEqual(review_output.signed_in("codex", codex), "ChatGPT subscription")
+                    # Passed on as it was named, the setting would be read from the checkout instead.
+                    relative = dict(claude, CLAUDE_CONFIG_DIR="sign-in")
+                    self.assertIsNone(review_output.signed_in("claude", relative))
+            finally:
+                os.chdir(previous)
+            # Neither CLI reads `~` as the home directory: each looks for a directory of that name where it
+            # runs. So one is read against the home directory, where it is first read, and from another
+            # directory names the same sign-ins.
+            tilde = dict(settings, HOME=str(start), CLAUDE_CONFIG_DIR="~/sign-in", CODEX_HOME="~/sign-in")
+            with patch.dict(os.environ, tilde):
+                from_home = review_output.subscription_env("claude", None)
+                self.assertEqual(from_home["CLAUDE_CONFIG_DIR"], str(start / "sign-in"))
+                self.assertEqual(review_output.subscription_env("codex", None)["CODEX_HOME"], str(start / "sign-in"))
+                self.assertEqual(review_output.signed_in("claude", from_home), "Claude Code login (claude.ai)")
+                self.assertEqual(review_output.signed_in("codex", review_output.subscription_env("codex", None)),
+                                 "ChatGPT subscription")
+                # A `~` that names no home directory is passed on as it was named.
+                with patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": "~ operator/sign-in"}):
+                    self.assertEqual(review_output.kept_environment()["CLAUDE_CONFIG_DIR"], "~ operator/sign-in")
+                    self.assertEqual(os.environ["CLAUDE_CONFIG_DIR"], "~ operator/sign-in")
+
     def test_login_check_reads_what_the_provider_cli_reports(self):
         for provider, script, expected in (
             ("codex", "print('logged in using chatgpt')", "ChatGPT subscription"),
