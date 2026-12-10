@@ -735,7 +735,7 @@ class ReviewerConfiguration(unittest.TestCase):
 
     def test_a_review_sees_the_operators_login_and_nothing_else(self):
         with patch.dict(os.environ, {"HOME": "/Users/operator", "PATH": "/bin", "CODEX_HOME": "/elsewhere/codex",
-                                     "CLAUDE_CONFIG_DIR": "/elsewhere/claude",
+                                     "CLAUDE_CONFIG_DIR": "/elsewhere/claude", "USER": "operator",
                                      "ANTHROPIC_API_KEY": "key", "GH_TOKEN": "token", "REVIEW_FORGE_PROJECT": "project"}):
             codex = review_output.subscription_env("codex", None)
             self.assertEqual(codex["CODEX_HOME"], "/elsewhere/codex")
@@ -758,13 +758,14 @@ class ReviewerConfiguration(unittest.TestCase):
         # so it reports the login a review would run on, and not the credential it cannot see.
         with tempfile.TemporaryDirectory() as tmp, \
                 patch.dict(os.environ, {"ANTHROPIC_API_KEY": "key", "CLAUDE_CODE_OAUTH_TOKEN": "token",
-                                        "CLAUDE_CONFIG_DIR": "/elsewhere/claude"}):
+                                        "CLAUDE_CONFIG_DIR": "/elsewhere/claude", "USER": "operator"}):
             fake = Path(tmp, "claude")
             fake.write_text(f"#!{sys.executable}\nimport json, os\n"
-                            "# A login is kept where the setting says it is, and nowhere else.\n"
+                            "# A login is kept where the setting says it is, for the user the name says, and nowhere else.\n"
                             "print(json.dumps({'loggedIn': 'ANTHROPIC_API_KEY' not in os.environ and "
                             "'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ and "
-                            "os.environ.get('CLAUDE_CONFIG_DIR') == '/elsewhere/claude', 'authMethod': 'claude.ai'}))\n")
+                            "os.environ.get('CLAUDE_CONFIG_DIR') == '/elsewhere/claude' and "
+                            "os.environ.get('USER') == 'operator', 'authMethod': 'claude.ai'}))\n")
             fake.chmod(0o755)
             path = dict(PATH=tmp + os.pathsep + os.environ["PATH"])
             # The runner's early check and a review's own check, each with the environment it keeps: both
@@ -776,6 +777,11 @@ class ReviewerConfiguration(unittest.TestCase):
             # Asked without the setting, the CLI looks where it keeps a login by default, and has none there.
             without = {key: value for key, value in review_output.kept_environment().items() if key != "CLAUDE_CONFIG_DIR"}
             self.assertIsNone(review_output.signed_in("claude", dict(without, **path)))
+            self.assertEqual(review_output.kept_environment()["USER"], "operator")
+            # Asked without the user's name, the CLI cannot find the Keychain item its login is kept in,
+            # and reports no login: the name is kept for its sake, as the setting above is.
+            nameless = {key: value for key, value in review_output.kept_environment().items() if key != "USER"}
+            self.assertIsNone(review_output.signed_in("claude", dict(nameless, **path)))
             # Asked with the whole environment, it would not report a subscription login.
             self.assertIsNone(review_output.signed_in("claude", dict(os.environ, **path)))
 

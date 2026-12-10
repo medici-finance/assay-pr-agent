@@ -21,8 +21,9 @@ REVIEWERS = {"codex": "Codex CLI", "claude": "Claude Code"}
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}")
 # What a login check or a review keeps from the operator's environment. No forge token or other
 # setting is passed: the review could not reach a forge even if a code path tried. Each provider's
-# configuration directory is kept, as that is where its login is.
-KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
+# configuration directory is kept, as that is where its login is. `USER` is kept too: Claude Code
+# reads it to find the Keychain item its login is kept in, and without it the CLI reports no login.
+KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
 
 
 def validate_reviewer(value):
