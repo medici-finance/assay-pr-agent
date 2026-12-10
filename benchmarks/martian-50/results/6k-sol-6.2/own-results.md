@@ -1,0 +1,9 @@
+# Martian offline: assay-regular-gpt-6-2-sol, judged by Claude Code claude-sonnet-5-5
+
+50 cases judged, 0 unjudged; cases with judge errors: 0.
+
+| Profile | TP | FP | FN | Precision | Recall | F1 |
+|---|---|---|---|---|---|---|
+| strict | 35 | 69 | 104 | 33.7% | 25.2% | 28.8% |
+| core | 40 | 69 | 118 | 36.7% | 25.3% | 30.0% |
+| all | 42 | 69 | 131 | 37.8% | 24.3% | 29.6% |
