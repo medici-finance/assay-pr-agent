@@ -133,6 +133,40 @@ def check_tie(root, reviewer):
                          "Prepare a new run directory for another reviewer.")
 
 
+def publish_review(root, reviewer, directory, key, report, pr, agent):
+    """Record a review in a run that is still its own. The claim lock is held from the check to the
+    write: a tie given back, or taken by another reviewer, while this review was reviewing stops the
+    publication, and nothing is written."""
+    with (Path(root) / CLAIM).open("a") as claim:
+        fcntl.flock(claim, fcntl.LOCK_EX)
+        check_run(root, reviewer)
+        return record_review(directory, key, report, pr, agent)
+
+
+def release_reviewer(root, reviewer):
+    """Give back the tie of a run that holds no published review, when a review of its reviewer ends
+    without one: a misspelt model can then be corrected in reviewer.json and the run starts again.
+    A run that has published a review keeps its tie, and so does a tie another reviewer holds."""
+    path = Path(root) / BOUND
+    if not path.exists():
+        return
+    with (Path(root) / CLAIM).open("a") as claim:
+        fcntl.flock(claim, fcntl.LOCK_EX)
+        try:
+            bound = validate_reviewer(json.loads(path.read_text())) if path.exists() else None
+        except ValueError:
+            # Not a reviewer: left as it is, for check_tie to name.
+            return
+        try:
+            published = reviewers_so_far(root)
+        except ValueError:
+            # A published review whose receipt cannot be read: the run is not empty, and this is not
+            # the place that says so.
+            return
+        if bound == reviewer and not published:
+            path.unlink()
+
+
 def signed_in(provider, env):
     """The subscription the provider CLI is signed in with, or None when it is missing, cannot be
     read, or is signed in some other way than a subscription."""

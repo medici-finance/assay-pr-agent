@@ -17,8 +17,8 @@ if not (root / "assay-pin.json").exists():
     )
 
 from assay_pin import load_pin, verify_package, verify_tree
-from review_output import (REVIEWERS, agent_name, bind_reviewer, checkout_holds, record_review, review_arguments,
-                            review_setup, subscription_env)
+from review_output import (REVIEWERS, agent_name, bind_reviewer, checkout_holds, publish_review, release_reviewer,
+                            review_arguments, review_setup, subscription_env)
 # A restored source tree can share mtimes with stale bytecode from a different revision.
 _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
@@ -57,13 +57,26 @@ settings, args = review_arguments(reviewer, tier, state, repo, case)
 os.environ.update(settings)
 output = io.StringIO()
 started = time.monotonic()
-with patch.object(sys, "argv", args), patch.object(engine, "login_env", subscription_env), bench.described({"title":case.get("title") or "", "description":case.get("body") or ""}), contextlib.redirect_stdout(output):
-    code = cli.main()
-report = json.loads(output.getvalue())
-report.update(benchmark={"model": model, "provider": REVIEWERS[provider], "authentication": login,
-                         "requested_tier": tier, "assay_commit": commit, "assay_tag": pin["tag"], "elapsed_seconds": round(time.monotonic()-started, 2)})
-pr = {name: case[name] for name in ("repo", "base", "head")} | {"pr_number": int(case["pr_number"])}
-findings = record_review(root / tier, key, report, pr, agent)
+published = False
+try:
+    with patch.object(sys, "argv", args), patch.object(engine, "login_env", subscription_env), bench.described({"title":case.get("title") or "", "description":case.get("body") or ""}), contextlib.redirect_stdout(output):
+        code = cli.main()
+    report = json.loads(output.getvalue())
+    report.update(benchmark={"model": model, "provider": REVIEWERS[provider], "authentication": login,
+                             "requested_tier": tier, "assay_commit": commit, "assay_tag": pin["tag"], "elapsed_seconds": round(time.monotonic()-started, 2)})
+    pr = {name: case[name] for name in ("repo", "base", "head")} | {"pr_number": int(case["pr_number"])}
+    # The run is checked again under the claim lock: a run whose tie moved while this review was
+    # reviewing takes nothing from it.
+    try:
+        findings = publish_review(root, reviewer, root / tier, key, report, pr, agent)
+    except ValueError as error:
+        sys.exit(str(error))
+    published = findings is not None
+finally:
+    # A review that published nothing gives a tie back that nothing holds, so a run in which no
+    # review was published can still be taken by a corrected reviewer. One that was killed hard
+    # cannot, and keeps its tie.
+    release_reviewer(root, reviewer)
 status = report.get("state")
 if findings is None:
     print(f"{key} {tier}: {status}: {str(report.get('error',''))[:350]}", file=sys.stderr)

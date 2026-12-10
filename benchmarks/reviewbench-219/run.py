@@ -116,7 +116,8 @@ def main():
     # Before any checkout: a resume continues one run, whose reviews all come from one reviewer.
     # Read only. A run is known by its tie when it has one, else by its published reviews. A run is
     # tied by the first review that gets as far as reviewing; a run whose every fetch failed has no
-    # tie, so another reviewer may take it.
+    # tie, and one whose reviews ended without publishing gives it back, so another reviewer may
+    # take either.
     try:
         check_run(root, reviewer)
     except ValueError as error:
