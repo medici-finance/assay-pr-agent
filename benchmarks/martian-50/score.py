@@ -9,26 +9,13 @@ import shutil
 import subprocess
 import sys
 from export import golden_urls
-from roster import SCORED_FILES, digest
+from roster import check_freeze, judge_names
 
 PROFILES = ("strict", "core", "all")
 # The pipeline steps a tool with discrete findings still goes through: grouping duplicates, then judging.
 STEPS = ("code_review_benchmark.step2_5_dedup_candidates", "code_review_benchmark.step3_judge_comments")
 # What a judge process keeps from the operator's environment, besides the three settings the pipeline reads.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
-
-
-def check_freeze(run, martian):
-    """Refuse to score against a benchmark or roster other than the frozen one."""
-    freeze = json.loads((run / "freeze.json").read_text())
-    if digest(run / "manifest.json") != freeze["manifest_sha256"]:
-        raise ValueError("the roster differs from the frozen manifest")
-    if digest(run / "golden.json") != freeze["golden_sha256"]:
-        raise ValueError("the golden links differ from the freeze")
-    for name, expected in freeze["benchmark_sha256"].items():
-        if digest(martian / name) != expected:
-            raise ValueError(f"the benchmark file {name} differs from the freeze")
-    return freeze
 
 
 def candidates(data, tool):
@@ -95,21 +82,48 @@ def judge_env(model):
     return env
 
 
+def check_endpoint(folder, model, base):
+    """Refuse to add a judge's call to saved judgments that came from another endpoint, or from one
+    not recorded: the same model ID at two addresses may be two models, and one report would hold
+    both. The endpoint each saved judgment came from is in the folder's `judge.json`."""
+    saved, judged = folder / "judge.json", folder / "evaluations.json"
+    if not judged.exists():
+        return
+    recorded = json.loads(saved.read_text()) if saved.exists() else None
+    if recorded == {"model": model, "base_url": base}:
+        return
+    if recorded is None:
+        sys.exit(f"{model} judged part of this run before its endpoint was recorded, and MARTIAN_BASE_URL now names {base}. "
+                 f"The saved judgments are not mixed with a call to this one: remove {folder} to judge every case again through it.")
+    if recorded.get("model") != model:
+        sys.exit(f"{recorded.get('model')} judged part of this run through {recorded.get('base_url')}, and this judge is now "
+                 f"{model}. The saved judgments are not mixed with a call to another model: remove {folder} to judge every "
+                 f"case again with it.")
+    sys.exit(f"{model} judged part of this run through {recorded['base_url']}, and MARTIAN_BASE_URL now names {base}. The saved "
+             f"judgments are not mixed with a call to this one: remove {folder} to judge every case again through it, or point "
+             f"MARTIAN_BASE_URL at the endpoint they came from.")
+
+
 def judge(run, martian, model, tool):
     """Run the pipeline's two steps for one judge model; it resumes from what an earlier run judged.
     A child runs from the run's scoring directory, so no path built from it can be relative."""
     run, martian = Path(run).resolve(), Path(martian).resolve()
-    name = model.replace("/", "_")
+    name = judge_names([model])[0]
     folder = run / "scoring/results" / name
     folder.mkdir(parents=True, exist_ok=True)
     if not (run / "export.json").exists():
         sys.exit("this run has no export; run export.py before scoring it")
+    base = judge_env(model)["MARTIAN_BASE_URL"]
+    check_endpoint(folder, model, base)
     data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
     fresh = candidate_digests(data, tool)
     forget_stale(folder, saved_digests(folder), fresh, tool)
     (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
     # Written first, so that a call that is interrupted keeps the judgments it did make.
     (folder / "judged.json").write_text(json.dumps(fresh, indent=2) + "\n")
+    # Written before the first call, so that a call that is interrupted leaves the endpoint its
+    # judgments came from.
+    (folder / "judge.json").write_text(json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
     shutil.copytree(martian / "offline/golden_comments", run / "scoring/golden_comments", dirs_exist_ok=True)
     python = martian / "offline/.venv/bin/python"
     with (run / "scoring" / f"{name}.log").open("a") as log:
@@ -142,8 +156,7 @@ def results_for(run, martian, tool, models):
     free = [golden[case["index"]] for case in manifest if case["index"] not in touched]
     report = json.loads((run / "export.json").read_text())
     judges = {}
-    for model in models:
-        name = model.replace("/", "_")
+    for model, name in zip(models, judge_names(models)):
         path = run / "scoring/results" / name / "evaluations.json"
         if not path.exists():
             judges[name] = {"model": model, "scored": False}
@@ -198,16 +211,22 @@ def main():
     models = args.judge or freeze["judges"]
     if any(model not in freeze["judges"] for model in models):
         sys.exit("a judge is not in the freeze")
+    names = judge_names(models)
     if not (run / "export.json").exists():
         sys.exit("this run has no export; run export.py before scoring it")
+    # The export names the roster, the golden links and the benchmark it was verified against and
+    # made from. One made from any other, as another run's copied in, is not scored.
+    exported = json.loads((run / "export.json").read_text())
+    if any(exported.get(name) != freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")):
+        sys.exit("the export was not made from this run's frozen roster, golden links and benchmark; run export.py again")
     data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
     tool = data[next(iter(data))]["reviews"][0]["tool"]
     if args.rescore:
         # Saved judgments are reused unread. One made for another export of its case would be scored
         # beside the export's counts.
         fresh = candidate_digests(data, tool)
-        for model in models:
-            path = run / "scoring/results" / model.replace("/", "_") / "evaluations.json"
+        for model, name in zip(models, names):
+            path = run / "scoring/results" / name / "evaluations.json"
             if path.exists():
                 stale = stale_cases(path, saved_digests(path.parent), fresh, tool)
                 if stale:

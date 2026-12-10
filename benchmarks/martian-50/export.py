@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 import sys
 from review_output import agent_name, candidate_findings, verify_candidate
+from roster import check_freeze
 
 FIELDS = ("pr_title", "original_url", "source_repo", "golden_comments", "golden_source_file", "az_comment")
 
@@ -60,8 +61,14 @@ def main():
     parser.add_argument("run", type=Path)
     parser.add_argument("--allow-incomplete", action="store_true", help="Export a run that lacks some reviews")
     args = parser.parse_args()
-    run = args.run
-    freeze = json.loads((run / "freeze.json").read_text())
+    run = args.run.resolve()
+    # Before anything is read from the run: the roster, the golden links and the benchmark are the
+    # frozen ones. Links changed while the run is exported would put each review under another
+    # case's golden entry, and be restored before the scorer looked.
+    try:
+        freeze = check_freeze(run, run / "martian")
+    except ValueError as error:
+        sys.exit(f"cannot export this run: {error}")
     published = json.loads((run / "martian/offline/results/benchmark_data.json").read_text())
     try:
         tool, data, states = benchmark_data(run, published, golden_urls(run), freeze["tier"], freeze["reviewer"]["model"],
@@ -77,7 +84,9 @@ def main():
                "comments": sum(row["comments"] for row in states.values()),
                "review_states": {state: sum(row["state"] == state for row in states.values())
                                  for state in sorted({row["state"] for row in states.values()} - {None})},
-               "manifest_sha256": freeze["manifest_sha256"]}
+               # What the export was made from, as verified above: the scorer refuses any other.
+               "manifest_sha256": freeze["manifest_sha256"], "golden_sha256": freeze["golden_sha256"],
+               "benchmark_sha256": freeze["benchmark_sha256"]}
     (run / "export.json").write_text(json.dumps(dict(summary, cases_by_key=states), indent=1) + "\n")
     print(f"{summary['reviewed']}/{summary['cases']} cases reviewed, {summary['comments']} comments as tool {tool}; "
           f"states {summary['review_states']}")

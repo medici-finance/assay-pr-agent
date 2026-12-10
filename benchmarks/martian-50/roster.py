@@ -3,6 +3,7 @@
 Writes manifest.json, golden.json, overlap.json and freeze.json into a prepared run directory.
 manifest.json is all a review reads; golden.json links each case to its golden entry for the
 export and the scorer. Reads the benchmark's golden comments and PR metadata only; no model call.
+Also holds what the export and the scorer check a frozen run against, and the judges' folders.
 """
 import argparse
 import datetime
@@ -42,19 +43,30 @@ def digest(path):
 
 
 def locate(entry):
-    """The repository and PR number that hold a golden entry's revisions, and where they were read.
+    """The pull request a golden entry is keyed by, as (repository, number, source, original).
 
-    An entry keyed by, or pointing at, a PR of the original repository is read from that PR.
-    The rest were assembled in a benchmark repository and are read from its copy.
+    That pull request is the benchmark's record of the case: the revisions its golden comments and
+    its published reviews describe. It is an original pull request, or a copy in one of the
+    benchmark's organizations. It is read as it stands: the original a copy was taken from may
+    have been changed since, and is named in `original` when the entry does, for the overlap check.
     """
-    for url, source in ((entry.get("original_url"), "original-pr"), (entry.get("url"), "original-pr")):
-        match = url and PULL.fullmatch(url)
-        if match and match[1].split("/")[0].lower() not in BENCHMARK_ORGS:
-            return match[1].lower(), int(match[2]), source
     match = PULL.fullmatch(entry.get("url") or "")
     if not match:
         raise ValueError(f"golden entry names no pull request: {entry.get('url')!r}")
-    return match[1].lower(), int(match[2]), "benchmark-fork"
+    nwo = match[1].lower()
+    origin = PULL.fullmatch(entry.get("original_url") or "")
+    original = {"nwo": origin[1].lower(), "pr_number": int(origin[2])} if origin else None
+    return nwo, int(match[2]), "benchmark-copy" if nwo.split("/")[0] in BENCHMARK_ORGS else "original-pr", original
+
+
+def copies_of(published, url, record):
+    """The copies the benchmark made of a case for the tools it published, as its reviews name
+    them: the earliest and the latest by the date in a copy's name."""
+    found = {PULL.fullmatch(review["pr_url"]) for review in published[url]["reviews"] if review.get("pr_url")} - {None}
+    copies = [{"url": match[0], "nwo": match[1].lower(), "number": int(match[2])}
+              for match in found if match[1].lower() != record]
+    copies.sort(key=lambda copy: (copy["nwo"].split("/")[1].rsplit("__", 1)[-1] if "__" in copy["nwo"] else "", copy["nwo"], copy["number"]))
+    return copies[:1] if len(copies) < 2 else copies[:1] + copies[-1:]
 
 
 def golden_cases(martian):
@@ -63,8 +75,9 @@ def golden_cases(martian):
     folder = martian / "offline/golden_comments"
     for path in sorted(folder.glob("*.json")):
         for entry in json.loads(path.read_text()):
-            nwo, number, source = locate(entry)
-            cases.append({"nwo": nwo, "pr_number": number, "revision_source": source, "golden_url": entry["url"],
+            nwo, number, source, original = locate(entry)
+            cases.append({"nwo": nwo, "pr_number": number, "revision_source": source, "original": original,
+                          "golden_url": entry["url"],
                           "source_file": path.name, "az_comment": entry.get("az_comment"), "title": entry.get("pr_title") or ""})
     return cases
 
@@ -101,19 +114,47 @@ def roster_cases(path):
 def overlap(case, row):
     """How a roster row names the same PR, or None when it names another.
 
+    A case is its record's pull request, and the original pull request its record was copied from.
     Two pull requests are not the same PR for being opened against one base commit: under another
     repository and number, only a shared head counts.
     """
     repository = str(row.get("nwo") or row.get("repo") or "").removeprefix("https://github.com/").removesuffix(".git").lower()
     number = row.get("pr_number", row.get("number"))
-    if repository == case["nwo"] and str(number) == str(case["pr_number"]):
+    named = [(case["nwo"], case["pr_number"])] + ([(case["original"]["nwo"], case["original"]["pr_number"])] if case["original"] else [])
+    if any(repository == nwo and str(number) == str(pr) for nwo, pr in named):
         return "repository and PR number"
     if row.get("head") and row["head"] == case["head"]:
         return "commit"
     return None
 
 
+def check_freeze(run, martian):
+    """Refuse to score, or to export, against a benchmark or roster other than the frozen one."""
+    freeze = json.loads((run / "freeze.json").read_text())
+    if digest(run / "manifest.json") != freeze["manifest_sha256"]:
+        raise ValueError("the roster differs from the frozen manifest")
+    if digest(run / "golden.json") != freeze["golden_sha256"]:
+        raise ValueError("the golden links differ from the freeze")
+    for name, expected in freeze["benchmark_sha256"].items():
+        if digest(martian / name) != expected:
+            raise ValueError(f"the benchmark file {name} differs from the freeze")
+    return freeze
+
+
+def judge_names(models):
+    """Each judge's folder under the scoring results, named for its model ID. Two IDs that differ
+    only in a slash and an underscore would share a folder, and one judge the other's saved
+    judgments, so that is refused."""
+    names = [model.replace("/", "_") for model in models]
+    shared = sorted({name for name in names if names.count(name) > 1})
+    if shared:
+        clash = " and ".join(model for model, name in zip(models, names) if name in shared)
+        raise SystemExit(f"judges share a results folder, so would share saved judgments: {clash}")
+    return names
+
+
 def build(run, martian, rosters, tier, judges):
+    judge_names(judges)
     cases = golden_cases(martian)
     folder = martian / "offline/golden_comments"
     golden = sum(len(entry["comments"]) for path in sorted(folder.glob("*.json")) for entry in json.loads(path.read_text()))
@@ -122,16 +163,29 @@ def build(run, martian, rosters, tier, judges):
     published = json.loads((martian / "offline/results/benchmark_data.json").read_text())
     if {case["golden_url"] for case in cases} != set(published):
         raise SystemExit("the golden entries are not the benchmark data's keys")
+    checked = 0
     for index, case in enumerate(cases):
-        case.update(pull(case["nwo"], case["pr_number"]), index=index, repo=f"https://github.com/{case['nwo']}")
+        record = pull(case["nwo"], case["pr_number"])
+        # The benchmark's published reviews were made on copies of the record. A record that does
+        # not hold what they hold has changed since, or never was the revisions they describe:
+        # neither is guessed at.
+        held = {copy["url"]: pull(copy["nwo"], copy["number"]) for copy in copies_of(published, case["golden_url"], case["nwo"])}
+        moved = [copy for copy, revisions in held.items() if (revisions["base"], revisions["head"]) != (record["base"], record["head"])]
+        if moved:
+            other = held[moved[0]]
+            raise SystemExit(f"{case['nwo']}#{case['pr_number']}, the benchmark's record of a case, holds {record['head'][:8]} now, "
+                             f"and its published reviews were made on a copy holding {other['head'][:8]}: "
+                             f"{moved[0]}. The revisions its golden comments describe cannot be told from these.")
+        checked += bool(held)
+        case.update(record, index=index, repo=f"https://github.com/{case['nwo']}")
     keys = [(case["nwo"], case["pr_number"], case["head"]) for case in cases]
     if len(set(keys)) != len(keys):
         raise SystemExit("two cases review the same PR revision")
-    checked, overlapping = [], []
+    rosters_checked, overlapping = [], []
     for path in rosters:
         rows = roster_cases(path)
         name = roster_name(path)
-        checked.append({"name": roster_name(path), "sha256": digest(path), "cases": len(rows)})
+        rosters_checked.append({"name": roster_name(path), "sha256": digest(path), "cases": len(rows)})
         for case in cases:
             for row in rows:
                 how = overlap(case, row)
@@ -146,7 +200,7 @@ def build(run, martian, rosters, tier, judges):
     (run / "manifest.json").write_text(manifest)
     (run / "golden.json").write_text(golden_rows)
     (run / "overlap.json").write_text(json.dumps({
-        "rosters": checked, "overlapping": overlapping, "overlap_free": [case["index"] for case in cases if case["index"] not in touched]},
+        "rosters": rosters_checked, "overlapping": overlapping, "overlap_free": [case["index"] for case in cases if case["index"] not in touched]},
         indent=1) + "\n")
     pin = json.loads((run / "assay-pin.json").read_text())
     freeze = {
@@ -160,7 +214,7 @@ def build(run, martian, rosters, tier, judges):
         "revision_sources": {source: sum(case["revision_source"] == source for case in cases)
                              for source in sorted({case["revision_source"] for case in cases})},
         "judges": list(judges), "profiles": ["strict", "core", "all"], "beta": 1.0,
-        "rosters_checked": len(checked), "overlapping_cases": len(touched)}
+        "records_checked_against_copies": checked, "rosters_checked": len(rosters_checked), "overlapping_cases": len(touched)}
     (run / "freeze.json").write_text(json.dumps(freeze, indent=1) + "\n")
     return freeze
 
@@ -180,7 +234,8 @@ def main():
     freeze = build(args.run, args.run / "martian", args.roster, args.tier, judges)
     print(f"{freeze['cases']} cases, {freeze['golden_comments']} golden comments, Martian {MARTIAN_COMMIT[:8]}, "
           f"reviewer {freeze['reviewer_label']} {freeze['reviewer']['model']} on the {freeze['tier']} tier")
-    print(f"revision sources: {freeze['revision_sources']}")
+    print(f"revision sources: {freeze['revision_sources']}; {freeze['records_checked_against_copies']} records hold what the "
+          f"benchmark's copies of them hold")
     print(f"{freeze['rosters_checked']} rosters checked; {freeze['overlapping_cases']} cases overlap")
 
 
