@@ -1,11 +1,13 @@
 """Name the run's reviewer, publish its results and normalize findings for the ReviewBench matcher."""
 
+import contextlib
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
 import re
+import signal
 import subprocess
 import sys
 import uuid
@@ -146,28 +148,34 @@ def bind_reviewer(root, reviewer):
         if load_reviewer(root) != reviewer:
             raise ValueError("reviewer.json changed while this review was starting, so its reviews would not all come "
                              "from one reviewer. Start the review again.")
-        if path.exists():
+        try:
             bound, running = read_tie(path)
-            if bound != reviewer:
-                raise ValueError(tied_message(bound, reviewer))
-            value = dict(bound, running=running + 1)
-        else:
+        except FileNotFoundError:
+            # No tie, or one given back as it was read.
+            bound = None
+        if bound is None:
             # A run directory with reviews from before it was tied is judged by those, once.
             check_reviewer(root, reviewer)
             value = dict(reviewer, running=1)
+        else:
+            if bound != reviewer:
+                raise ValueError(tied_message(bound, reviewer))
+            value = dict(bound, running=running + 1)
         write_tie(path, value)
     check_tie(root, reviewer)
 
 
 def check_tie(root, reviewer):
-    """Refuse a reviewer other than the one a run is tied to. Reads only; a run that is not tied
-    passes."""
+    """Refuse a reviewer other than the one a run is tied to. Reads only; a run that is not tied,
+    or whose tie is given back as it is read, passes. Returns whether it found a tie."""
     path = Path(root) / BOUND
-    if not path.exists():
-        return
-    bound, _ = read_tie(path)
+    try:
+        bound, _ = read_tie(path)
+    except FileNotFoundError:
+        return False
     if bound != reviewer:
         raise ValueError(tied_message(bound, reviewer))
+    return True
 
 
 def publish_review(root, reviewer, directory, key, report, pr, agent):
@@ -178,10 +186,9 @@ def publish_review(root, reviewer, directory, key, report, pr, agent):
     review was reviewing stops the publication too, and nothing is written."""
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
-        if not (Path(root) / BOUND).exists():
+        if not check_tie(root, reviewer):
             raise ValueError(f"{BOUND} was removed while this review was reviewing, so the run is no longer tied to a "
                              "reviewer. Restore it, or prepare a new run directory.")
-        check_tie(root, reviewer)
         return record_review(directory, key, report, pr, agent)
 
 
@@ -193,8 +200,8 @@ def end_review(root, reviewer, published):
     and the run holds no published review, it gives the tie back as well, so a misspelt model can be
     corrected in reviewer.json and the run started again. While another of its reviewer's reviews is
     running the tie stays, so a review started in that time cannot take the run from it. A tie
-    another reviewer holds is not touched. A review killed hard never gives up its claim, and an
-    unpublished run then keeps its tie."""
+    another reviewer holds is not touched, and one removed meanwhile is a claim already given back.
+    A review killed outright never gives up its claim, and an unpublished run then keeps its tie."""
     path = Path(root) / BOUND
     if not path.exists():
         return
@@ -202,6 +209,9 @@ def end_review(root, reviewer, published):
         fcntl.flock(claim, fcntl.LOCK_EX)
         try:
             bound, running = read_tie(path)
+        except FileNotFoundError:
+            # Removed as it was about to be read: an absent tie is a claim already given back.
+            return
         except ValueError:
             # Not a reviewer: left as it is, for check_tie to name.
             return
@@ -221,9 +231,28 @@ def end_review(root, reviewer, published):
             write_tie(path, bound)
             return
         if empty:
-            path.unlink()
+            # One removed meanwhile is already given back.
+            with contextlib.suppress(FileNotFoundError):
+                path.unlink()
         else:
             write_tie(path, bound)
+
+
+# The requests that end a process where they find it, which a review turns into an interruption.
+TERMINATIONS = (signal.SIGTERM, signal.SIGHUP)
+
+
+def give_account(root, reviewer, published):
+    """Give a review's account of its run's tie with termination requests ignored while it is
+    given, so a request that arrives as the account is written cannot cut it short and leave the
+    count behind. Such a request is dropped, not deferred: the review is ending either way. The
+    handlers found in place return afterwards."""
+    held = [(number, signal.signal(number, signal.SIG_IGN)) for number in TERMINATIONS]
+    try:
+        return end_review(root, reviewer, published)
+    finally:
+        for number, previous in held:
+            signal.signal(number, previous)
 
 
 def signed_in(provider, env):

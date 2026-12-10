@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import signal
 import sys
 import time
 import tempfile
@@ -17,12 +18,23 @@ if not (root / "assay-pin.json").exists():
     )
 
 from assay_pin import load_pin, verify_package, verify_tree
-from review_output import (REVIEWERS, agent_name, bind_reviewer, checkout_holds, end_review, publish_review,
-                            review_arguments, review_setup, subscription_env)
+from review_output import (REVIEWERS, TERMINATIONS, agent_name, bind_reviewer, checkout_holds, give_account,
+                            publish_review, review_arguments, review_setup, subscription_env)
 # A restored source tree can share mtimes with stale bytecode from a different revision.
 _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
 sys.dont_write_bytecode = True
+
+# A termination request ends the review as an interrupted one, unwinding through the `finally`
+# that gives its account of the run's tie back. Python's default handling would end the process
+# where the signal found it, and a review that had claimed the tie would keep its count for good.
+# Only a review killed outright still keeps it. Set before anything is claimed.
+def terminate(number, frame):
+    raise SystemExit(128 + number)
+
+
+for _number in TERMINATIONS:
+    signal.signal(_number, terminate)
 
 # Before the pinned package is loaded or anything else is read: a review that is refused here
 # has written nothing.
@@ -41,13 +53,14 @@ if not checkout_holds(repo, case):
 # Before any model work, and after everything a review reads has been checked: one run directory
 # holds the reviews of one reviewer. The first review to get here ties its run, and every review
 # is counted among those of its reviewer running in it.
-try:
-    bind_reviewer(root, reviewer)
-except ValueError as error:
-    sys.exit(str(error))
-# From the claim on, whatever ends the review gives its account of the claim back.
 published = False
+claimed = False
 try:
+    try:
+        bind_reviewer(root, reviewer)
+    except ValueError as error:
+        sys.exit(str(error))
+    claimed = True
     from cursor_pr import bench, cli, engine
     provider, model = reviewer["provider"], reviewer["model"]
     agent = agent_name(tier, model)
@@ -77,8 +90,9 @@ try:
 finally:
     # A review that published nothing, as the last of its reviewer's reviews running in a run that
     # holds none, gives the tie back, so a corrected reviewer can take the run. One that was killed
-    # hard cannot, and its claim keeps the tie.
-    end_review(root, reviewer, published)
+    # outright cannot, and its claim keeps the tie.
+    if claimed:
+        give_account(root, reviewer, published)
 status = report.get("state")
 if findings is None:
     print(f"{key} {tier}: {status}: {str(report.get('error',''))[:350]}", file=sys.stderr)

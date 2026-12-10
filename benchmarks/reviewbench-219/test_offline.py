@@ -1390,6 +1390,64 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(len(attempts()), 2)
             self.assertFalse(bound.exists())
             (run / "reviewer.json").write_text(json.dumps(sonnet))
+            # A review asked to terminate while it reviews gives its account of the tie back, as one
+            # that fails does. Ended where the signal found it, it would keep its count for good, and
+            # the empty run could then never be taken by a corrected reviewer.
+            end_now, reviewing = Path(tmp, "end-now"), Path(tmp, "reviewing")
+            def reviewing_is(process):
+                deadline = time.monotonic() + 60
+                while not reviewing.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(reviewing.exists(), process.communicate(timeout=120)[1] if process.poll() is not None else "not started")
+            kept = len(attempts())
+            outcome_is(state="reviewed", wait_for=str(end_now), started=str(reviewing))
+            stopped = start()
+            reviewing_is(stopped)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            stopped.send_signal(signal.SIGTERM)
+            ended = stopped.communicate(timeout=120)
+            self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (143, "", ""))
+            self.assertEqual(len(attempts()), kept)
+            self.assertFalse(bound.exists())
+            # While another of its reviewer's reviews is reviewing, the tie stays, with the count the
+            # terminated review gave up.
+            reviewing.unlink()
+            slow = start()
+            reviewing_is(slow)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            # A review refused at its claim gives no account. With reviewer.json changed while it was
+            # starting (the provider CLI is asked between its two reads), the running review's count
+            # is not given up on its behalf.
+            login = (provider / "claude").read_text()
+            (provider / "claude").write_text(
+                "#!/bin/sh\necho '{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}'\n"
+                "if [ -e \"$HOME/switch\" ]; then rm \"$HOME/switch\"; "
+                "printf '%s' '{\"provider\": \"claude\", \"model\": \"claude-opus-4-5\"}' > \"$HOME/run/reviewer.json\"; fi\n")
+            Path(tmp, "switch").write_text("")
+            refused = review()
+            (provider / "claude").write_text(login)
+            self.assertEqual((refused.returncode, refused.stderr.strip()),
+                             (1, "reviewer.json changed while this review was starting, so its reviews would not all come "
+                                 "from one reviewer. Start the review again."))
+            self.assertFalse(Path(tmp, "switch").exists())
+            (run / "reviewer.json").write_text(json.dumps(sonnet))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            reviewing.unlink()
+            stopped = start()
+            reviewing_is(stopped)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=2))
+            stopped.send_signal(signal.SIGTERM)
+            ended = stopped.communicate(timeout=120)
+            self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (143, "", ""))
+            self.assertEqual(len(attempts()), kept)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            end_now.touch()
+            out, err = slow.communicate(timeout=120)
+            self.assertEqual((slow.returncode, out.strip()), (0, f"{key} regular: reviewed, 1 findings"), err)
+            self.assertEqual(tied_reviewer(run), sonnet)
+            # An empty run again, for the reviews that follow.
+            shutil.rmtree(run / "regular")
+            bound.unlink()
             # Two reviews of one reviewer start in an empty run and one fails: the tie stays while the
             # other is still reviewing, so another reviewer cannot take the run from it in that time.
             let_go, reading = Path(tmp, "let-go"), Path(tmp, "reading")
@@ -1415,7 +1473,7 @@ class ReviewerConfiguration(unittest.TestCase):
             out, err = slow.communicate(timeout=120)
             self.assertEqual((slow.returncode, out.strip()), (0, f"{key} regular: reviewed, 1 findings"), err)
             self.assertEqual(json.loads(bound.read_text()), sonnet)
-            self.assertEqual(len(attempts()), 4)
+            self.assertEqual(len(attempts()), 2)
             (run / "reviewer.json").write_text(json.dumps(sonnet))
             outcome_is(state="reviewed")
             # Reviewed with the configured model on the case's revisions, under the login the CLI reported.
@@ -1442,13 +1500,13 @@ class ReviewerConfiguration(unittest.TestCase):
             refused = review()
             self.assertEqual(refused.returncode, 1)
             self.assertIn("this run is tied to Claude Code claude-sonnet-5-5", refused.stderr)
-            self.assertEqual(len(attempts()), 5)
+            self.assertEqual(len(attempts()), 3)
             # A run that has published a review keeps its tie when a later review ends without one.
             outcome_is(state="error", error="model not found")
             (run / "reviewer.json").write_text(json.dumps(sonnet))
             failed = review()
             self.assertEqual(failed.returncode, 2)
-            self.assertEqual(len(attempts()), 6)
+            self.assertEqual(len(attempts()), 4)
             self.assertEqual(tied_reviewer(run), sonnet)
 
     def test_the_last_review_to_end_without_a_published_one_gives_an_empty_run_s_tie_back(self):
@@ -1546,6 +1604,55 @@ class ReviewerConfiguration(unittest.TestCase):
             review_output.end_review(root, sonnet, False)
             self.assertEqual(tie(), sonnet)
 
+            # A tie removed while it is read is no tie: a review ending, or claiming, or publishing
+            # finds nothing to give back, to add to or to be refused by, and a publication needs one.
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
+            shutil.rmtree(root / "regular", ignore_errors=True)
+            bound.write_text(json.dumps(dict(sonnet, running=1)))
+            with patch.object(review_output, "read_tie", side_effect=FileNotFoundError):
+                review_output.end_review(root, sonnet, False)
+                self.assertFalse(review_output.check_tie(root, sonnet))
+                with self.assertRaises(ValueError) as refused:
+                    publish(sonnet)
+            self.assertTrue(str(refused.exception).startswith("reviewer-bound.json was removed while this review was reviewing"))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            bound.write_text(json.dumps(opus))
+            read_tie = review_output.read_tie
+            reads = []
+            def removed_once(path):
+                reads.append(path)
+                if len(reads) == 1:
+                    raise FileNotFoundError(path)
+                return read_tie(path)
+            with patch.object(review_output, "read_tie", removed_once):
+                review_output.bind_reviewer(root, sonnet)
+            self.assertEqual(len(reads), 2)
+            self.assertEqual(tie(), dict(sonnet, running=1))
+            # One removed as the last count is given up is already given back.
+            with patch.object(Path, "unlink", side_effect=FileNotFoundError):
+                review_output.end_review(root, sonnet, False)
+            self.assertTrue(bound.exists())
+            # The account is given with termination requests ignored, and the handler found in
+            # place returns afterwards.
+            end_review = review_output.end_review
+            seen = []
+            # The review's own handler ends it wherever a request finds it.
+            def asked(number, frame):
+                raise SystemExit(128 + number)
+            def requested(*arguments):
+                # A request that arrives while the account is written.
+                os.kill(os.getpid(), signal.SIGTERM)
+                seen.append(signal.getsignal(signal.SIGTERM))
+                return end_review(root, sonnet, False)
+            previous = signal.signal(signal.SIGTERM, asked)
+            try:
+                with patch.object(review_output, "end_review", requested):
+                    review_output.give_account(root, sonnet, False)
+                restored = signal.getsignal(signal.SIGTERM) is asked
+            finally:
+                signal.signal(signal.SIGTERM, previous)
+            self.assertEqual((seen, restored), ([signal.SIG_IGN], True))
+            self.assertFalse(bound.exists())
             # The runner reads a tie without the lock. One given back between the check and the read
             # is no tie: a run that holds nothing passes, and one written by another reviewer is refused.
             shutil.rmtree(root / "regular", ignore_errors=True)
