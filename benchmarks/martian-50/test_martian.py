@@ -163,6 +163,22 @@ class Roster(unittest.TestCase):
             # The overlap check is frozen with the roster: the overlap-free score is taken over what it leaves.
             self.assertEqual(freeze["overlap_sha256"], sha((run_dir / "overlap.json").read_text()))
 
+    def test_the_freeze_holds_the_tier_and_the_prompt_limit_the_run_was_made_for(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "martian")
+            run_dir.mkdir()
+            benchmark(martian)
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
+            with patch.object(roster, "pull", github):
+                freeze = roster.build(run_dir, martian, [], "mid", ["openai/gpt-5.2"], 40000)
+            self.assertEqual((freeze["tier"], freeze["max_input_tokens"]), ("mid", 40000))
+            self.assertEqual(freeze["reviewer"], {"provider": "claude", "model": "claude-opus-4-5"})
+            # A run that froze no limit leaves each review to the pinned package's own.
+            with patch.object(roster, "pull", github):
+                freeze = roster.build(run_dir, martian, [], "regular", ["openai/gpt-5.2"])
+            self.assertEqual((freeze["tier"], freeze["max_input_tokens"]), ("regular", None))
+
     def test_a_record_that_differs_from_the_benchmark_s_copies_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir, martian = Path(tmp, "run"), Path(tmp, "martian")
@@ -366,6 +382,7 @@ class Export(unittest.TestCase):
         report = json.loads(record.read_text())
         self.assertEqual((report["reviewed"], report["comments"]), (2, 1))
         self.assertEqual(report["data_sha256"], hashlib.sha256(data.read_bytes()).hexdigest())
+        self.assertEqual((report["tier"], report["max_input_tokens"]), ("regular", None))
 
     def test_findings_that_differ_from_their_receipt_are_refused(self):
         reviewed(self.run, self.key, [{"path": "src/a.py", "line": 3, "title": "Null", "message": "x is None."}], self.agent)
@@ -941,6 +958,39 @@ class Runner(unittest.TestCase):
                 environment = run.kept_environment()
             self.assertEqual(environment["XDG_CONFIG_HOME"], "/elsewhere/xdg")
             self.assertFalse({"GH_TOKEN", "ANTHROPIC_API_KEY"} & set(environment))
+
+    def test_a_run_frozen_with_a_prompt_limit_gives_it_to_each_review(self):
+        case = {"nwo": "ai-code-review-evaluation/octo-cat__PR1__20260101", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
+        started = []
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        def start(args, **options):
+            started.append(args)
+            return 0
+        with tempfile.TemporaryDirectory() as tmp:
+            self.frozen(Path(tmp), sonnet)
+            frozen = json.loads((Path(tmp) / "freeze.json").read_text())
+            frozen.update(tier="mid", max_input_tokens=40000)
+            (Path(tmp) / "freeze.json").write_text(json.dumps(frozen))
+            with patch.object(run, "root", Path(tmp)), patch.object(run, "reviewer", sonnet), \
+                    patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
+                    patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
+                    patch.object(run.procgroup, "run", side_effect=start), contextlib.redirect_stdout(io.StringIO()) as out:
+                run.review(0)
+            # The tier and the checkout, then the reviewer this run was frozen for and the limit with it.
+            self.assertEqual(started[0][3:5], ["mid", started[0][4]])
+            self.assertEqual(started[0][5:], ["claude", "claude-sonnet-5-5", "40000"])
+            self.assertTrue(out.getvalue().strip().endswith(" mid within 40000 tokens Claude Code claude-sonnet-5-5"), out.getvalue())
+            # A run that froze no limit gives its review the reviewer alone.
+            frozen.pop("max_input_tokens")
+            (Path(tmp) / "freeze.json").write_text(json.dumps(frozen))
+            with patch.object(run, "root", Path(tmp)), patch.object(run, "reviewer", sonnet), \
+                    patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
+                    patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
+                    patch.object(run.procgroup, "run", side_effect=start), contextlib.redirect_stdout(io.StringIO()) as out:
+                run.review(0)
+            self.assertEqual(started[1][5:], ["claude", "claude-sonnet-5-5"])
+            self.assertEqual(len(started[1]), 7)
+            self.assertTrue(out.getvalue().strip().endswith(" mid Claude Code claude-sonnet-5-5"), out.getvalue())
 
     def test_a_frozen_case_reviewed_by_the_staged_review_is_read_by_the_export(self):
         # The ReviewBench review this rig stages, run from a frozen run with a case of this rig's

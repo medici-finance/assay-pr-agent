@@ -38,7 +38,8 @@ def review(index):
     provider, model = reviewer["provider"], reviewer["model"]
     nwo, base, head = (case[k] for k in ("nwo", "base", "head"))
     assert re.fullmatch(r"[\w.-]+/[\w.-]+", nwo) and all(re.fullmatch(r"[0-9a-f]{40}", sha) for sha in (base, head))
-    tier = json.loads((root / "freeze.json").read_text())["tier"]
+    freeze = json.loads((root / "freeze.json").read_text())
+    tier, limit = freeze["tier"], freeze.get("max_input_tokens")
     key = f"{nwo.replace('/', '_')}_{case['pr_number']}-{head[:8]}"
     if (root / tier / "findings" / (key + ".json")).exists() or stop.is_set():
         return
@@ -54,12 +55,15 @@ def review(index):
         git("checkout", "-q", "--detach", head)
         if stop.is_set():
             return
-        print(f"[{index + 1}/{len(cases)}] {key} {tier} {REVIEWERS[provider]} {model}", flush=True)
+        within = f" within {limit} tokens" if limit is not None else ""
+        print(f"[{index + 1}/{len(cases)}] {key} {tier}{within} {REVIEWERS[provider]} {model}", flush=True)
         # Its own process group: a timeout or shutdown also stops the CLI processes it started.
         # The review asks the provider CLI for the login itself, so its receipt names what the CLI
         # reported before it. It is given the reviewer this run was frozen for, confirms the checkout
         # holds both revisions of its case, and only then ties the run.
-        started = [str(provider), str(model)]
+        # A run that froze a prompt limit has its reviews run within it; without one, the pinned
+        # package reads its own.
+        started = [str(provider), str(model)] + ([str(limit)] if limit is not None else [])
         code = procgroup.run([sys.executable, str(root / "review.py"), str(index), tier, str(repo), *started], env=env, cwd=root,
                              timeout=2000)
         if code:

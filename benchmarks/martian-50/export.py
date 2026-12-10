@@ -81,7 +81,8 @@ def main():
     written = json.dumps(data, indent=2) + "\n"
     (out / "benchmark_data.json").write_text(written)
     reviewed = [key for key, row in states.items() if row["state"] is not None]
-    summary = {"tool": tool, "cases": len(states), "reviewed": len(reviewed),
+    summary = {"tool": tool, "tier": freeze["tier"], "max_input_tokens": freeze.get("max_input_tokens"),
+               "cases": len(states), "reviewed": len(reviewed),
                "without_review": sorted(key for key, row in states.items() if row["state"] is None),
                "comments": sum(row["comments"] for row in states.values()),
                "review_states": {state: sum(row["state"] == state for row in states.values())

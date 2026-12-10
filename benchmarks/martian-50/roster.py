@@ -162,7 +162,7 @@ def judge_names(models):
     return names
 
 
-def build(run, martian, rosters, tier, judges):
+def build(run, martian, rosters, tier, judges, max_input_tokens=None):
     judge_names(judges)
     cases = golden_cases(martian)
     folder = martian / "offline/golden_comments"
@@ -217,6 +217,8 @@ def build(run, martian, rosters, tier, judges):
         "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "assay_commit": pin["commit"], "assay_tag": pin["tag"],
         "reviewer": load_reviewer(run), "reviewer_label": REVIEWERS[load_reviewer(run)["provider"]], "tier": tier,
+        # The prompt limit each review runs within, where the run froze one: a tier's budget is a multiple of it.
+        "max_input_tokens": max_input_tokens,
         "martian_commit": MARTIAN_COMMIT, "manifest_sha256": hashlib.sha256(manifest.encode()).hexdigest(),
         "golden_sha256": hashlib.sha256(golden_rows.encode()).hexdigest(),
         # The overlap-free score is taken over the cases the overlap check leaves, so it is frozen with the roster.
@@ -236,16 +238,21 @@ def main():
     parser.add_argument("run", type=Path)
     parser.add_argument("--roster", action="append", default=[], type=Path,
                         help="A development roster to compare against; repeatable")
-    parser.add_argument("--tier", choices=("regular", "max"), default="regular")
+    parser.add_argument("--tier", choices=("regular", "mid", "max"), default="regular")
+    parser.add_argument("--max-input-tokens", type=int, default=None, metavar="N",
+                        help="The prompt limit each review runs within, in place of the one the pinned package reads")
     parser.add_argument("--judge", action="append", default=[], dest="judges", metavar="MODEL",
                         help="A judge model ID for the benchmark's gateway; repeatable")
     args = parser.parse_args()
     judges = args.judges or list(JUDGES)
     if any(not re.fullmatch(r"[\w.\-\[\]/]+", judge) for judge in judges):
         parser.error("a judge is a plain model ID")
-    freeze = build(args.run, args.run / "martian", args.roster, args.tier, judges)
+    if args.max_input_tokens is not None and args.max_input_tokens < 1:
+        parser.error("--max-input-tokens is a whole number of tokens, one at the least")
+    freeze = build(args.run, args.run / "martian", args.roster, args.tier, judges, args.max_input_tokens)
+    within = f" within {freeze['max_input_tokens']} tokens" if freeze["max_input_tokens"] else ""
     print(f"{freeze['cases']} cases, {freeze['golden_comments']} golden comments, Martian {MARTIAN_COMMIT[:8]}, "
-          f"reviewer {freeze['reviewer_label']} {freeze['reviewer']['model']} on the {freeze['tier']} tier")
+          f"reviewer {freeze['reviewer_label']} {freeze['reviewer']['model']} on the {freeze['tier']} tier{within}")
     print(f"revision sources: {freeze['revision_sources']}; {freeze['records_checked_against_copies']} records hold what the "
           f"benchmark's copies of them hold")
     print(f"{freeze['rosters_checked']} rosters checked; {freeze['overlapping_cases']} cases overlap")
