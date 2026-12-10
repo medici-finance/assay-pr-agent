@@ -70,7 +70,12 @@ def reviewers_so_far(root):
                 if digest(raw) != candidate["receipt_sha256"]:
                     raise ValueError
                 benchmark = json.loads(raw)["benchmark"]
-                written.add((benchmark["provider"], benchmark["model"]))
+                # The provider and the model are plain words in a receipt. Anything else is a damaged
+                # one, named here as the others are.
+                provider, model = benchmark["provider"], benchmark["model"]
+                if not (isinstance(provider, str) and isinstance(model, str)):
+                    raise ValueError
+                written.add((provider, model))
             except (OSError, ValueError, KeyError, TypeError):
                 raise ValueError(f"the receipt of {candidate_path.stem} under {tier} is missing or is not the one its findings "
                                  "were scored from, so the reviewer that wrote it is unknown. Restore it, or remove that "
@@ -132,6 +137,13 @@ def write_tie(path, value):
     os.replace(temporary, path)
 
 
+# Set while a review waits for the claim lock, and cleared once it holds it. A request that comes
+# while a review waits is answered at once: nothing of this review's is claimed, and a holder that
+# stalls must not make the wait one that cannot be ended. Once the lock is held the claim is
+# written in a few steps, and a request that comes in them is kept until the claim is accounted for.
+waiting = False
+
+
 def bind_reviewer(root, reviewer):
     """Tie a run to one reviewer before a review starts in it, refuse to add another, and count the
     review among those of that reviewer running in it, for `end_review` to give back.
@@ -142,8 +154,11 @@ def bind_reviewer(root, reviewer):
     done under it, so nothing can refuse a review that has already been counted."""
     path = Path(root) / BOUND
     # One claimer at a time. The system releases the lock if a claimer is killed.
+    global waiting
     with (Path(root) / CLAIM).open("a") as claim:
+        waiting = True
         fcntl.flock(claim, fcntl.LOCK_EX)
+        waiting = False
         # reviewer.json is read again under the claim, in a tied run as in an untied one, so a choice
         # changed while this review was starting stops it.
         if load_reviewer(root) != reviewer:

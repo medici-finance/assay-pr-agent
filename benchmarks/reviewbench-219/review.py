@@ -17,6 +17,7 @@ if not (root / "assay-pin.json").exists():
         "by its original preparation, or run prepare.sh in a new directory."
     )
 
+import review_output
 from assay_pin import load_pin, verify_package, verify_tree
 from review_output import (REVIEWERS, TERMINATIONS, agent_name, bind_reviewer, checkout_holds, give_account,
                             publish_review, review_arguments, review_setup, subscription_env)
@@ -33,9 +34,10 @@ sys.dont_write_bytecode = True
 # it. Set before anything is claimed. A request that
 # comes while the claim is taken cannot be answered yet, as no account can be given for a claim
 # that is not this review's: it is kept, and answered as soon as the claim is. One that comes
-# once the review is ending is dropped, as one that comes while its account is written is: raised
-# into the steps before the account's own shelter is in place, it would end the review with its
-# count kept for good.
+# while the review is still waiting for the lock is answered at once, as nothing is claimed yet.
+# One that comes once the review is ending is dropped, as one that comes while its account is
+# written is: raised into the steps before the account's own shelter is in place, it would end
+# the review with its count kept for good.
 claiming = False
 accounting = False
 kept = None
@@ -43,7 +45,7 @@ kept = None
 
 def terminate(number, frame):
     global kept
-    if claiming:
+    if claiming and not review_output.waiting:
         kept = number
         return
     if not accounting:
@@ -115,10 +117,16 @@ finally:
     # outright cannot, and its claim keeps the tie.
     # The review is ending from here on, so a request that comes now is dropped, as one is while
     # the account is written: before the account's own shelter is in place, it would cut short
-    # the steps that give it.
-    accounting = True
-    if claimed:
-        give_account(root, reviewer, published)
+    # the steps that give it. A request answered a step before that takes effect is raised into
+    # these lines: the account is given first, and the request ends the review then.
+    try:
+        accounting = True
+        if claimed:
+            give_account(root, reviewer, published)
+    except SystemExit:
+        if claimed:
+            give_account(root, reviewer, published)
+        raise
 status = report.get("state")
 if findings is None:
     print(f"{key} {tier}: {status}: {str(report.get('error',''))[:350]}", file=sys.stderr)

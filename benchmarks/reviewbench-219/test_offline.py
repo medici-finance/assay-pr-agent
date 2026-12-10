@@ -1084,6 +1084,32 @@ class ReviewerConfiguration(unittest.TestCase):
                         review_output.check_run(root, {"provider": "codex", "model": "gpt-6.2-sol"})
                     self.assertEqual(str(refused.exception), message)
 
+    def test_a_receipt_that_does_not_name_its_reviewer_in_plain_words_names_its_case(self):
+        # Two published reviews, one written by a reviewer whose provider and model are not both
+        # plain words: the damaged one is named, as a receipt that cannot be read is, and not a
+        # traceback from comparing the two.
+        message = ("the receipt of octo_cat_2-cccccccc under regular is missing or is not the one its findings were scored "
+                   "from, so the reviewer that wrote it is unknown. Restore it, or remove that case's findings and attempts "
+                   "to review it again.")
+        key = "octo_cat_2-" + "c" * 8
+        for benchmark in ({"provider": "Codex CLI", "model": None}, {"provider": None, "model": "gpt-6.2-sol"},
+                          {"provider": "Codex CLI", "model": 7}, {"provider": "Codex CLI"}, []):
+            with self.subTest(benchmark=benchmark), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.published(root)
+                raw = json.dumps({"benchmark": benchmark, "findings": [], "state": "empty"})
+                (root / "regular" / "attempts" / key).mkdir(parents=True)
+                (root / "regular" / "attempts" / key / ("a" * 32 + ".json")).write_text(raw)
+                (root / "regular" / "findings" / (key + ".json")).write_text(json.dumps(
+                    dict(agent="assay-regular-gpt-6.2-sol", findings=[], receipt_attempt="a" * 32,
+                         receipt_sha256=review_output.digest(raw.encode()))))
+                with self.assertRaises(ValueError) as refused:
+                    review_output.reviewers_so_far(root)
+                self.assertEqual(str(refused.exception), message)
+                with self.assertRaises(ValueError) as refused:
+                    review_output.check_reviewer(root, {"provider": "codex", "model": "gpt-6.2-sol"})
+                self.assertEqual(str(refused.exception), message)
+
     def test_the_reviewer_is_read_again_under_the_claim(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
         sol = {"provider": "codex", "model": "gpt-6.2-sol"}
@@ -1456,34 +1482,40 @@ class ReviewerConfiguration(unittest.TestCase):
             # An empty run again, for the reviews that follow.
             shutil.rmtree(run / "regular")
             bound.unlink()
-            # A request that comes while the claim is waited for is kept: no account can be given
-            # for a claim that is not this review's. The claim is taken once it can be, its account
-            # is given, and the review ends with the request.
+            # A request that comes while the review waits for the claim lock ends it at once:
+            # nothing of its own is claimed, so there is no account to give, and a holder that
+            # stalls must not make the wait one that cannot be ended. The tie the stalled review
+            # holds, with its count, is not touched.
             outcome_is(state="reviewed", wait_for=str(end_now), started=str(reviewing))
             reviewing.unlink()
-            held, release = threading.Event(), threading.Event()
-            def holder():
-                with (run / review_output.CLAIM).open("a") as lock:
-                    fcntl.flock(lock, fcntl.LOCK_EX)
-                    held.set()
-                    release.wait(60)
-            thread = threading.Thread(target=holder)
-            thread.start()
-            self.assertTrue(held.wait(20))
-            stopped = start()
-            # Blocked on the claim, with no tie of its own yet.
-            time.sleep(1.0)
-            self.assertIsNone(stopped.poll())
-            self.assertFalse(bound.exists())
-            stopped.send_signal(signal.SIGTERM)
-            time.sleep(0.5)
-            self.assertIsNone(stopped.poll(), "ended with no account to give")
-            release.set()
-            thread.join(20)
-            ended = stopped.communicate(timeout=120)
-            self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (143, "", ""))
-            self.assertFalse(bound.exists())
-            self.assertEqual(attempts(), [])
+            for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+                bound.write_text(json.dumps(dict(sonnet, running=1)))
+                held, release = threading.Event(), threading.Event()
+                def holder():
+                    with (run / review_output.CLAIM).open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        held.set()
+                        release.wait(60)
+                thread = threading.Thread(target=holder)
+                thread.start()
+                self.assertTrue(held.wait(20))
+                stopped = start()
+                # Blocked on the claim, with no claim of its own.
+                time.sleep(1.0)
+                self.assertIsNone(stopped.poll())
+                stopped.send_signal(getattr(signal, name))
+                try:
+                    ended = stopped.communicate(timeout=20)
+                except subprocess.TimeoutExpired:
+                    stopped.kill()
+                    self.fail(f"{name} while waiting for the claim did not end the review")
+                release.set()
+                thread.join(20)
+                self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()),
+                                 (128 + getattr(signal, name), "", ""), name)
+                self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1), name)
+                self.assertEqual(attempts(), [], name)
+            bound.unlink()
             # Ctrl-C while it reviews ends it the same way: with the account given and nothing
             # said, not unwound from wherever it arrived.
             end_now.unlink(missing_ok=True)
@@ -1500,14 +1532,13 @@ class ReviewerConfiguration(unittest.TestCase):
             # Between the claim and the step that counts the review as claimed, Ctrl-C is kept: the
             # claim is accounted for at once, so the empty run does not keep a count for good. The
             # window is a few steps wide, so the review is started under a driver that sends the
-            # request from one of its own steps.
+            # request from one of its own steps. The driver notes that the claim was written, so a
+            # review that never took one cannot pass for one that gave it back.
             end_now.unlink(missing_ok=True)
             outcome_is(state="reviewed")
             path = f"{provider}:{git_directory}:/usr/bin:/bin"
-            def under_a_driver(name, asked):
-                # `review.py` as the runner starts it, with the `review_output` step `name`
-                # wrapped so that it asks for the request itself, and gives it time to be
-                # answered before the wrapper goes on.
+            def under_a_driver(body):
+                # `review.py` as the runner starts it, after the code in `body` ran in its place.
                 driver = Path(tmp, "ctrl-c.py")
                 driver.write_text(
                     "import importlib.util, os, signal, sys\n"
@@ -1515,21 +1546,26 @@ class ReviewerConfiguration(unittest.TestCase):
                     "run = Path(sys.argv[1])\n"
                     "sys.path.insert(0, str(run))\n"
                     "import review_output\n"
-                    f"original = review_output.{name}\n"
-                    + asked +
-                    f"review_output.{name} = asked\n"
+                    + body +
                     "spec = importlib.util.spec_from_file_location('review', run / 'review.py')\n"
                     "sys.argv = [str(run / 'review.py'), *sys.argv[2:]]\n"
                     "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n")
                 return subprocess.run([sys.executable, str(driver), str(run), "0", "regular", str(repo), *started],
                                       cwd=tmp, env={"PATH": path, "HOME": tmp}, capture_output=True, text=True,
                                       timeout=120)
-            interrupted = under_a_driver("bind_reviewer",
+            def wrapped(name, asked):
+                # The `review_output` step `name` is wrapped so that it asks for the request itself,
+                # and gives it time to be answered before the wrapper goes on.
+                return f"original = review_output.{name}\n" + asked + f"review_output.{name} = asked\n"
+            interrupted = under_a_driver(wrapped("bind_reviewer",
                                          "def asked(root, reviewer):\n"
-                                         "    pass\n"
+                                         "    original(root, reviewer)\n"
+                                         "    Path(os.environ['HOME'], 'claim-taken').touch()\n"
                                          "    os.kill(os.getpid(), signal.SIGINT)\n"
                                          "    for _ in range(1000):\n"
-                                         "        pass\n")
+                                         "        pass\n"))
+            self.assertTrue(Path(tmp, "claim-taken").exists())
+            Path(tmp, "claim-taken").unlink()
             self.assertEqual((interrupted.returncode, interrupted.stdout, interrupted.stderr), (130, "", ""))
             self.assertEqual(attempts(), [])
             self.assertFalse(bound.exists())
@@ -1540,15 +1576,52 @@ class ReviewerConfiguration(unittest.TestCase):
             for name in ("SIGTERM", "SIGHUP", "SIGINT"):
                 shutil.rmtree(run / "regular", ignore_errors=True)
                 bound.unlink(missing_ok=True)
-                ended = under_a_driver("give_account",
+                ended = under_a_driver(wrapped("give_account",
                                        "def asked(*arguments):\n"
                                        f"    os.kill(os.getpid(), signal.{name})\n"
                                        "    for _ in range(1000):\n"
                                        "        pass\n"
-                                       "    return original(*arguments)\n")
+                                       "    return original(*arguments)\n"))
                 self.assertEqual((ended.returncode, ended.stdout.strip(), ended.stderr.strip()),
                                  (0, f"{key} regular: reviewed, 1 findings", ""), name)
                 self.assertEqual(json.loads(bound.read_text()), sonnet, name)
+            shutil.rmtree(run / "regular", ignore_errors=True)
+            bound.unlink(missing_ok=True)
+            # A request answered as the cleanup is entered, before its first line has run, is not
+            # dropped: the account is given first, and the request then ends the review. The request
+            # is made from the line event of that first line, where a pending one would be answered.
+            at_cleanup = (
+                "lines = (run / 'review.py').read_text().splitlines()\n"
+                "line = next(n for n, text in enumerate(lines, 1) if text.strip() == 'accounting = True')\n"
+                "answered = []\n"
+                "def trace(frame, event, argument):\n"
+                "    if frame.f_code.co_filename == str(run / 'review.py') and event == 'line' and frame.f_lineno == line "
+                "and not answered:\n"
+                "        answered.append(1)\n"
+                "        raise SystemExit(130)\n"
+                "    return trace\n"
+                "sys.settrace(trace)\n")
+            ended = under_a_driver(at_cleanup)
+            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (130, "", ""))
+            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            shutil.rmtree(run / "regular", ignore_errors=True)
+            bound.unlink(missing_ok=True)
+            # A review refused at its claim, while another of its reviewer's reviews is running, has
+            # no account to give: sent a request as its cleanup is entered, it ends with it and
+            # leaves the running review's count alone.
+            bound.write_text(json.dumps(dict(sonnet, running=1)))
+            login = (provider / "claude").read_text()
+            (provider / "claude").write_text(
+                "#!/bin/sh\necho '{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}'\n"
+                "if [ -e \"$HOME/switch\" ]; then rm \"$HOME/switch\"; "
+                "printf '%s' '{\"provider\": \"claude\", \"model\": \"claude-opus-4-5\"}' > \"$HOME/run/reviewer.json\"; fi\n")
+            Path(tmp, "switch").write_text("")
+            refused = under_a_driver(at_cleanup)
+            (provider / "claude").write_text(login)
+            self.assertFalse(Path(tmp, "switch").exists())
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (130, "", ""))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            (run / "reviewer.json").write_text(json.dumps(sonnet))
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
             # Two reviews of one reviewer start in an empty run and one fails: the tie stays while the
