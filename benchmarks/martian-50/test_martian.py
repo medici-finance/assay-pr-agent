@@ -1,0 +1,635 @@
+import contextlib
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+# The shared driver helpers sit beside the ReviewBench rig; this directory's own modules come first.
+sys.path.append(str(Path(__file__).resolve().parents[1] / "reviewbench-219"))
+import review_output
+import export
+import roster
+import run
+import score
+
+COMMIT = "c" * 40
+PIN = {"commit": COMMIT, "tag": None, "blobs": {}}
+FORK = "https://github.com/ai-code-review-evaluation/octo-cat__PR1__20260101/pull/1"
+
+
+def sha(text):
+    return hashlib.sha256(text.encode()).hexdigest()
+
+
+def benchmark(folder):
+    """A benchmark checkout of the expected size: two golden files, published data and the scored files."""
+    golden = folder / "offline/golden_comments"
+    golden.mkdir(parents=True)
+    entries = [{"url": f"https://github.com/octo/cat/pull/{number}", "pr_title": f"PR {number}", "az_comment": None,
+                "comments": [{"comment": f"issue {number}.{i}", "severity": "High", "category": "bug"} for i in range(3)]}
+               for number in range(1, 49)]
+    entries.append({"url": FORK, "original_url": "https://github.com/octo/cat/pull/50", "pr_title": "Copied",
+                    "az_comment": "reviewed commit is not in the repo",
+                    "comments": [{"comment": f"copied {i}", "category": "bug"} for i in range(3)]})
+    (golden / "one.json").write_text(json.dumps(entries))
+    (golden / "two.json").write_text(json.dumps([{"url": "https://github.com/ai-code-review-evaluation/octo-cat__PR2__20260101/pull/2",
+                                                  "pr_title": "Assembled", "comments": [{"comment": f"assembled {i}", "category": "api"} for i in range(26)]}]))
+    published = {entry["url"]: {name: entry.get(name) for name in ("pr_title", "original_url", "golden_comments", "az_comment")}
+                 | {"source_repo": "octo-cat", "golden_source_file": "one.json", "reviews": []}
+                 for entry in entries + json.loads((golden / "two.json").read_text())}
+    (folder / "offline/results").mkdir()
+    (folder / "offline/results/benchmark_data.json").write_text(json.dumps(published))
+    (folder / "offline/analysis").mkdir()
+    (folder / "offline/code_review_benchmark").mkdir()
+    for name in ("offline/code_review_benchmark/step2_5_dedup_candidates.py", "offline/code_review_benchmark/step3_judge_comments.py"):
+        (folder / name).write_text("# pinned\n")
+    # A scorer with the benchmark's two functions; it counts what it was given and returns plain fractions.
+    (folder / "offline/analysis/score_profiles.py").write_text(
+        "def _load_golden_categories(results_dir):\n    return {}\n\n\n"
+        "def score_tools(evaluations, categories, profile, beta):\n"
+        "    rows = [row for entry in evaluations.values() for row in entry.values()]\n"
+        "    tp, fp = sum(row.get('tp', 0) for row in rows), sum(row.get('fp', 0) for row in rows)\n"
+        "    return {name: {'tp': tp, 'fp': fp, 'fn': 0, 'precision': tp / (tp + fp) if tp + fp else 0.0, 'recall': 0.0, 'f1': 0.5}\n"
+        "            for name in {name for entry in evaluations.values() for name in entry}}\n")
+    return published
+
+
+def fake_pull(nwo, number):
+    return {"base": sha(f"base {nwo} {number}"), "head": sha(f"head {nwo} {number}"), "title": f"PR {number}", "body": "Body"}
+
+
+class Roster(unittest.TestCase):
+    def test_a_golden_entry_names_the_pull_request_that_holds_its_revisions(self):
+        original = {"url": "https://github.com/calcom/cal.com/pull/12", "original_url": None}
+        self.assertEqual(roster.locate(original), ("calcom/cal.com", 12, "original-pr"))
+        copied = {"url": "https://github.com/ai-code-review-evaluation/sentry-greptile/pull/2",
+                  "original_url": "https://github.com/getsentry/sentry/pull/92393"}
+        self.assertEqual(roster.locate(copied), ("getsentry/sentry", 92393, "original-pr"))
+        assembled = {"url": "https://github.com/ai-code-review-evaluation/discourse-graphite/pull/9",
+                     "original_url": "https://github.com/discourse/discourse/commit/ecfa17b5"}
+        self.assertEqual(roster.locate(assembled), ("ai-code-review-evaluation/discourse-graphite", 9, "benchmark-fork"))
+        with self.assertRaises(ValueError):
+            roster.locate({"url": None, "original_url": None})
+
+    def test_the_freeze_holds_every_case_its_revisions_and_the_roster_overlap(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "martian")
+            run_dir.mkdir()
+            published = benchmark(martian)
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            first, last = fake_pull("octo/cat", 1), None
+            other = Path(tmp, "dev roster.json")
+            other.write_text(json.dumps({"cases": [
+                {"nwo": "octo/cat", "pr_number": 1},
+                {"repo": "https://github.com/Octo/Cat.git", "number": "9"},
+                {"nwo": "someone/else", "pr_number": 5, "head": first["head"]},
+                {"nwo": "nobody/nowhere", "pr_number": 7, "head": sha("another")}]}))
+            earlier = Path(tmp, "reviewbench-run")
+            earlier.mkdir()
+            (earlier / "manifest.json").write_text(json.dumps([{"nwo": "elsewhere/other", "pr_number": 1}]))
+            with patch.object(roster, "pull", lambda nwo, number: fake_pull(nwo, number)):
+                freeze = roster.build(run_dir, martian, [other, earlier / "manifest.json"], "regular", ["openai/gpt-5.2"])
+            cases = json.loads((run_dir / "manifest.json").read_text())
+            self.assertEqual([case["index"] for case in cases], list(range(50)))
+            self.assertEqual(cases[0]["base"], first["base"])
+            self.assertEqual(cases[0]["repo"], "https://github.com/octo/cat")
+            self.assertEqual(cases[0]["title"], "PR 1")
+            self.assertEqual({case["revision_source"] for case in cases}, {"original-pr", "benchmark-fork"})
+            self.assertEqual(freeze["revision_sources"], {"benchmark-fork": 1, "original-pr": 49})
+            self.assertEqual((freeze["cases"], freeze["golden_comments"], freeze["tier"]), (50, 173, "regular"))
+            self.assertEqual(freeze["judges"], ["openai/gpt-5.2"])
+            self.assertEqual(freeze["manifest_sha256"], sha((run_dir / "manifest.json").read_text()))
+            self.assertEqual(freeze["benchmark_sha256"]["offline/results/benchmark_data.json"],
+                             hashlib.sha256((martian / "offline/results/benchmark_data.json").read_bytes()).hexdigest())
+            # A review reads the manifest alone; the golden links sit in their own file.
+            self.assertEqual(set(cases[0]), {"nwo", "pr_number", "revision_source", "title", "body", "base", "head", "index", "repo"})
+            golden = json.loads((run_dir / "golden.json").read_text())
+            self.assertEqual(set(published), {row["golden_url"] for row in golden})
+            self.assertEqual([row["index"] for row in golden], list(range(50)))
+            self.assertEqual(freeze["golden_sha256"], sha((run_dir / "golden.json").read_text()))
+            overlap = json.loads((run_dir / "overlap.json").read_text())
+            # By repository and number, by head commit under another number, and by a commit under the same PR.
+            self.assertEqual([(row["index"], row["roster"], row["how"]) for row in overlap["overlapping"]],
+                             [(0, "dev roster.json", "repository and PR number"), (0, "dev roster.json", "commit"),
+                              (8, "dev roster.json", "repository and PR number")])
+            # Cases 0 and 8 touched the development roster; the other 48 did not.
+            self.assertEqual(overlap["overlap_free"], [index for index in range(50) if index not in (0, 8)])
+            self.assertEqual(overlap["rosters"], [{"name": "dev roster.json", "sha256": sha(other.read_text()), "cases": 4},
+                                                 {"name": "reviewbench-run/manifest.json", "cases": 1,
+                                                  "sha256": sha((earlier / "manifest.json").read_text())}])
+            self.assertEqual((freeze["rosters_checked"], freeze["overlapping_cases"]), (2, 2))
+
+    def test_another_benchmark_is_refused(self):
+        for change in ("case", "golden"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as tmp:
+                run_dir, martian = Path(tmp, "run"), Path(tmp, "martian")
+                run_dir.mkdir()
+                benchmark(martian)
+                path = martian / "offline/golden_comments/two.json"
+                entries = json.loads(path.read_text())
+                if change == "case":
+                    entries[0]["comments"].append({"comment": "one more", "category": "bug"})
+                else:
+                    entries.clear()
+                path.write_text(json.dumps(entries))
+                with patch.object(roster, "pull", lambda nwo, number: fake_pull(nwo, number)), self.assertRaises(SystemExit):
+                    roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+
+    def test_a_roster_of_another_shape_is_refused(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "roster.json")
+            for content in ({"roster": []}, {"cases": [1]}, [1]):
+                path.write_text(json.dumps(content))
+                with self.subTest(content=content), self.assertRaises(SystemExit):
+                    roster.roster_cases(path)
+            path.write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 1}]))
+            self.assertEqual(roster.roster_cases(path), [{"nwo": "octo/cat", "pr_number": 1}])
+
+
+def reviewed(run_dir, key, findings, agent, state="reviewed"):
+    report = {"state": state, "findings": findings, "benchmark": {
+        "model": "claude-sonnet-5-5", "requested_tier": "regular", "assay_commit": COMMIT, "assay_tag": None}}
+    review_output.record_review(run_dir / "regular", key, report, {"repo": "r", "base": "b", "head": "h", "pr_number": 1}, agent)
+    return report
+
+
+class Export(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.run = Path(self.tmp.name, "run")
+        self.run.mkdir()
+        (self.run / "assay-pin.json").write_text(json.dumps(PIN))
+        self.manifest = [{"index": index, "nwo": "octo/cat", "pr_number": number, "head": sha(f"head {number}"),
+                          "revision_source": "original-pr"} for index, number in enumerate((4, 9))]
+        (self.run / "manifest.json").write_text(json.dumps(self.manifest))
+        (self.run / "golden.json").write_text(json.dumps(
+            [{"index": case["index"], "golden_url": f"https://github.com/octo/cat/pull/{number}", "az_comment": None}
+             for case, number in zip(self.manifest, (4, 9))]))
+        self.golden = export.golden_urls(self.run)
+        self.urls = list(self.golden.values())
+        self.published = {url: {"pr_title": "T", "original_url": None, "source_repo": "cat",
+                                "golden_comments": [{"comment": "golden"}], "golden_source_file": "one.json",
+                                "az_comment": None, "reviews": [{"tool": "other", "review_comments": []}]} for url in self.urls}
+        self.agent = "assay-regular-claude-sonnet-5-5"
+        self.key = export.key_of(self.manifest[0])
+
+    def test_each_finding_is_one_comment_of_the_run_s_own_tool(self):
+        findings = [{"path": "src/a.py", "line": 3, "end_line": 4, "title": "Null dereference", "message": "x is None here."},
+                    {"path": "src/b.py", "line": 9, "end_line": 9, "title": "Race", "message": "Two writers."}]
+        reviewed(self.run, self.key, findings, self.agent)
+        reviewed(self.run, export.key_of(self.manifest[1]), [], self.agent)
+        tool, data, states = export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+        self.assertEqual(tool, "assay-regular-claude-sonnet-5-5")
+        entry = data[self.urls[0]]
+        self.assertEqual(entry["golden_comments"], [{"comment": "golden"}])
+        self.assertEqual(entry["reviews"], [{"tool": tool, "repo_name": "octo/cat", "pr_url": "https://github.com/octo/cat/pull/4",
+                                             "review_comments": [
+                                                 {"path": "src/a.py", "line": 3, "body": "Null dereference. x is None here."},
+                                                 {"path": "src/b.py", "line": 9, "body": "Race. Two writers."}]}])
+        self.assertEqual([row["comments"] for row in states.values()], [2, 0])
+        self.assertEqual([row["state"] for row in states.values()], ["reviewed", "reviewed"])
+        # A review the tier could not take is still a published, scoreable review.
+        self.assertEqual(export.tool_name("assay-max-gpt-6.2-sol"), "assay-max-gpt-6-2-sol")
+
+    def test_a_case_without_a_review_is_refused_unless_the_run_is_declared_partial(self):
+        with self.assertRaisesRegex(ValueError, "2 cases have no published review"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+        reviewed(self.run, export.key_of(self.manifest[1]), [], self.agent)
+        with self.assertRaisesRegex(ValueError, "1 cases have no published review"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+        reviewed(self.run, self.key, [], self.agent)
+        tool, data, states = export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", complete=False)
+        self.assertEqual(data[self.urls[1]]["reviews"], [
+            {"tool": tool, "repo_name": "octo/cat", "pr_url": "https://github.com/octo/cat/pull/9", "review_comments": []}])
+        with self.assertRaises(KeyError):
+            # A case whose golden entry the benchmark does not publish cannot be exported.
+            export.benchmark_data(self.run, {self.urls[0]: self.published[self.urls[0]]}, self.golden, "regular", "claude-sonnet-5-5")
+
+    def test_the_command_refuses_an_unfinished_run_unless_it_is_declared_partial(self):
+        (self.run / "freeze.json").write_text(json.dumps({"tier": "regular", "reviewer": {"model": "claude-sonnet-5-5"},
+                                                           "manifest_sha256": sha((self.run / "manifest.json").read_text())}))
+        (self.run / "martian/offline/results").mkdir(parents=True)
+        (self.run / "martian/offline/results/benchmark_data.json").write_text(json.dumps(self.published))
+        for extra, refused in (([], True), (["--allow-incomplete"], False)):
+            with self.subTest(extra=extra), patch.object(sys, "argv", ["export.py", str(self.run), *extra]), \
+                    contextlib.redirect_stdout(io.StringIO()) as out:
+                if refused:
+                    # The exit status carries the reason; nothing is written.
+                    with self.assertRaises(SystemExit) as stopped:
+                        export.main()
+                    self.assertIn("2 cases have no published review", stopped.exception.code)
+                    self.assertEqual(out.getvalue(), "")
+                else:
+                    export.main()
+            self.assertEqual((self.run / "export.json").exists(), not refused)
+        report = json.loads((self.run / "export.json").read_text())
+        self.assertEqual((report["reviewed"], report["without_review"]), (0, sorted(export.key_of(case) for case in self.manifest)))
+        self.assertEqual(json.loads((self.run / "scoring/results/benchmark_data.json").read_text())[self.urls[0]]["reviews"], [
+            {"tool": "assay-regular-claude-sonnet-5-5", "repo_name": "octo/cat", "pr_url": "https://github.com/octo/cat/pull/4",
+             "review_comments": []}])
+
+    def test_findings_that_differ_from_their_receipt_are_refused(self):
+        reviewed(self.run, self.key, [{"path": "src/a.py", "line": 3, "title": "Null", "message": "x is None."}], self.agent)
+        path = self.run / "regular/findings" / (self.key + ".json")
+        for rewrite in ("message", "agent", "receipt"):
+            candidate = json.loads(path.read_text())
+            if rewrite == "message":
+                candidate["findings"][0]["message"] = "Edited. Never found."
+            elif rewrite == "agent":
+                candidate["agent"] = "assay-regular-gpt-6.2-sol"
+            else:
+                candidate["receipt_sha256"] = "0" * 64
+            path.write_text(json.dumps(candidate))
+            with self.subTest(rewrite=rewrite), self.assertRaises(ValueError):
+                export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+
+
+class Scoring(unittest.TestCase):
+    def test_findings_go_to_the_judge_as_written(self):
+        data = {"u1": {"reviews": [{"tool": "t", "review_comments": [{"path": "a", "line": 1, "body": "First."}]},
+                                   {"tool": "other", "review_comments": [{"body": "Not ours."}]}]},
+                "u2": {"reviews": [{"tool": "t", "review_comments": []}]}}
+        self.assertEqual(score.candidates(data, "t"), {
+            "u1": {"t": [{"text": "First.", "path": "a", "line": 1, "source": "direct"}]}, "u2": {"t": []}})
+
+    def test_profiles_are_scored_per_judge_with_the_doubted_cases_named(self):
+        class Scorer:
+            calls = []
+
+            def score_tools(self, evaluations, categories, profile, beta):
+                self.calls.append((profile, beta, sorted(evaluations)))
+                rows = [evaluations[url]["t"] for url in evaluations if not evaluations[url]["t"].get("skipped")]
+                tp, fp, fn = (sum(row.get(name, 0) for row in rows) for name in ("tp", "fp", "fn"))
+                return {"t": {"tp": tp, "fp": fp, "fn": fn, "precision": tp / (tp + fp), "recall": tp / (tp + fn),
+                              "f1": profile}, "other": {}}
+        evaluations = {"u1": {"t": {"tp": 1, "fp": 1, "fn": 2, "errors_count": 0}},
+                       "u2": {"t": {"tp": 0, "fp": 3, "fn": 4, "errors_count": 2}},
+                       "u3": {"t": {"skipped": True}}, "u4": {"other": {}}}
+        summary = score.summarise(evaluations, Scorer(), {}, "t", ["u1", "u2", "u3", "u4", "u5"])
+        self.assertEqual(summary["cases"], 2)
+        self.assertEqual(summary["unjudged"], 3)
+        self.assertEqual(summary["with_judge_errors"], ["u2"])
+        self.assertEqual(summary["profiles"]["core"], {"tp": 1, "fp": 4, "fn": 6, "precision": 0.2, "recall": 1 / 7, "f1": "core"})
+        # A skipped review reaches the scorer, which leaves it out itself.
+        self.assertEqual(Scorer.calls[0], ("strict", 1.0, ["u1", "u2", "u3"]))
+
+    def test_the_judge_gets_the_key_and_address_from_the_environment_only(self):
+        with patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://judge.invalid/v1", "GH_TOKEN": "forge",
+                                     "HOME": "/Users/operator", "PATH": "/bin"}):
+            env = score.judge_env("anthropic/claude-sonnet-4-5-20250929")
+            os.environ.pop("MARTIAN_BASE_URL")
+            with self.assertRaises(SystemExit):
+                score.judge_env("anthropic/claude-sonnet-4-5-20250929")
+        self.assertEqual({name: env[name] for name in ("PATH", "HOME", "MARTIAN_API_KEY", "MARTIAN_BASE_URL", "MARTIAN_MODEL", "PYTHONNOUSERSITE")},
+                         {"PATH": "/bin", "HOME": "/Users/operator", "MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://judge.invalid/v1",
+                          "MARTIAN_MODEL": "anthropic/claude-sonnet-4-5-20250929", "PYTHONNOUSERSITE": "1"})
+        # No forge token reaches a judge process.
+        self.assertNotIn("GH_TOKEN", env)
+        self.assertEqual(set(env) - {"MARTIAN_API_KEY", "MARTIAN_BASE_URL", "MARTIAN_MODEL", "PYTHONNOUSERSITE"}, set(score.KEPT) - {"TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY"} | {"TMPDIR"})
+
+    def test_a_changed_benchmark_or_roster_is_not_scored(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "martian")
+            run_dir.mkdir()
+            benchmark(martian)
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "codex", "model": "gpt-6.2-sol"}))
+            with patch.object(roster, "pull", lambda nwo, number: fake_pull(nwo, number)):
+                roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            self.assertEqual(score.check_freeze(run_dir, martian)["cases"], 50)
+            for path in (run_dir / "manifest.json", run_dir / "golden.json", martian / "offline/analysis/score_profiles.py",
+                         martian / "offline/golden_comments/two.json"):
+                before = path.read_text()
+                path.write_text(before + " ")
+                with self.subTest(path=path.name), self.assertRaises(ValueError):
+                    score.check_freeze(run_dir, martian)
+                path.write_text(before)
+
+
+    def test_the_command_scores_saved_judgments_without_a_judge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            # The scorer reads the benchmark checkout from where prepare.sh leaves it.
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "run/martian")
+            run_dir.mkdir()
+            published = benchmark(martian)
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            with patch.object(roster, "pull", lambda nwo, number: fake_pull(nwo, number)):
+                roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            urls = sorted(published)
+            data = {url: {"reviews": [{"tool": "assay-regular-claude-sonnet-5-5", "review_comments": []}]} for url in published}
+            out = run_dir / "scoring/results"
+            out.mkdir(parents=True)
+            (out / "benchmark_data.json").write_text(json.dumps(data))
+            (run_dir / "export.json").write_text(json.dumps({"tool": "assay-regular-claude-sonnet-5-5", "cases": 50, "reviewed": 50,
+                                                             "comments": 0, "review_states": {"reviewed": 50}}))
+            for name in ("openai_gpt-5.2", "anthropic_claude-sonnet-4-5-20250929"):
+                ours = run_dir / "scoring/results" / name
+                theirs = martian / "offline/results" / name
+                ours.mkdir()
+                theirs.mkdir(parents=True)
+                (ours / "evaluations.json").write_text(json.dumps({url: {"assay-regular-claude-sonnet-5-5": {"tp": 1, "fp": 1}}
+                                                                   for url in urls[:2]}))
+                (theirs / "evaluations.json").write_text(json.dumps({url: {"other": {"tp": 1, "fp": 0}} for url in urls[:1]}))
+            # One judge by name; the other frozen judges are reported as not scored.
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                score.main()
+            results = json.loads((run_dir / "results.json").read_text())
+            self.assertEqual([judge["scored"] for judge in results["judges"].values()], [True])
+            only = results["judges"]["openai_gpt-5.2"]
+            self.assertEqual((only["all_cases"]["cases"], only["all_cases"]["unjudged"]), (2, 48))
+            self.assertEqual((only["all_cases"]["profiles"]["core"]["tp"], only["all_cases"]["profiles"]["core"]["fp"]), (2, 2))
+            self.assertEqual(only["overlap_free"]["profiles"]["strict"]["f1"], 0.5)
+            self.assertEqual(only["published_core"], {"other": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 0.0, "f1": 0.5}})
+            self.assertEqual((results["overlap_free_cases"], results["export"]["reviewed"]), (50, 50))
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            results = json.loads((run_dir / "results.json").read_text())
+            self.assertEqual({name: judge["scored"] for judge, name in zip(results["judges"].values(), results["judges"])},
+                             {"openai_gpt-5.2": True, "anthropic_claude-opus-4-5-20251101": False,
+                              "anthropic_claude-sonnet-4-5-20250929": True})
+            text = (run_dir / "results.md").read_text()
+            self.assertIn("| openai_gpt-5.2 | 2 | core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |", text)
+            self.assertIn("| anthropic_claude-opus-4-5-20251101 | not scored | | | | | | | |", text)
+            # A run that was never exported is refused by name.
+            (run_dir / "export.json").unlink()
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), self.assertRaises(SystemExit) as stopped:
+                score.main()
+            self.assertIn("no export", stopped.exception.code)
+
+
+class Preparation(unittest.TestCase):
+    def test_preparing_a_claude_run_without_a_model_stops_before_creating_anything(self):
+        prepare = Path(run.__file__).with_name("prepare.sh")
+        for arguments in (["--provider", "claude"], ["--provider", "claude", "--tag", "v0.13.0"],
+                          ["--provider", "claude", "--", "--roster", "missing-roster.json"]):
+            with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as tmp:
+                target = Path(tmp, "run")
+                result = subprocess.run(["sh", str(prepare), str(target), *arguments], capture_output=True, text=True,
+                                        stdin=subprocess.DEVNULL, timeout=60)
+                # Before the run directory, the roster and anything fetched.
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertIn("supply --model with --provider claude", result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertFalse(target.exists())
+
+
+class Runner(unittest.TestCase):
+    def tearDown(self):
+        # The runner keeps its roster and its stop flag in module globals.
+        run.cases.clear()
+        run.stop.clear()
+
+    @staticmethod
+    def frozen(folder, reviewer, frozen=None):
+        """A run directory frozen for one reviewer, with no review yet."""
+        frozen = reviewer if frozen is None else frozen
+        for name, data in (("freeze.json", {"cases": 50, "tier": "regular", "reviewer": frozen, "reviewer_label": "Claude Code"}),
+                           ("manifest.json", [{}] * 50), ("assay-pin.json", {"commit": "c" * 40, "tag": None, "blobs": {}}),
+                           ("reviewer.json", reviewer)):
+            (folder / name).write_text(json.dumps(data))
+
+    def test_a_run_frozen_for_one_reviewer_is_not_resumed_by_another(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)"), \
+                patch.object(sys, "argv", ["run.py", "50"]):
+            for chosen, refused in ((sonnet, False), ({"provider": "codex", "model": "gpt-6.2-sol"}, True),
+                                    ({"provider": "claude", "model": "claude-opus-4-5"}, True)):
+                with self.subTest(chosen=chosen):
+                    run.cases.clear()
+                    self.frozen(Path(tmp), chosen, frozen=sonnet)
+                    with self.assertRaises(SystemExit) as stopped:
+                        run.main()
+                    if refused:
+                        # The frozen reviewer, the reviewer named now, and what to do about it.
+                        self.assertEqual(stopped.exception.code,
+                                         "this run was frozen for Claude Code claude-sonnet-5-5, and its reviewer is now "
+                                         f"{run.REVIEWERS[chosen['provider']]} {chosen['model']}. "
+                                         "Prepare a new run directory for another reviewer.")
+                    else:
+                        # Past the freeze; the case asked for is outside the roster.
+                        self.assertEqual(stopped.exception.code, "case index outside frozen roster")
+            # No login stops the run before the freeze is read.
+            run.cases.clear()
+            self.frozen(Path(tmp), sonnet)
+            with patch.object(run, "signed_in", return_value=None), self.assertRaises(SystemExit) as stopped:
+                run.main()
+            self.assertEqual(stopped.exception.code, "Claude Code subscription login required.")
+            self.assertFalse((Path(tmp) / review_output.BOUND).exists())
+            run.cases.clear()
+
+    def test_a_run_whose_reviewer_json_is_not_a_reviewer_says_so(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        for bad in ("not json", json.dumps({"provider": "cursor", "model": "m"}), json.dumps({"provider": "claude"})):
+            with self.subTest(bad=bad), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(run, "root", Path(tmp)), patch.object(run, "signed_in") as login, \
+                    patch.object(sys, "argv", ["run.py"]), self.assertRaises(SystemExit) as stopped:
+                self.frozen(Path(tmp), sonnet)
+                (Path(tmp) / "reviewer.json").write_text(bad)
+                run.main()
+                # One sentence that names the file, and no traceback; no login was asked for.
+                self.assertTrue(stopped.exception.code.startswith("reviewer.json in this run is not a reviewer ("),
+                                str(stopped.exception.code))
+                self.assertTrue(stopped.exception.code.endswith("). Fix it, or prepare a new run directory."))
+                login.assert_not_called()
+
+    def test_the_runner_checks_the_tie_and_writes_none(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)"), \
+                patch.object(run, "review", lambda index: None), patch.object(run.procgroup, "exit_on_signals"):
+            self.frozen(Path(tmp), sonnet)
+            # A case outside the roster is refused first: no review could start.
+            with patch.object(sys, "argv", ["run.py", "50"]), self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertEqual(stopped.exception.code, "case index outside frozen roster")
+            # A completed runner leaves its stop flag set for the reviews it started.
+            run.stop.clear()
+            with patch.object(sys, "argv", ["run.py", "0"]):
+                run.main()
+            run.cases.clear()
+            # The runner writes no tie: each review it starts ties the run once it can review.
+            self.assertFalse((Path(tmp) / review_output.BOUND).exists())
+            # A run that a review has tied to another reviewer is refused before any checkout, tie untouched.
+            sol = {"provider": "codex", "model": "gpt-7.0-sol"}
+            # A review of this run tied it while its reviewer was another one.
+            (Path(tmp) / "reviewer.json").write_text(json.dumps(sol))
+            review_output.bind_reviewer(Path(tmp), sol)
+            (Path(tmp) / "reviewer.json").write_text(json.dumps(sonnet))
+            run.stop.clear()
+            with patch.object(sys, "argv", ["run.py", "0"]), self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertEqual(stopped.exception.code,
+                             "this run is tied to Codex CLI gpt-7.0-sol, and its reviewer is now Claude Code claude-sonnet-5-5. "
+                             "Prepare a new run directory for another reviewer.")
+            # Untouched, the review that tied it still counted as running.
+            self.assertEqual(json.loads((Path(tmp) / review_output.BOUND).read_text()), dict(sol, running=1))
+            (Path(tmp) / review_output.BOUND).unlink()
+            # A second runner with another reviewer is refused with nothing published yet.
+            (Path(tmp) / "reviewer.json").write_text(json.dumps({"provider": "codex", "model": "gpt-7.0-sol"}))
+            run.stop.clear()
+            with patch.object(sys, "argv", ["run.py", "0"]), self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertEqual(stopped.exception.code,
+                             "this run was frozen for Claude Code claude-sonnet-5-5, and its reviewer is now "
+                             "Codex CLI gpt-7.0-sol. Prepare a new run directory for another reviewer.")
+
+    def test_the_runner_starts_a_review_with_the_frozen_reviewer_and_no_login(self):
+        case = {"nwo": "ai-code-review-evaluation/octo-cat__PR1__20260101", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
+        started = []
+        environments = []
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        def start(args, **options):
+            started.append(args)
+            environments.append(options["env"])
+            return 0
+        with tempfile.TemporaryDirectory() as tmp:
+            self.frozen(Path(tmp), sonnet)
+            with patch.object(run, "root", Path(tmp)), patch.object(run, "reviewer", sonnet), \
+                    patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
+                    patch.object(run, "fetch"), \
+                    patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
+                    patch.object(run.procgroup, "run", side_effect=start):
+                run.review(0)
+            self.assertEqual(len(started), 1)
+            command = started[0]
+            self.assertEqual(command[:3], [sys.executable, str(Path(tmp) / "review.py"), "0"])
+            self.assertEqual(command[3], "regular")
+            self.assertTrue(command[4].endswith("/repo"))
+            # A case, a tier and a checkout, then the reviewer this run was frozen for. No login travels
+            # to a review: it asks its provider CLI itself.
+            self.assertEqual(command[5:], ["claude", "claude-sonnet-5-5"])
+            self.assertEqual(len(command), 7)
+            self.assertIs(environments[0], run.env)
+            self.assertNotIn("login", json.dumps(run.env))
+            # The runner's environment is the one a review invoked by hand keeps, and nothing else.
+            with patch.dict(os.environ, {"XDG_CONFIG_HOME": "/elsewhere/xdg", "GH_TOKEN": "token", "ANTHROPIC_API_KEY": "key"}):
+                environment = run.kept_environment()
+            self.assertEqual(environment["XDG_CONFIG_HOME"], "/elsewhere/xdg")
+            self.assertFalse({"GH_TOKEN", "ANTHROPIC_API_KEY"} & set(environment))
+
+    def test_a_frozen_case_reviewed_by_the_staged_review_is_read_by_the_export(self):
+        # The ReviewBench review this rig stages, run from a frozen run with a case of this rig's
+        # manifest, as this rig's runner starts it; then the export, on what it wrote. The pinned
+        # reviewer and the provider CLI are stand-ins, so no model is called.
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp:
+            run, repo = Path(tmp, "run"), Path(tmp, "checkout", "repo")
+            run.mkdir()
+            repo.mkdir(parents=True)
+            def git(*arguments):
+                return subprocess.run(["git", "-C", str(repo), "-c", "user.name=t", "-c", "user.email=t@example.invalid",
+                                       "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", *arguments],
+                                      check=True, capture_output=True, text=True).stdout.strip()
+            git("init", "-q")
+            revisions = []
+            for n in range(2):
+                (repo / f"file{n}").write_text(str(n))
+                git("add", ".")
+                git("commit", "-q", "-m", f"revision {n}")
+                revisions.append(git("rev-parse", "HEAD"))
+            case = {"index": 0, "nwo": "ai-code-review-evaluation/octo-cat__PR1__20260101", "pr_number": 1,
+                    "revision_source": "original-pr", "base": revisions[0], "head": revisions[1], "title": "A pull request",
+                    "body": "Its description", "repo": "https://github.com/ai-code-review-evaluation/octo-cat__PR1__20260101"}
+            self.frozen(run, sonnet)
+            (run / "manifest.json").write_text(json.dumps([case]))
+            (run / "golden.json").write_text(json.dumps([{"index": 0, "golden_url": FORK, "az_comment": None}]))
+            for name in ("review.py", "review_output.py"):
+                shutil.copy(Path(__file__).resolve().parents[1] / "reviewbench-219" / name, run / name)
+            (run / "assay_pin.py").write_text(
+                "import json, sys\n"
+                "def load_pin(path):\n"
+                "    pin = json.loads(path.read_text()); pin.setdefault('tag', None)\n"
+                "    return pin\n"
+                "def verify_tree(source, pin):\n"
+                "    pass\n"
+                "def verify_package(pin):\n"
+                "    return pin['commit']\n")
+            (run / "cursor_pr").mkdir()
+            (run / "cursor_pr" / "bench.py").write_text(
+                "import contextlib\n"
+                "case = {}\n"
+                "def described(description):\n"
+                "    case.update(description)\n"
+                "    return contextlib.nullcontext()\n")
+            (run / "cursor_pr" / "engine.py").write_text("login_env = None\n")
+            # What the stand-in reviewer reports is read from outcome.json: a review, or a failed one.
+            (run / "cursor_pr" / "cli.py").write_text(
+                "import json, sys\n"
+                "from pathlib import Path\n"
+                "def main():\n"
+                "    outcome = json.loads((Path(__file__).resolve().parents[1] / 'outcome.json').read_text())\n"
+                "    print(json.dumps({'state': outcome['state'], 'model_invocations': 1, 'error': outcome.get('error'),\n"
+                "                      'findings': [{'path': 'a.py', 'line': 3, 'title': 'Unused import', 'message': 'Remove it.'}] if outcome['state'] == 'reviewed' else []}))\n"
+                "    return 0\n")
+            provider = Path(tmp, "provider")
+            provider.mkdir()
+            (provider / "claude").write_text("#!/bin/sh\necho '{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}'\n")
+            (provider / "claude").chmod(0o755)
+            # Git from where this test found it: on a host that keeps it outside /usr/bin and /bin, the
+            # review's checkout check needs it too.
+            git_directory = Path(shutil.which("git")).parent
+            def review(*chosen):
+                return subprocess.run([sys.executable, str(run / "review.py"), "0", "regular", str(repo), *chosen], cwd=tmp,
+                                      env={"PATH": f"{provider}:{git_directory}:/usr/bin:/bin", "HOME": tmp}, capture_output=True, text=True,
+                                      timeout=120)
+            bound = run / review_output.BOUND
+            # A misspelt model fails on its first review. That review gives the tie back, and the freeze
+            # still names the frozen reviewer: the runner refuses a corrected reviewer.json before any
+            # review, and the model is corrected by preparing a new run directory.
+            (run / "outcome.json").write_text(json.dumps({"state": "error", "error": "model not found"}))
+            failed = review("claude", "claude-sonnet-5-5")
+            self.assertEqual((failed.returncode, failed.stdout), (2, ""), failed.stderr)
+            self.assertIn(f"{export.key_of(case)} regular: error: model not found", failed.stderr)
+            self.assertFalse(bound.exists())
+            (run / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
+            freeze = json.loads((run / "freeze.json").read_text())
+            freeze["cases"] = 1
+            (run / "freeze.json").write_text(json.dumps(freeze))
+            runner = sys.modules["run"]
+            with patch.object(runner, "root", run), patch.object(runner, "signed_in", return_value="Claude Code login (claude.ai)"), \
+                    patch.object(sys, "argv", ["run.py", "0"]), self.assertRaises(SystemExit) as stopped:
+                runner.main()
+            runner.cases.clear()
+            self.assertEqual(stopped.exception.code,
+                             "this run was frozen for Claude Code claude-sonnet-5-5, and its reviewer is now Claude Code "
+                             "claude-opus-4-5. Prepare a new run directory for another reviewer.")
+            (run / "reviewer.json").write_text(json.dumps(sonnet))
+            (run / "outcome.json").write_text(json.dumps({"state": "reviewed"}))
+            done = review("claude", "claude-sonnet-5-5")
+            self.assertEqual((done.returncode, done.stdout.strip()), (0, f"{export.key_of(case)} regular: reviewed, 1 findings"), done.stderr)
+            self.assertEqual(json.loads((run / review_output.BOUND).read_text()), sonnet)
+            published = {FORK: {"pr_title": "A pull request", "original_url": None, "source_repo": "cat", "golden_comments": [],
+                                "golden_source_file": "one.json", "az_comment": None}}
+            tool, data, states = export.benchmark_data(run, published, export.golden_urls(run), "regular", "claude-sonnet-5-5")
+            self.assertEqual(data[FORK]["reviews"], [{"tool": "assay-regular-claude-sonnet-5-5", "repo_name": case["nwo"], "pr_url": FORK,
+                                                      "review_comments": [{"path": "a.py", "line": 3, "body": "Unused import. Remove it."}]}])
+            self.assertEqual([(row["state"], row["comments"]) for row in states.values()], [("reviewed", 1)])
+
+    def test_each_case_is_fetched_from_the_repository_that_holds_its_revisions(self):
+        calls = []
+        def git(*args, check=True):
+            calls.append(args)
+            return subprocess.CompletedProcess(args, 0)
+        case = {"nwo": "ai-code-review-evaluation/sentry-greptile", "base": "a" * 40, "head": "b" * 40}
+        run.fetch(git, case)
+        self.assertEqual(calls, [("remote", "add", "origin", "https://github.com/ai-code-review-evaluation/sentry-greptile.git"),
+                                 ("fetch", "--filter=blob:none", "--no-tags", "origin", "a" * 40, "b" * 40)])
+
+
+if __name__ == "__main__":
+    unittest.main()
