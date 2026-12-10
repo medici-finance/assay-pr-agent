@@ -45,8 +45,9 @@ def reviewers_so_far(root):
     written = set()
     for tier in ("regular", "max"):
         for candidate_path in sorted((Path(root) / tier / "findings").glob("*.json")):
-            candidate = json.loads(candidate_path.read_text())
             try:
+                # The publication is read here too, so one that is truncated is named with its case.
+                candidate = json.loads(candidate_path.read_text())
                 # Each publication names the exact receipt it was scored from. What it names is
                 # checked inside this block before any of it is used to build a path, so a damaged one
                 # is named, not a traceback, and an attempt ID cannot reach outside its own directory.

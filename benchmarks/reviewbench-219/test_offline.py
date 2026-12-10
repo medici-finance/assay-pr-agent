@@ -1047,19 +1047,23 @@ class ReviewerConfiguration(unittest.TestCase):
                 review_output.reviewers_so_far(root)
             self.assertTrue(str(refused.exception).startswith("the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not"))
         with tempfile.TemporaryDirectory() as tmp:
-            # A restored run whose published review names no usable attempt, or is not a review: the same
-            # sentence, at startup as in a scan, and not a traceback. An attempt ID has to be the ID:
-            # a path that happens to lead to the receipt is refused.
+            # A restored run whose published review is truncated, names no usable attempt, or is not a
+            # review: the same sentence, at startup as in a scan, and not a traceback. An attempt ID has
+            # to be the ID: a path that happens to lead to the receipt is refused.
             root = Path(tmp)
             path = root / "regular" / "findings" / ("octo_cat_1-" + "b" * 8 + ".json")
             self.published(root)
             good = json.loads(path.read_text())
             def damaged(value):
+                if isinstance(value, str):
+                    # Not JSON at all: a publication truncated where it was written or restored.
+                    path.write_text(value)
+                    return
                 path.write_text(json.dumps(value))
             for value in (dict(good, receipt_attempt=None), dict(good, receipt_attempt=5), dict(good, receipt_attempt="short"),
                           dict(good, receipt_attempt="G" * 32), dict(good, receipt_sha256=None), [good], "a review", 5,
                           # One that would resolve to the receipt itself, by a path and not by its ID.
-                          dict(good, receipt_attempt="./" + "a" * 32)):
+                          dict(good, receipt_attempt="./" + "a" * 32), '{"agent": "assay-regular-gpt-6.2-sol", "findings": ['):
                 with self.subTest(value=value):
                     damaged(value)
                     message = "the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not the one its findings were " \
