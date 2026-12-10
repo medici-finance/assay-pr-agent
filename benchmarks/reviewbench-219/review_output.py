@@ -86,21 +86,48 @@ def check_run(root, reviewer):
 
 
 # The file that ties a run to the first reviewer to start a review in it, and the lock a claimer
-# holds while it writes it. The tie is claimed before any model work, so two reviews of one empty
-# run cannot each be the first.
+# holds while it claims, publishes or gives it back. The tie is claimed before any model work, so
+# two reviews of one empty run cannot each be the first.
 BOUND = "reviewer-bound.json"
 CLAIM = "reviewer-bound.lock"
 
 
+def tied_message(bound, reviewer):
+    return (f"this run is tied to {REVIEWERS[bound['provider']]} {bound['model']}, and its reviewer is now "
+            f"{REVIEWERS[reviewer['provider']]} {reviewer['model']}. "
+            "Prepare a new run directory for another reviewer.")
+
+
+def read_tie(path):
+    """The reviewer a run is tied to and how many of its reviews are running, as (reviewer, count).
+    The count is in the tie only while some are."""
+    try:
+        value = json.loads(path.read_text())
+        running = value.get("running", 0)
+        reviewer = validate_reviewer({name: value[name] for name in ("provider", "model")})
+        if type(running) is not int or running < 0:
+            raise ValueError
+    except (ValueError, TypeError, KeyError, AttributeError):
+        raise ValueError(f"{BOUND} in this run is not a reviewer. Restore it, or prepare a new run directory.") from None
+    return reviewer, running
+
+
+def write_tie(path, value):
+    """The tie is published whole or not at all, so an interruption leaves no partial claim to repair."""
+    temporary = path.with_name("." + BOUND + ".pending")
+    temporary.write_bytes(json_bytes(value))
+    os.replace(temporary, path)
+
+
 def bind_reviewer(root, reviewer):
-    """Tie a run to one reviewer before a review starts in it, and refuse to add another.
+    """Tie a run to one reviewer before a review starts in it, refuse to add another, and count the
+    review among those of that reviewer running in it, for `end_review` to give back.
 
     The run's reviewer.json must still name that reviewer when the tie is claimed, whether the run
     is tied there or already was. A run directory that holds reviews from before it was tied is
     judged by those."""
     path = Path(root) / BOUND
-    # One claimer at a time. The system releases the lock if a claimer is killed, and the tie is
-    # published whole or not at all, so an interruption leaves no partial claim to repair.
+    # One claimer at a time. The system releases the lock if a claimer is killed.
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
         # reviewer.json is read again under the claim, in a tied run as in an untied one, so a choice
@@ -108,12 +135,16 @@ def bind_reviewer(root, reviewer):
         if load_reviewer(root) != reviewer:
             raise ValueError("reviewer.json changed while this review was starting, so its reviews would not all come "
                              "from one reviewer. Start the review again.")
-        if not path.exists():
+        if path.exists():
+            bound, running = read_tie(path)
+            if bound != reviewer:
+                raise ValueError(tied_message(bound, reviewer))
+            value = dict(bound, running=running + 1)
+        else:
             # A run directory with reviews from before it was tied is judged by those, once.
             check_reviewer(root, reviewer)
-            temporary = path.with_name("." + BOUND + ".pending")
-            temporary.write_bytes(json_bytes(reviewer))
-            os.replace(temporary, path)
+            value = dict(reviewer, running=1)
+        write_tie(path, value)
     check_tie(root, reviewer)
 
 
@@ -123,14 +154,9 @@ def check_tie(root, reviewer):
     path = Path(root) / BOUND
     if not path.exists():
         return
-    try:
-        bound = validate_reviewer(json.loads(path.read_text()))
-    except ValueError:
-        raise ValueError(f"{BOUND} in this run is not a reviewer. Restore it, or prepare a new run directory.") from None
+    bound, _ = read_tie(path)
     if bound != reviewer:
-        raise ValueError(f"this run is tied to {REVIEWERS[bound['provider']]} {bound['model']}, and its reviewer is now "
-                         f"{REVIEWERS[reviewer['provider']]} {reviewer['model']}. "
-                         "Prepare a new run directory for another reviewer.")
+        raise ValueError(tied_message(bound, reviewer))
 
 
 def publish_review(root, reviewer, directory, key, report, pr, agent):
@@ -143,28 +169,43 @@ def publish_review(root, reviewer, directory, key, report, pr, agent):
         return record_review(directory, key, report, pr, agent)
 
 
-def release_reviewer(root, reviewer):
-    """Give back the tie of a run that holds no published review, when a review of its reviewer ends
-    without one: a misspelt model can then be corrected in reviewer.json and the run starts again.
-    A run that has published a review keeps its tie, and so does a tie another reviewer holds."""
+def end_review(root, reviewer, published):
+    """Take account of a review that claimed its run's tie and has now ended.
+
+    One that published a review gives up its claim, and nothing else: no receipt is read. One that
+    published nothing gives up its claim too; when it is the last of its reviewer's reviews running,
+    and the run holds no published review, it gives the tie back as well, so a misspelt model can be
+    corrected in reviewer.json and the run started again. While another of its reviewer's reviews is
+    running the tie stays, so a review started in that time cannot take the run from it. A tie
+    another reviewer holds is not touched. A review killed hard never gives up its claim, and an
+    unpublished run then keeps its tie."""
     path = Path(root) / BOUND
     if not path.exists():
         return
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
         try:
-            bound = validate_reviewer(json.loads(path.read_text())) if path.exists() else None
+            bound, running = read_tie(path)
         except ValueError:
             # Not a reviewer: left as it is, for check_tie to name.
             return
+        if bound != reviewer or running <= 0:
+            return
+        running -= 1
+        if running or published:
+            # The count is in the tie only while some are.
+            write_tie(path, dict(bound, running=running) if running else bound)
+            return
         try:
-            published = reviewers_so_far(root)
+            empty = not reviewers_so_far(root)
         except ValueError:
             # A published review whose receipt cannot be read: the run is not empty, and this is not
             # the place that says so.
             return
-        if bound == reviewer and not published:
+        if empty:
             path.unlink()
+        else:
+            write_tie(path, bound)
 
 
 def signed_in(provider, env):
