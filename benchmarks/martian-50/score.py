@@ -214,6 +214,25 @@ def markdown(results):
     return "\n".join(lines) + "\n"
 
 
+def checked_export(run, freeze):
+    """The export's data and its tool, once the export is checked against the freeze and the data
+    against the export: one made from anything else, or cut short, is neither judged nor scored."""
+    if not (run / "export.json").exists():
+        sys.exit("this run has no export; run export.py before scoring it")
+    # The export names the roster, the golden links and the benchmark it was verified against and
+    # made from. One made from any other, as another run's copied in, is not scored.
+    exported = json.loads((run / "export.json").read_text())
+    if any(exported.get(name) != freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")):
+        sys.exit("the export was not made from this run's frozen roster, golden links and benchmark; run export.py again")
+    # The export's record is bound to the data written with it. An export cut short after it replaced
+    # the data leaves the record of the export before, whose counts would be reported of the new data.
+    data = (run / "scoring/results/benchmark_data.json").read_bytes()
+    if hashlib.sha256(data).hexdigest() != exported.get("data_sha256"):
+        sys.exit("the export's data is not the data its record was made with, as after an export cut short; run export.py again")
+    data = json.loads(data)
+    return data, data[next(iter(data))]["reviews"][0]["tool"]
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
@@ -228,20 +247,7 @@ def main():
     if any(model not in freeze["judges"] for model in models):
         sys.exit("a judge is not in the freeze")
     names = judge_names(models)
-    if not (run / "export.json").exists():
-        sys.exit("this run has no export; run export.py before scoring it")
-    # The export names the roster, the golden links and the benchmark it was verified against and
-    # made from. One made from any other, as another run's copied in, is not scored.
-    exported = json.loads((run / "export.json").read_text())
-    if any(exported.get(name) != freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")):
-        sys.exit("the export was not made from this run's frozen roster, golden links and benchmark; run export.py again")
-    # The export's record is bound to the data written with it. An export cut short after it replaced
-    # the data leaves the record of the export before, whose counts would be reported of the new data.
-    data = (run / "scoring/results/benchmark_data.json").read_bytes()
-    if hashlib.sha256(data).hexdigest() != exported.get("data_sha256"):
-        sys.exit("the export's data is not the data its record was made with, as after an export cut short; run export.py again")
-    data = json.loads(data)
-    tool = data[next(iter(data))]["reviews"][0]["tool"]
+    data, tool = checked_export(run, freeze)
     if args.rescore:
         # Saved judgments are reused unread. One made for another export of its case would be scored
         # beside the export's counts.

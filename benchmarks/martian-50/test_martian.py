@@ -16,6 +16,7 @@ from unittest.mock import patch
 sys.path.append(str(Path(__file__).resolve().parents[1] / "reviewbench-219"))
 import review_output
 import export
+import own_judge
 import roster
 import run
 import score
@@ -771,6 +772,53 @@ class Scoring(unittest.TestCase):
             with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), self.assertRaises(SystemExit) as stopped:
                 score.main()
             self.assertIn("no export", stopped.exception.code)
+
+    def test_our_judge_scores_saved_judgments_and_refuses_another_model_s(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "run/martian")
+            run_dir.mkdir()
+            published = benchmark(martian)
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            with patch.object(roster, "pull", github):
+                freeze = roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            urls = sorted(published)
+            tool = "assay-regular-claude-sonnet-5-5"
+            data = {url: {"reviews": [{"tool": tool, "review_comments": []}]} for url in published}
+            out = run_dir / "scoring/results"
+            out.mkdir(parents=True)
+            (out / "benchmark_data.json").write_text(json.dumps(data))
+            (run_dir / "export.json").write_text(json.dumps(
+                {"tool": tool, "cases": 50, "reviewed": 50, "comments": 0, "review_states": {"reviewed": 50},
+                 "data_sha256": sha((out / "benchmark_data.json").read_text())}
+                | {name: freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")}))
+            # A judge's folder as our judge leaves it: the model that made its judgments is recorded in it.
+            folder = run_dir / "scoring/results/claude-sonnet-5-5"
+            folder.mkdir()
+            (folder / "evaluations.json").write_text(json.dumps({url: {tool: {"tp": 1, "fp": 1}} for url in urls[:2]}))
+            (folder / "dedup_groups.json").write_text(json.dumps({url: {tool: [[0]]} for url in urls[:2]}))
+            (folder / "judged.json").write_text(json.dumps(own_judge.candidate_digests(data, tool)))
+            (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), \
+                    contextlib.redirect_stdout(io.StringIO()) as printed:
+                own_judge.main()
+            self.assertIn("| core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |", printed.getvalue())
+            results = json.loads((run_dir / "own-results.json").read_text())
+            self.assertEqual((results["cases"], results["unjudged"]), (2, 48))
+            self.assertEqual((results["profiles"]["core"]["tp"], results["profiles"]["core"]["fp"]), (2, 2))
+            self.assertEqual(results["judge"], {"provider": "claude", "model": "claude-sonnet-5-5"})
+            self.assertIn("| core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |", (run_dir / "own-results.md").read_text())
+            # A folder that holds another model's judgments is refused, as an endpoint judge's is.
+            (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
+            with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), self.assertRaises(SystemExit) as stopped:
+                own_judge.main()
+            self.assertIn("this run holds judgments under claude-sonnet-5-5 that another judge made", stopped.exception.code)
+            # The export's data is checked as the endpoint scorer checks it.
+            (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            (out / "benchmark_data.json").write_text(json.dumps(data) + " ")
+            with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), self.assertRaises(SystemExit) as stopped:
+                own_judge.main()
+            self.assertIn("the export's data is not the data its record was made with", stopped.exception.code)
 
 
 class Preparation(unittest.TestCase):

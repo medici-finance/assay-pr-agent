@@ -66,7 +66,7 @@ git -C "$work/martian" checkout -q --detach FETCH_HEAD
 [ "$(git -C "$work/martian" rev-parse HEAD)" = "$benchmark" ] || { echo "the benchmark is not at its pinned commit" >&2; exit 1; }
 cp "$rig/../assay_pin.py" "$rig/../reviewbench-219/review.py" "$rig/../reviewbench-219/review_output.py" \
    "$rig/../reviewbench-219/procgroup.py" "$rig/../reviewbench-219/quota.py" "$work/"
-cp "$rig/roster.py" "$rig/run.py" "$rig/export.py" "$rig/score.py" "$work/"
+cp "$rig/roster.py" "$rig/run.py" "$rig/export.py" "$rig/score.py" "$rig/own_judge.py" "$work/"
 (cd "$work/reviewer" && uv sync --frozen --python 3.12)
 (cd "$work/martian/offline" && uv sync --frozen --python 3.12)
 python3 "$work/roster.py" "$work" "$@"
