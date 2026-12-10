@@ -1476,6 +1476,46 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (143, "", ""))
             self.assertFalse(bound.exists())
             self.assertEqual(attempts(), [])
+            # Ctrl-C while it reviews ends it the same way: with the account given and nothing
+            # said, not unwound from wherever it arrived.
+            end_now.unlink(missing_ok=True)
+            reviewing.unlink(missing_ok=True)
+            outcome_is(state="reviewed", wait_for=str(end_now), started=str(reviewing))
+            stopped = start()
+            reviewing_is(stopped)
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            stopped.send_signal(signal.SIGINT)
+            ended = stopped.communicate(timeout=120)
+            self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (130, "", ""))
+            self.assertEqual(attempts(), [])
+            self.assertFalse(bound.exists())
+            # Between the claim and the step that counts the review as claimed, Ctrl-C is kept: the
+            # claim is accounted for at once, so the empty run does not keep a count for good. The
+            # window is a few steps wide, so the review is started under a driver that sends the
+            # request from the claim's own return.
+            end_now.unlink(missing_ok=True)
+            outcome_is(state="reviewed")
+            driver = Path(tmp, "ctrl-c.py")
+            driver.write_text(
+                "import importlib.util, os, signal, sys\n"
+                "from pathlib import Path\n"
+                "run = Path(sys.argv[1])\n"
+                "sys.path.insert(0, str(run))\n"
+                "import review_output\n"
+                "bind = review_output.bind_reviewer\n"
+                "def asked(root, reviewer):\n"
+                "    bind(root, reviewer)\n"
+                "    os.kill(os.getpid(), signal.SIGINT)\n"
+                "review_output.bind_reviewer = asked\n"
+                "spec = importlib.util.spec_from_file_location('review', run / 'review.py')\n"
+                "sys.argv = [str(run / 'review.py'), *sys.argv[2:]]\n"
+                "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n")
+            path = f"{provider}:{git_directory}:/usr/bin:/bin"
+            interrupted = subprocess.run([sys.executable, str(driver), str(run), "0", "regular", str(repo), *started],
+                                         cwd=tmp, env={"PATH": path, "HOME": tmp}, capture_output=True, text=True, timeout=120)
+            self.assertEqual((interrupted.returncode, interrupted.stdout, interrupted.stderr), (130, "", ""))
+            self.assertEqual(attempts(), [])
+            self.assertFalse(bound.exists())
             # Two reviews of one reviewer start in an empty run and one fails: the tie stays while the
             # other is still reviewing, so another reviewer cannot take the run from it in that time.
             let_go, reading = Path(tmp, "let-go"), Path(tmp, "reading")
@@ -1664,24 +1704,29 @@ class ReviewerConfiguration(unittest.TestCase):
             # The account is given with termination requests ignored, and the handler found in
             # place returns afterwards.
             end_review = review_output.end_review
-            seen = []
-            # The review's own handler ends it wherever a request finds it.
-            def asked(number, frame):
-                raise SystemExit(128 + number)
-            def requested(*arguments):
-                # A request that arrives while the account is written.
-                os.kill(os.getpid(), signal.SIGTERM)
-                seen.append(signal.getsignal(signal.SIGTERM))
-                return end_review(root, sonnet, False)
-            previous = signal.signal(signal.SIGTERM, asked)
-            try:
-                with patch.object(review_output, "end_review", requested):
-                    review_output.give_account(root, sonnet, False)
-                restored = signal.getsignal(signal.SIGTERM) is asked
-            finally:
-                signal.signal(signal.SIGTERM, previous)
-            self.assertEqual((seen, restored), ([signal.SIG_IGN], True))
-            self.assertFalse(bound.exists())
+            # Each request a review answers, Ctrl-C's among them, is ignored while its account is
+            # written; the handler found in place, which would end it wherever the request found
+            # it, returns afterwards.
+            requests = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
+            for number in requests:
+                seen = []
+                bound.write_text(json.dumps(dict(sonnet, running=1)))
+                def asked(asked_for, frame):
+                    raise SystemExit(128 + asked_for)
+                def requested(*arguments):
+                    # A request that arrives while the account is written.
+                    os.kill(os.getpid(), number)
+                    seen.append(signal.getsignal(number))
+                    return end_review(root, sonnet, False)
+                previous = signal.signal(number, asked)
+                try:
+                    with patch.object(review_output, "end_review", requested):
+                        review_output.give_account(root, sonnet, False)
+                    restored = signal.getsignal(number) is asked
+                finally:
+                    signal.signal(number, previous)
+                self.assertEqual((seen, restored), ([signal.SIG_IGN], True), number)
+                self.assertFalse(bound.exists(), number)
             # The runner reads a tie without the lock. One given back between the check and the read
             # is no tie: a run that holds nothing passes, and one written by another reviewer is refused.
             shutil.rmtree(root / "regular", ignore_errors=True)

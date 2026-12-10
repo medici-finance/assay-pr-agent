@@ -233,8 +233,11 @@ def end_review(root, reviewer, published):
             write_tie(path, bound)
 
 
-# The requests that end a process where they find it, which a review turns into an interruption.
-TERMINATIONS = (signal.SIGTERM, signal.SIGHUP)
+# The requests that end a process where they find it, which a review turns into an interruption:
+# the two a runner or a logout sends, and Ctrl-C. Left to itself the last would unwind the review
+# from wherever it arrived, and so cut short the account of a claim it had just taken, or was
+# about to give.
+TERMINATIONS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 
 
 def give_account(root, reviewer, published):

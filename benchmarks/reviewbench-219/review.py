@@ -25,10 +25,12 @@ _bytecode = tempfile.TemporaryDirectory(prefix="assay-imports-")
 sys.pycache_prefix = _bytecode.name
 sys.dont_write_bytecode = True
 
-# A termination request ends the review as an interrupted one, unwinding through the `finally`
-# that gives its account of the run's tie back. Python's default handling would end the process
-# where the signal found it, and a review that had claimed the tie would keep its count for good.
-# Only a review killed outright still keeps it. Set before anything is claimed. A request that
+# A termination request (`SIGTERM`, `SIGHUP`, or the `SIGINT` of Ctrl-C) ends the review as an
+# interrupted one, unwinding through the `finally` that gives its account of the run's tie back.
+# Python's default handling would end the process where the first two found it, and unwind the
+# third from wherever it arrived: either can leave a review that had claimed the tie, or had not
+# yet noted that it had, keeping its count for good. Only a review killed outright still keeps
+# it. Set before anything is claimed. A request that
 # comes while the claim is taken cannot be answered yet, as no account can be given for a claim
 # that is not this review's: it is kept, and answered as soon as the claim is.
 claiming = False
