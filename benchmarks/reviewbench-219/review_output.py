@@ -10,6 +10,7 @@ import re
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 # A run staged before reviewer.json existed reviewed with Codex Sol on a ChatGPT subscription.
@@ -109,6 +110,10 @@ def check_run(root, reviewer):
 # two reviews of one empty run cannot each be the first.
 BOUND = "reviewer-bound.json"
 CLAIM = "reviewer-bound.lock"
+# How long a review ending waits for another review that holds the claim lock before it ends
+# without giving up its count. The longest hold the rig makes reads every published receipt of a
+# run; a holder that has not let the lock go in this time has stalled, and no request ends the wait.
+CLAIM_WAIT = 30.0
 
 
 def tied_message(bound, reviewer):
@@ -136,6 +141,20 @@ def write_tie(path, value):
     temporary = path.with_name("." + BOUND + ".pending")
     temporary.write_bytes(json_bytes(value))
     os.replace(temporary, path)
+
+
+def take(claim, wait):
+    """Take the claim lock, waiting no longer than `wait` seconds for the review that holds it.
+    Returns whether it was taken."""
+    deadline = time.monotonic() + wait
+    while True:
+        try:
+            fcntl.flock(claim, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                return False
+            time.sleep(0.05)
 
 
 # Set once a review holds the claim lock, for the steps that write its claim. A request that comes
@@ -207,8 +226,11 @@ def publish_review(root, reviewer, directory, key, report, pr, agent):
         return record_review(directory, key, report, pr, agent)
 
 
-def end_review(root, reviewer, published):
+def end_review(root, reviewer, published, wait=None):
     """Take account of a review that claimed its run's tie and has now ended.
+
+    With `wait`, the claim lock is waited for no longer than that many seconds; the account is
+    not given, and False is returned, when the review holding it has not let it go by then.
 
     One that published a review gives up its claim, and nothing else: no receipt is read. One that
     published nothing gives up its claim too; when it is the last of its reviewer's reviews running,
@@ -221,7 +243,10 @@ def end_review(root, reviewer, published):
     if not path.exists():
         return
     with (Path(root) / CLAIM).open("a") as claim:
-        fcntl.flock(claim, fcntl.LOCK_EX)
+        if wait is None:
+            fcntl.flock(claim, fcntl.LOCK_EX)
+        elif not take(claim, wait):
+            return False
         try:
             bound, running = read_tie(path)
         except FileNotFoundError:
@@ -264,10 +289,15 @@ def give_account(root, reviewer, published):
     """Give a review's account of its run's tie with termination requests ignored while it is
     given, so a request that arrives as the account is written cannot cut it short and leave the
     count behind. Such a request is dropped, not deferred: the review is ending either way. The
-    handlers found in place return afterwards."""
+    handlers found in place return afterwards.
+
+    Another review that holds the claim lock is waited for no longer than `CLAIM_WAIT` seconds: a
+    request cannot end the wait, as requests are ignored here, so the wait ends by itself.
+    Returns whether the account was given, or was not owed: False when the wait ended first, in
+    which case the review keeps its count and says so."""
     held = [(number, signal.signal(number, signal.SIG_IGN)) for number in TERMINATIONS]
     try:
-        return end_review(root, reviewer, published)
+        return end_review(root, reviewer, published, CLAIM_WAIT) is not False
     finally:
         for number, previous in held:
             signal.signal(number, previous)

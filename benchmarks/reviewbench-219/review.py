@@ -31,15 +31,20 @@ sys.dont_write_bytecode = True
 # Python's default handling would end the process where the first two found it, and unwind the
 # third from wherever it arrived: either can leave a review that had claimed the tie, or had not
 # yet noted that it had, keeping its count for good. Only a review killed outright still keeps
-# it. Set before anything is claimed. A request that
-# comes while the claim is taken cannot be answered yet, as no account can be given for a claim
-# that is not this review's: it is kept, and answered as soon as the claim is. One that comes
-# before the lock is held is answered at once, as nothing is claimed yet.
-# One that comes once the review is ending is dropped, as one that comes while its account is
-# written is: raised into the steps before the account's own shelter is in place, it would end
-# the review with its count kept for good.
+# it. Set before anything is claimed.
+# Where a request is answered is read from the call stack, with nothing set first for it. The
+# handler can run between any two steps of this script, before a line that would mark the review
+# as ending has run, and a request answered in the cleanup would end the review with its count
+# kept. Before the claim lock is held nothing of the review's is claimed, and a request ends the
+# review at once. While the claim is written no account can be given for it yet, and the request
+# is kept; a claim that is refused ends the review with the refusal said, whatever was kept.
+# From the claim to the publication everything the review does is inside `steps`, and a
+# request that finds it there is answered where it is: whatever ends the steps passes through the
+# cleanup, which gives the account. Anywhere else the steps have ended and the review is ending,
+# so a request is dropped.
 claiming = False
-accounting = False
+claimed = False
+published = False
 kept = None
 
 
@@ -48,34 +53,22 @@ def terminate(number, frame):
     if claiming and review_output.holding:
         kept = number
         return
-    if not accounting:
-        raise SystemExit(128 + number)
+    if claimed:
+        while frame is not None and frame.f_code is not steps.__code__:
+            frame = frame.f_back
+        if frame is None:
+            return
+    raise SystemExit(128 + number)
 
 
 for _number in TERMINATIONS:
     signal.signal(_number, terminate)
 
-# Before the pinned package is loaded or anything else is read: a review that is refused here
-# has written nothing.
-try:
-    reviewer, case, login, tier, repo = review_setup(root, sys.argv[1:])
-except ValueError as error:
-    sys.exit(str(error))
 
-pin = load_pin(root / "assay-pin.json")
-if pin["tag"] is not None:
-    verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
-commit = verify_package(pin)
-# The checkout is a working checkout of the case at its head, so a path that is not one ties nothing.
-if not checkout_holds(repo, case):
-    sys.exit(f"{repo} is not a working checkout of this case at its head that holds its base")
-# Before any model work, and after everything a review reads has been checked: one run directory
-# holds the reviews of one reviewer. The first review to get here ties its run, and every review
-# is counted among those of its reviewer running in it.
-published = False
-claimed = False
-claiming = True
-try:
+def steps(case, login, tier, repo, commit, key):
+    """Claim the run's tie and review the case in it, from the claim to the publication. A request
+    that ends the review is answered inside these frames, see `terminate`."""
+    global claiming, claimed, published, kept
     try:
         bind_reviewer(root, reviewer)
     except ValueError as error:
@@ -84,11 +77,11 @@ try:
     claimed = True
     claiming = False
     if kept is not None:
-        raise SystemExit(128 + kept)
+        number, kept = kept, None
+        raise SystemExit(128 + number)
     from cursor_pr import bench, cli, engine
     provider, model = reviewer["provider"], reviewer["model"]
     agent = agent_name(tier, model)
-    key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
 
     # The review runs on the operator's own provider login, not in the per-run login directory
     # the engine would otherwise create. Its child receives that narrow environment and runs in
@@ -111,30 +104,42 @@ try:
     except ValueError as error:
         sys.exit(str(error))
     published = findings is not None
+    return report, findings
+
+
+# Before the pinned package is loaded or anything else is read: a review that is refused here
+# has written nothing.
+try:
+    reviewer, case, login, tier, repo = review_setup(root, sys.argv[1:])
+except ValueError as error:
+    sys.exit(str(error))
+
+pin = load_pin(root / "assay-pin.json")
+if pin["tag"] is not None:
+    verify_tree((root / "assay-source-repo").read_text().rstrip("\n"), pin)
+commit = verify_package(pin)
+# The checkout is a working checkout of the case at its head, so a path that is not one ties nothing.
+if not checkout_holds(repo, case):
+    sys.exit(f"{repo} is not a working checkout of this case at its head that holds its base")
+key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
+# Before any model work, and after everything a review reads has been checked: one run directory
+# holds the reviews of one reviewer. The first review to get here ties its run, and every review
+# is counted among those of its reviewer running in it.
+claiming = True
+try:
+    report, findings = steps(case, login, tier, repo, commit, key)
 finally:
     # A review that published nothing, as the last of its reviewer's reviews running in a run that
     # holds none, gives the tie back, so a corrected reviewer can take the run. One that was killed
     # outright cannot, and its claim keeps the tie.
-    # The review is ending from here on, so a request that comes now is dropped, as one is while
-    # the account is written: before the account's own shelter is in place, it would cut short
-    # the steps that give it. A request answered a step before that takes effect is raised into
-    # these lines, so it is held: the account is given first, and the request ends the review
-    # then. Each time the line is reached a request can be answered before it runs, so it is
-    # reached again until it has, and the review ends with the last request held.
-    ending = None
-    while True:
-        try:
-            accounting = True
-            if claimed:
-                give_account(root, reviewer, published)
-        except SystemExit as request:
-            if accounting:
-                raise
-            ending = request
-        else:
-            break
-    if ending is not None:
-        raise ending
+    # No request is answered from here to the end of the review, see `terminate`, so the account is
+    # given whatever ended the steps. A request that comes meanwhile is dropped.
+    if claimed:
+        if give_account(root, reviewer, published) is False:
+            sys.exit(f"another review has held this run's claim lock for {review_output.CLAIM_WAIT:g} seconds without "
+                     f"letting it go, so this review ends with its count kept. Once no "
+                     f"{REVIEWERS[reviewer['provider']]} {reviewer['model']} review is running in the run, remove "
+                     f"{review_output.BOUND} by hand.")
 status = report.get("state")
 if findings is None:
     print(f"{key} {tier}: {status}: {str(report.get('error',''))[:350]}", file=sys.stderr)

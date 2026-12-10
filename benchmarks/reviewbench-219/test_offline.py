@@ -1561,7 +1561,8 @@ class ReviewerConfiguration(unittest.TestCase):
                     + body +
                     "spec = importlib.util.spec_from_file_location('review', run / 'review.py')\n"
                     "sys.argv = [str(run / 'review.py'), *sys.argv[2:]]\n"
-                    "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n")
+                    "review = importlib.util.module_from_spec(spec)\n"
+                    "spec.loader.exec_module(review)\n")
                 return subprocess.run([sys.executable, str(driver), str(run), "0", "regular", str(repo), *started],
                                       cwd=tmp, env={"PATH": path, "HOME": tmp}, capture_output=True, text=True,
                                       timeout=timeout)
@@ -1579,6 +1580,18 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertTrue(Path(tmp, "claim-taken").exists())
             Path(tmp, "claim-taken").unlink()
             self.assertEqual((interrupted.returncode, interrupted.stdout, interrupted.stderr), (130, "", ""))
+            self.assertEqual(attempts(), [])
+            self.assertFalse(bound.exists())
+            # One that comes before the review sets out to claim, as its setup runs, ends the review
+            # at once too, wherever in the call stack it is answered: nothing of the review's is
+            # written or tied.
+            early = under_a_driver(wrapped("review_setup",
+                                  "def asked(*arguments):\n"
+                                  "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                                  "    for _ in range(1000):\n"
+                                  "        pass\n"
+                                  "    return original(*arguments)\n"))
+            self.assertEqual((early.returncode, early.stdout, early.stderr), (143, "", ""))
             self.assertEqual(attempts(), [])
             self.assertFalse(bound.exists())
             # A request that comes after the review sets out to claim and before it waits for the
@@ -1626,84 +1639,120 @@ class ReviewerConfiguration(unittest.TestCase):
                 self.assertEqual(json.loads(bound.read_text()), sonnet, name)
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
-            # A request answered as the cleanup is entered, before its first line has run, is not
-            # dropped: the account is given first, and the request then ends the review. The request
-            # is made from the line event of that first line, where a pending one would be answered.
-            at_cleanup = (
-                "lines = (run / 'review.py').read_text().splitlines()\n"
-                "line = next(n for n, text in enumerate(lines, 1) if text.strip() == 'accounting = True')\n"
-                "answered = []\n"
-                "def trace(frame, event, argument):\n"
-                "    if frame.f_code.co_filename == str(run / 'review.py') and event == 'line' and frame.f_lineno == line "
-                "and not answered:\n"
-                "        answered.append(1)\n"
-                "        raise SystemExit(130)\n"
-                "    return trace\n"
-                "sys.settrace(trace)\n")
-            ended = under_a_driver(at_cleanup)
-            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (130, "", ""))
-            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            # From the end of its steps to the end of the review, a request is dropped wherever in
+            # the call stack it finds the review: the review ends as the review it was, and its
+            # account is given first. Where that is safe is read from the call stack itself, so a
+            # request answered between any two steps of the script, before the cleanup's first line
+            # has run, is safe too. The requests are made from the line event of the first line the
+            # cleanup runs, wherever in it that is: by the handler itself, as the interpreter calls
+            # it between two steps, and by a real signal, which the interpreter answers at its next
+            # point.
+            def asked_as_the_cleanup_is_entered(ask):
+                return (
+                    "lines = (run / 'review.py').read_text().splitlines()\n"
+                    "cleanup = next(n for n, text in enumerate(lines, 1) if text.strip() == 'finally:')\n"
+                    "answered = []\n"
+                    "def trace(frame, event, argument):\n"
+                    "    if frame.f_code.co_filename == str(run / 'review.py') and event == 'line' and frame.f_lineno > cleanup "
+                    "and not answered:\n"
+                    "        answered.append(1)\n"
+                    + ask +
+                    "    return trace\n"
+                    "sys.settrace(trace)\n")
+            by_the_handler = asked_as_the_cleanup_is_entered("        review.terminate(signal.SIGINT, frame)\n")
+            by_a_signal = asked_as_the_cleanup_is_entered("        os.kill(os.getpid(), signal.SIGINT)\n")
+            for driver in (by_the_handler, by_a_signal):
+                shutil.rmtree(run / "regular", ignore_errors=True)
+                bound.unlink(missing_ok=True)
+                ended = under_a_driver(driver)
+                self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, f"{key} regular: reviewed, 1 findings\n", ""))
+                self.assertEqual(json.loads(bound.read_text()), sonnet)
+            # One answered there and another sent while the account is given are both dropped.
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
-            # A second request, answered as the account is given again, is dropped: the review is
-            # marked as ending before that account as well. The first is still the one it ends with.
-            again = at_cleanup + wrapped("give_account",
+            ended = under_a_driver(by_a_signal + wrapped("give_account",
                                   "def asked(*arguments):\n"
                                   "    os.kill(os.getpid(), signal.SIGTERM)\n"
                                   "    for _ in range(1000):\n"
                                   "        pass\n"
-                                  "    return original(*arguments)\n")
-            ended = under_a_driver(again)
-            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (130, "", ""))
+                                  "    return original(*arguments)\n"))
+            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, f"{key} regular: reviewed, 1 findings\n", ""))
             self.assertEqual(json.loads(bound.read_text()), sonnet)
+            # Two answered at that line are both dropped, and the account is given once.
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
-            # A request answered as the marking line is reached again is held the same way, and is
-            # then the one the review ends with. The account is given first, and once. The requests
-            # are raised from the line events of that line: the first carries the review into its
-            # retry, and the second lands before the line has run there.
             Path(tmp, "accounts").unlink(missing_ok=True)
-            held = (
+            counted = (
                 "original = review_output.give_account\n"
                 "def counted(*arguments):\n"
                 "    Path(os.environ['HOME'], 'accounts').open('a').write('given\\n')\n"
                 "    return original(*arguments)\n"
-                "review_output.give_account = counted\n"
-                "lines = (run / 'review.py').read_text().splitlines()\n"
-                "marks = {n for n, text in enumerate(lines, 1) if text.strip() == 'accounting = True'}\n"
-                "answered = []\n"
-                "def answered_at(code, line):\n"
-                "    if code.co_filename == str(run / 'review.py') and line in marks:\n"
-                "        answered.append(1)\n"
-                "        if len(answered) == 1:\n"
-                "            raise SystemExit(130)\n"
-                "        if len(answered) == 2:\n"
-                "            raise SystemExit(143)\n"
-                "    return answered_at\n"
-                "sys.monitoring.use_tool_id(5, 'held')\n"
-                "sys.monitoring.set_events(5, sys.monitoring.events.LINE)\n"
-                "sys.monitoring.register_callback(5, sys.monitoring.events.LINE, answered_at)\n")
-            ended = under_a_driver(held)
-            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (143, "", ""))
+                "review_output.give_account = counted\n")
+            ended = under_a_driver(counted + asked_as_the_cleanup_is_entered(
+                "        review.terminate(signal.SIGINT, frame)\n"
+                "        review.terminate(signal.SIGTERM, frame)\n"))
+            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, f"{key} regular: reviewed, 1 findings\n", ""))
             self.assertEqual(Path(tmp, "accounts").read_text(), "given\n")
             self.assertEqual(json.loads(bound.read_text()), sonnet)
+            # A review ending behind another that holds the claim lock waits for a time set for the
+            # test and then ends with one sentence, which says its count is kept and how the run is
+            # repaired. A request sent meanwhile cannot end the wait, so the wait ends by itself: it
+            # did not have to be killed, which would have kept the count without a word.
+            def behind_a_holder_that_holds_for(seconds, asked):
+                # The review's account is asked for once another thread of its own process holds
+                # the claim lock, for `seconds`.
+                return (
+                    "import fcntl, threading, time\n"
+                    "original = review_output.give_account\n"
+                    "held = threading.Event()\n"
+                    "def holder():\n"
+                    "    with (run / review_output.CLAIM).open('a') as lock:\n"
+                    "        fcntl.flock(lock, fcntl.LOCK_EX)\n"
+                    "        held.set()\n"
+                    f"        time.sleep({seconds})\n"
+                    "def asked_for(*arguments):\n"
+                    "    threading.Thread(target=holder, daemon=True).start()\n"
+                    "    held.wait(20)\n" + asked +
+                    "    return original(*arguments)\n"
+                    "review_output.give_account = asked_for\n")
+            stalled = behind_a_holder_that_holds_for(30, "    os.kill(os.getpid(), signal.SIGTERM)\n")
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
-            # A review refused at its claim, while another of its reviewer's reviews is running, has
-            # no account to give: sent a request as its cleanup is entered, it ends with it and
-            # leaves the running review's count alone.
-            bound.write_text(json.dumps(dict(sonnet, running=1)))
-            login = (provider / "claude").read_text()
-            (provider / "claude").write_text(
-                "#!/bin/sh\necho '{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}'\n"
-                "if [ -e \"$HOME/switch\" ]; then rm \"$HOME/switch\"; "
-                "printf '%s' '{\"provider\": \"claude\", \"model\": \"claude-opus-4-5\"}' > \"$HOME/run/reviewer.json\"; fi\n")
-            Path(tmp, "switch").write_text("")
-            refused = under_a_driver(at_cleanup)
-            (provider / "claude").write_text(login)
-            self.assertFalse(Path(tmp, "switch").exists())
-            self.assertEqual((refused.returncode, refused.stdout, refused.stderr), (130, "", ""))
+            started_at = time.monotonic()
+            ended = under_a_driver("review_output.CLAIM_WAIT = 2.0\n" + stalled, timeout=30)
+            self.assertLess(time.monotonic() - started_at, 25)
+            self.assertEqual((ended.returncode, ended.stdout, ended.stderr.strip()),
+                             (1, "", "another review has held this run's claim lock for 2 seconds without letting it go, so this "
+                              "review ends with its count kept. Once no Claude Code claude-sonnet-5-5 review is running in the "
+                              "run, remove reviewer-bound.json by hand."))
             self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            # A holder that lets go before then is waited for, and the review ends as the review it was.
+            shutil.rmtree(run / "regular", ignore_errors=True)
+            bound.unlink(missing_ok=True)
+            ended = under_a_driver(behind_a_holder_that_holds_for(0.5, ""))
+            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (0, f"{key} regular: reviewed, 1 findings\n", ""))
+            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            # A review refused at its claim, while another of its reviewer's reviews is running, has
+            # no account to give. A request kept while its claim was being taken is not answered over
+            # the refusal: the review ends with the refusal said, and leaves the running review's count
+            # alone.
+            for driver in (by_the_handler, by_a_signal):
+                (run / "reviewer.json").write_text(json.dumps(sonnet))
+                bound.write_text(json.dumps(dict(sonnet, running=1)))
+                login = (provider / "claude").read_text()
+                (provider / "claude").write_text(
+                    "#!/bin/sh\necho '{\"loggedIn\": true, \"authMethod\": \"claude.ai\"}'\n"
+                    "if [ -e \"$HOME/switch\" ]; then rm \"$HOME/switch\"; "
+                    "printf '%s' '{\"provider\": \"claude\", \"model\": \"claude-opus-4-5\"}' > \"$HOME/run/reviewer.json\"; fi\n")
+                Path(tmp, "switch").write_text("")
+                refused = under_a_driver(driver)
+                (provider / "claude").write_text(login)
+                self.assertFalse(Path(tmp, "switch").exists())
+                self.assertEqual((refused.returncode, refused.stdout, refused.stderr),
+                                 (1, "", "reviewer.json changed while this review was starting, so its reviews would not all come "
+                                  "from one reviewer. Start the review again.\n"),
+                                 "by a signal" if driver is by_a_signal else "by the handler")
+                self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
             (run / "reviewer.json").write_text(json.dumps(sonnet))
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)
@@ -1958,6 +2007,37 @@ class ReviewerConfiguration(unittest.TestCase):
             bound.write_text(json.dumps(dict(sonnet, running=1)))
             under_a_claim_held_elsewhere(lambda: publish(sonnet), 0)
             self.assertEqual(tie(), dict(sonnet, running=1))
+            # An account that waits no longer than a set time for the claim lock is not given while
+            # another review holds the lock past that time, and the count stays. One that lets go in
+            # time is waited for, and the account is given.
+            def held_for(seconds):
+                held = threading.Event()
+                def claim():
+                    with (root / review_output.CLAIM).open("a") as lock:
+                        fcntl.flock(lock, fcntl.LOCK_EX)
+                        held.set()
+                        time.sleep(seconds)
+                holder = threading.Thread(target=claim)
+                holder.start()
+                self.assertTrue(held.wait(20))
+                return holder
+            holder = held_for(1.0)
+            started_at = time.monotonic()
+            with patch.object(review_output, "CLAIM_WAIT", 0.2):
+                self.assertIs(review_output.give_account(root, sonnet, False), False)
+            self.assertLess(time.monotonic() - started_at, 0.9)
+            self.assertEqual(tie(), dict(sonnet, running=1))
+            holder.join(20)
+            self.assertIs(review_output.give_account(root, sonnet, False), True)
+            self.assertEqual(tie(), sonnet)
+            bound.write_text(json.dumps(dict(sonnet, running=1)))
+            holder = held_for(0.3)
+            started_at = time.monotonic()
+            with patch.object(review_output, "CLAIM_WAIT", 5.0):
+                self.assertIs(review_output.give_account(root, sonnet, False), True)
+            self.assertGreaterEqual(time.monotonic() - started_at, 0.25)
+            holder.join(20)
+            self.assertEqual(tie(), sonnet)
 
     def test_the_review_names_the_configured_provider_and_model(self):
         case = {"base": "a" * 40, "head": "b" * 40}
