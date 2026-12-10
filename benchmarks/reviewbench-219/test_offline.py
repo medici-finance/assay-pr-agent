@@ -735,35 +735,47 @@ class ReviewerConfiguration(unittest.TestCase):
 
     def test_a_review_sees_the_operators_login_and_nothing_else(self):
         with patch.dict(os.environ, {"HOME": "/Users/operator", "PATH": "/bin", "CODEX_HOME": "/elsewhere/codex",
+                                     "CLAUDE_CONFIG_DIR": "/elsewhere/claude",
                                      "ANTHROPIC_API_KEY": "key", "GH_TOKEN": "token", "REVIEW_FORGE_PROJECT": "project"}):
             codex = review_output.subscription_env("codex", None)
             self.assertEqual(codex["CODEX_HOME"], "/elsewhere/codex")
-            os.environ.pop("CODEX_HOME")
-            kept = review_output.kept_environment()
             claude = review_output.subscription_env("claude", None)
+            self.assertEqual(claude["CLAUDE_CONFIG_DIR"], "/elsewhere/claude")
+            os.environ.pop("CODEX_HOME")
+            os.environ.pop("CLAUDE_CONFIG_DIR")
+            kept = review_output.kept_environment()
             default_codex = review_output.subscription_env("codex", None)
-        # Only the kept settings, the operator's own home and, for Codex, its own configuration.
-        self.assertEqual(claude, dict(kept, HOME="/Users/operator"))
-        self.assertEqual(default_codex, dict(kept, HOME="/Users/operator", CODEX_HOME="/Users/operator/.codex"))
+        # Only the kept settings, the operator's own home and, for each provider, its own configuration.
+        self.assertEqual(claude, dict(kept, HOME="/Users/operator", CLAUDE_CONFIG_DIR="/elsewhere/claude"))
+        self.assertNotIn("CODEX_HOME", claude)
         self.assertEqual(codex, dict(kept, HOME="/Users/operator", CODEX_HOME="/elsewhere/codex"))
+        self.assertNotIn("CLAUDE_CONFIG_DIR", codex)
+        self.assertEqual(default_codex, dict(kept, HOME="/Users/operator", CODEX_HOME="/Users/operator/.codex"))
         # No provider key, forge token or project reaches the review, whichever provider it runs on.
         for env in (codex, claude):
             self.assertFalse({"ANTHROPIC_API_KEY", "GH_TOKEN", "REVIEW_FORGE_PROJECT"} & set(env))
         # Nor the login check: with a key or a token exported, the Claude CLI is asked without them,
         # so it reports the login a review would run on, and not the credential it cannot see.
         with tempfile.TemporaryDirectory() as tmp, \
-                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "key", "CLAUDE_CODE_OAUTH_TOKEN": "token"}):
+                patch.dict(os.environ, {"ANTHROPIC_API_KEY": "key", "CLAUDE_CODE_OAUTH_TOKEN": "token",
+                                        "CLAUDE_CONFIG_DIR": "/elsewhere/claude"}):
             fake = Path(tmp, "claude")
             fake.write_text(f"#!{sys.executable}\nimport json, os\n"
+                            "# A login is kept where the setting says it is, and nowhere else.\n"
                             "print(json.dumps({'loggedIn': 'ANTHROPIC_API_KEY' not in os.environ and "
-                            "'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ, 'authMethod': 'claude.ai'}))\n")
+                            "'CLAUDE_CODE_OAUTH_TOKEN' not in os.environ and "
+                            "os.environ.get('CLAUDE_CONFIG_DIR') == '/elsewhere/claude', 'authMethod': 'claude.ai'}))\n")
             fake.chmod(0o755)
             path = dict(PATH=tmp + os.pathsep + os.environ["PATH"])
-            # The runner's early check and a review's own check, each with the environment it keeps.
+            # The runner's early check and a review's own check, each with the environment it keeps: both
+            # find a sign-in kept where `CLAUDE_CONFIG_DIR` says, as they find the one Codex keeps.
             self.assertEqual(review_output.signed_in("claude", dict(review_output.kept_environment(), **path)),
                              "Claude Code login (claude.ai)")
             self.assertEqual(review_output.signed_in("claude", dict(review_output.subscription_env("claude", None), **path)),
                              "Claude Code login (claude.ai)")
+            # Asked without the setting, the CLI looks where it keeps a login by default, and has none there.
+            without = {key: value for key, value in review_output.kept_environment().items() if key != "CLAUDE_CONFIG_DIR"}
+            self.assertIsNone(review_output.signed_in("claude", dict(without, **path)))
             # Asked with the whole environment, it would not report a subscription login.
             self.assertIsNone(review_output.signed_in("claude", dict(os.environ, **path)))
 
@@ -1630,6 +1642,50 @@ class ReviewerConfiguration(unittest.TestCase):
                 "sys.settrace(trace)\n")
             ended = under_a_driver(at_cleanup)
             self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (130, "", ""))
+            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            shutil.rmtree(run / "regular", ignore_errors=True)
+            bound.unlink(missing_ok=True)
+            # A second request, answered as the account is given again, is dropped: the review is
+            # marked as ending before that account as well. The first is still the one it ends with.
+            again = at_cleanup + wrapped("give_account",
+                                  "def asked(*arguments):\n"
+                                  "    os.kill(os.getpid(), signal.SIGTERM)\n"
+                                  "    for _ in range(1000):\n"
+                                  "        pass\n"
+                                  "    return original(*arguments)\n")
+            ended = under_a_driver(again)
+            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (130, "", ""))
+            self.assertEqual(json.loads(bound.read_text()), sonnet)
+            shutil.rmtree(run / "regular", ignore_errors=True)
+            bound.unlink(missing_ok=True)
+            # A request answered as the marking line is reached again is held the same way, and is
+            # then the one the review ends with. The account is given first, and once. The requests
+            # are raised from the line events of that line: the first carries the review into its
+            # retry, and the second lands before the line has run there.
+            Path(tmp, "accounts").unlink(missing_ok=True)
+            held = (
+                "original = review_output.give_account\n"
+                "def counted(*arguments):\n"
+                "    Path(os.environ['HOME'], 'accounts').open('a').write('given\\n')\n"
+                "    return original(*arguments)\n"
+                "review_output.give_account = counted\n"
+                "lines = (run / 'review.py').read_text().splitlines()\n"
+                "marks = {n for n, text in enumerate(lines, 1) if text.strip() == 'accounting = True'}\n"
+                "answered = []\n"
+                "def answered_at(code, line):\n"
+                "    if code.co_filename == str(run / 'review.py') and line in marks:\n"
+                "        answered.append(1)\n"
+                "        if len(answered) == 1:\n"
+                "            raise SystemExit(130)\n"
+                "        if len(answered) == 2:\n"
+                "            raise SystemExit(143)\n"
+                "    return answered_at\n"
+                "sys.monitoring.use_tool_id(5, 'held')\n"
+                "sys.monitoring.set_events(5, sys.monitoring.events.LINE)\n"
+                "sys.monitoring.register_callback(5, sys.monitoring.events.LINE, answered_at)\n")
+            ended = under_a_driver(held)
+            self.assertEqual((ended.returncode, ended.stdout, ended.stderr), (143, "", ""))
+            self.assertEqual(Path(tmp, "accounts").read_text(), "given\n")
             self.assertEqual(json.loads(bound.read_text()), sonnet)
             shutil.rmtree(run / "regular", ignore_errors=True)
             bound.unlink(missing_ok=True)

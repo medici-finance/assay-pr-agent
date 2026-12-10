@@ -19,8 +19,9 @@ REVIEWERS = {"codex": "Codex CLI", "claude": "Claude Code"}
 # A model ID reaches the agent name, a receipt and a state directory.
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}")
 # What a login check or a review keeps from the operator's environment. No forge token or other
-# setting is passed: the review could not reach a forge even if a code path tried.
-KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME", "XDG_CONFIG_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
+# setting is passed: the review could not reach a forge even if a code path tried. Each provider's
+# configuration directory is kept, as that is where its login is.
+KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_CONFIG_HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
 
 
 def validate_reviewer(value):
@@ -370,12 +371,14 @@ def checkout_holds(repo, case):
 
 def subscription_env(provider, directory):
     """The environment of a review on the operator's own provider login, in place of the
-    per-run login directory the engine would otherwise use."""
+    per-run login directory the engine would otherwise use. The review is given its own
+    provider's configuration directory, where that login is kept, and not the other's."""
     home = Path.home()
     env = kept_environment()
     env["HOME"] = str(home)
     if provider == "codex":
         env["CODEX_HOME"] = os.environ.get("CODEX_HOME", str(home / ".codex"))
+        env.pop("CLAUDE_CONFIG_DIR", None)
     else:
         env.pop("CODEX_HOME", None)
     return env

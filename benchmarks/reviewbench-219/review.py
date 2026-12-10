@@ -118,15 +118,23 @@ finally:
     # The review is ending from here on, so a request that comes now is dropped, as one is while
     # the account is written: before the account's own shelter is in place, it would cut short
     # the steps that give it. A request answered a step before that takes effect is raised into
-    # these lines: the account is given first, and the request ends the review then.
-    try:
-        accounting = True
-        if claimed:
-            give_account(root, reviewer, published)
-    except SystemExit:
-        if claimed:
-            give_account(root, reviewer, published)
-        raise
+    # these lines, so it is held: the account is given first, and the request ends the review
+    # then. Each time the line is reached a request can be answered before it runs, so it is
+    # reached again until it has, and the review ends with the last request held.
+    ending = None
+    while True:
+        try:
+            accounting = True
+            if claimed:
+                give_account(root, reviewer, published)
+        except SystemExit as request:
+            if accounting:
+                raise
+            ending = request
+        else:
+            break
+    if ending is not None:
+        raise ending
 status = report.get("state")
 if findings is None:
     print(f"{key} {tier}: {status}: {str(report.get('error',''))[:350]}", file=sys.stderr)
