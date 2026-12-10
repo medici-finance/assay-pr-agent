@@ -1482,10 +1482,10 @@ class ReviewerConfiguration(unittest.TestCase):
             # An empty run again, for the reviews that follow.
             shutil.rmtree(run / "regular")
             bound.unlink()
-            # A request that comes while the review waits for the claim lock ends it at once:
-            # nothing of its own is claimed, so there is no account to give, and a holder that
-            # stalls must not make the wait one that cannot be ended. The tie the stalled review
-            # holds, with its count, is not touched.
+            # A request that comes before the review holds the claim lock ends it at once: nothing
+            # of its own is claimed, so there is no account to give, and a holder that stalls must
+            # not make the wait one that cannot be ended. The tie the stalled review holds, with
+            # its count, is not touched.
             outcome_is(state="reviewed", wait_for=str(end_now), started=str(reviewing))
             reviewing.unlink()
             for name in ("SIGTERM", "SIGHUP", "SIGINT"):
@@ -1537,7 +1537,7 @@ class ReviewerConfiguration(unittest.TestCase):
             end_now.unlink(missing_ok=True)
             outcome_is(state="reviewed")
             path = f"{provider}:{git_directory}:/usr/bin:/bin"
-            def under_a_driver(body):
+            def under_a_driver(body, timeout=120):
                 # `review.py` as the runner starts it, after the code in `body` ran in its place.
                 driver = Path(tmp, "ctrl-c.py")
                 driver.write_text(
@@ -1552,7 +1552,7 @@ class ReviewerConfiguration(unittest.TestCase):
                     "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n")
                 return subprocess.run([sys.executable, str(driver), str(run), "0", "regular", str(repo), *started],
                                       cwd=tmp, env={"PATH": path, "HOME": tmp}, capture_output=True, text=True,
-                                      timeout=120)
+                                      timeout=timeout)
             def wrapped(name, asked):
                 # The `review_output` step `name` is wrapped so that it asks for the request itself,
                 # and gives it time to be answered before the wrapper goes on.
@@ -1569,6 +1569,33 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual((interrupted.returncode, interrupted.stdout, interrupted.stderr), (130, "", ""))
             self.assertEqual(attempts(), [])
             self.assertFalse(bound.exists())
+            # A request that comes after the review sets out to claim and before it waits for the
+            # lock is answered the same way, and is not carried into the wait: with the claim held
+            # by another, the review ends without waiting for it, and the tie is not touched.
+            bound.write_text(json.dumps(dict(sonnet, running=1)))
+            held, release = threading.Event(), threading.Event()
+            def holder():
+                with (run / review_output.CLAIM).open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    held.set()
+                    release.wait(60)
+            thread = threading.Thread(target=holder)
+            thread.start()
+            self.assertTrue(held.wait(20))
+            try:
+                stopped = under_a_driver(wrapped("bind_reviewer",
+                                      "def asked(root, reviewer):\n"
+                                      "    os.kill(os.getpid(), signal.SIGINT)\n"
+                                      "    for _ in range(1000):\n"
+                                      "        pass\n"
+                                      "    return original(root, reviewer)\n"), timeout=20)
+            finally:
+                release.set()
+            thread.join(20)
+            self.assertEqual((stopped.returncode, stopped.stdout, stopped.stderr), (130, "", ""))
+            self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=1))
+            self.assertEqual(attempts(), [])
+            bound.unlink()
             # A request that comes as an ended review starts to give its account is dropped from
             # the first step of that. Raised into the steps before the account's own shelter is in
             # place, it would end the review with its count kept for good. Each review here had

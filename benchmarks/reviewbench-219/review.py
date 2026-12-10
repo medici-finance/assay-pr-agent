@@ -34,7 +34,7 @@ sys.dont_write_bytecode = True
 # it. Set before anything is claimed. A request that
 # comes while the claim is taken cannot be answered yet, as no account can be given for a claim
 # that is not this review's: it is kept, and answered as soon as the claim is. One that comes
-# while the review is still waiting for the lock is answered at once, as nothing is claimed yet.
+# before the lock is held is answered at once, as nothing is claimed yet.
 # One that comes once the review is ending is dropped, as one that comes while its account is
 # written is: raised into the steps before the account's own shelter is in place, it would end
 # the review with its count kept for good.
@@ -45,7 +45,7 @@ kept = None
 
 def terminate(number, frame):
     global kept
-    if claiming and not review_output.waiting:
+    if claiming and review_output.holding:
         kept = number
         return
     if not accounting:

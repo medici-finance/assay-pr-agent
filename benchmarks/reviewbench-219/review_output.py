@@ -137,11 +137,11 @@ def write_tie(path, value):
     os.replace(temporary, path)
 
 
-# Set while a review waits for the claim lock, and cleared once it holds it. A request that comes
-# while a review waits is answered at once: nothing of this review's is claimed, and a holder that
-# stalls must not make the wait one that cannot be ended. Once the lock is held the claim is
-# written in a few steps, and a request that comes in them is kept until the claim is accounted for.
-waiting = False
+# Set once a review holds the claim lock, for the steps that write its claim. A request that comes
+# before then is answered at once: nothing of this review's is claimed, and a holder that stalls
+# must not make the wait for the lock one that cannot be ended. A request that comes in those
+# steps is kept until the claim is accounted for.
+holding = False
 
 
 def bind_reviewer(root, reviewer):
@@ -154,11 +154,10 @@ def bind_reviewer(root, reviewer):
     done under it, so nothing can refuse a review that has already been counted."""
     path = Path(root) / BOUND
     # One claimer at a time. The system releases the lock if a claimer is killed.
-    global waiting
+    global holding
     with (Path(root) / CLAIM).open("a") as claim:
-        waiting = True
         fcntl.flock(claim, fcntl.LOCK_EX)
-        waiting = False
+        holding = True
         # reviewer.json is read again under the claim, in a tied run as in an untied one, so a choice
         # changed while this review was starting stops it.
         if load_reviewer(root) != reviewer:
