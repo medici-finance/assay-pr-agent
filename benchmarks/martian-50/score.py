@@ -1,5 +1,6 @@
 """Judge a Martian run's reviews with the pinned Martian pipeline, then score them with its scorer."""
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
@@ -14,6 +15,10 @@ from roster import check_freeze, judge_names
 PROFILES = ("strict", "core", "all")
 # The pipeline steps a tool with discrete findings still goes through: grouping duplicates, then judging.
 STEPS = ("code_review_benchmark.step2_5_dedup_candidates", "code_review_benchmark.step3_judge_comments")
+# What the two leave in a judge's folder: the groups the first makes, and the judgments the second makes.
+SAVED = ("dedup_groups.json", "evaluations.json")
+# Held by the one command scoring a judge in a run, from its endpoint check to its last write.
+LOCK = "scoring.lock"
 # What a judge process keeps from the operator's environment, besides the three settings the pipeline reads.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
 
@@ -85,9 +90,11 @@ def judge_env(model):
 def check_endpoint(folder, model, base):
     """Refuse to add a judge's call to saved judgments that came from another endpoint, or from one
     not recorded: the same model ID at two addresses may be two models, and one report would hold
-    both. The endpoint each saved judgment came from is in the folder's `judge.json`."""
-    saved, judged = folder / "judge.json", folder / "evaluations.json"
-    if not judged.exists():
+    both. The endpoint each saved judgment came from is in the folder's `judge.json`. Saved output is
+    what either step left: a call that stopped after the first saved its groups resumes from them, so
+    they are not reused by a call through another endpoint either."""
+    saved = folder / "judge.json"
+    if not any((folder / name).exists() for name in SAVED):
         return
     recorded = json.loads(saved.read_text()) if saved.exists() else None
     if recorded == {"model": model, "base_url": base}:
@@ -114,25 +121,34 @@ def judge(run, martian, model, tool):
     if not (run / "export.json").exists():
         sys.exit("this run has no export; run export.py before scoring it")
     base = judge_env(model)["MARTIAN_BASE_URL"]
-    check_endpoint(folder, model, base)
-    data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
-    fresh = candidate_digests(data, tool)
-    forget_stale(folder, saved_digests(folder), fresh, tool)
-    (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
-    # Written first, so that a call that is interrupted keeps the judgments it did make.
-    (folder / "judged.json").write_text(json.dumps(fresh, indent=2) + "\n")
-    # Written before the first call, so that a call that is interrupted leaves the endpoint its
-    # judgments came from.
-    (folder / "judge.json").write_text(json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
-    shutil.copytree(martian / "offline/golden_comments", run / "scoring/golden_comments", dirs_exist_ok=True)
-    python = martian / "offline/.venv/bin/python"
-    with (run / "scoring" / f"{name}.log").open("a") as log:
-        for step in STEPS:
-            subprocess.run([str(python), "-m", step, "--tool", tool], cwd=run / "scoring", env=judge_env(model),
-                           stdout=log, stderr=subprocess.STDOUT, check=True)
-    state = json.loads((folder / "evaluations.json").read_text())
-    (folder / "judged.json").write_text(json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
-    return name, state
+    # One command at a time scores a judge in a run, from its endpoint check to its last write. Two
+    # would each pass the check on a folder that held nothing saved, and the endpoint recorded last
+    # would then name judgments the other made. A second command is refused rather than made to wait:
+    # the rig scores its judges one after another, so one is a mistake for the operator to see.
+    with (folder / LOCK).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
+        check_endpoint(folder, model, base)
+        data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
+        fresh = candidate_digests(data, tool)
+        forget_stale(folder, saved_digests(folder), fresh, tool)
+        (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
+        # Written first, so that a call that is interrupted keeps the judgments it did make.
+        (folder / "judged.json").write_text(json.dumps(fresh, indent=2) + "\n")
+        # Written before the first call, so that a call that is interrupted leaves the endpoint its
+        # judgments came from.
+        (folder / "judge.json").write_text(json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
+        shutil.copytree(martian / "offline/golden_comments", run / "scoring/golden_comments", dirs_exist_ok=True)
+        python = martian / "offline/.venv/bin/python"
+        with (run / "scoring" / f"{name}.log").open("a") as log:
+            for step in STEPS:
+                subprocess.run([str(python), "-m", step, "--tool", tool], cwd=run / "scoring", env=judge_env(model),
+                               stdout=log, stderr=subprocess.STDOUT, check=True)
+        state = json.loads((folder / "evaluations.json").read_text())
+        (folder / "judged.json").write_text(json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
+        return name, state
 
 
 def summarise(evaluations, scorer, categories, tool, urls):
@@ -219,7 +235,12 @@ def main():
     exported = json.loads((run / "export.json").read_text())
     if any(exported.get(name) != freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")):
         sys.exit("the export was not made from this run's frozen roster, golden links and benchmark; run export.py again")
-    data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
+    # The export's record is bound to the data written with it. An export cut short after it replaced
+    # the data leaves the record of the export before, whose counts would be reported of the new data.
+    data = (run / "scoring/results/benchmark_data.json").read_bytes()
+    if hashlib.sha256(data).hexdigest() != exported.get("data_sha256"):
+        sys.exit("the export's data is not the data its record was made with, as after an export cut short; run export.py again")
+    data = json.loads(data)
     tool = data[next(iter(data))]["reviews"][0]["tool"]
     if args.rescore:
         # Saved judgments are reused unread. One made for another export of its case would be scored

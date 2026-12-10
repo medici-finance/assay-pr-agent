@@ -129,12 +129,21 @@ def overlap(case, row):
 
 
 def check_freeze(run, martian):
-    """Refuse to score, or to export, against a benchmark or roster other than the frozen one."""
+    """Refuse to score, or to export, against a benchmark, a roster or an overlap check other than the
+    frozen one."""
     freeze = json.loads((run / "freeze.json").read_text())
     if digest(run / "manifest.json") != freeze["manifest_sha256"]:
         raise ValueError("the roster differs from the frozen manifest")
     if digest(run / "golden.json") != freeze["golden_sha256"]:
         raise ValueError("the golden links differ from the freeze")
+    # One made for another run of the roster, as another run's copied in, would leave cases out of the
+    # overlap-free score that the frozen roster overlaps, so it is refused as an unfrozen roster is.
+    try:
+        found = digest(run / "overlap.json")
+    except OSError:
+        found = None
+    if found != freeze.get("overlap_sha256"):
+        raise ValueError("the overlap check differs from the freeze")
     for name, expected in freeze["benchmark_sha256"].items():
         if digest(martian / name) != expected:
             raise ValueError(f"the benchmark file {name} differs from the freeze")
@@ -198,10 +207,11 @@ def build(run, martian, rosters, tier, judges):
                    for case in cases]
     manifest, golden_rows = json.dumps(cases, indent=1) + "\n", json.dumps(golden_side, indent=1) + "\n"
     (run / "manifest.json").write_text(manifest)
-    (run / "golden.json").write_text(golden_rows)
-    (run / "overlap.json").write_text(json.dumps({
+    overlap_rows = json.dumps({
         "rosters": rosters_checked, "overlapping": overlapping, "overlap_free": [case["index"] for case in cases if case["index"] not in touched]},
-        indent=1) + "\n")
+        indent=1) + "\n"
+    (run / "golden.json").write_text(golden_rows)
+    (run / "overlap.json").write_text(overlap_rows)
     pin = json.loads((run / "assay-pin.json").read_text())
     freeze = {
         "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -209,6 +219,8 @@ def build(run, martian, rosters, tier, judges):
         "reviewer": load_reviewer(run), "reviewer_label": REVIEWERS[load_reviewer(run)["provider"]], "tier": tier,
         "martian_commit": MARTIAN_COMMIT, "manifest_sha256": hashlib.sha256(manifest.encode()).hexdigest(),
         "golden_sha256": hashlib.sha256(golden_rows.encode()).hexdigest(),
+        # The overlap-free score is taken over the cases the overlap check leaves, so it is frozen with the roster.
+        "overlap_sha256": hashlib.sha256(overlap_rows.encode()).hexdigest(),
         "benchmark_sha256": {name: digest(martian / name) if (martian / name).exists() else None for name in SCORED_FILES},
         "cases": len(cases), "golden_comments": golden,
         "revision_sources": {source: sum(case["revision_source"] == source for case in cases)

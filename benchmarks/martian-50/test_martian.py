@@ -4,6 +4,7 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import sys
@@ -159,6 +160,8 @@ class Roster(unittest.TestCase):
                                                  {"name": "reviewbench-run/manifest.json", "cases": 1,
                                                   "sha256": sha((earlier / "manifest.json").read_text())}])
             self.assertEqual((freeze["rosters_checked"], freeze["overlapping_cases"]), (2, 3))
+            # The overlap check is frozen with the roster: the overlap-free score is taken over what it leaves.
+            self.assertEqual(freeze["overlap_sha256"], sha((run_dir / "overlap.json").read_text()))
 
     def test_a_record_that_differs_from_the_benchmark_s_copies_is_refused(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -251,9 +254,11 @@ class Export(unittest.TestCase):
                                 "az_comment": None, "reviews": [{"tool": "other", "review_comments": []}]} for url in self.urls}
         self.agent = "assay-regular-claude-sonnet-5-5"
         self.key = export.key_of(self.manifest[0])
+        (self.run / "overlap.json").write_text(json.dumps({"rosters": [], "overlapping": [], "overlap_free": [0, 1]}) + "\n")
         (self.run / "freeze.json").write_text(json.dumps({
-            "tier": "regular", "reviewer": {"model": "claude-sonnet-5-5"}, "benchmark_sha256": {},
-            "manifest_sha256": sha((self.run / "manifest.json").read_text()), "golden_sha256": sha((self.run / "golden.json").read_text())}))
+            "tier": "regular", "reviewer": {"model": "claude-sonnet-5-5"}, "benchmark_sha256": {}, "judges": ["openai/gpt-5.2"],
+            "manifest_sha256": sha((self.run / "manifest.json").read_text()), "golden_sha256": sha((self.run / "golden.json").read_text()),
+            "overlap_sha256": sha((self.run / "overlap.json").read_text())}))
         (self.run / "martian/offline/results").mkdir(parents=True)
         (self.run / "martian/offline/results/benchmark_data.json").write_text(json.dumps(self.published))
 
@@ -308,6 +313,9 @@ class Export(unittest.TestCase):
         freeze = json.loads((self.run / "freeze.json").read_text())
         self.assertEqual({name: report[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")},
                          {name: freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")})
+        # And a digest of the data it wrote: the scorer refuses data that differs from it.
+        self.assertEqual(report["data_sha256"],
+                         hashlib.sha256((self.run / "scoring/results/benchmark_data.json").read_bytes()).hexdigest())
         self.assertEqual(json.loads((self.run / "scoring/results/benchmark_data.json").read_text())[self.urls[0]]["reviews"], [
             {"tool": "assay-regular-claude-sonnet-5-5", "repo_name": "octo/cat", "pr_url": "https://github.com/octo/cat/pull/4",
              "review_comments": []}])
@@ -330,6 +338,34 @@ class Export(unittest.TestCase):
         data = json.loads((self.run / "scoring/results/benchmark_data.json").read_text())
         # Each review sits under its own case's golden entry.
         self.assertEqual([len(data[url]["reviews"][0]["review_comments"]) for url in self.urls], [1, 0])
+
+    def test_an_export_cut_short_leaves_a_record_that_is_not_scored_with_the_new_data(self):
+        reviewed(self.run, self.key, [], self.agent)
+        with patch.object(sys, "argv", ["export.py", str(self.run), "--allow-incomplete"]), contextlib.redirect_stdout(io.StringIO()):
+            export.main()
+        data, record = self.run / "scoring/results/benchmark_data.json", self.run / "export.json"
+        self.assertEqual((json.loads(record.read_text())["reviewed"], json.loads(record.read_text())["comments"]), (1, 0))
+        # The run gains its second review. The export made again replaces the data, and is cut short
+        # before it writes its record again.
+        reviewed(self.run, export.key_of(self.manifest[1]),
+                  [{"path": "src/b.py", "line": 9, "title": "Race", "message": "Two writers."}], self.agent)
+        exported, _, _ = export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+        data.write_text(json.dumps(exported, indent=2) + "\n")
+        self.assertEqual(json.loads(record.read_text())["reviewed"], 1)
+        # The record's counts are of the export before, so the new data is not scored with them.
+        with patch.object(sys, "argv", ["score.py", str(self.run), "--rescore"]), contextlib.redirect_stdout(io.StringIO()) as out, \
+                self.assertRaises(SystemExit) as stopped:
+            score.main()
+        self.assertEqual(stopped.exception.code, "the export's data is not the data its record was made with, as after an "
+                                                 "export cut short; run export.py again")
+        self.assertEqual(out.getvalue(), "")
+        self.assertFalse((self.run / "results.json").exists())
+        # The export run again binds its record to the data.
+        with patch.object(sys, "argv", ["export.py", str(self.run)]), contextlib.redirect_stdout(io.StringIO()):
+            export.main()
+        report = json.loads(record.read_text())
+        self.assertEqual((report["reviewed"], report["comments"]), (2, 1))
+        self.assertEqual(report["data_sha256"], hashlib.sha256(data.read_bytes()).hexdigest())
 
     def test_findings_that_differ_from_their_receipt_are_refused(self):
         reviewed(self.run, self.key, [{"path": "src/a.py", "line": 3, "title": "Null", "message": "x is None."}], self.agent)
@@ -406,6 +442,15 @@ class Scoring(unittest.TestCase):
             with self.assertRaises(SystemExit) as stopped:
                 score.check_endpoint(folder, "openai/gpt-5.2", "https://two.invalid/v1")
             self.assertIn("through https://one.invalid/v1, and MARTIAN_BASE_URL now names https://two.invalid/v1", stopped.exception.code)
+            # Saved output is what either step left. With the judgments gone and only the groups the first
+            # step saved, a call through another endpoint is refused as before.
+            (folder / "evaluations.json").unlink()
+            (folder / "dedup_groups.json").write_text("{}")
+            self.assertIsNone(score.check_endpoint(folder, "openai/gpt-5.2", "https://one.invalid/v1"))
+            with self.assertRaises(SystemExit) as stopped:
+                score.check_endpoint(folder, "openai/gpt-5.2", "https://two.invalid/v1")
+            self.assertIn("through https://one.invalid/v1, and MARTIAN_BASE_URL now names https://two.invalid/v1", stopped.exception.code)
+            (folder / "evaluations.json").write_text("{}")
             # The model is bound too: another model's record is not this one's.
             (folder / "judge.json").write_text(json.dumps({"model": "openai/gpt-5.1", "base_url": "https://one.invalid/v1"}))
             with self.assertRaises(SystemExit) as stopped:
@@ -436,6 +481,82 @@ class Scoring(unittest.TestCase):
             self.assertEqual(json.loads((run_dir / "scoring/results/openai_gpt-5.2/judge.json").read_text()),
                              {"model": "openai/gpt-5.2", "base_url": "https://judge.invalid/v1"})
 
+    def test_a_call_that_stopped_after_its_first_step_is_not_resumed_through_another_endpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "run/martian")
+            (run_dir / "scoring/results").mkdir(parents=True)
+            (martian / "offline/golden_comments").mkdir(parents=True)
+            (run_dir / "export.json").write_text("{}")
+            (run_dir / "scoring/results/benchmark_data.json").write_text("{}")
+            folder = run_dir / "scoring/results/openai_gpt-5.2"
+            folder.mkdir()
+            # The first step of a call through one endpoint saved its groups; the second never ran.
+            (folder / "dedup_groups.json").write_text("{}")
+            (folder / "judge.json").write_text(json.dumps({"model": "openai/gpt-5.2", "base_url": "https://one.invalid/v1"}))
+            seen = []
+            def steps(command, **options):
+                seen.append(command[2])
+                (folder / "evaluations.json").write_text("{}")
+            with patch.object(score.subprocess, "run", steps), \
+                    patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://two.invalid/v1"}), \
+                    self.assertRaises(SystemExit) as stopped:
+                score.judge(run_dir, martian, "openai/gpt-5.2", "assay-regular-claude-sonnet-5-5")
+            self.assertEqual(seen, [])
+            self.assertIn("through https://one.invalid/v1, and MARTIAN_BASE_URL now names https://two.invalid/v1", stopped.exception.code)
+            self.assertEqual(json.loads((folder / "judge.json").read_text()),
+                             {"model": "openai/gpt-5.2", "base_url": "https://one.invalid/v1"})
+            # Through the endpoint the groups came from, the call goes on from them.
+            with patch.object(score.subprocess, "run", steps), \
+                    patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://one.invalid/v1"}):
+                score.judge(run_dir, martian, "openai/gpt-5.2", "assay-regular-claude-sonnet-5-5")
+            self.assertEqual([step.rsplit(".", 1)[-1] for step in seen], ["step2_5_dedup_candidates", "step3_judge_comments"])
+
+    def test_one_command_at_a_time_scores_a_judge(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "run/martian")
+            (run_dir / "scoring/results").mkdir(parents=True)
+            (martian / "offline/golden_comments").mkdir(parents=True)
+            (run_dir / "export.json").write_text("{}")
+            (run_dir / "scoring/results/benchmark_data.json").write_text("{}")
+            folder = run_dir / "scoring/results/openai_gpt-5.2"
+            folder.mkdir()
+            # A scoring command already at work on this judge: it holds the lock the judge call takes.
+            holder = subprocess.Popen(
+                [sys.executable, "-c", "import fcntl, sys, time\n"
+                 "with open(sys.argv[1], 'a') as lock:\n"
+                 "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+                 "    print('held', flush=True)\n"
+                 "    time.sleep(20)\n", str(folder / "scoring.lock")], stdout=subprocess.PIPE, text=True)
+            self.addCleanup(holder.wait)
+            self.addCleanup(holder.kill)
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            seen = []
+            def steps(command, **options):
+                seen.append(options["env"]["MARTIAN_MODEL"])
+                judged = Path(options["cwd"]).resolve() / "results" / options["env"]["MARTIAN_MODEL"].replace("/", "_")
+                (judged / "evaluations.json").write_text("{}")
+            with patch.object(score.subprocess, "run", steps), \
+                    patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://judge.invalid/v1"}):
+                # A second command for the same judge is refused, before its endpoint is checked or
+                # anything is written.
+                with self.assertRaises(SystemExit) as stopped:
+                    score.judge(run_dir, martian, "openai/gpt-5.2", "assay-regular-claude-sonnet-5-5")
+                self.assertEqual(stopped.exception.code,
+                                 "another command is scoring openai/gpt-5.2 in this run; wait for it to end and run this again.")
+                self.assertEqual(seen, [])
+                self.assertEqual(sorted(path.name for path in folder.iterdir()), ["scoring.lock"])
+                # Another judge's folder is not held by it.
+                score.judge(run_dir, martian, "anthropic/claude-sonnet-4-5-20250929", "assay-regular-claude-sonnet-5-5")
+                self.assertEqual(seen, ["anthropic/claude-sonnet-4-5-20250929"] * 2)
+            holder.kill()
+            holder.wait()
+            # The first ended: the same call goes on, and gives the lock up when it has.
+            with patch.object(score.subprocess, "run", steps), \
+                    patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://judge.invalid/v1"}):
+                score.judge(run_dir, martian, "openai/gpt-5.2", "assay-regular-claude-sonnet-5-5")
+            self.assertEqual(seen[-2:], ["openai/gpt-5.2"] * 2)
+            self.assertEqual(json.loads((folder / "judge.json").read_text())["base_url"], "https://judge.invalid/v1")
+
     def test_a_changed_benchmark_or_roster_is_not_scored(self):
         with tempfile.TemporaryDirectory() as tmp:
             run_dir, martian = Path(tmp, "run"), Path(tmp, "martian")
@@ -446,13 +567,31 @@ class Scoring(unittest.TestCase):
             with patch.object(roster, "pull", github):
                 roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
             self.assertEqual(score.check_freeze(run_dir, martian)["cases"], 50)
-            for path in (run_dir / "manifest.json", run_dir / "golden.json", martian / "offline/analysis/score_profiles.py",
-                         martian / "offline/golden_comments/two.json"):
+            for path in (run_dir / "manifest.json", run_dir / "golden.json", run_dir / "overlap.json",
+                         martian / "offline/analysis/score_profiles.py", martian / "offline/golden_comments/two.json"):
                 before = path.read_text()
                 path.write_text(before + " ")
                 with self.subTest(path=path.name), self.assertRaises(ValueError):
                     score.check_freeze(run_dir, martian)
                 path.write_text(before)
+            # An overlap check from another run of the roster, as another run's copied in, a removed
+            # one, and a freeze that records none are each refused by name.
+            overlap, frozen = run_dir / "overlap.json", json.loads((run_dir / "freeze.json").read_text())
+            before = overlap.read_text()
+            for change in ("copied", "removed", "unrecorded"):
+                if change == "copied":
+                    overlap.write_text(json.dumps({"rosters": [], "overlapping": [], "overlap_free": list(range(50))}))
+                elif change == "removed":
+                    overlap.unlink()
+                else:
+                    overlap.write_text(before)
+                    (run_dir / "freeze.json").write_text(json.dumps(
+                        {name: value for name, value in frozen.items() if name != "overlap_sha256"}))
+                with self.subTest(change=change), self.assertRaises(ValueError) as stopped:
+                    score.check_freeze(run_dir, martian)
+                self.assertEqual(str(stopped.exception), "the overlap check differs from the freeze")
+            (run_dir / "freeze.json").write_text(json.dumps(frozen))
+            self.assertEqual(score.check_freeze(run_dir, martian)["cases"], 50)
 
 
     def test_the_command_scores_saved_judgments_without_a_judge(self):
@@ -463,15 +602,19 @@ class Scoring(unittest.TestCase):
             published = benchmark(martian)
             (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            # A development roster that names one case, so that the overlap-free subset is one.
+            development = Path(tmp, "dev roster.json")
+            development.write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 1}]))
             with patch.object(roster, "pull", github):
-                freeze = roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+                freeze = roster.build(run_dir, martian, [development], "regular", list(roster.JUDGES))
             urls = sorted(published)
             data = {url: {"reviews": [{"tool": "assay-regular-claude-sonnet-5-5", "review_comments": []}]} for url in published}
             out = run_dir / "scoring/results"
             out.mkdir(parents=True)
             (out / "benchmark_data.json").write_text(json.dumps(data))
             (run_dir / "export.json").write_text(json.dumps(
-                {"tool": "assay-regular-claude-sonnet-5-5", "cases": 50, "reviewed": 50, "comments": 0, "review_states": {"reviewed": 50}}
+                {"tool": "assay-regular-claude-sonnet-5-5", "cases": 50, "reviewed": 50, "comments": 0, "review_states": {"reviewed": 50},
+                 "data_sha256": sha((out / "benchmark_data.json").read_text())}
                 | {name: freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")}))
             for name in ("openai_gpt-5.2", "anthropic_claude-sonnet-4-5-20250929"):
                 ours = run_dir / "scoring/results" / name
@@ -499,7 +642,8 @@ class Scoring(unittest.TestCase):
             self.assertEqual((only["all_cases"]["profiles"]["core"]["tp"], only["all_cases"]["profiles"]["core"]["fp"]), (2, 2))
             self.assertEqual(only["overlap_free"]["profiles"]["strict"]["f1"], 0.5)
             self.assertEqual(only["published_core"], {"other": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 0.0, "f1": 0.5}})
-            self.assertEqual((results["overlap_free_cases"], results["export"]["reviewed"]), (50, 50))
+            # The one case the development roster names is left out of the subset.
+            self.assertEqual((results["overlap_free_cases"], results["export"]["reviewed"]), (49, 50))
             with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), contextlib.redirect_stdout(io.StringIO()):
                 score.main()
             results = json.loads((run_dir / "results.json").read_text())
@@ -521,6 +665,15 @@ class Scoring(unittest.TestCase):
                 # The export gains a review: the saved judgment of that case was made for another.
                 data[urls[0]]["reviews"][0]["review_comments"].append({"path": "a", "line": 1, "body": "Late."})
                 (out / "benchmark_data.json").write_text(json.dumps(data))
+                # A second export cut short after it replaced the data and before it wrote its record again
+                # leaves the record of the export before: the new data is not scored with its counts.
+                with patch.object(sys, "argv", ["score.py", "run", "--rescore", "--judge", "openai/gpt-5.2"]), \
+                        self.assertRaises(SystemExit) as stopped:
+                    score.main()
+                self.assertIn("the export's data is not the data its record was made with", stopped.exception.code)
+                # The export made again records the data it wrote.
+                (run_dir / "export.json").write_text(json.dumps(dict(json.loads((run_dir / "export.json").read_text()),
+                                                                       data_sha256=sha((out / "benchmark_data.json").read_text()))))
                 with patch.object(sys, "argv", ["score.py", "run", "--rescore", "--judge", "openai/gpt-5.2"]), \
                         self.assertRaises(SystemExit) as stopped:
                     score.main()
@@ -568,6 +721,8 @@ class Scoring(unittest.TestCase):
             results = json.loads((run_dir / "results.json").read_text())
             self.assertEqual((results["judges"]["openai_gpt-5.2"]["scored"], results["judges"]["openai_gpt-5.2"]["published_core"]), (True, {}))
             self.assertIn("| openai_gpt-5.2 | 50 | core | 50 | 50 | 0 | 50.0% | 0.0% | 50.0% |", (run_dir / "results.md").read_text())
+            self.assertIn("| openai_gpt-5.2 | 49 (overlap-free) | core | 49 | 49 | 0 | 50.0% | 0.0% | 50.0% |",
+                          (run_dir / "results.md").read_text())
             # An export made from another roster, golden links or benchmark, as one copied in from
             # another run, is not scored.
             report = json.loads((run_dir / "export.json").read_text())
@@ -579,6 +734,14 @@ class Scoring(unittest.TestCase):
                     score.main()
                 self.assertIn("the export was not made from this run's frozen roster, golden links and benchmark", stopped.exception.code)
             (run_dir / "export.json").write_text(json.dumps(report))
+            # An overlap check from another run of the roster, copied in to leave a case out of the subset.
+            overlap = (run_dir / "overlap.json").read_text()
+            (run_dir / "overlap.json").write_text(json.dumps({"rosters": [], "overlapping": [], "overlap_free": list(range(50))}))
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), self.assertRaises(ValueError) as stopped:
+                score.main()
+            self.assertEqual(str(stopped.exception), "the overlap check differs from the freeze")
+            self.assertEqual(json.loads((run_dir / "results.json").read_text())["overlap_free_cases"], 49)
+            (run_dir / "overlap.json").write_text(overlap)
             # Two judges asked for by names that share a results folder: refused before anything is read.
             frozen = json.loads((run_dir / "freeze.json").read_text())
             (run_dir / "freeze.json").write_text(json.dumps(dict(frozen, judges=["a/b", "a_b"])))
@@ -607,6 +770,16 @@ class Preparation(unittest.TestCase):
                 self.assertIn("supply --model with --provider claude", result.stderr)
                 self.assertEqual(result.stdout, "")
                 self.assertFalse(target.exists())
+
+
+    def test_the_walkthrough_reads_the_key_unseen(self):
+        text = Path(__file__).with_name("README.md").read_text()
+        block = re.search(r"```sh\n(.*?)```", text, re.S).group(1)
+        self.assertEqual(subprocess.run(["sh", "-n"], input=block, text=True, capture_output=True).returncode, 0)
+        # The key is typed unseen, as `read -s` reads it in bash and zsh, and the newline it does not
+        # echo is echoed after it.
+        self.assertEqual([line for line in block.splitlines() if "read" in line and "MARTIAN_API_KEY" in line],
+                         ["printf 'Martian API key: '; read -r -s MARTIAN_API_KEY; echo"])
 
 
 class Runner(unittest.TestCase):

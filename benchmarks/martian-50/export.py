@@ -1,5 +1,6 @@
 """Write a Martian run's reviews in the benchmark's own data shape, one comment per finding."""
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -77,16 +78,18 @@ def main():
         sys.exit(f"cannot export this run: {error}")
     out = run / "scoring/results"
     out.mkdir(parents=True, exist_ok=True)
-    (out / "benchmark_data.json").write_text(json.dumps(data, indent=2) + "\n")
+    written = json.dumps(data, indent=2) + "\n"
+    (out / "benchmark_data.json").write_text(written)
     reviewed = [key for key, row in states.items() if row["state"] is not None]
     summary = {"tool": tool, "cases": len(states), "reviewed": len(reviewed),
                "without_review": sorted(key for key, row in states.items() if row["state"] is None),
                "comments": sum(row["comments"] for row in states.values()),
                "review_states": {state: sum(row["state"] == state for row in states.values())
                                  for state in sorted({row["state"] for row in states.values()} - {None})},
-               # What the export was made from, as verified above: the scorer refuses any other.
+               # What the export was made from, as verified above: the scorer refuses any other. And the
+               # data written with it, as an export cut short leaves this record of the one before.
                "manifest_sha256": freeze["manifest_sha256"], "golden_sha256": freeze["golden_sha256"],
-               "benchmark_sha256": freeze["benchmark_sha256"]}
+               "benchmark_sha256": freeze["benchmark_sha256"], "data_sha256": hashlib.sha256(written.encode()).hexdigest()}
     (run / "export.json").write_text(json.dumps(dict(summary, cases_by_key=states), indent=1) + "\n")
     print(f"{summary['reviewed']}/{summary['cases']} cases reviewed, {summary['comments']} comments as tool {tool}; "
           f"states {summary['review_states']}")
