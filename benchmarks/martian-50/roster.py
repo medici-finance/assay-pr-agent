@@ -99,13 +99,16 @@ def roster_cases(path):
 
 
 def overlap(case, row):
-    """How a roster row names the same PR, or None when it names another."""
+    """How a roster row names the same PR, or None when it names another.
+
+    Two pull requests are not the same PR for being opened against one base commit: under another
+    repository and number, only a shared head counts.
+    """
     repository = str(row.get("nwo") or row.get("repo") or "").removeprefix("https://github.com/").removesuffix(".git").lower()
     number = row.get("pr_number", row.get("number"))
     if repository == case["nwo"] and str(number) == str(case["pr_number"]):
         return "repository and PR number"
-    ours, theirs = {case["base"], case["head"]}, {row.get("base"), row.get("head")}
-    if ours & theirs:
+    if row.get("head") and row["head"] == case["head"]:
         return "commit"
     return None
 

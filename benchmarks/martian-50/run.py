@@ -1,6 +1,7 @@
 """Review each frozen Martian case once, in a disposable checkout of its head."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -74,6 +75,10 @@ def main():
     freeze = json.loads((root / "freeze.json").read_text())
     if len(cases) != freeze["cases"]:
         sys.exit("the manifest does not match the freeze")
+    # The freeze holds the roster's digest. A manifest edited since would spend reviews on revisions
+    # that were never frozen, and the run could not be scored.
+    if hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest() != freeze["manifest_sha256"]:
+        sys.exit("the manifest differs from the frozen roster. Restore it, or prepare a new run directory.")
     try:
         reviewer = load_reviewer(root)
     except ValueError as error:

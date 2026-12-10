@@ -39,6 +39,44 @@ def candidates(data, tool):
             for url, entry in data.items()}
 
 
+def candidate_digests(data, tool):
+    """What each case puts to the judge, by a digest of its comments, so that a saved judgment can
+    be told from the candidates it was made for."""
+    return {url: hashlib.sha256(json.dumps(comments, sort_keys=True).encode()).hexdigest()
+            for url, comments in candidates(data, tool).items()}
+
+
+def saved_digests(folder):
+    """The candidates each of a judge's saved judgments was made for, by case. A run scored before
+    they were recorded has none, so none of its judgments is trusted."""
+    path = folder / "judged.json"
+    return json.loads(path.read_text()) if path.exists() else {}
+
+
+def stale_cases(path, saved, fresh, tool):
+    """The cases a judge's saved file holds this tool's entries for that were made for other
+    candidates than the export's now."""
+    state = json.loads(path.read_text())
+    return [url for url, row in state.items() if isinstance(row, dict) and tool in row and saved.get(url) != fresh.get(url)]
+
+
+def forget_stale(folder, saved, fresh, tool):
+    """Drop what an earlier call saved for a case whose candidates have changed since, so the
+    pipeline judges and groups that case again and keeps the rest."""
+    for name in ("evaluations.json", "dedup_groups.json"):
+        path = folder / name
+        if not path.exists():
+            continue
+        state = json.loads(path.read_text())
+        stale = stale_cases(path, saved, fresh, tool)
+        for url in stale:
+            del state[url][tool]
+            if not state[url]:
+                del state[url]
+        if stale:
+            path.write_text(json.dumps(state, indent=2))
+
+
 def load_scorer(martian):
     """The benchmark's own scorer, read from the pinned checkout."""
     spec = importlib.util.spec_from_file_location("martian_score_profiles", martian / "offline/analysis/score_profiles.py")
@@ -58,21 +96,29 @@ def judge_env(model):
 
 
 def judge(run, martian, model, tool):
-    """Run the pipeline's two steps for one judge model; it resumes from what an earlier run judged."""
+    """Run the pipeline's two steps for one judge model; it resumes from what an earlier run judged.
+    A child runs from the run's scoring directory, so no path built from it can be relative."""
+    run, martian = Path(run).resolve(), Path(martian).resolve()
     name = model.replace("/", "_")
     folder = run / "scoring/results" / name
     folder.mkdir(parents=True, exist_ok=True)
     if not (run / "export.json").exists():
         sys.exit("this run has no export; run export.py before scoring it")
     data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
+    fresh = candidate_digests(data, tool)
+    forget_stale(folder, saved_digests(folder), fresh, tool)
     (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
+    # Written first, so that a call that is interrupted keeps the judgments it did make.
+    (folder / "judged.json").write_text(json.dumps(fresh, indent=2) + "\n")
     shutil.copytree(martian / "offline/golden_comments", run / "scoring/golden_comments", dirs_exist_ok=True)
     python = martian / "offline/.venv/bin/python"
     with (run / "scoring" / f"{name}.log").open("a") as log:
         for step in STEPS:
             subprocess.run([str(python), "-m", step, "--tool", tool], cwd=run / "scoring", env=judge_env(model),
                            stdout=log, stderr=subprocess.STDOUT, check=True)
-    return name, json.loads((folder / "evaluations.json").read_text())
+    state = json.loads((folder / "evaluations.json").read_text())
+    (folder / "judged.json").write_text(json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
+    return name, state
 
 
 def summarise(evaluations, scorer, categories, tool, urls):
@@ -103,11 +149,13 @@ def results_for(run, martian, tool, models):
             judges[name] = {"model": model, "scored": False}
             continue
         evaluations = json.loads(path.read_text())
-        published = json.loads((martian / "offline/results" / name / "evaluations.json").read_text())
+        # The benchmark's published tools under the same judge and scorer, for context only. The
+        # benchmark publishes results for its own judges; a frozen custom judge has none.
+        published = martian / "offline/results" / name / "evaluations.json"
         judges[name] = {"model": model, "scored": True, "all_cases": summarise(evaluations, scorer, categories, tool, urls),
                         "overlap_free": summarise(evaluations, scorer, categories, tool, free),
-                        # The benchmark's published tools under the same judge and scorer, for context only.
-                        "published_core": scorer.score_tools(published, categories, "core", 1.0)}
+                        "published_core": scorer.score_tools(json.loads(published.read_text()), categories, "core", 1.0)
+                        if published.exists() else {}}
     return {"tool": tool, "freeze": freeze, "export": {k: report[k] for k in ("cases", "reviewed", "comments", "review_states")},
             "overlap_free_cases": len(free), "judges": judges}
 
@@ -144,7 +192,8 @@ def main():
                         help="Score with this judge model ID only; repeatable")
     parser.add_argument("--rescore", action="store_true", help="Score saved judgments without calling a judge")
     args = parser.parse_args()
-    run, martian = args.run, args.run / "martian"
+    # Children run from the run's scoring directory, so no path built from it can be relative.
+    run, martian = args.run.resolve(), args.run / "martian"
     freeze = check_freeze(run, martian)
     models = args.judge or freeze["judges"]
     if any(model not in freeze["judges"] for model in models):
@@ -153,7 +202,18 @@ def main():
         sys.exit("this run has no export; run export.py before scoring it")
     data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
     tool = data[next(iter(data))]["reviews"][0]["tool"]
-    if not args.rescore:
+    if args.rescore:
+        # Saved judgments are reused unread. One made for another export of its case would be scored
+        # beside the export's counts.
+        fresh = candidate_digests(data, tool)
+        for model in models:
+            path = run / "scoring/results" / model.replace("/", "_") / "evaluations.json"
+            if path.exists():
+                stale = stale_cases(path, saved_digests(path.parent), fresh, tool)
+                if stale:
+                    sys.exit(f"{model} judged {len(stale)} of this export's cases as they were in another export. "
+                             "Run score.py without --rescore to judge those cases again.")
+    else:
         for model in models:
             judge(run, martian, model, tool)
     results = results_for(run, martian, tool, models)

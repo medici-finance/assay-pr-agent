@@ -91,7 +91,9 @@ class Roster(unittest.TestCase):
                 {"nwo": "octo/cat", "pr_number": 1},
                 {"repo": "https://github.com/Octo/Cat.git", "number": "9"},
                 {"nwo": "someone/else", "pr_number": 5, "head": first["head"]},
-                {"nwo": "nobody/nowhere", "pr_number": 7, "head": sha("another")}]}))
+                {"nwo": "nobody/nowhere", "pr_number": 7, "head": sha("another")},
+                # Another pull request opened against the same base commit.
+                {"nwo": "nobody/nowhere", "pr_number": 7, "base": first["base"]}]}))
             earlier = Path(tmp, "reviewbench-run")
             earlier.mkdir()
             (earlier / "manifest.json").write_text(json.dumps([{"nwo": "elsewhere/other", "pr_number": 1}]))
@@ -116,13 +118,14 @@ class Roster(unittest.TestCase):
             self.assertEqual([row["index"] for row in golden], list(range(50)))
             self.assertEqual(freeze["golden_sha256"], sha((run_dir / "golden.json").read_text()))
             overlap = json.loads((run_dir / "overlap.json").read_text())
-            # By repository and number, by head commit under another number, and by a commit under the same PR.
+            # By repository and number, by head commit under another number, and by a commit under the same PR;
+            # not by a base commit another pull request was opened against.
             self.assertEqual([(row["index"], row["roster"], row["how"]) for row in overlap["overlapping"]],
                              [(0, "dev roster.json", "repository and PR number"), (0, "dev roster.json", "commit"),
                               (8, "dev roster.json", "repository and PR number")])
             # Cases 0 and 8 touched the development roster; the other 48 did not.
             self.assertEqual(overlap["overlap_free"], [index for index in range(50) if index not in (0, 8)])
-            self.assertEqual(overlap["rosters"], [{"name": "dev roster.json", "sha256": sha(other.read_text()), "cases": 4},
+            self.assertEqual(overlap["rosters"], [{"name": "dev roster.json", "sha256": sha(other.read_text()), "cases": 5},
                                                  {"name": "reviewbench-run/manifest.json", "cases": 1,
                                                   "sha256": sha((earlier / "manifest.json").read_text())}])
             self.assertEqual((freeze["rosters_checked"], freeze["overlapping_cases"]), (2, 2))
@@ -284,7 +287,7 @@ class Scoring(unittest.TestCase):
 
     def test_the_judge_gets_the_key_and_address_from_the_environment_only(self):
         with patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://judge.invalid/v1", "GH_TOKEN": "forge",
-                                     "HOME": "/Users/operator", "PATH": "/bin"}):
+                                     "HOME": "/Users/operator", "PATH": "/bin"}, clear=True):
             env = score.judge_env("anthropic/claude-sonnet-4-5-20250929")
             os.environ.pop("MARTIAN_BASE_URL")
             with self.assertRaises(SystemExit):
@@ -294,7 +297,8 @@ class Scoring(unittest.TestCase):
                           "MARTIAN_MODEL": "anthropic/claude-sonnet-4-5-20250929", "PYTHONNOUSERSITE": "1"})
         # No forge token reaches a judge process.
         self.assertNotIn("GH_TOKEN", env)
-        self.assertEqual(set(env) - {"MARTIAN_API_KEY", "MARTIAN_BASE_URL", "MARTIAN_MODEL", "PYTHONNOUSERSITE"}, set(score.KEPT) - {"TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY"} | {"TMPDIR"})
+        # Whatever else the host has in its environment, among them a forge token.
+        self.assertEqual(set(env) - {"MARTIAN_API_KEY", "MARTIAN_BASE_URL", "MARTIAN_MODEL", "PYTHONNOUSERSITE"}, {"PATH", "HOME"})
 
     def test_a_changed_benchmark_or_roster_is_not_scored(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -340,6 +344,9 @@ class Scoring(unittest.TestCase):
                 (ours / "evaluations.json").write_text(json.dumps({url: {"assay-regular-claude-sonnet-5-5": {"tp": 1, "fp": 1}}
                                                                    for url in urls[:2]}))
                 (theirs / "evaluations.json").write_text(json.dumps({url: {"other": {"tp": 1, "fp": 0}} for url in urls[:1]}))
+                # What the saved judgments were made for, and the groups the pipeline saved with them.
+                (ours / "judged.json").write_text(json.dumps(score.candidate_digests(data, "assay-regular-claude-sonnet-5-5")))
+                (ours / "dedup_groups.json").write_text(json.dumps({url: {"assay-regular-claude-sonnet-5-5": [[0]]} for url in urls[:2]}))
             # One judge by name; the other frozen judges are reported as not scored.
             with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
                     contextlib.redirect_stdout(io.StringIO()) as printed:
@@ -361,6 +368,52 @@ class Scoring(unittest.TestCase):
             text = (run_dir / "results.md").read_text()
             self.assertIn("| openai_gpt-5.2 | 2 | core | 2 | 2 | 0 | 50.0% | 0.0% | 50.0% |", text)
             self.assertIn("| anthropic_claude-opus-4-5-20251101 | not scored | | | | | | | |", text)
+            # From a relative run directory too: a judge's paths are built from an absolute one.
+            tool = "assay-regular-claude-sonnet-5-5"
+            first = run_dir / "scoring/results/openai_gpt-5.2"
+            here = os.getcwd()
+            os.chdir(tmp)
+            try:
+                with patch.object(sys, "argv", ["score.py", "run", "--rescore", "--judge", "openai/gpt-5.2"]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    score.main()
+                # The export gains a review: the saved judgment of that case was made for another.
+                data[urls[0]]["reviews"][0]["review_comments"].append({"path": "a", "line": 1, "body": "Late."})
+                (out / "benchmark_data.json").write_text(json.dumps(data))
+                with patch.object(sys, "argv", ["score.py", "run", "--rescore", "--judge", "openai/gpt-5.2"]), \
+                        self.assertRaises(SystemExit) as stopped:
+                    score.main()
+                self.assertIn("openai/gpt-5.2 judged 1 of this export's cases as they were in another export", stopped.exception.code)
+                seen = []
+                def steps(command, **options):
+                    seen.append((command[0], options["cwd"]))
+                    if command[2].endswith("step3_judge_comments"):
+                        # What a judge that resumes reports: a case it has saved is not judged again.
+                        state = json.loads((first / "evaluations.json").read_text())
+                        for url in urls:
+                            row = state.get(url, {}).get(tool)
+                            state[url] = {tool: dict(row, again=True) if row else {"tp": 1, "fp": 1}}
+                        (first / "evaluations.json").write_text(json.dumps(state))
+                with patch.object(score.subprocess, "run", steps), \
+                        patch.dict(os.environ, {"MARTIAN_API_KEY": "k", "MARTIAN_BASE_URL": "https://judge.invalid/v1"}):
+                    score.judge(Path("run"), Path("run/martian"), "openai/gpt-5.2", tool)
+            finally:
+                os.chdir(here)
+            self.assertTrue(seen[0][0].startswith("/") and seen[0][1].is_absolute())
+            state = json.loads((first / "evaluations.json").read_text())
+            self.assertEqual((state[urls[0]][tool], state[urls[1]][tool]["again"]), ({"tp": 1, "fp": 1}, True))
+            groups = json.loads((first / "dedup_groups.json").read_text())
+            self.assertEqual((urls[0] in groups, urls[1] in groups), (False, True))
+            judged = json.loads((first / "judged.json").read_text())
+            self.assertEqual(judged, score.candidate_digests(data, tool))
+            # A frozen judge the benchmark publishes no results for: scored, with no comparison.
+            shutil.rmtree(martian / "offline/results/openai_gpt-5.2")
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            results = json.loads((run_dir / "results.json").read_text())
+            self.assertEqual((results["judges"]["openai_gpt-5.2"]["scored"], results["judges"]["openai_gpt-5.2"]["published_core"]), (True, {}))
+            self.assertIn("| openai_gpt-5.2 | 50 | core | 50 | 50 | 0 | 50.0% | 0.0% | 50.0% |", (run_dir / "results.md").read_text())
             # A run that was never exported is refused by name.
             (run_dir / "export.json").unlink()
             with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), self.assertRaises(SystemExit) as stopped:
@@ -394,10 +447,32 @@ class Runner(unittest.TestCase):
     def frozen(folder, reviewer, frozen=None):
         """A run directory frozen for one reviewer, with no review yet."""
         frozen = reviewer if frozen is None else frozen
-        for name, data in (("freeze.json", {"cases": 50, "tier": "regular", "reviewer": frozen, "reviewer_label": "Claude Code"}),
-                           ("manifest.json", [{}] * 50), ("assay-pin.json", {"commit": "c" * 40, "tag": None, "blobs": {}}),
-                           ("reviewer.json", reviewer)):
+        (folder / "manifest.json").write_text(json.dumps([{}] * 50))
+        for name, data in (("freeze.json", {"cases": 50, "tier": "regular", "reviewer": frozen, "reviewer_label": "Claude Code",
+                                            "manifest_sha256": hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest()}),
+                           ("assay-pin.json", {"commit": "c" * 40, "tag": None, "blobs": {}}), ("reviewer.json", reviewer)):
             (folder / name).write_text(json.dumps(data))
+
+    def test_a_manifest_edited_after_preparation_is_refused_before_any_review(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)"), patch.object(run, "review") as review, \
+                patch.object(sys, "argv", ["run.py"]):
+            self.frozen(Path(tmp), sonnet)
+            cases = json.loads((Path(tmp, "manifest.json")).read_text())
+            # The same number of cases, at revisions that were never frozen.
+            cases[3]["head"] = "d" * 40
+            Path(tmp, "manifest.json").write_text(json.dumps(cases))
+            with self.assertRaises(SystemExit) as stopped:
+                run.main()
+            self.assertEqual(stopped.exception.code, "the manifest differs from the frozen roster. Restore it, or prepare a new run directory.")
+            review.assert_not_called()
+            self.assertFalse((Path(tmp) / "review.lock").exists())
+            # The frozen roster runs.
+            self.frozen(Path(tmp), sonnet)
+            run.cases.clear()
+            run.main()
+            self.assertEqual(review.call_count, 50)
 
     def test_a_run_frozen_for_one_reviewer_is_not_resumed_by_another(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -599,6 +674,7 @@ class Runner(unittest.TestCase):
             (run / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
             freeze = json.loads((run / "freeze.json").read_text())
             freeze["cases"] = 1
+            freeze["manifest_sha256"] = sha((run / "manifest.json").read_text())
             (run / "freeze.json").write_text(json.dumps(freeze))
             runner = sys.modules["run"]
             with patch.object(runner, "root", run), patch.object(runner, "signed_in", return_value="Claude Code login (claude.ai)"), \
