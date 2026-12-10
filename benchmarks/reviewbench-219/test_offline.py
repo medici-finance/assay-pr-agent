@@ -1488,13 +1488,25 @@ class ReviewerConfiguration(unittest.TestCase):
             review_output.end_review(root, opus, True)
             self.assertEqual(tie(), opus)
 
-            # A published review whose receipt cannot be read: the tie is kept as it is.
+            # A published review whose receipt cannot be read: the tie is kept, and the count given
+            # up, so a later review that fails is still the last.
             shutil.rmtree(root / "regular", ignore_errors=True)
             bound.write_text(json.dumps(dict(sonnet, running=1)))
             (root / "regular" / "findings").mkdir(parents=True)
             (root / "regular" / "findings" / "octo_cat_7-bbbbbbbb.json").write_text(json.dumps({"receipt_sha256": "0" * 64}))
             review_output.end_review(root, sonnet, False)
-            self.assertEqual(tie(), dict(sonnet, running=1))
+            self.assertEqual(tie(), sonnet)
+
+            # The runner reads a tie without the lock. One given back between the check and the read
+            # is no tie: a run that holds nothing passes, and one written by another reviewer is refused.
+            shutil.rmtree(root / "regular", ignore_errors=True)
+            bound.write_text(json.dumps(sonnet))
+            with patch.object(review_output, "check_tie", side_effect=FileNotFoundError):
+                review_output.check_run(root, sonnet)
+                self.published(root)
+                with self.assertRaises(ValueError) as refused:
+                    review_output.check_run(root, sonnet)
+            self.assertTrue(str(refused.exception).startswith("this run's reviews were written by Codex CLI gpt-6.2-sol"))
 
             # Both hold the claim lock while they work: neither gets past a claim another review holds.
             def under_a_claim_held_elsewhere(call, expected):

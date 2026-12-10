@@ -80,7 +80,12 @@ def check_run(root, reviewer):
     """Refuse, reading only, a reviewer other than the one this run belongs to: its tie when it has
     one, else the reviews already published in it."""
     if (Path(root) / BOUND).exists():
-        check_tie(root, reviewer)
+        try:
+            check_tie(root, reviewer)
+        except FileNotFoundError:
+            # A tie given back while it was being read is no tie: the run is judged by its published
+            # reviews, as one that had none is.
+            check_reviewer(root, reviewer)
     else:
         check_reviewer(root, reviewer)
 
@@ -200,7 +205,9 @@ def end_review(root, reviewer, published):
             empty = not reviewers_so_far(root)
         except ValueError:
             # A published review whose receipt cannot be read: the run is not empty, and this is not
-            # the place that says so.
+            # the place that says so. The count this review gave up is kept, so a later review that
+            # fails is still the last.
+            write_tie(path, bound)
             return
         if empty:
             path.unlink()
