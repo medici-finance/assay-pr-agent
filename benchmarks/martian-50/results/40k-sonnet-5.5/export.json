@@ -1,0 +1,275 @@
+{
+ "tool": "assay-regular-claude-sonnet-5-5",
+ "tier": "regular",
+ "max_input_tokens": 40000,
+ "cases": 50,
+ "reviewed": 50,
+ "without_review": [],
+ "comments": 204,
+ "review_states": {
+  "degraded": 1,
+  "reviewed": 49
+ },
+ "manifest_sha256": "62f16a737621fde3daec82c5e275ab95cd97809ac7884f8c0eb1ef23b9355f88",
+ "golden_sha256": "87a33e4b889e25e1098cc13144fa5c41488397a7157a224086e5cf2a0a7b79ed",
+ "benchmark_sha256": {
+  "offline/golden_comments": "65307f2ceb2fde389faf4fd5e6bad88bfe47f82d209d9ffa71c2e1fd265ae343",
+  "offline/results/benchmark_data.json": "64e2f1f02f4f297bbae615b2708628e6c2b8e1ce13a1fd3ce1ea4103803e9b42",
+  "offline/analysis/score_profiles.py": "b5d474a373f008f0899dbcbe8deca5f596d8081bc9579b75391971f6f2959f52",
+  "offline/code_review_benchmark/step2_5_dedup_candidates.py": "5438ffb2a487129bd0f85d5a8c43020efe5027ec2d1d51e599b9c1d9f743cd4c",
+  "offline/code_review_benchmark/step3_judge_comments.py": "742a9aa37c97f88c82a9cb63dcb951066c0ae4409d483ebd745d3aafcc72beed"
+ },
+ "data_sha256": "aad93026863210733d7dcffe5dcd972e9f67f731647b5541620b334fb27b1fdf",
+ "cases_by_key": {
+  "calcom_cal.com_8087-820d7fa8": {
+   "state": "reviewed",
+   "comments": 1,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_10600-54486a05": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_10967-de628295": {
+   "state": "reviewed",
+   "comments": 8,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_22345-da09bc08": {
+   "state": "reviewed",
+   "comments": 1,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_7232-6048e2a8": {
+   "state": "reviewed",
+   "comments": 6,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_8330-ee38fd29": {
+   "state": "reviewed",
+   "comments": 4,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_11059-9fde0e90": {
+   "state": "reviewed",
+   "comments": 12,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_14943-c790227e": {
+   "state": "reviewed",
+   "comments": 3,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_14740-92f44dce": {
+   "state": "reviewed",
+   "comments": 7,
+   "revision_source": "original-pr"
+  },
+  "calcom_cal.com_22532-5fd11f9f": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "original-pr"
+  },
+  "ai-code-review-evaluation_discourse-graphite_1-ffbaf8c5": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_2-6669a2d9": {
+   "state": "reviewed",
+   "comments": 8,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_3-5f8a1302": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_4-4f8aed29": {
+   "state": "reviewed",
+   "comments": 10,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_5-5b229316": {
+   "state": "reviewed",
+   "comments": 0,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_6-267d8be1": {
+   "state": "reviewed",
+   "comments": 2,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_7-d38c4d5f": {
+   "state": "reviewed",
+   "comments": 4,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_8-060cda77": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_9-ecfa17b5": {
+   "state": "reviewed",
+   "comments": 1,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_discourse-graphite_10-d1c69189": {
+   "state": "reviewed",
+   "comments": 7,
+   "revision_source": "benchmark-copy"
+  },
+  "grafana_grafana_79265-bbd8c507": {
+   "state": "reviewed",
+   "comments": 3,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_103633-7562f378": {
+   "state": "reviewed",
+   "comments": 4,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_76186-303cdc2c": {
+   "state": "reviewed",
+   "comments": 3,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_107534-1cab4143": {
+   "state": "reviewed",
+   "comments": 0,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_106778-8df85037": {
+   "state": "reviewed",
+   "comments": 2,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_90045-e369f246": {
+   "state": "reviewed",
+   "comments": 8,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_80329-04cfa3bf": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_90939-b1613e32": {
+   "state": "reviewed",
+   "comments": 1,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_94942-f3317b32": {
+   "state": "reviewed",
+   "comments": 2,
+   "revision_source": "original-pr"
+  },
+  "grafana_grafana_97529-26fed312": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "original-pr"
+  },
+  "ai-code-review-evaluation_keycloak-greptile_1-3214b188": {
+   "state": "reviewed",
+   "comments": 2,
+   "revision_source": "benchmark-copy"
+  },
+  "keycloak_keycloak_32918-e944e2ac": {
+   "state": "reviewed",
+   "comments": 1,
+   "revision_source": "original-pr"
+  },
+  "keycloak_keycloak_33832-79d11c48": {
+   "state": "reviewed",
+   "comments": 2,
+   "revision_source": "original-pr"
+  },
+  "keycloak_keycloak_36882-62bf9893": {
+   "state": "reviewed",
+   "comments": 3,
+   "revision_source": "original-pr"
+  },
+  "keycloak_keycloak_36880-1950a511": {
+   "state": "reviewed",
+   "comments": 0,
+   "revision_source": "original-pr"
+  },
+  "keycloak_keycloak_37038-7355f05e": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "original-pr"
+  },
+  "keycloak_keycloak_37429-02f48f77": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "original-pr"
+  },
+  "keycloak_keycloak_37634-daffb05b": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "original-pr"
+  },
+  "keycloak_keycloak_38446-ce2dcc53": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "original-pr"
+  },
+  "keycloak_keycloak_40940-4def149a": {
+   "state": "reviewed",
+   "comments": 1,
+   "revision_source": "original-pr"
+  },
+  "ai-code-review-evaluation_sentry-greptile_1-8ab88145": {
+   "state": "reviewed",
+   "comments": 4,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_sentry-greptile_2-8ab88145": {
+   "state": "reviewed",
+   "comments": 7,
+   "revision_source": "benchmark-copy"
+  },
+  "ai-code-review-evaluation_sentry-greptile_3-6ad6fe38": {
+   "state": "reviewed",
+   "comments": 5,
+   "revision_source": "benchmark-copy"
+  },
+  "getsentry_sentry_67876-bb75657f": {
+   "state": "reviewed",
+   "comments": 4,
+   "revision_source": "original-pr"
+  },
+  "ai-code-review-evaluation_sentry-greptile_5-ea188e2d": {
+   "state": "degraded",
+   "comments": 8,
+   "revision_source": "benchmark-copy"
+  },
+  "getsentry_sentry_93824-3162ad68": {
+   "state": "reviewed",
+   "comments": 3,
+   "revision_source": "original-pr"
+  },
+  "getsentry_sentry_77754-9501091c": {
+   "state": "reviewed",
+   "comments": 2,
+   "revision_source": "original-pr"
+  },
+  "getsentry_sentry_80528-dcdcadb7": {
+   "state": "reviewed",
+   "comments": 1,
+   "revision_source": "original-pr"
+  },
+  "getsentry_sentry_95633-9966ec5a": {
+   "state": "reviewed",
+   "comments": 7,
+   "revision_source": "original-pr"
+  },
+  "getsentry_sentry_80168-8422030e": {
+   "state": "reviewed",
+   "comments": 2,
+   "revision_source": "original-pr"
+  }
+ }
+}

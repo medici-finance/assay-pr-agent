@@ -1,0 +1,9 @@
+# Martian offline: assay-mid-claude-sonnet-5-5, judged by Claude Code claude-sonnet-5-5
+
+50 cases judged, 0 unjudged; cases with judge errors: 0.
+
+| Profile | TP | FP | FN | Precision | Recall | F1 |
+|---|---|---|---|---|---|---|
+| strict | 58 | 64 | 81 | 47.5% | 41.7% | 44.4% |
+| core | 64 | 64 | 94 | 50.0% | 40.5% | 44.8% |
+| all | 66 | 64 | 107 | 50.8% | 38.2% | 43.6% |

@@ -4,10 +4,12 @@
     python3 compare.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
 
 Each argument names a run directory under MARTIAN_RUNS (default: the 2026-12-10 set), as the label
-its table carries and the directory's name. The judge's folder is read from MARTIAN_JUDGE and the
-tier from MARTIAN_TIER, with the values the 2026-12-10 runs used as the defaults. Every run is
-expected to have been exported and judged by our own judge (`own_judge.py`).
+its table carries and the directory's name. The judge's folder is read from MARTIAN_JUDGE. Each
+run's tier is read from its `export.json`, where an export records it, and else from MARTIAN_TIER;
+the defaults are the values the 2026-12-10 runs used. Every run is expected to have been exported
+and judged by our own judge (`own_judge.py`), and the runs of one comparison to share one manifest.
 """
+import collections
 import importlib.util
 from itertools import combinations
 import json
@@ -38,6 +40,7 @@ def pct(a, b):
 def load(folder):
     run = BASE / folder
     export = json.loads((run / "export.json").read_text())
+    tier = export.get("tier") or TIER
     tool = export["tool"]
     evaluations = json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text())
     states, receipts = {}, {}
@@ -45,7 +48,7 @@ def load(folder):
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
         url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
         states[url] = export["cases_by_key"][key]["state"]
-        receipts[url] = json.loads((run / TIER / "receipts" / f"{key}.json").read_text())
+        receipts[url] = json.loads((run / tier / "receipts" / f"{key}.json").read_text())
     rows = {}
     for url, pr in evaluations.items():
         r = pr[tool]
@@ -55,8 +58,14 @@ def load(folder):
                      "fn": {(url, t["golden_comment"]) for t in r["false_negatives"]},
                      "fp": r["fp"], "candidates": r["total_candidates"], "errors": r.get("errors_count", 0)}
     scorer = scorer_of(run)
-    return {"tool": tool, "rows": rows, "states": states, "receipts": receipts, "scorer": scorer,
-            "categories": scorer._load_golden_categories(run / "scoring/results")}
+    # Every review of a case the run started, as its attempt record says it ended: a review refused
+    # before a later one was published is among them, where the receipts hold only the published one.
+    attempts = collections.Counter()
+    for path in (run / tier / "attempts").glob("*/*.json"):
+        state = json.loads(path.read_text()).get("state")
+        attempts["published" if state in ("reviewed", "degraded") else "refused: " + str(state)] += 1
+    return {"tool": tool, "rows": rows, "states": states, "receipts": receipts, "scorer": scorer, "export": export,
+            "attempts": attempts, "categories": scorer._load_golden_categories(run / "scoring/results")}
 
 
 data = {}
@@ -97,12 +106,32 @@ def prf(tp, fn, fp):
 
 universe = {label: set().union(*(row["tp"] | row["fn"] for row in data[label]["rows"].values())) for label in LABELS}
 assert all(universe[label] == universe[LABELS[0]] for label in LABELS), "the runs do not judge the same golden comments"
+# The cases are the same in every run; which of them a run left files out of is its own, and is read
+# per run below.
 states = data[LABELS[0]]["states"]
 for label in LABELS:
-    assert data[label]["states"] == states, f"{label} has different case states"
+    assert set(data[label]["states"]) == set(states), f"{label} reviews other cases"
+
+def cut(label):
+    """The cases whose prompt left files out of the change."""
+    return sum(1 for r in data[label]["receipts"].values() if r.get("degraded"))
+
+
+def unverified(label):
+    """The cases, on a tier with a verification pass, whose findings were published without it."""
+    return sum(1 for r in data[label]["receipts"].values() if (r.get("verification") or {}).get("state") == "unavailable")
+
+
+def tier_of(label):
+    e = data[label]["export"]
+    if "tier" in e:
+        limit = e.get("max_input_tokens")
+        return f"{e['tier']}" + (f" at {limit:,}" if limit else "")
+    return f"{TIER} at 6,000"
+
 
 print("## A. Headline: same judge, same 50 cases, same 173 golden comments")
-print(f"{'reviewer':<12} {'profile':<8} {'TP':>4} {'FP':>4} {'FN':>4} {'P':>7} {'R':>7} {'F1':>7}  check")
+print(f"{'reviewer':<22} {'tier':<18} {'profile':<8} {'TP':>4} {'FP':>4} {'FN':>4} {'P':>7} {'R':>7} {'F1':>7} {'comments':>8}  check")
 for label, folder in RUNS:
     own = json.loads((BASE / folder / "own-results.json").read_text())
     for profile in ("strict", "core", "all"):
@@ -110,36 +139,46 @@ for label, folder in RUNS:
         p, r, f1 = prf(tp, fn, fp)
         o = own["profiles"][profile]
         same = (o["tp"], o["fp"], o["fn"]) == (tp, fp, fn)
-        print(f"{label:<12} {profile:<8} {tp:>4} {fp:>4} {fn:>4} {p:>7.1%} {r:>7.1%} {f1:>7.1%}  {'ok' if same else 'MISMATCH'}")
+        comments = own.get("export", {}).get("comments", data[label]["export"].get("comments", ""))
+        print(f"{label:<22} {tier_of(label):<18} {profile:<8} {tp:>4} {fp:>4} {fn:>4} {p:>7.1%} {r:>7.1%} {f1:>7.1%} {str(comments):>8}  {'ok' if same else 'MISMATCH'}")
 
 print("\n## B. By review state")
 for profile in ("strict", "all"):
     print(f"\n[{profile}]")
-    print(f"{'state':<10} {'cases':>5} {'reviewer':<12} {'golden':>6} {'TP':>4} {'FN':>4} {'recall':>7} {'FP':>4} {'precision':>9}")
+    print(f"{'state':<10} {'cases':>5} {'reviewer':<22} {'golden':>6} {'TP':>4} {'FN':>4} {'recall':>7} {'FP':>4} {'precision':>9}")
     for state in ("degraded", "reviewed"):
-        urls = {u for u, s in states.items() if s == state}
         for label in LABELS:
+            urls = {u for u, s in data[label]["states"].items() if s == state}
             tp, fn, fp, _ = tally(label, profile, urls)
             p, _, _ = prf(tp, fn, fp)
-            print(f"{state:<10} {len(urls):>5} {label:<12} {tp + fn:>6} {tp:>4} {fn:>4} {pct(tp, tp + fn):>7} {fp:>4} {p:>9.1%}")
+            print(f"{state:<10} {len(urls):>5} {label:<22} {tp + fn:>6} {tp:>4} {fn:>4} {pct(tp, tp + fn):>7} {fp:>4} {p:>9.1%}")
+# A review is `degraded` when files were left out of its prompt, and on a tier with a verification pass also
+# when that pass failed and its findings were published without it. The first lowers what the reviewer saw.
+verified_here = any(unverified(label) for label in LABELS)
+print("\n   What made a review `degraded`: files left out of its prompt"
+      + ("; on a tier with a verification pass, findings published without it." if verified_here else "."))
+for label in LABELS:
+    line = f"   {label:<22} {cut(label)} with files left out"
+    print(line + (f"; {unverified(label)} with findings published unverified" if verified_here else ""))
 
 print("\n## C. Golden comments found, by category")
 total = Counter(category(g, data[LABELS[0]]) for g in universe[LABELS[0]])
-print(f"{'category':<13} {'golden':>6} " + " ".join(f"{l:>13}" for l in LABELS))
+WIDTH = max(13, max(len(l) for l in LABELS) + 2)
+print(f"{'category':<13} {'golden':>6} " + " ".join(f"{l:>{WIDTH}}" for l in LABELS))
 for c in sorted(total, key=lambda c: (-total[c], c)):
     cells = []
     for label in LABELS:
         d = data[label]
         n = sum(category(g, d) == c for row in d["rows"].values() for g in row["tp"])
         cells.append(f"{n:>5} {pct(n, total[c]):>6}")
-    print(f"{c or '(none)':<13} {total[c]:>6} " + " ".join(f"{x:>13}" for x in cells))
+    print(f"{c or '(none)':<13} {total[c]:>6} " + " ".join(f"{x:>{WIDTH}}" for x in cells))
 
 print("\n## D. Who finds which golden comments (strict profile)")
 sets = {label: {g for row in data[label]["rows"].values() for g in row["tp"] if in_profile(g, "strict", data[label])} for label in LABELS}
 missed = {g for row in data[LABELS[0]]["rows"].values() for g in row["fn"] if in_profile(g, "strict", data[LABELS[0]])}
 inplay = set().union(*sets.values()) | missed
 print(f"strict golden comments in play: {len(inplay)}")
-for size in range(len(LABELS), 0, -1):
+for size in (range(len(LABELS), 0, -1) if len(LABELS) <= 4 else ()):
     for members in combinations(LABELS, size):
         want = set(members)
         n = sum(1 for g in inplay if {l for l in LABELS if g in sets[l]} == want)
@@ -147,36 +186,49 @@ for size in range(len(LABELS), 0, -1):
 union = set().union(*sets.values())
 print(f"  {'found by none':<22} {len(inplay - union):>3}")
 fps = {label: sum(row["fp"] for row in data[label]["rows"].values()) for label in LABELS}
-print(f"  any-of-three strict recall: {len(union)}/{len(inplay)} = {pct(len(union), len(inplay))}; "
+print(f"  any of the {len(LABELS)} reviewers: {len(union)}/{len(inplay)} = {pct(len(union), len(inplay))} strict recall; "
       f"it would also carry their false positives added together ({' + '.join(str(fps[l]) for l in LABELS)})")
 
 print("\n## E. Tokens and time per review (from the receipts)")
 print("   Each CLI reports usage in its own shape: Claude splits input into plain, cache-write and cache-read; Codex reports input with a cached part.")
-print(f"{'reviewer':<12} {'input':>11} {'cached':>11} {'output':>9} {'thinking':>9} {'calls':>6} {'elapsed':>9} {'median s':>9}")
+print(f"{'reviewer':<22} {'input':>11} {'cached':>11} {'output':>9} {'thinking':>9} {'calls':>6} {'elapsed':>9} {'median s':>9}")
 for label in LABELS:
     rec = list(data[label]["receipts"].values())
     rows = []
     for r in rec:
-        u = r.get("model_usage") or {}
-        if "cache_creation_input_tokens" in u or "cache_read_input_tokens" in u:
-            total = u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
-            cached = u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
-            thinking = (u.get("output_tokens_details") or {}).get("thinking_tokens", 0)
-        else:
-            total, cached, thinking = u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("reasoning_output_tokens", 0)
-        rows.append((total, cached, u.get("output_tokens", 0), thinking))
+        # A receipt of more than one pass sums its passes' token counts but keeps the nested ones, such as
+        # thinking, of its last pass only; so the passes are read where the receipt holds them.
+        passes = [x.get("model_usage") for x in r.get("passes") or [] if x.get("model_usage")]
+        for u in passes or [r.get("model_usage") or {}]:
+            if "cache_creation_input_tokens" in u or "cache_read_input_tokens" in u:
+                total = u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+                cached = u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+                thinking = (u.get("output_tokens_details") or {}).get("thinking_tokens", 0)
+            else:
+                total, cached, thinking = u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("reasoning_output_tokens", 0)
+            rows.append((total, cached, u.get("output_tokens", 0), thinking))
     inp, cached, out, thinking = (sum(x[i] for x in rows) for i in range(4))
     calls = sum(r.get("model_invocations", 0) for r in rec)
     secs = [(r.get("benchmark") or {}).get("elapsed_seconds") for r in rec]
     secs = [s for s in secs if s is not None]
-    print(f"{label:<12} {inp:>11,} {cached:>11,} {out:>9,} {thinking:>9,} {calls:>6} {sum(secs):>8.0f}s {statistics.median(secs):>8.1f}s")
+    print(f"{label:<22} {inp:>11,} {cached:>11,} {out:>9,} {thinking:>9,} {calls:>6} {sum(secs):>8.0f}s {statistics.median(secs):>8.1f}s")
 
 print("\n## F. Degradation")
+print("   The prompt limit is the run's; a higher tier spends a budget that is a multiple of it.")
 for label in LABELS:
     rec = list(data[label]["receipts"].values())
     dropped = [len(r.get("degraded") or []) for r in rec]
     skipped = sum((r.get("coverage") or {}).get("skipped", 0) for r in rec)
     changed = sum((r.get("coverage") or {}).get("changed", 0) for r in rec)
-    limit = statistics.median(r.get("max_input_tokens", 0) for r in rec)
-    print(f"{label:<12} prompt limit {limit:.0f} tokens; {sum(1 for x in dropped if x)} cases with files left out "
+    limit = statistics.median(r.get("base_input_tokens") or r.get("max_input_tokens") or 6000 for r in rec)
+    budget = statistics.median(r.get("max_input_tokens") or limit for r in rec)
+    n = sum(1 for x in dropped if x)
+    print(f"{label:<22} prompt limit {limit:,.0f} tokens (budget {budget:,.0f}); {n} case{'s' if n != 1 else ''} with files left out "
           f"({sum(dropped)} files); {skipped} of {changed} changed files never shown")
+
+print("\n## G. Reviews started, and those refused before one was published")
+print("   An attempt record is written for every review a run started. A refused one ends the run, which is resumed past the cases it published.")
+print(f"{'reviewer':<22} {'attempts':>8}  how they ended")
+for label in LABELS:
+    attempts = data[label]["attempts"]
+    print(f"{label:<22} {sum(attempts.values()):>8}  " + "; ".join(f"{n} {k}" for k, n in sorted(attempts.items(), key=lambda kv: -kv[1])))
