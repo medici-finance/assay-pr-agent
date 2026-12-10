@@ -46,12 +46,17 @@ def reviewers_so_far(root):
     for tier in ("regular", "max"):
         for candidate_path in sorted((Path(root) / tier / "findings").glob("*.json")):
             candidate = json.loads(candidate_path.read_text())
-            # Each publication names the exact receipt it was scored from.
-            if "receipt_attempt" in candidate:
-                receipt_path = Path(root) / tier / "attempts" / candidate_path.stem / (candidate["receipt_attempt"] + ".json")
-            else:
-                receipt_path = Path(root) / tier / "receipts" / candidate_path.name
             try:
+                # Each publication names the exact receipt it was scored from. What it names is
+                # checked inside this block before any of it is used to build a path, so a damaged one
+                # is named, not a traceback, and an attempt ID cannot reach outside its own directory.
+                if "receipt_attempt" in candidate:
+                    attempt = candidate["receipt_attempt"]
+                    if not isinstance(attempt, str) or not re.fullmatch("[a-f0-9]{32}", attempt):
+                        raise ValueError
+                    receipt_path = Path(root) / tier / "attempts" / candidate_path.stem / (attempt + ".json")
+                else:
+                    receipt_path = Path(root) / tier / "receipts" / candidate_path.name
                 raw = receipt_path.read_bytes()
                 # The receipt a run is judged by is the one its findings were scored from.
                 if digest(raw) != candidate["receipt_sha256"]:
@@ -165,12 +170,17 @@ def check_tie(root, reviewer):
 
 
 def publish_review(root, reviewer, directory, key, report, pr, agent):
-    """Record a review in a run that is still its own. The claim lock is held from the check to the
-    write: a tie given back, or taken by another reviewer, while this review was reviewing stops the
-    publication, and nothing is written."""
+    """Record a review in a run that is still tied to its reviewer. A review ties its run before it
+    reviews, and its own claim keeps that tie from being given back, so a run without one here had
+    it removed meanwhile: an untied run is judged by what it holds, and must not come to hold this.
+    The claim lock is held from the check to the write: a tie taken by another reviewer while this
+    review was reviewing stops the publication too, and nothing is written."""
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
-        check_run(root, reviewer)
+        if not (Path(root) / BOUND).exists():
+            raise ValueError(f"{BOUND} was removed while this review was reviewing, so the run is no longer tied to a "
+                             "reviewer. Restore it, or prepare a new run directory.")
+        check_tie(root, reviewer)
         return record_review(directory, key, report, pr, agent)
 
 

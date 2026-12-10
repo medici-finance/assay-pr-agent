@@ -1046,6 +1046,31 @@ class ReviewerConfiguration(unittest.TestCase):
             with self.assertRaises(ValueError) as refused:
                 review_output.reviewers_so_far(root)
             self.assertTrue(str(refused.exception).startswith("the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not"))
+        with tempfile.TemporaryDirectory() as tmp:
+            # A restored run whose published review names no usable attempt, or is not a review: the same
+            # sentence, at startup as in a scan, and not a traceback. An attempt ID has to be the ID:
+            # a path that happens to lead to the receipt is refused.
+            root = Path(tmp)
+            path = root / "regular" / "findings" / ("octo_cat_1-" + "b" * 8 + ".json")
+            self.published(root)
+            good = json.loads(path.read_text())
+            def damaged(value):
+                path.write_text(json.dumps(value))
+            for value in (dict(good, receipt_attempt=None), dict(good, receipt_attempt=5), dict(good, receipt_attempt="short"),
+                          dict(good, receipt_attempt="G" * 32), dict(good, receipt_sha256=None), [good], "a review", 5,
+                          # One that would resolve to the receipt itself, by a path and not by its ID.
+                          dict(good, receipt_attempt="./" + "a" * 32)):
+                with self.subTest(value=value):
+                    damaged(value)
+                    message = "the receipt of octo_cat_1-bbbbbbbb under regular is missing or is not the one its findings were " \
+                              "scored from, so the reviewer that wrote it is unknown. Restore it, or remove that case's findings " \
+                              "and attempts to review it again."
+                    with self.assertRaises(ValueError) as refused:
+                        review_output.reviewers_so_far(root)
+                    self.assertEqual(str(refused.exception), message)
+                    with self.assertRaises(ValueError) as refused:
+                        review_output.check_run(root, {"provider": "codex", "model": "gpt-6.2-sol"})
+                    self.assertEqual(str(refused.exception), message)
 
     def test_the_reviewer_is_read_again_under_the_claim(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -1246,6 +1271,9 @@ class ReviewerConfiguration(unittest.TestCase):
                 "        deadline = time.monotonic() + 120\n"
                 "        while not Path(outcome['wait_for']).exists() and time.monotonic() < deadline:\n"
                 "            time.sleep(0.05)\n"
+                "    if outcome.get('untie'):\n"
+                "        # The run's tie is removed while this review is reviewing.\n"
+                "        (Path(__file__).resolve().parents[1] / 'reviewer-bound.json').unlink()\n"
                 "    if outcome.get('retie'):\n"
                 "        # The run is tied to another reviewer while this review is reviewing.\n"
                 "        (Path(__file__).resolve().parents[1] / 'reviewer-bound.json').write_text(json.dumps(outcome['retie']))\n"
@@ -1325,6 +1353,14 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(attempts(), [])
             self.assertEqual(tied_reviewer(run), opus)
             bound.unlink()
+            # The tie removed while a review is reviewing: it publishes nothing, and the run stays untied.
+            outcome_is(state="reviewed", untie=True)
+            refused = review()
+            self.assertEqual((refused.returncode, refused.stderr.strip()),
+                             (1, "reviewer-bound.json was removed while this review was reviewing, so the run is no longer "
+                                 "tied to a reviewer. Restore it, or prepare a new run directory."))
+            self.assertEqual(attempts(), [])
+            self.assertFalse(bound.exists())
             # A review that ends without one, as the first in a run that holds none: its attempt is
             # kept, and it gives the tie back.
             outcome_is(state="error", error="model not found")
@@ -1432,6 +1468,15 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(tie(), dict(sonnet, running=2))
             # In a run still tied to its reviewer, a review is recorded.
             self.assertEqual(publish(sonnet), 0)
+            self.assertEqual(len(list(attempts.glob("*/*.json"))), 1)
+            # One whose tie was removed meanwhile takes nothing, in a run that would then be judged empty.
+            bound.write_text(json.dumps(sonnet))
+            bound.unlink()
+            with self.assertRaises(ValueError) as refused:
+                publish(sonnet)
+            self.assertEqual(str(refused.exception),
+                             "reviewer-bound.json was removed while this review was reviewing, so the run is no longer tied to "
+                             "a reviewer. Restore it, or prepare a new run directory.")
             self.assertEqual(len(list(attempts.glob("*/*.json"))), 1)
             # One tied to another reviewer meanwhile takes nothing, and its tie is not given back.
             bound.write_text(json.dumps(dict(opus, running=2)))
