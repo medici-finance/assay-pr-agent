@@ -17,6 +17,8 @@ import uuid
 DEFAULT_REVIEWER = {"provider": "codex", "model": "gpt-6.2-sol"}
 # The provider CLI behind each provider, with the login each one needs.
 REVIEWERS = {"codex": "Codex CLI", "claude": "Claude Code"}
+# The tiers a review is published under, and so the folders a run is read for the reviews in it.
+TIERS = ("regular", "mid", "max")
 # A model ID reaches the agent name, a receipt and a state directory.
 MODEL = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}")
 # What a login check or a review keeps from the operator's environment. No forge token or other
@@ -53,7 +55,7 @@ def kept_environment():
 def reviewers_so_far(root):
     """The provider CLIs and models that wrote the reviews already published in a run."""
     written = set()
-    for tier in ("regular", "max"):
+    for tier in TIERS:
         for candidate_path in sorted((Path(root) / tier / "findings").glob("*.json")):
             try:
                 # The publication is read here too, so one that is truncated is named with its case.
@@ -338,19 +340,27 @@ def signed_in(provider, env):
 
 
 # A review takes a case, a tier and a checkout. The runner of a run adds the reviewer that run read
-# at startup, which is all it passes on: the login is the provider CLI's own answer, asked by the
-# review itself.
-USAGE = "usage: review.py INDEX TIER REPO [PROVIDER MODEL]"
+# at startup: the login is the provider CLI's own answer, asked by the review itself. A run that froze
+# a prompt limit has the runner pass that too, and the review runs within it in place of the limit the
+# pinned package would read from its own settings.
+USAGE = "usage: review.py INDEX TIER REPO [PROVIDER MODEL [MAX_INPUT_TOKENS]]"
 
 
 def review_setup(root, arguments):
     """Everything a review reads before any model work and before its run is tied to a reviewer:
-    its command line, its run's reviewer, its case and the provider's login."""
-    if len(arguments) not in (3, 5):
+    its command line, its run's reviewer, its case, the provider's login, and the prompt limit the
+    runner passed or None, which leaves the review to the pinned package's own."""
+    if len(arguments) not in (3, 5, 6):
         raise ValueError(USAGE)
     index, tier, repo, *started = arguments
-    if tier not in ("regular", "max"):
+    if tier not in TIERS:
         raise ValueError(USAGE)
+    # A limit is a whole number of tokens, one at the least, as the pinned package takes it.
+    limit = None
+    if len(started) == 3:
+        if not isinstance(started[2], str) or not (started[2].isascii() and started[2].isdigit()) or int(started[2]) < 1:
+            raise ValueError(USAGE)
+        limit = int(started[2])
     reviewer = load_reviewer(root)
     if started:
         # One run's reviews all come from the reviewer it was started with.
@@ -372,7 +382,7 @@ def review_setup(root, arguments):
     login = signed_in(reviewer["provider"], kept_environment())
     if login is None:
         raise ValueError(f"{REVIEWERS[reviewer['provider']]} subscription login required.")
-    return reviewer, case, login, tier, repo
+    return reviewer, case, login, tier, repo, limit
 
 
 def checkout_holds(repo, case):
@@ -415,13 +425,17 @@ def subscription_env(provider, directory):
     return env
 
 
-def review_arguments(reviewer, tier, state, repo, case):
-    """The environment settings and command line of one review of the pinned Assay package."""
+def review_arguments(reviewer, tier, state, repo, case, max_input_tokens=None):
+    """The environment settings and command line of one review of the pinned Assay package, on the
+    tier asked and, where its run froze one, within that prompt limit. A tier's budget is a multiple
+    of the limit, which the pinned package names in its report as the configured one."""
     model = reviewer["model"]
     settings = dict(REVIEW_PROVIDER=reviewer["provider"], REVIEW_AUTH_MODE="login", REVIEW_MODEL=model,
                     REVIEW_STATE_DIR=str(state))
     args = ["cursor-review", "--repo", str(repo), "--base", case["base"], "--head", case["head"],
             "--tier", tier, "--model", model, "--cache-dir", str(state / "cache")]
+    if max_input_tokens is not None:
+        args += ["--max-input-tokens", str(max_input_tokens)]
     return settings, args
 
 

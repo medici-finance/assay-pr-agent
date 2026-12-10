@@ -774,10 +774,10 @@ class ReviewerConfiguration(unittest.TestCase):
                              "Claude Code login (claude.ai)")
             self.assertEqual(review_output.signed_in("claude", dict(review_output.subscription_env("claude", None), **path)),
                              "Claude Code login (claude.ai)")
+            self.assertEqual(review_output.kept_environment()["USER"], "operator")
             # Asked without the setting, the CLI looks where it keeps a login by default, and has none there.
             without = {key: value for key, value in review_output.kept_environment().items() if key != "CLAUDE_CONFIG_DIR"}
             self.assertIsNone(review_output.signed_in("claude", dict(without, **path)))
-            self.assertEqual(review_output.kept_environment()["USER"], "operator")
             # Asked without the user's name, the CLI cannot find the Keychain item its login is kept in,
             # and reports no login: the name is kept for its sake, as the setting above is.
             nameless = {key: value for key, value in review_output.kept_environment().items() if key != "USER"}
@@ -918,12 +918,14 @@ class ReviewerConfiguration(unittest.TestCase):
             (root / "manifest.json").write_text(json.dumps([{}] * 219))
             for legacy in (False, True):
                 with self.subTest(legacy=legacy):
-                    shutil.rmtree(root / "regular", ignore_errors=True)
-                    shutil.rmtree(root / "max", ignore_errors=True)
+                    for tier in review_output.TIERS:
+                        shutil.rmtree(root / tier, ignore_errors=True)
                     self.published(root, legacy=legacy)
                     self.published(root, tier="max", provider="Claude Code", model="claude-sonnet-5-5")
+                    self.published(root, tier="mid", provider="Claude Code", model="claude-opus-4-5")
                     self.assertEqual(review_output.reviewers_so_far(root),
-                                     {("Codex CLI", "gpt-6.2-sol"), ("Claude Code", "claude-sonnet-5-5")})
+                                     {("Codex CLI", "gpt-6.2-sol"), ("Claude Code", "claude-sonnet-5-5"),
+                                      ("Claude Code", "claude-opus-4-5")})
             # The runner reads its reviewer once, so a run stays with the reviewer it was prepared with.
             for chosen, refused in (({"provider": "claude", "model": "claude-sonnet-5-5"}, True),
                                     ({"provider": "codex", "model": "gpt-6.2-sol"}, True),
@@ -941,6 +943,7 @@ class ReviewerConfiguration(unittest.TestCase):
             # The reviewer that wrote every review so far resumes the run: its reviews start. Only its
             # review is left in the run.
             shutil.rmtree(root / "max")
+            shutil.rmtree(root / "mid")
             shutil.rmtree(root / "regular")
             self.published(root, provider="Claude Code", model="claude-sonnet-5-5")
             worker = Mock(return_value=None)
@@ -1184,10 +1187,14 @@ class ReviewerConfiguration(unittest.TestCase):
             root = Path(tmp)
             (root / "reviewer.json").write_text(json.dumps(sonnet))
             (root / "manifest.json").write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 7}, {}]))
-            # A case, a tier and a checkout, then the reviewer a run started with or nothing: any other
-            # command line is refused before the review reads its reviewer or asks its provider.
+            # A case, a tier and a checkout, then the reviewer a run started with, or nothing, and after
+            # the reviewer the limit its run froze, or nothing: any other command line is refused before
+            # the review reads its reviewer or asks its provider. A limit is a whole number of tokens.
             for bad in ([], ["0", "regular"], ["0", "regular", "/tmp/repo", "claude"], ["0", "regular", "/tmp/repo", "claude", "m", "x"],
-                        ["0", "draft", "/tmp/repo"]):
+                        ["0", "draft", "/tmp/repo"], ["0", "draft", "/tmp/repo", "claude", "m", "40000"],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "0"], ["0", "regular", "/tmp/repo", "claude", "m", "4 000"],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "٤٠٠٠٠"], ["0", "regular", "/tmp/repo", "claude", "m", ["40000"]],
+                        ["0", "regular", "/tmp/repo", "claude", "m", "40000", "x"]):
                 with self.subTest(arguments=bad), patch.object(review_output, "load_reviewer") as read, \
                         patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
                     review_output.review_setup(root, bad)
@@ -1223,14 +1230,26 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(str(refused.exception), "Claude Code subscription login required.")
             asked.assert_called_once_with("claude", review_output.kept_environment())
             self.assertFalse((root / review_output.BOUND).exists())
-            # Signed in: the review has its reviewer, its case and the login the CLI reported.
+            # Signed in: the review has its reviewer, its case and the login the CLI reported, and no
+            # limit, so it runs within the pinned package's own.
             with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
                 self.assertEqual(review_output.review_setup(root, ["1", "regular", "/tmp/repo"]),
-                                 (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo"))
+                                 (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo", None))
             # The reviewer the run started with is this one: the review goes on.
             with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
                 self.assertEqual(review_output.review_setup(root, ["1", "regular", "/tmp/repo", "claude", "claude-sonnet-5-5"]),
-                                 (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo"))
+                                 (sonnet, {}, "Claude Code login (claude.ai)", "regular", "/tmp/repo", None))
+            # Each tier the pinned package reviews at is one, and a limit is read only after the reviewer
+            # it follows is the run's.
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
+                for tier in ("mid", "max"):
+                    with self.subTest(tier=tier):
+                        self.assertEqual(review_output.review_setup(root, ["1", tier, "/tmp/repo", "claude", "claude-sonnet-5-5", "40000"]),
+                                         (sonnet, {}, "Claude Code login (claude.ai)", tier, "/tmp/repo", 40000))
+            with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"), \
+                    self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo", "codex", "gpt-6.2-sol", "40000"])
+            self.assertEqual(str(refused.exception), changed)
             # Nothing is tied yet: the review ties its run after this, once the pinned package is checked.
             self.assertFalse((root / review_output.BOUND).exists())
             # The tie is created once, and a tied run is not scanned for receipts again.
@@ -1822,6 +1841,23 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(failed.returncode, 2)
             self.assertEqual(len(attempts()), 4)
             self.assertEqual(tied_reviewer(run), sonnet)
+            outcome_is(state="reviewed")
+            # A run that froze a prompt limit has the runner pass it, and the review runs at the mid tier
+            # within it: its tier's budget is a multiple of that limit, and its publication is read with
+            # the reviews of the run.
+            mid = subprocess.run([sys.executable, str(run / "review.py"), "0", "mid", str(repo), *started, "40000"], cwd=tmp,
+                                 env={"PATH": f"{provider}:{git_directory}:/usr/bin:/bin", "HOME": tmp},
+                                 capture_output=True, text=True, timeout=120)
+            self.assertEqual((mid.returncode, mid.stdout.strip()), (0, f"{key} mid: reviewed, 1 findings"), mid.stderr)
+            receipt = json.loads(next(path.read_text() for path in (run / "mid" / "attempts").glob("*/*.json")
+                                      if json.loads(path.read_text())["state"] == "reviewed"))
+            self.assertEqual(receipt["argv"][-8:],
+                             ["--tier", "mid", "--model", "claude-sonnet-5-5", "--cache-dir", str(repo.parent / "state-mid" / "cache"),
+                              "--max-input-tokens", "40000"])
+            self.assertEqual(receipt["benchmark"]["requested_tier"], "mid")
+            candidate = json.loads((run / "mid" / "findings" / (key + ".json")).read_text())
+            self.assertEqual((candidate["agent"], candidate["findings"][0]["producer"]),
+                             ("assay-mid-claude-sonnet-5-5", "assay-mid-claude-sonnet-5-5"))
 
     def test_the_last_review_to_end_without_a_published_one_gives_an_empty_run_s_tie_back(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -2054,4 +2090,13 @@ class ReviewerConfiguration(unittest.TestCase):
         self.assertEqual(args, ["cursor-review", "--repo", "/tmp/repo", "--base", "a" * 40, "--head", "b" * 40,
                                 "--tier", "regular", "--model", "claude-sonnet-5-5",
                                 "--cache-dir", "/run/state-regular/cache"])
+        # A run that froze a limit has the review pass it to the pinned package, in place of the one
+        # that package would read from its settings; each tier keeps its own state directory.
+        for tier in ("mid", "max"):
+            with self.subTest(tier=tier):
+                _, limited = review_output.review_arguments({"provider": "claude", "model": "claude-sonnet-5-5"}, tier,
+                                                            Path(f"/run/state-{tier}"), Path("/tmp/repo"), case, 40000)
+                self.assertEqual(limited, ["cursor-review", "--repo", "/tmp/repo", "--base", "a" * 40, "--head", "b" * 40,
+                                           "--tier", tier, "--model", "claude-sonnet-5-5", "--cache-dir", f"/run/state-{tier}/cache",
+                                           "--max-input-tokens", "40000"])
 

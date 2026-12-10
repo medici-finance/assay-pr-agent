@@ -87,7 +87,7 @@ def steps(case, login, tier, repo, commit, key):
     # the engine would otherwise create. Its child receives that narrow environment and runs in
     # a disposable checkout.
     state = Path(repo).parent / ("state-" + tier)
-    settings, args = review_arguments(reviewer, tier, state, repo, case)
+    settings, args = review_arguments(reviewer, tier, state, repo, case, limit)
     os.environ.update(settings)
     output = io.StringIO()
     started = time.monotonic()
@@ -110,7 +110,7 @@ def steps(case, login, tier, repo, commit, key):
 # Before the pinned package is loaded or anything else is read: a review that is refused here
 # has written nothing.
 try:
-    reviewer, case, login, tier, repo = review_setup(root, sys.argv[1:])
+    reviewer, case, login, tier, repo, limit = review_setup(root, sys.argv[1:])
 except ValueError as error:
     sys.exit(str(error))
 
