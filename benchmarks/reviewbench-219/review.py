@@ -32,8 +32,12 @@ sys.dont_write_bytecode = True
 # yet noted that it had, keeping its count for good. Only a review killed outright still keeps
 # it. Set before anything is claimed. A request that
 # comes while the claim is taken cannot be answered yet, as no account can be given for a claim
-# that is not this review's: it is kept, and answered as soon as the claim is.
+# that is not this review's: it is kept, and answered as soon as the claim is. One that comes
+# once the review is ending is dropped, as one that comes while its account is written is: raised
+# into the steps before the account's own shelter is in place, it would end the review with its
+# count kept for good.
 claiming = False
+accounting = False
 kept = None
 
 
@@ -42,7 +46,8 @@ def terminate(number, frame):
     if claiming:
         kept = number
         return
-    raise SystemExit(128 + number)
+    if not accounting:
+        raise SystemExit(128 + number)
 
 
 for _number in TERMINATIONS:
@@ -108,6 +113,10 @@ finally:
     # A review that published nothing, as the last of its reviewer's reviews running in a run that
     # holds none, gives the tie back, so a corrected reviewer can take the run. One that was killed
     # outright cannot, and its claim keeps the tie.
+    # The review is ending from here on, so a request that comes now is dropped, as one is while
+    # the account is written: before the account's own shelter is in place, it would cut short
+    # the steps that give it.
+    accounting = True
     if claimed:
         give_account(root, reviewer, published)
 status = report.get("state")

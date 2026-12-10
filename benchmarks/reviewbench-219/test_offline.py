@@ -713,6 +713,14 @@ class ReviewerConfiguration(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "reviewer.json").write_text(json.dumps(chosen))
             self.assertEqual(review_output.load_reviewer(tmp), chosen)
+        # reviewer.json can be removed between the look for it and its read: what is not read is
+        # not a choice, so the historical reviewer is used, with no traceback.
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "reviewer.json").write_text(json.dumps(chosen))
+            with patch.object(review_output.Path, "read_text",
+                              side_effect=FileNotFoundError(errno.ENOENT, "removed", "reviewer.json")):
+                self.assertEqual(review_output.load_reviewer(tmp), {"provider": "codex", "model": "gpt-6.2-sol"})
+            self.assertEqual(review_output.load_reviewer(tmp), chosen)
         # The model reaches agent names, receipts and state directories, so it is a plain ID.
         for bad in ({"provider": "cursor", "model": "m"}, {"provider": "claude", "model": "a/b"},
                     {"provider": "claude", "model": "../m"}, {"provider": "claude", "model": "m model"},
@@ -1492,30 +1500,57 @@ class ReviewerConfiguration(unittest.TestCase):
             # Between the claim and the step that counts the review as claimed, Ctrl-C is kept: the
             # claim is accounted for at once, so the empty run does not keep a count for good. The
             # window is a few steps wide, so the review is started under a driver that sends the
-            # request from the claim's own return.
+            # request from one of its own steps.
             end_now.unlink(missing_ok=True)
             outcome_is(state="reviewed")
-            driver = Path(tmp, "ctrl-c.py")
-            driver.write_text(
-                "import importlib.util, os, signal, sys\n"
-                "from pathlib import Path\n"
-                "run = Path(sys.argv[1])\n"
-                "sys.path.insert(0, str(run))\n"
-                "import review_output\n"
-                "bind = review_output.bind_reviewer\n"
-                "def asked(root, reviewer):\n"
-                "    bind(root, reviewer)\n"
-                "    os.kill(os.getpid(), signal.SIGINT)\n"
-                "review_output.bind_reviewer = asked\n"
-                "spec = importlib.util.spec_from_file_location('review', run / 'review.py')\n"
-                "sys.argv = [str(run / 'review.py'), *sys.argv[2:]]\n"
-                "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n")
             path = f"{provider}:{git_directory}:/usr/bin:/bin"
-            interrupted = subprocess.run([sys.executable, str(driver), str(run), "0", "regular", str(repo), *started],
-                                         cwd=tmp, env={"PATH": path, "HOME": tmp}, capture_output=True, text=True, timeout=120)
+            def under_a_driver(name, asked):
+                # `review.py` as the runner starts it, with the `review_output` step `name`
+                # wrapped so that it asks for the request itself, and gives it time to be
+                # answered before the wrapper goes on.
+                driver = Path(tmp, "ctrl-c.py")
+                driver.write_text(
+                    "import importlib.util, os, signal, sys\n"
+                    "from pathlib import Path\n"
+                    "run = Path(sys.argv[1])\n"
+                    "sys.path.insert(0, str(run))\n"
+                    "import review_output\n"
+                    f"original = review_output.{name}\n"
+                    + asked +
+                    f"review_output.{name} = asked\n"
+                    "spec = importlib.util.spec_from_file_location('review', run / 'review.py')\n"
+                    "sys.argv = [str(run / 'review.py'), *sys.argv[2:]]\n"
+                    "spec.loader.exec_module(importlib.util.module_from_spec(spec))\n")
+                return subprocess.run([sys.executable, str(driver), str(run), "0", "regular", str(repo), *started],
+                                      cwd=tmp, env={"PATH": path, "HOME": tmp}, capture_output=True, text=True,
+                                      timeout=120)
+            interrupted = under_a_driver("bind_reviewer",
+                                         "def asked(root, reviewer):\n"
+                                         "    pass\n"
+                                         "    os.kill(os.getpid(), signal.SIGINT)\n"
+                                         "    for _ in range(1000):\n"
+                                         "        pass\n")
             self.assertEqual((interrupted.returncode, interrupted.stdout, interrupted.stderr), (130, "", ""))
             self.assertEqual(attempts(), [])
             self.assertFalse(bound.exists())
+            # A request that comes as an ended review starts to give its account is dropped from
+            # the first step of that. Raised into the steps before the account's own shelter is in
+            # place, it would end the review with its count kept for good. Each review here had
+            # published its findings, so it ends as the review it was, with its count given up.
+            for name in ("SIGTERM", "SIGHUP", "SIGINT"):
+                shutil.rmtree(run / "regular", ignore_errors=True)
+                bound.unlink(missing_ok=True)
+                ended = under_a_driver("give_account",
+                                       "def asked(*arguments):\n"
+                                       f"    os.kill(os.getpid(), signal.{name})\n"
+                                       "    for _ in range(1000):\n"
+                                       "        pass\n"
+                                       "    return original(*arguments)\n")
+                self.assertEqual((ended.returncode, ended.stdout.strip(), ended.stderr.strip()),
+                                 (0, f"{key} regular: reviewed, 1 findings", ""), name)
+                self.assertEqual(json.loads(bound.read_text()), sonnet, name)
+            shutil.rmtree(run / "regular", ignore_errors=True)
+            bound.unlink(missing_ok=True)
             # Two reviews of one reviewer start in an empty run and one fails: the tie stays while the
             # other is still reviewing, so another reviewer cannot take the run from it in that time.
             let_go, reading = Path(tmp, "let-go"), Path(tmp, "reading")

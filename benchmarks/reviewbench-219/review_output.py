@@ -33,9 +33,14 @@ def validate_reviewer(value):
 
 
 def load_reviewer(root):
-    """The reviewer a run uses: its reviewer.json, or the historical default."""
+    """The reviewer a run uses: its reviewer.json, or the historical default. One that is there
+    to be found and gone when it is read is no choice, as one that was never written."""
     path = Path(root) / "reviewer.json"
-    return validate_reviewer(DEFAULT_REVIEWER if not path.exists() else json.loads(path.read_text()))
+    try:
+        saved = path.read_text()
+    except FileNotFoundError:
+        return validate_reviewer(DEFAULT_REVIEWER)
+    return validate_reviewer(json.loads(saved))
 
 
 def kept_environment():
