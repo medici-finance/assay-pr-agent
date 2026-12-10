@@ -28,8 +28,18 @@ sys.dont_write_bytecode = True
 # A termination request ends the review as an interrupted one, unwinding through the `finally`
 # that gives its account of the run's tie back. Python's default handling would end the process
 # where the signal found it, and a review that had claimed the tie would keep its count for good.
-# Only a review killed outright still keeps it. Set before anything is claimed.
+# Only a review killed outright still keeps it. Set before anything is claimed. A request that
+# comes while the claim is taken cannot be answered yet, as no account can be given for a claim
+# that is not this review's: it is kept, and answered as soon as the claim is.
+claiming = False
+kept = None
+
+
 def terminate(number, frame):
+    global kept
+    if claiming:
+        kept = number
+        return
     raise SystemExit(128 + number)
 
 
@@ -55,12 +65,17 @@ if not checkout_holds(repo, case):
 # is counted among those of its reviewer running in it.
 published = False
 claimed = False
+claiming = True
 try:
     try:
         bind_reviewer(root, reviewer)
     except ValueError as error:
         sys.exit(str(error))
+    # From the claim on, whatever ends the review gives its account of the claim back.
     claimed = True
+    claiming = False
+    if kept is not None:
+        raise SystemExit(128 + kept)
     from cursor_pr import bench, cli, engine
     provider, model = reviewer["provider"], reviewer["model"]
     agent = agent_name(tier, model)

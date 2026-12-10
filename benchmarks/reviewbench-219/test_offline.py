@@ -1448,6 +1448,34 @@ class ReviewerConfiguration(unittest.TestCase):
             # An empty run again, for the reviews that follow.
             shutil.rmtree(run / "regular")
             bound.unlink()
+            # A request that comes while the claim is waited for is kept: no account can be given
+            # for a claim that is not this review's. The claim is taken once it can be, its account
+            # is given, and the review ends with the request.
+            outcome_is(state="reviewed", wait_for=str(end_now), started=str(reviewing))
+            reviewing.unlink()
+            held, release = threading.Event(), threading.Event()
+            def holder():
+                with (run / review_output.CLAIM).open("a") as lock:
+                    fcntl.flock(lock, fcntl.LOCK_EX)
+                    held.set()
+                    release.wait(60)
+            thread = threading.Thread(target=holder)
+            thread.start()
+            self.assertTrue(held.wait(20))
+            stopped = start()
+            # Blocked on the claim, with no tie of its own yet.
+            time.sleep(1.0)
+            self.assertIsNone(stopped.poll())
+            self.assertFalse(bound.exists())
+            stopped.send_signal(signal.SIGTERM)
+            time.sleep(0.5)
+            self.assertIsNone(stopped.poll(), "ended with no account to give")
+            release.set()
+            thread.join(20)
+            ended = stopped.communicate(timeout=120)
+            self.assertEqual((stopped.returncode, ended[0].strip(), ended[1].strip()), (143, "", ""))
+            self.assertFalse(bound.exists())
+            self.assertEqual(attempts(), [])
             # Two reviews of one reviewer start in an empty run and one fails: the tie stays while the
             # other is still reviewing, so another reviewer cannot take the run from it in that time.
             let_go, reading = Path(tmp, "let-go"), Path(tmp, "reading")
@@ -1626,7 +1654,8 @@ class ReviewerConfiguration(unittest.TestCase):
                 return read_tie(path)
             with patch.object(review_output, "read_tie", removed_once):
                 review_output.bind_reviewer(root, sonnet)
-            self.assertEqual(len(reads), 2)
+            self.assertEqual(len(reads), 1)
+            self.assertTrue(review_output.check_tie(root, sonnet))
             self.assertEqual(tie(), dict(sonnet, running=1))
             # One removed as the last count is given up is already given back.
             with patch.object(Path, "unlink", side_effect=FileNotFoundError):
@@ -1657,7 +1686,10 @@ class ReviewerConfiguration(unittest.TestCase):
             # is no tie: a run that holds nothing passes, and one written by another reviewer is refused.
             shutil.rmtree(root / "regular", ignore_errors=True)
             bound.write_text(json.dumps(sonnet))
-            with patch.object(review_output, "check_tie", side_effect=FileNotFoundError):
+            def given_back(path):
+                path.unlink()
+                raise FileNotFoundError(path)
+            with patch.object(review_output, "read_tie", given_back):
                 review_output.check_run(root, sonnet)
                 self.published(root)
                 with self.assertRaises(ValueError) as refused:

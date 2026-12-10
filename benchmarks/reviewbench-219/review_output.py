@@ -87,14 +87,9 @@ def check_reviewer(root, reviewer):
 def check_run(root, reviewer):
     """Refuse, reading only, a reviewer other than the one this run belongs to: its tie when it has
     one, else the reviews already published in it."""
-    if (Path(root) / BOUND).exists():
-        try:
-            check_tie(root, reviewer)
-        except FileNotFoundError:
-            # A tie given back while it was being read is no tie: the run is judged by its published
-            # reviews, as one that had none is.
-            check_reviewer(root, reviewer)
-    else:
+    if not check_tie(root, reviewer):
+        # No tie, or one given back while it was being read: the run is judged by its published
+        # reviews, as one that had none is.
         check_reviewer(root, reviewer)
 
 
@@ -138,7 +133,8 @@ def bind_reviewer(root, reviewer):
 
     The run's reviewer.json must still name that reviewer when the tie is claimed, whether the run
     is tied there or already was. A run directory that holds reviews from before it was tied is
-    judged by those."""
+    judged by those. Nothing is checked once the lock is given up: the claim is the last thing
+    done under it, so nothing can refuse a review that has already been counted."""
     path = Path(root) / BOUND
     # One claimer at a time. The system releases the lock if a claimer is killed.
     with (Path(root) / CLAIM).open("a") as claim:
@@ -162,7 +158,6 @@ def bind_reviewer(root, reviewer):
                 raise ValueError(tied_message(bound, reviewer))
             value = dict(bound, running=running + 1)
         write_tie(path, value)
-    check_tie(root, reviewer)
 
 
 def check_tie(root, reviewer):
