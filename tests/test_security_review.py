@@ -987,6 +987,17 @@ class SecurityRequestTests(unittest.TestCase):
                 project_from(dict(provider="github", url="https://github.com/acme/app", requester_ids=[7],
                                   checkout=str(self.state), security_review=value))
 
+    def test_security_cloudflare_is_a_separate_boolean_and_off_by_default(self):
+        self.assertIs(self.off.security_cloudflare, False)
+        self.assertIs(self.on.security_cloudflare, False)
+        row = dict(provider="github", url="https://github.com/acme/app", requester_ids=[7], checkout=str(self.state))
+        project = project_from(dict(row, security_cloudflare=True))
+        self.assertIs(project.security_cloudflare, True)
+        self.assertIs(project.security_review, False)
+        for value in ("yes", 1, None):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, "security_cloudflare"):
+                project_from(dict(row, security_cloudflare=value))
+
     def test_only_an_exact_unedited_comment_from_a_requester_in_an_enabled_project_is_a_request(self):
         self.assertTrue(discovery.is_request(self.on, 3, self.note(81, "/security-review"), self.since))
         self.assertTrue(discovery.is_request(self.on, 3, self.note(82, " /security-review\n"), self.since))
