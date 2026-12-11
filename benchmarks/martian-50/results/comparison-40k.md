@@ -202,19 +202,21 @@ configuration      reviewer    comments   TP   FP   FN       P       R      F1  
    A configuration's baseline is the regular-tier one before it with the same prompt limit, and else 6,000 regular.
    `gained` and `lost` count golden comments. `p by PR` is an exact sign test on each pull request's net gain, which is
    taken as one observation, since a pull request's comments share one review; `PRs +/-` are the pull requests with a
-   net gain and with a net loss.
+   net gain and with a net loss. Where a baseline is not the regular tier at the configuration's own limit, the line
+   under the comparison names the tier and the prompt limit of each.
 
 40,000 regular against 6,000 regular:
+   Both are the regular tier, at the package's own limit and at 40,000 tokens: the prompt limit alone differs.
 reviewer                        F1                 recall  gained  lost  p by PR  PRs +/-
 Sonnet 5.5   +15.0% [ +7.8%, +21.8%] +25.9% [+15.6%, +35.0%]  41 gained   5 lost  0.0001   22/4   excludes zero
 Opus         +16.2% [ +7.1%, +25.7%] +23.0% [+12.9%, +32.9%]  35 gained   3 lost  0.0002   17/2   excludes zero
 Sol 6.2       +6.6% [ -3.2%, +16.7%] +14.4% [ +3.0%, +25.6%]  29 gained   9 lost  0.0343   12/6   includes zero
 
    The golden comments gained and lost, and where:
-   reviewer    gained  in left-out cases same-prompt cases name a left-out file lost found again
-   Sonnet 5.5      41                 38                 3                    3    5     41 of 46
-   Opus            35                 34                 1                    2    3     43 of 46
-   Sol 6.2         29                 28                 1                    1    9     26 of 35
+   reviewer    gained  in left-out cases alike in size and coverage name a left-out file lost found again
+   Sonnet 5.5      41                 38                          3                    3    5     41 of 46
+   Opus            35                 34                          1                    2    3     43 of 46
+   Sol 6.2         29                 28                          1                    1    9     26 of 35
 
 40,000 mid against 40,000 regular:
 reviewer                        F1                 recall  gained  lost  p by PR  PRs +/-
@@ -223,10 +225,10 @@ Opus          +0.6% [ -4.1%,  +5.0%]  -2.2% [ -8.0%,  +3.0%]  10 gained  13 lost
 Sol 6.2       -0.8% [ -6.4%,  +4.9%]  -0.7% [ -8.0%,  +7.3%]  11 gained  12 lost  1.0000    8/9   includes zero
 
    The golden comments gained and lost, and where:
-   reviewer    gained  in left-out cases same-prompt cases name a left-out file lost found again
-   Sonnet 5.5       9                  1                 0                    0   33     49 of 82
-   Opus            10                  2                 0                    0   13     65 of 78
-   Sol 6.2         11                  0                 0                    0   12     43 of 55
+   reviewer    gained  in left-out cases alike in size and coverage name a left-out file lost found again
+   Sonnet 5.5       9                  1                          0                    0   33     49 of 82
+   Opus            10                  2                          0                    0   13     65 of 78
+   Sol 6.2         11                  0                          0                    0   12     43 of 55
 
 ## C. Reviewers against each other, within a configuration (strict F1, cluster bootstrap)
 
@@ -248,19 +250,23 @@ Sol 6.2       -0.8% [ -6.4%,  +4.9%]  -0.7% [ -8.0%,  +7.3%]  11 gained  12 lost
    Opus minus Sol 6.2: +20.7% [+13.5%, +28.2%] excludes zero
    any of the three: 94/139 = 67.6%, carrying 64 + 57 + 119 false positives
 
-## D. Control: the cases whose prompt is the same in both runs
+## D. Control: the cases whose two reviews are alike in estimated prompt size and coverage
    Both reviews are of one tier; neither left a file out of the case; each records an estimate of its prompt,
-   the same one, over the same files. Whatever differs on them is the reviewer's and the judge's run-to-run
-   variation, which the other gains are read against.
+   the same one, over the same files. A receipt records that estimate and the counts of the case's files, and
+   no hash of the prompt's text: two prompts of one size can differ in wording. These cases hold the estimated
+   size and the coverage still, and not the prompt. Whatever differs on them is read as the reviewer's and the
+   judge's run-to-run variation, which the other gains are read against.
 
 40,000 regular against 6,000 regular:
-reviewer    same prompt  golden  baseline TP/FP/FN     later TP/FP/FN gained lost
+   Assay revision: every run compared was reviewed under 08bf1217.
+reviewer          alike  golden  baseline TP/FP/FN     later TP/FP/FN gained lost
 Sonnet 5.5           13      27       (13, 14, 14)       (14, 18, 13)      3    2
 Opus                 13      27       (13, 15, 14)       (14, 13, 13)      1    0
 Sol 6.2              13      27        (8, 17, 19)        (9, 16, 18)      1    0
 
 40,000 mid against 40,000 regular:
-   none: this configuration sends another prompt than its baseline, by its tier
+   Assay revision: every run compared was reviewed under 08bf1217.
+   none: no case has two reviews alike in size and coverage in these runs
 
 ## E. Tokens and time per review, from the receipts
 configuration      reviewer         input     cached   output  calls median s  p90 s total h  attempts  refused
@@ -274,11 +280,14 @@ configuration      reviewer         input     cached   output  calls median s  p
 40,000 mid         Opus         2,630,480  2,630,286  188,335     97     39.4     60    0.54        50        0
 40,000 mid         Sol 6.2      3,014,600  1,076,608   75,204     98     50.1     74    0.71        50        0
 
-## F. The mid tier's own steps, beside the regular tier at the same limit (receipts)
+## F. The mid tier's own steps, beside its baseline (receipts)
    The mid tier asks for surrounding code and call sites beside the change, caps a review at six findings, and verifies
    them with a second pass; what that pass drops is not published. The regular tier sends the change alone and caps at twelve.
+   Each mid-tier configuration is read against the baseline section B reads it against, and the line under the
+   comparison names the tier and the prompt limit of that baseline.
 
 40,000 mid against 40,000 regular:
+   The baseline is the regular tier at 40,000 tokens: the tier alone differs.
 reviewer    tier      findings before  after  dropped  reviews cut  published  at cap  cap  published unverified  description  surrounding  call sites
 Sonnet 5.5  mid                   155    136       19           16        136       3    6                     2           50           50          48
 Sonnet 5.5  regular               204    204        0            0        204       1   12                     0            -            -           -
@@ -287,8 +296,8 @@ Opus        regular               169    169        0            0        169   
 Sol 6.2     mid                   188    181        7            6        181       9    6                     0           50           50          48
 Sol 6.2     regular               190    190        0            0        190       0   12                     0            -            -           -
 
-   The strict golden comments the regular tier found and the mid tier lost, by what the mid review of that
-   case did. A cut review had a finding dropped by its verification pass; what that pass dropped is not kept.
+   The strict golden comments the baseline (40,000 regular) found and the mid tier lost, by what the mid review of
+   that case did. A cut review had a finding dropped by its verification pass; what that pass dropped is not kept.
    Sonnet 5.5   33 lost:  18 in a review the verification pass cut,   1 in a review at the cap of six,  14 in another;   9 gained
    Opus         13 lost:   1 in a review the verification pass cut,   1 in a review at the cap of six,  11 in another;  10 gained
    Sol 6.2      12 lost:   3 in a review the verification pass cut,   5 in a review at the cap of six,   4 in another;  11 gained

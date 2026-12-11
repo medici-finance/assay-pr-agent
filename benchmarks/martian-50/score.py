@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from export import golden_urls, reviews_digest, tool_of
@@ -20,6 +19,8 @@ STEPS = ("code_review_benchmark.step2_5_dedup_candidates", "code_review_benchmar
 SAVED = ("dedup_groups.json", "evaluations.json")
 # Held by the one command scoring a judge in a run, from its endpoint check to its last write.
 LOCK = "scoring.lock"
+# Held by the command writing a run's reports, from its first write to its last.
+REPORTS = "results.lock"
 # The endpoint the benchmark's own pipeline calls its judges through, as its steps and its `.env.example`
 # name it: where the results it publishes for a judge were made.
 PUBLISHED_GATEWAY = "https://api.withmartian.com/v1"
@@ -147,17 +148,38 @@ def check_rescored(folder, model):
                  f"The saved judgments are not reported as another model's.")
 
 
+def replace(source, target):
+    """Write one of the benchmark's files over the run's copy where the two differ, and whole: into a
+    temporary file beside it, which is renamed over the last. A reader of the file gets the copy that
+    stood or this one, and never one part of each. A file that is the benchmark's already is not
+    written again. The temporary file is this process's own, so two commands writing the same file
+    do not write into one open file, which one could rename into place before the other had filled it."""
+    fresh = source.read_bytes()
+    if target.exists() and target.read_bytes() == fresh:
+        return
+    temp = target.with_name(f".{target.name}.{os.getpid()}.copying")
+    temp.write_bytes(fresh)
+    os.replace(temp, target)
+
+
 def copy_golden(martian, run):
     """The pinned benchmark's golden comments in the run's scoring directory, where the pipeline's
     steps read them and take their categories from. The copy is the benchmark's and nothing else: a
     file left there by an earlier scoring, of another benchmark's, would be judged and scored with
-    its own, and could give a golden comment another category. The command refuses while one is."""
+    its own, and could give a golden comment another category. The command refuses while one is.
+    Each file is written as `replace` writes it. Two judges score one run under two locks, and each
+    writes these files before its steps run: a step of one judge can open a file as the other writes
+    it, and reads the benchmark's file whole, or an earlier whole copy of it, and never one truncated
+    for the copying."""
     source, target = Path(martian) / "offline/golden_comments", Path(run) / "scoring/golden_comments"
     if target.exists() and not target.is_dir():
         sys.exit(f"{target} is not a directory, where the pipeline reads the benchmark's golden comments. Move it aside and run "
                  f"this again.")
     if not (target.exists() and target.resolve() == source.resolve()):
-        shutil.copytree(source, target, dirs_exist_ok=True)
+        for here, _, names in os.walk(source):
+            (target / Path(here).relative_to(source)).mkdir(parents=True, exist_ok=True)
+            for name in sorted(names):
+                replace(Path(here) / name, target / Path(here).relative_to(source) / name)
     extra = sorted(path.name for path in target.iterdir() if not (source / path.name).exists())
     if extra:
         sys.exit(f"the run's scoring directory holds golden comment files that the pinned benchmark does not, which would be "
@@ -172,13 +194,37 @@ def holding(folder, model):
     nothing saved, and the endpoint recorded last would then name judgments the other made; and a
     report read after the lock is given up may read judgments that a second command made for another
     export. A second command is refused rather than made to wait: the rig scores its judges one after
-    another, so one is a mistake for the operator to see."""
+    another, so one is a mistake for the operator to see. The lock's open file is yielded, to be given
+    to a step's process (`pass_fds` in `judge`): a lock is held by an open file, which the step then
+    shares, so a step that outlives this command holds the lock until it stops, and no second command
+    writes beside it."""
     with (folder / LOCK).open("a") as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
+        yield lock
+
+
+@contextlib.contextmanager
+def publishing(run):
+    """Hold the run's report lock while a command writes its reports. Commands scoring different judges
+    hold different judge locks, and each writes the run's report pair: without this lock the two
+    would write it through each other, and the two files of the pair could be left from different
+    commands, one judge's counts beside another's page. A second command waits for the first, as the
+    writing is short. Each file is written whole besides (`publish`)."""
+    with (run / REPORTS).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
         yield
+
+
+def publish(path, text):
+    """Write a report whole, as a temporary file renamed over the last: a reader of the pair gets the
+    one that stood or this one, and never a file half written. The temporary file is this process's
+    own and is not a report's name."""
+    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    temp.write_text(text)
+    os.replace(temp, path)
 
 
 def scopes(run):
@@ -196,8 +242,11 @@ def scopes(run):
 def judge(run, martian, model, tool, data):
     """Run the pipeline's two steps for one judge model over the export's data as it was checked; it
     resumes from what an earlier run judged. A child runs from the run's scoring directory, so no path
-    built from it can be relative. What the steps left is read under the judge's lock, and is returned
-    with the endpoint it came from: the report is built from that, not from a later read of the folder."""
+    built from it can be relative. Each step is given the lock's open file and holds the lock while it
+    runs: a step that outlives this command, as one does after a SIGTERM to this process alone, keeps
+    a second command refused until it has stopped, and does not write beside it. What the steps left
+    is read under the judge's lock, and is returned with the endpoint it came from: the report is built
+    from that, not from a later read of the folder."""
     run, martian = Path(run).resolve(), Path(martian).resolve()
     name = judge_names([model])[0]
     folder = run / "scoring/results" / name
@@ -205,7 +254,7 @@ def judge(run, martian, model, tool, data):
     if not (run / "export.json").exists():
         sys.exit("this run has no export; run export.py before scoring it")
     base = judge_env(model)["MARTIAN_BASE_URL"]
-    with holding(folder, model):
+    with holding(folder, model) as lock:
         copy_golden(martian, run)
         check_endpoint(folder, model, base)
         fresh = candidate_digests(data, tool)
@@ -220,7 +269,7 @@ def judge(run, martian, model, tool, data):
         with (run / "scoring" / f"{name}.log").open("a") as log:
             for step in STEPS:
                 subprocess.run([str(python), "-m", step, "--tool", tool], cwd=run / "scoring", env=judge_env(model),
-                               stdout=log, stderr=subprocess.STDOUT, check=True)
+                               stdout=log, stderr=subprocess.STDOUT, check=True, pass_fds=(lock.fileno(),))
         state = json.loads((folder / "evaluations.json").read_text())
         (folder / "judged.json").write_text(json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
         return state, {"model": model, "base_url": base}
@@ -397,8 +446,11 @@ def main():
         else:
             states[name] = judge(run, martian, model, tool, data)
     results = results_for(run, martian, tool, models, exported, states)
-    (run / "results.json").write_text(json.dumps(results, indent=1) + "\n")
-    (run / "results.md").write_text(markdown(results))
+    # The pair is written under the run's report lock and each file whole: two commands, each scoring
+    # another judge of this run by `--judge`, leave one pair whole and never a page beside another's counts.
+    with publishing(run):
+        publish(run / "results.json", json.dumps(results, indent=1) + "\n")
+        publish(run / "results.md", markdown(results))
     print((run / "results.md").read_text())
 
 

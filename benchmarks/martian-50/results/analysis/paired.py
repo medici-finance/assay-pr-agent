@@ -6,7 +6,9 @@ Each argument names a run directory under MARTIAN_RUNS as `label=directory`; the
 the others are compared with. MARTIAN_JUDGE names the judge's folder. Each run's tier is read from
 its `export.json`, and from MARTIAN_TIER where an older export records none. A run whose receipts
 are fewer than its cases, or are of other cases than the first run's, is refused before anything is
-reported: two runs read without their receipts would compare as alike.
+reported: two runs read without their receipts would compare as alike. So is a run whose judge judged
+other pull requests than the first run's, or judged other strict golden comments in their place: a
+hit in a pull request one run never judged would count as the other run's alone.
 Recall is tested by pull request (`by_pr.py`), since a pull request's golden comments share a review.
 """
 import json
@@ -51,15 +53,31 @@ def categories(folder):
     return lookup
 
 
-def found(folder):
+def judged(folder):
+    """A run's judgments under the strict profile, as `limits.py` reads them: the pull requests its
+    judge judged, with a skipped one left out, as no judgment was made of it; the golden comments it
+    found in them; and those it missed. The two together are the golden comments it judged: a run
+    that judges others in their place compares as another's equal."""
     tool = export_of(folder)["tool"]
     cats = categories(folder)
-    hit = set()
+    strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
+    pull_requests, hit, missed = set(), set(), set()
     for url, pr in json.loads((BASE / folder / f"scoring/results/{JUDGE}/evaluations.json").read_text()).items():
-        for t in pr[tool]["true_positives"]:
-            if cats.get(t["golden_comment"], t.get("category")) in STRICT:
-                hit.add((url, t["golden_comment"]))
-    return hit
+        row = pr[tool]
+        if row.get("skipped"):
+            continue
+        pull_requests.add(url)
+        hit |= {(url, t["golden_comment"]) for t in row["true_positives"] if strict(t)}
+        missed |= {(url, f["golden_comment"]) for f in row["false_negatives"] if strict(f)}
+    return pull_requests, hit, missed
+
+
+def counted(runs, name):
+    """How many of each kind a run judged, as its refusal names them."""
+    pull_requests, hit, missed = runs[name]
+    comments = len(hit | missed)
+    return (f"judged {len(pull_requests)} pull request{'s' if len(pull_requests) != 1 else ''} and {comments} strict golden "
+            f"comment{'s' if comments != 1 else ''}")
 
 
 rec = {label: receipts(folder) for label, folder in RUNS}
@@ -69,13 +87,19 @@ for label in labels[1:]:
     if set(rec[label]) != set(base):
         sys.exit(f"{label} holds receipts for other cases than {labels[0]}: {len(set(rec[label]) ^ set(base))} keys differ. "
                  "Nothing is compared.")
+judgments = {label: judged(folder) for label, folder in RUNS}
+for label in labels[1:]:
+    pull_requests, hit, missed = judgments[label]
+    if pull_requests != judgments[labels[0]][0] or hit | missed != judgments[labels[0]][1] | judgments[labels[0]][2]:
+        sys.exit(f"{label}: its judge {counted(judgments, label)} where {labels[0]}'s {counted(judgments, labels[0])}. A hit in a "
+                 "pull request one run never judged would count as the other's alone. Nothing is compared.")
     same_degraded = sum(rec[label][k].get("degraded") == base[k].get("degraded") for k in base)
     same_tokens = sum(rec[label][k].get("full_input_tokens") == base[k].get("full_input_tokens") for k in base)
     same_head = sum(rec[label][k].get("head") == base[k].get("head") for k in base)
     print(f"{label:<11} vs {labels[0]}: same head {same_head}/{len(base)}, same prompt size {same_tokens}/{len(base)}, "
           f"same files left out {same_degraded}/{len(base)}")
 
-sets = {label: found(folder) for label, folder in RUNS}
+sets = {label: judgments[label][1] for label in labels}
 
 
 print("\nStrict-profile recall, paired on the same golden comments. The p-value is an exact sign test on each pull")
@@ -86,18 +110,11 @@ for i, a in enumerate(labels):
         print(f"  {a} alone {len(sets[a] - sets[b]):>2}, {b} alone {len(sets[b] - sets[a]):>2}  -> by pull request: "
               f"{up} with a net gain, {down} with a net loss, p = {p:.3f}")
 
-# Golden comments nobody found that name a file the reviews never showed. A file is left out of a
-# prompt by one run's review, which that run's own receipts say: each run's are read, and a golden
-# comment is counted where every run left out the file it names, and where some run did and another
-# showed it.
-universe = None
-for label in labels:
-    tool = export_of(dict(RUNS)[label])["tool"]
-    ev = json.loads((BASE / dict(RUNS)[label] / f"scoring/results/{JUDGE}/evaluations.json").read_text())
-    cats = categories(dict(RUNS)[label])
-    fn = {(u, f["golden_comment"]) for u, pr in ev.items() for f in pr[tool]["false_negatives"]
-          if cats.get(f["golden_comment"], f.get("category")) in STRICT}
-    universe = fn if universe is None else universe | fn
+# Golden comments nobody found that name a file the reviews never showed. The golden comments judged
+# are the first run's, which every run's were checked to be. A file is left out of a prompt by one
+# run's review, which that run's own receipts say: each run's is read, and a golden comment is counted
+# where every run left out the file it names, and where some run did and another showed it.
+universe = judgments[labels[0]][1] | judgments[labels[0]][2]
 never = universe - set().union(*sets.values())
 left_out = {label: {key: set(row.get("degraded") or []) for key, row in rec[label].items()} for label in labels}
 named = every = some = 0
@@ -105,7 +122,10 @@ examples = []
 for (url, text) in sorted(never):
     nwo_pr = url.split("github.com/")[1]
     key_prefix = nwo_pr.replace("/pull/", "_").replace("/", "_")
-    paths = set(re.findall(r"[\w./-]+\.(?:py|ts|tsx|js|jsx|go|rs|java|rb|php|cs|kt|swift|scala|yml|yaml|json|sql|sh|md|vue|svelte)", text))
+    # A file's whole extension: `component.tsx` is not read as `component.ts`. The longest extensions
+    # come first, and the extension must end where the file's name does.
+    paths = set(re.findall(r"[\w./-]+\.(?:tsx|jsx|swift|scala|svelte|yaml|yml|java|json|php|vue|sql|sh|md|py|ts|js|go|rs|cs|kt|rb)(?!\w)",
+                           text))
     if not paths:
         continue
     named += 1

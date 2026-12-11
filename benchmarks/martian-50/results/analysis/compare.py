@@ -4,7 +4,9 @@
     python3 compare.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
 
 Each argument names a run directory under MARTIAN_RUNS (default: the 2026-12-10 set), as the label
-its table carries and the directory's name. The judge's folder is read from MARTIAN_JUDGE. Each
+its table carries and the directory's name. The judge's folder is read from MARTIAN_JUDGE, and each
+run's own judge's report is read from the run's root, or from that folder where the run froze several
+subscription judges and keeps each judge's report beside its judgments. Each
 run's tier is read from its `export.json`, where an export records it, and else from MARTIAN_TIER;
 the defaults are the values the 2026-12-10 runs used. Every run is expected to have been exported
 and judged by our own judge (`own_judge.py`), and the runs of one comparison to share one manifest.
@@ -35,6 +37,18 @@ def scorer_of(run):
 
 def pct(a, b):
     return f"{a / b:.1%}" if b else "-"
+
+
+def own_results(folder):
+    """The run's own judge's report, as `own_judge.py` writes it: at the run's root, where the run froze
+    at most one subscription judge, and else in the judge's folder, where a run that froze several keeps
+    each judge's beside its judgments."""
+    root, own = BASE / folder / "own-results.json", BASE / folder / f"scoring/results/{JUDGE}/own-results.json"
+    for path in (root, own):
+        if path.exists():
+            return path
+    raise SystemExit(f"{folder} has no own-results.json at its root or in the {JUDGE} folder under scoring/results; judge it "
+                     "with own_judge.py")
 
 
 def load(folder):
@@ -70,8 +84,7 @@ def load(folder):
 
 data = {}
 for label, folder in RUNS:
-    if not (BASE / folder / "own-results.json").exists():
-        raise SystemExit(f"{folder} has no own-results.json yet")
+    own_results(folder)
     data[label] = load(folder)
 
 PROFILES = data[LABELS[0]]["scorer"].PROFILE_CATEGORIES
@@ -133,7 +146,7 @@ def tier_of(label):
 print("## A. Headline: same judge, same 50 cases, same 173 golden comments")
 print(f"{'reviewer':<22} {'tier':<18} {'profile':<8} {'TP':>4} {'FP':>4} {'FN':>4} {'P':>7} {'R':>7} {'F1':>7} {'comments':>8}  check")
 for label, folder in RUNS:
-    own = json.loads((BASE / folder / "own-results.json").read_text())
+    own = json.loads(own_results(folder).read_text())
     for profile in ("strict", "core", "all"):
         tp, fn, fp, _ = tally(label, profile)
         p, r, f1 = prf(tp, fn, fp)

@@ -13,7 +13,8 @@ and recorded ones.
 The judge is fixed before the first review: `roster.py --own-judge` freezes the models that may judge
 the run, and a command naming another is refused before it judges or rescores. The judge's folder is
 beside the endpoint judges' folders under `scoring/results`, and the model that made its judgments is
-recorded in it as theirs is. `own-results.json` and `own-results.md` hold its scores.
+recorded in it as theirs is. `own-results.json` and `own-results.md` in the judge's folder hold its
+scores, and the same pair is at the run's root where the run froze at most one subscription judge.
 """
 import argparse
 import asyncio
@@ -27,7 +28,7 @@ from types import SimpleNamespace
 
 from roster import OWN_JUDGES, check_freeze
 from score import (SAVED, candidates, candidate_digests, checked_export, copy_golden, forget_stale, holding, load_scorer,
-                   saved_digests, scopes, stale_cases, summarise)
+                   publish, publishing, saved_digests, scopes, stale_cases, summarise)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -168,19 +169,30 @@ def saved(folder, model, data, tool):
         return evaluations
 
 
-def score(run, model, tool, evaluations, frozen):
-    """The judge's scores by the benchmark's scorer, as `own-results.json` and `own-results.md`: over
-    the whole set, and over the overlap-free cases, by the frozen selection the endpoint report is
-    read by, so that a development roster's overlap is seen to change the score or not to. They are
-    read from the judgments given, as the judge or `--rescore` read them under the judge's lock. A case
-    of the export the judge left no judgment for, or skipped, is one of its unjudged."""
+def one_judge(freeze):
+    """Whether the run froze at most one subscription judge, where a judge's report is written at the
+    run's root beside its folder. A run prepared before one was frozen in it names none, and is judged
+    by the model the command names. A run that froze several keeps each judge's report in its own
+    folder: one pair at the run's root would be written over by each judge judged after the first."""
+    return len(freeze.get("own_judges") or []) <= 1
+
+
+def score(run, folder, model, tool, evaluations, frozen, alone):
+    """The judge's scores by the benchmark's scorer, as `own-results.json` and `own-results.md` in the
+    judge's folder: over the whole set, and over the overlap-free cases, by the frozen selection the
+    endpoint report is read by, so that a development roster's overlap is seen to change the score or
+    not to. They are read from the judgments given, as the judge or `--rescore` read them under the
+    judge's lock. A case of the export the judge left no judgment for, or skipped, is one of its
+    unjudged. Where `alone` is true (`one_judge`) the same pair is written at the run's root. Each
+    pair is written under the run's report lock (`score.publishing`), each file whole: two commands
+    writing reports for this run leave no page of one beside the other's counts."""
     scorer = load_scorer(run / "martian")
     categories = scorer._load_golden_categories(run / "martian/offline/results")
     urls, free = scopes(run)
     results = {"tool": tool, "judge": {"provider": "claude", "model": model, "frozen": frozen}}
     results |= summarise(evaluations, scorer, categories, tool, urls)
     results |= {"overlap_free_cases": len(free), "overlap_free": summarise(evaluations, scorer, categories, tool, free)}
-    (run / "own-results.json").write_text(json.dumps(results, indent=1) + "\n")
+    record = json.dumps(results, indent=1) + "\n"
     table = ["| Profile | TP | FP | FN | Precision | Recall | F1 |", "|---|---|---|---|---|---|---|"]
     lines = [f"# Martian offline: {tool}, judged by Claude Code {model}", "",
              f"{results['cases']} cases judged, {results['unjudged']} unjudged; cases with judge errors: "
@@ -197,7 +209,11 @@ def score(run, model, tool, evaluations, frozen):
         lines += ["", "Overlap-free cases:", "", *table]
         lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
                   f"{row['f1']:.1%} |" for profile, row in results["overlap_free"]["profiles"].items() if row]
-    (run / "own-results.md").write_text("\n".join(lines) + "\n")
+    page = "\n".join(lines) + "\n"
+    with publishing(run):
+        for at in [folder] + ([run] if alone else []):
+            publish(at / "own-results.json", record)
+            publish(at / "own-results.md", page)
     print("\n".join(lines))
 
 
@@ -234,7 +250,7 @@ def main():
         evaluations = saved(folder, args.model, data, tool)
     else:
         evaluations = judge(run, run / "martian", args.model, tool, data, args)
-    score(run, args.model, tool, evaluations, frozen)
+    score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze))
 
 
 if __name__ == "__main__":

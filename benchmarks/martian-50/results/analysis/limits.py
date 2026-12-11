@@ -14,7 +14,12 @@ A configuration is read against its baseline: among the configurations named bef
 regular tier that froze the same prompt limit, and otherwise the first. The first configuration is the
 baseline of the regular-tier configurations, so each shows what its limit changed against the lowest;
 a higher tier shows what it changed against the regular tier at its own limit, where the prompts
-differ by the tier alone. The intervals are cluster bootstraps over the 50 pull requests, and the p-values exact sign tests on
+differ by the tier alone. Where the baseline is neither, as when no regular-tier run at a higher
+tier's limit is named, the tier and the prompt limit both differ, and the comparison does not tell
+one change from the other: the line under that comparison names the tier and the limit of each.
+Section D's control is a match of estimated prompt size and coverage, which is all a receipt records
+of a prompt, and says which Assay revisions the runs compared were reviewed under.
+The intervals are cluster bootstraps over the 50 pull requests, and the p-values exact sign tests on
 each pull request's net gain (`by_pr.py`).
 """
 
@@ -66,8 +71,13 @@ def load(folder):
     for path in (run / tier / "attempts").glob("*/*.json"):
         state = json.loads(path.read_text()).get("state")
         attempts["published" if state in ("reviewed", "degraded") else "refused"] += 1
+    # The Assay revisions the run's reviews ran under, as its export and each receipt record them.
+    revisions = {(receipt.get("benchmark") or {}).get("assay_commit") for receipt in receipts.values()}
+    revisions.discard(None)
+    if export.get("assay_commit"):
+        revisions.add(export["assay_commit"])
     return {"export": export, "tier": tier, "limit": export.get("max_input_tokens"), "prs": prs, "receipts": receipts,
-            "keys": keys, "attempts": attempts, "folder": folder}
+            "keys": keys, "attempts": attempts, "folder": folder, "assay": revisions}
 
 
 data = [[load(folder) for folder in folders.split(",")] for _, folders in CONFIGS]
@@ -98,6 +108,59 @@ def baseline(index):
         if FROZE[earlier] == (FROZE[index][0], "regular"):
             return earlier
     return 0
+
+
+def sized(limit):
+    """A prompt limit as printed: `40,000 tokens`, or the pinned package's own limit where none was frozen."""
+    return f"{limit:,} tokens" if limit else "the package's own limit"
+
+
+def named(run):
+    """A run's tier and prompt limit, as its configuration froze them."""
+    return f"the {run['tier']} tier at {sized(run['limit'])}"
+
+
+def against(index):
+    """The line under a comparison where its baseline is not the regular tier at the configuration's own
+    prompt limit, and None where it is: then the tier alone differs, and the headings say so. The line
+    names the tier and the limit of each and which of them differ. Where both differ, no regular-tier
+    run at this configuration's limit was named, the baseline is the first configuration, and the
+    comparison does not tell the tier's change from the limit's: said here, where it is read."""
+    bi = baseline(index)
+    (limit, tier), (base_limit, base_tier) = FROZE[index], FROZE[bi]
+    if (base_limit, base_tier) == (limit, "regular"):
+        return None
+    if tier == base_tier == "regular":
+        return f"   Both are the regular tier, at {sized(base_limit)} and at {sized(limit)}: the prompt limit alone differs."
+    differs = [what for what, changed in (("the tier", tier != base_tier), ("the prompt limit", limit != base_limit)) if changed]
+    line = f"   The baseline is {named(data[bi][0])} and this configuration is {named(data[index][0])}: "
+    if not differs:
+        return line + "the two are of one tier and one prompt limit."
+    line += " and ".join(differs) + (" both differ" if len(differs) == 2 else " alone differs")
+    if len(differs) == 2:
+        return line + (", and are not told apart here. A regular-tier run at this configuration's limit, named among the "
+                       "configurations, is its baseline instead.")
+    return line + "."
+
+
+def pinned(runs):
+    """The line saying which Assay revisions the runs of a comparison were reviewed under, as their
+    exports and receipts record them. A prompt's wording can change between two revisions where its
+    size and coverage do not, so where the runs share none, the alike cases do not hold the prompt
+    still; where no run records one, that is said too."""
+    revisions = sorted(set().union(*(run["assay"] for run in runs)))
+    if not revisions:
+        return "   Assay revision: no run compared records one."
+    folders = [(revision, [run["folder"] for run in runs if revision in run["assay"]]) for revision in revisions]
+    if len(revisions) == 1 and all(run["assay"] for run in runs):
+        return f"   Assay revision: every run compared was reviewed under {revisions[0][:8]}."
+    line = "   Assay revisions: the runs were reviewed under " + "; ".join(f"{revision[:8]} ({', '.join(names)})" for revision, names in folders)
+    nowhere = [run["folder"] for run in runs if not run["assay"]]
+    if nowhere:
+        line += "; none is recorded for " + ", ".join(nowhere)
+    if len(revisions) > 1:
+        line += ". A prompt's wording can differ between two revisions where its size and coverage match, so the alike cases below do not hold the prompt still"
+    return line + "."
 
 
 def totals(run, sample=None):
@@ -160,12 +223,14 @@ def sent(receipt):
             coverage.get("unavailable"), tuple(sorted(receipt.get("omitted") or [])))
 
 
-def same_prompt(base, run, url):
-    """Whether two reviews of a case were sent the same prompt: of one tier, neither leaving a file out,
-    and each recording the same estimate of its prompt, which neither lacks, over the same files.
+def alike(base, run, url):
+    """Whether two reviews of a case are alike as far as their receipts record: of one tier, neither
+    leaving a file out, and each recording the same estimate of its prompt, which neither lacks, over
+    the same files.
 
-    An estimate is a size, not a prompt: a tier's other prompt can be of the same size, and two receipts
-    that record none have the same none.
+    That is a match of estimated size and coverage, and not of the prompt: a receipt holds no hash of
+    its text, so two prompts of one size can differ in wording. A tier's other prompt can be of the
+    same size, and two receipts that record none have the same none.
     """
     first, second = base["receipts"][base["keys"][url]], run["receipts"][run["keys"][url]]
     return (base["tier"] == run["tier"] and first.get("estimated_input_tokens") is not None
@@ -188,10 +253,13 @@ print("\n## B. Each configuration against its baseline, reviewer by reviewer (st
 print(f"   A configuration's baseline is the regular-tier one before it with the same prompt limit, and else {CONFIGS[0][0]}.")
 print("   `gained` and `lost` count golden comments. `p by PR` is an exact sign test on each pull request's net gain, which is")
 print("   taken as one observation, since a pull request's comments share one review; `PRs +/-` are the pull requests with a")
-print("   net gain and with a net loss.")
+print("   net gain and with a net loss. Where a baseline is not the regular tier at the configuration's own limit, the line")
+print("   under the comparison names the tier and the prompt limit of each.")
 for index, ((name, _), row) in enumerate(list(zip(CONFIGS, data))[1:], 1):
     bi = baseline(index)
     print(f"\n{name} against {CONFIGS[bi][0]}:")
+    if line := against(index):
+        print(line)
     print(f"{'reviewer':<11} {'F1':>22} {'recall':>22}  {'gained':>6} {'lost':>5}  {'p by PR':>7}  {'PRs +/-':>7}")
     for label, run, base in zip(REVIEWERS, row, data[bi]):
         d = [f1_of(run, s) - f1_of(base, s) for s in SAMPLES]
@@ -206,14 +274,14 @@ for index, ((name, _), row) in enumerate(list(zip(CONFIGS, data))[1:], 1):
               f"{gained:>3} gained {lost:>3} lost {p:>7.4f}  {up:>3}/{down:<3} {'excludes zero' if lo > 0 or hi < 0 else 'includes zero'}")
 
     print("\n   The golden comments gained and lost, and where:")
-    print(f"   {'reviewer':<11} {'gained':>6} {'in left-out cases':>18} {'same-prompt cases':>17} {'name a left-out file':>20} {'lost':>4} {'found again':>11}")
+    print(f"   {'reviewer':<11} {'gained':>6} {'in left-out cases':>18} {'alike in size and coverage':>26} {'name a left-out file':>20} {'lost':>4} {'found again':>11}")
     for label, run, base in zip(REVIEWERS, row, data[bi]):
         left_out_cases = {u for u in urls if left_out(base, u)}
         gained, lost = found(run) - found(base), found(base) - found(run)
         hidden = sum(names_a_left_out_file(text, base, url) for url, text in gained)
         in_left_out = sum(url in left_out_cases for url, _ in gained)
-        unchanged = sum(same_prompt(base, run, url) for url, _ in gained)
-        print(f"   {label:<11} {len(gained):>6} {in_left_out:>18} {unchanged:>17} {hidden:>20} {len(lost):>4} "
+        unchanged = sum(alike(base, run, url) for url, _ in gained)
+        print(f"   {label:<11} {len(gained):>6} {in_left_out:>18} {unchanged:>26} {hidden:>20} {len(lost):>4} "
               f"{len(found(base) & found(run)):>6} of {len(found(base))}")
 
 print("\n## C. Reviewers against each other, within a configuration (strict F1, cluster bootstrap)")
@@ -239,21 +307,24 @@ def usage(r):
     return u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("output_tokens", 0)
 
 
-print("\n## D. Control: the cases whose prompt is the same in both runs")
+print("\n## D. Control: the cases whose two reviews are alike in estimated prompt size and coverage")
 print("   Both reviews are of one tier; neither left a file out of the case; each records an estimate of its prompt,")
-print("   the same one, over the same files. Whatever differs on them is the reviewer's and the judge's run-to-run")
-print("   variation, which the other gains are read against.")
+print("   the same one, over the same files. A receipt records that estimate and the counts of the case's files, and")
+print("   no hash of the prompt's text: two prompts of one size can differ in wording. These cases hold the estimated")
+print("   size and the coverage still, and not the prompt. Whatever differs on them is read as the reviewer's and the")
+print("   judge's run-to-run variation, which the other gains are read against.")
 for index, ((name, _), row) in enumerate(list(zip(CONFIGS, data))):
     if index == 0:
         continue
     bi = baseline(index)
     print(f"\n{name} against {CONFIGS[bi][0]}:")
-    if not any(same_prompt(base, run, u) for run, base in zip(row, data[bi]) for u in urls):
-        print("   none: this configuration sends another prompt than its baseline, by its tier")
+    print(pinned(row + data[bi]))
+    if not any(alike(base, run, u) for run, base in zip(row, data[bi]) for u in urls):
+        print("   none: no case has two reviews alike in size and coverage in these runs")
         continue
-    print(f"{'reviewer':<11} {'same prompt':>11} {'golden':>7} {'baseline TP/FP/FN':>18} {'later TP/FP/FN':>18} {'gained':>6} {'lost':>4}")
+    print(f"{'reviewer':<11} {'alike':>11} {'golden':>7} {'baseline TP/FP/FN':>18} {'later TP/FP/FN':>18} {'gained':>6} {'lost':>4}")
     for label, run, base in zip(REVIEWERS, row, data[bi]):
-        same = [u for u in urls if same_prompt(base, run, u)]
+        same = [u for u in urls if alike(base, run, u)]
         if not same:
             print(f"{label:<11} {'none':>11}")
             continue
@@ -274,18 +345,22 @@ for (name, _), row in zip(CONFIGS, data):
         print(f"{name:<18} {label:<11} {inp:>10,} {cached:>10,} {out:>8,} {calls:>6} {statistics.median(secs):>8.1f} {secs[int(0.9 * len(secs)) - 1]:>6.0f} "
               f"{sum(secs) / 3600:>7.2f} {sum(run['attempts'].values()):>9} {run['attempts'].get('refused', 0):>8}")
 
-print("\n## F. The mid tier's own steps, beside the regular tier at the same limit (receipts)")
+print("\n## F. The mid tier's own steps, beside its baseline (receipts)")
 print("   The mid tier asks for surrounding code and call sites beside the change, caps a review at six findings, and verifies")
 print("   them with a second pass; what that pass drops is not published. The regular tier sends the change alone and caps at twelve.")
+print("   Each mid-tier configuration is read against the baseline section B reads it against, and the line under the")
+print("   comparison names the tier and the prompt limit of that baseline.")
 for index, ((name, _), row) in enumerate(zip(CONFIGS, data)):
-    if not any(run["tier"] == "mid" for run in row):
+    # The first configuration is its own baseline, and is not read against itself, as in B and D.
+    if index == 0 or not any(run["tier"] == "mid" for run in row):
         continue
     bi = baseline(index)
     print(f"\n{name} against {CONFIGS[bi][0]}:")
+    print(against(index) or f"   The baseline is {named(data[bi][0])}: the tier alone differs.")
     print(f"{'reviewer':<11} {'tier':<9} {'findings before':>15} {'after':>6} {'dropped':>8} {'reviews cut':>12} {'published':>10} {'at cap':>7} {'cap':>4} "
           f"{'published unverified':>21} {'description':>12} {'surrounding':>12} {'call sites':>11}")
     for label, mid, base in zip(REVIEWERS, row, data[bi]):
-        for tier, run in (("mid", mid), ("regular", base)):
+        for tier, run in (("mid", mid), (base["tier"], base)):
             rec = list(run["receipts"].values())
             before = sum((r.get("verification") or {}).get("before", len(r.get("findings") or [])) for r in rec)
             after = sum((r.get("verification") or {}).get("after", len(r.get("findings") or [])) for r in rec)
@@ -298,8 +373,8 @@ for index, ((name, _), row) in enumerate(zip(CONFIGS, data)):
                        else f"{'-':>12} {'-':>12} {'-':>11}")
             print(f"{label:<11} {tier:<9} {before:>15} {after:>6} {before - after:>8} {cut:>12} {kept:>10} "
                   f"{sum(len(r.get('findings') or []) >= cap for r in rec):>7} {cap:>4} {unverified(run):>21} {context}")
-    print("\n   The strict golden comments the regular tier found and the mid tier lost, by what the mid review of that")
-    print("   case did. A cut review had a finding dropped by its verification pass; what that pass dropped is not kept.")
+    print(f"\n   The strict golden comments the baseline ({CONFIGS[bi][0]}) found and the mid tier lost, by what the mid review of")
+    print("   that case did. A cut review had a finding dropped by its verification pass; what that pass dropped is not kept.")
     for label, mid, base in zip(REVIEWERS, row, data[bi]):
         where = collections.Counter()
         for url, _ in found(base) - found(mid):

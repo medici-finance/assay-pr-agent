@@ -40,8 +40,9 @@ keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's h
   their two files were written by the scoring function once it had checked the folder's candidates
   against the export's; `own_judge.py --rescore` refuses such a folder.
 - `analysis/` holds the scripts that produced the comparison and the paired checks. `by_pr.py` holds
-  the paired test by pull request that `limits.py` and `paired.py` call; it is the one of them under
-  the rig's unit tests, and the others are run on the recorded runs:
+  the paired test by pull request that `limits.py` and `paired.py` call. `compare.py`, `paired.py`,
+  `integrity.py` and `limits.py` are under the rig's unit tests, each run on runs recorded under a
+  temporary `MARTIAN_RUNS`; `bootstrap.py` is run on the recorded runs:
 
   ```sh
   python3 analysis/compare.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
@@ -54,9 +55,12 @@ keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's h
   `MARTIAN_TIER` the tier, where a run's `export.json` does not record it. Every script reads the
   tier from each run's `export.json` where it is recorded and from `MARTIAN_TIER` where it is not,
   and `paired.py` refuses a run with fewer receipts on that tier than its cases rather than compare
-  it as another's equal. The three 6,000-token run directories hold the exports made before an export
-  recorded the tier, so `MARTIAN_TIER` names it for them; the six others record it. The defaults are
-  these runs'.
+  it as another's equal, and one whose judge judged other pull requests than the first run's, or
+  other strict golden comments in their place: a hit in a pull request one run never judged would
+  count as the other's alone. `compare.py` reads each run's own judge's report from the run's root,
+  and from the judge's folder where a run that froze several judges keeps each one's. The three
+  6,000-token run directories hold the exports made before an export recorded the tier, so
+  `MARTIAN_TIER` names it for them; the six others record it. The defaults are these runs'.
 
 ## What the 6,000-token runs say
 
@@ -102,9 +106,15 @@ as above.
 
 - `comparison-40k.md` is the full comparison in three parts: the regular tier at 40,000, the mid tier
   at 40,000, and what the limit changed against 6,000 beside what the tier changed against the
-  regular tier at the same limit.
+  regular tier at the same limit. A configuration is read against the regular-tier one before it with
+  the same prompt limit, and else against the first; where the baseline is neither, the tier and the
+  limit both differ and the comparison does not tell one change from the other, which the line under
+  it says.
 - `40k-sonnet-5.5/`, `40k-opus/` and `40k-sol-6.2/`, and `mid-40k-sonnet-5.5/`, `mid-40k-opus/` and
   `mid-40k-sol-6.2/`, hold each run's `own-results.json`, `own-results.md` and `export.json`.
+  `own_judge.py` writes a judge's pair in the judge's folder, and the same pair at the run's root
+  where the run froze at most one subscription judge. These nine froze none, and the pairs kept here
+  are the root copies as each run was judged.
 - `analysis/limits.py` makes the third part, and `compare.py` the first two with the same arguments
   as above naming the 40,000-token runs:
 
@@ -122,10 +132,12 @@ as above.
 regular tier, 40,000 tokens against 6,000 raises strict F1 by 15.0 points for Sonnet [+7.8, +21.8],
 16.2 for Opus [+7.1, +25.7] and 6.6 for Sol [-3.2, +16.7], and recall by 25.9, 23.0 and 14.4 points.
 Of the golden comments each gains, 38 of Sonnet's 41, 34 of Opus's 35 and 28 of Sol's 29 are in the
-37 cases that left files out at 6,000. On the 13 cases that both limits show whole, where the two runs
-estimate the same prompt, the totals barely move: Sonnet 13 to 14 true positives, Opus 13 to 14, Sol
-8 to 9. At 40,000 one case still leaves files out: 25 of the 681 files are never shown on the
-regular tier against 239 at 6,000, and 4 on the mid tier.
+37 cases that left files out at 6,000. On the 13 cases that both limits show whole, where each
+reviewer's two reviews record the same estimate of their prompt over the same files, the totals
+barely move: Sonnet 13 to 14 true positives, Opus 13 to 14, Sol 8 to 9. A receipt holds that estimate
+and the case's coverage, and no hash of the prompt's text, so this control holds the size and the
+coverage still, and not the wording. At 40,000 one case still leaves files out: 25 of the 681 files
+are never shown on the regular tier against 239 at 6,000, and 4 on the mid tier.
 
 **At 40,000 the reviewers separate.** At 6,000 only Opus against Sol excluded zero. At 40,000 Sonnet
 is 14.2 points of strict F1 ahead of Sol [+7.1, +21.2] and Opus 19.4 [+13.6, +25.6]; Sonnet against

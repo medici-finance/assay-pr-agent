@@ -241,6 +241,20 @@ def judge_names(models):
 
 
 def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):
+    # A run that holds a freeze, or a review made under one, is not frozen again, and nothing is read
+    # for it: another judge or roster named now would be fixed after the reviews that were made under
+    # the freeze that stood, and its scores would be reported as one fixed before them. Another run
+    # directory is prepared instead, which makes no model call.
+    run = Path(run)
+    if (run / "freeze.json").exists():
+        raise SystemExit(f"{run} holds a freeze already, and its roster is not frozen again in place: a judge or a roster named now "
+                         "would be fixed after the reviews made under the freeze that stands. Prepare another run directory and "
+                         "freeze the roster there.")
+    reviewed = sorted({tier for tier in ("regular", "mid", "max") if any((run / tier / "receipts").glob("*.json"))})
+    if reviewed:
+        raise SystemExit(f"{run} holds reviews on the {', '.join(reviewed)} tier and no freeze: its roster is not frozen here, "
+                         "under reviews that were made under a freeze that stood. Prepare another run directory and freeze the "
+                         "roster there.")
     own_judges = list(OWN_JUDGES) if own_judges is None else list(own_judges)
     judge_names(judges)
     judge_names(own_judges)

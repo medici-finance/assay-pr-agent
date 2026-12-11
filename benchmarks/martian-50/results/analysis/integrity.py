@@ -4,7 +4,8 @@
 
 The receipts are read from the tier the run's `export.json` names, and from the one MARTIAN_TIER names
 where an older export records none. An export with no comment is an empty sample, and is reported as
-one.
+one. A review is at the cap where it holds as many findings as the cap its own receipt records, which
+is its tier's: six on the mid tier, and twelve on the regular one.
 """
 import json
 import os
@@ -31,8 +32,20 @@ def usage(r):
 
 rows = [usage(r) for r in recs]
 print("  input %d | cached %d | output %d | reasoning %d" % tuple(sum(x[i] for x in rows) for i in range(4)))
-print("  findings dropped by the harness:", sum(len(r.get("dropped") or []) for r in recs),
-      "| cases at the 12-finding cap:", sum(len(r.get("findings") or []) >= 12 for r in recs))
+# The cap is read from each receipt, and not fixed at twelve: a mid-tier review that reached its cap
+# of six is at the cap.
+caps = sorted({r["max_findings"] for r in recs if r.get("max_findings")})
+at = [sum(len(r.get("findings") or []) >= cap for r in recs if r.get("max_findings") == cap) for cap in caps]
+unrecorded = sum(not r.get("max_findings") for r in recs)
+if not caps:
+    capped = "cases at the cap: no receipt records one"
+elif len(caps) == 1:
+    capped = f"cases at the {caps[0]}-finding cap: {at[0]}"
+else:
+    capped = "cases at the cap: " + ", ".join(f"{count} of {cap}" for count, cap in zip(at, caps))
+if unrecorded and caps:
+    capped += f" ({unrecorded} record{'s' if unrecorded == 1 else ''} none)"
+print("  findings dropped by the harness:", sum(len(r.get("dropped") or []) for r in recs), "|", capped)
 data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
 tool = export["tool"]
 ends = set(".!?)`\"'_:")
