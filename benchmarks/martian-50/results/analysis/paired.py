@@ -12,13 +12,12 @@ Recall is tested by pull request (`by_pr.py`), since a pull request's golden com
 """
 import json
 import os
-from pathlib import Path
 import sys
 
 from by_pr import by_pull_request
-from checks import (case_url, load_verified_judgments, named_paths, parse_labeled_args, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, default_runs_dir, load_verified_judgments, named_paths, parse_labeled_args, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
-BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
+BASE = default_runs_dir()
 RUNS = parse_labeled_args(
     os.sys.argv[1:],
     defaults=[("Sonnet 5.5", "martian-50"), ("Opus", "martian-50-opus"), ("Sol 6.2", "martian-50-sol")],

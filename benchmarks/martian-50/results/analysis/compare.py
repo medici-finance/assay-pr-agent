@@ -19,11 +19,10 @@ import json
 import os
 import statistics
 from collections import Counter
-from pathlib import Path
 
-from checks import (case_url, load_verified_judgments, parse_labeled_args, receipt_usage, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, default_runs_dir, load_verified_judgments, parse_labeled_args, receipt_usage, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
-BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
+BASE = default_runs_dir()
 RUNS = parse_labeled_args(
     os.sys.argv[1:],
     defaults=[("Sonnet 5.5", "martian-50"), ("Opus", "martian-50-opus"), ("Sol 6.2", "martian-50-sol")],
@@ -225,8 +224,10 @@ for label in LABELS:
     inp, cached, out, thinking = (sum(x[i] for x in rows) for i in range(4))
     calls = sum(r.get("model_invocations", 0) for r in rec)
     secs = [(r.get("benchmark") or {}).get("elapsed_seconds") for r in rec]
-    secs = [s for s in secs if s is not None]
-    print(f"{label:<22} {inp:>11,} {cached:>11,} {out:>9,} {thinking:>9,} {calls:>6} {sum(secs):>8.0f}s {statistics.median(secs):>8.1f}s")
+    secs = [s for s in secs if isinstance(s, (int, float)) and not isinstance(s, bool)]
+    elapsed_s = f"{sum(secs):>8.0f}s" if secs else f"{'n/a':>9}"
+    median_s = f"{statistics.median(secs):>8.1f}s" if secs else f"{'n/a':>9}"
+    print(f"{label:<22} {inp:>11,} {cached:>11,} {out:>9,} {thinking:>9,} {calls:>6} {elapsed_s} {median_s}")
 
 print("\n## F. Degradation")
 print("   The prompt limit is the run's; a higher tier spends a budget that is a multiple of it.")

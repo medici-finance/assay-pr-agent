@@ -269,15 +269,40 @@ def check_current_export(run, exported):
 
 
 def scopes(run):
-    """The run's cases, and those of them that no development roster named: the frozen selection the
-    endpoint report is read by, so that our own judge's report is read by the same one. The overlap
-    check, the manifest and the golden links are parsed from the bytes the freeze holds digests of."""
+    """The run's cases, and those of them that no development roster named (or None when no
+    development roster was checked): the frozen selection the endpoint report is read by, so that our
+    own judge's report is read by the same one. The overlap check, the manifest and the golden links
+    are parsed from the bytes the freeze holds digests of."""
     run = Path(run)
     overlap = frozen_json(run, run / "martian", "overlap.json")
-    touched = {row["index"] for row in overlap["overlapping"]}
     golden = golden_urls(run)
     cases = [golden[case["index"]] for case in frozen_json(run, run / "martian", "manifest.json")]
+    rosters = overlap.get("rosters") or []
+    if overlap.get("checked") is False or not rosters:
+        return cases, None
+    touched = {row["index"] for row in overlap["overlapping"]}
     return cases, [url for index, url in enumerate(cases) if index not in touched]
+
+
+@contextlib.contextmanager
+def staged_export(run, folder, name, data):
+    """Stage an immutable snapshot of the verified export `data` in a private temporary directory
+    under `scoring/` while routing the judge folder directly to `folder`, so a concurrent `export.py`
+    cannot replace `benchmark_data.json` between deduplication and judging."""
+    scoring = Path(run).resolve() / "scoring"
+    scoring.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=scoring, prefix=f".stage-{name}-") as tmp:
+        stage = Path(tmp)
+        (stage / "results").mkdir()
+        (stage / "results/benchmark_data.json").write_text(json.dumps(data, indent=2) + "\n")
+        (stage / "results" / name).symlink_to(Path(folder).resolve())
+        golden = scoring / "golden_comments"
+        if golden.exists():
+            (stage / "golden_comments").symlink_to(golden)
+        env_file = scoring / ".env"
+        if env_file.exists():
+            (stage / ".env").symlink_to(env_file)
+        yield stage
 
 
 def judge(run, martian, model, tool, data, exported=None):
@@ -312,24 +337,28 @@ def judge(run, martian, model, tool, data, exported=None):
         # judgments came from.
         publish(folder / "judge.json", json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
         python = martian / "offline/.venv/bin/python"
-        with (run / "scoring" / f"{name}.log").open("a") as log:
-            for step in STEPS:
-                subprocess.run([str(python), "-m", step, "--tool", tool], cwd=run / "scoring", env=judge_env(model),
-                               stdout=log, stderr=subprocess.STDOUT, check=True, pass_fds=(lock.fileno(),))
+        with staged_export(run, folder, name, data) as stage:
+            with (run / "scoring" / f"{name}.log").open("a") as log:
+                for step in STEPS:
+                    subprocess.run([str(python), "-m", step, "--tool", tool], cwd=stage, env=judge_env(model),
+                                   stdout=log, stderr=subprocess.STDOUT, check=True, pass_fds=(lock.fileno(),))
         state = json.loads((folder / "evaluations.json").read_text())
         publish(folder / "judged.json", json.dumps(judged_digests(folder, fresh, tool), indent=2) + "\n")
         return state, {"model": model, "base_url": base}
 
 
-def rescored(folder, model, data, tool, run=None, exported=None):
+def rescored(folder, model, data, tool, run=None, exported=None, locks=None):
     """A judge's saved judgments for `--rescore`, or None where it has none. The folder is read under
     the judge's lock, from the check of who made its judgments to the read of them, as `judge` holds
     it: a command judging this judge in another process could otherwise replace the judgments, or the
-    candidates they were made for, between the check and the read. The endpoint the judgments came from
+    candidates they were made for, between the check and the read. When `locks` (an `ExitStack`) is
+    supplied, the judge's lock is entered onto `locks` so it stays held through report publication
+    even if the folder appeared after the initial lock sweep. The endpoint the judgments came from
     is returned with them, as `judge` returns it."""
     if not folder.exists():
         return None
-    with holding(folder, model):
+    with contextlib.ExitStack() as local:
+        (locks if locks is not None else local).enter_context(holding(folder, model))
         if run is not None and exported is not None:
             with shared_publishing(run):
                 check_current_export(run, exported)
@@ -484,27 +513,33 @@ def results_for(run, martian, tool, models, exported, states):
         # differed in base/head or could not be verified carry explicit revision caveats.
         published, omitted = published_core(martian, name, scorer, categories, recorded,
                                             copies=freeze.get("copies"), benchmark_data=benchmark_data)
-        judges[name] = {"model": model, "scored": True, "endpoint": recorded.get("base_url"),
-                        "all_cases": summarise(evaluations, scorer, categories, tool, urls),
-                        "overlap_free": summarise(evaluations, scorer, categories, tool, free),
-                        "published_core": published}
+        row = {"model": model, "scored": True, "endpoint": recorded.get("base_url"),
+               "all_cases": summarise(evaluations, scorer, categories, tool, urls),
+               "published_core": published}
+        if free is not None:
+            row["overlap_free"] = summarise(evaluations, scorer, categories, tool, free)
         if omitted:
-            judges[name]["published_core_omitted"] = omitted
+            row["published_core_omitted"] = omitted
+        judges[name] = row
     return {"tool": tool, "freeze": freeze, "export": {k: exported[k] for k in ("cases", "reviewed", "comments", "review_states")},
-            "overlap_free_cases": len(free), "judges": judges}
+            "overlap_checked": free is not None, "overlap_free_cases": len(free) if free is not None else None, "judges": judges}
 
 
 def markdown(results):
+    overlap_text = (f"Overlap-free cases: {results['overlap_free_cases']}."
+                    if results.get("overlap_free_cases") is not None
+                    else "Overlap-free cases: not checked (no development roster was passed).")
     lines = [f"# Martian offline: {results['tool']}", "",
              f"{results['export']['reviewed']}/{results['export']['cases']} cases reviewed, {results['export']['comments']} comments. "
-             f"Review states: {results['export']['review_states']}. Overlap-free cases: {results['overlap_free_cases']}.", "",
+             f"Review states: {results['export']['review_states']}. {overlap_text}", "",
              "| Judge | Cases | Profile | TP | FP | FN | Precision | Recall | F1 |",
              "|---|---|---|---|---|---|---|---|---|"]
     for name, judge in results["judges"].items():
         if not judge["scored"]:
             lines.append(f"| {name} | not scored | | | | | | | |")
             continue
-        for scope in ("all_cases", "overlap_free"):
+        scopes_to_show = ("all_cases", "overlap_free") if judge.get("overlap_free") is not None else ("all_cases",)
+        for scope in scopes_to_show:
             for profile, row in judge[scope]["profiles"].items():
                 if row:
                     lines.append(f"| {name} | {judge[scope]['cases']}{' (overlap-free)' if scope == 'overlap_free' else ''} | {profile} "
@@ -606,11 +641,11 @@ def main():
             if folder.exists():
                 locks.enter_context(holding(folder, model))
         states = {}
-        for model, name in zip(models, names):
+        for name, model in sorted(zip(names, models)):
             if args.rescore:
                 # Saved judgments are reused unread. One made for another export of its case would be scored
                 # beside the export's counts, and our own judge's under an endpoint judge's name.
-                states[name] = rescored(run / "scoring/results" / name, model, data, tool, run=run, exported=exported)
+                states[name] = rescored(run / "scoring/results" / name, model, data, tool, run=run, exported=exported, locks=locks)
             else:
                 states[name] = judge(run, martian, model, tool, data, exported=exported)
         results = results_for(run, martian, tool, models, exported, states)

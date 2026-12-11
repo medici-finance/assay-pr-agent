@@ -271,9 +271,10 @@ def judge_names(models):
     if bad:
         raise SystemExit(f"invalid judge model ID (cannot name a hidden or reserved directory): {', '.join(map(repr, bad))}")
     names = [model.replace("/", "_") for model in models]
-    shared = sorted({name for name in names if names.count(name) > 1})
+    folded = [name.casefold() for name in names]
+    shared = {key for key in folded if folded.count(key) > 1}
     if shared:
-        clash = " and ".join(model for model, name in zip(models, names) if name in shared)
+        clash = " and ".join(model for model, key in zip(models, folded) if key in shared)
         raise SystemExit(f"judges share a results folder, so would share saved judgments: {clash}")
     return names
 
@@ -541,9 +542,9 @@ def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges
 def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):
     _check_unfrozen(run)
     own_judges = list(OWN_JUDGES) if own_judges is None else list(own_judges)
-    endpoint_folders = dict(zip(judge_names(judges), judges))
-    cross = [(endpoint_folders[name], model) for name, model in zip(judge_names(own_judges), own_judges)
-             if name in endpoint_folders]
+    endpoint_folders = {name.casefold(): model for name, model in zip(judge_names(judges), judges)}
+    cross = [(endpoint_folders[name.casefold()], model) for name, model in zip(judge_names(own_judges), own_judges)
+             if name.casefold() in endpoint_folders]
     if cross:
         pairs = ", ".join(f"{ep} and {sub}" for ep, sub in cross)
         raise SystemExit(f"endpoint and subscription judges share a results folder, so one would refuse the other's "
@@ -634,8 +635,10 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
     _check_unfrozen(run)
     manifest, golden_rows = json.dumps(cases, indent=1) + "\n", json.dumps(golden_side, indent=1) + "\n"
     publish(run / "manifest.json", manifest)
+    overlap_checked = bool(rosters_checked)
     overlap_rows = json.dumps({
-        "rosters": rosters_checked, "overlapping": overlapping, "overlap_free": [case["index"] for case in cases if case["index"] not in touched]},
+        "checked": overlap_checked, "rosters": rosters_checked, "overlapping": overlapping,
+        "overlap_free": [case["index"] for case in cases if case["index"] not in touched] if overlap_checked else None},
         indent=1) + "\n"
     publish(run / "golden.json", golden_rows)
     publish(run / "overlap.json", overlap_rows)
@@ -661,7 +664,8 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
         # The models that may judge the run's reviews on a subscription, fixed before the first review.
         "own_judges": own_judges,
         "profiles": ["strict", "core", "all"], "beta": 1.0,
-        "records_checked_against_copies": checked, "rosters_checked": len(rosters_checked), "overlapping_cases": len(touched),
+        "records_checked_against_copies": checked, "rosters_checked": len(rosters_checked),
+        "overlapping_cases": len(touched) if overlap_checked else None,
         # What the benchmark's published copies of the cases held when the roster was frozen.
         "copies": dict(copies, gone_by_tool=gone, another_base_by_tool=another_base, on_another_head=another_head)}
     publish(run / "freeze.json", json.dumps(freeze, indent=1) + "\n")
@@ -697,8 +701,8 @@ def main():
     copies = freeze["copies"]
     print(f"published copies: {copies['named']} named, {copies['as_record']} as their record, {copies['gone']} gone from GitHub, "
           f"{copies['another_head']} on another head, {copies['another_base']} on another base")
-    print(f"own judge: {', '.join(freeze['own_judges'])}; {freeze['rosters_checked']} rosters checked; "
-          f"{freeze['overlapping_cases']} cases overlap")
+    overlap_msg = f"{freeze['overlapping_cases']} cases overlap" if freeze["rosters_checked"] else "overlap not checked"
+    print(f"own judge: {', '.join(freeze['own_judges'])}; {freeze['rosters_checked']} rosters checked; {overlap_msg}")
 
 
 if __name__ == "__main__":

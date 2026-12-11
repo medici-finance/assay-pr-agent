@@ -29,7 +29,7 @@ from roster import OWN_JUDGES, check_freeze, judge_names
 from score import (SAVED, candidates, candidate_digests, check_current_export, checked_export, copy_golden, forget_stale,
                    holding, judged_digests, link_report_pair, load_scorer, publish, publish_pair, publishing, report_generation,
                    saved_digests,
-                   scopes, shared_publishing, stale_cases, summarise)
+                   scopes, shared_publishing, staged_export, stale_cases, summarise)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -191,28 +191,43 @@ def judge(run, martian, model, tool, data, args, exported=None):
         # Written before the first call, atomically, so that an interrupted call leaves the judge its
         # judgments came from.
         publish(folder / "judge.json", json.dumps({"provider": "claude", "model": model}, indent=2) + "\n")
-        # Children run from the run's scoring directory, so no path built from it can be relative.
-        os.chdir(run / "scoring")
-        sys.path.insert(0, str(martian / "offline"))
-        import code_review_benchmark.step2_5_dedup_candidates as dedup
-        import code_review_benchmark.step3_judge_comments as judge_comments
+        # Run both stages from a private staging directory holding an immutable snapshot of `data`
+        # while symlinking this judge's folder, so a concurrent `export.py` cannot swap
+        # `benchmark_data.json` between deduplication and judging.
+        prev_cwd = os.getcwd()
+        with staged_export(run, folder, folder.name, data) as stage:
+            os.chdir(stage)
+            try:
+                sys.path.insert(0, str(martian / "offline"))
+                import code_review_benchmark.step2_5_dedup_candidates as dedup
+                import code_review_benchmark.step3_judge_comments as judge_comments
 
-        class CliDedup(dedup.DedupLLM):
-            def __init__(self):
-                self.client = Client(model, args.timeout, asyncio.Semaphore(args.concurrency))
-                self.model = model
+                class CliDedup(dedup.DedupLLM):
+                    def __init__(self):
+                        self.client = Client(model, args.timeout, asyncio.Semaphore(args.concurrency))
+                        self.model = model
 
-        class CliJudge(judge_comments.LLMJudge):
-            def __init__(self, structured_output=False):
-                self.client = Client(model, args.timeout, asyncio.Semaphore(args.concurrency))
-                self.model = model
-                self.structured_output = False
+                class CliJudge(judge_comments.LLMJudge):
+                    def __init__(self, structured_output=False):
+                        self.client = Client(model, args.timeout, asyncio.Semaphore(args.concurrency))
+                        self.model = model
+                        self.structured_output = False
 
-        dedup.DedupLLM = CliDedup
-        judge_comments.LLMJudge = CliJudge
-        sys.argv = ["step", "--tool", tool]
-        asyncio.run(dedup.main())
-        asyncio.run(judge_comments.main())
+                dedup.DedupLLM = CliDedup
+                judge_comments.LLMJudge = CliJudge
+                has_bd = hasattr(judge_comments, "BENCHMARK_DATA_FILE")
+                prev_bd = getattr(judge_comments, "BENCHMARK_DATA_FILE", None)
+                if has_bd:
+                    judge_comments.BENCHMARK_DATA_FILE = stage / "results/benchmark_data.json"
+                try:
+                    sys.argv = ["step", "--tool", tool]
+                    asyncio.run(dedup.main())
+                    asyncio.run(judge_comments.main())
+                finally:
+                    if has_bd:
+                        judge_comments.BENCHMARK_DATA_FILE = prev_bd
+            finally:
+                os.chdir(prev_cwd)
         state = json.loads((folder / "evaluations.json").read_text())
         publish(folder / "judged.json", json.dumps(judged_digests(folder, fresh, tool), indent=2) + "\n")
         return state
@@ -265,7 +280,14 @@ def score(run, folder, model, tool, evaluations, frozen, alone, exported):
     urls, free = scopes(run)
     results = {"tool": tool, "judge": {"provider": "claude", "model": model, "frozen": frozen}}
     results |= summarise(evaluations, scorer, categories, tool, urls)
-    results |= {"overlap_free_cases": len(free), "overlap_free": summarise(evaluations, scorer, categories, tool, free)}
+    if free is None:
+        results |= {"overlap_checked": False, "overlap_free_cases": None}
+        overlap_line = "Overlap-free cases: not checked (no development roster was passed)."
+    else:
+        results |= {"overlap_checked": True, "overlap_free_cases": len(free),
+                    "overlap_free": summarise(evaluations, scorer, categories, tool, free)}
+        overlap_line = (f"Overlap-free cases: {len(free)}, which is the whole set." if len(free) == len(urls)
+                        else f"Overlap-free cases: {len(free)} of {len(urls)}.")
     table = ["| Profile | TP | FP | FN | Precision | Recall | F1 |", "|---|---|---|---|---|---|---|"]
     lines = [f"# Martian offline: {tool}, judged by Claude Code {model}", "",
              f"{results['cases']} cases judged, {results['unjudged']} unjudged; cases with judge errors: "
@@ -274,11 +296,10 @@ def score(run, folder, model, tool, evaluations, frozen, alone, exported):
              "The judge is a model the run froze before its first review." if frozen else
              "The run's freeze names no subscription judge, as it was prepared before one was frozen in it: this model was named "
              "with the command.",
-             f"Overlap-free cases: {len(free)}, which is the whole set." if len(free) == len(urls) else
-             f"Overlap-free cases: {len(free)} of {len(urls)}.", "", *table]
+             overlap_line, "", *table]
     lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
               f"{row['f1']:.1%} |" for profile, row in results["profiles"].items() if row]
-    if len(free) < len(urls):
+    if free is not None and len(free) < len(urls):
         lines += ["", "Overlap-free cases:", "", *table]
         lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
                   f"{row['f1']:.1%} |" for profile, row in results["overlap_free"]["profiles"].items() if row]

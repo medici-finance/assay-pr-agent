@@ -29,12 +29,11 @@ import os
 import random
 import statistics
 import sys
-from pathlib import Path
 
 from by_pr import by_pull_request
-from checks import (case_url, format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, receipt_usage, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, default_runs_dir, format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, receipt_usage, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
-BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
+BASE = default_runs_dir()
 JUDGE = validate_judge_name(os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5"))
 TIER = os.environ.get("MARTIAN_TIER", "regular")
 REVIEWERS = ["Sonnet 5.5", "Opus", "Sol 6.2"]
@@ -410,9 +409,16 @@ for (name, _), row in zip(CONFIGS, data):
         used = [usage(r) for r in rec]
         inp, cached, out = (sum(x[i] for x in used) for i in range(3))
         calls = sum(r.get("model_invocations", 0) for r in rec)
-        secs = sorted((r.get("benchmark") or {}).get("elapsed_seconds", 0) for r in rec)
-        print(f"{name:<18} {label:<11} {inp:>10,} {cached:>10,} {out:>8,} {calls:>6} {statistics.median(secs):>8.1f} {secs[int(0.9 * len(secs)) - 1]:>6.0f} "
-              f"{sum(secs) / 3600:>7.2f} {sum(run['attempts'].values()):>9} {run['attempts'].get('refused', 0):>8}")
+        secs = sorted(s for r in rec for s in [(r.get("benchmark") or {}).get("elapsed_seconds")]
+                      if isinstance(s, (int, float)) and not isinstance(s, bool))
+        if secs:
+            med_s = f"{statistics.median(secs):>8.1f}"
+            p90_s = f"{secs[max(0, int(0.9 * len(secs)) - 1)]:>6.0f}"
+            tot_h = f"{sum(secs) / 3600:>7.2f}"
+        else:
+            med_s, p90_s, tot_h = f"{'n/a':>8}", f"{'n/a':>6}", f"{'n/a':>7}"
+        print(f"{name:<18} {label:<11} {inp:>10,} {cached:>10,} {out:>8,} {calls:>6} {med_s} {p90_s} "
+              f"{tot_h} {sum(run['attempts'].values()):>9} {run['attempts'].get('refused', 0):>8}")
 
 print("\n## F. The mid tier's own steps, beside its baseline (receipts)")
 print("   The mid tier asks for surrounding code and call sites beside the change, caps a review at six findings, and verifies")

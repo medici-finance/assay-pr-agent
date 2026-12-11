@@ -52,7 +52,7 @@ keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's h
   python3 analysis/integrity.py "$runs/martian-50"
   ```
 
-  `MARTIAN_RUNS` names the directory holding the runs, `MARTIAN_JUDGE` the judge's folder and
+  `MARTIAN_RUNS` names the directory holding the runs (defaulting to `.benchmark-runs` at the checkout root), `MARTIAN_JUDGE` the judge's folder and
   `MARTIAN_TIER` the tier, where a run's `export.json` does not record it. Every script reads the
   tier from each run's `export.json` where it is recorded and from `MARTIAN_TIER` where it is not,
   and `paired.py` requires the exact receipt filenames of each run's verified manifest on that tier
@@ -66,7 +66,7 @@ keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's h
   require matching frozen base and head revisions and full non-skipped roster coverage, and validate
   judgment provenance against each run's current export (`benchmark_data.json`, `judged.json` or
   `candidates.json`, and `total_candidates`); `paired.py` and `limits.py` share complete-path-token
-  and complete-path-component matching for omitted files (so suffixed names like `src/config.ts.bak` never match `src/config.ts`), `compare.py` reads the effective token budget from unanimous receipts when an export leaves `max_input_tokens` unset, `limits.py` checks recorded Assay revisions before attributing differences to the prompt limit or tier alone, and `integrity.py` shares multipass pass-level usage summing with `compare.py` and checks `benchmark_data.json` against `export.json`'s `data_sha256` (allowing zero receipts only when `export.json` records `reviewed: 0`). The three 6,000-token run directories hold the
+  and complete-path-component matching for omitted files (so suffixed names like `src/config.ts.bak` never match `src/config.ts`), `compare.py` reads the effective token budget from unanimous receipts when an export leaves `max_input_tokens` unset, `limits.py` checks recorded Assay revisions before attributing differences to the prompt limit or tier alone, `compare.py` and `limits.py` render `n/a` when receipts omit timing fields, and `integrity.py` reads receipts only for cases with a published review in the verified export (ignoring stale receipts left behind by `--allow-incomplete`), shares multipass pass-level usage summing with `compare.py` and `limits.py`, and checks `benchmark_data.json` against `export.json`'s `data_sha256` (allowing zero receipts only when `export.json` records `reviewed: 0`). The three 6,000-token run directories hold the
   exports made before an export recorded the tier, so `MARTIAN_TIER` names it for them; the six
   others record it. The defaults are these runs'.
 

@@ -12,11 +12,10 @@ import json
 import os
 import random
 import sys
-from pathlib import Path
 
-from checks import load_verified_judgments, parse_labeled_args, validate_judge_name, verify_matching_benchmark, verify_matching_provenance
+from checks import default_runs_dir, load_verified_judgments, parse_labeled_args, validate_judge_name, verify_matching_benchmark, verify_matching_provenance
 
-BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
+BASE = default_runs_dir()
 RUNS = parse_labeled_args(
     os.sys.argv[1:],
     defaults=[("Sonnet 5.5", "martian-50"), ("Opus", "martian-50-opus"), ("Sol 6.2", "martian-50-sol")],

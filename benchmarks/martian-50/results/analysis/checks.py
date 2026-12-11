@@ -18,6 +18,14 @@ FILE_PATH_RE = re.compile(
 )
 SCORING_LOCK = "scoring.lock"
 RESULTS_LOCK = "results.lock"
+
+
+def default_runs_dir():
+    """Directory holding Martian runs: `MARTIAN_RUNS` when set, else `.benchmark-runs` at this checkout's root."""
+    override = os.environ.get("MARTIAN_RUNS")
+    if override:
+        return Path(override)
+    return Path(__file__).resolve().parents[4] / ".benchmark-runs"
 PROVIDER_ALIASES = {
     "claude": "claude",
     "claude code": "claude",
