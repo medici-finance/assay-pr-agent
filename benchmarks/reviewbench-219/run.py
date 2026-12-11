@@ -13,7 +13,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, check_run, kept_environment, load_limit, load_reviewer, signed_in
+from review_output import REVIEWERS, NO_LIMIT, check_run, kept_environment, load_limit, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -25,7 +25,8 @@ stop = threading.Event()
 # The reviewer a run was prepared with, read once at startup so a resume cannot change it.
 reviewer = None
 # The prompt limit its preparation froze, read at the same time. None leaves each review to the limit
-# the pinned package reads from its own settings.
+# the pinned package reads from its own settings. Each review is told which of the two it was, so that
+# a limit file added to the run since is refused and not adopted.
 limit = None
 quota_lock = threading.Lock()
 quota_until = 0
@@ -88,8 +89,9 @@ def review(index):
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
             # The review asks the provider CLI for the login itself, so its receipt names what the CLI
             # reported before it. It is given the reviewer this run started with and the prompt limit
-            # the run froze, and refuses a reviewer.json changed since.
-            started = [str(provider), str(model)] + ([limit] if limit is not None else [])
+            # the run froze, or `none` where it froze none when the runner started, and refuses a
+            # reviewer.json changed since.
+            started = [str(provider), str(model), limit if limit is not None else NO_LIMIT]
             code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo),*started], env=env, cwd=root,
                                  timeout=2000)
             if code:
