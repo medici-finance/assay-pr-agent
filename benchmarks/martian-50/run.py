@@ -67,10 +67,19 @@ def repo_cache_lock(cache_dir, slug):
             yield
 
 
+def commit_cached(git, sha, no_lazy_fetch):
+    """Return True when `sha` is already cached locally without contacting `origin`."""
+    if no_lazy_fetch:
+        return git("--no-lazy-fetch", "cat-file", "-e", f"{sha}^{{commit}}", check=False) == 0
+    return git("show-ref", "--verify", "-q", f"refs/cache/{sha}", check=False) == 0
+
+
 def fetch(git, case, cached=False):
     """Ensure a repository cache has `origin` pointing at `case['nwo']` and holds both revisions,
     fetching only missing commits when reusing an existing cache and anchoring each commit under
-    `refs/cache/<sha>` so subsequent fetches negotiate shared commit/tree history as deltas."""
+    `refs/cache/<sha>` so subsequent fetches negotiate shared commit/tree history as deltas.
+    Probes `--no-lazy-fetch` support explicitly and falls back to offline `show-ref` checks on
+    older Git versions lacking `--no-lazy-fetch`."""
     url = repo_url(case["nwo"])
     revs = list(dict.fromkeys((case["base"], case["head"])))
     if cached:
@@ -78,7 +87,8 @@ def fetch(git, case, cached=False):
             git("remote", "add", "origin", url)
         else:
             git("remote", "set-url", "origin", url)
-        missing = [sha for sha in revs if git("--no-lazy-fetch", "cat-file", "-e", f"{sha}^{{commit}}", check=False)]
+        no_lazy_fetch = git("--no-lazy-fetch", "rev-parse", "--git-dir", check=False) == 0
+        missing = [sha for sha in revs if not commit_cached(git, sha, no_lazy_fetch)]
     else:
         git("remote", "add", "origin", url)
         missing = revs

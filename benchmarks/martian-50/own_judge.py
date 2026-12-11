@@ -18,11 +18,13 @@ scores, and the same pair is at the run's root where the run froze at most one s
 """
 import argparse
 import asyncio
+import contextlib
 import json
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from types import SimpleNamespace
 
 from roster import OWN_JUDGES, check_freeze, judge_names
@@ -40,7 +42,7 @@ def environment():
     return {name: os.environ[name] for name in KEPT if name in os.environ}
 
 
-# Maximum UTF-8 size passed via `--system-prompt=` on argv; larger leading system prompts stay on stdin.
+# Maximum UTF-8 size passed via `--system-prompt=` on argv; larger leading system prompts use `--system-prompt-file=`.
 MAX_SYSTEM_ARG_BYTES = 32768
 
 
@@ -67,9 +69,10 @@ def render_messages(messages):
     """Split an OpenAI-style `messages` sequence into `(system_prompt, prompt)` for the Claude CLI,
     preserving every message and its role in order.
 
-    Leading `system`/`developer` messages become `--system-prompt` when at least one non-system turn
-    follows and the combined text fits safely on argv; otherwise every message is rendered in order
-    on stdin with an explicit `[role]` header. When a single `user` turn remains after leading system
+    Leading `system`/`developer` messages stay in `system_prompt` whenever at least one non-system
+    turn follows (passed via `--system-prompt` on argv up to `MAX_SYSTEM_ARG_BYTES` and via
+    `--system-prompt-file` above that, never demoted to user text on stdin); a NUL byte in a leading
+    system prompt raises `ValueError`. When a single `user` turn remains after leading system
     messages, stdin carries its text directly; multiple turns or non-`user` roles carry `[role]`
     headers so earlier turns and roles are never dropped."""
     if not isinstance(messages, (list, tuple)) or not messages:
@@ -87,10 +90,10 @@ def render_messages(messages):
     system_prompt = None
     if leading_system and rest:
         candidate = "\n\n".join(text for _, text in leading_system if text)
-        if candidate and "\x00" not in candidate and len(candidate.encode("utf-8")) <= MAX_SYSTEM_ARG_BYTES:
+        if candidate:
+            if "\x00" in candidate:
+                raise ValueError("leading system prompt contains a NUL byte and cannot preserve system role")
             system_prompt = candidate
-        elif candidate:
-            rest = normalized
     elif leading_system and not rest:
         rest = normalized
     if len(rest) == 1 and rest[0][0].lower() == "user":
@@ -104,9 +107,18 @@ def ask(prompt, model, timeout, system_prompt=None):
     """One answer from the Claude Code CLI, on the subscription its configuration directory holds."""
     command = ["claude", "-p", "--safe-mode", "--output-format", "json", "--tools", "", "--strict-mcp-config",
                "--no-session-persistence", "--max-turns", "1", "--model", model]
-    if system_prompt is not None:
-        command.append(f"--system-prompt={system_prompt}")
-    result = subprocess.run(command, input=prompt, env=environment(), capture_output=True, text=True, timeout=timeout)
+    with contextlib.ExitStack() as stack:
+        if system_prompt is not None:
+            if "\x00" in system_prompt:
+                raise ValueError("system prompt contains a NUL byte and cannot preserve system role")
+            if len(system_prompt.encode("utf-8")) <= MAX_SYSTEM_ARG_BYTES:
+                command.append(f"--system-prompt={system_prompt}")
+            else:
+                tmp_dir = stack.enter_context(tempfile.TemporaryDirectory(prefix="martian-sysprompt-"))
+                sys_file = Path(tmp_dir) / "system-prompt.txt"
+                sys_file.write_text(system_prompt, encoding="utf-8")
+                command.append(f"--system-prompt-file={sys_file}")
+        result = subprocess.run(command, input=prompt, env=environment(), capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"claude exited {result.returncode}: {result.stderr[:200]}")
     try:

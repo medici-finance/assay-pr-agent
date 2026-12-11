@@ -3061,9 +3061,16 @@ class Scoring(unittest.TestCase):
         # Finding 1 (c11): Completions.create must preserve system instructions, earlier turns, and roles.
         import asyncio
         seen = []
+        seen_files = []
 
         def fake_run(command, **kwargs):
+            file_payloads = []
+            for arg in command:
+                if arg.startswith("--system-prompt-file="):
+                    fp = Path(arg.split("=", 1)[1])
+                    file_payloads.append((fp, fp.read_text(encoding="utf-8")))
             seen.append((list(command), kwargs["input"]))
+            seen_files.append(file_payloads)
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"result": '{"ok": true}'}), stderr="")
 
         client = own_judge.Client("claude-sonnet-5-5", 30, asyncio.Semaphore(2))
@@ -3109,7 +3116,7 @@ class Scoring(unittest.TestCase):
             self.assertFalse(any(a.startswith("--system-prompt=") for a in cmd))
             self.assertEqual(stdin, "[user]\nTurn 1\n\n[system]\nMid-thread rubric\n\n[user]\nTurn 2")
 
-            # 4. Oversized leading system prompt stays on stdin with role headers (avoids argv ARG_MAX).
+            # 4. Oversized leading system prompt preserves system role via --system-prompt-file (never demoted to stdin).
             big_sys = "S" * (own_judge.MAX_SYSTEM_ARG_BYTES + 10)
             asyncio.run(client.chat.completions.create(
                 model="claude-sonnet-5-5",
@@ -3117,7 +3124,63 @@ class Scoring(unittest.TestCase):
             ))
             cmd, stdin = seen[-1]
             self.assertFalse(any(a.startswith("--system-prompt=") for a in cmd))
-            self.assertEqual(stdin, f"[system]\n{big_sys}\n\n[user]\nPrompt")
+            self.assertEqual(stdin, "Prompt")
+            self.assertEqual(len(seen_files[-1]), 1)
+            sys_path, sys_text = seen_files[-1][0]
+            self.assertEqual(sys_text, big_sys)
+            # Temporary file/dir is cleaned up after subprocess.run completes.
+            self.assertFalse(sys_path.exists())
+            self.assertFalse(sys_path.parent.exists())
+            # Exact UTF-8 boundary (== MAX_SYSTEM_ARG_BYTES) stays on --system-prompt=; multi-byte UTF-8
+            # with len(chars) <= limit but len(utf8_bytes) > limit uses --system-prompt-file= with UTF-8.
+            exact_sys = "E" * own_judge.MAX_SYSTEM_ARG_BYTES
+            asyncio.run(client.chat.completions.create(
+                model="claude-sonnet-5-5",
+                messages=[{"role": "system", "content": exact_sys}, {"role": "user", "content": "Exact"}],
+            ))
+            cmd, stdin = seen[-1]
+            self.assertIn(f"--system-prompt={exact_sys}", cmd)
+            self.assertEqual(seen_files[-1], [])
+            self.assertEqual(stdin, "Exact")
+            utf8_sys = "é" * (own_judge.MAX_SYSTEM_ARG_BYTES // 2 + 1)
+            self.assertLessEqual(len(utf8_sys), own_judge.MAX_SYSTEM_ARG_BYTES)
+            self.assertGreater(len(utf8_sys.encode("utf-8")), own_judge.MAX_SYSTEM_ARG_BYTES)
+            asyncio.run(client.chat.completions.create(
+                model="claude-sonnet-5-5",
+                messages=[{"role": "system", "content": utf8_sys}, {"role": "user", "content": "UTF8"}],
+            ))
+            cmd, stdin = seen[-1]
+            self.assertFalse(any(a.startswith("--system-prompt=") for a in cmd))
+            self.assertEqual(stdin, "UTF8")
+            self.assertEqual(len(seen_files[-1]), 1)
+            utf8_path, utf8_text = seen_files[-1][0]
+            self.assertEqual(utf8_text, utf8_sys)
+            self.assertFalse(utf8_path.exists())
+            self.assertFalse(utf8_path.parent.exists())
+            # Empty leading system content leaves system_prompt=None rather than passing --system-prompt=.
+            self.assertEqual(
+                own_judge.render_messages([{"role": "system", "content": ""}, {"role": "user", "content": "Hi"}]),
+                (None, "Hi"),
+            )
+            # NUL byte in leading system prompt fails explicitly rather than demoting to user prompt.
+            with self.assertRaises(ValueError):
+                own_judge.render_messages([{"role": "system", "content": "rubric\x00tail"}, {"role": "user", "content": "Prompt"}])
+            with self.assertRaises(ValueError):
+                own_judge.ask("Prompt", "claude-sonnet-5-5", 30, system_prompt="rubric\x00tail")
+        # Temporary system-prompt file/dir is cleaned up even when subprocess.run raises (e.g. TimeoutExpired).
+        leaked = []
+        def boom(command, **kwargs):
+            for arg in command:
+                if arg.startswith("--system-prompt-file="):
+                    leaked.append(Path(arg.split("=", 1)[1]))
+            raise subprocess.TimeoutExpired(command, 30)
+        with patch.object(own_judge.subprocess, "run", side_effect=boom):
+            with self.assertRaises(subprocess.TimeoutExpired):
+                own_judge.ask("Prompt", "claude-sonnet-5-5", 30, system_prompt=big_sys)
+        self.assertEqual(len(leaked), 1)
+        self.assertFalse(leaked[0].exists())
+        self.assertFalse(leaked[0].parent.exists())
+        with patch.object(own_judge.subprocess, "run", side_effect=fake_run):
 
             # 5. System-only, non-user single turn, leading-dash system prompt, and structured text content parts.
             sys_p, prompt = own_judge.render_messages([{"role": "system", "content": "Only rubric"}])
@@ -5592,6 +5655,292 @@ class Analysis(unittest.TestCase):
                 checks.load_case_receipt(run_a, "a", "regular", keys_a[0], missing_ok=False)
             self.assertIn("missing receipt", str(stopped.exception))
 
+    def _recorded_for_compare(self, root, folder, cases, provider, model, label):
+        run_dir = self.recorded(root, folder, "regular", cases, limit=6000, assay="aaaa1111",
+                                reviewer={"provider": provider, "model": model})
+        for rp in (run_dir / "regular/receipts").glob("*.json"):
+            rec = json.loads(rp.read_text())
+            rec["benchmark"]["provider"] = label
+            rec["benchmark"]["model"] = model
+            rp.write_text(json.dumps(rec))
+        (run_dir / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+        (run_dir / "martian/offline/analysis/score_profiles.py").write_text(
+            "PROFILE_CATEGORIES = {'strict': ['bug'], 'core': ['bug'], 'all': ['bug']}\n"
+            "def _load_golden_categories(folder):\n    return {}\n"
+        )
+        exp = json.loads((run_dir / "export.json").read_text())
+        (run_dir / "scoring/results/judge/own-results.json").write_text(json.dumps({
+            "tool": exp["tool"], "judge": {"provider": "claude", "model": "judge"},
+            "cases": len(cases), "unjudged": 0,
+            "profiles": {pr: {"tp": 0, "fp": 0, "fn": len(cases)} for pr in ("strict", "core", "all")},
+        }))
+        return run_dir
+
+    def test_analyses_reject_evaluations_with_judge_errors(self):
+        # Finding 3 (c14): evaluations with errors_count != 0 (or non-int) must be refused by all
+        # full-roster comparison scripts (compare, limits, paired, bootstrap) even when skipped=False.
+        cases = [
+            (sha("h1"), [], ["In src/a.py a null dereference occurs."]),
+            (sha("h2"), [], ["In src/b.py the lock is never released."]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            for folder, provider, model, label in (
+                ("a", "claude", "claude-sonnet-5-5", "Claude Code"),
+                ("b", "claude", "opus", "Claude Code"),
+                ("c", "codex", "gpt-6.2-sol", "Codex CLI"),
+            ):
+                self._recorded_for_compare(root, folder, cases, provider, model, label)
+            ev_path = root / "b/scoring/results/judge/evaluations.json"
+            orig_ev = ev_path.read_text()
+            for bad_val in (1, -1, True, False, "2"):
+                ev = json.loads(orig_ev)
+                u1 = next(iter(ev))
+                ev[u1]["t-b"]["errors_count"] = bad_val
+                ev_path.write_text(json.dumps(ev))
+                for script, args in (
+                    ("compare.py", ("Sonnet=a", "Opus=b")),
+                    ("limits.py", ("6k=a,b,c",)),
+                    ("paired.py", ("Sonnet=a", "Opus=b")),
+                    ("bootstrap.py", ("Sonnet=a", "Opus=b")),
+                ):
+                    with self.subTest(bad_val=bad_val, script=script):
+                        res = self.command(script, root, *args)
+                        self.assertEqual(res.returncode, 1, f"{script} accepted errors_count={bad_val!r}")
+                        self.assertIn("record judge errors", res.stderr)
+            # errors_count == 0 or None passes cleanly.
+            for ok_val in (0, None):
+                ev = json.loads(orig_ev)
+                u1 = next(iter(ev))
+                ev[u1]["t-b"]["errors_count"] = ok_val
+                ev_path.write_text(json.dumps(ev))
+                res = self.command("paired.py", root, "Sonnet=a", "Opus=b")
+                self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+            # Stale own-results.json recording with_judge_errors is also refused by compare.py.
+            own_path = root / "b/scoring/results/judge/own-results.json"
+            own_doc = json.loads(own_path.read_text())
+            for bad_own_err in ([next(iter(json.loads(orig_ev)))], True):
+                own_doc["with_judge_errors"] = bad_own_err
+                own_path.write_text(json.dumps(own_doc))
+                bad_own = self.command("compare.py", root, "Sonnet=a", "Opus=b")
+                self.assertEqual(bad_own.returncode, 1)
+                self.assertIn("own-results.json records judge errors", bad_own.stderr)
+
+    def test_analyses_reject_partial_exports_and_leftover_receipts(self):
+        # Finding 4 (c14): full-roster comparison scripts reject partial (--allow-incomplete) exports,
+        # and load_case_receipt never falls back to a leftover receipts/<key>.json when a case is
+        # marked unpublished or when a published candidate is missing in a candidate-publishing run.
+        spec = importlib.util.spec_from_file_location("checks", self.SCRIPTS / "checks.py")
+        checks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checks)
+        cases = [
+            (sha("h1"), [], ["In src/a.py a check is missing."]),
+            (sha("h2"), ["src/b.py"], ["In src/b.py a race occurs."]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            for folder, provider, model, label in (
+                ("a", "claude", "claude-sonnet-5-5", "Claude Code"),
+                ("b", "claude", "opus", "Claude Code"),
+                ("c", "codex", "gpt-6.2-sol", "Codex CLI"),
+            ):
+                self._recorded_for_compare(root, folder, cases, provider, model, label)
+            run_b = root / "b"
+            m_b = json.loads((run_b / "manifest.json").read_text())
+            k1, k2 = (checks.key_of(c) for c in m_b)
+            # Add findings/ so run_b is a candidate-publishing run, then remove k2's findings for recovery
+            # while leaving receipts/<k2>.json behind and exporting with --allow-incomplete.
+            fdir = run_b / "regular/findings"
+            fdir.mkdir(parents=True)
+            (fdir / f"{k1}.json").write_text(json.dumps({"findings": []}))
+            # Update export.json to reflect an --allow-incomplete export (k2 unreviewed, matching live findings).
+            exp_path = run_b / "export.json"
+            orig_exp = json.loads(exp_path.read_text())
+            partial_exp = dict(
+                orig_exp,
+                reviewed=1,
+                without_review=[k2],
+                reviews_sha256=checks.reviews_digest_of(run_b, "regular", m_b),
+                cases_by_key={k1: {"state": "reviewed", "comments": 0}, k2: {"state": None, "comments": 0}},
+            )
+            exp_path.write_text(json.dumps(partial_exp))
+            for script, args in (
+                ("compare.py", ("Sonnet=a", "Opus=b")),
+                ("limits.py", ("6k=a,b,c",)),
+                ("paired.py", ("Sonnet=a", "Opus=b")),
+                ("bootstrap.py", ("Sonnet=a", "Opus=b")),
+            ):
+                with self.subTest(script=script):
+                    res = self.command(script, root, *args)
+                    self.assertEqual(res.returncode, 1, f"{script} accepted partial export with leftover receipt")
+                    self.assertIn("export.json", res.stderr)
+            # Individual partial-export signals (without_review alone, reviewed<cases, bool reviewed, cases_by_key state=None).
+            (fdir / f"{k2}.json").write_text(json.dumps({"findings": []}))
+            full_rev_sha = checks.reviews_digest_of(run_b, "regular", m_b)
+            # Use bootstrap.py (which reads no receipts) and exact messages to prove verify_judgments catches each signal directly.
+            for label, patch_exp, want_msg in (
+                ("without_review", {"without_review": [k2], "reviewed": 2, "cases_by_key": {k1: {"state": "reviewed"}, k2: {"state": "reviewed"}}}, "export.json is incomplete"),
+                ("without_non_list", {"without_review": True, "reviewed": 2, "cases_by_key": {k1: {"state": "reviewed"}, k2: {"state": "reviewed"}}}, "export.json is incomplete"),
+                ("reviewed_short", {"without_review": [], "reviewed": 1, "cases_by_key": {k1: {"state": "reviewed"}, k2: {"state": "reviewed"}}}, "export.json is incomplete"),
+                ("reviewed_over", {"without_review": [], "reviewed": 3, "cases_by_key": {k1: {"state": "reviewed"}, k2: {"state": "reviewed"}}}, "export.json is incomplete"),
+                ("cbk_state_none", {"without_review": [], "reviewed": 2, "cases_by_key": {k1: {"state": "reviewed"}, k2: {"state": None}}}, "without a published review"),
+                ("cbk_missing_key", {"without_review": [], "reviewed": 2, "cases_by_key": {k1: {"state": "reviewed"}}}, "without a published review"),
+                ("cbk_non_dict", {"without_review": [], "reviewed": 2, "cases_by_key": []}, "cases_by_key must be a JSON object"),
+            ):
+                with self.subTest(signal=label):
+                    exp_path.write_text(json.dumps(dict(orig_exp, reviews_sha256=full_rev_sha, **patch_exp)))
+                    res = self.command("bootstrap.py", root, "Sonnet=a", "Opus=b")
+                    self.assertEqual(res.returncode, 1, f"bootstrap.py accepted {label}")
+                    self.assertIn(want_msg, res.stderr)
+            # Single-case run with boolean reviewed=True (True == 1 in Python) must still be refused.
+            one_case = [cases[0]]
+            self._recorded_for_compare(root, "s1", one_case, "claude", "claude-sonnet-5-5", "Claude Code")
+            self._recorded_for_compare(root, "s2", one_case, "claude", "opus", "Claude Code")
+            s2_exp_p = root / "s2/export.json"
+            s2_exp = json.loads(s2_exp_p.read_text())
+            s2_exp["reviewed"] = True
+            s2_exp_p.write_text(json.dumps(s2_exp))
+            res_bool = self.command("bootstrap.py", root, "Sonnet=s1", "Opus=s2")
+            self.assertEqual(res_bool.returncode, 1)
+            self.assertIn("export.json is incomplete", res_bool.stderr)
+            # Direct load_case_receipt guards: unpublished in export (without_review or state=None) -> refused.
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_b, "b", "regular", k2, export={"without_review": [k2]})
+            self.assertIn("no published review", str(stopped.exception))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_b, "b", "regular", k2, export={"cases_by_key": {k2: {"state": None}}})
+            self.assertIn("no published review", str(stopped.exception))
+            # Missing findings/<k2>.json in a run with findings/ or reviews_sha256 refuses fallback to leftover receipt.
+            (fdir / f"{k2}.json").unlink()
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_b, "b", "regular", k2, missing_ok=True)
+            self.assertIn("missing published candidate", str(stopped.exception))
+            shutil.rmtree(fdir)
+            for rev_sha in ("a" * 64, ""):
+                with self.assertRaises(SystemExit) as stopped:
+                    checks.load_case_receipt(run_b, "b", "regular", k2, missing_ok=True, export={"reviews_sha256": rev_sha})
+                self.assertIn("missing published candidate", str(stopped.exception))
+            # integrity.py passes export=export so missing findings/ with reviews_sha256 never falls back to leftover receipts.
+            empty_rev_sha = checks.reviews_digest_of(run_b, "regular", m_b)
+            exp_path.write_text(json.dumps(dict(
+                orig_exp,
+                reviewed=2,
+                without_review=[],
+                reviews_sha256=empty_rev_sha,
+                cases_by_key={k1: {"state": "reviewed", "comments": 0}, k2: {"state": "reviewed", "comments": 0}},
+            )))
+            int_res = subprocess.run([sys.executable, str(self.SCRIPTS / "integrity.py"), str(run_b)],
+                                     capture_output=True, text=True, timeout=60)
+            self.assertEqual(int_res.returncode, 1)
+            self.assertIn("missing published candidate", int_res.stderr)
+
+    def test_analyses_compare_runs_frozen_with_different_endpoint_judges(self):
+        # Finding 5 (c14): runs with identical shared benchmark inputs and the same selected judge remain
+        # comparable even if prepared with different endpoint --judge lists, while each run still verifies
+        # its own full freeze (including its endpoint judge pins) and differing shared inputs are refused.
+        cases = [
+            (sha("h1"), [], ["In src/a.py a check is missing."]),
+            (sha("h2"), [], ["In src/b.py a lock leaks."]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            for folder, provider, model, label in (
+                ("a", "claude", "claude-sonnet-5-5", "Claude Code"),
+                ("b", "claude", "opus", "Claude Code"),
+                ("c", "codex", "gpt-6.2-sol", "Codex CLI"),
+            ):
+                self._recorded_for_compare(root, folder, cases, provider, model, label)
+            # Pin two endpoint judges on run a, one endpoint judge on run b, and none (legacy) on run c.
+            ev_openai = b'{"u": {"tool": {"tp": 1}}}'
+            ev_opus = b'{"u": {"tool": {"tp": 2}}}'
+            for folder, pins in (
+                ("a", {"offline/results/openai_gpt-5.2/evaluations.json": ev_openai,
+                       "offline/results/anthropic_claude-opus-4-5-20251101/evaluations.json": ev_opus}),
+                ("b", {"offline/results/openai_gpt-5.2/evaluations.json": ev_openai}),
+                ("c", {}),
+            ):
+                r = root / folder
+                bm_shared = {"offline/analysis/score_profiles.py": hashlib.sha256((r / "martian/offline/analysis/score_profiles.py").read_bytes()).hexdigest()}
+                bm_full = dict(bm_shared)
+                for rel, raw in pins.items():
+                    p = r / "martian" / rel
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(raw)
+                    bm_full[rel] = hashlib.sha256(raw).hexdigest()
+                fr = (json.loads((r / "freeze.json").read_text()) if (r / "freeze.json").exists()
+                      else {"manifest_sha256": hashlib.sha256((r / "manifest.json").read_bytes()).hexdigest()})
+                fr["benchmark_sha256"] = bm_full
+                (r / "freeze.json").write_text(json.dumps(fr))
+                ex = json.loads((r / "export.json").read_text())
+                ex["manifest_sha256"] = fr["manifest_sha256"]
+                ex["benchmark_sha256"] = bm_full
+                (r / "export.json").write_text(json.dumps(ex))
+            # All four comparison scripts succeed across differing unrelated endpoint judge pins.
+            for script, args in (
+                ("compare.py", ("Sonnet=a", "Opus=b")),
+                ("limits.py", ("6k=a,b,c",)),
+                ("paired.py", ("Sonnet=a", "Opus=b")),
+                ("bootstrap.py", ("Sonnet=a", "Opus=b")),
+            ):
+                with self.subTest(script=script):
+                    res = self.command(script, root, *args)
+                    self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+            # Tampering an endpoint judge's evaluations file inside run a's own freeze is still refused.
+            opus_eval = root / "a/martian/offline/results/anthropic_claude-opus-4-5-20251101/evaluations.json"
+            opus_eval.write_bytes(b'{"tampered": true}')
+            bad_self = self.command("paired.py", root, "Sonnet=a", "Opus=b")
+            self.assertEqual(bad_self.returncode, 1)
+            self.assertIn("does not match the frozen benchmark_sha256", bad_self.stderr)
+            opus_eval.write_bytes(ev_opus)
+            # Comparing on the selected endpoint judge itself still catches a differing pin for THAT judge.
+            for folder in ("a", "b"):
+                src_j = root / folder / "scoring/results/judge"
+                dst_j = root / folder / "scoring/results/openai_gpt-5.2"
+                shutil.copytree(src_j, dst_j)
+                (dst_j / "judge.json").write_text(json.dumps({"model": "openai/gpt-5.2", "base_url": score.PUBLISHED_GATEWAY}))
+            # Give run b a different valid pinned openai_gpt-5.2 evaluations file.
+            b_openai = root / "b/martian/offline/results/openai_gpt-5.2/evaluations.json"
+            b_openai.write_bytes(b'{"u": {"tool": {"tp": 9}}}')
+            new_sha = hashlib.sha256(b_openai.read_bytes()).hexdigest()
+            for fname in ("freeze.json", "export.json"):
+                doc = json.loads((root / "b" / fname).read_text())
+                doc["benchmark_sha256"]["offline/results/openai_gpt-5.2/evaluations.json"] = new_sha
+                (root / "b" / fname).write_text(json.dumps(doc))
+            bad_selected = self.command("paired.py", root, "Sonnet=a", "Opus=b", MARTIAN_JUDGE="openai_gpt-5.2")
+            self.assertEqual(bad_selected.returncode, 1)
+            self.assertIn("different frozen benchmark_sha256", bad_selected.stderr)
+            # Nested path under offline/results/ is NOT treated as an unrelated single-segment judge pin.
+            nested_rel = "offline/results/nested/sub/evaluations.json"
+            nested_p = root / "a/martian" / nested_rel
+            nested_p.parent.mkdir(parents=True, exist_ok=True)
+            nested_p.write_bytes(b'{"nested": true}')
+            nested_sha = hashlib.sha256(nested_p.read_bytes()).hexdigest()
+            for fname in ("freeze.json", "export.json"):
+                doc = json.loads((root / "a" / fname).read_text())
+                doc["benchmark_sha256"][nested_rel] = nested_sha
+                (root / "a" / fname).write_text(json.dumps(doc))
+            bad_nested = self.command("paired.py", root, "Sonnet=a", "Opus=b")
+            self.assertEqual(bad_nested.returncode, 1)
+            self.assertIn("different frozen benchmark_sha256", bad_nested.stderr)
+            # judge=None must NOT treat literal 'offline/results/None/evaluations.json' as the selected judge.
+            spec = importlib.util.spec_from_file_location("checks", self.SCRIPTS / "checks.py")
+            checks = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(checks)
+            none_rel = "offline/results/None/evaluations.json"
+            none_p = root / "a/martian" / none_rel
+            none_p.parent.mkdir(parents=True, exist_ok=True)
+            none_p.write_bytes(b'{"none_judge": true}')
+            none_sha = hashlib.sha256(none_p.read_bytes()).hexdigest()
+            fp_none = checks.verify_benchmark_digests(root / "a", "a", {"benchmark_sha256": {none_rel: none_sha}}, freeze=None, judge=None)
+            self.assertEqual(fp_none["benchmark_sha256"], {})
+            # Non-dict benchmark_sha256 is refused explicitly instead of silently skipping verification.
+            with self.assertRaises(SystemExit) as stopped:
+                checks.verify_benchmark_digests(root / "a", "a", {"benchmark_sha256": []}, freeze=None, judge="judge")
+            self.assertIn("benchmark_sha256 must be a JSON object", str(stopped.exception))
+
 class Preparation(unittest.TestCase):
     def test_preparing_a_claude_run_without_a_model_stops_before_creating_anything(self):
         prepare = Path(run.__file__).with_name("prepare.sh")
@@ -6140,15 +6489,40 @@ class Runner(unittest.TestCase):
         cached_calls = []
         def git_cached(*args, check=True):
             cached_calls.append(args)
+            rc = 0
             if args[:3] == ("--no-lazy-fetch", "cat-file", "-e"):
-                return 0 if args[3].startswith("a" * 40) else 1
-            return 0
+                rc = 0 if args[3].startswith("a" * 40) else 1
+            if check and rc:
+                raise subprocess.CalledProcessError(rc, ("git", *args))
+            return rc
         run.fetch(git_cached, case, cached=True)
         self.assertEqual(cached_calls, [
             ("remote", "get-url", "origin"),
             ("remote", "set-url", "origin", "https://github.com/ai-code-review-evaluation/sentry-greptile.git"),
+            ("--no-lazy-fetch", "rev-parse", "--git-dir"),
             ("--no-lazy-fetch", "cat-file", "-e", f"{'a' * 40}^{{commit}}"),
             ("--no-lazy-fetch", "cat-file", "-e", f"{'b' * 40}^{{commit}}"),
+            ("fetch", "--filter=blob:none", "--no-tags", "origin", f"+{'b' * 40}:refs/cache/{'b' * 40}"),
+        ])
+        # Older Git lacking --no-lazy-fetch: falls back to offline show-ref refs/cache/<sha> without refetching cached commits.
+        old_git_calls = []
+        def git_no_flag(*args, check=True):
+            old_git_calls.append(args)
+            rc = 0
+            if args[0] == "--no-lazy-fetch":
+                rc = 129
+            elif args[:3] == ("show-ref", "--verify", "-q"):
+                rc = 0 if args[3].endswith("a" * 40) else 1
+            if check and rc:
+                raise subprocess.CalledProcessError(rc, ("git", *args))
+            return rc
+        run.fetch(git_no_flag, case, cached=True)
+        self.assertEqual(old_git_calls, [
+            ("remote", "get-url", "origin"),
+            ("remote", "set-url", "origin", "https://github.com/ai-code-review-evaluation/sentry-greptile.git"),
+            ("--no-lazy-fetch", "rev-parse", "--git-dir"),
+            ("show-ref", "--verify", "-q", f"refs/cache/{'a' * 40}"),
+            ("show-ref", "--verify", "-q", f"refs/cache/{'b' * 40}"),
             ("fetch", "--filter=blob:none", "--no-tags", "origin", f"+{'b' * 40}:refs/cache/{'b' * 40}"),
         ])
         # Identical base and head deduplicates to a single refspec.
@@ -6537,6 +6911,66 @@ class Runner(unittest.TestCase):
             wt_dir = cache / "worktrees"
             self.assertEqual(list(wt_dir.iterdir()) if wt_dir.exists() else [], [])
 
+
+    def test_runner_warm_cache_offline_fallback_without_no_lazy_fetch(self):
+        # Finding 2 (c14): on Git versions lacking --no-lazy-fetch, a warm-cache resume falls back to
+        # offline show-ref refs/cache/<sha> and succeeds even when the upstream remote is unreachable.
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        git_env = {"PATH": os.environ["PATH"], "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp, "origin.git")
+            seed = Path(tmp, "seed")
+            folder = Path(tmp, "run")
+            folder.mkdir()
+            self.frozen(folder, sonnet)
+            subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, env=git_env)
+            subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True, env=git_env)
+            shas = []
+            for i in range(4):
+                (seed / f"file_{i}.txt").write_text(f"line {i}\n" * 10)
+                subprocess.run(["git", "-C", str(seed), "add", "."], check=True, env=git_env)
+                subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", f"commit {i}"], check=True, env=git_env)
+                shas.append(subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True, env=git_env).strip())
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main"], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowFilter", "true"], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True, env=git_env)
+
+            case0 = {"nwo": "grafana/grafana", "pr_number": 10, "base": shas[1], "head": shas[3]}
+            real_procgroup_run = run.procgroup.run
+            simulate_old_git = False
+            fetches_phase2 = []
+            reviewed_phase2 = []
+
+            def intercept(cmd, **kwargs):
+                if cmd[0] == "git":
+                    if simulate_old_git:
+                        if "--no-lazy-fetch" in cmd:
+                            return 129
+                        if "fetch" in cmd:
+                            fetches_phase2.append(cmd)
+                    return real_procgroup_run(cmd, **kwargs)
+                if simulate_old_git:
+                    reviewed_phase2.append(review_output.checkout_holds(Path(cmd[4]), case0))
+                return 0
+
+            run.cases[:] = [case0]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet),                         patch.object(run, "tier", "regular"), patch.object(run, "limit", None),                         patch.object(run, "repo_url", return_value=f"file://{origin}"),                         patch.object(run.procgroup, "run", side_effect=intercept),                         contextlib.redirect_stdout(io.StringIO()):
+                    # Phase 1: warm the per-repo bare cache while origin is reachable.
+                    run.review(0)
+                    # Phase 2: remove origin completely (network outage) and simulate Git lacking --no-lazy-fetch.
+                    shutil.rmtree(origin)
+                    simulate_old_git = True
+                    run.review(0)
+            finally:
+                run.cases.clear()
+                run.stop.clear()
+
+            self.assertEqual(fetches_phase2, [])
+            self.assertEqual(reviewed_phase2, [True])
 
 if __name__ == "__main__":
     unittest.main()

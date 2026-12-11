@@ -65,10 +65,10 @@ with shared_lock(run / RESULTS_LOCK):
     receipts_dir = run / tier / "receipts"
     expected_keys = published_receipt_keys(run, tier, export, manifest_cases)
     if expected_keys is not None:
-        recs = [load_case_receipt(run, str(run), tier, key) for key in expected_keys]
+        recs = [load_case_receipt(run, str(run), tier, key, export=export) for key in expected_keys]
     else:
         stems = sorted({p.stem for p in receipts_dir.glob("*.json")}) if receipts_dir.is_dir() else []
-        recs = [load_case_receipt(run, str(run), tier, key) for key in stems]
+        recs = [load_case_receipt(run, str(run), tier, key, export=export) for key in stems]
 reviewed = export.get("reviewed")
 if not recs and (type(reviewed) is not int or reviewed != 0):
     sys.exit(f"no receipts on the {tier} tier in {run}; the tier is read from the export, and from MARTIAN_TIER where it records none")

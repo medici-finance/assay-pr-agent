@@ -19,6 +19,7 @@ FILE_PATH_RE = re.compile(
 SCORING_LOCK = "scoring.lock"
 RESULTS_LOCK = "results.lock"
 ATTEMPT_ID_RE = re.compile(r"^[a-f0-9]{32}$")
+PUBLISHED_EVAL_RE = re.compile(r"^offline/results/[^/]+/evaluations\.json$")
 
 
 def default_runs_dir():
@@ -256,16 +257,21 @@ def verify_export_reviews(run, folder, export, manifest_cases, bd=None, golden_u
                                      "run export.py and judge the current export before analysing")
 
 
-def verify_benchmark_digests(run, folder, export, freeze=None):
-    """Verify the run's benchmark checkout against its frozen/exported `benchmark_sha256` digests and
-    return a benchmark fingerprint (`benchmark_sha256`, `golden_comments_sha256`, `score_profiles_sha256`)
-    for cross-run category and benchmark drift verification."""
+def verify_benchmark_digests(run, folder, export, freeze=None, judge=None):
+    """Verify the run's benchmark checkout against its full frozen/exported `benchmark_sha256` map and
+    return a shared benchmark fingerprint (`benchmark_sha256`, `golden_comments_sha256`,
+    `score_profiles_sha256`) for cross-run drift verification. Unrelated endpoint-judge published
+    evaluations pins (`offline/results/<other>/evaluations.json`) are still verified against this
+    run's own freeze above, and omitted from the cross-run map so runs frozen with different
+    endpoint `--judge` lists remain comparable on the same shared benchmark and selected judge."""
     run = Path(run)
     freeze_bm = freeze.get("benchmark_sha256") if isinstance(freeze, dict) else None
     export_bm = export.get("benchmark_sha256") if isinstance(export, dict) else None
     if freeze_bm is not None and export_bm is not None and freeze_bm != export_bm:
         raise SystemExit(f"{folder}: export.json's benchmark_sha256 does not match freeze.json's; run export.py again")
     bm = freeze_bm if freeze_bm is not None else export_bm
+    if bm is not None and not isinstance(bm, dict):
+        raise SystemExit(f"{folder}: benchmark_sha256 must be a JSON object")
     if isinstance(bm, dict):
         for rel, expected in bm.items():
             target = run / "martian" / rel
@@ -273,10 +279,15 @@ def verify_benchmark_digests(run, folder, export, freeze=None):
             if actual != expected:
                 raise SystemExit(f"{folder}: martian/{rel} does not match the frozen benchmark_sha256; "
                                  "restore the pinned benchmark checkout before analysing")
+        judge_eval = f"offline/results/{judge}/evaluations.json" if judge else None
+        shared_bm = {rel: digest for rel, digest in bm.items()
+                     if not PUBLISHED_EVAL_RE.fullmatch(rel) or rel == judge_eval}
+    else:
+        shared_bm = bm
     golden_dir = run / "martian/offline/golden_comments"
     profiles_file = run / "martian/offline/analysis/score_profiles.py"
     return {
-        "benchmark_sha256": bm,
+        "benchmark_sha256": shared_bm,
         "golden_comments_sha256": _path_digest(golden_dir) if golden_dir.is_dir() else None,
         "score_profiles_sha256": _path_digest(profiles_file) if profiles_file.is_file() else None,
     }
@@ -465,6 +476,14 @@ def verify_matching_provenance(entries):
                              "cannot be pooled in one comparison")
 
 
+def _has_judge_errors(row):
+    """True when an evaluation row records judge errors (`errors_count` non-zero or non-integer)."""
+    errors = row.get("errors_count", 0)
+    if errors is None:
+        return False
+    return type(errors) is not int or errors != 0
+
+
 def verify_judgments(run, folder, judge, export, evaluations, roster, *, require_claude=False, manifest_cases=None, freeze=None, golden_urls=None):
     """Verify judgment provenance and full non-skipped roster coverage against the current export:
     - `benchmark_data.json` matches `export.json`'s `data_sha256` and covers `roster`
@@ -490,7 +509,26 @@ def verify_judgments(run, folder, judge, export, evaluations, roster, *, require
         if verified_roster != roster:
             raise SystemExit(f"{folder}: manifest.json changed while verifying judgments")
     verify_export_reviews(run, folder, export, manifest_cases, bd=bd, golden_urls=golden_urls)
-    benchmark = verify_benchmark_digests(run, folder, export, freeze=freeze)
+    without = export.get("without_review")
+    if without:
+        count = len(without) if isinstance(without, (list, tuple, set)) else 1
+        raise SystemExit(f"{folder}: export.json is incomplete ({count} case(s) without a published review); "
+                         "finish reviewing and run export.py before analysing")
+    reviewed = export.get("reviewed")
+    if reviewed is not None and (type(reviewed) is not int or reviewed != len(manifest_cases)):
+        raise SystemExit(f"{folder}: export.json is incomplete ({reviewed!r} of {len(manifest_cases)} cases reviewed); "
+                         "finish reviewing and run export.py before analysing")
+    cases_by_key = export.get("cases_by_key")
+    if cases_by_key is not None and not isinstance(cases_by_key, dict):
+        raise SystemExit(f"{folder}: export.json cases_by_key must be a JSON object")
+    if isinstance(cases_by_key, dict):
+        unreviewed = [key_of(c) for c in manifest_cases
+                      if not isinstance(cases_by_key.get(key_of(c)), dict)
+                      or cases_by_key[key_of(c)].get("state") is None]
+        if unreviewed:
+            raise SystemExit(f"{folder}: export.json has {len(unreviewed)} case(s) without a published review; "
+                             "finish reviewing and run export.py before analysing")
+    benchmark = verify_benchmark_digests(run, folder, export, freeze=freeze, judge=judge)
     provenance = _judge_provenance(run, folder, judge, tool, require_claude=require_claude)
     judge_dir = run / f"scoring/results/{judge}"
     judged_urls = {url for url, pr in evaluations.items() if tool in pr and not pr[tool].get("skipped")}
@@ -499,6 +537,10 @@ def verify_judgments(run, folder, judge, export, evaluations, roster, *, require
         extra = len(judged_urls - set(bd))
         raise SystemExit(f"{folder}: {judge}'s evaluations cover {len(judged_urls)} of {len(bd)} exported cases "
                          f"({len(roster)} in manifest; {missing} missing, {extra} unexpected); judge the current export with own_judge.py")
+    with_errors = [url for url in sorted(bd) if _has_judge_errors(evaluations[url][tool])]
+    if with_errors:
+        raise SystemExit(f"{folder}: {judge}'s evaluations record judge errors on {len(with_errors)} case(s); "
+                         "judge them again with own_judge.py")
     expected_cand = candidates_of(bd, tool)
     expected_digests = candidate_digests_of(expected_cand)
     judged_path = judge_dir / "judged.json"
@@ -567,6 +609,11 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
         if load_own_report and (own.get("judge") or {}).get("model") != provenance[1]:
             raise SystemExit(f"{folder}: own-results.json records judge model {(own.get('judge') or {}).get('model')!r}, "
                              f"not {provenance[1]!r}; rescore with own_judge.py")
+        if load_own_report and own.get("with_judge_errors"):
+            own_errors = own["with_judge_errors"]
+            count = len(own_errors) if isinstance(own_errors, (list, tuple, set)) else 1
+            raise SystemExit(f"{folder}: own-results.json records judge errors on {count} case(s); "
+                             "judge them again and rescore with own_judge.py")
         receipts = None
         if load_receipts == "paired":
             tier = export.get("tier") or default_tier or os.environ.get("MARTIAN_TIER", "regular")
@@ -574,7 +621,7 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
             found, missing = {}, []
             for filename in sorted(expected):
                 stem = filename[:-5]
-                rec = load_case_receipt(run, folder, tier, stem, missing_ok=True)
+                rec = load_case_receipt(run, folder, tier, stem, missing_ok=True, export=export)
                 if rec is None:
                     missing.append(filename)
                 else:
@@ -584,7 +631,7 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
             receipts = {"found": found, "missing": missing, "extra": extra}
         elif load_receipts:
             tier = export.get("tier") or default_tier or os.environ.get("MARTIAN_TIER", "regular")
-            receipts = {key_of(case): load_case_receipt(run, folder, tier, key_of(case)) for case in manifest_cases}
+            receipts = {key_of(case): load_case_receipt(run, folder, tier, key_of(case), export=export) for case in manifest_cases}
         return {
             "export": export, "evaluations": evaluations, "benchmark_data": bd,
             "provenance": provenance, "own": own, "revisions": verified_roster,
@@ -662,15 +709,25 @@ def named_paths(text):
 
 
 
-def load_case_receipt(run, folder, tier, key, missing_ok=False):
+def load_case_receipt(run, folder, tier, key, missing_ok=False, export=None):
     """Load a case's authoritative receipt through its published candidate in `findings/<key>.json`
     just as `export.py` verifies it: when the candidate names `receipt_attempt`, read and verify
     `attempts/<key>/<receipt_attempt>.json` against `receipt_sha256` instead of trusting a possibly
-    stale convenience copy at `receipts/<key>.json`. For legacy candidates without `receipt_attempt`
-    (or legacy fixtures without `findings/`), read `receipts/<key>.json` and verify `receipt_sha256`
-    when recorded."""
+    stale convenience copy at `receipts/<key>.json`. Refuses cases marked unpublished in `export`,
+    and refuses falling back to a leftover `receipts/<key>.json` when the run publishes candidates
+    (`findings/` directory or `export["reviews_sha256"]`). For legacy candidates without
+    `receipt_attempt` (or legacy fixtures without `findings/`), reads `receipts/<key>.json` and
+    verifies `receipt_sha256` when recorded."""
     run = Path(run)
-    findings_path = run / tier / "findings" / f"{key}.json"
+    if isinstance(export, dict):
+        without = export.get("without_review")
+        cases_by_key = export.get("cases_by_key")
+        row = cases_by_key.get(key) if isinstance(cases_by_key, dict) else None
+        if ((isinstance(without, (list, tuple, set)) and key in without)
+                or (isinstance(row, dict) and row.get("state") is None)):
+            raise SystemExit(f"{folder}: {key} has no published review in export.json; refusing to read a leftover receipt")
+    findings_dir = run / tier / "findings"
+    findings_path = findings_dir / f"{key}.json"
     if findings_path.exists():
         try:
             candidate = json.loads(findings_path.read_bytes())
@@ -722,6 +779,9 @@ def load_case_receipt(run, folder, tier, key, missing_ok=False):
         if not isinstance(rec, dict):
             raise SystemExit(f"{folder}: receipt {tier}/receipts/{key}.json is not a JSON object")
         return rec
+    if findings_dir.is_dir() or (isinstance(export, dict) and export.get("reviews_sha256") is not None):
+        raise SystemExit(f"{folder}: missing published candidate {tier}/findings/{key}.json; "
+                         f"refusing to fall back to {tier}/receipts/{key}.json")
     rec_path = run / tier / "receipts" / f"{key}.json"
     try:
         raw = rec_path.read_bytes()
