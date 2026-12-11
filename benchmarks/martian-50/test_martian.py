@@ -1,3 +1,4 @@
+import argparse
 import contextlib
 import hashlib
 import io
@@ -9,6 +10,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest.mock import patch
 
@@ -244,11 +246,21 @@ class Roster(unittest.TestCase):
             self.assertEqual(roster.roster_cases(path), [{"nwo": "octo/cat", "pr_number": 1}])
 
 
-def reviewed(run_dir, key, findings, agent, state="reviewed"):
+def reviewed(run_dir, key, findings, agent, state="reviewed", tier="regular"):
     report = {"state": state, "findings": findings, "benchmark": {
-        "model": "claude-sonnet-5-5", "requested_tier": "regular", "assay_commit": COMMIT, "assay_tag": None}}
-    review_output.record_review(run_dir / "regular", key, report, {"repo": "r", "base": "b", "head": "h", "pr_number": 1}, agent)
+        "model": "claude-sonnet-5-5", "requested_tier": tier, "assay_commit": COMMIT, "assay_tag": None}}
+    review_output.record_review(run_dir / tier, key, report, {"repo": "r", "base": "b", "head": "h", "pr_number": 1}, agent)
     return report
+
+
+def record_of(run_dir, freeze, tool, data_path):
+    """The record of an export of data written by hand, bound to its run as export.py binds one: the
+    run's frozen digests and names, and a digest of the reviews it read. Its counts are for the test
+    that writes it to add."""
+    return ({"tool": tool, "data_sha256": sha(data_path.read_text())}
+            | {name: freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256",
+                                               "tier", "max_input_tokens", "assay_commit")}
+            | {"reviews_sha256": export.reviews_digest(run_dir, freeze["tier"])})
 
 
 class Export(unittest.TestCase):
@@ -274,6 +286,7 @@ class Export(unittest.TestCase):
         (self.run / "overlap.json").write_text(json.dumps({"rosters": [], "overlapping": [], "overlap_free": [0, 1]}) + "\n")
         (self.run / "freeze.json").write_text(json.dumps({
             "tier": "regular", "reviewer": {"model": "claude-sonnet-5-5"}, "benchmark_sha256": {}, "judges": ["openai/gpt-5.2"],
+            "assay_commit": COMMIT,
             "manifest_sha256": sha((self.run / "manifest.json").read_text()), "golden_sha256": sha((self.run / "golden.json").read_text()),
             "overlap_sha256": sha((self.run / "overlap.json").read_text())}))
         (self.run / "martian/offline/results").mkdir(parents=True)
@@ -384,6 +397,91 @@ class Export(unittest.TestCase):
         self.assertEqual((report["reviewed"], report["comments"]), (2, 1))
         self.assertEqual(report["data_sha256"], hashlib.sha256(data.read_bytes()).hexdigest())
         self.assertEqual((report["tier"], report["max_input_tokens"]), ("regular", None))
+
+    def test_an_export_is_bound_to_the_run_it_was_made_in(self):
+        # Two runs of one configuration: the same roster, golden links, benchmark, reviewer, tier and limit.
+        other = Path(self.tmp.name, "other")
+        shutil.copytree(self.run, other)
+        second = export.key_of(self.manifest[1])
+        reviewed(self.run, self.key, [{"path": "src/a.py", "line": 3, "title": "Null", "message": "x is None."}], self.agent)
+        reviewed(self.run, second, [], self.agent)
+        reviewed(other, self.key, [{"path": "src/a.py", "line": 3, "title": "Race", "message": "Two writers."}], self.agent)
+        reviewed(other, second, [], self.agent)
+        for run in (self.run, other):
+            with patch.object(sys, "argv", ["export.py", str(run)]), contextlib.redirect_stdout(io.StringIO()):
+                export.main()
+        freeze = score.check_freeze(self.run, self.run / "martian")
+        record_path, data = self.run / "export.json", self.run / "scoring/results/benchmark_data.json"
+        record = json.loads(record_path.read_text())
+        # The export names the tool, the tier, the prompt limit and the Assay revision of the run it was
+        # made in, as the run froze them, and holds a digest of the reviews it read.
+        self.assertEqual((record["tool"], record["tier"], record["max_input_tokens"], record["assay_commit"]),
+                         (self.agent, "regular", None, COMMIT))
+        self.assertEqual(record["reviews_sha256"], export.reviews_digest(self.run, "regular"))
+        self.assertEqual(score.checked_export(self.run, freeze)[0][self.urls[0]]["reviews"][0]["review_comments"][0]["body"],
+                         "Null. x is None.")
+        # Another reviewer's, tier's or limit's export, copied in with its data, passes the checks against the
+        # roster, the golden links and the benchmark, which every run of a configuration shares.
+        unfrozen = "the export was made for another tool, tier, prompt limit or Assay revision than this run froze; run export.py again"
+        for name, value in (("tool", "assay-mid-claude-sonnet-5-5"), ("tier", "mid"), ("max_input_tokens", 40000),
+                            ("assay_commit", "0" * 40)):
+            record_path.write_text(json.dumps(dict(record, **{name: value})))
+            with self.subTest(name=name), self.assertRaises(SystemExit) as stopped:
+                score.checked_export(self.run, freeze)
+            self.assertEqual(stopped.exception.code, unfrozen)
+        record_path.write_text(json.dumps(record))
+        # Another run of the same configuration names the same four, and its reviews are its own: its export,
+        # copied in with its data, passes every check above and is refused by the digest of the reviews.
+        foreign = ("the export was not made from this run's reviews as they stand, as one copied in from another run "
+                   "or made before the run's last review; run export.py again")
+        own = (record_path.read_text(), data.read_text())
+        for path in (record_path, data):
+            shutil.copy(other / path.relative_to(self.run), path)
+        with self.assertRaises(SystemExit) as stopped:
+            score.checked_export(self.run, freeze)
+        self.assertEqual(stopped.exception.code, foreign)
+        # An export made before the run's last review is refused as that is, until the run is exported again.
+        record_path.write_text(own[0])
+        data.write_text(own[1])
+        reviewed(self.run, second, [{"path": "src/b.py", "line": 9, "title": "Race", "message": "Two writers."}], self.agent)
+        with self.assertRaises(SystemExit) as stopped:
+            score.checked_export(self.run, freeze)
+        self.assertEqual(stopped.exception.code, foreign)
+        with patch.object(sys, "argv", ["export.py", str(self.run)]), contextlib.redirect_stdout(io.StringIO()):
+            export.main()
+        self.assertEqual(len(score.checked_export(self.run, freeze)[0][self.urls[1]]["reviews"][0]["review_comments"]), 1)
+        # And one from before the digest was recorded.
+        record = json.loads(record_path.read_text())
+        record_path.write_text(json.dumps({name: value for name, value in record.items() if name != "reviews_sha256"}))
+        with self.assertRaises(SystemExit) as stopped:
+            score.checked_export(self.run, freeze)
+        self.assertEqual(stopped.exception.code, foreign)
+        record_path.write_text(json.dumps(record))
+        score.checked_export(self.run, freeze)
+
+    def test_an_export_of_a_run_on_another_tier_is_bound_to_it_as_its_own(self):
+        mid = Path(self.tmp.name, "mid")
+        shutil.copytree(self.run, mid)
+        (mid / "freeze.json").write_text(json.dumps(dict(json.loads((mid / "freeze.json").read_text()), tier="mid")))
+        second = export.key_of(self.manifest[1])
+        reviewed(mid, self.key, [{"path": "src/a.py", "line": 3, "title": "Null", "message": "x is None."}], "assay-mid-claude-sonnet-5-5", tier="mid")
+        reviewed(mid, second, [], "assay-mid-claude-sonnet-5-5", tier="mid")
+        with patch.object(sys, "argv", ["export.py", str(mid)]), contextlib.redirect_stdout(io.StringIO()):
+            export.main()
+        # The tool is the one the run's reviews were published under, the tier's and the model's.
+        record = json.loads((mid / "export.json").read_text())
+        self.assertEqual((record["tool"], record["tier"]), ("assay-mid-claude-sonnet-5-5", "mid"))
+        self.assertEqual(record["reviews_sha256"], export.reviews_digest(mid, "mid"))
+        data, tool = score.checked_export(mid, score.check_freeze(mid, mid / "martian"))
+        self.assertEqual(tool, "assay-mid-claude-sonnet-5-5")
+        # Copied into the regular-tier run, it is refused there: another tier's reviews.
+        shutil.copy(mid / "export.json", self.run / "export.json")
+        shutil.copytree(mid / "scoring/results", self.run / "scoring/results")
+        freeze = score.check_freeze(self.run, self.run / "martian")
+        with self.assertRaises(SystemExit) as stopped:
+            score.checked_export(self.run, freeze)
+        self.assertEqual(stopped.exception.code,
+                         "the export was made for another tool, tier, prompt limit or Assay revision than this run froze; run export.py again")
 
     def test_findings_that_differ_from_their_receipt_are_refused(self):
         reviewed(self.run, self.key, [{"path": "src/a.py", "line": 3, "title": "Null", "message": "x is None."}], self.agent)
@@ -631,9 +729,8 @@ class Scoring(unittest.TestCase):
             out.mkdir(parents=True)
             (out / "benchmark_data.json").write_text(json.dumps(data))
             (run_dir / "export.json").write_text(json.dumps(
-                {"tool": "assay-regular-claude-sonnet-5-5", "cases": 50, "reviewed": 50, "comments": 0, "review_states": {"reviewed": 50},
-                 "data_sha256": sha((out / "benchmark_data.json").read_text())}
-                | {name: freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")}))
+                {"cases": 50, "reviewed": 50, "comments": 0, "review_states": {"reviewed": 50}}
+                | record_of(run_dir, freeze, "assay-regular-claude-sonnet-5-5", out / "benchmark_data.json")))
             for name in ("openai_gpt-5.2", "anthropic_claude-sonnet-4-5-20250929"):
                 ours = run_dir / "scoring/results" / name
                 theirs = martian / "offline/results" / name
@@ -789,9 +886,8 @@ class Scoring(unittest.TestCase):
             out.mkdir(parents=True)
             (out / "benchmark_data.json").write_text(json.dumps(data))
             (run_dir / "export.json").write_text(json.dumps(
-                {"tool": tool, "cases": 50, "reviewed": 50, "comments": 0, "review_states": {"reviewed": 50},
-                 "data_sha256": sha((out / "benchmark_data.json").read_text())}
-                | {name: freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")}))
+                {"cases": 50, "reviewed": 50, "comments": 0, "review_states": {"reviewed": 50}}
+                | record_of(run_dir, freeze, tool, out / "benchmark_data.json")))
             # A judge's folder as our judge leaves it: the model that made its judgments is recorded in it.
             folder = run_dir / "scoring/results/claude-sonnet-5-5"
             folder.mkdir()
@@ -819,6 +915,97 @@ class Scoring(unittest.TestCase):
             with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), self.assertRaises(SystemExit) as stopped:
                 own_judge.main()
             self.assertIn("the export's data is not the data its record was made with", stopped.exception.code)
+
+    def test_our_judge_judges_a_changed_case_again_and_keeps_the_rest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "run/martian")
+            run_dir.mkdir()
+            published = benchmark(martian)
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            with patch.object(roster, "pull", github):
+                freeze = roster.build(run_dir, martian, [], "regular", list(roster.JUDGES))
+            urls = sorted(published)
+            model, tool = "claude-sonnet-5-5", "assay-regular-claude-sonnet-5-5"
+            data = {url: {"reviews": [{"tool": tool, "review_comments": [{"path": "a", "line": 1, "body": "One."}]}]}
+                    for url in published}
+            out = run_dir / "scoring/results"
+            out.mkdir(parents=True)
+            (out / "benchmark_data.json").write_text(json.dumps(data))
+            (run_dir / "export.json").write_text(json.dumps(record_of(run_dir, freeze, tool, out / "benchmark_data.json")))
+            folder = out / model
+            folder.mkdir()
+            # An earlier call judged two cases. The export's comments of the first have changed since, and
+            # judged.json still says what its judgment was made for.
+            judged_for = own_judge.candidate_digests(data, tool)
+            judged_for[urls[0]] = sha("the comments of an earlier export")
+            (folder / "evaluations.json").write_text(json.dumps({url: {tool: {"tp": 1, "fp": 1}} for url in urls[:2]}))
+            (folder / "dedup_groups.json").write_text(json.dumps({url: {tool: [[0]]} for url in urls[:2]}))
+            (folder / "judged.json").write_text(json.dumps(judged_for))
+            (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": model}))
+            before = sorted((path.name, path.read_text()) for path in folder.iterdir())
+
+            # The pipeline's two steps as they resume: a case the folder holds a group or a judgment for is
+            # not grouped or judged again.
+            async def grouped():
+                state = json.loads((folder / "dedup_groups.json").read_text())
+                for url in json.loads((folder / "candidates.json").read_text()):
+                    state.setdefault(url, {}).setdefault(tool, [[1]])
+                (folder / "dedup_groups.json").write_text(json.dumps(state))
+
+            async def judged():
+                state = json.loads((folder / "evaluations.json").read_text())
+                for url in json.loads((folder / "candidates.json").read_text()):
+                    state.setdefault(url, {}).setdefault(tool, {"tp": 0, "fp": 0})
+                (folder / "evaluations.json").write_text(json.dumps(state))
+
+            package, dedup, judge_comments = (types.ModuleType(name) for name in (
+                "code_review_benchmark", "code_review_benchmark.step2_5_dedup_candidates",
+                "code_review_benchmark.step3_judge_comments"))
+            package.__path__ = []
+            dedup.DedupLLM = judge_comments.LLMJudge = type("LLM", (), {})
+            dedup.main, judge_comments.main = grouped, judged
+            steps = {"code_review_benchmark": package, "code_review_benchmark.step2_5_dedup_candidates": dedup,
+                     "code_review_benchmark.step3_judge_comments": judge_comments}
+            self.addCleanup(os.chdir, os.getcwd())
+            self.addCleanup(sys.path.remove, str(martian / "offline"))
+            args = argparse.Namespace(concurrency=2, timeout=5)
+            # A scoring command already at work on this judge holds the lock the judge call takes: a second
+            # is refused before it drops or writes anything.
+            holder = subprocess.Popen(
+                [sys.executable, "-c", "import fcntl, sys, time\n"
+                 "with open(sys.argv[1], 'a') as lock:\n"
+                 "    fcntl.flock(lock, fcntl.LOCK_EX)\n"
+                 "    print('held', flush=True)\n"
+                 "    time.sleep(20)\n", str(folder / "scoring.lock")], stdout=subprocess.PIPE, text=True)
+            self.addCleanup(holder.wait)
+            self.addCleanup(holder.kill)
+            self.assertEqual(holder.stdout.readline().strip(), "held")
+            with patch.dict(sys.modules, steps), self.assertRaises(SystemExit) as stopped:
+                own_judge.judge(run_dir, martian, model, tool, data, args)
+            self.assertEqual(stopped.exception.code,
+                             f"another command is scoring {model} in this run; wait for it to end and run this again.")
+            self.assertEqual(sorted((path.name, path.read_text()) for path in folder.iterdir() if path.name != "scoring.lock"), before)
+            holder.kill()
+            holder.wait()
+            # The first ended: the call goes on, and gives the lock up when it has.
+            with patch.dict(sys.modules, steps), patch.object(sys, "argv", ["test"]):
+                own_judge.judge(run_dir, martian, model, tool, data, args)
+            # The changed case is grouped and judged again; the other is kept, and is not judged again.
+            state = json.loads((folder / "evaluations.json").read_text())
+            self.assertEqual((state[urls[0]][tool], state[urls[1]][tool]), ({"tp": 0, "fp": 0}, {"tp": 1, "fp": 1}))
+            self.assertEqual(len(state), 50)
+            groups = json.loads((folder / "dedup_groups.json").read_text())
+            self.assertEqual((groups[urls[0]][tool], groups[urls[1]][tool]), ([[1]], [[0]]))
+            self.assertEqual(json.loads((folder / "judged.json").read_text()), own_judge.candidate_digests(data, tool))
+
+    def test_our_judge_refuses_a_concurrency_of_none_before_it_reads_the_run(self):
+        for name in ("--concurrency", "--timeout"):
+            with self.subTest(name=name), patch.object(sys, "argv", ["own_judge.py", "no-such-run", name, "0"]), \
+                    contextlib.redirect_stderr(io.StringIO()) as printed, self.assertRaises(SystemExit) as stopped:
+                own_judge.main()
+            self.assertEqual(stopped.exception.code, 2)
+            self.assertIn("'0' is a whole number of one at least", printed.getvalue())
 
 
 class Preparation(unittest.TestCase):

@@ -2,6 +2,7 @@
  "tool": "assay-regular-opus",
  "tier": "regular",
  "max_input_tokens": 40000,
+ "assay_commit": "08bf121796c8fdbfc43c0ed126fa43a6bd5ff88d",
  "cases": 50,
  "reviewed": 50,
  "without_review": [],
@@ -20,6 +21,7 @@
   "offline/code_review_benchmark/step3_judge_comments.py": "742a9aa37c97f88c82a9cb63dcb951066c0ae4409d483ebd745d3aafcc72beed"
  },
  "data_sha256": "889fa6d4e7f69524100fbc05a34453064ac847d8bfaac9045adb11b70ed8884d",
+ "reviews_sha256": "996537d6f1ca0a2c45d3991bc4062ee48fc5c80cdaaae4b86f89dd775ded3f62",
  "cases_by_key": {
   "calcom_cal.com_8087-820d7fa8": {
    "state": "reviewed",

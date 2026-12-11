@@ -1,5 +1,8 @@
 {
  "tool": "assay-regular-gpt-6-2-sol",
+ "tier": "regular",
+ "max_input_tokens": null,
+ "assay_commit": "08bf121796c8fdbfc43c0ed126fa43a6bd5ff88d",
  "cases": 50,
  "reviewed": 50,
  "without_review": [],
@@ -18,6 +21,7 @@
   "offline/code_review_benchmark/step3_judge_comments.py": "742a9aa37c97f88c82a9cb63dcb951066c0ae4409d483ebd745d3aafcc72beed"
  },
  "data_sha256": "a7db86141b450e068024e315a7dc7377bf221a44c05eec318839876ba84063d1",
+ "reviews_sha256": "2d542594e94eaa9c304bf95cdfebfd5d105e5b1644e0b9c1c6a27451c1fb69c6",
  "cases_by_key": {
   "calcom_cal.com_8087-820d7fa8": {
    "state": "degraded",

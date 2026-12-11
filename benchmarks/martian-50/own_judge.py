@@ -16,6 +16,7 @@ hold its scores.
 """
 import argparse
 import asyncio
+import fcntl
 import json
 import os
 from pathlib import Path
@@ -25,7 +26,7 @@ import sys
 from types import SimpleNamespace
 
 from roster import check_freeze
-from score import PROFILES, SAVED, candidate_digests, checked_export, load_scorer, saved_digests, stale_cases
+from score import LOCK, PROFILES, SAVED, candidate_digests, checked_export, forget_stale, load_scorer, saved_digests, stale_cases
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -96,36 +97,50 @@ def judge(run, martian, model, tool, data, args):
     own folder, from its provenance check to its last write."""
     folder = run / "scoring/results" / model.replace("/", "_")
     folder.mkdir(parents=True, exist_ok=True)
-    check_model(folder, model)
-    (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
-    # Written first, so that a call that is interrupted keeps the judgments it did make.
-    (folder / "judged.json").write_text(json.dumps(candidate_digests(data, tool), indent=2) + "\n")
-    # Written before the first call, so that a call that is interrupted leaves the judge its
-    # judgments came from.
-    (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": model}, indent=2) + "\n")
-    shutil.copytree(martian / "offline/golden_comments", run / "scoring/golden_comments", dirs_exist_ok=True)
-    # Children run from the run's scoring directory, so no path built from it can be relative.
-    os.chdir(run / "scoring")
-    sys.path.insert(0, str(martian / "offline"))
-    import code_review_benchmark.step2_5_dedup_candidates as dedup
-    import code_review_benchmark.step3_judge_comments as judge_comments
+    # One command at a time scores a judge in a run, from its check of the folder to its last write, as
+    # the endpoint scorer holds it. Two would each pass the check on a folder that held nothing saved,
+    # and would then write over each other's groups and judgments. A second is refused, not made to wait.
+    with (folder / LOCK).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
+        check_model(folder, model)
+        fresh = candidate_digests(data, tool)
+        # What an earlier call saved for a case whose exported comments have changed since is dropped
+        # before anything is recorded, as the endpoint scorer drops it. The pipeline resumes from what
+        # the folder holds: left in place, the judgment would be kept for candidates it was not made
+        # for, and judged.json, written next, would say it was made for these.
+        forget_stale(folder, saved_digests(folder), fresh, tool)
+        (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
+        # Written first, so that a call that is interrupted keeps the judgments it did make.
+        (folder / "judged.json").write_text(json.dumps(fresh, indent=2) + "\n")
+        # Written before the first call, so that a call that is interrupted leaves the judge its
+        # judgments came from.
+        (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": model}, indent=2) + "\n")
+        shutil.copytree(martian / "offline/golden_comments", run / "scoring/golden_comments", dirs_exist_ok=True)
+        # Children run from the run's scoring directory, so no path built from it can be relative.
+        os.chdir(run / "scoring")
+        sys.path.insert(0, str(martian / "offline"))
+        import code_review_benchmark.step2_5_dedup_candidates as dedup
+        import code_review_benchmark.step3_judge_comments as judge_comments
 
-    class CliDedup(dedup.DedupLLM):
-        def __init__(self):
-            self.client = Client(model, args.timeout, asyncio.Semaphore(args.concurrency))
-            self.model = model
+        class CliDedup(dedup.DedupLLM):
+            def __init__(self):
+                self.client = Client(model, args.timeout, asyncio.Semaphore(args.concurrency))
+                self.model = model
 
-    class CliJudge(judge_comments.LLMJudge):
-        def __init__(self, structured_output=False):
-            self.client = Client(model, args.timeout, asyncio.Semaphore(args.concurrency))
-            self.model = model
-            self.structured_output = False
+        class CliJudge(judge_comments.LLMJudge):
+            def __init__(self, structured_output=False):
+                self.client = Client(model, args.timeout, asyncio.Semaphore(args.concurrency))
+                self.model = model
+                self.structured_output = False
 
-    dedup.DedupLLM = CliDedup
-    judge_comments.LLMJudge = CliJudge
-    sys.argv = ["step", "--tool", tool]
-    asyncio.run(dedup.main())
-    asyncio.run(judge_comments.main())
+        dedup.DedupLLM = CliDedup
+        judge_comments.LLMJudge = CliJudge
+        sys.argv = ["step", "--tool", tool]
+        asyncio.run(dedup.main())
+        asyncio.run(judge_comments.main())
 
 
 def score(run, model, tool, cases):
@@ -153,12 +168,23 @@ def score(run, model, tool, cases):
     print("\n".join(lines))
 
 
+def positive(text):
+    """A whole number of one at least: a concurrency of none would wait on a permit that never comes."""
+    try:
+        value = int(text)
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"{text!r} is a whole number of one at least") from None
+    if value < 1:
+        raise argparse.ArgumentTypeError(f"{text!r} is a whole number of one at least")
+    return value
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
     parser.add_argument("--model", default="claude-sonnet-5-5", help="The Claude Code model that judges")
-    parser.add_argument("--concurrency", type=int, default=6, help="Claude CLI processes at once")
-    parser.add_argument("--timeout", type=int, default=180, help="Seconds for one judge call")
+    parser.add_argument("--concurrency", type=positive, default=6, help="Claude CLI processes at once")
+    parser.add_argument("--timeout", type=positive, default=180, help="Seconds for one judge call")
     parser.add_argument("--rescore", action="store_true", help="Score saved judgments without calling a judge")
     args = parser.parse_args()
     # Children run from the run's scoring directory, so no path built from it can be relative.

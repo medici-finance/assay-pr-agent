@@ -2,6 +2,7 @@
  "tool": "assay-mid-gpt-6-2-sol",
  "tier": "mid",
  "max_input_tokens": 40000,
+ "assay_commit": "08bf121796c8fdbfc43c0ed126fa43a6bd5ff88d",
  "cases": 50,
  "reviewed": 50,
  "without_review": [],
@@ -20,6 +21,7 @@
   "offline/code_review_benchmark/step3_judge_comments.py": "742a9aa37c97f88c82a9cb63dcb951066c0ae4409d483ebd745d3aafcc72beed"
  },
  "data_sha256": "946cb0cd2bfcccfa03f600f2cb90a842611303146f0abd31427bb6710b33d1b5",
+ "reviews_sha256": "94e547ee0ba93bfeddfb444fc9617fb1b75ff6eb2f1ea1edce6045ab47c810c7",
  "cases_by_key": {
   "calcom_cal.com_8087-820d7fa8": {
    "state": "reviewed",

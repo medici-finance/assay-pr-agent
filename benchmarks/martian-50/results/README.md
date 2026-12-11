@@ -20,7 +20,11 @@ one Martian commit (`74de5aed`) and one judge (`claude-sonnet-5-5`).
   categories, which reviewer finds which golden comments, tokens and time, and the degradation.
 - `6k-sonnet-5.5/`, `6k-opus/` and `6k-sol-6.2/` hold each run's `own-results.json`,
   `own-results.md` and `export.json`. The full artifacts — candidates, dedup groups, evaluations,
-  benchmark data, receipts — stay in the run directories, which hold the venvs and checkouts.
+  benchmark data, receipts — stay in the run directories, which hold the venvs and checkouts. Each
+  `export.json` was written again by `export.py` as it stands in this directory, which binds an export
+  to its run (the tool, tier, prompt limit, Assay revision, and a digest of the reviews); the data each
+  was made from is as it was judged, so no score in these pages moved: each record's `data_sha256` is
+  the one it had.
 - `analysis/` holds the scripts that produced the comparison and the paired checks:
 
   ```sh

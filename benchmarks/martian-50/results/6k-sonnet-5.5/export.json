@@ -1,5 +1,8 @@
 {
  "tool": "assay-regular-claude-sonnet-5-5",
+ "tier": "regular",
+ "max_input_tokens": null,
+ "assay_commit": "08bf121796c8fdbfc43c0ed126fa43a6bd5ff88d",
  "cases": 50,
  "reviewed": 50,
  "without_review": [],
@@ -18,6 +21,7 @@
   "offline/code_review_benchmark/step3_judge_comments.py": "742a9aa37c97f88c82a9cb63dcb951066c0ae4409d483ebd745d3aafcc72beed"
  },
  "data_sha256": "db5b543b2f4590263bc7289ba25cf567a78d90eab70d6dd01914ec0c9c41446f",
+ "reviews_sha256": "d476c9bffe8ab167abc6ad01fb806f7db4d52243515169963d1199eaecaee6b3",
  "cases_by_key": {
   "calcom_cal.com_8087-820d7fa8": {
    "state": "degraded",

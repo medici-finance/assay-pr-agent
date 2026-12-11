@@ -246,8 +246,9 @@ Sol 6.2       -0.8% [ -6.4%,  +4.9%]  -0.7% [ -8.0%,  +7.3%]  11 gained  12 lost
    any of the three: 94/139 = 67.6%, carrying 64 + 57 + 119 false positives
 
 ## D. Control: the cases whose prompt is the same in both runs
-   Neither review left a file out of the case, and each estimates its prompt at the same size. Whatever differs
-   on them is the reviewer's and the judge's run-to-run variation, which the other gains are read against.
+   Both reviews are of one tier; neither left a file out of the case; each records an estimate of its prompt,
+   the same one, over the same files. Whatever differs on them is the reviewer's and the judge's run-to-run
+   variation, which the other gains are read against.
 
 40,000 regular against 6,000 regular:
 reviewer    same prompt  golden  baseline TP/FP/FN     later TP/FP/FN gained lost

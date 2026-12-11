@@ -9,7 +9,7 @@ from pathlib import Path
 import shutil
 import subprocess
 import sys
-from export import golden_urls
+from export import golden_urls, reviews_digest, tool_of
 from roster import check_freeze, judge_names
 
 PROFILES = ("strict", "core", "all")
@@ -215,8 +215,9 @@ def markdown(results):
 
 
 def checked_export(run, freeze):
-    """The export's data and its tool, once the export is checked against the freeze and the data
-    against the export: one made from anything else, or cut short, is neither judged nor scored."""
+    """The export's data and its tool, once the export is checked against the freeze, against this run
+    and its data against the export: one made from anything else, as another run's copied in, or cut
+    short, is neither judged nor scored."""
     if not (run / "export.json").exists():
         sys.exit("this run has no export; run export.py before scoring it")
     # The export names the roster, the golden links and the benchmark it was verified against and
@@ -224,11 +225,27 @@ def checked_export(run, freeze):
     exported = json.loads((run / "export.json").read_text())
     if any(exported.get(name) != freeze[name] for name in ("manifest_sha256", "golden_sha256", "benchmark_sha256")):
         sys.exit("the export was not made from this run's frozen roster, golden links and benchmark; run export.py again")
+    # Those three are the same in every run of a configuration, so an export copied in from another of
+    # its runs, with its data, passes the check above, and its reviews, another reviewer's, tier's or
+    # prompt limit's, would be scored under this run's name. The export names the tool, the tier, the
+    # prompt limit and the Assay revision of the run it was made in, as this run froze them.
+    named = {"tool": tool_of(freeze["tier"], freeze["reviewer"]["model"]), "tier": freeze["tier"],
+             "max_input_tokens": freeze.get("max_input_tokens"), "assay_commit": freeze.get("assay_commit")}
+    if any(exported.get(name) != value for name, value in named.items()):
+        sys.exit("the export was made for another tool, tier, prompt limit or Assay revision than this run froze; "
+                 "run export.py again")
     # The export's record is bound to the data written with it. An export cut short after it replaced
     # the data leaves the record of the export before, whose counts would be reported of the new data.
     data = (run / "scoring/results/benchmark_data.json").read_bytes()
     if hashlib.sha256(data).hexdigest() != exported.get("data_sha256"):
         sys.exit("the export's data is not the data its record was made with, as after an export cut short; run export.py again")
+    # And its record holds a digest of the reviews the export read. Two runs of one configuration name
+    # the same four and still review differently, so the export is bound to this run's reviews as they
+    # stand: one copied in from another run, with its data, one made before the run's last review, and
+    # one from before the digest was recorded are each refused.
+    if exported.get("reviews_sha256") != reviews_digest(run, freeze["tier"]):
+        sys.exit("the export was not made from this run's reviews as they stand, as one copied in from another run "
+                 "or made before the run's last review; run export.py again")
     data = json.loads(data)
     return data, data[next(iter(data))]["reviews"][0]["tool"]
 

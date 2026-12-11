@@ -70,12 +70,14 @@ data = [[load(folder) for folder in folders.split(",")] for _, folders in CONFIG
 assert all(len(row) == len(REVIEWERS) for row in data), "name three run directories for each configuration"
 urls = sorted(data[0][0]["prs"])
 golden = data[0][0]["prs"][next(iter(urls))]
+# The golden comments the first run judges, each a pull request and a comment: a run that judges as many
+# others in their place judges other golden comments.
+GOLDEN = set().union(*(p["tp"] | p["fn"] for p in data[0][0]["prs"].values()))
 for row in data:
     for run in row:
         assert sorted(run["prs"]) == urls, f"{run['folder']} judges other pull requests"
         universe = set().union(*(p["tp"] | p["fn"] for p in run["prs"].values()))
-        assert len(universe) == len(set().union(*(p["tp"] | p["fn"] for p in data[0][0]["prs"].values()))), \
-            f"{run['folder']} judges other golden comments"
+        assert universe == GOLDEN, f"{run['folder']} judges other golden comments"
 
 
 # What each configuration froze: its limit and tier, which its three runs share.
@@ -147,12 +149,25 @@ def names_a_left_out_file(text, run, url):
     return any(any(p.endswith(l) or l.endswith(p) for p in paths) for l in left_out(run, url))
 
 
+def sent(receipt):
+    """What a receipt records of the prompt its review was sent, besides the change: its estimate of the
+    prompt's size, and the files of the case, by count, that went in and that were left out for any reason."""
+    coverage = receipt.get("coverage") or {}
+    return (receipt.get("estimated_input_tokens"), coverage.get("changed"), coverage.get("text"), coverage.get("reviewed"),
+            coverage.get("skipped"), coverage.get("failed"), coverage.get("excluded"), coverage.get("no_text"),
+            coverage.get("unavailable"), tuple(sorted(receipt.get("omitted") or [])))
+
+
 def same_prompt(base, run, url):
-    """Whether two reviews of a case were sent the same prompt: neither left a file out, and each
-    estimates its prompt at the same size."""
+    """Whether two reviews of a case were sent the same prompt: of one tier, neither leaving a file out,
+    and each recording the same estimate of its prompt, which neither lacks, over the same files.
+
+    An estimate is a size, not a prompt: a tier's other prompt can be of the same size, and two receipts
+    that record none have the same none.
+    """
     first, second = base["receipts"][base["keys"][url]], run["receipts"][run["keys"][url]]
-    return (not left_out(base, url) and not left_out(run, url)
-            and first.get("estimated_input_tokens") == second.get("estimated_input_tokens"))
+    return (base["tier"] == run["tier"] and first.get("estimated_input_tokens") is not None
+            and not left_out(base, url) and not left_out(run, url) and sent(first) == sent(second))
 
 
 print(f"Judge: Claude Code `{JUDGE}` through our own judge. Strict profile: {len(set().union(*(p['tp'] | p['fn'] for p in data[0][0]['prs'].values())))} golden comments over 50 pull requests.")
@@ -219,8 +234,9 @@ def usage(r):
 
 
 print("\n## D. Control: the cases whose prompt is the same in both runs")
-print("   Neither review left a file out of the case, and each estimates its prompt at the same size. Whatever differs")
-print("   on them is the reviewer's and the judge's run-to-run variation, which the other gains are read against.")
+print("   Both reviews are of one tier; neither left a file out of the case; each records an estimate of its prompt,")
+print("   the same one, over the same files. Whatever differs on them is the reviewer's and the judge's run-to-run")
+print("   variation, which the other gains are read against.")
 for index, ((name, _), row) in enumerate(list(zip(CONFIGS, data))):
     if index == 0:
         continue

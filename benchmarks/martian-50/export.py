@@ -20,6 +20,24 @@ def key_of(case):
     return f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
 
 
+def tool_of(tier, model):
+    """The name the benchmark's data gives a run's reviews: its tier's and its reviewer model's."""
+    return tool_name(agent_name(tier, model))
+
+
+def reviews_digest(run, tier):
+    """What an export reads of a run's reviews: each case's findings file as it stands, by case, in
+    the manifest's order, a missing one named. Every run of a configuration shares its roster, its
+    golden links and its benchmark, so an export copied in from another of its runs would pass the
+    checks against the freeze; this digest does not match another run's reviews, nor this run's
+    reviews as they stood before or after the ones it was made from."""
+    rows = []
+    for case in json.loads((run / "manifest.json").read_text()):
+        path = run / tier / "findings" / (key_of(case) + ".json")
+        rows.append(f"{key_of(case)} {hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else 'none'}")
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest()
+
+
 def golden_urls(run):
     """Each case's key in the benchmark's data, by manifest index; read from the scoring side only."""
     return {row["index"]: row["golden_url"] for row in json.loads((run / "golden.json").read_text())}
@@ -70,6 +88,9 @@ def main():
         freeze = check_freeze(run, run / "martian")
     except ValueError as error:
         sys.exit(f"cannot export this run: {error}")
+    # Taken before the reviews are read, so that a review published from here on, or one changed, leaves
+    # the run unlike the digest the export records, and the scorer refuses the export.
+    reviews = reviews_digest(run, freeze["tier"])
     published = json.loads((run / "martian/offline/results/benchmark_data.json").read_text())
     try:
         tool, data, states = benchmark_data(run, published, golden_urls(run), freeze["tier"], freeze["reviewer"]["model"],
@@ -81,7 +102,12 @@ def main():
     written = json.dumps(data, indent=2) + "\n"
     (out / "benchmark_data.json").write_text(written)
     reviewed = [key for key, row in states.items() if row["state"] is not None]
+    # The export names the tool, the tier, the prompt limit and the Assay revision of the run it was made
+    # in, as the run froze them: every run of a configuration shares the three digests below, so another
+    # reviewer's, tier's or limit's export copied in, with its data, would pass the scorer's check of
+    # them and be scored under this run's name.
     summary = {"tool": tool, "tier": freeze["tier"], "max_input_tokens": freeze.get("max_input_tokens"),
+               "assay_commit": freeze["assay_commit"],
                "cases": len(states), "reviewed": len(reviewed),
                "without_review": sorted(key for key, row in states.items() if row["state"] is None),
                "comments": sum(row["comments"] for row in states.values()),
@@ -90,7 +116,9 @@ def main():
                # What the export was made from, as verified above: the scorer refuses any other. And the
                # data written with it, as an export cut short leaves this record of the one before.
                "manifest_sha256": freeze["manifest_sha256"], "golden_sha256": freeze["golden_sha256"],
-               "benchmark_sha256": freeze["benchmark_sha256"], "data_sha256": hashlib.sha256(written.encode()).hexdigest()}
+               "benchmark_sha256": freeze["benchmark_sha256"], "data_sha256": hashlib.sha256(written.encode()).hexdigest(),
+               # The reviews the export read, as they stood.
+               "reviews_sha256": reviews}
     (run / "export.json").write_text(json.dumps(dict(summary, cases_by_key=states), indent=1) + "\n")
     print(f"{summary['reviewed']}/{summary['cases']} cases reviewed, {summary['comments']} comments as tool {tool}; "
           f"states {summary['review_states']}")
