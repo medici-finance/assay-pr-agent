@@ -13,7 +13,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, NO_LIMIT, Unreadable, check_run, kept_environment, load_limit, load_reviewer, signed_in
+from review_output import REVIEWERS, NO_LIMIT, FROZEN, Unreadable, check_run, kept_environment, load_limit, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -25,8 +25,8 @@ stop = threading.Event()
 # The reviewer a run was prepared with, read once at startup so a resume cannot change it.
 reviewer = None
 # The prompt limit its preparation froze, read at the same time. None leaves each review to the limit
-# the pinned package reads from its own settings. Each review is told which of the two it was, so that
-# a limit file added to the run since is refused and not adopted.
+# the pinned package reads from its own settings. Each review is told which of the two it was, and that
+# the runner read it, so that a limit file added to the run since is not adopted and ends no review.
 limit = None
 quota_lock = threading.Lock()
 quota_until = 0
@@ -89,9 +89,10 @@ def review(index):
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
             # The review asks the provider CLI for the login itself, so its receipt names what the CLI
             # reported before it. It is given the reviewer this run started with and the prompt limit
-            # the run froze, or `none` where it froze none when the runner started, and refuses a
-            # reviewer.json changed since.
-            started = [str(provider), str(model), limit if limit is not None else NO_LIMIT]
+            # the run froze, or `none` where it froze none when the runner started, each followed by
+            # `frozen` as this run's reading at startup, which the review keeps whatever the limit file
+            # says by then, and refuses a reviewer.json changed since.
+            started = [str(provider), str(model), limit if limit is not None else NO_LIMIT, FROZEN]
             code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo),*started], env=env, cwd=root,
                                  timeout=2000)
             if code:
@@ -119,17 +120,10 @@ def main():
         limit = load_limit(root)
     except ValueError as error:
         sys.exit(f"{error}. Fix it, or prepare a new run directory.")
-    provider = reviewer["provider"]
-    # An early refusal before any checkout; each review then asks the provider CLI itself.
-    if signed_in(provider, env) is None:
-        sys.exit(f"{REVIEWERS[provider]} subscription login required.")
-    args = sys.argv[1:]
-    indices = range(1, len(cases)) if args == ["--remaining"] else ([int(i) for i in args] if args else range(len(cases)))
-    indices = list(dict.fromkeys(indices))
-    if not all(0 <= index < len(cases) for index in indices):
-        sys.exit("case index outside frozen roster")
-    # Before any checkout: a resume continues one run, whose reviews all come from one reviewer and
-    # run within one prompt limit.
+    # Before the provider is asked for its login, and before any checkout: a resume continues one run,
+    # whose reviews all come from one reviewer and run within one prompt limit. So a run that belongs
+    # to another reviewer, or to another limit, ends here in that one sentence, on a host signed in to
+    # either provider, to both or to neither.
     # Read only. A run is known by its tie when it has one, else by its published reviews. A run is
     # tied by the first review that gets as far as reviewing; a run whose every fetch failed has no
     # tie, and one whose last review ended without publishing gives it back, so another reviewer
@@ -138,6 +132,15 @@ def main():
         check_run(root, reviewer, None if limit is None else int(limit))
     except ValueError as error:
         sys.exit(str(error))
+    # An early refusal before any checkout, asked of a run that may be resumed; each review then asks
+    # the provider CLI itself.
+    if signed_in(reviewer["provider"], env) is None:
+        sys.exit(f"{REVIEWERS[reviewer['provider']]} subscription login required.")
+    args = sys.argv[1:]
+    indices = range(1, len(cases)) if args == ["--remaining"] else ([int(i) for i in args] if args else range(len(cases)))
+    indices = list(dict.fromkeys(indices))
+    if not all(0 <= index < len(cases) for index in indices):
+        sys.exit("case index outside frozen roster")
     lock = (root / "review.lock").open("a")
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)

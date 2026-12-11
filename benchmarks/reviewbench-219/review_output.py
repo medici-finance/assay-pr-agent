@@ -37,9 +37,15 @@ DIRECTORIES = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
 # reads it once at startup and gives it to each review after the reviewer.
 LIMIT = "prompt-limit.json"
 # What the runner of a run gives a review in place of a limit where the run froze none when the runner
-# started. A review that then finds a limit file in the run is refused: the run's reviews would not all
-# run within one limit.
+# started. A review started by hand with it that then finds a limit file in the run is refused: the
+# run's reviews would not all run within one limit.
 NO_LIMIT = "none"
+# The word the runner of a run gives after the limit, which says the limit is the run's own as the runner
+# read it once at startup. A review given it keeps that limit whatever the file says by then, so that a
+# file removed, changed or added while the run goes on ends no review of that run; the run's tie holds
+# the review to it, as it holds every review. A review started by hand gives no such word, and reads the
+# file as it stands.
+FROZEN = "frozen"
 # Where a run's tie, a review or a receipt does not say a prompt limit. None says that the review runs
 # within the limit the pinned package reads from its own settings, so another mark is needed for a tie
 # from before ties carried the limit, a review that does not say, and a receipt from before the limit
@@ -128,9 +134,10 @@ def kept_environment():
 
 
 def published_reviews(root):
-    """The reviews already published in a run, as (provider, model, prompt limit) for each: who wrote
-    it, and the limit its review was given, as `review.py` records it, or UNSAID where the receipt is
-    from before the limit was recorded."""
+    """The reviews already published in a run, as (provider, model, prompt limit, configured limit) for
+    each: who wrote it, the limit its review was given, as `review.py` records it, and the limit the
+    pinned package configured it with, as its report says; UNSAID for either where the receipt is from
+    before it was recorded, or says nothing that is a limit."""
     written = set()
     for tier in TIERS:
         for candidate_path in sorted((Path(root) / tier / "findings").glob("*.json")):
@@ -151,7 +158,8 @@ def published_reviews(root):
                 # The receipt a run is judged by is the one its findings were scored from.
                 if digest(raw) != candidate["receipt_sha256"]:
                     raise ValueError
-                benchmark = json.loads(raw)["benchmark"]
+                report = json.loads(raw)
+                benchmark = report["benchmark"]
                 # The provider and the model are plain words in a receipt, and the prompt limit a whole
                 # number of tokens or none, as a review is given one. Anything else is a damaged one,
                 # named here as the others are.
@@ -161,7 +169,12 @@ def published_reviews(root):
                 limit = benchmark["prompt_limit"] if "prompt_limit" in benchmark else UNSAID
                 if limit is not UNSAID and not (limit is None or type(limit) is int and limit >= 1):
                     raise ValueError
-                written.add((provider, model, limit))
+                # The limit the package configured the review with is a whole number of tokens, one at
+                # the least. One that is not there, or is not one, says nothing: it refuses no review.
+                base = report.get("base_input_tokens", UNSAID)
+                if not (type(base) is int and base >= 1):
+                    base = UNSAID
+                written.add((provider, model, limit, base))
             except (OSError, ValueError, KeyError, TypeError):
                 raise ValueError(f"the receipt of {candidate_path.stem} under {tier} is missing or is not the one its findings "
                                  "were scored from, so the reviewer that wrote it, and the limit it ran within, are unknown. "
@@ -171,12 +184,18 @@ def published_reviews(root):
 
 def reviewers_so_far(root):
     """The provider CLIs and models that wrote the reviews already published in a run."""
-    return {(provider, model) for provider, model, _ in published_reviews(root)}
+    return {(provider, model) for provider, model, _, _ in published_reviews(root)}
 
 
 def limits_so_far(root):
     """The prompt limits the reviews already published in a run were given, where their receipts say."""
-    return {limit for _, _, limit in published_reviews(root) if limit is not UNSAID}
+    return {limit for _, _, limit, _ in published_reviews(root) if limit is not UNSAID}
+
+
+def configured_so_far(root):
+    """The limits the pinned package configured the reviews already published in a run with, where their
+    receipts say."""
+    return {base for _, _, _, base in published_reviews(root) if base is not UNSAID}
 
 
 def runs_within(limit):
@@ -195,6 +214,21 @@ def check_limit(root, limit):
     if others:
         raise ValueError(f"this run's reviews were written within {' and '.join(written_within(other) for other in others)}, "
                          f"and this review would run within {runs_within(limit)}. "
+                         "Prepare a new run directory for another limit.")
+
+
+def check_configured(root, base):
+    """Refuse, where the package says with what limit it configured a review that was given none, one
+    that the reviews already published in the run were not configured with. A run that froze no limit
+    reviews within the package's own, which is one limit for every review a runner starts, and may be
+    another for one started by hand, in an environment that sets it or over a saved setup. A report or
+    a receipt that says nothing that is a limit refuses no one."""
+    if not (type(base) is int and base >= 1):
+        return
+    others = sorted(configured_so_far(root) - {base})
+    if others:
+        raise ValueError(f"this run's reviews were configured with {' and '.join(written_within(other) for other in others)}, "
+                         f"and this review was configured with {runs_within(base)}. "
                          "Prepare a new run directory for another limit.")
 
 
@@ -368,16 +402,20 @@ def check_tie(root, reviewer, limit=UNSAID):
 
 def publish_review(root, reviewer, directory, key, report, pr, agent, limit=UNSAID):
     """Record a review in a run that is still tied to its reviewer, and, where the review says one,
-    to its prompt limit. A review ties its run before it reviews, and its own claim keeps that tie
-    from being given back, so a run without one here had it removed meanwhile: an untied run is
-    judged by what it holds, and must not come to hold this. The claim lock is held from the check
-    to the write: a tie taken by another reviewer, or tied to another limit, while this review was
-    reviewing stops the publication too, and nothing is written."""
+    to its prompt limit; and, where the review was given none, in one whose published reviews the
+    package configured with the same limit as it. A review ties its run before it reviews, and its own
+    claim keeps that tie from being given back, so a run without one here had it removed meanwhile: an
+    untied run is judged by what it holds, and must not come to hold this. The claim lock is held from
+    the check to the write: a tie taken by another reviewer, or tied to another limit, while this review
+    was reviewing stops the publication too, and nothing is written. So does a review the package
+    configured with another limit than the run's, which is known only once it has reviewed."""
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
         if not check_tie(root, reviewer, limit):
             raise ValueError(f"{BOUND} was removed while this review was reviewing, so the run is no longer tied to a "
                              "reviewer. Restore it, or prepare a new run directory.")
+        if limit is None:
+            check_configured(root, report.get("base_input_tokens", UNSAID))
         return record_review(directory, key, report, pr, agent)
 
 
@@ -496,8 +534,11 @@ def signed_in(provider, env):
 # a prompt limit has every review of it run within that limit, in place of the one the pinned package
 # would read from its own settings: the runner passes it, and a review started by hand, as one on the
 # `mid` tier is, reads it where its command line does not carry it. A limit on the command line that is
-# not the frozen one is refused, as is the runner's `none` where the run holds one by then.
-USAGE = "usage: review.py INDEX TIER REPO [PROVIDER MODEL [MAX_INPUT_TOKENS or none]]"
+# not the frozen one is refused, as is the runner's `none` where the run holds one by then. The runner
+# ends with `frozen`, which says its limit is the run's own as it read it once at startup: a review
+# given that keeps the limit whatever the file says by then, where one started by hand, which gives no
+# such word, reads the file as it stands.
+USAGE = "usage: review.py INDEX TIER REPO [PROVIDER MODEL [MAX_INPUT_TOKENS or none [frozen]]]"
 
 
 def review_setup(root, arguments):
@@ -505,22 +546,27 @@ def review_setup(root, arguments):
     its command line, its run's reviewer, its case, the prompt limit its run froze, and the provider's
     login. The limit is the frozen one, the one the command line gives where the run froze none, or
     None, which leaves the review to the pinned package's own. A command line that says the run froze
-    none is refused where the run holds a limit."""
-    if len(arguments) not in (3, 5, 6):
+    none is refused where the run holds a limit. One that ends with `frozen` is the runner's reading
+    at startup, kept as it is given whatever the file says by then."""
+    if len(arguments) not in (3, 5, 6, 7):
         raise ValueError(USAGE)
     index, tier, repo, *started = arguments
     if tier not in TIERS:
         raise ValueError(USAGE)
     # A limit is a whole number of tokens, one at the least, as the pinned package takes it: the same
     # text the runner reads from the limit its run froze. The runner gives `none` in its place where the
-    # run froze none when it started.
+    # run froze none when it started, and may end with `frozen` after either, which says the limit is
+    # the run's own as the runner read it once at startup.
     given = None
-    froze_none = len(started) == 3 and started[2] == NO_LIMIT
-    if len(started) == 3 and not froze_none:
+    froze_none = len(started) >= 3 and started[2] == NO_LIMIT
+    if len(started) >= 3 and not froze_none:
         try:
             given = int(limit_argument(started[2]))
         except ValueError:
             raise ValueError(USAGE) from None
+    runner = len(started) == 4
+    if runner and started[3] != FROZEN:
+        raise ValueError(USAGE)
     reviewer = load_reviewer(root)
     if started:
         # One run's reviews all come from the reviewer it was started with.
@@ -539,32 +585,39 @@ def review_setup(root, arguments):
     if not 0 <= number < len(manifest):
         raise ValueError("case index outside frozen roster")
     case = manifest[number]
-    # A review runs within the prompt limit its run froze, started by the runner or by hand. The run
-    # is read here as well as by the runner at startup: a review started by hand takes the limit from
-    # it. What the command line says of the limit is checked against it, so that one run's reviews all
-    # run within one limit: a limit given is the frozen one, and the runner's `none` is contradicted by
-    # a limit file in the run. Where neither the run nor the command line names a limit the review runs
-    # within the one the pinned package reads from its own settings, and where the run froze none and a
-    # limit is given, it is the one the review runs within: another rig's runner gives its reviews the
-    # limit its own record froze.
-    try:
-        frozen = load_limit(root)
-    except ValueError as error:
-        raise ValueError(f"{error}. Fix it, or prepare a new run directory.") from None
-    if froze_none:
-        if frozen is not None:
-            raise ValueError(f"this review was started as one of a run that froze no prompt limit, and the run now holds "
-                             f"one of {frozen} tokens, so its reviews would not all run within one limit. Restore the "
-                             f"run to how it was prepared, or prepare a new run directory.")
-        limit = None
-    elif frozen is None:
-        limit = given
-    elif given is None or given == int(frozen):
-        limit = int(frozen)
+    if runner:
+        # The runner's reading at startup, which the review keeps whatever the file says by then: a file
+        # removed, changed or added while the run goes on ends no review the runner started, and is
+        # neither adopted nor refused here. The run's tie holds the review to the limit, as it holds
+        # every review.
+        limit = None if froze_none else given
     else:
-        raise ValueError(f"this run froze a prompt limit of {frozen} tokens and the command line gives {given}, so its "
-                         f"reviews would not all run within one limit. Start the review without a limit, or prepare a "
-                         f"new run directory for another.")
+        # A review started by hand runs within the prompt limit its run froze. The run is read here as
+        # well as by the runner at startup: a review started by hand takes the limit from it. What the
+        # command line says of the limit is checked against it, so that one run's reviews all run within
+        # one limit: a limit given is the frozen one, and `none` is contradicted by a limit file in the
+        # run. Where neither the run nor the command line names a limit the review runs within the one
+        # the pinned package reads from its own settings, and where the run froze none and a limit is
+        # given, it is the one the review runs within: another rig's runner gives its reviews the limit
+        # its own record froze.
+        try:
+            frozen = load_limit(root)
+        except ValueError as error:
+            raise ValueError(f"{error}. Fix it, or prepare a new run directory.") from None
+        if froze_none:
+            if frozen is not None:
+                raise ValueError(f"this review was started as one of a run that froze no prompt limit, and the run now holds "
+                                 f"one of {frozen} tokens, so its reviews would not all run within one limit. Restore the "
+                                 f"run to how it was prepared, or prepare a new run directory.")
+            limit = None
+        elif frozen is None:
+            limit = given
+        elif given is None or given == int(frozen):
+            limit = int(frozen)
+        else:
+            raise ValueError(f"this run froze a prompt limit of {frozen} tokens and the command line gives {given}, so its "
+                             f"reviews would not all run within one limit. Start the review without a limit, or prepare a "
+                             f"new run directory for another.")
     login = signed_in(reviewer["provider"], kept_environment())
     if login is None:
         raise ValueError(f"{REVIEWERS[reviewer['provider']]} subscription login required.")
