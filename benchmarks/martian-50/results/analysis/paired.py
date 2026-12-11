@@ -13,7 +13,7 @@ Recall is tested by pull request (`by_pr.py`), since a pull request's golden com
 """
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 import re
 import sys
 
@@ -70,6 +70,18 @@ def judged(folder):
         hit |= {(url, t["golden_comment"]) for t in row["true_positives"] if strict(t)}
         missed |= {(url, f["golden_comment"]) for f in row["false_negatives"] if strict(f)}
     return pull_requests, hit, missed
+
+
+def same_path(a, b):
+    """Whether two paths match on complete path components: `config.ts` matches `src/config.ts`,
+    and not `src/myconfig.ts`."""
+    x, y = PurePosixPath(a).parts, PurePosixPath(b).parts
+    x = x[1:] if x and x[0] == "/" else x
+    y = y[1:] if y and y[0] == "/" else y
+    if not x or not y:
+        return False
+    short, long = (x, y) if len(x) <= len(y) else (y, x)
+    return long[-len(short):] == short
 
 
 def counted(runs, name):
@@ -130,7 +142,7 @@ for (url, text) in sorted(never):
         continue
     named += 1
     left = [label for label in labels
-            if any(p.endswith(f) or f.endswith(p)
+            if any(same_path(p, f)
                    for key, files in left_out[label].items() if key.startswith(key_prefix + "-") for f in files for p in paths)]
     if not left:
         continue

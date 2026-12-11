@@ -256,8 +256,13 @@ def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges
                          "under reviews that were made under a freeze that stood. Prepare another run directory and freeze the "
                          "roster there.")
     own_judges = list(OWN_JUDGES) if own_judges is None else list(own_judges)
-    judge_names(judges)
-    judge_names(own_judges)
+    endpoint_folders = dict(zip(judge_names(judges), judges))
+    cross = [(endpoint_folders[name], model) for name, model in zip(judge_names(own_judges), own_judges)
+             if name in endpoint_folders]
+    if cross:
+        pairs = ", ".join(f"{ep} and {sub}" for ep, sub in cross)
+        raise SystemExit(f"endpoint and subscription judges share a results folder, so one would refuse the other's "
+                         f"saved judgments: {pairs}")
     cases = golden_cases(martian)
     folder = martian / "offline/golden_comments"
     golden = sum(len(entry["comments"]) for path in sorted(folder.glob("*.json")) for entry in json.loads(path.read_text()))

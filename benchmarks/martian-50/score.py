@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 from export import golden_urls, reviews_digest, tool_of
 from roster import check_freeze, frozen_json, judge_names
 
@@ -148,18 +149,26 @@ def check_rescored(folder, model):
                  f"The saved judgments are not reported as another model's.")
 
 
-def replace(source, target):
+def replace(source, target, staging):
     """Write one of the benchmark's files over the run's copy where the two differ, and whole: into a
-    temporary file beside it, which is renamed over the last. A reader of the file gets the copy that
-    stood or this one, and never one part of each. A file that is the benchmark's already is not
-    written again. The temporary file is this process's own, so two commands writing the same file
-    do not write into one open file, which one could rename into place before the other had filled it."""
+    temporary file in `staging` (outside `golden_comments`, on the same filesystem), which is renamed
+    over the last. A reader of the file gets the copy that stood or this one, and never one part of
+    each; another judge scanning `golden_comments` for unexpected files never sees a staging file
+    there, and an interrupted copy leaves none behind to block a retry. A file that is the benchmark's
+    already is not written again."""
     fresh = source.read_bytes()
     if target.exists() and target.read_bytes() == fresh:
         return
-    temp = target.with_name(f".{target.name}.{os.getpid()}.copying")
-    temp.write_bytes(fresh)
-    os.replace(temp, target)
+    staging.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{target.name}.{os.getpid()}.", suffix=".copying", dir=staging)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(fresh)
+        os.replace(temp, target)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
 
 
 def copy_golden(martian, run):
@@ -167,11 +176,13 @@ def copy_golden(martian, run):
     steps read them and take their categories from. The copy is the benchmark's and nothing else: a
     file left there by an earlier scoring, of another benchmark's, would be judged and scored with
     its own, and could give a golden comment another category. The command refuses while one is.
-    Each file is written as `replace` writes it. Two judges score one run under two locks, and each
-    writes these files before its steps run: a step of one judge can open a file as the other writes
-    it, and reads the benchmark's file whole, or an earlier whole copy of it, and never one truncated
-    for the copying."""
+    Each file is written as `replace` writes it, staged outside `golden_comments`. Two judges score
+    one run under two locks, and each writes these files before its steps run: a step of one judge can
+    open a file as the other writes it, and reads the benchmark's file whole, or an earlier whole copy
+    of it, never one truncated for the copying; and neither judge sees the other's temporary file when
+    checking for unexpected golden files."""
     source, target = Path(martian) / "offline/golden_comments", Path(run) / "scoring/golden_comments"
+    staging = Path(run) / "scoring/.golden-staging"
     if target.exists() and not target.is_dir():
         sys.exit(f"{target} is not a directory, where the pipeline reads the benchmark's golden comments. Move it aside and run "
                  f"this again.")
@@ -179,7 +190,7 @@ def copy_golden(martian, run):
         for here, _, names in os.walk(source):
             (target / Path(here).relative_to(source)).mkdir(parents=True, exist_ok=True)
             for name in sorted(names):
-                replace(Path(here) / name, target / Path(here).relative_to(source) / name)
+                replace(Path(here) / name, target / Path(here).relative_to(source) / name, staging)
     extra = sorted(path.name for path in target.iterdir() if not (source / path.name).exists())
     if extra:
         sys.exit(f"the run's scoring directory holds golden comment files that the pinned benchmark does not, which would be "
@@ -225,6 +236,24 @@ def publish(path, text):
     temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     temp.write_text(text)
     os.replace(temp, path)
+
+
+def check_current_export(run, exported):
+    """Under the run's report lock, check that the run's export on disk is still the one these scores
+    were made for. A scorer that paused after reading judgments for an earlier export could otherwise
+    write its older report over the report a second scorer published for a newer export."""
+    try:
+        current = json.loads((run / "export.json").read_text())
+        data = (run / "scoring/results/benchmark_data.json").read_bytes()
+    except (OSError, json.JSONDecodeError):
+        sys.exit("the run's export changed before its report was written; the report was not replaced. "
+                 "Score the current export instead.")
+    keys = ("tool", "tier", "max_input_tokens", "assay_commit", "manifest_sha256", "golden_sha256",
+            "benchmark_sha256", "data_sha256", "reviews_sha256")
+    if (any(current.get(key) != exported.get(key) for key in keys)
+            or hashlib.sha256(data).hexdigest() != exported.get("data_sha256")):
+        sys.exit("another export was written while this run was being scored; the report was not replaced. "
+                 "Score the current export instead.")
 
 
 def scopes(run):
@@ -448,10 +477,13 @@ def main():
     results = results_for(run, martian, tool, models, exported, states)
     # The pair is written under the run's report lock and each file whole: two commands, each scoring
     # another judge of this run by `--judge`, leave one pair whole and never a page beside another's counts.
+    record = json.dumps(results, indent=1) + "\n"
+    page = markdown(results)
     with publishing(run):
-        publish(run / "results.json", json.dumps(results, indent=1) + "\n")
-        publish(run / "results.md", markdown(results))
-    print((run / "results.md").read_text())
+        check_current_export(run, exported)
+        publish(run / "results.json", record)
+        publish(run / "results.md", page)
+    print(page)
 
 
 if __name__ == "__main__":

@@ -1,13 +1,16 @@
-"""Cluster bootstrap of the strict-profile F1 differences over the 50 PRs.
+"""Cluster bootstrap of the strict-profile F1 differences over the frozen roster's PRs.
 
     python3 bootstrap.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
 
 Each argument names a run directory under MARTIAN_RUNS as `label=directory`. MARTIAN_JUDGE names
-the judge's folder. Categories are the benchmark's own, read from the pinned checkout.
+the judge's folder. Categories are the benchmark's own, read from the pinned checkout. Every run is
+checked against its frozen manifest so missing or skipped pull requests, or runs frozen on different
+base or head revisions, are refused rather than reported as a full-roster interval.
 """
 import json
 import os
 import random
+import sys
 from pathlib import Path
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
@@ -18,8 +21,22 @@ LABELS = [l for l, _ in RUNS]
 STRICT = {"bug", "security", "concurrency", "data", "api"}
 
 
-def per_pr(folder):
-    """(strict TP, FP, strict FN) for each PR, under the benchmark's own profile rule."""
+def roster_of(folder):
+    """Each case's frozen (base, head) revisions by pull request URL, from `manifest.json`."""
+    run = BASE / folder
+    roster = {}
+    for case in json.loads((run / "manifest.json").read_text()):
+        url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+        if not case.get("base") or not case.get("head"):
+            sys.exit(f"{folder}: manifest.json records no base or head revision for {url}")
+        roster[url] = (case["base"], case["head"])
+    if not roster:
+        sys.exit(f"{folder}: manifest.json holds no cases")
+    return roster
+
+
+def per_pr(folder, roster):
+    """(strict TP, FP, strict FN) for each PR in `roster`, under the benchmark's own profile rule."""
     run = BASE / folder
     tool = json.loads((run / "export.json").read_text())["tool"]
     cats = {}
@@ -29,16 +46,30 @@ def per_pr(folder):
                 cats[gc["comment"]] = gc.get("category", "")
     out = {}
     for url, pr in json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text()).items():
+        if tool not in pr:
+            continue
         r = pr[tool]
+        if r.get("skipped"):
+            continue
         tp = sum(cats.get(t["golden_comment"], t.get("category")) in STRICT for t in r["true_positives"])
         fn = sum(cats.get(t["golden_comment"], t.get("category")) in STRICT for t in r["false_negatives"])
         out[url] = (tp, r["fp"], fn)
+    if set(out) != set(roster):
+        missing = len(set(roster) - set(out))
+        extra = len(set(out) - set(roster))
+        sys.exit(f"{folder}: {JUDGE} judged {len(out)} of {len(roster)} pull requests in the frozen roster "
+                 f"({missing} missing, {extra} unexpected); judge every pull request before bootstrapping")
     return out
 
 
-data = {label: per_pr(folder) for label, folder in RUNS}
-urls = sorted(data[LABELS[0]])
-assert all(sorted(data[l]) == urls for l in LABELS), "the runs do not cover the same PRs"
+rosters = {label: roster_of(folder) for label, folder in RUNS}
+base_roster = rosters[LABELS[0]]
+for label in LABELS[1:]:
+    if rosters[label] != base_roster:
+        sys.exit(f"{label} froze different pull requests or revisions than {LABELS[0]}; only runs on the same frozen "
+                 "roster can be bootstrapped together")
+data = {label: per_pr(folder, rosters[label]) for label, folder in RUNS}
+urls = sorted(base_roster)
 
 
 def f1(tp, fp, fn):
@@ -59,7 +90,7 @@ def interval(values, lo=0.025, hi=0.975):
 
 random.seed(20261210)
 samples = [[random.choice(urls) for _ in urls] for _ in range(10000)]
-print("Strict profile, 95% cluster-bootstrap intervals over the 50 PRs (10,000 resamples):")
+print(f"Strict profile, 95% cluster-bootstrap intervals over the {len(urls)} PRs (10,000 resamples):")
 for label in LABELS:
     point_f1, point_r = score(label, urls)
     f1s = [score(label, s)[0] for s in samples]

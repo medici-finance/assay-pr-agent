@@ -27,8 +27,8 @@ import sys
 from types import SimpleNamespace
 
 from roster import OWN_JUDGES, check_freeze
-from score import (SAVED, candidates, candidate_digests, checked_export, copy_golden, forget_stale, holding, load_scorer,
-                   publish, publishing, saved_digests, scopes, stale_cases, summarise)
+from score import (SAVED, candidates, candidate_digests, check_current_export, checked_export, copy_golden, forget_stale,
+                   holding, load_scorer, publish, publishing, saved_digests, scopes, stale_cases, summarise)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -177,7 +177,7 @@ def one_judge(freeze):
     return len(freeze.get("own_judges") or []) <= 1
 
 
-def score(run, folder, model, tool, evaluations, frozen, alone):
+def score(run, folder, model, tool, evaluations, frozen, alone, exported):
     """The judge's scores by the benchmark's scorer, as `own-results.json` and `own-results.md` in the
     judge's folder: over the whole set, and over the overlap-free cases, by the frozen selection the
     endpoint report is read by, so that a development roster's overlap is seen to change the score or
@@ -211,6 +211,7 @@ def score(run, folder, model, tool, evaluations, frozen, alone):
                   f"{row['f1']:.1%} |" for profile, row in results["overlap_free"]["profiles"].items() if row]
     page = "\n".join(lines) + "\n"
     with publishing(run):
+        check_current_export(run, exported)
         for at in [folder] + ([run] if alone else []):
             publish(at / "own-results.json", record)
             publish(at / "own-results.md", page)
@@ -243,14 +244,14 @@ def main():
     # Before the export is read, a judge is judged, or one is rescored: the judge is the run's, frozen.
     check_frozen(freeze, args.model)
     frozen = freeze.get("own_judges") is not None
-    data, tool, _ = checked_export(run, freeze)
+    data, tool, exported = checked_export(run, freeze)
     os.environ["MARTIAN_MODEL"] = args.model
     folder = run / "scoring/results" / args.model.replace("/", "_")
     if args.rescore:
         evaluations = saved(folder, args.model, data, tool)
     else:
         evaluations = judge(run, run / "martian", args.model, tool, data, args)
-    score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze))
+    score(run, folder, args.model, tool, evaluations, frozen, one_judge(freeze), exported)
 
 
 if __name__ == "__main__":

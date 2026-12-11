@@ -41,8 +41,8 @@ keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's h
   against the export's; `own_judge.py --rescore` refuses such a folder.
 - `analysis/` holds the scripts that produced the comparison and the paired checks. `by_pr.py` holds
   the paired test by pull request that `limits.py` and `paired.py` call. `compare.py`, `paired.py`,
-  `integrity.py` and `limits.py` are under the rig's unit tests, each run on runs recorded under a
-  temporary `MARTIAN_RUNS`; `bootstrap.py` is run on the recorded runs:
+  `bootstrap.py`, `integrity.py` and `limits.py` are all under the rig's unit tests, each run on
+  runs recorded under a temporary `MARTIAN_RUNS`:
 
   ```sh
   python3 analysis/compare.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
@@ -57,10 +57,14 @@ keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's h
   and `paired.py` refuses a run with fewer receipts on that tier than its cases rather than compare
   it as another's equal, and one whose judge judged other pull requests than the first run's, or
   other strict golden comments in their place: a hit in a pull request one run never judged would
-  count as the other's alone. `compare.py` reads each run's own judge's report from the run's root,
-  and from the judge's folder where a run that froze several judges keeps each one's. The three
-  6,000-token run directories hold the exports made before an export recorded the tier, so
-  `MARTIAN_TIER` names it for them; the six others record it. The defaults are these runs'.
+  count as the other's alone. `compare.py` prefers each run's own judge's report in the selected
+  judge's folder, falling back to the run's root only where that folder holds none, verifies the
+  report's recorded model against `MARTIAN_JUDGE`, and checks judgment provenance against the
+  current export before reporting scores. `compare.py`, `limits.py` and `bootstrap.py` require
+  matching frozen base and head revisions across compared runs, and `bootstrap.py` requires every
+  pull request in the frozen roster to be judged. The three 6,000-token run directories hold the
+  exports made before an export recorded the tier, so `MARTIAN_TIER` names it for them; the six
+  others record it. The defaults are these runs'.
 
 ## What the 6,000-token runs say
 

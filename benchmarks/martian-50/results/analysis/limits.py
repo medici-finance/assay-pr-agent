@@ -29,6 +29,7 @@ import os
 import random
 import re
 import statistics
+import sys
 from pathlib import Path
 
 from by_pr import by_pull_request
@@ -62,10 +63,14 @@ def load(folder):
         prs[url] = {"tp": {(url, t["golden_comment"]) for t in r["true_positives"] if strict(t)},
                     "fn": {(url, f["golden_comment"]) for f in r["false_negatives"] if strict(f)},
                     "fp": r["fp"], "candidates": r["total_candidates"]}
-    receipts, keys = {}, {}
+    receipts, keys, frozen_revs = {}, {}, {}
     for case in json.loads((run / "manifest.json").read_text()):
+        url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+        if not case.get("base") or not case.get("head"):
+            sys.exit(f"{folder}: manifest.json records no base or head revision for {url}")
+        frozen_revs[url] = (case["base"], case["head"])
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
-        keys[f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"] = key
+        keys[url] = key
         receipts[key] = json.loads((run / tier / "receipts" / f"{key}.json").read_text())
     attempts = collections.Counter()
     for path in (run / tier / "attempts").glob("*/*.json"):
@@ -77,8 +82,7 @@ def load(folder):
     if export.get("assay_commit"):
         revisions.add(export["assay_commit"])
     return {"export": export, "tier": tier, "limit": export.get("max_input_tokens"), "prs": prs, "receipts": receipts,
-            "keys": keys, "attempts": attempts, "folder": folder, "assay": revisions}
-
+            "keys": keys, "attempts": attempts, "folder": folder, "assay": revisions, "revisions": frozen_revs}
 
 data = [[load(folder) for folder in folders.split(",")] for _, folders in CONFIGS]
 assert all(len(row) == len(REVIEWERS) for row in data), "name three run directories for each configuration"
@@ -87,8 +91,13 @@ golden = data[0][0]["prs"][next(iter(urls))]
 # The golden comments the first run judges, each a pull request and a comment: a run that judges as many
 # others in their place judges other golden comments.
 GOLDEN = set().union(*(p["tp"] | p["fn"] for p in data[0][0]["prs"].values()))
+REVISIONS = data[0][0]["revisions"]
 for row in data:
     for run in row:
+        if run["revisions"] != REVISIONS:
+            diff = sorted(u for u in set(run["revisions"]) | set(REVISIONS) if run["revisions"].get(u) != REVISIONS.get(u))
+            sys.exit(f"{run['folder']} froze different base or head revisions than {data[0][0]['folder']} "
+                     f"on {len(diff)} case{'s' if len(diff) != 1 else ''}; only runs on the same frozen revisions can be compared.")
         assert sorted(run["prs"]) == urls, f"{run['folder']} judges other pull requests"
         universe = set().union(*(p["tp"] | p["fn"] for p in run["prs"].values()))
         assert universe == GOLDEN, f"{run['folder']} judges other golden comments"

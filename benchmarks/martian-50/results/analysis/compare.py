@@ -5,13 +5,15 @@
 
 Each argument names a run directory under MARTIAN_RUNS (default: the 2026-12-10 set), as the label
 its table carries and the directory's name. The judge's folder is read from MARTIAN_JUDGE, and each
-run's own judge's report is read from the run's root, or from that folder where the run froze several
-subscription judges and keeps each judge's report beside its judgments. Each
+run's own judge's report is read from that folder first, falling back to the run's root only where the
+judge's folder holds none; either copy's recorded judge model must match MARTIAN_JUDGE. Judgment
+provenance is checked against the current export before anything is reported. Each
 run's tier is read from its `export.json`, where an export records it, and else from MARTIAN_TIER;
 the defaults are the values the 2026-12-10 runs used. Every run is expected to have been exported
 and judged by our own judge (`own_judge.py`), and the runs of one comparison to share one manifest.
 """
 import collections
+import hashlib
 import importlib.util
 from itertools import combinations
 import json
@@ -40,37 +42,104 @@ def pct(a, b):
 
 
 def own_results(folder):
-    """The run's own judge's report, as `own_judge.py` writes it: at the run's root, where the run froze
-    at most one subscription judge, and else in the judge's folder, where a run that froze several keeps
-    each judge's beside its judgments."""
-    root, own = BASE / folder / "own-results.json", BASE / folder / f"scoring/results/{JUDGE}/own-results.json"
-    for path in (root, own):
-        if path.exists():
-            return path
-    raise SystemExit(f"{folder} has no own-results.json at its root or in the {JUDGE} folder under scoring/results; judge it "
+    """The selected judge's report, as `own_judge.py` writes it: preferred in the judge's folder under
+    `scoring/results/<JUDGE>/`, falling back to the run's root only where that folder holds none.
+    Either copy's recorded `judge.model` must normalize to MARTIAN_JUDGE, so another subscription
+    judge's root report is never checked against this judge's evaluations."""
+    own, root = BASE / folder / f"scoring/results/{JUDGE}/own-results.json", BASE / folder / "own-results.json"
+    for path in (own, root):
+        if not path.exists():
+            continue
+        report = json.loads(path.read_text())
+        model = (report.get("judge") or {}).get("model")
+        if not isinstance(model, str) or model.replace("/", "_") != JUDGE:
+            raise SystemExit(f"{folder}: {path.relative_to(BASE / folder)} records judge {model!r}, not {JUDGE}; "
+                             "rescore this judge with own_judge.py")
+        return report
+    raise SystemExit(f"{folder} has no own-results.json in the {JUDGE} folder under scoring/results or at its root; judge it "
                      "with own_judge.py")
 
 
-def load(folder):
+def candidates_of(data, tool):
+    """The per-case candidate comments the scorer puts to the judge for `tool`."""
+    return {url: {tool: [{"text": comment["body"], "path": comment["path"], "line": comment["line"], "source": "direct"}
+                         for review in entry["reviews"] if review["tool"] == tool
+                         for comment in review["review_comments"]]}
+            for url, entry in data.items()}
+
+
+def candidate_digests_of(expected_candidates):
+    """Per-case SHA-256 digests of the candidate comments, matching `score.candidate_digests`."""
+    return {url: hashlib.sha256(json.dumps(comments, sort_keys=True).encode()).hexdigest()
+            for url, comments in expected_candidates.items()}
+
+
+def load(folder, own):
     run = BASE / folder
     export = json.loads((run / "export.json").read_text())
     tier = export.get("tier") or TIER
     tool = export["tool"]
-    evaluations = json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text())
-    states, receipts = {}, {}
+    if own.get("tool") != tool:
+        raise SystemExit(f"{folder}: own-results.json records tool {own.get('tool')!r}, not {tool!r}; rescore with own_judge.py")
+    bd_path = run / "scoring/results/benchmark_data.json"
+    if not bd_path.exists():
+        raise SystemExit(f"{folder}: missing scoring/results/benchmark_data.json; run export.py before comparing")
+    bd_bytes = bd_path.read_bytes()
+    if export.get("data_sha256") != hashlib.sha256(bd_bytes).hexdigest():
+        raise SystemExit(f"{folder}: scoring/results/benchmark_data.json does not match export.json's data_sha256; "
+                         "run export.py again")
+    bd = json.loads(bd_bytes)
+    expected_cand = candidates_of(bd, tool)
+    expected_digests = candidate_digests_of(expected_cand)
+    judge_dir = run / f"scoring/results/{JUDGE}"
+    evaluations = json.loads((judge_dir / "evaluations.json").read_text())
+    states, receipts, revisions = {}, {}, {}
     for case in json.loads((run / "manifest.json").read_text()):
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
         url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
+        if not case.get("base") or not case.get("head"):
+            raise SystemExit(f"{folder}: manifest.json records no base or head revision for {url}")
+        revisions[url] = (case["base"], case["head"])
         states[url] = export["cases_by_key"][key]["state"]
         receipts[url] = json.loads((run / tier / "receipts" / f"{key}.json").read_text())
     rows = {}
     for url, pr in evaluations.items():
+        if tool not in pr:
+            continue
         r = pr[tool]
         if r.get("skipped"):
             continue
         rows[url] = {"tp": {(url, t["golden_comment"]) for t in r["true_positives"]},
-                     "fn": {(url, t["golden_comment"]) for t in r["false_negatives"]},
+                     "fn": {(url, f["golden_comment"]) for f in r["false_negatives"]},
                      "fp": r["fp"], "candidates": r["total_candidates"], "errors": r.get("errors_count", 0)}
+    # Validate judgment provenance against the current export: every exported case must be judged,
+    # and the judged candidates must match the current export's candidates (via judged.json where
+    # present, or via candidates.json for older runs written before judged.json existed).
+    if set(bd) != set(states) or set(rows) != set(bd):
+        raise SystemExit(f"{folder}: {JUDGE}'s evaluations cover {len(rows)} of {len(bd)} exported cases "
+                         f"({len(states)} in manifest); judge the current export with own_judge.py")
+    judged_path = judge_dir / "judged.json"
+    cand_path = judge_dir / "candidates.json"
+    if judged_path.exists():
+        saved = json.loads(judged_path.read_text())
+        stale = [u for u in bd if saved.get(u) != expected_digests[u]]
+        if stale:
+            raise SystemExit(f"{folder}: {JUDGE} judged {len(stale)} case(s) for another export than the current one; "
+                             "judge it again with own_judge.py")
+        if cand_path.exists() and json.loads(cand_path.read_text()) != expected_cand:
+            raise SystemExit(f"{folder}: {JUDGE}'s candidates.json does not match the current export; "
+                             "judge it again with own_judge.py")
+    else:
+        if not cand_path.exists() or json.loads(cand_path.read_text()) != expected_cand:
+            raise SystemExit(f"{folder}: {JUDGE} has no judged.json and its candidates.json does not match the current export; "
+                             "judge it again with own_judge.py")
+    mismatched = [u for u in bd if rows[u]["candidates"] != len(expected_cand[u][tool])]
+    if mismatched:
+        raise SystemExit(f"{folder}: {JUDGE}'s evaluations count other candidates than the current export on "
+                         f"{len(mismatched)} case(s); judge it again with own_judge.py")
+    if own.get("cases") != len(rows) or own.get("unjudged", 0) != 0:
+        raise SystemExit(f"{folder}: own-results.json reports {own.get('cases')} cases ({own.get('unjudged')} unjudged) "
+                         f"where the current export has {len(rows)}; rescore with own_judge.py")
     scorer = scorer_of(run)
     # Every review of a case the run started, as its attempt record says it ended: a review refused
     # before a later one was published is among them, where the receipts hold only the published one.
@@ -78,14 +147,15 @@ def load(folder):
     for path in (run / tier / "attempts").glob("*/*.json"):
         state = json.loads(path.read_text()).get("state")
         attempts["published" if state in ("reviewed", "degraded") else "refused: " + str(state)] += 1
-    return {"tool": tool, "rows": rows, "states": states, "receipts": receipts, "scorer": scorer, "export": export,
-            "attempts": attempts, "categories": scorer._load_golden_categories(run / "martian/offline/results")}
+    return {"tool": tool, "rows": rows, "states": states, "receipts": receipts, "revisions": revisions, "scorer": scorer,
+            "export": export, "attempts": attempts, "own": own,
+            "categories": scorer._load_golden_categories(run / "martian/offline/results")}
 
 
 data = {}
 for label, folder in RUNS:
-    own_results(folder)
-    data[label] = load(folder)
+    own = own_results(folder)
+    data[label] = load(folder, own)
 
 PROFILES = data[LABELS[0]]["scorer"].PROFILE_CATEGORIES
 
@@ -122,8 +192,12 @@ assert all(universe[label] == universe[LABELS[0]] for label in LABELS), "the run
 # The cases are the same in every run; which of them a run left files out of is its own, and is read
 # per run below.
 states = data[LABELS[0]]["states"]
+revisions = data[LABELS[0]]["revisions"]
 for label in LABELS:
     assert set(data[label]["states"]) == set(states), f"{label} reviews other cases"
+    if data[label]["revisions"] != revisions:
+        raise SystemExit(f"{label} froze different base or head revisions than {LABELS[0]}; only runs on the same frozen "
+                         "revisions can be compared.")
 
 def cut(label):
     """The cases whose prompt left files out of the change."""
@@ -146,7 +220,7 @@ def tier_of(label):
 print("## A. Headline: same judge, same 50 cases, same 173 golden comments")
 print(f"{'reviewer':<22} {'tier':<18} {'profile':<8} {'TP':>4} {'FP':>4} {'FN':>4} {'P':>7} {'R':>7} {'F1':>7} {'comments':>8}  check")
 for label, folder in RUNS:
-    own = json.loads(own_results(folder).read_text())
+    own = data[label]["own"]
     for profile in ("strict", "core", "all"):
         tp, fn, fp, _ = tally(label, profile)
         p, r, f1 = prf(tp, fn, fp)
