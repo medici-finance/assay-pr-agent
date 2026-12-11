@@ -8,11 +8,12 @@ schema and its scorer reads them unchanged. A run is judged only after the check
 scored with, so the roster, the golden links, the benchmark and the export's data are the frozen
 and recorded ones.
 
-    python3 own_judge.py RUN [--model claude-sonnet-5-5] [--concurrency 6] [--timeout 180] [--rescore]
+    python3 own_judge.py RUN [--model MODEL] [--concurrency 6] [--timeout 180] [--rescore]
 
-The judge's folder is beside the endpoint judges' folders under `scoring/results`, and the model
-that made its judgments is recorded in it as theirs is. `own-results.json` and `own-results.md`
-hold its scores.
+The judge is fixed before the first review: `roster.py --own-judge` freezes the models that may judge
+the run, and a command naming another is refused before it judges or rescores. The judge's folder is
+beside the endpoint judges' folders under `scoring/results`, and the model that made its judgments is
+recorded in it as theirs is. `own-results.json` and `own-results.md` hold its scores.
 """
 import argparse
 import asyncio
@@ -24,8 +25,8 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-from roster import check_freeze
-from score import (LOCK, SAVED, candidates, candidate_digests, checked_export, copy_golden, forget_stale, load_scorer,
+from roster import OWN_JUDGES, check_freeze
+from score import (SAVED, candidates, candidate_digests, checked_export, copy_golden, forget_stale, holding, load_scorer,
                    saved_digests, scopes, stale_cases, summarise)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
@@ -84,19 +85,28 @@ def check_model(folder, model):
                  "score them with the judge that made them, or remove that folder.")
 
 
+def check_frozen(freeze, model):
+    """Refuse a model the run's freeze does not name among its subscription judges. The judge is fixed
+    before the first review, as the endpoint judges are: one chosen after the reviews were seen would be
+    chosen for its verdicts, and its score would stand as the run's. A run prepared before the judge was
+    frozen in it names none, and is judged by the model the command names; its report says so."""
+    frozen = freeze.get("own_judges")
+    if frozen is not None and model not in frozen:
+        sys.exit(f"this run froze {', '.join(frozen)} to judge its reviews, and this command names {model}. The run is not judged by a "
+                 f"model chosen after its reviews: score it with {' or '.join(frozen)}, or prepare another run directory, which makes "
+                 f"no model call, with --own-judge {model}.")
+
+
 def judge(run, martian, model, tool, data, args):
     """Group and judge the export's comments with the CLI in place of the endpoint, in the judge's
-    own folder, from its provenance check to its last write."""
+    own folder, from its provenance check to its last write. What the steps left is read under the
+    judge's lock and returned: the report is built from that, not from a later read of the folder."""
     folder = run / "scoring/results" / model.replace("/", "_")
     folder.mkdir(parents=True, exist_ok=True)
-    # One command at a time scores a judge in a run, from its check of the folder to its last write, as
-    # the endpoint scorer holds it. Two would each pass the check on a folder that held nothing saved,
-    # and would then write over each other's groups and judgments. A second is refused, not made to wait.
-    with (folder / LOCK).open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
+    # One command at a time scores a judge in a run (`score.holding`), from its check of the folder to
+    # it: two would each pass the check on a folder that held nothing saved, and would then write over
+    # each other's groups and judgments.
+    with holding(folder, model):
         copy_golden(martian, run)
         check_model(folder, model)
         fresh = candidate_digests(data, tool)
@@ -133,19 +143,41 @@ def judge(run, martian, model, tool, data, args):
         sys.argv = ["step", "--tool", tool]
         asyncio.run(dedup.main())
         asyncio.run(judge_comments.main())
+        return json.loads((folder / "evaluations.json").read_text())
 
 
-def score(run, model, tool):
+def saved(folder, model, data, tool):
+    """The judge's saved judgments for `--rescore`. The folder is read under the judge's lock, from its
+    check of who made the judgments to the read of them, as `judge` holds it: a command judging this
+    judge in another process could otherwise replace the judgments, or the candidates they were made
+    for, between the check and the read."""
+    if not folder.exists():
+        sys.exit(f"this run holds no judgments of {model} to score; run own_judge.py without --rescore to judge it")
+    with holding(folder, model):
+        check_model(folder, model)
+        path = folder / "evaluations.json"
+        if not path.exists():
+            sys.exit(f"this run holds no judgments of {model} to score; run own_judge.py without --rescore to judge it")
+        evaluations = json.loads(path.read_text())
+        # Saved judgments are reused unread. One made for another export of its case would be scored
+        # beside the export's counts.
+        stale = stale_cases(evaluations, saved_digests(folder), candidate_digests(data, tool), tool)
+        if stale:
+            sys.exit(f"{model} judged {len(stale)} of this export's cases as they were in another export. "
+                     "Run own_judge.py without --rescore to judge those cases again.")
+        return evaluations
+
+
+def score(run, model, tool, evaluations, frozen):
     """The judge's scores by the benchmark's scorer, as `own-results.json` and `own-results.md`: over
     the whole set, and over the overlap-free cases, by the frozen selection the endpoint report is
-    read by, so that a development roster's overlap is seen to change the score or not to. A case of
-    the export the judge left no judgment for, or skipped, is one of its unjudged."""
-    folder = run / "scoring/results" / model.replace("/", "_")
+    read by, so that a development roster's overlap is seen to change the score or not to. They are
+    read from the judgments given, as the judge or `--rescore` read them under the judge's lock. A case
+    of the export the judge left no judgment for, or skipped, is one of its unjudged."""
     scorer = load_scorer(run / "martian")
     categories = scorer._load_golden_categories(run / "martian/offline/results")
-    evaluations = json.loads((folder / "evaluations.json").read_text())
     urls, free = scopes(run)
-    results = {"tool": tool, "judge": {"provider": "claude", "model": model}}
+    results = {"tool": tool, "judge": {"provider": "claude", "model": model, "frozen": frozen}}
     results |= summarise(evaluations, scorer, categories, tool, urls)
     results |= {"overlap_free_cases": len(free), "overlap_free": summarise(evaluations, scorer, categories, tool, free)}
     (run / "own-results.json").write_text(json.dumps(results, indent=1) + "\n")
@@ -153,6 +185,10 @@ def score(run, model, tool):
     lines = [f"# Martian offline: {tool}, judged by Claude Code {model}", "",
              f"{results['cases']} cases judged, {results['unjudged']} unjudged; cases with judge errors: "
              f"{len(results['with_judge_errors'])}.",
+             # Whether the run fixed this judge before its first review, or the command named it.
+             "The judge is a model the run froze before its first review." if frozen else
+             "The run's freeze names no subscription judge, as it was prepared before one was frozen in it: this model was named "
+             "with the command.",
              f"Overlap-free cases: {len(free)}, which is the whole set." if len(free) == len(urls) else
              f"Overlap-free cases: {len(free)} of {len(urls)}.", "", *table]
     lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
@@ -179,7 +215,8 @@ def positive(text):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("run", type=Path)
-    parser.add_argument("--model", default="claude-sonnet-5-5", help="The Claude Code model that judges")
+    parser.add_argument("--model", default=OWN_JUDGES[0], metavar="MODEL",
+                        help=f"The Claude Code model that judges, one the run froze (default: {OWN_JUDGES[0]})")
     parser.add_argument("--concurrency", type=positive, default=6, help="Claude CLI processes at once")
     parser.add_argument("--timeout", type=positive, default=180, help="Seconds for one judge call")
     parser.add_argument("--rescore", action="store_true", help="Score saved judgments without calling a judge")
@@ -187,22 +224,17 @@ def main():
     # Children run from the run's scoring directory, so no path built from it can be relative.
     run = args.run.resolve()
     freeze = check_freeze(run, run / "martian")
+    # Before the export is read, a judge is judged, or one is rescored: the judge is the run's, frozen.
+    check_frozen(freeze, args.model)
+    frozen = freeze.get("own_judges") is not None
     data, tool, _ = checked_export(run, freeze)
     os.environ["MARTIAN_MODEL"] = args.model
     folder = run / "scoring/results" / args.model.replace("/", "_")
-    check_model(folder, args.model)
     if args.rescore:
-        # Saved judgments are reused unread. One made for another export of its case would be scored
-        # beside the export's counts.
-        path = folder / "evaluations.json"
-        if path.exists():
-            stale = stale_cases(path, saved_digests(folder), candidate_digests(data, tool), tool)
-            if stale:
-                sys.exit(f"{args.model} judged {len(stale)} of this export's cases as they were in another export. "
-                         "Run own_judge.py without --rescore to judge those cases again.")
+        evaluations = saved(folder, args.model, data, tool)
     else:
-        judge(run, run / "martian", args.model, tool, data, args)
-    score(run, args.model, tool)
+        evaluations = judge(run, run / "martian", args.model, tool, data, args)
+    score(run, args.model, tool, evaluations, frozen)
 
 
 if __name__ == "__main__":

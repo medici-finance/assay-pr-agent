@@ -10,6 +10,13 @@ uses three paid judges.
 All nine runs share one manifest, one golden set (173 comments), one Assay pin (`08bf1217`, v0.13.0),
 one Martian commit (`74de5aed`) and one judge (`claude-sonnet-5-5`).
 
+The manifest was frozen before the roster read every copy the benchmark made of a case, so the runs'
+`freeze.json` files count none. Read from GitHub on 2026-12-11: the 2,397 copies the published reviews
+name hold their record's base and head for 2,253. The 49 gone from GitHub are all `mra-max` copies of
+2026-03-06, one to a case. Two hold another head on the record's base, the `claude-code` copies of
+keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's head on another base, in
+29 cases. The earliest and the latest copy of every case hold what its record holds.
+
 | Reviewer | Comments | Strict P | Strict R | Strict F1 | All-profile F1 |
 |---|---|---|---|---|---|
 | Claude Sonnet 5.5 | 140 | 36.2% | 33.1% | 34.6% | 35.6% |
@@ -25,11 +32,13 @@ one Martian commit (`74de5aed`) and one judge (`claude-sonnet-5-5`).
   to its run (the tool, tier, prompt limit, Assay revision, and a digest of the reviews); the data each
   was made from is as it was judged, so no score in these pages moved: each record's `data_sha256` is
   the one it had. Each `own-results.json` and `own-results.md` was written again too, with the
-  overlap-free scores beside the whole set's. Here the two are the same 50 cases, since no development
-  roster names one of these pull requests, and no score moved. The 6,000-token judge folders record no
-  judge, as they were written before a judge's provenance was, so their two files were written by the
-  scoring function once it had checked the folder's candidates against the export's; `own_judge.py
-  --rescore` refuses such a folder.
+  overlap-free scores beside the whole set's. These runs were prepared before a subscription judge
+  was frozen in a run (`roster.py --own-judge`), so each gained `judge.frozen` false and a line saying
+  that the command named the model; Sonnet 5.5 judges them as it did. Here the two sets are the same
+  50 cases, since no development roster names one of these pull requests, and no score moved. The
+  6,000-token judge folders record no judge, as they were written before a judge's provenance was, so
+  their two files were written by the scoring function once it had checked the folder's candidates
+  against the export's; `own_judge.py --rescore` refuses such a folder.
 - `analysis/` holds the scripts that produced the comparison and the paired checks. `by_pr.py` holds
   the paired test by pull request that `limits.py` and `paired.py` call; it is the one of them under
   the rig's unit tests, and the others are run on the recorded runs:
@@ -42,8 +51,12 @@ one Martian commit (`74de5aed`) and one judge (`claude-sonnet-5-5`).
   ```
 
   `MARTIAN_RUNS` names the directory holding the runs, `MARTIAN_JUDGE` the judge's folder and
-  `MARTIAN_TIER` the tier, where a run's `export.json` does not record it; the defaults are these
-  runs'.
+  `MARTIAN_TIER` the tier, where a run's `export.json` does not record it. Every script reads the
+  tier from each run's `export.json` where it is recorded and from `MARTIAN_TIER` where it is not,
+  and `paired.py` refuses a run with fewer receipts on that tier than its cases rather than compare
+  it as another's equal. The three 6,000-token run directories hold the exports made before an export
+  recorded the tier, so `MARTIAN_TIER` names it for them; the six others record it. The defaults are
+  these runs'.
 
 ## What the 6,000-token runs say
 

@@ -31,6 +31,15 @@ SCORED_FILES = ("offline/golden_comments", "offline/results/benchmark_data.json"
                 "offline/code_review_benchmark/step2_5_dedup_candidates.py",
                 "offline/code_review_benchmark/step3_judge_comments.py")
 FIELDS = ("pr_title", "original_url", "source_repo", "golden_comments", "golden_source_file", "az_comment")
+# The benchmark's published data, which the export reads each case's golden entry from.
+BENCHMARK_DATA = "offline/results/benchmark_data.json"
+# A run's files that the freeze holds a digest of and that the export and the scorer parse, each with
+# the sentence it is refused by.
+FROZEN_FILES = {"manifest.json": ("manifest_sha256", "the roster differs from the frozen manifest"),
+                "golden.json": ("golden_sha256", "the golden links differ from the freeze"),
+                "overlap.json": ("overlap_sha256", "the overlap check differs from the freeze")}
+# The Claude Code model that judges a run's reviews on the operator's subscription, where none is named.
+OWN_JUDGES = ("claude-sonnet-5-5",)
 
 
 def digest(path):
@@ -60,13 +69,59 @@ def locate(entry):
 
 
 def copies_of(published, url, record):
-    """The copies the benchmark made of a case for the tools it published, as its reviews name
-    them: the earliest and the latest by the date in a copy's name."""
-    found = {PULL.fullmatch(review["pr_url"]) for review in published[url]["reviews"] if review.get("pr_url")} - {None}
-    copies = [{"url": match[0], "nwo": match[1].lower(), "number": int(match[2])}
-              for match in found if match[1].lower() != record]
-    copies.sort(key=lambda copy: (copy["nwo"].split("/")[1].rsplit("__", 1)[-1] if "__" in copy["nwo"] else "", copy["nwo"], copy["number"]))
-    return copies[:1] if len(copies) < 2 else copies[:1] + copies[-1:]
+    """Every copy the benchmark made of a case for the tools it published, as their reviews name it:
+    by repository and number, each with the tools whose reviews were made on it, in order of the date
+    in the copy's name. A pull request in the record's own repository is not a copy of it."""
+    copies = {}
+    for review in published[url]["reviews"]:
+        match = PULL.fullmatch(review.get("pr_url") or "")
+        if match and match[1].lower() != record:
+            copy = copies.setdefault(match[0], {"url": match[0], "nwo": match[1].lower(), "number": int(match[2]), "tools": []})
+            copy["tools"].append(review["tool"])
+    for copy in copies.values():
+        copy["tools"] = sorted(set(copy["tools"]))
+    return sorted(copies.values(), key=lambda copy: (copy["nwo"].split("/")[1].rsplit("__", 1)[-1] if "__" in copy["nwo"] else "",
+                                                     copy["nwo"], copy["number"]))
+
+
+def held(copies):
+    """What GitHub holds now of each copy's base and head, in the order given, read in one request. A
+    copy GitHub no longer holds is None: the benchmark made it and its reviews name it, but nothing can
+    say which revisions they were made on. Any other failure stops, as one does for a record."""
+    if not copies:
+        return []
+    fields = []
+    for i, copy in enumerate(copies):
+        owner, _, name = copy["nwo"].partition("/")
+        fields.append(f'c{i}: repository(owner: "{owner}", name: "{name}") {{ pullRequest(number: {copy["number"]}) '
+                      f'{{ baseRefOid headRefOid }} }}')
+    # github.com by name, as `pull` asks it, wherever GH_HOST points.
+    result = subprocess.run(["gh", "api", "--hostname", "github.com", "graphql", "-f", "query={" + " ".join(fields) + "}"],
+                            capture_output=True, text=True, timeout=120)
+    try:
+        answer = json.loads(result.stdout)
+    except ValueError:
+        raise SystemExit(f"GitHub did not answer for the benchmark's copies of a case: {result.stderr.strip()[:200]}") from None
+    # `gh` exits 1 where the answer holds any error, and prints the answer all the same.
+    errors = [(tuple(error.get("path") or []), error) for error in answer.get("errors") or []]
+    names = {f"c{i}" for i in range(len(copies))}
+    # A copy's repository or its pull request is gone: both are under the copy's own name in the answer.
+    gone = {paths[0] for paths, error in errors if paths and paths[0] in names and error.get("type") == "NOT_FOUND"}
+    others = [error for paths, error in errors if not (paths and paths[0] in gone)]
+    if others:
+        raise SystemExit(f"GitHub did not return the benchmark's copies of a case: {str(others[0].get('message', ''))[:200]}")
+    found = []
+    for i, copy in enumerate(copies):
+        pull = ((answer.get("data") or {}).get(f"c{i}") or {}).get("pullRequest") or {}
+        # Gone by its error, or by GitHub holding nothing under its name.
+        if f"c{i}" in gone or not pull:
+            found.append(None)
+            continue
+        base, head = pull.get("baseRefOid"), pull.get("headRefOid")
+        if not (SHA.fullmatch(base or "") and SHA.fullmatch(head or "")):
+            raise SystemExit(f"the copy {copy['nwo']}#{copy['number']} does not name full base and head commits")
+        found.append({"base": base, "head": head})
+    return found
 
 
 def golden_cases(martian):
@@ -131,6 +186,26 @@ def overlap(case, row):
     return None
 
 
+def frozen_json(run, martian, name):
+    """A file the freeze holds a digest of, parsed from the bytes that were checked against it: the
+    manifest, the golden links, the overlap check or the benchmark's published data. A file hashed by
+    `check_freeze` and read again to be parsed may be another, as one substituted after the check and
+    restored before the scorer looked: here the bytes that are hashed are the bytes that are parsed."""
+    freeze = json.loads((Path(run) / "freeze.json").read_text())
+    if name == BENCHMARK_DATA:
+        path, expected, refused = Path(martian) / name, freeze["benchmark_sha256"].get(name), f"the benchmark file {name} differs from the freeze"
+    else:
+        key, refused = FROZEN_FILES[name]
+        path, expected = Path(run) / name, freeze.get(key)
+    try:
+        data = path.read_bytes()
+    except OSError:
+        raise ValueError(f"{name} cannot be read, where the freeze holds its digest") from None
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError(refused)
+    return json.loads(data)
+
+
 def check_freeze(run, martian):
     """Refuse to score, or to export, against a benchmark, a roster or an overlap check other than the
     frozen one."""
@@ -165,30 +240,60 @@ def judge_names(models):
     return names
 
 
-def build(run, martian, rosters, tier, judges, max_input_tokens=None):
+def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):
+    own_judges = list(OWN_JUDGES) if own_judges is None else list(own_judges)
     judge_names(judges)
+    judge_names(own_judges)
     cases = golden_cases(martian)
     folder = martian / "offline/golden_comments"
     golden = sum(len(entry["comments"]) for path in sorted(folder.glob("*.json")) for entry in json.loads(path.read_text()))
     if len(cases) != CASES or golden != GOLDEN_COMMENTS:
         raise SystemExit(f"expected {CASES} cases and {GOLDEN_COMMENTS} golden comments, found {len(cases)} and {golden}")
-    published = json.loads((martian / "offline/results/benchmark_data.json").read_text())
+    published = json.loads((martian / BENCHMARK_DATA).read_text())
     if {case["golden_url"] for case in cases} != set(published):
         raise SystemExit("the golden entries are not the benchmark data's keys")
     checked = 0
+    copies = {"named": 0, "gone": 0, "as_record": 0, "another_head": 0, "another_base": 0}
+    gone, another_base, another_head = {}, {}, []
     for index, case in enumerate(cases):
         record = pull(case["nwo"], case["pr_number"])
-        # The benchmark's published reviews were made on copies of the record. A record that does
-        # not hold what they hold has changed since, or never was the revisions they describe:
-        # neither is guessed at.
-        held = {copy["url"]: pull(copy["nwo"], copy["number"]) for copy in copies_of(published, case["golden_url"], case["nwo"])}
-        moved = [copy for copy, revisions in held.items() if (revisions["base"], revisions["head"]) != (record["base"], record["head"])]
-        if moved:
-            other = held[moved[0]]
-            raise SystemExit(f"{case['nwo']}#{case['pr_number']}, the benchmark's record of a case, holds {record['head'][:8]} now, "
-                             f"and its published reviews were made on a copy holding {other['head'][:8]}: "
-                             f"{moved[0]}. The revisions its golden comments describe cannot be told from these.")
-        checked += bool(held)
+        # The benchmark's published reviews were made on copies of the record. Every copy is read, in one
+        # request. A record is refused that does not hold the base and head of the earliest copy by its
+        # name and of the latest: it has changed since, or never was the revisions they describe, and
+        # neither is guessed at. A copy between them holds another head where the case changed while the
+        # benchmark collected its tools' reviews, and the tools whose reviews name it reviewed that one; a
+        # copy that holds the record's head on another base was diffed from another base. The record
+        # cannot answer for either, so neither is refused: each is counted in the freeze, and a copy on
+        # another head is named in it with its tools, for whoever compares with them to know.
+        made = copies_of(published, case["golden_url"], case["nwo"])
+        found = held(made)
+        revisions_of = {copy["url"]: revisions for copy, revisions in zip(made, found)}
+        copies["named"] += len(made)
+        for copy, revisions in zip(made, found):
+            if revisions is None:
+                copies["gone"] += 1
+                for tool in copy["tools"]:
+                    gone[tool] = gone.get(tool, 0) + 1
+            elif (revisions["base"], revisions["head"]) == (record["base"], record["head"]):
+                copies["as_record"] += 1
+            elif revisions["head"] != record["head"]:
+                copies["another_head"] += 1
+                another_head.append({"index": index, "case": f"{case['nwo']}#{case['pr_number']}", "copy": copy["url"],
+                                     "base": revisions["base"], "head": revisions["head"], "tools": copy["tools"]})
+            else:
+                copies["another_base"] += 1
+                for tool in copy["tools"]:
+                    another_base[tool] = another_base.get(tool, 0) + 1
+        for end in made[:1] + (made[-1:] if len(made) > 1 else []):
+            revisions = revisions_of[end["url"]]
+            if revisions is None:
+                raise SystemExit(f"{case['nwo']}#{case['pr_number']}, the benchmark's record of a case: its copy {end['url']}, on which its "
+                                 f"published reviews were made, is no longer on GitHub. The revisions those reviews describe cannot be read.")
+            if (revisions["base"], revisions["head"]) != (record["base"], record["head"]):
+                raise SystemExit(f"{case['nwo']}#{case['pr_number']}, the benchmark's record of a case, holds {record['head'][:8]} now, "
+                                 f"and its published reviews were made on a copy holding {revisions['head'][:8]}: "
+                                 f"{end['url']}. The revisions its golden comments describe cannot be told from these.")
+        checked += any(revisions is not None for revisions in found)
         case.update(record, index=index, repo=f"https://github.com/{case['nwo']}")
     keys = [(case["nwo"], case["pr_number"], case["head"]) for case in cases]
     if len(set(keys)) != len(keys):
@@ -230,8 +335,13 @@ def build(run, martian, rosters, tier, judges, max_input_tokens=None):
         "cases": len(cases), "golden_comments": golden,
         "revision_sources": {source: sum(case["revision_source"] == source for case in cases)
                              for source in sorted({case["revision_source"] for case in cases})},
-        "judges": list(judges), "profiles": ["strict", "core", "all"], "beta": 1.0,
-        "records_checked_against_copies": checked, "rosters_checked": len(rosters_checked), "overlapping_cases": len(touched)}
+        "judges": list(judges),
+        # The models that may judge the run's reviews on a subscription, fixed before the first review.
+        "own_judges": own_judges,
+        "profiles": ["strict", "core", "all"], "beta": 1.0,
+        "records_checked_against_copies": checked, "rosters_checked": len(rosters_checked), "overlapping_cases": len(touched),
+        # What the benchmark's published copies of the cases held when the roster was frozen.
+        "copies": dict(copies, gone_by_tool=gone, another_base_by_tool=another_base, on_another_head=another_head)}
     (run / "freeze.json").write_text(json.dumps(freeze, indent=1) + "\n")
     return freeze
 
@@ -246,19 +356,27 @@ def main():
                         help="The prompt limit each review runs within, in place of the one the pinned package reads")
     parser.add_argument("--judge", action="append", default=[], dest="judges", metavar="MODEL",
                         help="A judge model ID for the benchmark's gateway; repeatable")
+    parser.add_argument("--own-judge", action="append", default=[], dest="own_judges", metavar="MODEL",
+                        help="A Claude Code model to judge the run's reviews with on a subscription, frozen before the "
+                             f"first review; repeatable. The default is {OWN_JUDGES[0]}")
     args = parser.parse_args()
     judges = args.judges or list(JUDGES)
-    if any(not re.fullmatch(r"[\w.\-\[\]/]+", judge) for judge in judges):
+    own_judges = args.own_judges or list(OWN_JUDGES)
+    if any(not re.fullmatch(r"[\w.\-\[\]/]+", judge) for judge in judges + own_judges):
         parser.error("a judge is a plain model ID")
     if args.max_input_tokens is not None and args.max_input_tokens < 1:
         parser.error("--max-input-tokens is a whole number of tokens, one at the least")
-    freeze = build(args.run, args.run / "martian", args.roster, args.tier, judges, args.max_input_tokens)
+    freeze = build(args.run, args.run / "martian", args.roster, args.tier, judges, args.max_input_tokens, own_judges)
     within = f" within {freeze['max_input_tokens']} tokens" if freeze["max_input_tokens"] else ""
     print(f"{freeze['cases']} cases, {freeze['golden_comments']} golden comments, Martian {MARTIAN_COMMIT[:8]}, "
           f"reviewer {freeze['reviewer_label']} {freeze['reviewer']['model']} on the {freeze['tier']} tier{within}")
-    print(f"revision sources: {freeze['revision_sources']}; {freeze['records_checked_against_copies']} records hold what the "
-          f"benchmark's copies of them hold")
-    print(f"{freeze['rosters_checked']} rosters checked; {freeze['overlapping_cases']} cases overlap")
+    print(f"revision sources: {freeze['revision_sources']}; {freeze['records_checked_against_copies']} records hold what the earliest "
+          f"and the latest of their published copies hold")
+    copies = freeze["copies"]
+    print(f"published copies: {copies['named']} named, {copies['as_record']} as their record, {copies['gone']} gone from GitHub, "
+          f"{copies['another_head']} on another head, {copies['another_base']} on another base")
+    print(f"own judge: {', '.join(freeze['own_judges'])}; {freeze['rosters_checked']} rosters checked; "
+          f"{freeze['overlapping_cases']} cases overlap")
 
 
 if __name__ == "__main__":

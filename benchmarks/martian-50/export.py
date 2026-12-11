@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 from review_output import agent_name, candidate_findings, verify_candidate
-from roster import check_freeze
+from roster import BENCHMARK_DATA, check_freeze, frozen_json
 
 FIELDS = ("pr_title", "original_url", "source_repo", "golden_comments", "golden_source_file", "az_comment")
 
@@ -30,30 +30,33 @@ def reviews_digest(run, tier):
     the manifest's order, a missing one named. Every run of a configuration shares its roster, its
     golden links and its benchmark, so an export copied in from another of its runs would pass the
     checks against the freeze; this digest does not match another run's reviews, nor this run's
-    reviews as they stood before or after the ones it was made from."""
+    reviews as they stood before or after the ones it was made from. The manifest is parsed from the
+    bytes the freeze holds the digest of, as the scorer parses it."""
     rows = []
-    for case in json.loads((run / "manifest.json").read_text()):
+    for case in frozen_json(run, run / "martian", "manifest.json"):
         path = run / tier / "findings" / (key_of(case) + ".json")
         rows.append(f"{key_of(case)} {hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else 'none'}")
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
 def golden_urls(run):
-    """Each case's key in the benchmark's data, by manifest index; read from the scoring side only."""
-    return {row["index"]: row["golden_url"] for row in json.loads((run / "golden.json").read_text())}
+    """Each case's key in the benchmark's data, by manifest index; read from the scoring side only,
+    from the bytes the freeze holds the digest of."""
+    return {row["index"]: row["golden_url"] for row in frozen_json(run, run / "martian", "golden.json")}
 
 
 def benchmark_data(run, published, golden, tier, model, complete=True):
     """The benchmark's entries with this run's review in place of the published tools' reviews.
 
     A case without a published review reads as a review with no comments, so it counts against
-    recall. `complete` refuses such a run unless the caller accepts a partial one.
+    recall. `complete` refuses such a run unless the caller accepts a partial one. The manifest is
+    parsed from the bytes the freeze holds the digest of, as `reviews_digest` reads it.
     """
     agent = agent_name(tier, model)
     tool = tool_name(agent)
     pin = json.loads((run / "assay-pin.json").read_text())
     data, states, missing = {}, {}, []
-    for case in json.loads((run / "manifest.json").read_text()):
+    for case in frozen_json(run, run / "martian", "manifest.json"):
         entry = published[golden[case["index"]]]
         key = key_of(case)
         path = run / tier / "findings" / (key + ".json")
@@ -83,16 +86,15 @@ def main():
     run = args.run.resolve()
     # Before anything is read from the run: the roster, the golden links and the benchmark are the
     # frozen ones. Links changed while the run is exported would put each review under another
-    # case's golden entry, and be restored before the scorer looked.
+    # case's golden entry, and be restored before the scorer looked. Each of the three is hashed and
+    # parsed from the same bytes, so one put in its place after the check, to be restored before the
+    # scorer looked, is refused as one changed before the check is.
     try:
         freeze = check_freeze(run, run / "martian")
-    except ValueError as error:
-        sys.exit(f"cannot export this run: {error}")
-    # Taken before the reviews are read, so that a review published from here on, or one changed, leaves
-    # the run unlike the digest the export records, and the scorer refuses the export.
-    reviews = reviews_digest(run, freeze["tier"])
-    published = json.loads((run / "martian/offline/results/benchmark_data.json").read_text())
-    try:
+        # Taken before the reviews are read, so that a review published from here on, or one changed, leaves
+        # the run unlike the digest the export records, and the scorer refuses the export.
+        reviews = reviews_digest(run, freeze["tier"])
+        published = frozen_json(run, run / "martian", BENCHMARK_DATA)
         tool, data, states = benchmark_data(run, published, golden_urls(run), freeze["tier"], freeze["reviewer"]["model"],
                                             complete=not args.allow_incomplete)
     except (ValueError, KeyError) as error:

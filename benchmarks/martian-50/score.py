@@ -1,5 +1,6 @@
 """Judge a Martian run's reviews with the pinned Martian pipeline, then score them with its scorer."""
 import argparse
+import contextlib
 import fcntl
 import hashlib
 import importlib.util
@@ -10,7 +11,7 @@ import shutil
 import subprocess
 import sys
 from export import golden_urls, reviews_digest, tool_of
-from roster import check_freeze, judge_names
+from roster import check_freeze, frozen_json, judge_names
 
 PROFILES = ("strict", "core", "all")
 # The pipeline steps a tool with discrete findings still goes through: grouping duplicates, then judging.
@@ -19,6 +20,9 @@ STEPS = ("code_review_benchmark.step2_5_dedup_candidates", "code_review_benchmar
 SAVED = ("dedup_groups.json", "evaluations.json")
 # Held by the one command scoring a judge in a run, from its endpoint check to its last write.
 LOCK = "scoring.lock"
+# The endpoint the benchmark's own pipeline calls its judges through, as its steps and its `.env.example`
+# name it: where the results it publishes for a judge were made.
+PUBLISHED_GATEWAY = "https://api.withmartian.com/v1"
 # What a judge process keeps from the operator's environment, besides the three settings the pipeline reads.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
 
@@ -45,10 +49,9 @@ def saved_digests(folder):
     return json.loads(path.read_text()) if path.exists() else {}
 
 
-def stale_cases(path, saved, fresh, tool):
-    """The cases a judge's saved file holds this tool's entries for that were made for other
+def stale_cases(state, saved, fresh, tool):
+    """The cases a judge's saved judgments hold this tool's entries for that were made for other
     candidates than the export's now."""
-    state = json.loads(path.read_text())
     return [url for url, row in state.items() if isinstance(row, dict) and tool in row and saved.get(url) != fresh.get(url)]
 
 
@@ -60,7 +63,7 @@ def forget_stale(folder, saved, fresh, tool):
         if not path.exists():
             continue
         state = json.loads(path.read_text())
-        stale = stale_cases(path, saved, fresh, tool)
+        stale = stale_cases(state, saved, fresh, tool)
         for url in stale:
             del state[url][tool]
             if not state[url]:
@@ -162,20 +165,39 @@ def copy_golden(martian, run):
                  f"from the benchmark.")
 
 
+@contextlib.contextmanager
+def holding(folder, model):
+    """Hold the judge's lock in a run, from the check of who made its saved judgments to the last read
+    or write of them. Two commands scoring one judge would each pass the check on a folder that held
+    nothing saved, and the endpoint recorded last would then name judgments the other made; and a
+    report read after the lock is given up may read judgments that a second command made for another
+    export. A second command is refused rather than made to wait: the rig scores its judges one after
+    another, so one is a mistake for the operator to see."""
+    with (folder / LOCK).open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
+        yield
+
+
 def scopes(run):
     """The run's cases, and those of them that no development roster named: the frozen selection the
-    endpoint report is read by, so that our own judge's report is read by the same one."""
-    overlap = json.loads((run / "overlap.json").read_text())
+    endpoint report is read by, so that our own judge's report is read by the same one. The overlap
+    check, the manifest and the golden links are parsed from the bytes the freeze holds digests of."""
+    run = Path(run)
+    overlap = frozen_json(run, run / "martian", "overlap.json")
     touched = {row["index"] for row in overlap["overlapping"]}
     golden = golden_urls(run)
-    cases = [golden[case["index"]] for case in json.loads((run / "manifest.json").read_text())]
+    cases = [golden[case["index"]] for case in frozen_json(run, run / "martian", "manifest.json")]
     return cases, [url for index, url in enumerate(cases) if index not in touched]
 
 
 def judge(run, martian, model, tool, data):
     """Run the pipeline's two steps for one judge model over the export's data as it was checked; it
     resumes from what an earlier run judged. A child runs from the run's scoring directory, so no path
-    built from it can be relative."""
+    built from it can be relative. What the steps left is read under the judge's lock, and is returned
+    with the endpoint it came from: the report is built from that, not from a later read of the folder."""
     run, martian = Path(run).resolve(), Path(martian).resolve()
     name = judge_names([model])[0]
     folder = run / "scoring/results" / name
@@ -183,15 +205,7 @@ def judge(run, martian, model, tool, data):
     if not (run / "export.json").exists():
         sys.exit("this run has no export; run export.py before scoring it")
     base = judge_env(model)["MARTIAN_BASE_URL"]
-    # One command at a time scores a judge in a run, from its endpoint check to its last write. Two
-    # would each pass the check on a folder that held nothing saved, and the endpoint recorded last
-    # would then name judgments the other made. A second command is refused rather than made to wait:
-    # the rig scores its judges one after another, so one is a mistake for the operator to see.
-    with (folder / LOCK).open("a") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
+    with holding(folder, model):
         copy_golden(martian, run)
         check_endpoint(folder, model, base)
         fresh = candidate_digests(data, tool)
@@ -209,7 +223,28 @@ def judge(run, martian, model, tool, data):
                                stdout=log, stderr=subprocess.STDOUT, check=True)
         state = json.loads((folder / "evaluations.json").read_text())
         (folder / "judged.json").write_text(json.dumps({url: fresh[url] for url, row in state.items() if tool in row}, indent=2) + "\n")
-        return name, state
+        return state, {"model": model, "base_url": base}
+
+
+def rescored(folder, model, data, tool):
+    """A judge's saved judgments for `--rescore`, or None where it has none. The folder is read under
+    the judge's lock, from the check of who made its judgments to the read of them, as `judge` holds
+    it: a command judging this judge in another process could otherwise replace the judgments, or the
+    candidates they were made for, between the check and the read. The endpoint the judgments came from
+    is returned with them, as `judge` returns it."""
+    if not folder.exists():
+        return None
+    with holding(folder, model):
+        check_rescored(folder, model)
+        path = folder / "evaluations.json"
+        if not path.exists():
+            return None
+        state = json.loads(path.read_text())
+        stale = stale_cases(state, saved_digests(folder), candidate_digests(data, tool), tool)
+        if stale:
+            sys.exit(f"{model} judged {len(stale)} of this export's cases as they were in another export. "
+                     "Run score.py without --rescore to judge those cases again.")
+        return state, json.loads((folder / "judge.json").read_text())
 
 
 def summarise(evaluations, scorer, categories, tool, urls):
@@ -221,27 +256,47 @@ def summarise(evaluations, scorer, categories, tool, urls):
             "profiles": {profile: scorer.score_tools(subset, categories, profile, 1.0).get(tool) for profile in PROFILES}}
 
 
-def results_for(run, martian, tool, models, exported):
-    """The report, read by the export's record as it was checked, and by the golden comments'
-    categories of the pinned benchmark, which the freeze has verified."""
+def published_core(martian, name, scorer, categories, recorded):
+    """The benchmark's published tools under the core profile, for context only: none, where the
+    benchmark publishes no results for this judge; and none, with the reason, where it does but this
+    run's judge was not called through the endpoint the benchmark calls its own judges through. The
+    published results are of the judge's model ID as called there, and the same ID at another address
+    may be another model, so the two are not put in one report."""
+    published = Path(martian) / "offline/results" / name / "evaluations.json"
+    if not published.exists():
+        return {}, None
+    base = (recorded or {}).get("base_url")
+    if not isinstance(base, str) or base.rstrip("/") != PUBLISHED_GATEWAY:
+        return {}, (f"the benchmark publishes results for this judge as it is called through {PUBLISHED_GATEWAY}, "
+                    f"and this run called it through {base}")
+    return scorer.score_tools(json.loads(published.read_text()), categories, "core", 1.0), None
+
+
+def results_for(run, martian, tool, models, exported, states):
+    """The report, read by the export's record as it was checked, by each judge's judgments as they
+    were read under the judge's lock, and by the golden comments' categories of the pinned benchmark,
+    which the freeze has verified. `states` holds each judge's judgments and the endpoint they came
+    from by the judge's folder name, or None where the judge was not scored."""
     freeze = check_freeze(run, martian)
     scorer = load_scorer(martian)
     categories = scorer._load_golden_categories(martian / "offline/results")
     urls, free = scopes(run)
     judges = {}
     for model, name in zip(models, judge_names(models)):
-        path = run / "scoring/results" / name / "evaluations.json"
-        if not path.exists():
+        if states.get(name) is None:
             judges[name] = {"model": model, "scored": False}
             continue
-        evaluations = json.loads(path.read_text())
+        evaluations, recorded = states[name]
         # The benchmark's published tools under the same judge and scorer, for context only. The
-        # benchmark publishes results for its own judges; a frozen custom judge has none.
-        published = martian / "offline/results" / name / "evaluations.json"
-        judges[name] = {"model": model, "scored": True, "all_cases": summarise(evaluations, scorer, categories, tool, urls),
+        # benchmark publishes results for its own judges, as it calls them; a frozen custom judge has
+        # none, and a judge called through another endpoint is not compared with them.
+        published, omitted = published_core(martian, name, scorer, categories, recorded)
+        judges[name] = {"model": model, "scored": True, "endpoint": recorded.get("base_url"),
+                        "all_cases": summarise(evaluations, scorer, categories, tool, urls),
                         "overlap_free": summarise(evaluations, scorer, categories, tool, free),
-                        "published_core": scorer.score_tools(json.loads(published.read_text()), categories, "core", 1.0)
-                        if published.exists() else {}}
+                        "published_core": published}
+        if omitted:
+            judges[name]["published_core_omitted"] = omitted
     return {"tool": tool, "freeze": freeze, "export": {k: exported[k] for k in ("cases", "reviewed", "comments", "review_states")},
             "overlap_free_cases": len(free), "judges": judges}
 
@@ -261,13 +316,19 @@ def markdown(results):
                 if row:
                     lines.append(f"| {name} | {judge[scope]['cases']}{' (overlap-free)' if scope == 'overlap_free' else ''} | {profile} "
                                  f"| {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | {row['f1']:.1%} |")
-    lines += ["", "## Published tools, core profile, same judges and scorer", "",
-              "| Tool | " + " | ".join(results["judges"]) + " |", "|---|" + "---|" * len(results["judges"])]
-    tools = sorted({tool for judge in results["judges"].values() if judge["scored"] for tool in judge["published_core"]})
-    for other in tools:
-        cells = [f"{judge['published_core'].get(other, {}).get('f1', float('nan')):.1%}" if judge["scored"] else ""
-                 for judge in results["judges"].values()]
-        lines.append(f"| {other} | " + " | ".join(cells) + " |")
+    compared = [name for name, judge in results["judges"].items() if judge["scored"] and judge["published_core"]]
+    lines += ["", "## Published tools, core profile, as the benchmark's own calls of these judges scored them", ""]
+    for name, judge in results["judges"].items():
+        if judge["scored"] and not judge["published_core"]:
+            lines += [f"{name}: {judge.get('published_core_omitted') or 'the benchmark publishes no results for this judge'}.", ""]
+    if compared:
+        lines += [f"Each judge compared was called through {PUBLISHED_GATEWAY}, where the benchmark made the results it publishes "
+                  "for it. `results.json` holds each judge's endpoint.", "",
+                  "| Tool | " + " | ".join(compared) + " |", "|---|" + "---|" * len(compared)]
+        tools = sorted({tool for name in compared for tool in results["judges"][name]["published_core"]})
+        for other in tools:
+            lines.append(f"| {other} | " + " | ".join(
+                f"{results['judges'][name]['published_core'].get(other, {}).get('f1', float('nan')):.1%}" for name in compared) + " |")
     return "\n".join(lines) + "\n"
 
 
@@ -324,22 +385,18 @@ def main():
         sys.exit("a judge is not in the freeze")
     names = judge_names(models)
     data, tool, exported = checked_export(run, freeze)
-    if args.rescore:
-        # Saved judgments are reused unread. One made for another export of its case would be scored
-        # beside the export's counts, and our own judge's under an endpoint judge's name.
-        fresh = candidate_digests(data, tool)
-        for model, name in zip(models, names):
-            path = run / "scoring/results" / name / "evaluations.json"
-            check_rescored(path.parent, model)
-            if path.exists():
-                stale = stale_cases(path, saved_digests(path.parent), fresh, tool)
-                if stale:
-                    sys.exit(f"{model} judged {len(stale)} of this export's cases as they were in another export. "
-                             "Run score.py without --rescore to judge those cases again.")
-    else:
-        for model in models:
-            judge(run, martian, model, tool, data)
-    results = results_for(run, martian, tool, models, exported)
+    # Each judge's judgments are read under the judge's lock, and the report is built from what was
+    # read: a command judging the same judge cannot put its judgments, made for another export, under
+    # this export's counts.
+    states = {}
+    for model, name in zip(models, names):
+        if args.rescore:
+            # Saved judgments are reused unread. One made for another export of its case would be scored
+            # beside the export's counts, and our own judge's under an endpoint judge's name.
+            states[name] = rescored(run / "scoring/results" / name, model, data, tool)
+        else:
+            states[name] = judge(run, martian, model, tool, data)
+    results = results_for(run, martian, tool, models, exported, states)
     (run / "results.json").write_text(json.dumps(results, indent=1) + "\n")
     (run / "results.md").write_text(markdown(results))
     print((run / "results.md").read_text())

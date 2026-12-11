@@ -2,7 +2,8 @@
  "tool": "assay-mid-claude-sonnet-5-5",
  "judge": {
   "provider": "claude",
-  "model": "claude-sonnet-5-5"
+  "model": "claude-sonnet-5-5",
+  "frozen": false
  },
  "cases": 50,
  "unjudged": 0,
