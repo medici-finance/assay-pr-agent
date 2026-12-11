@@ -4,11 +4,13 @@
 
 Each argument names a run directory under MARTIAN_RUNS as `label=directory`; the first is the one
 the others are compared with. MARTIAN_JUDGE and MARTIAN_TIER name the judge's folder and the tier.
+Recall is tested by pull request (`by_pr.py`), since a pull request's golden comments share a review.
 """
 import json
-import math
 import os
 from pathlib import Path
+
+from by_pr import by_pull_request
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = [tuple(argument.split("=", 1)) for argument in os.sys.argv[1:]] or [
@@ -24,7 +26,8 @@ def receipts(folder):
 
 def categories(folder):
     lookup = {}
-    for f in (BASE / folder / "scoring/golden_comments").glob("*.json"):
+    # The benchmark's own golden comments, as the run's reports read their categories.
+    for f in (BASE / folder / "martian/offline/golden_comments").glob("*.json"):
         for entry in json.loads(f.read_text()):
             for gc in entry.get("comments", []):
                 lookup[gc["comment"]] = gc.get("category", "")
@@ -53,21 +56,14 @@ for label, _ in RUNS[1:]:
 sets = {label: found(folder) for label, folder in RUNS}
 
 
-def mcnemar(a, b):
-    """Exact two-sided binomial test on the golden comments that only one of the two finds."""
-    only_a, only_b = len(sets[a] - sets[b]), len(sets[b] - sets[a])
-    n = only_a + only_b
-    k = min(only_a, only_b)
-    p = min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n) if n else 1.0
-    return only_a, only_b, p
-
-
-print("\nStrict-profile recall, paired on the same golden comments:")
+print("\nStrict-profile recall, paired on the same golden comments. The p-value is an exact sign test on each pull")
+print("request's net gain, taken as one observation: a pull request's comments share one review.")
 labels = [label for label, _ in RUNS]
 for i, a in enumerate(labels):
     for b in labels[i + 1:]:
-        oa, ob, p = mcnemar(a, b)
-        print(f"  {a} alone {oa:>2}, {b} alone {ob:>2}  -> exact McNemar p = {p:.3f}")
+        up, down, p = by_pull_request(sets[a], sets[b])
+        print(f"  {a} alone {len(sets[a] - sets[b]):>2}, {b} alone {len(sets[b] - sets[a]):>2}  -> by pull request: "
+              f"{up} with a net gain, {down} with a net loss, p = {p:.3f}")
 
 # Golden comments nobody found that name a file the review never showed.
 never = None

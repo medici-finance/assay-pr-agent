@@ -200,12 +200,15 @@ configuration      reviewer    comments   TP   FP   FN       P       R      F1  
 
 ## B. Each configuration against its baseline, reviewer by reviewer (strict profile)
    A configuration's baseline is the regular-tier one before it with the same prompt limit, and else 6,000 regular.
+   `gained` and `lost` count golden comments. `p by PR` is an exact sign test on each pull request's net gain, which is
+   taken as one observation, since a pull request's comments share one review; `PRs +/-` are the pull requests with a
+   net gain and with a net loss.
 
 40,000 regular against 6,000 regular:
-reviewer                        F1                 recall  gained  lost  McNemar p
-Sonnet 5.5   +15.0% [ +7.8%, +21.8%] +25.9% [+15.6%, +35.0%]  41 gained   5 lost  0.000  excludes zero
-Opus         +16.2% [ +7.1%, +25.7%] +23.0% [+12.9%, +32.9%]  35 gained   3 lost  0.000  excludes zero
-Sol 6.2       +6.6% [ -3.2%, +16.7%] +14.4% [ +3.0%, +25.6%]  29 gained   9 lost  0.002  includes zero
+reviewer                        F1                 recall  gained  lost  p by PR  PRs +/-
+Sonnet 5.5   +15.0% [ +7.8%, +21.8%] +25.9% [+15.6%, +35.0%]  41 gained   5 lost  0.0001   22/4   excludes zero
+Opus         +16.2% [ +7.1%, +25.7%] +23.0% [+12.9%, +32.9%]  35 gained   3 lost  0.0002   17/2   excludes zero
+Sol 6.2       +6.6% [ -3.2%, +16.7%] +14.4% [ +3.0%, +25.6%]  29 gained   9 lost  0.0343   12/6   includes zero
 
    The golden comments gained and lost, and where:
    reviewer    gained  in left-out cases same-prompt cases name a left-out file lost found again
@@ -214,10 +217,10 @@ Sol 6.2       +6.6% [ -3.2%, +16.7%] +14.4% [ +3.0%, +25.6%]  29 gained   9 lost
    Sol 6.2         29                 28                 1                    1    9     26 of 35
 
 40,000 mid against 40,000 regular:
-reviewer                        F1                 recall  gained  lost  McNemar p
-Sonnet 5.5    -5.1% [-12.8%,  +2.8%] -17.3% [-27.0%,  -6.6%]   9 gained  33 lost  0.000  includes zero
-Opus          +0.6% [ -4.1%,  +5.0%]  -2.2% [ -8.0%,  +3.0%]  10 gained  13 lost  0.678  includes zero
-Sol 6.2       -0.8% [ -6.4%,  +4.9%]  -0.7% [ -8.0%,  +7.3%]  11 gained  12 lost  1.000  includes zero
+reviewer                        F1                 recall  gained  lost  p by PR  PRs +/-
+Sonnet 5.5    -5.1% [-12.8%,  +2.8%] -17.3% [-27.0%,  -6.6%]   9 gained  33 lost  0.0072    5/18  includes zero
+Opus          +0.6% [ -4.1%,  +5.0%]  -2.2% [ -8.0%,  +3.0%]  10 gained  13 lost  0.6133    5/7   includes zero
+Sol 6.2       -0.8% [ -6.4%,  +4.9%]  -0.7% [ -8.0%,  +7.3%]  11 gained  12 lost  1.0000    8/9   includes zero
 
    The golden comments gained and lost, and where:
    reviewer    gained  in left-out cases same-prompt cases name a left-out file lost found again

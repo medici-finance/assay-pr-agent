@@ -84,7 +84,10 @@ def golden_cases(martian):
 
 def pull(nwo, number):
     """The base and head revisions and the metadata of one PR, as GitHub reports them now."""
-    result = subprocess.run(["gh", "api", f"repos/{nwo}/pulls/{number}"], capture_output=True, text=True, timeout=60)
+    # github.com by name, where each review fetches from: with GH_HOST set to an Enterprise instance,
+    # `gh api` would ask it, and read a same-named repository's pull request there.
+    result = subprocess.run(["gh", "api", "--hostname", "github.com", f"repos/{nwo}/pulls/{number}"], capture_output=True,
+                            text=True, timeout=60)
     if result.returncode:
         raise SystemExit(f"GitHub did not return {nwo}#{number}: {result.stderr.strip()[:200]}")
     data = json.loads(result.stdout)

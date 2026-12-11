@@ -24,8 +24,15 @@ one Martian commit (`74de5aed`) and one judge (`claude-sonnet-5-5`).
   `export.json` was written again by `export.py` as it stands in this directory, which binds an export
   to its run (the tool, tier, prompt limit, Assay revision, and a digest of the reviews); the data each
   was made from is as it was judged, so no score in these pages moved: each record's `data_sha256` is
-  the one it had.
-- `analysis/` holds the scripts that produced the comparison and the paired checks:
+  the one it had. Each `own-results.json` and `own-results.md` was written again too, with the
+  overlap-free scores beside the whole set's. Here the two are the same 50 cases, since no development
+  roster names one of these pull requests, and no score moved. The 6,000-token judge folders record no
+  judge, as they were written before a judge's provenance was, so their two files were written by the
+  scoring function once it had checked the folder's candidates against the export's; `own_judge.py
+  --rescore` refuses such a folder.
+- `analysis/` holds the scripts that produced the comparison and the paired checks. `by_pr.py` holds
+  the paired test by pull request that `limits.py` and `paired.py` call; it is the one of them under
+  the rig's unit tests, and the others are run on the recorded runs:
 
   ```sh
   python3 analysis/compare.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
@@ -115,8 +122,9 @@ golden comments (69.8%, against 62 at 6,000).
 **The mid tier adds no F1 at the same limit, and reads near three times the tokens.** Against the
 regular tier at 40,000, mid is +0.6 points for Opus [-4.1, +5.0] and -0.8 for Sol [-6.4, +4.9], both
 within zero. For Sonnet it is -5.1 [-12.8, +2.8] on F1, and its recall is 17.3 points lower
-[-27.0, -6.6]: it finds 9 golden comments the regular tier missed and loses 33 of its 82 (McNemar
-p < 0.001). Mid publishes fewer comments (136, 139 and 181 against 204, 169 and 190). Its review pass
+[-27.0, -6.6]: it finds 9 golden comments the regular tier missed and loses 33 of its 82 (p = 0.007
+by an exact sign test on each pull request's net gain: 5 pull requests with a net gain and 18 with a
+net loss). Mid publishes fewer comments (136, 139 and 181 against 204, 169 and 190). Its review pass
 brings fewer findings to verification (155, 144 and 188) than the regular tier publishes, and the
 verification pass then drops 19 of Sonnet's, 5 of Opus's and 7 of Sol's. Of the 33 golden comments
 Sonnet's mid run lost, 18 are in a review whose verification pass dropped a finding, 1 is in a review

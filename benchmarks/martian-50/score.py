@@ -87,6 +87,14 @@ def judge_env(model):
     return env
 
 
+def maker(recorded):
+    """Who made a folder's saved judgments, where its `judge.json` names no endpoint: our own judge
+    names its provider and its model, and an endpoint judge names its model and its address."""
+    if recorded.get("provider") == "claude":
+        return f"our own judge (Claude Code {recorded.get('model')})"
+    return f"another judge ({json.dumps(recorded, sort_keys=True)})"
+
+
 def check_endpoint(folder, model, base):
     """Refuse to add a judge's call to saved judgments that came from another endpoint, or from one
     not recorded: the same model ID at two addresses may be two models, and one report would hold
@@ -102,6 +110,10 @@ def check_endpoint(folder, model, base):
     if recorded is None:
         sys.exit(f"{model} judged part of this run before its endpoint was recorded, and MARTIAN_BASE_URL now names {base}. "
                  f"The saved judgments are not mixed with a call to this one: remove {folder} to judge every case again through it.")
+    if "base_url" not in recorded:
+        sys.exit(f"the folder {folder.name} holds judgments that {maker(recorded)} made, and no endpoint judge did. They are not "
+                 f"mixed with a call to {model} through {base}, nor reported as that judge's: score them with own_judge.py, or "
+                 f"remove {folder} to judge every case again through this endpoint.")
     if recorded.get("model") != model:
         sys.exit(f"{recorded.get('model')} judged part of this run through {recorded.get('base_url')}, and this judge is now "
                  f"{model}. The saved judgments are not mixed with a call to another model: remove {folder} to judge every "
@@ -111,9 +123,59 @@ def check_endpoint(folder, model, base):
              f"MARTIAN_BASE_URL at the endpoint they came from.")
 
 
-def judge(run, martian, model, tool):
-    """Run the pipeline's two steps for one judge model; it resumes from what an earlier run judged.
-    A child runs from the run's scoring directory, so no path built from it can be relative."""
+def check_rescored(folder, model):
+    """`--rescore` reads a judge's saved judgments without calling its endpoint, so it has no address to
+    check them against. It checks what is left: that an endpoint judge made them, and this model. Our
+    own judge keeps its judgments in a folder named for its model, as an endpoint judge of that ID
+    keeps its own, and names its provider in `judge.json`. Read by this command they would be reported
+    under the endpoint judge's name, beside the benchmark's published results for a judge of it."""
+    if not any((folder / name).exists() for name in SAVED):
+        return
+    saved = folder / "judge.json"
+    recorded = json.loads(saved.read_text()) if saved.exists() else None
+    if recorded is None:
+        sys.exit(f"{model} judged part of this run before its endpoint was recorded. Its saved judgments are scored as no "
+                 f"judge's: remove {folder} to judge every case again through it.")
+    if "base_url" not in recorded:
+        sys.exit(f"the folder {folder.name} holds judgments that {maker(recorded)} made, and no endpoint judge did. They are "
+                 f"not reported as {model}'s through a gateway: score them with own_judge.py --rescore.")
+    if recorded.get("model") != model:
+        sys.exit(f"{recorded['model']} judged part of this run through {recorded['base_url']}, and this judge is now {model}. "
+                 f"The saved judgments are not reported as another model's.")
+
+
+def copy_golden(martian, run):
+    """The pinned benchmark's golden comments in the run's scoring directory, where the pipeline's
+    steps read them and take their categories from. The copy is the benchmark's and nothing else: a
+    file left there by an earlier scoring, of another benchmark's, would be judged and scored with
+    its own, and could give a golden comment another category. The command refuses while one is."""
+    source, target = Path(martian) / "offline/golden_comments", Path(run) / "scoring/golden_comments"
+    if target.exists() and not target.is_dir():
+        sys.exit(f"{target} is not a directory, where the pipeline reads the benchmark's golden comments. Move it aside and run "
+                 f"this again.")
+    if not (target.exists() and target.resolve() == source.resolve()):
+        shutil.copytree(source, target, dirs_exist_ok=True)
+    extra = sorted(path.name for path in target.iterdir() if not (source / path.name).exists())
+    if extra:
+        sys.exit(f"the run's scoring directory holds golden comment files that the pinned benchmark does not, which would be "
+                 f"judged and scored with its own: {', '.join(extra)}. Remove {target} and run this again to have it written "
+                 f"from the benchmark.")
+
+
+def scopes(run):
+    """The run's cases, and those of them that no development roster named: the frozen selection the
+    endpoint report is read by, so that our own judge's report is read by the same one."""
+    overlap = json.loads((run / "overlap.json").read_text())
+    touched = {row["index"] for row in overlap["overlapping"]}
+    golden = golden_urls(run)
+    cases = [golden[case["index"]] for case in json.loads((run / "manifest.json").read_text())]
+    return cases, [url for index, url in enumerate(cases) if index not in touched]
+
+
+def judge(run, martian, model, tool, data):
+    """Run the pipeline's two steps for one judge model over the export's data as it was checked; it
+    resumes from what an earlier run judged. A child runs from the run's scoring directory, so no path
+    built from it can be relative."""
     run, martian = Path(run).resolve(), Path(martian).resolve()
     name = judge_names([model])[0]
     folder = run / "scoring/results" / name
@@ -130,8 +192,8 @@ def judge(run, martian, model, tool):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
+        copy_golden(martian, run)
         check_endpoint(folder, model, base)
-        data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
         fresh = candidate_digests(data, tool)
         forget_stale(folder, saved_digests(folder), fresh, tool)
         (folder / "candidates.json").write_text(json.dumps(candidates(data, tool), indent=2) + "\n")
@@ -140,7 +202,6 @@ def judge(run, martian, model, tool):
         # Written before the first call, so that a call that is interrupted leaves the endpoint its
         # judgments came from.
         (folder / "judge.json").write_text(json.dumps({"model": model, "base_url": base}, indent=2) + "\n")
-        shutil.copytree(martian / "offline/golden_comments", run / "scoring/golden_comments", dirs_exist_ok=True)
         python = martian / "offline/.venv/bin/python"
         with (run / "scoring" / f"{name}.log").open("a") as log:
             for step in STEPS:
@@ -160,17 +221,13 @@ def summarise(evaluations, scorer, categories, tool, urls):
             "profiles": {profile: scorer.score_tools(subset, categories, profile, 1.0).get(tool) for profile in PROFILES}}
 
 
-def results_for(run, martian, tool, models):
+def results_for(run, martian, tool, models, exported):
+    """The report, read by the export's record as it was checked, and by the golden comments'
+    categories of the pinned benchmark, which the freeze has verified."""
     freeze = check_freeze(run, martian)
     scorer = load_scorer(martian)
-    categories = scorer._load_golden_categories(run / "scoring/results")
-    overlap = json.loads((run / "overlap.json").read_text())
-    touched = {row["index"] for row in overlap["overlapping"]}
-    manifest = json.loads((run / "manifest.json").read_text())
-    golden = golden_urls(run)
-    urls = [golden[case["index"]] for case in manifest]
-    free = [golden[case["index"]] for case in manifest if case["index"] not in touched]
-    report = json.loads((run / "export.json").read_text())
+    categories = scorer._load_golden_categories(martian / "offline/results")
+    urls, free = scopes(run)
     judges = {}
     for model, name in zip(models, judge_names(models)):
         path = run / "scoring/results" / name / "evaluations.json"
@@ -185,7 +242,7 @@ def results_for(run, martian, tool, models):
                         "overlap_free": summarise(evaluations, scorer, categories, tool, free),
                         "published_core": scorer.score_tools(json.loads(published.read_text()), categories, "core", 1.0)
                         if published.exists() else {}}
-    return {"tool": tool, "freeze": freeze, "export": {k: report[k] for k in ("cases", "reviewed", "comments", "review_states")},
+    return {"tool": tool, "freeze": freeze, "export": {k: exported[k] for k in ("cases", "reviewed", "comments", "review_states")},
             "overlap_free_cases": len(free), "judges": judges}
 
 
@@ -215,9 +272,11 @@ def markdown(results):
 
 
 def checked_export(run, freeze):
-    """The export's data and its tool, once the export is checked against the freeze, against this run
-    and its data against the export: one made from anything else, as another run's copied in, or cut
-    short, is neither judged nor scored."""
+    """The export's data, its tool and its record, once the export is checked against the freeze,
+    against this run and its data against the export: one made from anything else, as another run's
+    copied in, or cut short, is neither judged nor scored. What is returned is what was checked: an
+    export published after the check replaces the files and not these, so the judge judges the data
+    that passed and the report counts the record that passed."""
     if not (run / "export.json").exists():
         sys.exit("this run has no export; run export.py before scoring it")
     # The export names the roster, the golden links and the benchmark it was verified against and
@@ -247,7 +306,7 @@ def checked_export(run, freeze):
         sys.exit("the export was not made from this run's reviews as they stand, as one copied in from another run "
                  "or made before the run's last review; run export.py again")
     data = json.loads(data)
-    return data, data[next(iter(data))]["reviews"][0]["tool"]
+    return data, data[next(iter(data))]["reviews"][0]["tool"], exported
 
 
 def main():
@@ -264,13 +323,14 @@ def main():
     if any(model not in freeze["judges"] for model in models):
         sys.exit("a judge is not in the freeze")
     names = judge_names(models)
-    data, tool = checked_export(run, freeze)
+    data, tool, exported = checked_export(run, freeze)
     if args.rescore:
         # Saved judgments are reused unread. One made for another export of its case would be scored
-        # beside the export's counts.
+        # beside the export's counts, and our own judge's under an endpoint judge's name.
         fresh = candidate_digests(data, tool)
         for model, name in zip(models, names):
             path = run / "scoring/results" / name / "evaluations.json"
+            check_rescored(path.parent, model)
             if path.exists():
                 stale = stale_cases(path, saved_digests(path.parent), fresh, tool)
                 if stale:
@@ -278,8 +338,8 @@ def main():
                              "Run score.py without --rescore to judge those cases again.")
     else:
         for model in models:
-            judge(run, martian, model, tool)
-    results = results_for(run, martian, tool, models)
+            judge(run, martian, model, tool, data)
+    results = results_for(run, martian, tool, models, exported)
     (run / "results.json").write_text(json.dumps(results, indent=1) + "\n")
     (run / "results.md").write_text(markdown(results))
     print((run / "results.md").read_text())

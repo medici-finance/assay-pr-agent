@@ -3,7 +3,7 @@
     python3 bootstrap.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
 
 Each argument names a run directory under MARTIAN_RUNS as `label=directory`. MARTIAN_JUDGE names
-the judge's folder.
+the judge's folder. Categories are the benchmark's own, read from the pinned checkout.
 """
 import json
 import os
@@ -23,7 +23,7 @@ def per_pr(folder):
     run = BASE / folder
     tool = json.loads((run / "export.json").read_text())["tool"]
     cats = {}
-    for f in (run / "scoring/golden_comments").glob("*.json"):
+    for f in (run / "martian/offline/golden_comments").glob("*.json"):
         for entry in json.loads(f.read_text()):
             for gc in entry.get("comments", []):
                 cats[gc["comment"]] = gc.get("category", "")

@@ -65,7 +65,7 @@ def load(folder):
         state = json.loads(path.read_text()).get("state")
         attempts["published" if state in ("reviewed", "degraded") else "refused: " + str(state)] += 1
     return {"tool": tool, "rows": rows, "states": states, "receipts": receipts, "scorer": scorer, "export": export,
-            "attempts": attempts, "categories": scorer._load_golden_categories(run / "scoring/results")}
+            "attempts": attempts, "categories": scorer._load_golden_categories(run / "martian/offline/results")}
 
 
 data = {}

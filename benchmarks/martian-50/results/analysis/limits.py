@@ -14,17 +14,19 @@ A configuration is read against its baseline: among the configurations named bef
 regular tier that froze the same prompt limit, and otherwise the first. The first configuration is the
 baseline of the regular-tier configurations, so each shows what its limit changed against the lowest;
 a higher tier shows what it changed against the regular tier at its own limit, where the prompts
-differ by the tier alone. The intervals are cluster bootstraps over the 50 pull requests.
+differ by the tier alone. The intervals are cluster bootstraps over the 50 pull requests, and the p-values exact sign tests on
+each pull request's net gain (`by_pr.py`).
 """
 
 import collections
 import json
-import math
 import os
 import random
 import re
 import statistics
 from pathlib import Path
+
+from by_pr import by_pull_request
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 JUDGE = os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5")
@@ -39,8 +41,10 @@ def load(folder):
     export = json.loads((run / "export.json").read_text())
     tier = export.get("tier") or TIER
     tool = export["tool"]
+    # The benchmark's own golden comments, as the run's reports read their categories: a copy in the
+    # run's scoring directory could hold a file of another's.
     cats = {}
-    for f in (run / "scoring/golden_comments").glob("*.json"):
+    for f in (run / "martian/offline/golden_comments").glob("*.json"):
         for entry in json.loads(f.read_text()):
             for gc in entry.get("comments", []):
                 cats[gc["comment"]] = gc.get("category", "")
@@ -122,12 +126,10 @@ def interval(values):
     return values[int(0.025 * len(values))], values[int(0.975 * len(values)) - 1]
 
 
-def mcnemar(a, b):
-    """Exact two-sided binomial test on the golden comments that only one of the two finds."""
-    only_a = sum(len(a["prs"][u]["tp"] - b["prs"][u]["tp"]) for u in urls)
-    only_b = sum(len(b["prs"][u]["tp"] - a["prs"][u]["tp"]) for u in urls)
-    n, k = only_a + only_b, min(only_a, only_b)
-    return only_a, only_b, (min(1.0, 2 * sum(math.comb(n, i) for i in range(k + 1)) / 2 ** n) if n else 1.0)
+def by_pr(a, b):
+    """The pull requests with a net gain and with a net loss, and the exact sign test on them, over the
+    golden comments each of the two finds that the other does not."""
+    return by_pull_request(found(a), found(b))
 
 
 def found(run):
@@ -184,20 +186,24 @@ for (name, _), row in zip(CONFIGS, data):
 
 print("\n## B. Each configuration against its baseline, reviewer by reviewer (strict profile)")
 print(f"   A configuration's baseline is the regular-tier one before it with the same prompt limit, and else {CONFIGS[0][0]}.")
+print("   `gained` and `lost` count golden comments. `p by PR` is an exact sign test on each pull request's net gain, which is")
+print("   taken as one observation, since a pull request's comments share one review; `PRs +/-` are the pull requests with a")
+print("   net gain and with a net loss.")
 for index, ((name, _), row) in enumerate(list(zip(CONFIGS, data))[1:], 1):
     bi = baseline(index)
     print(f"\n{name} against {CONFIGS[bi][0]}:")
-    print(f"{'reviewer':<11} {'F1':>22} {'recall':>22}  {'gained':>6} {'lost':>5}  McNemar p")
+    print(f"{'reviewer':<11} {'F1':>22} {'recall':>22}  {'gained':>6} {'lost':>5}  {'p by PR':>7}  {'PRs +/-':>7}")
     for label, run, base in zip(REVIEWERS, row, data[bi]):
         d = [f1_of(run, s) - f1_of(base, s) for s in SAMPLES]
         lo, hi = interval(d)
         rd = [prf(*totals(run, s))[1] - prf(*totals(base, s))[1] for s in SAMPLES]
         rlo, rhi = interval(rd)
-        gained, lost, p = mcnemar(run, base)
+        gained, lost = len(found(run) - found(base)), len(found(base) - found(run))
+        up, down, p = by_pr(run, base)
         point = f1_of(run, urls) - f1_of(base, urls)
         rpoint = prf(*totals(run))[1] - prf(*totals(base))[1]
         print(f"{label:<11} {point:>+7.1%} [{lo:>+6.1%}, {hi:>+6.1%}] {rpoint:>+6.1%} [{rlo:>+6.1%}, {rhi:>+6.1%}] "
-              f"{gained:>3} gained {lost:>3} lost {p:>6.3f}  {'excludes zero' if lo > 0 or hi < 0 else 'includes zero'}")
+              f"{gained:>3} gained {lost:>3} lost {p:>7.4f}  {up:>3}/{down:<3} {'excludes zero' if lo > 0 or hi < 0 else 'includes zero'}")
 
     print("\n   The golden comments gained and lost, and where:")
     print(f"   {'reviewer':<11} {'gained':>6} {'in left-out cases':>18} {'same-prompt cases':>17} {'name a left-out file':>20} {'lost':>4} {'found again':>11}")

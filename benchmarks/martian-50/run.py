@@ -80,13 +80,17 @@ def main():
     global reviewer, tier, limit
     if not ((root / "freeze.json").exists() and (root / "assay-pin.json").exists()):
         sys.exit("This run has no frozen roster. Run prepare.sh in a new directory.")
-    cases.extend(json.loads((root / "manifest.json").read_text()))
+    # The roster is read once: the cases and the bytes checked against the freeze's digest are the
+    # same. Read twice, a manifest restored between the reads would pass the check with cases that
+    # are not the frozen ones.
+    manifest = (root / "manifest.json").read_bytes()
+    cases.extend(json.loads(manifest))
     freeze = json.loads((root / "freeze.json").read_text())
     if len(cases) != freeze["cases"]:
         sys.exit("the manifest does not match the freeze")
     # The freeze holds the roster's digest. A manifest edited since would spend reviews on revisions
     # that were never frozen, and the run could not be scored.
-    if hashlib.sha256((root / "manifest.json").read_bytes()).hexdigest() != freeze["manifest_sha256"]:
+    if hashlib.sha256(manifest).hexdigest() != freeze["manifest_sha256"]:
         sys.exit("the manifest differs from the frozen roster. Restore it, or prepare a new run directory.")
     # The tier and the prompt limit every review of this run runs within, read once here and given to
     # each, so that a freeze edited while the run goes on changes no review the runner starts.

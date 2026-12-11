@@ -20,13 +20,13 @@ import fcntl
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
 import sys
 from types import SimpleNamespace
 
 from roster import check_freeze
-from score import LOCK, PROFILES, SAVED, candidate_digests, checked_export, forget_stale, load_scorer, saved_digests, stale_cases
+from score import (LOCK, SAVED, candidates, candidate_digests, checked_export, copy_golden, forget_stale, load_scorer,
+                   saved_digests, scopes, stale_cases, summarise)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -72,14 +72,6 @@ class Client:
         self.chat = SimpleNamespace(completions=Completions(model, timeout, gate))
 
 
-def candidates(data, tool):
-    """The export's comments as the judge's candidates, one issue each; no extraction call."""
-    return {url: {tool: [{"text": comment["body"], "path": comment["path"], "line": comment["line"], "source": "direct"}
-                         for review in entry["reviews"] if review["tool"] == tool
-                         for comment in review["review_comments"]]}
-            for url, entry in data.items()}
-
-
 def check_model(folder, model):
     """Refuse a folder that holds saved judgments another model made, or ones that name no judge:
     its scores would be reported of this model."""
@@ -105,6 +97,7 @@ def judge(run, martian, model, tool, data, args):
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
+        copy_golden(martian, run)
         check_model(folder, model)
         fresh = candidate_digests(data, tool)
         # What an earlier call saved for a case whose exported comments have changed since is dropped
@@ -118,7 +111,6 @@ def judge(run, martian, model, tool, data, args):
         # Written before the first call, so that a call that is interrupted leaves the judge its
         # judgments came from.
         (folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": model}, indent=2) + "\n")
-        shutil.copytree(martian / "offline/golden_comments", run / "scoring/golden_comments", dirs_exist_ok=True)
         # Children run from the run's scoring directory, so no path built from it can be relative.
         os.chdir(run / "scoring")
         sys.path.insert(0, str(martian / "offline"))
@@ -143,27 +135,32 @@ def judge(run, martian, model, tool, data, args):
         asyncio.run(judge_comments.main())
 
 
-def score(run, model, tool, cases):
-    """The judge's scores by the benchmark's scorer, as `own-results.json` and `own-results.md`.
-    A case of the export the judge left no judgment for, or skipped, is one of its unjudged."""
+def score(run, model, tool):
+    """The judge's scores by the benchmark's scorer, as `own-results.json` and `own-results.md`: over
+    the whole set, and over the overlap-free cases, by the frozen selection the endpoint report is
+    read by, so that a development roster's overlap is seen to change the score or not to. A case of
+    the export the judge left no judgment for, or skipped, is one of its unjudged."""
     folder = run / "scoring/results" / model.replace("/", "_")
     scorer = load_scorer(run / "martian")
-    categories = scorer._load_golden_categories(run / "scoring/results")
+    categories = scorer._load_golden_categories(run / "martian/offline/results")
     evaluations = json.loads((folder / "evaluations.json").read_text())
-    subset = {url: {tool: row[tool]} for url, row in evaluations.items() if tool in row}
-    judged = [url for url, row in subset.items() if not row[tool].get("skipped")]
-    results = {"tool": tool, "judge": {"provider": "claude", "model": model},
-               "cases": len(judged), "unjudged": cases - len(judged),
-               "with_judge_errors": sorted(url for url in judged if subset[url][tool].get("errors_count")),
-               "profiles": {profile: scorer.score_tools(subset, categories, profile, 1.0).get(tool) for profile in PROFILES}}
+    urls, free = scopes(run)
+    results = {"tool": tool, "judge": {"provider": "claude", "model": model}}
+    results |= summarise(evaluations, scorer, categories, tool, urls)
+    results |= {"overlap_free_cases": len(free), "overlap_free": summarise(evaluations, scorer, categories, tool, free)}
     (run / "own-results.json").write_text(json.dumps(results, indent=1) + "\n")
+    table = ["| Profile | TP | FP | FN | Precision | Recall | F1 |", "|---|---|---|---|---|---|---|"]
     lines = [f"# Martian offline: {tool}, judged by Claude Code {model}", "",
              f"{results['cases']} cases judged, {results['unjudged']} unjudged; cases with judge errors: "
-             f"{len(results['with_judge_errors'])}.", "", "| Profile | TP | FP | FN | Precision | Recall | F1 |", "|---|---|---|---|---|---|---|"]
-    for profile, row in results["profiles"].items():
-        if row:
-            lines.append(f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | "
-                         f"{row['recall']:.1%} | {row['f1']:.1%} |")
+             f"{len(results['with_judge_errors'])}.",
+             f"Overlap-free cases: {len(free)}, which is the whole set." if len(free) == len(urls) else
+             f"Overlap-free cases: {len(free)} of {len(urls)}.", "", *table]
+    lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
+              f"{row['f1']:.1%} |" for profile, row in results["profiles"].items() if row]
+    if len(free) < len(urls):
+        lines += ["", "Overlap-free cases:", "", *table]
+        lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
+                  f"{row['f1']:.1%} |" for profile, row in results["overlap_free"]["profiles"].items() if row]
     (run / "own-results.md").write_text("\n".join(lines) + "\n")
     print("\n".join(lines))
 
@@ -190,7 +187,7 @@ def main():
     # Children run from the run's scoring directory, so no path built from it can be relative.
     run = args.run.resolve()
     freeze = check_freeze(run, run / "martian")
-    data, tool = checked_export(run, freeze)
+    data, tool, _ = checked_export(run, freeze)
     os.environ["MARTIAN_MODEL"] = args.model
     folder = run / "scoring/results" / args.model.replace("/", "_")
     check_model(folder, args.model)
@@ -205,7 +202,7 @@ def main():
                          "Run own_judge.py without --rescore to judge those cases again.")
     else:
         judge(run, run / "martian", args.model, tool, data, args)
-    score(run, args.model, tool, len(data))
+    score(run, args.model, tool)
 
 
 if __name__ == "__main__":
