@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 import sys
 from review_output import agent_name, candidate_findings, verify_candidate
-from roster import BENCHMARK_DATA, check_freeze, frozen_json
+from roster import BENCHMARK_DATA, check_freeze, frozen_json, publish, publishing
 
 FIELDS = ("pr_title", "original_url", "source_repo", "golden_comments", "golden_source_file", "az_comment")
 
@@ -45,7 +45,24 @@ def golden_urls(run):
     return {row["index"]: row["golden_url"] for row in frozen_json(run, run / "martian", "golden.json")}
 
 
-def benchmark_data(run, published, golden, tier, model, complete=True):
+def verified_pin(run, freeze):
+    """Read `assay-pin.json` and require its pinned commit (and tag, when frozen) to match `freeze`,
+    so replacement review artifacts and a replacement pin from another Assay revision are never
+    verified under the replacement pin and then labeled with the freeze's commit."""
+    try:
+        pin = json.loads((run / "assay-pin.json").read_text())
+    except (OSError, json.JSONDecodeError) as error:
+        raise ValueError(f"assay-pin.json cannot be read: {error}") from None
+    if pin.get("commit") != freeze.get("assay_commit"):
+        raise ValueError(f"assay-pin.json pins {pin.get('commit')!r}, not the frozen Assay revision "
+                         f"{freeze.get('assay_commit')!r}")
+    if "assay_tag" in freeze and pin.get("tag") != freeze.get("assay_tag"):
+        raise ValueError(f"assay-pin.json pins tag {pin.get('tag')!r}, not the frozen Assay tag "
+                         f"{freeze.get('assay_tag')!r}")
+    return pin
+
+
+def benchmark_data(run, published, golden, tier, model, complete=True, freeze=None):
     """The benchmark's entries with this run's review in place of the published tools' reviews.
 
     A case without a published review reads as a review with no comments, so it counts against
@@ -54,7 +71,12 @@ def benchmark_data(run, published, golden, tier, model, complete=True):
     """
     agent = agent_name(tier, model)
     tool = tool_name(agent)
-    pin = json.loads((run / "assay-pin.json").read_text())
+    if freeze is None:
+        try:
+            freeze = json.loads((run / "freeze.json").read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            raise ValueError(f"freeze.json cannot be read: {error}") from None
+    pin = verified_pin(run, freeze)
     data, states, missing = {}, {}, []
     for case in frozen_json(run, run / "martian", "manifest.json"):
         entry = published[golden[case["index"]]]
@@ -63,6 +85,9 @@ def benchmark_data(run, published, golden, tier, model, complete=True):
         comments, state = [], None
         if path.exists():
             receipt, _, _ = verify_candidate(run / tier, key, path.read_bytes(), pin)
+            if receipt["benchmark"].get("model") != model:
+                raise ValueError(f"review for {key} was made by {receipt['benchmark'].get('model')!r}, "
+                                 f"not the frozen reviewer {model!r}")
             # The same normalized findings the receipt's candidate publishes.
             comments = [{"path": finding["file"], "line": finding["start_line"], "body": finding["message"]}
                         for finding in candidate_findings(receipt["findings"], agent)]
@@ -96,13 +121,11 @@ def main():
         reviews = reviews_digest(run, freeze["tier"])
         published = frozen_json(run, run / "martian", BENCHMARK_DATA)
         tool, data, states = benchmark_data(run, published, golden_urls(run), freeze["tier"], freeze["reviewer"]["model"],
-                                            complete=not args.allow_incomplete)
-    except (ValueError, KeyError) as error:
+                                            complete=not args.allow_incomplete, freeze=freeze)
+    except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
         sys.exit(f"cannot export this run: {error}")
     out = run / "scoring/results"
-    out.mkdir(parents=True, exist_ok=True)
     written = json.dumps(data, indent=2) + "\n"
-    (out / "benchmark_data.json").write_text(written)
     reviewed = [key for key, row in states.items() if row["state"] is not None]
     # The export names the tool, the tier, the prompt limit and the Assay revision of the run it was made
     # in, as the run froze them: every run of a configuration shares the three digests below, so another
@@ -121,7 +144,28 @@ def main():
                "benchmark_sha256": freeze["benchmark_sha256"], "data_sha256": hashlib.sha256(written.encode()).hexdigest(),
                # The reviews the export read, as they stood.
                "reviews_sha256": reviews}
-    (run / "export.json").write_text(json.dumps(dict(summary, cases_by_key=states), indent=1) + "\n")
+    summary_text = json.dumps(dict(summary, cases_by_key=states), indent=1) + "\n"
+    # Serialize publication of benchmark_data.json and export.json under the run's publication lock,
+    # and recheck both the freeze and the current reviews digest under that lock so an older or
+    # partial export can never overwrite a newer export or interleave its two files with another.
+    with publishing(run):
+        try:
+            fresh = check_freeze(run, run / "martian")
+            verified_pin(run, fresh)
+            fresh_reviews = reviews_digest(run, freeze["tier"])
+        except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
+            sys.exit(f"cannot export this run: {error}")
+        keys = ("manifest_sha256", "golden_sha256", "benchmark_sha256", "tier", "max_input_tokens",
+                "assay_commit", "reviewer")
+        if any(fresh.get(k) != freeze.get(k) for k in keys):
+            sys.exit("cannot export this run: the freeze changed while this export was being built; "
+                     "nothing was written. Run export.py again.")
+        if fresh_reviews != reviews:
+            sys.exit("cannot export this run: the run's reviews changed while this export was being built; "
+                     "nothing was written. Run export.py again.")
+        out.mkdir(parents=True, exist_ok=True)
+        publish(out / "benchmark_data.json", written)
+        publish(run / "export.json", summary_text)
     print(f"{summary['reviewed']}/{summary['cases']} cases reviewed, {summary['comments']} comments as tool {tool}; "
           f"states {summary['review_states']}")
 

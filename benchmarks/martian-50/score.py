@@ -11,7 +11,7 @@ import subprocess
 import sys
 import tempfile
 from export import golden_urls, reviews_digest, tool_of
-from roster import check_freeze, frozen_json, judge_names
+from roster import (REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, publishing, report_generation, verify_report_pair as verify_report_pair)
 
 PROFILES = ("strict", "core", "all")
 # The pipeline steps a tool with discrete findings still goes through: grouping duplicates, then judging.
@@ -21,7 +21,6 @@ SAVED = ("dedup_groups.json", "evaluations.json")
 # Held by the one command scoring a judge in a run, from its endpoint check to its last write.
 LOCK = "scoring.lock"
 # Held by the command writing a run's reports, from its first write to its last.
-REPORTS = "results.lock"
 # The endpoint the benchmark's own pipeline calls its judges through, as its steps and its `.env.example`
 # name it: where the results it publishes for a judge were made.
 PUBLISHED_GATEWAY = "https://api.withmartian.com/v1"
@@ -215,27 +214,6 @@ def holding(folder, model):
         except BlockingIOError:
             sys.exit(f"another command is scoring {model} in this run; wait for it to end and run this again.")
         yield lock
-
-
-@contextlib.contextmanager
-def publishing(run):
-    """Hold the run's report lock while a command writes its reports. Commands scoring different judges
-    hold different judge locks, and each writes the run's report pair: without this lock the two
-    would write it through each other, and the two files of the pair could be left from different
-    commands, one judge's counts beside another's page. A second command waits for the first, as the
-    writing is short. Each file is written whole besides (`publish`)."""
-    with (run / REPORTS).open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        yield
-
-
-def publish(path, text):
-    """Write a report whole, as a temporary file renamed over the last: a reader of the pair gets the
-    one that stood or this one, and never a file half written. The temporary file is this process's
-    own and is not a report's name."""
-    temp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    temp.write_text(text)
-    os.replace(temp, path)
 
 
 def check_current_export(run, exported):
@@ -475,14 +453,17 @@ def main():
         else:
             states[name] = judge(run, martian, model, tool, data)
     results = results_for(run, martian, tool, models, exported, states)
-    # The pair is written under the run's report lock and each file whole: two commands, each scoring
-    # another judge of this run by `--judge`, leave one pair whole and never a page beside another's counts.
-    record = json.dumps(results, indent=1) + "\n"
+    # Both files share a deterministic generation ID and are switched together through one atomic
+    # generation symlink under the run's publication lock, so an interruption or concurrent reader
+    # never sees a new results.json paired with a previous results.md.
     page = markdown(results)
+    generation = report_generation(results, page)
+    results["report_generation"] = generation
+    record = json.dumps(results, indent=1) + "\n"
+    page = page + f"\nReport generation: `{generation}`\n"
     with publishing(run):
         check_current_export(run, exported)
-        publish(run / "results.json", record)
-        publish(run / "results.md", page)
+        publish_pair(run, "results", record, page, generation)
     print(page)
 
 

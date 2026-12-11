@@ -40,9 +40,10 @@ keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's h
   their two files were written by the scoring function once it had checked the folder's candidates
   against the export's; `own_judge.py --rescore` refuses such a folder.
 - `analysis/` holds the scripts that produced the comparison and the paired checks. `by_pr.py` holds
-  the paired test by pull request that `limits.py` and `paired.py` call. `compare.py`, `paired.py`,
-  `bootstrap.py`, `integrity.py` and `limits.py` are all under the rig's unit tests, each run on
-  runs recorded under a temporary `MARTIAN_RUNS`:
+  the paired test by pull request that `limits.py` and `paired.py` call, and `checks.py` holds the
+  shared label, judge-name, frozen-roster, judgment-provenance, report-generation and path-matching
+  checks. `compare.py`, `paired.py`, `bootstrap.py`, `integrity.py` and `limits.py` are all under
+  the rig's unit tests, each run on runs recorded under a temporary `MARTIAN_RUNS`:
 
   ```sh
   python3 analysis/compare.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
@@ -59,10 +60,14 @@ keycloak/keycloak#36880 and #37634 (cases 34 and 37), and 93 hold the record's h
   other strict golden comments in their place: a hit in a pull request one run never judged would
   count as the other's alone. `compare.py` prefers each run's own judge's report in the selected
   judge's folder, falling back to the run's root only where that folder holds none, verifies the
-  report's recorded model against `MARTIAN_JUDGE`, and checks judgment provenance against the
-  current export before reporting scores. `compare.py`, `limits.py` and `bootstrap.py` require
-  matching frozen base and head revisions across compared runs, and `bootstrap.py` requires every
-  pull request in the frozen roster to be judged. The three 6,000-token run directories hold the
+  report's recorded model against `MARTIAN_JUDGE` and its `report_generation` against its companion
+  Markdown when recorded. All four comparison scripts (`compare.py`, `bootstrap.py`, `limits.py` and
+  `paired.py`) reject duplicate labels and reserved `MARTIAN_JUDGE` folder names before loading runs,
+  require matching frozen base and head revisions and full non-skipped roster coverage, and validate
+  judgment provenance against each run's current export (`benchmark_data.json`, `judged.json` or
+  `candidates.json`, and `total_candidates`); `paired.py` and `limits.py` share complete-extension
+  and complete-path-component matching for omitted files, and `integrity.py` checks
+  `benchmark_data.json` against `export.json`'s `data_sha256`. The three 6,000-token run directories hold the
   exports made before an export recorded the tier, so `MARTIAN_TIER` names it for them; the six
   others record it. The defaults are these runs'.
 

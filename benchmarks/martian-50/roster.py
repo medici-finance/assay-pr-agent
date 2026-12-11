@@ -6,13 +6,19 @@ export and the scorer. Reads the benchmark's golden comments and PR metadata onl
 Also holds what the export and the scorer check a frozen run against, and the judges' folders.
 """
 import argparse
+import contextlib
 import datetime
+import fcntl
 import hashlib
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
+import uuid
 
 from review_output import REVIEWERS, load_reviewer
 
@@ -228,16 +234,141 @@ def check_freeze(run, martian):
     return freeze
 
 
+REPORTS = "results.lock"
+REPORT_GEN_RE = re.compile(r"^Report generation: `([0-9a-f]{64})`$", re.M)
+
+
+def valid_judge_id(model):
+    """Whether `model` is a plain model ID whose normalized results folder is a safe, non-hidden
+    directory name (never `.`, `..`, or dot-prefixed)."""
+    if not isinstance(model, str) or not re.fullmatch(r"[\w.\-\[\]/]+", model):
+        return False
+    name = model.replace("/", "_")
+    return bool(name) and name not in (".", "..") and not name.startswith(".")
+
+
 def judge_names(models):
-    """Each judge's folder under the scoring results, named for its model ID. Two IDs that differ
-    only in a slash and an underscore would share a folder, and one judge the other's saved
-    judgments, so that is refused."""
+    """Each judge's folder under the scoring results, named for its model ID. Reserved or hidden
+    folder names (`.`, `..`, dot-prefixed) and non-plain model IDs are refused, and two IDs that
+    differ only in a slash and an underscore would share a folder, so that is refused too."""
+    bad = [model for model in models if not valid_judge_id(model)]
+    if bad:
+        raise SystemExit(f"invalid judge model ID (cannot name a hidden or reserved directory): {', '.join(map(repr, bad))}")
     names = [model.replace("/", "_") for model in models]
     shared = sorted({name for name in names if names.count(name) > 1})
     if shared:
         clash = " and ".join(model for model, name in zip(models, names) if name in shared)
         raise SystemExit(f"judges share a results folder, so would share saved judgments: {clash}")
     return names
+
+
+@contextlib.contextmanager
+def publishing(run):
+    """Hold the run's publication lock while a command publishes export or report files. Commands
+    writing exports or scoring different judges share this lock so neither two exporters nor two
+    report writers nor an exporter and a scorer interleave file replacements."""
+    with (Path(run) / REPORTS).open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        yield
+
+
+def publish(path, text):
+    """Write a file whole, as a process-private temporary file renamed over the last: a reader gets
+    the one that stood or this one, never a file half written, and a failed write leaves no temp file."""
+    path = Path(path)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.{os.getpid()}.", suffix=".tmp", dir=path.parent)
+    temp = Path(name)
+    try:
+        with os.fdopen(fd, "w") as handle:
+            handle.write(text)
+        os.replace(temp, path)
+    except BaseException:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def report_generation(record, md_text):
+    """Deterministic SHA-256 generation ID shared by a report's JSON and Markdown pair."""
+    payload = json.dumps(record, sort_keys=True) + "\n" + md_text
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _ensure_symlink(path, target):
+    """Ensure `path` is a symlink pointing to `target`, replacing atomically only when needed."""
+    path = Path(path)
+    if path.is_symlink() and os.readlink(path) == target:
+        return
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp")
+    try:
+        os.symlink(target, tmp)
+        os.replace(tmp, path)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+
+
+def publish_pair(directory, stem, json_text, md_text, generation):
+    """Publish a JSON + Markdown report pair atomically through a single generation symlink switch.
+    Both files are staged in a fresh directory under `.<stem>.generations/`, then `.<stem>.current`
+    is switched with one atomic `os.replace`. Once `<stem>.json` and `<stem>.md` point through
+    `.<stem>.current`, every update switches both files simultaneously in that single rename."""
+    directory = Path(directory)
+    gens = directory / f".{stem}.generations"
+    gens.mkdir(parents=True, exist_ok=True)
+    stage = Path(tempfile.mkdtemp(prefix=f"{generation[:16]}-", dir=gens))
+    current = directory / f".{stem}.current"
+    tmp_link = None
+    switched = False
+    try:
+        (stage / f"{stem}.json").write_text(json_text)
+        (stage / f"{stem}.md").write_text(md_text)
+        tmp_link = directory / f".{stem}.current.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+        os.symlink(f".{stem}.generations/{stage.name}", tmp_link)
+        os.replace(tmp_link, current)
+        tmp_link = None
+        switched = True
+        _ensure_symlink(directory / f"{stem}.json", f".{stem}.current/{stem}.json")
+        _ensure_symlink(directory / f"{stem}.md", f".{stem}.current/{stem}.md")
+    except BaseException:
+        if tmp_link is not None:
+            tmp_link.unlink(missing_ok=True)
+        if not switched:
+            shutil.rmtree(stage, ignore_errors=True)
+        raise
+    for old in gens.iterdir():
+        if old.name != stage.name:
+            shutil.rmtree(old, ignore_errors=True)
+
+
+def link_report_pair(directory, stem, target_current):
+    """Point `directory`'s `<stem>.{json,md}` symlinks through `.<stem>.current` -> `target_current`,
+    so updates to `target_current` switch the linked pair atomically too."""
+    directory = Path(directory)
+    _ensure_symlink(directory / f".{stem}.current", target_current)
+    _ensure_symlink(directory / f"{stem}.json", f".{stem}.current/{stem}.json")
+    _ensure_symlink(directory / f"{stem}.md", f".{stem}.current/{stem}.md")
+
+
+def verify_report_pair(json_path, md_path, record=None):
+    """Verify that a report JSON + Markdown pair share one generation when either records one.
+    Legacy pairs written before `report_generation` existed pass when neither records one; if either
+    records a generation, both files must exist and match exactly."""
+    json_path, md_path = Path(json_path), Path(md_path)
+    if record is None:
+        record = json.loads(json_path.read_text())
+    json_gen = record.get("report_generation")
+    md_gen = None
+    if md_path.exists():
+        matches = REPORT_GEN_RE.findall(md_path.read_text())
+        if len(matches) > 1:
+            raise ValueError(f"{md_path.name} records multiple report generations")
+        if len(matches) == 1:
+            md_gen = matches[0]
+    if json_gen is None and md_gen is None:
+        return None
+    if not md_path.exists() or json_gen != md_gen:
+        raise ValueError(f"{json_path.name} ({json_gen}) and {md_path.name} ({md_gen}) do not match one report generation")
+    return json_gen
 
 
 def build(run, martian, rosters, tier, judges, max_input_tokens=None, own_judges=None):
@@ -381,8 +512,8 @@ def main():
     args = parser.parse_args()
     judges = args.judges or list(JUDGES)
     own_judges = args.own_judges or list(OWN_JUDGES)
-    if any(not re.fullmatch(r"[\w.\-\[\]/]+", judge) for judge in judges + own_judges):
-        parser.error("a judge is a plain model ID")
+    if any(not valid_judge_id(judge) for judge in judges + own_judges):
+        parser.error("a judge is a plain model ID and cannot name a hidden or reserved directory")
     if args.max_input_tokens is not None and args.max_input_tokens < 1:
         parser.error("--max-input-tokens is a whole number of tokens, one at the least")
     freeze = build(args.run, args.run / "martian", args.roster, args.tier, judges, args.max_input_tokens, own_judges)

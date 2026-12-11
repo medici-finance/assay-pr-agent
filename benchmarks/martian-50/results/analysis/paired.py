@@ -2,27 +2,29 @@
 
     python3 paired.py 'Sonnet 5.5=martian-50' 'Opus=martian-50-opus' 'Sol 6.2=martian-50-sol'
 
-Each argument names a run directory under MARTIAN_RUNS as `label=directory`; the first is the one
-the others are compared with. MARTIAN_JUDGE names the judge's folder. Each run's tier is read from
-its `export.json`, and from MARTIAN_TIER where an older export records none. A run whose receipts
-are fewer than its cases, or are of other cases than the first run's, is refused before anything is
-reported: two runs read without their receipts would compare as alike. So is a run whose judge judged
-other pull requests than the first run's, or judged other strict golden comments in their place: a
-hit in a pull request one run never judged would count as the other run's alone.
+Each argument names a run directory under MARTIAN_RUNS as `label=directory` (distinct labels); the
+first is the one the others are compared with. MARTIAN_JUDGE names the judge's folder. Each run's
+tier is read from its `export.json`, and from MARTIAN_TIER where an older export records none. Every
+run is checked against its frozen manifest and current export provenance before anything is reported:
+fewer receipts than cases, differing frozen revisions, stale judgments, missing or skipped pull
+requests, or differing strict golden comments are each refused.
 Recall is tested by pull request (`by_pr.py`), since a pull request's golden comments share a review.
 """
 import json
 import os
-from pathlib import Path, PurePosixPath
-import re
+from pathlib import Path
 import sys
 
 from by_pr import by_pull_request
+from checks import named_paths, parse_labeled_args, roster_of, same_path, validate_judge_name, verify_judgments
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
-RUNS = [tuple(argument.split("=", 1)) for argument in os.sys.argv[1:]] or [
-    ("Sonnet 5.5", "martian-50"), ("Opus", "martian-50-opus"), ("Sol 6.2", "martian-50-sol")]
-JUDGE = os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5")
+RUNS = parse_labeled_args(
+    os.sys.argv[1:],
+    defaults=[("Sonnet 5.5", "martian-50"), ("Opus", "martian-50-opus"), ("Sol 6.2", "martian-50-sol")],
+    kind="label",
+)
+JUDGE = validate_judge_name(os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5"))
 TIER = os.environ.get("MARTIAN_TIER", "regular")
 STRICT = {"bug", "security", "concurrency", "data", "api"}
 
@@ -53,16 +55,20 @@ def categories(folder):
     return lookup
 
 
-def judged(folder):
-    """A run's judgments under the strict profile, as `limits.py` reads them: the pull requests its
-    judge judged, with a skipped one left out, as no judgment was made of it; the golden comments it
-    found in them; and those it missed. The two together are the golden comments it judged: a run
-    that judges others in their place compares as another's equal."""
-    tool = export_of(folder)["tool"]
+def judged(folder, roster):
+    """A run's judgments under the strict profile after validating provenance and full roster
+    coverage against its current export."""
+    run = BASE / folder
+    export = export_of(folder)
+    tool = export["tool"]
+    evaluations = json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text())
+    verify_judgments(run, folder, JUDGE, export, evaluations, roster)
     cats = categories(folder)
     strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
     pull_requests, hit, missed = set(), set(), set()
-    for url, pr in json.loads((BASE / folder / f"scoring/results/{JUDGE}/evaluations.json").read_text()).items():
+    for url, pr in evaluations.items():
+        if tool not in pr:
+            continue
         row = pr[tool]
         if row.get("skipped"):
             continue
@@ -70,18 +76,6 @@ def judged(folder):
         hit |= {(url, t["golden_comment"]) for t in row["true_positives"] if strict(t)}
         missed |= {(url, f["golden_comment"]) for f in row["false_negatives"] if strict(f)}
     return pull_requests, hit, missed
-
-
-def same_path(a, b):
-    """Whether two paths match on complete path components: `config.ts` matches `src/config.ts`,
-    and not `src/myconfig.ts`."""
-    x, y = PurePosixPath(a).parts, PurePosixPath(b).parts
-    x = x[1:] if x and x[0] == "/" else x
-    y = y[1:] if y and y[0] == "/" else y
-    if not x or not y:
-        return False
-    short, long = (x, y) if len(x) <= len(y) else (y, x)
-    return long[-len(short):] == short
 
 
 def counted(runs, name):
@@ -92,14 +86,19 @@ def counted(runs, name):
             f"comment{'s' if comments != 1 else ''}")
 
 
-rec = {label: receipts(folder) for label, folder in RUNS}
 labels = [label for label, _ in RUNS]
+rec = {label: receipts(folder) for label, folder in RUNS}
 base = rec[labels[0]]
 for label in labels[1:]:
     if set(rec[label]) != set(base):
         sys.exit(f"{label} holds receipts for other cases than {labels[0]}: {len(set(rec[label]) ^ set(base))} keys differ. "
                  "Nothing is compared.")
-judgments = {label: judged(folder) for label, folder in RUNS}
+rosters = {label: roster_of(BASE / folder, folder) for label, folder in RUNS}
+for label in labels[1:]:
+    if rosters[label] != rosters[labels[0]]:
+        sys.exit(f"{label} froze different base or head revisions than {labels[0]}; only runs on the same frozen "
+                 "revisions can be compared.")
+judgments = {label: judged(folder, rosters[label]) for label, folder in RUNS}
 for label in labels[1:]:
     pull_requests, hit, missed = judgments[label]
     if pull_requests != judgments[labels[0]][0] or hit | missed != judgments[labels[0]][1] | judgments[labels[0]][2]:
@@ -134,10 +133,7 @@ examples = []
 for (url, text) in sorted(never):
     nwo_pr = url.split("github.com/")[1]
     key_prefix = nwo_pr.replace("/pull/", "_").replace("/", "_")
-    # A file's whole extension: `component.tsx` is not read as `component.ts`. The longest extensions
-    # come first, and the extension must end where the file's name does.
-    paths = set(re.findall(r"[\w./-]+\.(?:tsx|jsx|swift|scala|svelte|yaml|yml|java|json|php|vue|sql|sh|md|py|ts|js|go|rs|cs|kt|rb)(?!\w)",
-                           text))
+    paths = named_paths(text)
     if not paths:
         continue
     named += 1

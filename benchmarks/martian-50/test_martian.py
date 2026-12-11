@@ -470,6 +470,29 @@ class Roster(unittest.TestCase):
                 self.assertEqual(stopped.exception.code, 2)
                 self.assertIn("a judge is a plain model ID", printed.getvalue())
 
+    def test_reserved_and_hidden_judge_directories_are_refused(self):
+        for bad in (".", "..", "./model", "../model", ".hidden", ""):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit) as stopped:
+                roster.judge_names([bad])
+            self.assertIn("invalid judge model ID", str(stopped.exception))
+        # CLI refuses reserved and hidden directory names on both --judge and --own-judge.
+        with tempfile.TemporaryDirectory() as tmp:
+            for flag in ("--judge", "--own-judge"):
+                for bad in (".", "..", ".hidden"):
+                    with self.subTest(flag=flag, bad=bad),                             patch.object(sys, "argv", ["roster.py", tmp, flag, bad]),                             contextlib.redirect_stderr(io.StringIO()) as err,                             self.assertRaises(SystemExit) as stopped:
+                        roster.main()
+                    self.assertEqual(stopped.exception.code, 2)
+                    self.assertIn("cannot name a hidden or reserved directory", err.getvalue())
+            # own_judge.py refuses reserved/hidden model IDs even on legacy runs with no frozen own_judges.
+            run_dir, _, _, _ = Scoring().exported(tmp, own_judges=[])
+            fr = json.loads((run_dir / "freeze.json").read_text())
+            fr.pop("own_judges", None)
+            (run_dir / "freeze.json").write_text(json.dumps(fr))
+            for bad in (".", "..", ".hidden"):
+                with self.subTest(own_judge_bad=bad),                         patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore", "--model", bad]),                         self.assertRaises(SystemExit) as stopped:
+                    own_judge.main()
+                self.assertIn("invalid judge model ID", str(stopped.exception))
+
     def test_endpoint_and_subscription_judges_cannot_share_a_results_folder(self):
         with tempfile.TemporaryDirectory() as tmp:
             martian = Path(tmp, "martian")
@@ -813,6 +836,83 @@ class Export(unittest.TestCase):
                 export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
 
 
+    def test_export_refuses_mismatched_assay_pin_and_mismatched_receipt_model(self):
+        # Replacement assay-pin.json + matching replacement review from another Assay commit:
+        # export must require assay-pin.json to match freeze.json rather than verifying against
+        # the replacement pin and labeling the export with the frozen commit.
+        other_commit = "9" * 40
+        other_pin = {"commit": other_commit, "tag": None, "blobs": {}}
+        (self.run / "assay-pin.json").write_text(json.dumps(other_pin))
+        for case in self.manifest:
+            report = {"state": "reviewed", "findings": [{"path": "src/a.py", "line": 3, "title": "T", "message": "M."}],
+                      "benchmark": {"model": "claude-sonnet-5-5", "requested_tier": "regular",
+                                    "assay_commit": other_commit, "assay_tag": None}}
+            review_output.record_review(self.run / "regular", export.key_of(case), report,
+                                        {"repo": "r", "base": "b", "head": "h", "pr_number": 1}, self.agent)
+        with self.assertRaisesRegex(ValueError, "not the frozen Assay revision"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+        with patch.object(sys, "argv", ["export.py", str(self.run)]), self.assertRaises(SystemExit) as stopped:
+            export.main()
+        self.assertIn("not the frozen Assay revision", str(stopped.exception))
+        # Mismatched assay_tag when freeze records assay_tag is also refused.
+        fr = json.loads((self.run / "freeze.json").read_text())
+        fr["assay_tag"] = "v0.13.0"
+        (self.run / "freeze.json").write_text(json.dumps(fr))
+        (self.run / "assay-pin.json").write_text(json.dumps(PIN))  # tag=None != v0.13.0
+        with self.assertRaisesRegex(ValueError, "not the frozen Assay tag"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+        fr.pop("assay_tag")
+        (self.run / "freeze.json").write_text(json.dumps(fr))
+        # Receipt from another model at the same Assay commit and tier is also refused.
+        opus_agent = "assay-regular-claude-opus-4-5"
+        for case in self.manifest:
+            report = {"state": "reviewed", "findings": [], "benchmark": {
+                "model": "claude-opus-4-5", "requested_tier": "regular", "assay_commit": COMMIT, "assay_tag": None}}
+            review_output.record_review(self.run / "regular", export.key_of(case), report,
+                                        {"repo": "r", "base": "b", "head": "h", "pr_number": 1}, opus_agent)
+        with self.assertRaisesRegex(ValueError, "not the frozen reviewer"):
+            export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+
+    def test_export_serializes_publication_and_refuses_stale_snapshot_under_lock(self):
+        # 1. Partial review exists; partial exporter reads snapshot, pauses before publishing(run).
+        #    Meanwhile the second review lands and a complete export publishes.
+        #    When the partial exporter enters publishing(run), it must refuse and leave the complete
+        #    export's benchmark_data.json and export.json intact.
+        reviewed(self.run, export.key_of(self.manifest[0]), [{"path": "src/a.py", "line": 3, "title": "A", "message": "One."}], self.agent)
+        real_pub = export.publishing
+        injected = {"done": False}
+        @contextlib.contextmanager
+        def racing_pub(run):
+            if not injected["done"]:
+                injected["done"] = True
+                reviewed(self.run, export.key_of(self.manifest[1]), [{"path": "src/b.py", "line": 5, "title": "B", "message": "Two."}], self.agent)
+                with patch.object(export, "publishing", real_pub), patch.object(sys, "argv", ["export.py", str(self.run)]),                         contextlib.redirect_stdout(io.StringIO()):
+                    export.main()
+            with real_pub(run):
+                yield
+        with patch.object(export, "publishing", racing_pub),                 patch.object(sys, "argv", ["export.py", str(self.run), "--allow-incomplete"]),                 self.assertRaises(SystemExit) as stopped:
+            export.main()
+        self.assertIn("reviews changed while this export was being built; nothing was written", str(stopped.exception))
+        # The complete export remains intact and consistent.
+        summary = json.loads((self.run / "export.json").read_text())
+        self.assertEqual((summary["reviewed"], summary["comments"]), (2, 2))
+        self.assertEqual(summary["data_sha256"], hashlib.sha256((self.run / "scoring/results/benchmark_data.json").read_bytes()).hexdigest())
+        # 2. Holding results.lock blocks a concurrent exporter until released.
+        holder = lock_holder(self, self.run / "results.lock")
+        done = threading.Event()
+        def run_export():
+            with patch.object(sys, "argv", ["export.py", str(self.run)]), contextlib.redirect_stdout(io.StringIO()):
+                export.main()
+            done.set()
+        worker = threading.Thread(target=run_export)
+        worker.start()
+        self.addCleanup(worker.join)
+        self.assertFalse(done.wait(0.3))
+        holder.kill()
+        holder.wait()
+        self.assertTrue(done.wait(20))
+
+
 class Scoring(unittest.TestCase):
     def test_findings_go_to_the_judge_as_written(self):
         data = {"u1": {"reviews": [{"tool": "t", "review_comments": [{"path": "a", "line": 1, "body": "First."}]},
@@ -1092,26 +1192,34 @@ class Scoring(unittest.TestCase):
                 (folder / "evaluations.json").write_text(json.dumps({url: {tool: {"tp": 1, "fp": 1}} for url in urls[:2]}))
                 (folder / "judged.json").write_text(json.dumps(score.candidate_digests(data, tool)))
                 (folder / "judge.json").write_text(json.dumps({"model": model} | recorded))
-            # Each command writes each file of its pair inside the run's report lock, and writes it
-            # whole: a report written outside the lock, or written in place, is refused here.
+            # Each command publishes its report pair inside the run's publication lock through one
+            # atomic generation switch: a write outside the lock is refused here.
             held, written = [], []
-            locking, writing = score.publishing, score.publish
+            locking, writing_pair, linking_pair = score.publishing, score.publish_pair, score.link_report_pair
             @contextlib.contextmanager
             def publishing(run):
                 with locking(run):
                     held.append(run)
                     yield
                     held.pop()
-            def publish(path, text):
-                self.assertTrue(held, f"{path.name} is written outside the run's report lock")
-                written.append(path.name)
-                writing(path, text)
+            def publish_pair(directory, stem, json_text, md_text, generation):
+                self.assertTrue(held, f"{stem} is published outside the run's report lock")
+                written.extend([f"{stem}.json", f"{stem}.md"])
+                writing_pair(directory, stem, json_text, md_text, generation)
+            def link_report_pair(directory, stem, target_current):
+                self.assertTrue(held, f"{stem} is linked outside the run's report lock")
+                linking_pair(directory, stem, target_current)
             for script, module, pair in (("score.py", score, {"results.json", "results.md"}),
                                          ("own_judge.py", own_judge, {"own-results.json", "own-results.md"})):
                 written.clear()
-                with self.subTest(command=script), patch.object(module, "publishing", publishing), \
-                        patch.object(module, "publish", publish), patch.object(sys, "argv", [script, str(run_dir), "--rescore"]), \
-                        contextlib.redirect_stdout(io.StringIO()):
+                ctx = contextlib.ExitStack()
+                with self.subTest(command=script), ctx:
+                    ctx.enter_context(patch.object(module, "publishing", publishing))
+                    ctx.enter_context(patch.object(module, "publish_pair", publish_pair))
+                    if hasattr(module, "link_report_pair"):
+                        ctx.enter_context(patch.object(module, "link_report_pair", link_report_pair))
+                    ctx.enter_context(patch.object(sys, "argv", [script, str(run_dir), "--rescore"]))
+                    ctx.enter_context(contextlib.redirect_stdout(io.StringIO()))
                     module.main()
                 self.assertEqual(set(written), pair)
                 self.assertTrue(all((run_dir / name).exists() for name in pair))
@@ -1617,6 +1725,79 @@ class Scoring(unittest.TestCase):
             self.assertEqual((built["judges"]["openai_gpt-5.2"]["all_cases"]["cases"],
                               built["judges"]["openai_gpt-5.2"]["all_cases"]["unjudged"]), (50, 0))
 
+    def test_report_pairs_switch_atomically_and_carry_matching_generation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            judge = "openai/gpt-5.2"
+            run_dir, martian, tool, data = self.exported(tmp, judges=[judge], own_judges=["claude-sonnet-5-5"])
+            urls = sorted(data)
+            ep_folder = run_dir / "scoring/results" / judge.replace("/", "_")
+            ep_folder.mkdir()
+            (ep_folder / "evaluations.json").write_text(json.dumps({url: {tool: {"tp": 1, "fp": 1}} for url in urls[:2]}))
+            (ep_folder / "judged.json").write_text(json.dumps(score.candidate_digests(data, tool)))
+            (ep_folder / "judge.json").write_text(json.dumps({"model": judge, "base_url": "https://judge.invalid/v1"}))
+            own_folder = run_dir / "scoring/results/claude-sonnet-5-5"
+            own_folder.mkdir()
+            (own_folder / "evaluations.json").write_text(json.dumps({url: {tool: {"tp": 1, "fp": 0}} for url in urls[:2]}))
+            (own_folder / "judged.json").write_text(json.dumps(score.candidate_digests(data, tool)))
+            (own_folder / "judge.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            # First publish creates symlinks through .results.current and embeds matching generation IDs.
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            gen1 = score.verify_report_pair(run_dir / "results.json", run_dir / "results.md")
+            self.assertRegex(gen1, r"^[0-9a-f]{64}$")
+            self.assertTrue((run_dir / "results.json").is_symlink())
+            self.assertTrue((run_dir / "results.md").is_symlink())
+            # Second publish (updated evaluations) flips BOTH files with a single os.replace on .results.current.
+            (ep_folder / "evaluations.json").write_text(json.dumps({url: {tool: {"tp": 2, "fp": 0}} for url in urls[:2]}))
+            replaces = []
+            real_replace = os.replace
+            def track_replace(src, dst):
+                replaces.append(Path(dst).name)
+                return real_replace(src, dst)
+            with patch.object(os, "replace", track_replace),                     patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]),                     contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            self.assertEqual(replaces, [".results.current"])
+            gen2 = score.verify_report_pair(run_dir / "results.json", run_dir / "results.md")
+            self.assertNotEqual(gen1, gen2)
+            # An interruption before os.replace switches leaves gen2 untouched on disk.
+            (ep_folder / "evaluations.json").write_text(json.dumps({url: {tool: {"tp": 3, "fp": 0}} for url in urls[:2]}))
+            def abort_replace(src, dst):
+                raise RuntimeError("interrupted before switch")
+            with patch.object(os, "replace", abort_replace),                     patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]),                     self.assertRaises(RuntimeError):
+                score.main()
+            self.assertEqual(score.verify_report_pair(run_dir / "results.json", run_dir / "results.md"), gen2)
+            self.assertEqual(len(list((run_dir / ".results.generations").iterdir())), 1)
+            # verify_report_pair rejects mixed JSON/MD generations, missing MD, and duplicate generation lines.
+            mixed = Path(tmp, "mixed")
+            mixed.mkdir()
+            (mixed / "results.json").write_text(json.dumps({"report_generation": gen1}))
+            (mixed / "results.md").write_text(f"# Old\n\nReport generation: `{gen2}`\n")
+            with self.assertRaisesRegex(ValueError, "do not match one report generation"):
+                score.verify_report_pair(mixed / "results.json", mixed / "results.md")
+            (mixed / "results.md").unlink()
+            with self.assertRaisesRegex(ValueError, "do not match one report generation"):
+                score.verify_report_pair(mixed / "results.json", mixed / "results.md")
+            (mixed / "results.md").write_text(f"Report generation: `{gen1}`\nReport generation: `{gen1}`\n")
+            with self.assertRaisesRegex(ValueError, "multiple report generations"):
+                score.verify_report_pair(mixed / "results.json", mixed / "results.md")
+            # Legacy pair with no generation on either side still passes.
+            (mixed / "results.json").write_text(json.dumps({"tool": tool}))
+            (mixed / "results.md").write_text("# Legacy\n")
+            self.assertIsNone(score.verify_report_pair(mixed / "results.json", mixed / "results.md"))
+            # Subscription report (alone=True): second publish switches BOTH folder and run pairs in one rename.
+            with patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]), contextlib.redirect_stdout(io.StringIO()):
+                own_judge.main()
+            own_gen1 = score.verify_report_pair(own_folder / "own-results.json", own_folder / "own-results.md")
+            self.assertEqual(score.verify_report_pair(run_dir / "own-results.json", run_dir / "own-results.md"), own_gen1)
+            (own_folder / "evaluations.json").write_text(json.dumps({url: {tool: {"tp": 2, "fp": 0}} for url in urls[:2]}))
+            replaces.clear()
+            with patch.object(os, "replace", track_replace),                     patch.object(sys, "argv", ["own_judge.py", str(run_dir), "--rescore"]),                     contextlib.redirect_stdout(io.StringIO()):
+                own_judge.main()
+            self.assertEqual(replaces, [".own-results.current"])
+            own_gen2 = score.verify_report_pair(own_folder / "own-results.json", own_folder / "own-results.md")
+            self.assertNotEqual(own_gen1, own_gen2)
+            self.assertEqual(score.verify_report_pair(run_dir / "own-results.json", run_dir / "own-results.md"), own_gen2)
+
     def test_a_stale_scorer_does_not_overwrite_a_newer_export_s_report(self):
         with tempfile.TemporaryDirectory() as tmp:
             judge = "openai/gpt-5.2"
@@ -1931,7 +2112,8 @@ class Scoring(unittest.TestCase):
                 self.assertIn(f"judged by Claude Code {model}\n", reports[model]["own-results.md"].decode())
             self.assertEqual(sorted(path.name for path in run_dir.iterdir() if path.name.startswith("own-results")), [])
             self.assertEqual(sorted(path.name for path in (run_dir / "scoring/results" / models[0]).iterdir()),
-                             ["evaluations.json", "judge.json", "judged.json", "own-results.json", "own-results.md", "scoring.lock"])
+                             [".own-results.current", ".own-results.generations", "evaluations.json", "judge.json",
+                              "judged.json", "own-results.json", "own-results.md", "scoring.lock"])
 
     def test_our_judge_is_one_the_run_froze_before_its_first_review(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2317,10 +2499,7 @@ class Analysis(unittest.TestCase):
             path.write_text(json.dumps(evaluations))
             refused = self.command("paired.py", root, "A=a", "C=c")
             self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-            self.assertEqual(refused.stderr.strip(),
-                             "C: its judge judged 1 pull request and 1 strict golden comment where A's judged 2 pull requests and "
-                             "2 strict golden comments. A hit in a pull request one run never judged would count as the other's alone. "
-                             "Nothing is compared.")
+            self.assertIn("c: judge's evaluations cover 1 of 2 exported cases", refused.stderr)
             # One whose judge judged other strict golden comments in their place, a pull request to each.
             self.recorded(root, "d", "regular", cases)
             path = root / "d/martian/offline/golden_comments/one.json"
@@ -2333,10 +2512,10 @@ class Analysis(unittest.TestCase):
                              "D: its judge judged 2 pull requests and 1 strict golden comment where A's judged 2 pull requests and "
                              "2 strict golden comments. A hit in a pull request one run never judged would count as the other's alone. "
                              "Nothing is compared.")
-            # The first run is read by the same rule: named second, its skipped pull request is refused as the other's was.
+            # The first run is read by the same rule: named first, its skipped pull request is refused too.
             refused = self.command("paired.py", root, "C=c", "A=a")
             self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-            self.assertIn("A: its judge judged 2 pull requests and 2 strict golden comments where C's judged 1 pull request and 1 strict golden comment", refused.stderr)
+            self.assertIn("c: judge's evaluations cover 1 of 2 exported cases", refused.stderr)
             # A pull request with no strict golden comment: skipping it leaves the strict golden comments
             # the same, and the run is still refused because its judge judged fewer pull requests.
             self.recorded(root, "g", "regular", cases)
@@ -2353,10 +2532,7 @@ class Analysis(unittest.TestCase):
             epath.write_text(json.dumps(ev))
             refused = self.command("paired.py", root, "G=g", "H=h")
             self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-            self.assertEqual(refused.stderr.strip(),
-                             "H: its judge judged 1 pull request and 1 strict golden comment where G's judged 2 pull requests and "
-                             "1 strict golden comment. A hit in a pull request one run never judged would count as the other's alone. "
-                             "Nothing is compared.")
+            self.assertIn("h: judge's evaluations cover 1 of 2 exported cases", refused.stderr)
 
     def test_a_comparison_names_its_baseline_and_calls_its_control_what_it_matches(self):
         a, b, c = "In src/auth/login.py the token is never checked.", "The cache key in src/cache.py is never cleared.", "The lock in src/lock.py is never taken."
@@ -2568,7 +2744,7 @@ class Analysis(unittest.TestCase):
                 ep.write_text(json.dumps(ev))
             refused = self.command("bootstrap.py", root, "A=a", "B=b")
             self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-            self.assertIn("judged 1 of 2 pull requests in the frozen roster (1 missing, 0 unexpected)", refused.stderr)
+            self.assertIn("evaluations cover 1 of 2 exported cases (2 in manifest; 1 missing, 0 unexpected)", refused.stderr)
             # Skipped PRs also count as unjudged and are refused.
             self.recorded(root, "c", "regular", cases, found=[c1])
             ep = root / "c/scoring/results/judge/evaluations.json"
@@ -2577,7 +2753,7 @@ class Analysis(unittest.TestCase):
             ep.write_text(json.dumps(ev))
             refused = self.command("bootstrap.py", root, "C=c", "C2=c")
             self.assertEqual((refused.returncode, refused.stdout), (1, ""))
-            self.assertIn("judged 1 of 2 pull requests in the frozen roster (1 missing, 0 unexpected)", refused.stderr)
+            self.assertIn("evaluations cover 1 of 2 exported cases (2 in manifest; 1 missing, 0 unexpected)", refused.stderr)
             # Runs frozen on different revisions are refused before bootstrapping.
             self.recorded(root, "d", "regular", cases, found=[c1])
             self.recorded(root, "e", "regular", cases, found=[c2])
@@ -2587,6 +2763,124 @@ class Analysis(unittest.TestCase):
             refused = self.command("bootstrap.py", root, "D=d", "E=e")
             self.assertEqual((refused.returncode, refused.stdout), (1, ""))
             self.assertIn("E froze different pull requests or revisions than D", refused.stderr)
+
+    def test_analysis_scripts_reject_stale_judgments_incomplete_coverage_duplicate_labels_and_partial_paths(self):
+        a = "In config.ts the flag is inverted."
+        b = "In src/component.pyx the buffer overflows."
+        c = "In mobile/user.scss the rule is shadowed."
+        cases_base = [
+            (sha("head 1"), ["src/myconfig.ts", "src/component.pyx", "app/assets/stylesheets/mobile/user.scss"], [a, b, c]),
+            (sha("head 2"), ["src/config.ts"], ["In config.ts the timeout is zero."]),
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            for name, limit, found in (
+                ("a1", 6000, ()), ("a2", 6000, ()), ("a3", 6000, ()),
+                ("b1", 40000, (a, b, c, "In config.ts the timeout is zero.")),
+                ("b2", 40000, (a,)), ("b3", 40000, (c,)),
+            ):
+                self.recorded(root, name, "regular", cases_base, limit=limit, found=found, assay=COMMIT)
+            # 1. limits.py: file attribution uses complete path components and whole extensions (including .scss)
+            #    and prints the actual PR count (not hardcoded 50).
+            lim_ok = self.command("limits.py", root, "6k=a1,a2,a3", "40k=b1,b2,b3")
+            self.assertEqual((lim_ok.returncode, lim_ok.stderr), (0, ""), lim_ok.stderr)
+            self.assertIn("over 2 pull requests.", lim_ok.stdout)
+            # For Sonnet (b1 vs a1): 4 gained total; pull/1 has myconfig.ts (NOT matching config.ts),
+            # component.pyx (NOT a known extension), mobile/user.scss (MATCHES app/.../mobile/user.scss),
+            # and pull/2 has src/config.ts (MATCHES config.ts) -> exactly 2 gained comments name a left-out file.
+            gained_tbl = lim_ok.stdout.split("The golden comments gained and lost, and where:")[1].split("## C.")[0]
+            sonnet_row = [line for line in gained_tbl.splitlines() if line.strip().startswith("Sonnet 5.5")][0]
+            # columns: reviewer(Sonnet 5.5), gained=4, in_left_out=4, alike=0, name_a_left_out_file=2, lost=0, found_again=0 of 0
+            cols = sonnet_row.split()
+            self.assertEqual(cols[2:7], ["4", "4", "0", "2", "0"], sonnet_row)
+            # 2. Duplicate labels rejected BEFORE loading runs across bootstrap.py, compare.py, paired.py, limits.py.
+            for script, args in (
+                ("bootstrap.py", ("Same=a1", "Same=a2")),
+                ("compare.py", ("Same=a1", "Same=a2")),
+                ("paired.py", ("Same=a1", "Same=a2")),
+                ("limits.py", ("Same=a1,a2,a3", "Same=b1,b2,b3")),
+            ):
+                dup = self.command(script, root, *args)
+                self.assertEqual((dup.returncode, dup.stdout), (1, ""))
+                self.assertIn("duplicate", dup.stderr)
+            # 3. Reserved/hidden MARTIAN_JUDGE rejected across all four scripts.
+            for script, args in (
+                ("bootstrap.py", ("A=a1", "B=a2")),
+                ("compare.py", ("A=a1", "B=a2")),
+                ("paired.py", ("A=a1", "B=a2")),
+                ("limits.py", ("6k=a1,a2,a3", "40k=b1,b2,b3")),
+            ):
+                bad_j = self.command(script, root, *args, MARTIAN_JUDGE="..")
+                self.assertEqual((bad_j.returncode, bad_j.stdout), (1, ""))
+                self.assertIn("invalid MARTIAN_JUDGE", bad_j.stderr)
+            # 4. Stale judgments: re-export b1 with updated comments while leaving evaluations/judged.json stale.
+            bd_path = root / "b1/scoring/results/benchmark_data.json"
+            bd = json.loads(bd_path.read_text())
+            bd["https://github.com/octo/cat/pull/1"]["reviews"][0]["review_comments"][0]["body"] = "Changed finding."
+            bd_bytes = (json.dumps(bd, indent=2) + "\n").encode()
+            bd_path.write_bytes(bd_bytes)
+            exp = json.loads((root / "b1/export.json").read_text())
+            exp["data_sha256"] = hashlib.sha256(bd_bytes).hexdigest()
+            (root / "b1/export.json").write_text(json.dumps(exp))
+            for script, args in (
+                ("bootstrap.py", ("A=a1", "B=b1")),
+                ("paired.py", ("A=a1", "B=b1")),
+                ("limits.py", ("6k=a1,a2,a3", "40k=b1,b2,b3")),
+            ):
+                stale = self.command(script, root, *args)
+                self.assertEqual((stale.returncode, stale.stdout), (1, ""), f"{script} accepted stale judgments")
+                self.assertIn("another export than the current one", stale.stderr)
+            # integrity.py refuses benchmark_data.json mismatching export.json's data_sha256.
+            exp["data_sha256"] = "0" * 64
+            (root / "b1/export.json").write_text(json.dumps(exp))
+            bad_int = self.command("integrity.py", root, str(root / "b1"))
+            self.assertEqual((bad_int.returncode, bad_int.stdout), (1, ""))
+            self.assertIn("does not match export.json's data_sha256", bad_int.stderr)
+            # 5. Incomplete coverage when EVERY run skips the exact same PR is still refused by limits, bootstrap, paired.
+            for name in ("a1", "a2", "a3"):
+                ep = root / name / "scoring/results/judge/evaluations.json"
+                ev = json.loads(ep.read_text())
+                ev["https://github.com/octo/cat/pull/2"][f"t-{name}"]["skipped"] = True
+                ep.write_text(json.dumps(ev))
+            for script, args in (
+                ("limits.py", ("6k=a1,a2,a3",)),
+                ("bootstrap.py", ("A=a1", "B=a2")),
+                ("paired.py", ("A=a1", "B=a2")),
+            ):
+                inc = self.command(script, root, *args)
+                self.assertEqual((inc.returncode, inc.stdout), (1, ""), f"{script} accepted shared skipped PR")
+                self.assertIn("evaluations cover 1 of 2 exported cases", inc.stderr)
+            # 6. paired.py refuses differing frozen base revisions even on matching heads/URLs,
+            #    and bootstrap.py refuses differing strict golden comments on matching rosters.
+            self.recorded(root, "r1", "regular", cases_base)
+            self.recorded(root, "r2", "regular", cases_base)
+            m = json.loads((root / "r2/manifest.json").read_text())
+            m[0]["base"] = sha("other base 1")
+            (root / "r2/manifest.json").write_text(json.dumps(m))
+            bad_rev = self.command("paired.py", root, "R1=r1", "R2=r2")
+            self.assertEqual((bad_rev.returncode, bad_rev.stdout), (1, ""))
+            self.assertIn("froze different base or head revisions", bad_rev.stderr)
+            self.recorded(root, "g1", "regular", cases_base)
+            self.recorded(root, "g2", "regular", [(sha("head 1"), [], ["Other golden."]), (sha("head 2"), [], ["In config.ts the timeout is zero."])])
+            bad_g = self.command("bootstrap.py", root, "G1=g1", "G2=g2")
+            self.assertEqual((bad_g.returncode, bad_g.stdout), (1, ""))
+            self.assertIn("different strict golden comments", bad_g.stderr)
+            # 7. compare.py refuses mixed own-results.json / own-results.md report generations.
+            self.recorded(root, "c1", "regular", cases_base)
+            (root / "c1/martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+            (root / "c1/martian/offline/analysis/score_profiles.py").write_text(
+                "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\n"
+                "def _load_golden_categories(p): return {}\n"
+            )
+            own_rep = {"tool": "t-c1", "judge": {"provider": "claude", "model": "judge"}, "cases": 2, "unjudged": 0,
+                       "report_generation": "a" * 64,
+                       "profiles": {p: {"tp": 0, "fp": 0, "fn": 4} for p in ("strict", "core", "all")}}
+            (root / "c1/scoring/results/judge/own-results.json").write_text(json.dumps(own_rep))
+            (root / "c1/scoring/results/judge/own-results.md").write_text(f"# Mixed\n\nReport generation: `{'b' * 64}`\n")
+            mixed_c = self.command("compare.py", root, "C1=c1")
+            self.assertEqual((mixed_c.returncode, mixed_c.stdout), (1, ""))
+            self.assertIn("do not match one report generation", mixed_c.stderr)
 
     def test_an_integrity_report_reads_the_receipts_of_the_export_s_tier_and_an_empty_sample(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -2721,6 +3015,21 @@ class Runner(unittest.TestCase):
             run.cases.clear()
             run.main()
             self.assertEqual(review.call_count, 50)
+
+    def test_a_run_whose_assay_pin_differs_from_the_freeze_is_refused(self):
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)"), patch.object(run, "review") as review, \
+                patch.object(sys, "argv", ["run.py"]):
+            self.frozen(Path(tmp), sonnet)
+            fr = json.loads((Path(tmp) / "freeze.json").read_text())
+            fr["assay_commit"] = "a" * 40
+            (Path(tmp) / "freeze.json").write_text(json.dumps(fr))
+            with self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertIn("assay-pin.json differs from the frozen Assay revision", str(stopped.exception))
+            review.assert_not_called()
 
     def test_the_cases_reviewed_are_those_of_the_manifest_checked_against_the_freeze(self):
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
@@ -3130,6 +3439,7 @@ class Runner(unittest.TestCase):
             (run / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-opus-4-5"}))
             freeze = json.loads((run / "freeze.json").read_text())
             freeze["cases"] = 1
+            freeze["assay_commit"] = "c" * 40
             freeze["manifest_sha256"] = sha((run / "manifest.json").read_text())
             freeze["golden_sha256"] = sha((run / "golden.json").read_text())
             (run / "freeze.json").write_text(json.dumps(freeze))

@@ -92,6 +92,13 @@ def main():
     # that were never frozen, and the run could not be scored.
     if hashlib.sha256(manifest).hexdigest() != freeze["manifest_sha256"]:
         sys.exit("the manifest differs from the frozen roster. Restore it, or prepare a new run directory.")
+    if "assay_commit" in freeze:
+        try:
+            pin = json.loads((root / "assay-pin.json").read_text())
+        except (OSError, json.JSONDecodeError) as error:
+            sys.exit(f"assay-pin.json in this run cannot be read ({error}). Prepare a new run directory.")
+        if pin.get("commit") != freeze["assay_commit"] or ("assay_tag" in freeze and pin.get("tag") != freeze["assay_tag"]):
+            sys.exit("assay-pin.json differs from the frozen Assay revision. Restore it, or prepare a new run directory.")
     # The tier and the prompt limit every review of this run runs within, read once here and given to
     # each, so that a freeze edited while the run goes on changes no review the runner starts.
     tier, limit = freeze.get("tier"), freeze.get("max_input_tokens")

@@ -18,7 +18,6 @@ scores, and the same pair is at the run's root where the run froze at most one s
 """
 import argparse
 import asyncio
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -26,9 +25,10 @@ import subprocess
 import sys
 from types import SimpleNamespace
 
-from roster import OWN_JUDGES, check_freeze
+from roster import OWN_JUDGES, check_freeze, judge_names
 from score import (SAVED, candidates, candidate_digests, check_current_export, checked_export, copy_golden, forget_stale,
-                   holding, load_scorer, publish, publishing, saved_digests, scopes, stale_cases, summarise)
+                   holding, link_report_pair, load_scorer, publish_pair, publishing, report_generation, saved_digests, scopes,
+                   stale_cases, summarise)
 
 # What a judge call keeps from the operator's environment: the login's own settings, and no key.
 KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CLAUDE_CONFIG_DIR", "TMPDIR", "SSL_CERT_FILE", "HTTPS_PROXY", "NO_PROXY")
@@ -192,7 +192,6 @@ def score(run, folder, model, tool, evaluations, frozen, alone, exported):
     results = {"tool": tool, "judge": {"provider": "claude", "model": model, "frozen": frozen}}
     results |= summarise(evaluations, scorer, categories, tool, urls)
     results |= {"overlap_free_cases": len(free), "overlap_free": summarise(evaluations, scorer, categories, tool, free)}
-    record = json.dumps(results, indent=1) + "\n"
     table = ["| Profile | TP | FP | FN | Precision | Recall | F1 |", "|---|---|---|---|---|---|---|"]
     lines = [f"# Martian offline: {tool}, judged by Claude Code {model}", "",
              f"{results['cases']} cases judged, {results['unjudged']} unjudged; cases with judge errors: "
@@ -210,12 +209,19 @@ def score(run, folder, model, tool, evaluations, frozen, alone, exported):
         lines += [f"| {profile} | {row['tp']} | {row['fp']} | {row['fn']} | {row['precision']:.1%} | {row['recall']:.1%} | "
                   f"{row['f1']:.1%} |" for profile, row in results["overlap_free"]["profiles"].items() if row]
     page = "\n".join(lines) + "\n"
+    generation = report_generation(results, page)
+    results["report_generation"] = generation
+    record = json.dumps(results, indent=1) + "\n"
+    page = page + f"\nReport generation: `{generation}`\n"
     with publishing(run):
         check_current_export(run, exported)
-        for at in [folder] + ([run] if alone else []):
-            publish(at / "own-results.json", record)
-            publish(at / "own-results.md", page)
-    print("\n".join(lines))
+        publish_pair(folder, "own-results", record, page, generation)
+        if alone:
+            if folder.is_relative_to(run):
+                link_report_pair(run, "own-results", f"{folder.relative_to(run).as_posix()}/.own-results.current")
+            else:
+                publish_pair(run, "own-results", record, page, generation)
+    print(page, end="")
 
 
 def positive(text):
@@ -241,12 +247,14 @@ def main():
     # Children run from the run's scoring directory, so no path built from it can be relative.
     run = args.run.resolve()
     freeze = check_freeze(run, run / "martian")
-    # Before the export is read, a judge is judged, or one is rescored: the judge is the run's, frozen.
+    # Validate the model ID before using it as a directory name (even on legacy runs with no frozen
+    # own_judges list), then confirm it is in the freeze when the freeze names one.
+    folder_name = judge_names([args.model])[0]
     check_frozen(freeze, args.model)
     frozen = freeze.get("own_judges") is not None
     data, tool, exported = checked_export(run, freeze)
     os.environ["MARTIAN_MODEL"] = args.model
-    folder = run / "scoring/results" / args.model.replace("/", "_")
+    folder = run / "scoring/results" / folder_name
     if args.rescore:
         evaluations = saved(folder, args.model, data, tool)
     else:

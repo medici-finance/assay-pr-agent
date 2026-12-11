@@ -7,6 +7,7 @@ where an older export records none. An export with no comment is an empty sample
 one. A review is at the cap where it holds as many findings as the cap its own receipt records, which
 is its tier's: six on the mid tier, and twelve on the regular one.
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -30,6 +31,10 @@ def usage(r):
     return (u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("output_tokens", 0), u.get("reasoning_output_tokens", 0))
 
 
+bd_bytes = (run / "scoring/results/benchmark_data.json").read_bytes()
+if export.get("data_sha256") and hashlib.sha256(bd_bytes).hexdigest() != export["data_sha256"]:
+    sys.exit(f"{run}: scoring/results/benchmark_data.json does not match export.json's data_sha256; run export.py again")
+data = json.loads(bd_bytes)
 rows = [usage(r) for r in recs]
 print("  input %d | cached %d | output %d | reasoning %d" % tuple(sum(x[i] for x in rows) for i in range(4)))
 # The cap is read from each receipt, and not fixed at twelve: a mid-tier review that reached its cap
@@ -46,7 +51,6 @@ else:
 if unrecorded and caps:
     capped += f" ({unrecorded} record{'s' if unrecorded == 1 else ''} none)"
 print("  findings dropped by the harness:", sum(len(r.get("dropped") or []) for r in recs), "|", capped)
-data = json.loads((run / "scoring/results/benchmark_data.json").read_text())
 tool = export["tool"]
 ends = set(".!?)`\"'_:")
 lens, unfinished = [], []

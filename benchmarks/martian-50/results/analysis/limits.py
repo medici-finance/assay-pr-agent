@@ -27,19 +27,19 @@ import collections
 import json
 import os
 import random
-import re
 import statistics
 import sys
 from pathlib import Path
 
 from by_pr import by_pull_request
+from checks import named_paths, parse_labeled_args, roster_of, same_path, validate_judge_name, verify_judgments
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
-JUDGE = os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5")
+JUDGE = validate_judge_name(os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5"))
 TIER = os.environ.get("MARTIAN_TIER", "regular")
 REVIEWERS = ["Sonnet 5.5", "Opus", "Sol 6.2"]
 STRICT = {"bug", "security", "concurrency", "data", "api"}
-CONFIGS = [argument.split("=", 1) for argument in os.sys.argv[1:]]
+CONFIGS = parse_labeled_args(os.sys.argv[1:], kind="configuration")
 
 
 def load(folder):
@@ -54,21 +54,23 @@ def load(folder):
         for entry in json.loads(f.read_text()):
             for gc in entry.get("comments", []):
                 cats[gc["comment"]] = gc.get("category", "")
+    frozen_revs = roster_of(run, folder)
+    evaluations = json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text())
+    verify_judgments(run, folder, JUDGE, export, evaluations, frozen_revs)
     strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
     prs = {}
-    for url, pr in json.loads((run / f"scoring/results/{JUDGE}/evaluations.json").read_text()).items():
+    for url, pr in evaluations.items():
+        if tool not in pr:
+            continue
         r = pr[tool]
         if r.get("skipped"):
             continue
         prs[url] = {"tp": {(url, t["golden_comment"]) for t in r["true_positives"] if strict(t)},
                     "fn": {(url, f["golden_comment"]) for f in r["false_negatives"] if strict(f)},
                     "fp": r["fp"], "candidates": r["total_candidates"]}
-    receipts, keys, frozen_revs = {}, {}, {}
+    receipts, keys = {}, {}
     for case in json.loads((run / "manifest.json").read_text()):
         url = f"https://github.com/{case['nwo']}/pull/{case['pr_number']}"
-        if not case.get("base") or not case.get("head"):
-            sys.exit(f"{folder}: manifest.json records no base or head revision for {url}")
-        frozen_revs[url] = (case["base"], case["head"])
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
         keys[url] = key
         receipts[key] = json.loads((run / tier / "receipts" / f"{key}.json").read_text())
@@ -218,9 +220,10 @@ def unverified(run):
 
 
 def names_a_left_out_file(text, run, url):
-    """Whether a golden comment's text names a file the review left out of its prompt."""
-    paths = set(re.findall(r"[\w./-]+\.[a-z]{1,5}", text))
-    return any(any(p.endswith(l) or l.endswith(p) for p in paths) for l in left_out(run, url))
+    """Whether a golden comment's text names a file the review left out of its prompt, matching
+    complete extensions and path components as `paired.py` does."""
+    paths = named_paths(text)
+    return any(same_path(p, l) for p in paths for l in left_out(run, url))
 
 
 def sent(receipt):
@@ -246,7 +249,7 @@ def alike(base, run, url):
             and not left_out(base, url) and not left_out(run, url) and sent(first) == sent(second))
 
 
-print(f"Judge: Claude Code `{JUDGE}` through our own judge. Strict profile: {len(set().union(*(p['tp'] | p['fn'] for p in data[0][0]['prs'].values())))} golden comments over 50 pull requests.")
+print(f"Judge: Claude Code `{JUDGE}` through our own judge. Strict profile: {len(set().union(*(p['tp'] | p['fn'] for p in data[0][0]['prs'].values())))} golden comments over {len(urls)} pull requests.")
 
 print("\n## A. Strict profile, by configuration")
 print(f"{'configuration':<18} {'reviewer':<11} {'comments':>8} {'TP':>4} {'FP':>4} {'FN':>4} {'P':>7} {'R':>7} {'F1':>7} {'left out':>9} {'files':>6}")
