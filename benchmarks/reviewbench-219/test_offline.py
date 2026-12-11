@@ -1359,8 +1359,8 @@ class ReviewerConfiguration(unittest.TestCase):
             # The read-only checks name the limit where one is given, and a tied run is known by its
             # tie: no receipt is read. A review that does not say a limit is not asked for one.
             receipts = {"side_effect": AssertionError("the receipts were read")}
-            with patch.object(review_output, "reviewers_so_far", **receipts), patch.object(review_output, "limits_so_far", **receipts):
-                self.assertTrue(review_output.check_tie(root, sonnet))
+            with patch.object(review_output, "published_reviews", **receipts):
+                self.assertIsNot(review_output.check_tie(root, sonnet), False)
                 review_output.check_run(root, sonnet)
                 review_output.bind_reviewer(root, sonnet)
                 self.assertEqual(json.loads(bound.read_text()), dict(sonnet, running=3, limit=40000))
@@ -1494,17 +1494,56 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(review_output.limits_so_far(root), set())
             review_output.bind_reviewer(root, sol, 40000)
             self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1, limit=40000))
+            # One of them that says the limit the package configured its review with ran within it: a
+            # review that would run within another limit it is given is refused by it, at its claim and
+            # by the runner at startup, and nothing is written.
+            bound.unlink()
+            shutil.rmtree(root / "regular")
+            self.published(root, base=6000)
+            self.assertEqual(review_output.limits_so_far(root), set())
+            self.assertEqual(review_output.configured_so_far(root), {6000})
+            legacy = ("this run's reviews were written within a prompt limit of 6000 tokens, and this review would run "
+                      "within 40000 tokens. Prepare a new run directory for another limit.")
+            for check in (review_output.check_run, review_output.bind_reviewer):
+                with self.subTest(check=check.__name__), self.assertRaises(ValueError) as refused:
+                    check(root, sol, 40000)
+                self.assertEqual(str(refused.exception), legacy)
+                self.assertFalse(bound.exists())
+            # Given no limit, it is not refused here: the limit it runs within is known only once it
+            # has reviewed, and then it is held to the run, and publishes nothing within another.
+            review_output.check_run(root, sol, None)
+            review_output.bind_reviewer(root, sol, None)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1, limit=None))
+            before = set((root / "regular" / "attempts").glob("*/*.json"))
+            with self.assertRaises(ValueError) as refused:
+                review_output.publish_review(root, sol, root / "regular", "octo_cat_2-" + "b" * 8,
+                                             {"state": "reviewed", "findings": [], "base_input_tokens": 50000}, {}, "agent", None)
+            self.assertEqual(str(refused.exception), "this run's reviews were configured with a prompt limit of 6000 tokens, and "
+                                                     "this review was configured with 50000 tokens. Prepare a new run directory "
+                                                     "for another limit.")
+            self.assertEqual(set((root / "regular" / "attempts").glob("*/*.json")), before)
+            review_output.end_review(root, sol, False)
+            bound.unlink()
+            # Within the limit they ran within, a review given it ties the run to it.
+            review_output.bind_reviewer(root, sol, 6000)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1, limit=6000))
             # A tie from before ties carried the limit is judged by the published reviews, once, and
             # then says the limit of the review that claimed it.
             bound.unlink()
             shutil.rmtree(root / "regular")
             self.published(root, limit=40000)
             bound.write_text(json.dumps(dict(sol, running=1)))
+            # By the runner at startup as by the review that claims it, and the tie is left as it is.
+            with self.assertRaises(ValueError) as refused:
+                review_output.check_run(root, sol, None)
+            self.assertEqual(str(refused.exception), written)
+            self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1))
             with self.assertRaises(ValueError) as refused:
                 review_output.bind_reviewer(root, sol, None)
             self.assertEqual(str(refused.exception), written)
             self.assertEqual(json.loads(bound.read_text()), dict(sol, running=1))
-            # Asked without a limit, it is not refused, and the tie still does not say.
+            # Asked without a limit, neither is refused, and the tie still does not say.
+            review_output.check_run(root, sol)
             review_output.bind_reviewer(root, sol)
             self.assertEqual(json.loads(bound.read_text()), dict(sol, running=2))
             review_output.bind_reviewer(root, sol, 40000)
@@ -2819,7 +2858,7 @@ class ReviewerConfiguration(unittest.TestCase):
             bound.write_text(json.dumps(dict(sonnet, running=1)))
             with patch.object(review_output, "read_tie", side_effect=FileNotFoundError):
                 review_output.end_review(root, sonnet, False)
-                self.assertFalse(review_output.check_tie(root, sonnet))
+                self.assertIs(review_output.check_tie(root, sonnet), False)
                 with self.assertRaises(ValueError) as refused:
                     publish(sonnet)
             self.assertTrue(str(refused.exception).startswith("reviewer-bound.json was removed while this review was reviewing"))
@@ -2835,7 +2874,7 @@ class ReviewerConfiguration(unittest.TestCase):
             with patch.object(review_output, "read_tie", removed_once):
                 review_output.bind_reviewer(root, sonnet)
             self.assertEqual(len(reads), 1)
-            self.assertTrue(review_output.check_tie(root, sonnet))
+            self.assertIsNot(review_output.check_tie(root, sonnet), False)
             self.assertEqual(tie(), dict(sonnet, running=1))
             # One removed as the last count is given up is already given back.
             with patch.object(Path, "unlink", side_effect=FileNotFoundError):

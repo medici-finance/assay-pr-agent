@@ -209,8 +209,20 @@ def written_within(limit):
 
 
 def check_limit(root, limit):
-    """Refuse a prompt limit other than the ones a run's published reviews were written within."""
-    others = sorted(limits_so_far(root) - {limit}, key=lambda limit: (limit is not None, limit))
+    """Refuse a prompt limit other than the ones a run's published reviews ran within, as their
+    receipts say. Where the review would run within a limit it was given, a receipt from before the
+    limit was recorded, which says no limit its review was given, is judged by the limit the package
+    configured its review with: that is the one it ran within. One given no limit is known to run
+    within the package's own only once it has reviewed, and is held to the run's published reviews
+    then (`check_configured`); until then only a review that was given a limit refuses it."""
+    others = set()
+    for _, _, written, base in published_reviews(root):
+        if written is not UNSAID:
+            if written != limit:
+                others.add(written)
+        elif limit is not None and base is not UNSAID and base != limit:
+            others.add(base)
+    others = sorted(others, key=lambda limit: (limit is not None, limit))
     if others:
         raise ValueError(f"this run's reviews were written within {' and '.join(written_within(other) for other in others)}, "
                          f"and this review would run within {runs_within(limit)}. "
@@ -246,13 +258,18 @@ def check_reviewer(root, reviewer):
 def check_run(root, reviewer, limit=UNSAID):
     """Refuse, reading only, a reviewer other than the one this run belongs to, and, where one is
     given, a prompt limit other than the one its reviews run within: its tie when it has one, else
-    the reviews already published in it."""
-    if not check_tie(root, reviewer, limit):
+    the reviews already published in it. A tie from before ties carried the limit names the reviewer
+    and says nothing of the limit, so where one is given the run is judged by its published reviews,
+    as the claim judges it."""
+    tied = check_tie(root, reviewer, limit)
+    if tied is False:
         # No tie, or one given back while it was being read: the run is judged by its published
         # reviews, as one that had none is.
         check_reviewer(root, reviewer)
         if limit is not UNSAID:
             check_limit(root, limit)
+    elif tied is UNSAID and limit is not UNSAID:
+        check_limit(root, limit)
 
 
 # The file that ties a run to the first reviewer to start a review in it, and the lock a claimer
@@ -386,8 +403,9 @@ def bind_reviewer(root, reviewer, limit=UNSAID):
 def check_tie(root, reviewer, limit=UNSAID):
     """Refuse a reviewer other than the one a run is tied to, and, where one is given, a prompt limit
     other than the one it is tied to. Reads only; a run that is not tied, or whose tie is given back
-    as it is read, passes, as does a tie from before ties carried the limit. Returns whether it found
-    a tie."""
+    as it is read, passes, as does a tie from before ties carried the limit. Returns False where it
+    found no tie, else the limit the tie carries, UNSAID where it is one from before ties carried
+    the limit."""
     path = Path(root) / BOUND
     try:
         bound, _, tied = read_tie(path)
@@ -397,7 +415,7 @@ def check_tie(root, reviewer, limit=UNSAID):
         raise ValueError(tied_message(bound, reviewer))
     if limit is not UNSAID and tied is not UNSAID and tied != limit:
         raise ValueError(tied_limit_message(tied, limit))
-    return True
+    return tied
 
 
 def publish_review(root, reviewer, directory, key, report, pr, agent, limit=UNSAID):
@@ -411,7 +429,7 @@ def publish_review(root, reviewer, directory, key, report, pr, agent, limit=UNSA
     configured with another limit than the run's, which is known only once it has reviewed."""
     with (Path(root) / CLAIM).open("a") as claim:
         fcntl.flock(claim, fcntl.LOCK_EX)
-        if not check_tie(root, reviewer, limit):
+        if check_tie(root, reviewer, limit) is False:
             raise ValueError(f"{BOUND} was removed while this review was reviewing, so the run is no longer tied to a "
                              "reviewer. Restore it, or prepare a new run directory.")
         if limit is None:
