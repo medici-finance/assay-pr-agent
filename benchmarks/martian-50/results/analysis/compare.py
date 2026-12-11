@@ -13,7 +13,7 @@ the defaults are the values the 2026-12-10 runs used. Every run is expected to h
 and judged by our own judge (`own_judge.py`), and the runs of one comparison to share one manifest.
 """
 import collections
-import importlib.util
+import types
 from itertools import combinations
 import json
 import os
@@ -33,10 +33,14 @@ TIER = os.environ.get("MARTIAN_TIER", "regular")
 LABELS = [label for label, _ in RUNS]
 
 
-def scorer_of(run):
-    spec = importlib.util.spec_from_file_location("sp", run / "martian/offline/analysis/score_profiles.py")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+def scorer_of(run, source_bytes):
+    """Execute `score_profiles.py` from the exact bytes verified by `load_verified_judgments`."""
+    path = run / "martian/offline/analysis/score_profiles.py"
+    if source_bytes is None:
+        raise SystemExit(f"{run}: missing martian/offline/analysis/score_profiles.py")
+    module = types.ModuleType("sp")
+    module.__file__ = str(path)
+    exec(compile(source_bytes, str(path), "exec"), module.__dict__)
     return module
 
 
@@ -71,16 +75,22 @@ def load(folder):
     if own.get("cases") != len(rows) or own.get("unjudged", 0) != 0:
         raise SystemExit(f"{folder}: own-results.json reports {own.get('cases')} cases ({own.get('unjudged')} unjudged) "
                          f"where the current export has {len(rows)}; rescore with own_judge.py")
-    scorer = scorer_of(run)
+    scorer = scorer_of(run, snap["score_profiles_source"])
     # Every review of a case the run started, as its attempt record says it ended: a review refused
     # before a later one was published is among them, where the receipts hold only the published one.
     attempts = collections.Counter()
     for path in (run / tier / "attempts").glob("*/*.json"):
         state = json.loads(path.read_text()).get("state")
         attempts["published" if state in ("reviewed", "degraded") else "refused: " + str(state)] += 1
+    categories = snap["categories"] or {
+        gc["comment"]: gc["category"]
+        for entry in snap["benchmark_data"].values()
+        for gc in entry.get("golden_comments", [])
+        if isinstance(gc, dict) and gc.get("comment") and gc.get("category")
+    }
     return {"tool": tool, "rows": rows, "states": states, "receipts": receipts, "revisions": revisions, "scorer": scorer,
             "export": export, "attempts": attempts, "own": own, "provenance": provenance, "benchmark": benchmark,
-            "categories": scorer._load_golden_categories(run / "martian/offline/results")}
+            "categories": categories}
 
 
 data = {label: load(folder) for label, folder in RUNS}

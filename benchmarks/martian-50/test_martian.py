@@ -823,12 +823,12 @@ class Export(unittest.TestCase):
     def test_each_frozen_file_is_parsed_from_the_bytes_that_were_checked(self):
         reviewed(self.run, self.key, [{"path": "src/a.py", "line": 3, "title": "Null", "message": "x is None."}], self.agent)
         reviewed(self.run, export.key_of(self.manifest[1]), [], self.agent)
-        # The manifest is hashed by the check and parsed by the digest of the reviews; the golden links
-        # and the benchmark's data, after it. Each is replaced after the check by another's content,
+        # The manifest, golden links, and benchmark data are each hashed and parsed from the same
+        # bytes after check_freeze. Each is replaced right after check_freeze by another's content,
         # to be restored before the scorer looked.
         for after, path, refused in ((export.check_freeze, self.run / "manifest.json", "the roster differs from the frozen manifest"),
-                                     (export.reviews_digest, self.run / "golden.json", "the golden links differ from the freeze"),
-                                     (export.reviews_digest, self.run / "martian/offline/results/benchmark_data.json",
+                                     (export.check_freeze, self.run / "golden.json", "the golden links differ from the freeze"),
+                                     (export.check_freeze, self.run / "martian/offline/results/benchmark_data.json",
                                       f"the benchmark file {roster.BENCHMARK_DATA} differs from the freeze")):
             before = path.read_text()
             other = json.loads(before)
@@ -1058,6 +1058,60 @@ class Export(unittest.TestCase):
         holder.kill()
         holder.wait()
         self.assertTrue(done.wait(20))
+
+    def test_export_refuses_swap_and_restore_candidate_during_export(self):
+        # Finding 1 (c15): reviews_sha256 is computed from the exact candidate bytes passed to
+        # verify_candidate, so substituting a valid candidate+receipt during export and restoring
+        # the original before the final lock recheck cannot match the digest.
+        key2 = export.key_of(self.manifest[1])
+        reviewed(self.run, self.key, [{"path": "src/a.py", "line": 3, "title": "Orig", "message": "Original finding."}], self.agent)
+        reviewed(self.run, key2, [], self.agent)
+        findings0 = self.run / "regular/findings" / f"{self.key}.json"
+        receipt0 = self.run / "regular/receipts" / f"{self.key}.json"
+        orig_findings = findings0.read_bytes()
+        orig_receipt = receipt0.read_bytes()
+
+        # Also check return_digest=True matches reviews_digest on complete and partial runs.
+        t3 = export.benchmark_data(self.run, self.published, self.golden, "regular", "claude-sonnet-5-5")
+        self.assertEqual(len(t3), 3)
+        tool, data, states, digest = export.benchmark_data(
+            self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", return_digest=True
+        )
+        self.assertEqual(digest, export.reviews_digest(self.run, "regular"))
+        self.assertEqual(tool, t3[0])
+
+        # Create a second valid candidate+receipt pair for case 0 in place, snapshot its bytes, then restore original.
+        reviewed(self.run, self.key, [{"path": "src/a.py", "line": 9, "title": "Sub", "message": "Substituted finding."}], self.agent)
+        sub_findings = findings0.read_bytes()
+        sub_receipt = receipt0.read_bytes()
+        self.assertNotEqual(sub_findings, orig_findings)
+
+        # Start export with substitute on disk so benchmark_data reads & verifies the substitute,
+        # then restore original before the final under-lock recheck.
+        real_verify = export.verify_candidate
+        def verify_then_restore(directory, key, raw, pin):
+            res = real_verify(directory, key, raw, pin)
+            if key == self.key:
+                findings0.write_bytes(orig_findings)
+                receipt0.write_bytes(orig_receipt)
+            return res
+
+        with patch.object(export, "verify_candidate", verify_then_restore), \
+                patch.object(sys, "argv", ["export.py", str(self.run)]), \
+                contextlib.redirect_stdout(io.StringIO()) as out, \
+                self.assertRaises(SystemExit) as stopped:
+            export.main()
+        self.assertIn("reviews changed while this export was being built", str(stopped.exception))
+        self.assertEqual(out.getvalue(), "")
+        self.assertFalse((self.run / "export.json").exists())
+        self.assertFalse((self.run / "scoring/results/benchmark_data.json").exists())
+
+        # Partial run with a missing findings file also matches reviews_digest.
+        findings0.unlink()
+        _, _, _, partial_digest = export.benchmark_data(
+            self.run, self.published, self.golden, "regular", "claude-sonnet-5-5", complete=False, return_digest=True
+        )
+        self.assertEqual(partial_digest, export.reviews_digest(self.run, "regular"))
 
 
 class Scoring(unittest.TestCase):
@@ -2975,13 +3029,14 @@ class Scoring(unittest.TestCase):
             # Folder does not exist yet when score.main(--rescore) begins; simulate another command
             # completing judging and writing evaluations.json + fuller report before we publish.
             fuller_report = json.dumps({"tool": tool, "judges": {"openai/gpt-5.2": {"scored": True}}}) + "\n"
-            real_md = score.markdown
-            def appear_while_paused(results):
+            real_results_for = score.results_for
+            def appear_while_paused(*args, **kwargs):
+                res = real_results_for(*args, **kwargs)
                 folder.mkdir(parents=True, exist_ok=True)
                 (folder / "evaluations.json").write_text(json.dumps({u: {tool: {"tp": 1, "fp": 0}} for u in data}))
                 score.publish_pair(run_dir, "results", fuller_report, "# fuller\n", "0" * 64)
-                return real_md(results)
-            with patch.object(score, "markdown", appear_while_paused), \
+                return res
+            with patch.object(score, "results_for", appear_while_paused), \
                     patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), \
                     self.assertRaises(SystemExit) as stopped:
                 score.main()
@@ -3594,6 +3649,113 @@ class Scoring(unittest.TestCase):
             self.assertEqual(res_bad, {})
             self.assertIn("did not pin", omitted_bad)
 
+    def test_score_filtered_judge_preserves_other_scored_judges_for_same_export(self):
+        # Finding 3 (c15): scoring or rescoring one judge with `--judge` preserves previously scored
+        # frozen judges in results.json and results.md for the same export, while refusing to merge
+        # stale, legacy, deleted, or wrong-provenance rows.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, _, tool, data = self.exported(tmp)
+            urls = sorted(data)
+            judges = [
+                ("openai/gpt-5.2", "openai_gpt-5.2", "https://judge.invalid/v1", 2),
+                ("anthropic/claude-sonnet-4-5-20250929", "anthropic_claude-sonnet-4-5-20250929", score.PUBLISHED_GATEWAY, 1),
+            ]
+            for model, name, base_url, tp in judges:
+                folder = run_dir / "scoring/results" / name
+                folder.mkdir(parents=True, exist_ok=True)
+                (folder / "evaluations.json").write_text(json.dumps({
+                    u: {tool: {"tp": tp, "fp": 0, "fn": 0}} for u in urls[:2]
+                }))
+                (folder / "judged.json").write_text(json.dumps(score.candidate_digests(data, tool)))
+                (folder / "judge.json").write_text(json.dumps({"model": model, "base_url": base_url}))
+
+            # 1. Sequential single-judge invocations build up a combined report in freeze["judges"] order.
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "anthropic/claude-sonnet-4-5-20250929"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            r1 = json.loads((run_dir / "results.json").read_text())
+            self.assertEqual(list(r1["judges"]), ["anthropic_claude-sonnet-4-5-20250929"])
+            self.assertIn("export_digests", r1)
+
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            r2 = json.loads((run_dir / "results.json").read_text())
+            expected_pair = score.judge_names([m for m in json.loads((run_dir / "freeze.json").read_text())["judges"]
+                                               if m in ("openai/gpt-5.2", "anthropic/claude-sonnet-4-5-20250929")])
+            self.assertEqual(list(r2["judges"]), expected_pair)
+            self.assertTrue(all(row["scored"] for row in r2["judges"].values()))
+            md2 = (run_dir / "results.md").read_text()
+            self.assertIn("| openai_gpt-5.2 |", md2)
+            self.assertIn("| anthropic_claude-sonnet-4-5-20250929 |", md2)
+
+            # 2. Full run writes all three frozen judges (opus unscored); subsequent --judge preserves
+            #    other scored judges (sonnet) without resurrecting unscored opus.
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            r_full = json.loads((run_dir / "results.json").read_text())
+            self.assertEqual(list(r_full["judges"]),
+                             score.judge_names(json.loads((run_dir / "freeze.json").read_text())["judges"]))
+            self.assertFalse(r_full["judges"]["anthropic_claude-opus-4-5-20251101"]["scored"])
+
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            r_filt = json.loads((run_dir / "results.json").read_text())
+            self.assertEqual(list(r_filt["judges"]), expected_pair)
+            self.assertEqual(r_filt["judges"]["anthropic_claude-sonnet-4-5-20250929"],
+                             r_full["judges"]["anthropic_claude-sonnet-4-5-20250929"])
+
+            # 3. Mismatched export_digests in prev results.json does NOT merge unselected judges.
+            stale = dict(r_filt, export_digests={"data_sha256": "0" * 64, "reviews_sha256": r_filt["export_digests"]["reviews_sha256"]})
+            score.publish_pair(run_dir, "results", json.dumps(stale) + "\n", "# stale\n", "1" * 64)
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            r_stale = json.loads((run_dir / "results.json").read_text())
+            self.assertEqual(list(r_stale["judges"]), ["openai_gpt-5.2"])
+
+            # 4. Legacy results.json without export_digests does NOT merge unselected judges.
+            legacy = {k: v for k, v in r_filt.items() if k != "export_digests"}
+            score.publish_pair(run_dir, "results", json.dumps(legacy) + "\n", "# legacy\n", "2" * 64)
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            self.assertEqual(list(json.loads((run_dir / "results.json").read_text())["judges"]), ["openai_gpt-5.2"])
+
+            # 5. Restoring full report then tampering with sonnet's judge.json (own_judge provider) drops sonnet on merge.
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            sonnet_dir = run_dir / "scoring/results/anthropic_claude-sonnet-4-5-20250929"
+            orig_sonnet_meta = (sonnet_dir / "judge.json").read_bytes()
+            (sonnet_dir / "judge.json").write_text(json.dumps({"provider": "claude", "model": "anthropic/claude-sonnet-4-5-20250929"}))
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            self.assertEqual(list(json.loads((run_dir / "results.json").read_text())["judges"]), ["openai_gpt-5.2"])
+
+            # 5b. Unscored prev row (scored=False even when evaluations.json + judge.json exist) is NOT merged.
+            (sonnet_dir / "judge.json").write_bytes(orig_sonnet_meta)
+            unscored_prev = json.loads(json.dumps(r_filt))
+            unscored_prev["judges"]["anthropic_claude-sonnet-4-5-20250929"]["scored"] = False
+            score.publish_pair(run_dir, "results", json.dumps(unscored_prev) + "\n", "# unscored\n", "3" * 64)
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            self.assertEqual(list(json.loads((run_dir / "results.json").read_text())["judges"]), ["openai_gpt-5.2"])
+
+            # 6. Deleting sonnet's evaluations.json also prevents stale merge.
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            (sonnet_dir / "evaluations.json").unlink()
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                score.main()
+            self.assertEqual(list(json.loads((run_dir / "results.json").read_text())["judges"]), ["openai_gpt-5.2"])
+
 class PairedTest(unittest.TestCase):
     @staticmethod
     def by_pr():
@@ -3604,7 +3766,9 @@ class PairedTest(unittest.TestCase):
         return module
 
     def test_each_pull_request_s_net_gain_is_flipped_as_a_whole(self):
-        sign_test = self.by_pr().sign_test
+        by_pr = self.by_pr()
+        self.assertFalse(hasattr(by_pr, "sign_test"))
+        perm_test = by_pr.sign_flip_permutation_test
         # Of every assignment of a sign to each pull request's net gain, those lying as far from zero as
         # the one observed are counted, against the same count made one assignment at a time.
         random.seed(20261211)
@@ -3612,12 +3776,14 @@ class PairedTest(unittest.TestCase):
             nets = [random.randint(-6, 6) for _ in range(random.randint(0, 9))]
             counted = sum(abs(sum(sign * net for sign, net in zip(signs, nets))) >= abs(sum(nets))
                           for signs in itertools.product((1, -1), repeat=len(nets))) / 2 ** len(nets)
-            self.assertEqual(sign_test(nets), counted)
+            self.assertEqual(perm_test(nets), counted)
         # One pull request losing six golden comments, with no other difference, is one observation: no
         # assignment lies farther from zero than the one observed.
-        self.assertEqual(sign_test([-6]), 1.0)
+        self.assertEqual(perm_test([-6]), 1.0)
         # Three pull requests gaining one each: of the eight assignments, the two unanimous ones do.
-        self.assertEqual(sign_test([1, 1, 1]), 0.25)
+        self.assertEqual(perm_test([1, 1, 1]), 0.25)
+        # Signed-magnitude permutation test (not a sign test): nets 3, 1, -1 give 6/8 = 0.75 (not 1.0).
+        self.assertEqual(perm_test([3, 1, -1]), 0.75)
 
     def test_a_net_gain_is_of_one_pull_request(self):
         by_pull_request = self.by_pr().by_pull_request
@@ -3716,8 +3882,8 @@ class Analysis(unittest.TestCase):
             # where some run's did, by each run's own receipts.
             self.assertEqual(result.stdout.splitlines(), [
                 alike, "",
-                "Strict-profile recall, paired on the same golden comments. The p-value is an exact sign test on each pull",
-                "request's net gain, taken as one observation: a pull request's comments share one review.",
+                "Strict-profile recall, paired on the same golden comments. The p-value is an exact paired sign-flip",
+                "permutation test on each pull request's net gain, taken as one observation: a pull request's comments share one review.",
                 "  A alone  0, B alone  0  -> by pull request: 0 with a net gain, 0 with a net loss, p = 1.000", "",
                 "Strict golden comments found by none of the 2 runs: 2",
                 "  of these, 2 name a file; 1 name a file that every run's review left out of the prompt, and 2 a file that "
@@ -3960,7 +4126,7 @@ class Analysis(unittest.TestCase):
 
     def test_the_comparison_reads_a_run_s_own_judge_s_report_from_its_root_or_the_judge_s_folder(self):
         cases = [(sha("head 1"), [], ["In src/auth/login.py the token is never checked."])]
-        scorer = "PROFILE_CATEGORIES = {'strict': [''], 'core': [''], 'all': ['']}\n\ndef _load_golden_categories(folder):\n    return {}\n"
+        scorer = "PROFILE_CATEGORIES = {'strict': ['bug'], 'core': ['bug'], 'all': ['bug']}\n\ndef _load_golden_categories(folder):\n    return {}\n"
         def report_json(tool, model="judge", cases_n=1, unjudged=0, fn=1):
             return json.dumps({"tool": tool, "judge": {"provider": "claude", "model": model},
                                "cases": cases_n, "unjudged": unjudged,
@@ -5940,6 +6106,266 @@ class Analysis(unittest.TestCase):
             with self.assertRaises(SystemExit) as stopped:
                 checks.verify_benchmark_digests(root / "a", "a", {"benchmark_sha256": []}, freeze=None, judge="judge")
             self.assertIn("benchmark_sha256 must be a JSON object", str(stopped.exception))
+
+    def test_analysis_parses_golden_categories_and_score_profiles_from_verified_bytes(self):
+        # Finding 2 (c15): bootstrap.py, paired.py, limits.py, and compare.py parse golden categories
+        # and score_profiles.py from the exact bytes verified by load_verified_judgments, never
+        # re-reading them from disk after verification.
+        spec = importlib.util.spec_from_file_location("checks_c15", self.SCRIPTS / "checks.py")
+        checks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checks)
+
+        c1 = "In src/auth.py the token check is bypassed."
+        cases = [(sha("head 1"), [], [c1])]
+        scorer_src = (
+            "PROFILE_CATEGORIES = {'strict': ['bug'], 'core': ['bug'], 'all': ['bug', 'nitpick']}\n"
+            "def _load_golden_categories(results_dir):\n"
+            "    raise AssertionError('compare.py must not re-read golden categories from disk')\n"
+        )
+        revs = (
+            ("claude", "claude-sonnet-5-5"),
+            ("claude", "opus"),
+            ("codex", "gpt-6.2-sol"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            def make_run(name, provider, model, limit=6000, found=(c1,)):
+                if (root / name).exists():
+                    shutil.rmtree(root / name)
+                run_dir = self.recorded(root, name, "regular", cases, named=True, found=found,
+                                        limit=limit, reviewer={"provider": provider, "model": model})
+                (run_dir / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+                sp_path = run_dir / "martian/offline/analysis/score_profiles.py"
+                sp_path.write_text(scorer_src)
+                # Pin golden_comments and score_profiles.py digests in export.json + freeze.json.
+                bm = {
+                    "offline/golden_comments": checks._path_digest(run_dir / "martian/offline/golden_comments"),
+                    "offline/analysis/score_profiles.py": checks._path_digest(sp_path),
+                }
+                msha = hashlib.sha256((run_dir / "manifest.json").read_bytes()).hexdigest()
+                for fname in ("export.json", "freeze.json"):
+                    fp = run_dir / fname
+                    doc = json.loads(fp.read_text()) if fp.exists() else {}
+                    doc["manifest_sha256"] = msha
+                    doc["benchmark_sha256"] = bm
+                    fp.write_text(json.dumps(doc))
+                tp_n, fn_n = (1, 0) if found else (0, 1)
+                (run_dir / "own-results.json").write_text(json.dumps({
+                    "tool": f"t-{name}", "judge": {"provider": "claude", "model": "judge"},
+                    "cases": 1, "unjudged": 0,
+                    "profiles": {prof: {"tp": tp_n, "fp": 0, "fn": fn_n} for prof in ("strict", "core", "all")},
+                }))
+                return run_dir
+
+            # Unit checks on _snapshot_directory, _parse_golden_categories, _verify_benchmark_snapshot,
+            # and verify_judgments(include_benchmark_data=True).
+            r0 = make_run("s1", *revs[0])
+            make_run("o1", *revs[1])
+            make_run("x1", *revs[2])
+            gsha, entries = checks._snapshot_directory(r0 / "martian/offline/golden_comments")
+            self.assertEqual(gsha, checks._path_digest(r0 / "martian/offline/golden_comments"))
+            self.assertEqual(checks._parse_golden_categories(entries), {c1: "bug"})
+            self.assertEqual(checks._snapshot_directory(r0 / "nonexistent"), (None, []))
+            exp0 = json.loads((r0 / "export.json").read_text())
+            fr0 = json.loads((r0 / "freeze.json").read_text())
+            evals0 = json.loads((r0 / "scoring/results/judge/evaluations.json").read_text())
+            roster0 = checks.roster_of(r0, "s1")
+            res3 = checks.verify_judgments(r0, "s1", "judge", exp0, evals0, roster0, freeze=fr0)
+            res5 = checks.verify_judgments(r0, "s1", "judge", exp0, evals0, roster0, freeze=fr0, include_benchmark_data=True)
+            self.assertEqual((len(res3), len(res5)), (3, 5))
+            self.assertEqual(res5[3], {c1: "bug"})
+            self.assertEqual(res5[4], scorer_src.encode())
+
+            # Mutate golden_comments and score_profiles.py on disk right AFTER load_verified_judgments
+            # returns: all four scripts must still use the verified bytes (1 strict TP, not 0).
+            driver = (
+                "import json, pathlib, runpy, sys\n"
+                "sys.path.insert(0, sys.argv[1])\n"
+                "import checks\n"
+                "orig_load = checks.load_verified_judgments\n"
+                "def mutate_after(run, *a, **kw):\n"
+                "    snap = orig_load(run, *a, **kw)\n"
+                "    g = pathlib.Path(run) / 'martian/offline/golden_comments/one.json'\n"
+                "    doc = json.loads(g.read_text())\n"
+                "    doc[0]['comments'][0]['category'] = 'nitpick'\n"
+                "    g.write_text(json.dumps(doc))\n"
+                "    (pathlib.Path(run) / 'martian/offline/analysis/score_profiles.py').write_text('raise RuntimeError(999)')\n"
+                "    return snap\n"
+                "checks.load_verified_judgments = mutate_after\n"
+                "script = sys.argv[2]\n"
+                "sys.argv = [script] + sys.argv[3:]\n"
+                "runpy.run_path(script, run_name='__main__')\n"
+            )
+            def run_with_post_verify_tamper(script, *args):
+                # Restore clean golden_comments + score_profiles.py before each script run.
+                # s1 finds c1; o1 and x1 miss c1 so paired.py observes S alone 1, O alone 0.
+                for name, (prov, mod), fnd in zip(("s1", "o1", "x1"), revs, ((c1,), (), ())):
+                    make_run(name, prov, mod, found=fnd)
+                env = {**os.environ, "MARTIAN_RUNS": str(root), "MARTIAN_JUDGE": "judge"}
+                return subprocess.run([sys.executable, "-c", driver, str(self.SCRIPTS), str(self.SCRIPTS / script), *args],
+                                      capture_output=True, text=True, env=env)
+
+            b_res = run_with_post_verify_tamper("bootstrap.py", "S=s1", "O=o1")
+            self.assertEqual((b_res.returncode, b_res.stderr), (0, ""), b_res.stderr)
+            self.assertIn("R 100.0%", b_res.stdout)
+
+            p_res = run_with_post_verify_tamper("paired.py", "S=s1", "O=o1")
+            self.assertEqual((p_res.returncode, p_res.stderr), (0, ""), p_res.stderr)
+            self.assertIn("S alone  1, O alone  0", p_res.stdout)
+
+            c_res = run_with_post_verify_tamper("compare.py", "Sonnet 5.5=s1", "Opus=o1", "Sol 6.2=x1")
+            self.assertEqual((c_res.returncode, c_res.stderr), (0, ""), c_res.stderr)
+            self.assertEqual([ln.split()[-1] for ln in c_res.stdout.splitlines() if ln.endswith((" ok", " MISMATCH"))], ["ok"] * 9)
+
+            l_res = run_with_post_verify_tamper("limits.py", "6,000 regular=s1,o1,x1")
+            self.assertEqual((l_res.returncode, l_res.stderr), (0, ""), l_res.stderr)
+            self.assertIn("Strict profile: 1 golden comments", l_res.stdout)
+
+            # Tampering golden_comments OR score_profiles.py BEFORE verification is still refused.
+            make_run("s1", *revs[0])
+            gpath = root / "s1/martian/offline/golden_comments/one.json"
+            gdoc = json.loads(gpath.read_text())
+            gdoc[0]["comments"][0]["category"] = "nitpick"
+            gpath.write_text(json.dumps(gdoc))
+            refused = self.command("bootstrap.py", root, "S=s1")
+            self.assertEqual((refused.returncode, refused.stdout), (1, ""))
+            self.assertIn("does not match the frozen benchmark_sha256", refused.stderr)
+
+            make_run("s1", *revs[0])
+            (root / "s1/martian/offline/analysis/score_profiles.py").write_text("# tampered\n" + scorer_src)
+            refused_sp = self.command("bootstrap.py", root, "S=s1")
+            self.assertEqual((refused_sp.returncode, refused_sp.stdout), (1, ""))
+            self.assertIn("martian/offline/analysis/score_profiles.py does not match the frozen benchmark_sha256", refused_sp.stderr)
+
+            # compare.py without offline/golden_comments falls back to verified benchmark_data.json,
+            # never calling scorer._load_golden_categories on disk.
+            make_run("s1", *revs[0])
+            shutil.rmtree(root / "s1/martian/offline/golden_comments")
+            bd_path = root / "s1/scoring/results/benchmark_data.json"
+            bd_doc = json.loads(bd_path.read_text())
+            for entry in bd_doc.values():
+                entry["golden_comments"] = [{"comment": c1, "category": "bug"}]
+            bd_bytes = (json.dumps(bd_doc, indent=2) + "\n").encode()
+            bd_path.write_bytes(bd_bytes)
+            for fname in ("export.json", "freeze.json"):
+                fp = root / "s1" / fname
+                doc = json.loads(fp.read_text())
+                doc["benchmark_sha256"] = {"offline/analysis/score_profiles.py": checks._path_digest(root / "s1/martian/offline/analysis/score_profiles.py")}
+                if fname == "export.json":
+                    doc["data_sha256"] = hashlib.sha256(bd_bytes).hexdigest()
+                fp.write_text(json.dumps(doc))
+            c_fallback = self.command("compare.py", root, "Sonnet 5.5=s1")
+            self.assertEqual((c_fallback.returncode, c_fallback.stderr), (0, ""), c_fallback.stderr)
+            self.assertEqual([ln.split()[-1] for ln in c_fallback.stdout.splitlines() if ln.endswith((" ok", " MISMATCH"))], ["ok"] * 3)
+
+    def test_limits_resolves_effective_prompt_limit_from_receipts_for_baseline_selection(self):
+        # Finding 4 (c15): a regular run with export.max_input_tokens=None (package default 6,000)
+        # resolves its effective limit from its receipts so a later mid run frozen explicitly at 6,000
+        # selects it as baseline instead of falling back to an earlier 40,000 regular configuration.
+        c1 = "In src/auth.py the token is never verified."
+        cases = [(sha("head 1"), [], [c1]), (sha("head 2"), [], ["In src/db.py the lock leaks."])]
+        revs = (
+            ("claude", "claude-sonnet-5-5"),
+            ("claude", "opus"),
+            ("codex", "gpt-6.2-sol"),
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            def make_cfg(prefix, tier, *, export_limit, receipt_base, receipt_max=None,
+                         receipt_prompt=None, bench_prompt=None):
+                names = []
+                for idx, (prov, mod) in enumerate(revs, 1):
+                    name = f"{prefix}{idx}"
+                    run_dir = self.recorded(root, name, tier, cases, named=True, found=(c1,),
+                                            limit=export_limit, assay="a" * 40, reviewer={"provider": prov, "model": mod})
+                    for rpath in (run_dir / tier / "receipts").glob("*.json"):
+                        rec = json.loads(rpath.read_text())
+                        if receipt_base is None:
+                            rec.pop("base_input_tokens", None)
+                        else:
+                            rec["base_input_tokens"] = receipt_base
+                        if receipt_max is None:
+                            rec.pop("max_input_tokens", None)
+                        else:
+                            rec["max_input_tokens"] = receipt_max
+                        if receipt_prompt is None:
+                            rec.pop("prompt_limit", None)
+                        else:
+                            rec["prompt_limit"] = receipt_prompt
+                        if bench_prompt is not None:
+                            rec.setdefault("benchmark", {})["prompt_limit"] = bench_prompt
+                        rpath.write_text(json.dumps(rec))
+                    names.append(name)
+                return ",".join(names)
+
+            r40 = make_cfg("r40_", "regular", export_limit=40000, receipt_base=40000, receipt_max=40000)
+            r6 = make_cfg("r6_", "regular", export_limit=None, receipt_base=6000, receipt_max=6000)
+            m6 = make_cfg("m6_", "mid", export_limit=6000, receipt_base=6000, receipt_max=12000, receipt_prompt=10500)
+
+            res = self.command("limits.py", root,
+                               f"40,000 regular={r40}",
+                               f"6,000 regular={r6}",
+                               f"6,000 mid={m6}")
+            self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+            self.assertIn("6,000 regular against 40,000 regular:", res.stdout)
+            self.assertIn("Both are the regular tier, at 40,000 tokens and at 6,000 tokens: the prompt limit alone differs.", res.stdout)
+            self.assertIn("6,000 mid against 6,000 regular:", res.stdout)
+            self.assertNotIn("6,000 mid against 40,000 regular:", res.stdout)
+            self.assertIn("The baseline is the regular tier at 6,000 tokens: the tier alone differs.", res.stdout)
+            self.assertIn("`p by PR` is an exact paired sign-flip permutation test on each pull request's net gain", res.stdout)
+
+            # Older regular-tier receipts lacking base_input_tokens fall back to benchmark.prompt_limit
+            # or top-level max_input_tokens/prompt_limit; mid-tier does not use tier-budget max_input_tokens.
+            r6_legacy = make_cfg("r6leg_", "regular", export_limit=None, receipt_base=None, receipt_max=6000)
+            m6_nobase = make_cfg("m6nb_", "mid", export_limit=6000, receipt_base=None, receipt_max=12000, receipt_prompt=10500)
+            res_leg = self.command("limits.py", root, f"40,000 regular={r40}", f"6,000 regular={r6_legacy}", f"6,000 mid={m6_nobase}")
+            self.assertEqual((res_leg.returncode, res_leg.stderr), (0, ""), res_leg.stderr)
+            self.assertIn("6,000 mid against 6,000 regular:", res_leg.stdout)
+
+            r6_bench = make_cfg("r6bp_", "regular", export_limit=None, receipt_base=None, bench_prompt=6000)
+            res_bp = self.command("limits.py", root, f"40,000 regular={r40}", f"6,000 regular={r6_bench}", f"6,000 mid={m6}")
+            self.assertEqual((res_bp.returncode, res_bp.stderr), (0, ""), res_bp.stderr)
+            self.assertIn("6,000 mid against 6,000 regular:", res_bp.stdout)
+
+            # Refusal checks on invalid, conflicting, partial, or mismatched limits.
+            def expect_refusal(cfg_arg, expected_msg):
+                out = self.command("limits.py", root, cfg_arg)
+                self.assertEqual((out.returncode, out.stdout), (1, ""), out.stdout)
+                self.assertIn(expected_msg, out.stderr)
+
+            # 1. export.json disagrees with receipt limit.
+            bad_mismatch = make_cfg("bmis_", "regular", export_limit=40000, receipt_base=6000)
+            expect_refusal(f"bad={bad_mismatch}", "export.json records prompt limit 40000, but receipts record 6000")
+
+            # 2. Invalid export.json max_input_tokens (non-int / bool / <= 0).
+            for bad_val in (0, -100, True, "6000"):
+                bad_exp = make_cfg(f"bexp_{type(bad_val).__name__}_{bad_val}_", "regular", export_limit=bad_val, receipt_base=6000)
+                expect_refusal(f"bad={bad_exp}", "export.json records invalid max_input_tokens")
+
+            # 3. Conflicting receipt limits across cases within one run.
+            bad_conf = make_cfg("bconf_", "regular", export_limit=None, receipt_base=6000)
+            rpaths = sorted((root / "bconf_1/regular/receipts").glob("*.json"))
+            rec2 = json.loads(rpaths[1].read_text())
+            rec2["base_input_tokens"] = 40000
+            rpaths[1].write_text(json.dumps(rec2))
+            expect_refusal(f"bad={bad_conf}", "receipts record conflicting prompt limits [6000, 40000]")
+
+            # 4. Partial receipt limit recording (one case has limit, another has none).
+            bad_part = make_cfg("bpart_", "regular", export_limit=None, receipt_base=6000)
+            rpaths = sorted((root / "bpart_1/regular/receipts").glob("*.json"))
+            rec2 = json.loads(rpaths[1].read_text())
+            rec2.pop("base_input_tokens", None)
+            rec2.pop("max_input_tokens", None)
+            rpaths[1].write_text(json.dumps(rec2))
+            expect_refusal(f"bad={bad_part}", "some receipts record prompt limit 6000 while others record none")
+
+            # 5. Invalid receipt base_input_tokens and conflicting base_input_tokens vs benchmark.prompt_limit.
+            bad_rec = make_cfg("brec_", "regular", export_limit=None, receipt_base=True)
+            expect_refusal(f"bad={bad_rec}", "receipt records invalid base_input_tokens")
+            bad_both = make_cfg("bboth_", "regular", export_limit=None, receipt_base=6000, bench_prompt=40000)
+            expect_refusal(f"bad={bad_both}", "receipt records conflicting base_input_tokens 6000 and prompt_limit 40000")
 
 class Preparation(unittest.TestCase):
     def test_preparing_a_claude_run_without_a_model_stops_before_creating_anything(self):

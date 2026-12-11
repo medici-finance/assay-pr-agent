@@ -34,8 +34,14 @@ def reviews_digest(run, tier):
     bytes the freeze holds the digest of, as the scorer parses it."""
     rows = []
     for case in frozen_json(run, run / "martian", "manifest.json"):
-        path = run / tier / "findings" / (key_of(case) + ".json")
-        rows.append(f"{key_of(case)} {hashlib.sha256(path.read_bytes()).hexdigest() if path.exists() else 'none'}")
+        key = key_of(case)
+        path = run / tier / "findings" / (key + ".json")
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            rows.append(f"{key} none")
+        else:
+            rows.append(f"{key} {hashlib.sha256(raw).hexdigest()}")
     return hashlib.sha256("\n".join(rows).encode()).hexdigest()
 
 
@@ -62,12 +68,14 @@ def verified_pin(run, freeze):
     return pin
 
 
-def benchmark_data(run, published, golden, tier, model, complete=True, freeze=None):
+def benchmark_data(run, published, golden, tier, model, complete=True, freeze=None, *, return_digest=False):
     """The benchmark's entries with this run's review in place of the published tools' reviews.
 
     A case without a published review reads as a review with no comments, so it counts against
     recall. `complete` refuses such a run unless the caller accepts a partial one. The manifest is
-    parsed from the bytes the freeze holds the digest of, as `reviews_digest` reads it.
+    parsed from the bytes the freeze holds the digest of, as `reviews_digest` reads it. When
+    `return_digest=True`, also returns `reviews_sha256` computed from the exact candidate bytes
+    passed to `verify_candidate` so a swap-and-restore during export cannot match the digest.
     """
     agent = agent_name(tier, model)
     tool = tool_name(agent)
@@ -77,14 +85,18 @@ def benchmark_data(run, published, golden, tier, model, complete=True, freeze=No
         except (OSError, json.JSONDecodeError) as error:
             raise ValueError(f"freeze.json cannot be read: {error}") from None
     pin = verified_pin(run, freeze)
-    data, states, missing = {}, {}, []
+    data, states, missing, digest_rows = {}, {}, [], []
     for case in frozen_json(run, run / "martian", "manifest.json"):
         entry = published[golden[case["index"]]]
         key = key_of(case)
         path = run / tier / "findings" / (key + ".json")
         comments, state = [], None
-        if path.exists():
-            receipt, _, _ = verify_candidate(run / tier, key, path.read_bytes(), pin)
+        try:
+            raw = path.read_bytes()
+        except FileNotFoundError:
+            raw = None
+        if raw is not None:
+            receipt, _, _ = verify_candidate(run / tier, key, raw, pin)
             if receipt["benchmark"].get("model") != model:
                 raise ValueError(f"review for {key} was made by {receipt['benchmark'].get('model')!r}, "
                                  f"not the frozen reviewer {model!r}")
@@ -92,15 +104,18 @@ def benchmark_data(run, published, golden, tier, model, complete=True, freeze=No
             comments = [{"path": finding["file"], "line": finding["start_line"], "body": finding["message"]}
                         for finding in candidate_findings(receipt["findings"], agent)]
             state = receipt.get("state")
+            digest_rows.append(f"{key} {hashlib.sha256(raw).hexdigest()}")
         else:
             missing.append(key)
+            digest_rows.append(f"{key} none")
         data[golden[case["index"]]] = {name: entry[name] for name in FIELDS} | {"reviews": [
             {"tool": tool, "repo_name": case["nwo"], "pr_url": f"https://github.com/{case['nwo']}/pull/{case['pr_number']}",
              "review_comments": comments}]}
         states[key] = {"state": state, "comments": len(comments), "revision_source": case["revision_source"]}
     if missing and complete:
         raise ValueError(f"{len(missing)} cases have no published review; pass --allow-incomplete to export anyway")
-    return tool, data, states
+    reviews = hashlib.sha256("\n".join(digest_rows).encode()).hexdigest()
+    return (tool, data, states, reviews) if return_digest else (tool, data, states)
 
 
 def main():
@@ -116,12 +131,13 @@ def main():
     # scorer looked, is refused as one changed before the check is.
     try:
         freeze = check_freeze(run, run / "martian")
-        # Taken before the reviews are read, so that a review published from here on, or one changed, leaves
-        # the run unlike the digest the export records, and the scorer refuses the export.
-        reviews = reviews_digest(run, freeze["tier"])
         published = frozen_json(run, run / "martian", BENCHMARK_DATA)
-        tool, data, states = benchmark_data(run, published, golden_urls(run), freeze["tier"], freeze["reviewer"]["model"],
-                                            complete=not args.allow_incomplete, freeze=freeze)
+        # Compute reviews_sha256 from the exact candidate bytes verified and exported, then compare
+        # against the live files under the publication lock so a swap-and-restore cannot slip through.
+        tool, data, states, reviews = benchmark_data(
+            run, published, golden_urls(run), freeze["tier"], freeze["reviewer"]["model"],
+            complete=not args.allow_incomplete, freeze=freeze, return_digest=True,
+        )
     except (ValueError, KeyError, OSError, json.JSONDecodeError) as error:
         sys.exit(f"cannot export this run: {error}")
     out = run / "scoring/results"

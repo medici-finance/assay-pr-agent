@@ -8,7 +8,6 @@ checkout. Every run is checked against its frozen manifest and current export pr
 or skipped pull requests, stale judgments, or runs frozen on different base or head revisions are
 refused rather than reported as a full-roster interval.
 """
-import json
 import os
 import random
 import sys
@@ -34,11 +33,7 @@ def per_pr(folder):
     export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
     revisions, benchmark = snap["revisions"], snap["benchmark"]
     tool = export["tool"]
-    cats = {}
-    for f in (run / "martian/offline/golden_comments").glob("*.json"):
-        for entry in json.loads(f.read_text()):
-            for gc in entry.get("comments", []):
-                cats[gc["comment"]] = gc.get("category", "")
+    cats = snap["categories"]
     out, strict_golden = {}, set()
     for url, pr in evaluations.items():
         if tool not in pr:

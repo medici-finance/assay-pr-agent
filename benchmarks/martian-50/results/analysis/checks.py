@@ -257,13 +257,40 @@ def verify_export_reviews(run, folder, export, manifest_cases, bd=None, golden_u
                                      "run export.py and judge the current export before analysing")
 
 
-def verify_benchmark_digests(run, folder, export, freeze=None, judge=None):
-    """Verify the run's benchmark checkout against its full frozen/exported `benchmark_sha256` map and
-    return a shared benchmark fingerprint (`benchmark_sha256`, `golden_comments_sha256`,
-    `score_profiles_sha256`) for cross-run drift verification. Unrelated endpoint-judge published
-    evaluations pins (`offline/results/<other>/evaluations.json`) are still verified against this
-    run's own freeze above, and omitted from the cross-run map so runs frozen with different
-    endpoint `--judge` lists remain comparable on the same shared benchmark and selected judge."""
+def _snapshot_directory(directory):
+    """Read all regular files under `directory` once in sorted relative-path order and return
+    `(sha256_digest, [(rel_path, raw_bytes), ...])`, or `(None, [])` when absent."""
+    directory = Path(directory)
+    if not directory.is_dir():
+        return None, []
+    entries = []
+    rows = []
+    for item in sorted(p for p in directory.rglob("*") if p.is_file()):
+        raw = item.read_bytes()
+        rel = item.relative_to(directory)
+        entries.append((rel, raw))
+        rows.append(f"{rel} {hashlib.sha256(raw).hexdigest()}")
+    return hashlib.sha256("\n".join(rows).encode()).hexdigest(), entries
+
+
+def _parse_golden_categories(entries):
+    """Parse `{comment: category}` from already-read `(rel_path, raw_bytes)` golden_comments entries."""
+    cats = {}
+    for rel, raw in entries:
+        if rel.parent == Path(".") and rel.suffix == ".json":
+            data = json.loads(raw)
+            for entry in data if isinstance(data, list) else []:
+                for gc in entry.get("comments", []):
+                    if isinstance(gc, dict) and "comment" in gc:
+                        cats[gc["comment"]] = gc.get("category", "")
+    return cats
+
+
+def _verify_benchmark_snapshot(run, folder, export, freeze=None, judge=None):
+    """Read `offline/golden_comments` and `offline/analysis/score_profiles.py` once, verify the
+    run's full frozen/exported `benchmark_sha256` map against those exact bytes, and return
+    `(fingerprint, categories, score_profiles_bytes)` so analysis scripts never re-read golden
+    categories or `score_profiles.py` from disk after verification."""
     run = Path(run)
     freeze_bm = freeze.get("benchmark_sha256") if isinstance(freeze, dict) else None
     export_bm = export.get("benchmark_sha256") if isinstance(export, dict) else None
@@ -272,10 +299,24 @@ def verify_benchmark_digests(run, folder, export, freeze=None, judge=None):
     bm = freeze_bm if freeze_bm is not None else export_bm
     if bm is not None and not isinstance(bm, dict):
         raise SystemExit(f"{folder}: benchmark_sha256 must be a JSON object")
+    golden_dir = run / "martian/offline/golden_comments"
+    profiles_file = run / "martian/offline/analysis/score_profiles.py"
+    golden_sha, golden_entries = _snapshot_directory(golden_dir)
+    golden_bm_sha = golden_sha if golden_dir.is_dir() else (_path_digest(golden_dir) if golden_dir.exists() else None)
+    try:
+        profiles_bytes = profiles_file.read_bytes() if profiles_file.is_file() else None
+    except FileNotFoundError:
+        profiles_bytes = None
+    profiles_sha = hashlib.sha256(profiles_bytes).hexdigest() if profiles_bytes is not None else None
     if isinstance(bm, dict):
         for rel, expected in bm.items():
-            target = run / "martian" / rel
-            actual = _path_digest(target) if target.exists() else None
+            if rel == "offline/golden_comments":
+                actual = golden_bm_sha
+            elif rel == "offline/analysis/score_profiles.py":
+                actual = profiles_sha
+            else:
+                target = run / "martian" / rel
+                actual = _path_digest(target) if target.exists() else None
             if actual != expected:
                 raise SystemExit(f"{folder}: martian/{rel} does not match the frozen benchmark_sha256; "
                                  "restore the pinned benchmark checkout before analysing")
@@ -284,13 +325,23 @@ def verify_benchmark_digests(run, folder, export, freeze=None, judge=None):
                      if not PUBLISHED_EVAL_RE.fullmatch(rel) or rel == judge_eval}
     else:
         shared_bm = bm
-    golden_dir = run / "martian/offline/golden_comments"
-    profiles_file = run / "martian/offline/analysis/score_profiles.py"
-    return {
+    fingerprint = {
         "benchmark_sha256": shared_bm,
-        "golden_comments_sha256": _path_digest(golden_dir) if golden_dir.is_dir() else None,
-        "score_profiles_sha256": _path_digest(profiles_file) if profiles_file.is_file() else None,
+        "golden_comments_sha256": golden_sha,
+        "score_profiles_sha256": profiles_sha,
     }
+    return fingerprint, _parse_golden_categories(golden_entries), profiles_bytes
+
+
+def verify_benchmark_digests(run, folder, export, freeze=None, judge=None):
+    """Verify the run's benchmark checkout against its full frozen/exported `benchmark_sha256` map and
+    return a shared benchmark fingerprint (`benchmark_sha256`, `golden_comments_sha256`,
+    `score_profiles_sha256`) for cross-run drift verification. Unrelated endpoint-judge published
+    evaluations pins (`offline/results/<other>/evaluations.json`) are still verified against this
+    run's own freeze above, and omitted from the cross-run map so runs frozen with different
+    endpoint `--judge` lists remain comparable on the same shared benchmark and selected judge."""
+    fingerprint, _, _ = _verify_benchmark_snapshot(run, folder, export, freeze=freeze, judge=judge)
+    return fingerprint
 
 
 def verify_matching_benchmark(entries):
@@ -484,7 +535,7 @@ def _has_judge_errors(row):
     return type(errors) is not int or errors != 0
 
 
-def verify_judgments(run, folder, judge, export, evaluations, roster, *, require_claude=False, manifest_cases=None, freeze=None, golden_urls=None):
+def verify_judgments(run, folder, judge, export, evaluations, roster, *, require_claude=False, manifest_cases=None, freeze=None, golden_urls=None, include_benchmark_data=False):
     """Verify judgment provenance and full non-skipped roster coverage against the current export:
     - `benchmark_data.json` matches `export.json`'s `data_sha256` and covers `roster`
     - judge provider/endpoint provenance matches `judge` (and Claude Code when `require_claude=True`)
@@ -528,7 +579,7 @@ def verify_judgments(run, folder, judge, export, evaluations, roster, *, require
         if unreviewed:
             raise SystemExit(f"{folder}: export.json has {len(unreviewed)} case(s) without a published review; "
                              "finish reviewing and run export.py before analysing")
-    benchmark = verify_benchmark_digests(run, folder, export, freeze=freeze, judge=judge)
+    benchmark, categories, profiles_bytes = _verify_benchmark_snapshot(run, folder, export, freeze=freeze, judge=judge)
     provenance = _judge_provenance(run, folder, judge, tool, require_claude=require_claude)
     judge_dir = run / f"scoring/results/{judge}"
     judged_urls = {url for url, pr in evaluations.items() if tool in pr and not pr[tool].get("skipped")}
@@ -562,7 +613,7 @@ def verify_judgments(run, folder, judge, export, evaluations, roster, *, require
     if mismatched:
         raise SystemExit(f"{folder}: {judge}'s evaluations count other candidates than the current export on "
                          f"{len(mismatched)} case(s); judge it again with own_judge.py")
-    return bd, provenance, benchmark
+    return (bd, provenance, benchmark, categories, profiles_bytes) if include_benchmark_data else (bd, provenance, benchmark)
 
 
 def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=False, load_own_report=False,
@@ -602,9 +653,10 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
             raise SystemExit(f"{folder}: own-results.json records tool {own.get('tool')!r}, not {export['tool']!r}; "
                              "rescore with own_judge.py")
         evaluations = json.loads((judge_dir / "evaluations.json").read_text())
-        bd, provenance, benchmark = verify_judgments(
+        bd, provenance, benchmark, categories, profiles_bytes = verify_judgments(
             run, folder, judge, export, evaluations, verified_roster,
             require_claude=require_claude, manifest_cases=manifest_cases, freeze=freeze, golden_urls=golden_urls,
+            include_benchmark_data=True,
         )
         if load_own_report and (own.get("judge") or {}).get("model") != provenance[1]:
             raise SystemExit(f"{folder}: own-results.json records judge model {(own.get('judge') or {}).get('model')!r}, "
@@ -636,7 +688,7 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
             "export": export, "evaluations": evaluations, "benchmark_data": bd,
             "provenance": provenance, "own": own, "revisions": verified_roster,
             "manifest": manifest_cases, "benchmark": benchmark, "golden_urls": golden_urls,
-            "receipts": receipts,
+            "receipts": receipts, "categories": categories, "score_profiles_source": profiles_bytes,
         }
 
 

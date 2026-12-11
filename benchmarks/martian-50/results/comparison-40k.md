@@ -200,13 +200,13 @@ configuration      reviewer    comments   TP   FP   FN       P       R      F1  
 
 ## B. Each configuration against its baseline, reviewer by reviewer (strict profile)
    A configuration's baseline is the regular-tier one before it with the same prompt limit, and else 6,000 regular.
-   `gained` and `lost` count golden comments. `p by PR` is an exact sign test on each pull request's net gain, which is
+   `gained` and `lost` count golden comments. `p by PR` is an exact paired sign-flip permutation test on each pull request's net gain, which is
    taken as one observation, since a pull request's comments share one review; `PRs +/-` are the pull requests with a
    net gain and with a net loss. Where a baseline is not the regular tier at the configuration's own limit, the line
    under the comparison names the tier and the prompt limit of each.
 
 40,000 regular against 6,000 regular:
-   Both are the regular tier, at the package's own limit and at 40,000 tokens: the prompt limit alone differs.
+   Both are the regular tier, at 6,000 tokens and at 40,000 tokens: the prompt limit alone differs.
 reviewer                        F1                 recall  gained  lost  p by PR  PRs +/-
 Sonnet 5.5   +15.0% [ +7.8%, +21.8%] +25.9% [+15.6%, +35.0%]  41 gained   5 lost  0.0001   22/4   excludes zero
 Opus         +16.2% [ +7.1%, +25.7%] +23.0% [+12.9%, +32.9%]  35 gained   3 lost  0.0002   17/2   excludes zero

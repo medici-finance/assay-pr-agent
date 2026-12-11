@@ -538,7 +538,54 @@ def results_for(run, martian, tool, models, exported, states):
             row["published_core_omitted"] = omitted
         judges[name] = row
     return {"tool": tool, "freeze": freeze, "export": {k: exported[k] for k in ("cases", "reviewed", "comments", "review_states")},
+            "export_digests": {"data_sha256": exported.get("data_sha256"), "reviews_sha256": exported.get("reviews_sha256")},
             "overlap_checked": free is not None, "overlap_free_cases": len(free) if free is not None else None, "judges": judges}
+
+
+def merge_existing_judges(run, results, freeze, selected_names):
+    """For a filtered `--judge` invocation, preserve previously scored frozen judges recorded in
+    `results.json` for this exact export (under the run's publication lock) so scoring one judge
+    does not erase other judges' scores from the run report."""
+    all_models = freeze["judges"]
+    all_names = judge_names(all_models)
+    selected_set = set(selected_names)
+    if selected_set == set(all_names):
+        return results
+    path = Path(run) / "results.json"
+    try:
+        prev = json.loads(path.read_bytes())
+    except (OSError, json.JSONDecodeError):
+        return results
+    if not isinstance(prev, dict) or not isinstance(prev.get("judges"), dict):
+        return results
+    digests = results.get("export_digests")
+    if (not isinstance(digests, dict)
+            or not isinstance(digests.get("data_sha256"), str) or not digests["data_sha256"]
+            or not isinstance(digests.get("reviews_sha256"), str) or not digests["reviews_sha256"]):
+        return results
+    if any(prev.get(k) != results.get(k) for k in ("tool", "freeze", "export", "export_digests",
+                                                   "overlap_checked", "overlap_free_cases")):
+        return results
+    merged = {}
+    for model, name in zip(all_models, all_names):
+        if name in selected_set:
+            merged[name] = results["judges"][name]
+        else:
+            prev_row = prev["judges"].get(name)
+            folder = Path(run) / "scoring/results" / name
+            endpoint = prev_row.get("endpoint") if isinstance(prev_row, dict) else None
+            if (isinstance(prev_row, dict) and prev_row.get("model") == model
+                    and prev_row.get("scored") is True
+                    and isinstance(endpoint, str) and endpoint
+                    and (folder / "evaluations.json").exists()):
+                try:
+                    recorded = json.loads((folder / "judge.json").read_bytes())
+                except (OSError, json.JSONDecodeError):
+                    recorded = None
+                if (isinstance(recorded, dict) and recorded.get("model") == model
+                        and recorded.get("base_url") == endpoint and "provider" not in recorded):
+                    merged[name] = prev_row
+    return dict(results, judges=merged)
 
 
 def markdown(results):
@@ -638,7 +685,7 @@ def main():
     # Children run from the run's scoring directory, so no path built from it can be relative.
     run, martian = args.run.resolve(), args.run / "martian"
     freeze = check_freeze(run, martian)
-    models = args.judge or freeze["judges"]
+    models = list(dict.fromkeys(args.judge)) or freeze["judges"]
     if any(model not in freeze["judges"] for model in models):
         sys.exit("a judge is not in the freeze")
     names = judge_names(models)
@@ -667,18 +714,20 @@ def main():
         results = results_for(run, martian, tool, models, exported, states)
         # Both files share a deterministic generation ID and are switched together through one atomic
         # generation symlink under the run's publication lock, so an interruption or concurrent reader
-        # never sees a new results.json paired with a previous results.md.
-        page = markdown(results)
-        generation = report_generation(results, page)
-        results["report_generation"] = generation
-        record = json.dumps(results, indent=1) + "\n"
-        page = page + f"\nReport generation: `{generation}`\n"
+        # never sees a new results.json paired with a previous results.md. Under that lock, a filtered
+        # `--judge` run also merges previously scored judges from this exact export's existing report.
         with publishing(run):
             check_current_export(run, exported)
             for model, name in zip(models, names):
                 if states.get(name) is None and (run / "scoring/results" / name / "evaluations.json").exists():
                     sys.exit(f"{model}'s saved judgments appeared while scoring this run; the report was not replaced. "
                              "Run score.py again.")
+            results = merge_existing_judges(run, results, freeze, names)
+            page = markdown(results)
+            generation = report_generation(results, page)
+            results["report_generation"] = generation
+            record = json.dumps(results, indent=1) + "\n"
+            page = page + f"\nReport generation: `{generation}`\n"
             publish_pair(run, "results", record, page, generation)
     print(page)
 

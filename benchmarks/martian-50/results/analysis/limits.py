@@ -7,8 +7,8 @@
 
 Each argument names a configuration and, in the order Sonnet 5.5, Opus, Sol 6.2, its run directories
 under MARTIAN_RUNS. Every run is expected to share one manifest, one golden set and one judge
-(`own_judge.py`, the folder MARTIAN_JUDGE names). A run's tier and prompt limit are read from its
-`export.json`; the tier comes from MARTIAN_TIER where an older export does not record it.
+(`own_judge.py`, the folder MARTIAN_JUDGE names). A run's tier is read from its `export.json` (or MARTIAN_TIER where an older export omits it),
+and its effective base prompt limit is resolved and verified from `export.json` and its receipts.
 
 A configuration is read against its baseline: among the configurations named before it, the one on the
 regular tier that froze the same prompt limit, and otherwise the first. The first configuration is the
@@ -19,7 +19,7 @@ tier's limit is named, the tier and the prompt limit both differ, and the compar
 one change from the other: the line under that comparison names the tier and the limit of each.
 Section D's control is a match of estimated prompt size and coverage, which is all a receipt records
 of a prompt, and says which Assay revisions the runs compared were reviewed under.
-The intervals are cluster bootstraps over the 50 pull requests, and the p-values exact sign tests on
+The intervals are cluster bootstraps over the 50 pull requests, and the p-values exact paired sign-flip permutation tests on
 each pull request's net gain (`by_pr.py`).
 """
 
@@ -46,6 +46,53 @@ STRICT = {"bug", "security", "concurrency", "data", "api"}
 CONFIGS = parse_labeled_args(os.sys.argv[1:], kind="configuration")
 
 
+def _receipt_limit(rec, tier, folder):
+    """Effective base prompt limit recorded on a receipt, or None if unrecorded."""
+    val = rec.get("base_input_tokens")
+    if val is not None and (type(val) is not int or val <= 0):
+        sys.exit(f"{folder}: receipt records invalid base_input_tokens {val!r}")
+    bench = rec.get("benchmark")
+    bench_limit = bench.get("prompt_limit") if isinstance(bench, dict) else None
+    if bench_limit is not None and (type(bench_limit) is not int or bench_limit <= 0):
+        sys.exit(f"{folder}: receipt records invalid prompt_limit {bench_limit!r}")
+    if val is not None and bench_limit is not None and val != bench_limit:
+        sys.exit(f"{folder}: receipt records conflicting base_input_tokens {val} and prompt_limit {bench_limit}")
+    if val is not None:
+        return val
+    if bench_limit is not None:
+        return bench_limit
+    if tier == "regular":
+        found = []
+        for field in ("max_input_tokens", "prompt_limit"):
+            v = rec.get(field)
+            if v is not None:
+                if type(v) is not int or v <= 0:
+                    sys.exit(f"{folder}: receipt records invalid {field} {v!r}")
+                found.append((field, v))
+        if len(found) == 2 and found[0][1] != found[1][1]:
+            sys.exit(f"{folder}: receipt records conflicting {found[0][0]} {found[0][1]} and {found[1][0]} {found[1][1]}")
+        if found:
+            return found[0][1]
+    return None
+
+
+def effective_limit(export, receipts, folder, tier):
+    """Resolve and verify a run's effective base prompt limit from `export.json` and its receipts."""
+    exported = export.get("max_input_tokens")
+    if exported is not None and (type(exported) is not int or exported <= 0):
+        sys.exit(f"{folder}: export.json records invalid max_input_tokens {exported!r}")
+    rec_limits = [_receipt_limit(r, tier, folder) for r in receipts.values()]
+    recorded = {v for v in rec_limits if v is not None}
+    if len(recorded) > 1:
+        sys.exit(f"{folder}: receipts record conflicting prompt limits {sorted(recorded)}")
+    if recorded and any(v is None for v in rec_limits):
+        sys.exit(f"{folder}: some receipts record prompt limit {next(iter(recorded))} while others record none")
+    rec_limit = next(iter(recorded)) if recorded else None
+    if exported is not None and rec_limit is not None and exported != rec_limit:
+        sys.exit(f"{folder}: export.json records prompt limit {exported}, but receipts record {rec_limit}")
+    return exported if exported is not None else rec_limit
+
+
 def load(folder):
     run = BASE / folder
     snap = load_verified_judgments(run, folder, JUDGE, require_claude=True, load_receipts=True, default_tier=TIER)
@@ -53,13 +100,7 @@ def load(folder):
     frozen_revs, manifest, benchmark, golden_urls = snap["revisions"], snap["manifest"], snap["benchmark"], snap["golden_urls"]
     tier = export.get("tier") or TIER
     tool = export["tool"]
-    # The benchmark's own golden comments, as the run's reports read their categories: a copy in the
-    # run's scoring directory could hold a file of another's.
-    cats = {}
-    for f in (run / "martian/offline/golden_comments").glob("*.json"):
-        for entry in json.loads(f.read_text()):
-            for gc in entry.get("comments", []):
-                cats[gc["comment"]] = gc.get("category", "")
+    cats = snap["categories"]
     strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
     prs = {}
     for url, pr in evaluations.items():
@@ -86,7 +127,7 @@ def load(folder):
     if export.get("assay_commit"):
         revisions.add(export["assay_commit"])
     reviewer = reviewer_of(run, folder, receipts)
-    return {"export": export, "tier": tier, "limit": export.get("max_input_tokens"), "prs": prs, "receipts": receipts,
+    return {"export": export, "tier": tier, "limit": effective_limit(export, receipts, folder, tier), "prs": prs, "receipts": receipts,
             "keys": keys, "attempts": attempts, "folder": folder, "assay": revisions, "revisions": frozen_revs,
             "provenance": provenance, "reviewer": reviewer, "benchmark": benchmark}
 
@@ -260,7 +301,7 @@ def interval(values):
 
 
 def by_pr(a, b):
-    """The pull requests with a net gain and with a net loss, and the exact sign test on them, over the
+    """The pull requests with a net gain and with a net loss, and the exact paired sign-flip permutation test on them, over the
     golden comments each of the two finds that the other does not."""
     return by_pull_request(found(a), found(b))
 
@@ -322,7 +363,7 @@ for (name, _), row in zip(CONFIGS, data):
 
 print("\n## B. Each configuration against its baseline, reviewer by reviewer (strict profile)")
 print(f"   A configuration's baseline is the regular-tier one before it with the same prompt limit, and else {CONFIGS[0][0]}.")
-print("   `gained` and `lost` count golden comments. `p by PR` is an exact sign test on each pull request's net gain, which is")
+print("   `gained` and `lost` count golden comments. `p by PR` is an exact paired sign-flip permutation test on each pull request's net gain, which is")
 print("   taken as one observation, since a pull request's comments share one review; `PRs +/-` are the pull requests with a")
 print("   net gain and with a net loss. Where a baseline is not the regular tier at the configuration's own limit, the line")
 print("   under the comparison names the tier and the prompt limit of each.")

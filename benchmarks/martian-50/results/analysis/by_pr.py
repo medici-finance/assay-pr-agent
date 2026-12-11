@@ -16,8 +16,8 @@ observed. It assumes the pull requests independent and each net as likely to hav
 import collections
 
 
-def sign_test(nets):
-    """The two-sided exact sign test on pull requests' net gains, those of zero left out."""
+def sign_flip_permutation_test(nets):
+    """The two-sided exact paired sign-flip permutation test on pull requests' net gains, those of zero left out."""
     weights = [abs(net) for net in nets if net]
     total, observed = sum(weights), abs(sum(nets))
     # ways[s]: the assignments under which the pull requests signed against the observed direction weigh s.
@@ -30,8 +30,8 @@ def sign_test(nets):
 
 
 def by_pull_request(found, other):
-    """The pull requests with a net gain, those with a net loss, and the sign test's p-value."""
+    """The pull requests with a net gain, those with a net loss, and the paired sign-flip permutation test's p-value."""
     net = collections.Counter(url for url, _ in found - other)
     net.subtract(url for url, _ in other - found)
     return (sum(count > 0 for count in net.values()), sum(count < 0 for count in net.values()),
-            sign_test([count for count in net.values() if count]))
+            sign_flip_permutation_test([count for count in net.values() if count]))

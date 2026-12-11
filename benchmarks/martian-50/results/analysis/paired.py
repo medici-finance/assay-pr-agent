@@ -10,7 +10,6 @@ fewer receipts than cases, differing frozen revisions, stale judgments, missing 
 requests, or differing strict golden comments are each refused.
 Recall is tested by pull request (`by_pr.py`), since a pull request's golden comments share a review.
 """
-import json
 import os
 import sys
 
@@ -48,16 +47,6 @@ def receipts(folder, export, loaded):
     return found
 
 
-def categories(folder):
-    lookup = {}
-    # The benchmark's own golden comments, as the run's reports read their categories.
-    for f in (BASE / folder / "martian/offline/golden_comments").glob("*.json"):
-        for entry in json.loads(f.read_text()):
-            for gc in entry.get("comments", []):
-                lookup[gc["comment"]] = gc.get("category", "")
-    return lookup
-
-
 def judged(folder):
     """A run's judgments under the strict profile after validating manifest, live reviews, frozen
     benchmark digests, provenance and full roster coverage under shared judge and publication locks."""
@@ -68,7 +57,7 @@ def judged(folder):
     url_to_key = {case_url(case, golden_urls): f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}.json"
                   for case in manifest}
     tool = export["tool"]
-    cats = categories(folder)
+    cats = snap["categories"]
     strict = lambda item: cats.get(item["golden_comment"], item.get("category")) in STRICT
     pull_requests, hit, missed = set(), set(), set()
     for url, pr in evaluations.items():
@@ -120,8 +109,8 @@ for label in labels[1:]:
 sets = {label: judgments[label][1] for label in labels}
 
 
-print("\nStrict-profile recall, paired on the same golden comments. The p-value is an exact sign test on each pull")
-print("request's net gain, taken as one observation: a pull request's comments share one review.")
+print("\nStrict-profile recall, paired on the same golden comments. The p-value is an exact paired sign-flip")
+print("permutation test on each pull request's net gain, taken as one observation: a pull request's comments share one review.")
 for i, a in enumerate(labels):
     for b in labels[i + 1:]:
         up, down, p = by_pull_request(sets[a], sets[b])
