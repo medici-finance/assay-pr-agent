@@ -18,6 +18,7 @@ FILE_PATH_RE = re.compile(
 )
 SCORING_LOCK = "scoring.lock"
 RESULTS_LOCK = "results.lock"
+ATTEMPT_ID_RE = re.compile(r"^[a-f0-9]{32}$")
 
 
 def default_runs_dir():
@@ -522,7 +523,8 @@ def verify_judgments(run, folder, judge, export, evaluations, roster, *, require
     return bd, provenance, benchmark
 
 
-def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=False, load_own_report=False):
+def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=False, load_own_report=False,
+                            load_receipts=False, default_tier=None):
     """Read `manifest.json`, `freeze.json`, `export.json`, `benchmark_data.json`, live findings,
     frozen benchmark files, `evaluations.json`, judge provenance files, and (optionally)
     `own-results.{json,md}` together under shared judge and publication locks (`scoring.lock` before
@@ -565,10 +567,29 @@ def load_verified_judgments(run, folder, judge, roster=None, *, require_claude=F
         if load_own_report and (own.get("judge") or {}).get("model") != provenance[1]:
             raise SystemExit(f"{folder}: own-results.json records judge model {(own.get('judge') or {}).get('model')!r}, "
                              f"not {provenance[1]!r}; rescore with own_judge.py")
+        receipts = None
+        if load_receipts == "paired":
+            tier = export.get("tier") or default_tier or os.environ.get("MARTIAN_TIER", "regular")
+            expected = {f"{key_of(case)}.json" for case in manifest_cases}
+            found, missing = {}, []
+            for filename in sorted(expected):
+                stem = filename[:-5]
+                rec = load_case_receipt(run, folder, tier, stem, missing_ok=True)
+                if rec is None:
+                    missing.append(filename)
+                else:
+                    found[filename] = rec
+            receipts_dir = run / tier / "receipts"
+            extra = sorted({p.name for p in receipts_dir.glob("*.json")} - expected) if receipts_dir.is_dir() else []
+            receipts = {"found": found, "missing": missing, "extra": extra}
+        elif load_receipts:
+            tier = export.get("tier") or default_tier or os.environ.get("MARTIAN_TIER", "regular")
+            receipts = {key_of(case): load_case_receipt(run, folder, tier, key_of(case)) for case in manifest_cases}
         return {
             "export": export, "evaluations": evaluations, "benchmark_data": bd,
             "provenance": provenance, "own": own, "revisions": verified_roster,
             "manifest": manifest_cases, "benchmark": benchmark, "golden_urls": golden_urls,
+            "receipts": receipts,
         }
 
 
@@ -639,6 +660,84 @@ def named_paths(text):
             found.add(candidate)
     return found
 
+
+
+def load_case_receipt(run, folder, tier, key, missing_ok=False):
+    """Load a case's authoritative receipt through its published candidate in `findings/<key>.json`
+    just as `export.py` verifies it: when the candidate names `receipt_attempt`, read and verify
+    `attempts/<key>/<receipt_attempt>.json` against `receipt_sha256` instead of trusting a possibly
+    stale convenience copy at `receipts/<key>.json`. For legacy candidates without `receipt_attempt`
+    (or legacy fixtures without `findings/`), read `receipts/<key>.json` and verify `receipt_sha256`
+    when recorded."""
+    run = Path(run)
+    findings_path = run / tier / "findings" / f"{key}.json"
+    if findings_path.exists():
+        try:
+            candidate = json.loads(findings_path.read_bytes())
+        except (OSError, json.JSONDecodeError) as error:
+            raise SystemExit(f"{folder}: cannot read published candidate {tier}/findings/{key}.json ({error})") from None
+        if not isinstance(candidate, dict):
+            raise SystemExit(f"{folder}: published candidate {tier}/findings/{key}.json is not a JSON object")
+        if "receipt_attempt" in candidate:
+            attempt = candidate.get("receipt_attempt")
+            if not isinstance(attempt, str) or not ATTEMPT_ID_RE.fullmatch(attempt):
+                raise SystemExit(f"{folder}: {tier}/findings/{key}.json records invalid receipt_attempt {attempt!r}")
+            att_path = run / tier / "attempts" / key / f"{attempt}.json"
+            try:
+                raw = att_path.read_bytes()
+            except FileNotFoundError:
+                raise SystemExit(f"{folder}: missing attempt receipt {tier}/attempts/{key}/{attempt}.json "
+                                 f"referenced by {tier}/findings/{key}.json") from None
+            except OSError as error:
+                raise SystemExit(f"{folder}: cannot read attempt receipt {tier}/attempts/{key}/{attempt}.json ({error})") from None
+            recorded_sha = candidate.get("receipt_sha256")
+            if not isinstance(recorded_sha, str) or hashlib.sha256(raw).hexdigest() != recorded_sha:
+                raise SystemExit(f"{folder}: attempt receipt {tier}/attempts/{key}/{attempt}.json "
+                                 f"does not match {tier}/findings/{key}.json's receipt_sha256")
+            try:
+                rec = json.loads(raw)
+            except json.JSONDecodeError as error:
+                raise SystemExit(f"{folder}: cannot parse attempt receipt {tier}/attempts/{key}/{attempt}.json ({error})") from None
+            if not isinstance(rec, dict):
+                raise SystemExit(f"{folder}: attempt receipt {tier}/attempts/{key}/{attempt}.json is not a JSON object")
+            return rec
+        rec_path = run / tier / "receipts" / f"{key}.json"
+        try:
+            raw = rec_path.read_bytes()
+        except FileNotFoundError:
+            if missing_ok:
+                return None
+            raise SystemExit(f"{folder}: missing receipt {key}.json on the {tier} tier for a published review") from None
+        except OSError as error:
+            raise SystemExit(f"{folder}: cannot read receipt {tier}/receipts/{key}.json ({error})") from None
+        if "receipt_sha256" in candidate:
+            recorded_sha = candidate.get("receipt_sha256")
+            if not isinstance(recorded_sha, str) or hashlib.sha256(raw).hexdigest() != recorded_sha:
+                raise SystemExit(f"{folder}: receipt {key}.json on the {tier} tier "
+                                 f"does not match {tier}/findings/{key}.json's receipt_sha256")
+        try:
+            rec = json.loads(raw)
+        except json.JSONDecodeError as error:
+            raise SystemExit(f"{folder}: cannot parse receipt {tier}/receipts/{key}.json ({error})") from None
+        if not isinstance(rec, dict):
+            raise SystemExit(f"{folder}: receipt {tier}/receipts/{key}.json is not a JSON object")
+        return rec
+    rec_path = run / tier / "receipts" / f"{key}.json"
+    try:
+        raw = rec_path.read_bytes()
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise SystemExit(f"{folder}: missing receipt {key}.json on the {tier} tier for a published review") from None
+    except OSError as error:
+        raise SystemExit(f"{folder}: cannot read receipt {tier}/receipts/{key}.json ({error})") from None
+    try:
+        rec = json.loads(raw)
+    except json.JSONDecodeError as error:
+        raise SystemExit(f"{folder}: cannot parse receipt {tier}/receipts/{key}.json ({error})") from None
+    if not isinstance(rec, dict):
+        raise SystemExit(f"{folder}: receipt {tier}/receipts/{key}.json is not a JSON object")
+    return rec
 
 def receipt_usage(receipt):
     """Return `(input, cached, output, reasoning)` tokens for one receipt.

@@ -46,7 +46,8 @@ def pct(a, b):
 
 def load(folder):
     run = BASE / folder
-    snap = load_verified_judgments(run, folder, JUDGE, require_claude=True, load_own_report=True)
+    snap = load_verified_judgments(run, folder, JUDGE, require_claude=True, load_own_report=True,
+                                   load_receipts=True, default_tier=TIER)
     export, evaluations, own, provenance = snap["export"], snap["evaluations"], snap["own"], snap["provenance"]
     revisions, manifest, benchmark, golden_urls = snap["revisions"], snap["manifest"], snap["benchmark"], snap["golden_urls"]
     tier = export.get("tier") or TIER
@@ -56,7 +57,7 @@ def load(folder):
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
         url = case_url(case, golden_urls)
         states[url] = export["cases_by_key"][key]["state"]
-        receipts[url] = json.loads((run / tier / "receipts" / f"{key}.json").read_text())
+        receipts[url] = snap["receipts"][key]
     rows = {}
     for url, pr in evaluations.items():
         if tool not in pr:

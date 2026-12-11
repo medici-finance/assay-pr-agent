@@ -14,7 +14,7 @@ import pathlib
 import statistics
 import sys
 
-from checks import RESULTS_LOCK, _parse_verified_manifest, key_of, receipt_usage, shared_lock, verify_export_reviews
+from checks import RESULTS_LOCK, _parse_verified_manifest, key_of, load_case_receipt, receipt_usage, shared_lock, verify_export_reviews
 
 def published_receipt_keys(run, tier, export, manifest_cases):
     """Receipt stems for cases with a published review in the verified export, or None when an older
@@ -45,26 +45,30 @@ run = pathlib.Path(sys.argv[1])
 with shared_lock(run / RESULTS_LOCK):
     export = json.loads((run / "export.json").read_text())
     bd_bytes = (run / "scoring/results/benchmark_data.json").read_bytes()
-    if export.get("data_sha256") and hashlib.sha256(bd_bytes).hexdigest() != export["data_sha256"]:
+    if export.get("data_sha256") is not None and hashlib.sha256(bd_bytes).hexdigest() != export["data_sha256"]:
         sys.exit(f"{run}: scoring/results/benchmark_data.json does not match export.json's data_sha256; run export.py again")
     data = json.loads(bd_bytes)
     manifest_cases = None
+    freeze = json.loads((run / "freeze.json").read_text()) if (run / "freeze.json").exists() else None
+    has_provenance = (
+        export.get("manifest_sha256") is not None
+        or export.get("reviews_sha256") is not None
+        or (isinstance(freeze, dict) and freeze.get("manifest_sha256") is not None)
+    )
     if (run / "manifest.json").exists():
-        freeze = json.loads((run / "freeze.json").read_text()) if (run / "freeze.json").exists() else None
         manifest_cases, _, golden_urls = _parse_verified_manifest(run, str(run), export=export, freeze=freeze)
         verify_export_reviews(run, str(run), export, manifest_cases, bd=data, golden_urls=golden_urls)
+    elif has_provenance:
+        sys.exit(f"{run}: manifest.json is missing while export.json or freeze.json records provenance digests; "
+                 "restore manifest.json before running integrity.py")
     tier = export.get("tier") or os.environ.get("MARTIAN_TIER", "regular")
     receipts_dir = run / tier / "receipts"
     expected_keys = published_receipt_keys(run, tier, export, manifest_cases)
     if expected_keys is not None:
-        recs = []
-        for key in expected_keys:
-            rec_path = receipts_dir / f"{key}.json"
-            if not rec_path.exists():
-                sys.exit(f"missing receipt {key}.json on the {tier} tier in {run} for a published review in the export")
-            recs.append(json.loads(rec_path.read_text()))
+        recs = [load_case_receipt(run, str(run), tier, key) for key in expected_keys]
     else:
-        recs = [json.loads(p.read_text()) for p in sorted(receipts_dir.glob("*.json"))]
+        stems = sorted({p.stem for p in receipts_dir.glob("*.json")}) if receipts_dir.is_dir() else []
+        recs = [load_case_receipt(run, str(run), tier, key) for key in stems]
 reviewed = export.get("reviewed")
 if not recs and (type(reviewed) is not int or reviewed != 0):
     sys.exit(f"no receipts on the {tier} tier in {run}; the tier is read from the export, and from MARTIAN_TIER where it records none")

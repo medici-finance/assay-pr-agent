@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 from export import golden_urls, reviews_digest, tool_of
-from roster import (BENCHMARK_DATA, PULL, REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, publishing, read_report_pair as read_report_pair, report_generation, shared_publishing, verify_report_pair as verify_report_pair)
+from roster import (BENCHMARK_DATA, PULL, REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, published_evaluations_file, publishing, read_report_pair as read_report_pair, report_generation, shared_publishing, verify_report_pair as verify_report_pair)
 
 PROFILES = ("strict", "core", "all")
 # The pipeline steps a tool with discrete findings still goes through: grouping duplicates, then judging.
@@ -463,15 +463,28 @@ def _caveat_label(caveats):
     return ", ".join(parts)
 
 
-def published_core(martian, name, scorer, categories, recorded, copies=None, benchmark_data=None):
+def published_core(martian, name, scorer, categories, recorded, copies=None, benchmark_data=None,
+                   benchmark_sha256=None):
     """The benchmark's published tools under the core profile, for context only: none, where the
     benchmark publishes no results for this judge; none, with the reason, where this run's judge was
-    not called through the benchmark's gateway or its freeze lacks a complete published-copy audit.
-    Tools whose audited published reviews used a different base/head or unverified copy carry explicit
+    not called through the benchmark's gateway, its freeze lacks a complete published-copy audit, or
+    its freeze did not pin the published evaluations file. When pinned, the evaluations file is
+    hashed and parsed from the same bytes so a replacement after `check_freeze` is refused. Tools
+    whose audited published reviews used a different base/head or unverified copy carry explicit
     `revision_caveats` so they are never placed unmarked beside Assay's frozen-roster scores."""
-    published = Path(martian) / "offline/results" / name / "evaluations.json"
-    if not published.exists():
+    rel = published_evaluations_file(name)
+    published = Path(martian) / rel
+    pinned = isinstance(benchmark_sha256, dict) and rel in benchmark_sha256
+    expected = benchmark_sha256.get(rel) if pinned else None
+    try:
+        raw = published.read_bytes()
+    except FileNotFoundError:
+        if expected is not None:
+            raise ValueError(f"the benchmark file {rel} differs from the freeze") from None
         return {}, None
+    if pinned:
+        if not isinstance(expected, str) or not expected or hashlib.sha256(raw).hexdigest() != expected:
+            raise ValueError(f"the benchmark file {rel} differs from the freeze")
     base = (recorded or {}).get("base_url")
     if not isinstance(base, str) or base.rstrip("/") != PUBLISHED_GATEWAY:
         return {}, (f"the benchmark publishes results for this judge as it is called through {PUBLISHED_GATEWAY}, "
@@ -480,7 +493,9 @@ def published_core(martian, name, scorer, categories, recorded, copies=None, ben
         return {}, "this run's freeze did not audit the benchmark's published copies against the frozen roster"
     if not _valid_copy_audit(copies):
         return {}, "this run's freeze has an incomplete published-copy audit"
-    scored = scorer.score_tools(json.loads(published.read_text()), categories, "core", 1.0)
+    if not pinned:
+        return {}, f"this run's freeze did not pin the benchmark's published evaluations ({rel})"
+    scored = scorer.score_tools(json.loads(raw), categories, "core", 1.0)
     caveats = published_revision_caveats(copies, benchmark_data=benchmark_data, evaluated_tools=scored.keys())
     annotated = {}
     for other, row in scored.items():
@@ -512,7 +527,8 @@ def results_for(run, martian, tool, models, exported, states):
         # none, a judge called through another endpoint is omitted, and published tools whose copies
         # differed in base/head or could not be verified carry explicit revision caveats.
         published, omitted = published_core(martian, name, scorer, categories, recorded,
-                                            copies=freeze.get("copies"), benchmark_data=benchmark_data)
+                                            copies=freeze.get("copies"), benchmark_data=benchmark_data,
+                                            benchmark_sha256=freeze.get("benchmark_sha256"))
         row = {"model": model, "scored": True, "endpoint": recorded.get("base_url"),
                "all_cases": summarise(evaluations, scorer, categories, tool, urls),
                "published_core": published}

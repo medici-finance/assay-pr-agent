@@ -224,11 +224,20 @@ def frozen_json(run, martian, name):
     return json.loads(data)
 
 
-def check_freeze(run, martian):
-    """Refuse to score, or to export, against a benchmark, a roster or an overlap check other than the
-    frozen one."""
-    freeze = json.loads((run / "freeze.json").read_text())
-    if digest(run / "manifest.json") != freeze["manifest_sha256"]:
+def published_evaluations_file(judge_name):
+    """Relative path under the pinned Martian checkout to a judge's published evaluations."""
+    return f"offline/results/{judge_name}/evaluations.json"
+
+
+def check_freeze(run, martian, manifest_bytes=None, freeze=None):
+    """Refuse to review, score, or export against a benchmark, a roster or an overlap check other
+    than the frozen one. When `manifest_bytes` or `freeze` is supplied, it is verified directly so
+    the caller reads each file only once."""
+    if freeze is None:
+        freeze = json.loads((run / "freeze.json").read_text())
+    manifest_sha = (hashlib.sha256(manifest_bytes).hexdigest()
+                    if manifest_bytes is not None else digest(run / "manifest.json"))
+    if manifest_sha != freeze["manifest_sha256"]:
         raise ValueError("the roster differs from the frozen manifest")
     if digest(run / "golden.json") != freeze["golden_sha256"]:
         raise ValueError("the golden links differ from the freeze")
@@ -240,8 +249,16 @@ def check_freeze(run, martian):
         found = None
     if found != freeze.get("overlap_sha256"):
         raise ValueError("the overlap check differs from the freeze")
-    for name, expected in freeze["benchmark_sha256"].items():
-        if digest(martian / name) != expected:
+    benchmark_sha = freeze["benchmark_sha256"]
+    if not isinstance(benchmark_sha, dict):
+        raise ValueError("the freeze holds no benchmark digests")
+    for name, expected in benchmark_sha.items():
+        path = martian / name
+        try:
+            actual = digest(path)
+        except FileNotFoundError:
+            actual = None
+        if actual != expected:
             raise ValueError(f"the benchmark file {name} differs from the freeze")
     return freeze
 
@@ -656,7 +673,7 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
         # The overlap-free score is taken over the cases the overlap check leaves, so it is frozen with the roster.
         "overlap_sha256": hashlib.sha256(overlap_rows.encode()).hexdigest(),
         "benchmark_sha256": {name: snap_digests[name] if name in snap_digests else (digest(martian / name) if (martian / name).exists() else None)
-                             for name in SCORED_FILES},
+                             for name in (*SCORED_FILES, *(published_evaluations_file(j) for j in judge_names(judges)))},
         "cases": len(cases), "golden_comments": golden,
         "revision_sources": {source: sum(case["revision_source"] == source for case in cases)
                              for source in sorted({case["revision_source"] for case in cases})},

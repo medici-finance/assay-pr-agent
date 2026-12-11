@@ -1,5 +1,6 @@
 """Review each frozen Martian case once, in a disposable checkout of its head."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -13,6 +14,7 @@ import threading
 import procgroup
 from review_output import (FROZEN, NO_LIMIT, REVIEWERS, TIERS, Unreadable, check_run, kept_environment, load_reviewer,
                            signed_in, verify_candidate)
+from roster import check_freeze
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -35,10 +37,54 @@ env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_P
 FETCH_SECONDS = 900
 
 
-def fetch(git, case):
-    """Fetch both revisions of a case from the repository that holds them."""
-    git("remote", "add", "origin", f"https://github.com/{case['nwo']}.git")
-    git("fetch", "--filter=blob:none", "--no-tags", "origin", case["base"], case["head"])
+_REPO_LOCKS = {}
+_REPO_LOCKS_GUARD = threading.Lock()
+
+
+def repo_url(nwo):
+    """Upstream Git URL for a repository slug."""
+    return f"https://github.com/{nwo}.git"
+
+
+def repo_cache_slug(nwo):
+    """Collision-free filesystem slug for a repository's shared bare cache."""
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", nwo)
+    return f"{safe}-{hashlib.sha256(nwo.encode()).hexdigest()[:12]}"
+
+
+@contextlib.contextmanager
+def repo_cache_lock(cache_dir, slug):
+    """Serialize bare-cache mutations and worktree registration per repository across threads and processes."""
+    lock_key = (str(cache_dir.resolve()), slug)
+    with _REPO_LOCKS_GUARD:
+        tlock = _REPO_LOCKS.get(lock_key)
+        if tlock is None:
+            tlock = _REPO_LOCKS[lock_key] = threading.Lock()
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    with tlock:
+        with (cache_dir / f"{slug}.lock").open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            yield
+
+
+def fetch(git, case, cached=False):
+    """Ensure a repository cache has `origin` pointing at `case['nwo']` and holds both revisions,
+    fetching only missing commits when reusing an existing cache and anchoring each commit under
+    `refs/cache/<sha>` so subsequent fetches negotiate shared commit/tree history as deltas."""
+    url = repo_url(case["nwo"])
+    revs = list(dict.fromkeys((case["base"], case["head"])))
+    if cached:
+        if git("remote", "get-url", "origin", check=False):
+            git("remote", "add", "origin", url)
+        else:
+            git("remote", "set-url", "origin", url)
+        missing = [sha for sha in revs if git("--no-lazy-fetch", "cat-file", "-e", f"{sha}^{{commit}}", check=False)]
+    else:
+        git("remote", "add", "origin", url)
+        missing = revs
+    if missing:
+        refspecs = [f"+{sha}:refs/cache/{sha}" for sha in missing]
+        git("fetch", "--filter=blob:none", "--no-tags", "origin", *refspecs)
 
 
 def _candidate_artifacts(tier_name, key, findings_path):
@@ -99,13 +145,16 @@ def _review(index):
         return
     with TemporaryDirectory(prefix=f"martian-{index}-") as tmp:
         repo = Path(tmp) / "repo"
-        repo.mkdir()
         err_path = Path(tmp) / "git.err"
-        def git(*args, check=True):
+        cache_dir = root / ".git-cache"
+        slug = repo_cache_slug(nwo)
+        cache = cache_dir / f"{slug}.git"
+
+        def git(*args, check=True, target=cache):
             # Stop before starting further Git steps once another worker or shutdown has set `stop`.
             if stop.is_set():
                 return 0
-            cmd = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args]
+            cmd = ["git", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-C", str(target), *args]
             # Run Git inside procgroup (and redirect stderr to a file instead of a pipe) so
             # `procgroup.stop_all()` interrupts a slow fetch immediately without pipe deadlock.
             with err_path.open("wb") as err_file:
@@ -115,27 +164,56 @@ def _review(index):
                 detail = err_path.read_text(errors="replace").strip()
                 raise subprocess.CalledProcessError(code, cmd, stderr=detail[:400])
             return code
-        git("init", "-q")
-        fetch(git, case)
-        git("merge-base", base, head)
-        git("checkout", "-q", "--detach", head)
-        if stop.is_set():
-            return
-        within = f" within {limit} tokens" if limit is not None else ""
-        print(f"[{index + 1}/{len(cases)}] {key} {tier}{within} {REVIEWERS[provider]} {model}", flush=True)
-        # Its own process group: a timeout or shutdown also stops the CLI processes it started.
-        # The review asks the provider CLI for the login itself, so its receipt names what the CLI
-        # reported before it. It is given the reviewer, the tier and the prompt limit this run was
-        # frozen for, confirms the checkout holds both revisions of its case, and only then ties the
-        # run. The limit is the freeze's, or `none` where the freeze names none, which leaves the
-        # review to the pinned package's own. `frozen` follows, and says it is the run's own as
-        # the runner read it once at startup.
-        started = [str(provider), str(model), str(limit) if limit is not None else NO_LIMIT, FROZEN]
-        code = procgroup.run([sys.executable, str(root / "review.py"), str(index), tier, str(repo), *started], env=env, cwd=root,
-                             timeout=2000)
-        if code:
-            stop.set()
-            raise RuntimeError(f"case {index} failed; see its attempt under {tier}/attempts")
+
+        worktree_started = False
+        try:
+            with repo_cache_lock(cache_dir, slug):
+                if stop.is_set():
+                    return
+                cached = (cache / "HEAD").exists() and (cache / "objects").is_dir()
+                if not cached:
+                    cache.mkdir(parents=True, exist_ok=True)
+                    git("init", "--bare", "-q")
+                else:
+                    git("worktree", "prune", check=False)
+                fetch(git, case, cached=cached)
+                git("merge-base", base, head)
+                worktree_started = True
+                git("worktree", "add", "-q", "--detach", str(repo), head)
+                # Pre-fault blobs for files changed between merge-base and head into the shared cache
+                # while holding the per-repo lock, so parallel reviews need no extra promisor fetches.
+                git("diff", "--numstat", f"{base}...{head}", check=False)
+            if stop.is_set():
+                return
+            within = f" within {limit} tokens" if limit is not None else ""
+            print(f"[{index + 1}/{len(cases)}] {key} {tier}{within} {REVIEWERS[provider]} {model}", flush=True)
+            # Its own process group: a timeout or shutdown also stops the CLI processes it started.
+            # The review asks the provider CLI for the login itself, so its receipt names what the CLI
+            # reported before it. It is given the reviewer, the tier and the prompt limit this run was
+            # frozen for, confirms the checkout holds both revisions of its case, and only then ties the
+            # run. The limit is the freeze's, or `none` where the freeze names none, which leaves the
+            # review to the pinned package's own. `frozen` follows, and says it is the run's own as
+            # the runner read it once at startup.
+            started = [str(provider), str(model), str(limit) if limit is not None else NO_LIMIT, FROZEN]
+            code = procgroup.run([sys.executable, str(root / "review.py"), str(index), tier, str(repo), *started], env=env, cwd=root,
+                                 timeout=2000)
+            if code:
+                stop.set()
+                raise RuntimeError(f"case {index} failed; see its attempt under {tier}/attempts")
+        finally:
+            if worktree_started and (repo / ".git").exists():
+                # Use subprocess.run directly so cleanup still runs after procgroup.stop_all() and
+                # never masks an original worker or signal exception.
+                try:
+                    with repo_cache_lock(cache_dir, slug):
+                        subprocess.run(
+                            ["git", "-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0", "-C", str(cache),
+                             "worktree", "remove", "--force", str(repo)],
+                            env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                            timeout=30, check=False,
+                        )
+                except (OSError, subprocess.SubprocessError):
+                    pass
 
 
 def review(index):
@@ -164,6 +242,12 @@ def main():
     # that were never frozen, and the run could not be scored.
     if hashlib.sha256(manifest).hexdigest() != freeze["manifest_sha256"]:
         sys.exit("the manifest differs from the frozen roster. Restore it, or prepare a new run directory.")
+    # Verify golden links, overlap check, and every frozen benchmark file up front (passing the
+    # already-read manifest bytes so manifest.json is still read once) before spending review quota.
+    try:
+        check_freeze(root, root / "martian", manifest_bytes=manifest, freeze=freeze)
+    except (OSError, ValueError, KeyError, TypeError, json.JSONDecodeError) as error:
+        sys.exit(f"this run's freeze check failed ({error}). Restore the frozen inputs, or prepare a new run directory.")
     try:
         pin = json.loads((root / "assay-pin.json").read_text())
     except (OSError, json.JSONDecodeError) as error:

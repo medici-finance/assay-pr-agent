@@ -48,7 +48,7 @@ CONFIGS = parse_labeled_args(os.sys.argv[1:], kind="configuration")
 
 def load(folder):
     run = BASE / folder
-    snap = load_verified_judgments(run, folder, JUDGE, require_claude=True)
+    snap = load_verified_judgments(run, folder, JUDGE, require_claude=True, load_receipts=True, default_tier=TIER)
     export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
     frozen_revs, manifest, benchmark, golden_urls = snap["revisions"], snap["manifest"], snap["benchmark"], snap["golden_urls"]
     tier = export.get("tier") or TIER
@@ -71,12 +71,11 @@ def load(folder):
         prs[url] = {"tp": {(url, t["golden_comment"]) for t in r["true_positives"] if strict(t)},
                     "fn": {(url, f["golden_comment"]) for f in r["false_negatives"] if strict(f)},
                     "fp": r["fp"], "candidates": r["total_candidates"]}
-    receipts, keys = {}, {}
+    receipts, keys = snap["receipts"], {}
     for case in manifest:
         url = case_url(case, golden_urls)
         key = f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}"
         keys[url] = key
-        receipts[key] = json.loads((run / tier / "receipts" / f"{key}.json").read_text())
     attempts = collections.Counter()
     for path in (run / tier / "attempts").glob("*/*.json"):
         state = json.loads(path.read_text()).get("state")

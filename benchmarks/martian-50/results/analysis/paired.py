@@ -28,18 +28,15 @@ TIER = os.environ.get("MARTIAN_TIER", "regular")
 STRICT = {"bug", "security", "concurrency", "data", "api"}
 
 
-def receipts(folder, export, expected_keys):
-    """A run's receipts by case key, from the tier its export names. A run whose receipts on that tier
-    are fewer than its cases, or do not match the exact receipt filenames of its verified manifest, is
-    refused: a missing case paired with a leftover receipt would otherwise silently look complete."""
+def receipts(folder, export, loaded):
+    """Validate a run's receipts (loaded under shared locks alongside verified judgments through each
+    case's published candidate). A run missing any verified manifest receipt, holding unexpected
+    leftover receipts, or failing candidate-receipt digest verification is refused."""
     tier = export.get("tier") or TIER
-    found = {p.name: json.loads(p.read_text()) for p in sorted((BASE / folder / tier / "receipts").glob("*.json"))}
-    if len(found) < export["cases"]:
+    found, missing, extra = loaded["found"], loaded["missing"], loaded["extra"]
+    if not extra and len(found) < export["cases"]:
         sys.exit(f"{folder}: {len(found)} receipts on the {tier} tier for {export['cases']} cases. The tier is read from the run's "
                  "export, and from MARTIAN_TIER where the export records none; nothing is compared of this run.")
-    expected = set(expected_keys)
-    missing = sorted(expected - set(found))
-    extra = sorted(set(found) - expected)
     if missing or extra:
         parts = []
         if missing:
@@ -65,7 +62,7 @@ def judged(folder):
     """A run's judgments under the strict profile after validating manifest, live reviews, frozen
     benchmark digests, provenance and full roster coverage under shared judge and publication locks."""
     run = BASE / folder
-    snap = load_verified_judgments(run, folder, JUDGE, require_claude=False)
+    snap = load_verified_judgments(run, folder, JUDGE, require_claude=False, load_receipts="paired", default_tier=TIER)
     export, evaluations, provenance = snap["export"], snap["evaluations"], snap["provenance"]
     revisions, manifest, benchmark, golden_urls = snap["revisions"], snap["manifest"], snap["benchmark"], snap["golden_urls"]
     url_to_key = {case_url(case, golden_urls): f"{case['nwo'].replace('/', '_')}_{case['pr_number']}-{case['head'][:8]}.json"
@@ -83,12 +80,12 @@ def judged(folder):
         pull_requests.add(url)
         hit |= {(url, t["golden_comment"]) for t in row["true_positives"] if strict(t)}
         missed |= {(url, f["golden_comment"]) for f in row["false_negatives"] if strict(f)}
-    return pull_requests, hit, missed, provenance, revisions, benchmark, url_to_key, export
+    return pull_requests, hit, missed, provenance, revisions, benchmark, url_to_key, export, snap["receipts"]
 
 
 def counted(runs, name):
     """How many of each kind a run judged, as its refusal names them."""
-    pull_requests, hit, missed, _, _, _, _, _ = runs[name]
+    pull_requests, hit, missed, _, _, _, _, _, _ = runs[name]
     comments = len(hit | missed)
     return (f"judged {len(pull_requests)} pull request{'s' if len(pull_requests) != 1 else ''} and {comments} strict golden "
             f"comment{'s' if comments != 1 else ''}")
@@ -96,7 +93,7 @@ def counted(runs, name):
 
 labels = [label for label, _ in RUNS]
 judgments = {label: judged(folder) for label, folder in RUNS}
-rec = {label: receipts(folder, judgments[label][7], judgments[label][6].values()) for label, folder in RUNS}
+rec = {label: receipts(folder, judgments[label][7], judgments[label][8]) for label, folder in RUNS}
 base = rec[labels[0]]
 for label in labels[1:]:
     if set(rec[label]) != set(base):
@@ -108,7 +105,7 @@ for label in labels[1:]:
                  "revisions can be compared.")
 verify_matching_provenance([(label, judgments[label][3]) for label in labels])
 for label in labels[1:]:
-    pull_requests, hit, missed, _, _, _, _, _ = judgments[label]
+    pull_requests, hit, missed, _, _, _, _, _, _ = judgments[label]
     if pull_requests != judgments[labels[0]][0] or hit | missed != judgments[labels[0]][1] | judgments[labels[0]][2]:
         sys.exit(f"{label}: its judge {counted(judgments, label)} where {labels[0]}'s {counted(judgments, labels[0])}. A hit in a "
                  "pull request one run never judged would count as the other's alone. Nothing is compared.")

@@ -1539,12 +1539,17 @@ class Scoring(unittest.TestCase):
             published = benchmark(martian)
             (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
             (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            urls = sorted(published)
+            # Published benchmark evaluations exist in the pinned checkout before freeze so roster.build pins them.
+            for name in ("openai_gpt-5.2", "anthropic_claude-sonnet-4-5-20250929"):
+                theirs = martian / "offline/results" / name
+                theirs.mkdir(parents=True)
+                (theirs / "evaluations.json").write_text(json.dumps({url: {"other": {"tp": 1, "fp": 0}} for url in urls[:1]}))
             # A development roster that names one case, so that the overlap-free subset is one.
             development = Path(tmp, "dev roster.json")
             development.write_text(json.dumps([{"nwo": "octo/cat", "pr_number": 1}]))
             with on_github():
                 freeze = roster.build(run_dir, martian, [development], "regular", list(roster.JUDGES))
-            urls = sorted(published)
             data = {url: {"reviews": [{"tool": "assay-regular-claude-sonnet-5-5", "review_comments": []}]} for url in published}
             out = run_dir / "scoring/results"
             out.mkdir(parents=True)
@@ -1554,12 +1559,9 @@ class Scoring(unittest.TestCase):
                 | record_of(run_dir, freeze, "assay-regular-claude-sonnet-5-5", out / "benchmark_data.json")))
             for name in ("openai_gpt-5.2", "anthropic_claude-sonnet-4-5-20250929"):
                 ours = run_dir / "scoring/results" / name
-                theirs = martian / "offline/results" / name
                 ours.mkdir()
-                theirs.mkdir(parents=True)
                 (ours / "evaluations.json").write_text(json.dumps({url: {"assay-regular-claude-sonnet-5-5": {"tp": 1, "fp": 1}}
                                                                    for url in urls[:2]}))
-                (theirs / "evaluations.json").write_text(json.dumps({url: {"other": {"tp": 1, "fp": 0}} for url in urls[:1]}))
                 # What the saved judgments were made for, and the groups the pipeline saved with them.
                 (ours / "judged.json").write_text(json.dumps(score.candidate_digests(data, "assay-regular-claude-sonnet-5-5")))
                 # The endpoint and the model each saved judgment came from: one judge through another
@@ -1671,8 +1673,17 @@ class Scoring(unittest.TestCase):
             self.assertEqual((urls[0] in groups, urls[1] in groups), (False, True))
             judged = json.loads((first / "judged.json").read_text())
             self.assertEqual(judged, score.candidate_digests(data, tool))
-            # A frozen judge the benchmark publishes no results for: scored, with no comparison.
+            # Deleting a pinned published evaluations file is refused; a judge frozen with no published
+            # results (pinned as None) is scored with no comparison.
             shutil.rmtree(martian / "offline/results/openai_gpt-5.2")
+            with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
+                    self.assertRaisesRegex(ValueError, "evaluations.json differs from the freeze"):
+                score.main()
+            pub_rel = roster.published_evaluations_file("openai_gpt-5.2")
+            for fname in ("freeze.json", "export.json"):
+                doc = json.loads((run_dir / fname).read_text())
+                doc["benchmark_sha256"][pub_rel] = None
+                (run_dir / fname).write_text(json.dumps(doc))
             with patch.object(sys, "argv", ["score.py", str(run_dir), "--rescore", "--judge", "openai/gpt-5.2"]), \
                     contextlib.redirect_stdout(io.StringIO()):
                 score.main()
@@ -1795,16 +1806,37 @@ class Scoring(unittest.TestCase):
             tools = {"other": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 0.0, "f1": 0.5}}
             clean_copies = {"named": 1, "gone": 0, "as_record": 1, "another_head": 0, "another_base": 0,
                             "gone_by_tool": {}, "another_base_by_tool": {}, "on_another_head": []}
+            rel = roster.published_evaluations_file("openai_gpt-5.2")
+            pinned_sha = {rel: hashlib.sha256((published / "evaluations.json").read_bytes()).hexdigest()}
             # The endpoint the benchmark calls its judges through, with and without a trailing slash,
-            # when the freeze carries a verified published-copy audit.
+            # when the freeze carries a verified published-copy audit and pinned evaluation digest.
             for recorded in ({"model": "openai/gpt-5.2", "base_url": score.PUBLISHED_GATEWAY},
                              {"base_url": score.PUBLISHED_GATEWAY + "/"}):
-                self.assertEqual(score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, recorded, copies=clean_copies),
+                self.assertEqual(score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, recorded,
+                                                      copies=clean_copies, benchmark_sha256=pinned_sha),
                                  (tools, None))
             self.assertEqual(calls, [("core", 1.0, ["u"])] * 2)
+            # Legacy freeze without pinned published evaluations omits published_core with explicit reason.
+            self.assertEqual(
+                score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, {"base_url": score.PUBLISHED_GATEWAY},
+                                     copies=clean_copies),
+                ({}, f"this run's freeze did not pin the benchmark's published evaluations ({rel})"),
+            )
+            # Tampered or missing pinned evaluations file raises ValueError (even if check_freeze passed earlier).
+            with self.assertRaisesRegex(ValueError, "differs from the freeze"):
+                score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, {"base_url": score.PUBLISHED_GATEWAY},
+                                     copies=clean_copies, benchmark_sha256={rel: "0" * 64})
+            with self.assertRaisesRegex(ValueError, "differs from the freeze"):
+                score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, {"base_url": score.PUBLISHED_GATEWAY},
+                                     copies=clean_copies, benchmark_sha256={rel: None})
+            with self.assertRaisesRegex(ValueError, "differs from the freeze"):
+                score.published_core(martian, "openai_gpt-5.1", Scorer(), {}, {"base_url": score.PUBLISHED_GATEWAY},
+                                     copies=clean_copies,
+                                     benchmark_sha256={roster.published_evaluations_file("openai_gpt-5.1"): "a" * 64})
             # Without a freeze copy audit (e.g. a legacy freeze): omitted with the reason.
             self.assertEqual(
-                score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, {"base_url": score.PUBLISHED_GATEWAY}),
+                score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, {"base_url": score.PUBLISHED_GATEWAY},
+                                     benchmark_sha256=pinned_sha),
                 ({}, "this run's freeze did not audit the benchmark's published copies against the frozen roster"),
             )
             # Through another address, by our own judge, or with no endpoint recorded: not compared.
@@ -3135,12 +3167,16 @@ class Scoring(unittest.TestCase):
             bd_path.write_bytes(bd_bytes)
             new_bd_sha = hashlib.sha256(bd_bytes).hexdigest()
 
+            pub_rel = roster.published_evaluations_file("openai_gpt-5.2")
+            pub_sha = hashlib.sha256((pub_dir / "evaluations.json").read_bytes()).hexdigest()
             freeze_path = run_dir / "freeze.json"
             freeze = json.loads(freeze_path.read_text())
             freeze["benchmark_sha256"][roster.BENCHMARK_DATA] = new_bd_sha
+            freeze["benchmark_sha256"][pub_rel] = pub_sha
             exp_path = run_dir / "export.json"
             exp = json.loads(exp_path.read_text())
             exp["benchmark_sha256"][roster.BENCHMARK_DATA] = new_bd_sha
+            exp["benchmark_sha256"][pub_rel] = pub_sha
             exp_path.write_text(json.dumps(exp))
 
             states = {"openai_gpt-5.2": ({urls[0]: {tool: {"tp": 1, "fp": 0}}},
@@ -3408,6 +3444,92 @@ class Scoring(unittest.TestCase):
                     self.assertEqual(len(leg_free), 49)
                 else:
                     self.assertIsNone(leg_free)
+
+    def test_freeze_pins_published_evaluations_and_refuses_tampering(self):
+        # Finding 3 (c13): roster.build pins offline/results/<judge>/evaluations.json for every frozen
+        # judge (SHA-256 when present, None when absent); check_freeze and published_core refuse any
+        # post-freeze modification, deletion, or unexpected addition, and published_core hashes and
+        # parses the same bytes once.
+        with tempfile.TemporaryDirectory() as tmp:
+            run_dir, martian = Path(tmp, "run"), Path(tmp, "run/martian")
+            run_dir.mkdir()
+            published = benchmark(martian)
+            urls = sorted(published)
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            present_dir = martian / "offline/results/openai_gpt-5.2"
+            present_dir.mkdir(parents=True)
+            present_file = present_dir / "evaluations.json"
+            orig_bytes = json.dumps({urls[0]: {"other": {"tp": 1, "fp": 0}}}).encode()
+            present_file.write_bytes(orig_bytes)
+            with on_github():
+                freeze = roster.build(run_dir, martian, [], "regular", ["openai/gpt-5.2", "custom/no-published"])
+            present_rel = roster.published_evaluations_file("openai_gpt-5.2")
+            absent_rel = roster.published_evaluations_file("custom_no-published")
+            self.assertEqual(freeze["benchmark_sha256"][present_rel], hashlib.sha256(orig_bytes).hexdigest())
+            self.assertIsNone(freeze["benchmark_sha256"][absent_rel])
+            # Clean check passes.
+            self.assertEqual(roster.check_freeze(run_dir, martian)["cases"], 50)
+            # 1. Replacing the pinned evaluations file is refused by check_freeze AND published_core.
+            present_file.write_text(json.dumps({urls[0]: {"other": {"tp": 9, "fp": 0}}}))
+            with self.assertRaisesRegex(ValueError, "evaluations.json differs from the freeze"):
+                roster.check_freeze(run_dir, martian)
+            class Scorer:
+                def score_tools(self, evaluations, categories, profile, beta):
+                    return {"other": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 0.0, "f1": 0.5}}
+            clean_copies = {"named": 1, "gone": 0, "as_record": 1, "another_head": 0, "another_base": 0,
+                            "gone_by_tool": {}, "another_base_by_tool": {}, "on_another_head": []}
+            with self.assertRaisesRegex(ValueError, "evaluations.json differs from the freeze"):
+                score.published_core(martian, "openai_gpt-5.2", Scorer(), {},
+                                     {"base_url": score.PUBLISHED_GATEWAY}, copies=clean_copies,
+                                     benchmark_sha256=freeze["benchmark_sha256"])
+            # 2. Deleting a pinned evaluations file is refused.
+            present_file.unlink()
+            with self.assertRaisesRegex(ValueError, "evaluations.json differs from the freeze"):
+                roster.check_freeze(run_dir, martian)
+            with self.assertRaisesRegex(ValueError, "evaluations.json differs from the freeze"):
+                score.published_core(martian, "openai_gpt-5.2", Scorer(), {},
+                                     {"base_url": score.PUBLISHED_GATEWAY}, copies=clean_copies,
+                                     benchmark_sha256=freeze["benchmark_sha256"])
+            present_file.write_bytes(orig_bytes)
+            # 3. Dropping an evaluations file into a judge frozen as absent (None) is refused.
+            absent_dir = martian / "offline/results/custom_no-published"
+            absent_dir.mkdir(parents=True)
+            (absent_dir / "evaluations.json").write_text(json.dumps({urls[0]: {"other": {"tp": 1, "fp": 0}}}))
+            with self.assertRaisesRegex(ValueError, "evaluations.json differs from the freeze"):
+                roster.check_freeze(run_dir, martian)
+            with self.assertRaisesRegex(ValueError, "evaluations.json differs from the freeze"):
+                score.published_core(martian, "custom_no-published", Scorer(), {},
+                                     {"base_url": score.PUBLISHED_GATEWAY}, copies=clean_copies,
+                                     benchmark_sha256=freeze["benchmark_sha256"])
+            # 4. Single-read TOCTOU: published_core parses the same bytes it hashed (not a second read).
+            (absent_dir / "evaluations.json").unlink()
+            reads = []
+            orig_read_bytes = Path.read_bytes
+            tampered_bytes = json.dumps({urls[0]: {"tampered": {"tp": 9, "fp": 0}}}).encode()
+            def read_once(path_obj):
+                if path_obj == present_file:
+                    reads.append(path_obj)
+                    return orig_bytes if len(reads) == 1 else tampered_bytes
+                return orig_read_bytes(path_obj)
+            seen_evals = []
+            class CaptureScorer:
+                def score_tools(self, evaluations, categories, profile, beta):
+                    seen_evals.append(evaluations)
+                    return {"other": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 0.0, "f1": 0.5}}
+            with patch.object(Path, "read_bytes", read_once):
+                res, omitted = score.published_core(martian, "openai_gpt-5.2", CaptureScorer(), {},
+                                                    {"base_url": score.PUBLISHED_GATEWAY}, copies=clean_copies,
+                                                    benchmark_sha256=freeze["benchmark_sha256"])
+            self.assertEqual((len(reads), omitted), (1, None))
+            self.assertIn("other", seen_evals[0][urls[0]])
+            self.assertNotIn("tampered", seen_evals[0][urls[0]])
+            # 5. Non-dict benchmark_sha256 (e.g. a list containing the path) is treated as unpinned, never crashes.
+            res_bad, omitted_bad = score.published_core(martian, "openai_gpt-5.2", CaptureScorer(), {},
+                                                        {"base_url": score.PUBLISHED_GATEWAY}, copies=clean_copies,
+                                                        benchmark_sha256=[present_rel])
+            self.assertEqual(res_bad, {})
+            self.assertIn("did not pin", omitted_bad)
 
 class PairedTest(unittest.TestCase):
     @staticmethod
@@ -5055,9 +5177,16 @@ class Analysis(unittest.TestCase):
             self.assertEqual(missing.returncode, 1)
             self.assertIn(f"missing receipt {k1}.json", missing.stderr)
 
-            # Without manifest.json: cases_by_key excludes stale receipts, and reviewed==0 excludes stale receipts.
+            # Without manifest.json while export.json records provenance (manifest_sha256): REFUSED (Finding 2, c13).
             (run / tier / "receipts" / f"{k1}.json").write_text(json.dumps(r1))
             (run / "manifest.json").unlink()
+            res_nm_prov = self.command("integrity.py", tmp, str(run))
+            self.assertEqual(res_nm_prov.returncode, 1)
+            self.assertIn("manifest.json is missing while export.json or freeze.json records provenance digests", res_nm_prov.stderr)
+
+            # Legacy provenance-free export without manifest.json: cases_by_key and reviewed==0 still exclude stale receipts.
+            exp_nm_legacy = {k: v for k, v in exp.items() if k not in ("manifest_sha256", "reviews_sha256")}
+            (run / "export.json").write_text(json.dumps(exp_nm_legacy))
             res_nm_cbk = self.command("integrity.py", tmp, str(run))
             self.assertEqual((res_nm_cbk.returncode, res_nm_cbk.stderr), (0, ""), res_nm_cbk.stderr)
             self.assertIn("  input 100 | cached 20 | output 10 | reasoning 5", res_nm_cbk.stdout)
@@ -5203,6 +5332,266 @@ class Analysis(unittest.TestCase):
                 row = next(line for line in lim_sec_e.splitlines() if label in line)
                 self.assertEqual(row.count("n/a"), 3, row)
 
+    def test_integrity_refuses_missing_manifest_when_provenance_present(self):
+        # Finding 2 (c13): copying a run without manifest.json must NOT bypass live-review verification
+        # whenever export.json or freeze.json records provenance digests (manifest_sha256 or reviews_sha256).
+        with tempfile.TemporaryDirectory() as tmp:
+            run = Path(tmp, "run")
+            tier = "regular"
+            k1 = f"octo_cat_1-{sha('h1')[:8]}"
+            (run / tier / "receipts").mkdir(parents=True)
+            (run / "scoring/results").mkdir(parents=True)
+            rec = {"max_findings": 12, "findings": [], "dropped": [],
+                   "model_usage": {"input_tokens": 50, "cached_input_tokens": 5, "output_tokens": 10, "reasoning_tokens": 0}}
+            (run / tier / "receipts" / f"{k1}.json").write_text(json.dumps(rec))
+            bd = {"https://github.com/octo/cat/pull/1": {"reviews": [{"tool": "t", "review_comments": []}]}}
+            bd_bytes = json.dumps(bd).encode()
+            (run / "scoring/results/benchmark_data.json").write_bytes(bd_bytes)
+            bd_sha = hashlib.sha256(bd_bytes).hexdigest()
+
+            base_exp = {"tool": "t", "tier": tier, "cases": 1, "reviewed": 1, "data_sha256": bd_sha}
+            # 1. Each provenance signal (including tampered empty string) refuses missing manifest.json.
+            for label, exp_extra, freeze_doc in (
+                ("export manifest_sha256", {"manifest_sha256": "a" * 64}, None),
+                ("export reviews_sha256", {"reviews_sha256": "b" * 64}, None),
+                ("export empty manifest_sha256", {"manifest_sha256": ""}, None),
+                ("freeze manifest_sha256", {}, {"manifest_sha256": "c" * 64}),
+                ("freeze empty manifest_sha256", {}, {"manifest_sha256": ""}),
+            ):
+                with self.subTest(signal=label):
+                    (run / "export.json").write_text(json.dumps(base_exp | exp_extra))
+                    freeze_path = run / "freeze.json"
+                    if freeze_doc is not None:
+                        freeze_path.write_text(json.dumps(freeze_doc))
+                    elif freeze_path.exists():
+                        freeze_path.unlink()
+                    res = self.command("integrity.py", tmp, str(run))
+                    self.assertEqual(res.returncode, 1, res.stdout)
+                    self.assertIn("manifest.json is missing while export.json or freeze.json records provenance digests", res.stderr)
+
+            # 1b. Empty-string data_sha256 tamper is also refused.
+            if (run / "freeze.json").exists():
+                (run / "freeze.json").unlink()
+            (run / "export.json").write_text(json.dumps(base_exp | {"data_sha256": ""}))
+            bad_data = self.command("integrity.py", tmp, str(run))
+            self.assertEqual(bad_data.returncode, 1, bad_data.stdout)
+            self.assertIn("data_sha256", bad_data.stderr)
+
+            # 2. Legacy provenance-free export (even with non-dict freeze.json) still works and resolves
+            # receipts through findings/<key>.json -> attempts/ when a published candidate exists.
+            (run / "freeze.json").write_text("[]")
+            (run / "export.json").write_text(json.dumps(base_exp))
+            ok = self.command("integrity.py", tmp, str(run))
+            self.assertEqual((ok.returncode, ok.stderr), (0, ""), ok.stderr)
+            self.assertIn("  input 50 | cached 5 | output 10 | reasoning 0", ok.stdout)
+            att_id = "f" * 32
+            att_rec = {"max_findings": 12, "findings": [], "dropped": [],
+                       "model_usage": {"input_tokens": 77, "cached_input_tokens": 3, "output_tokens": 11, "reasoning_tokens": 0}}
+            att_bytes = json.dumps(att_rec).encode()
+            (run / tier / "attempts" / k1).mkdir(parents=True)
+            (run / tier / "attempts" / k1 / f"{att_id}.json").write_bytes(att_bytes)
+            (run / tier / "findings").mkdir(parents=True)
+            (run / tier / "findings" / f"{k1}.json").write_text(json.dumps({
+                "receipt_attempt": att_id, "receipt_sha256": hashlib.sha256(att_bytes).hexdigest(), "findings": []
+            }))
+            ok_fb = self.command("integrity.py", tmp, str(run))
+            self.assertEqual((ok_fb.returncode, ok_fb.stderr), (0, ""), ok_fb.stderr)
+            self.assertIn("  input 77 | cached 3 | output 11 | reasoning 0", ok_fb.stdout)
+
+    def test_analyses_resolve_receipts_through_published_candidate_ignoring_stale_copy(self):
+        # Finding 4 (c13): compare.py, limits.py, paired.py, and integrity.py must resolve receipts
+        # through each case's published candidate (`findings/<key>.json` -> `attempts/<key>/<attempt>.json`
+        # verified against `receipt_sha256`), ignoring any stale leftover `receipts/<key>.json`, and
+        # refusing tampered/missing attempt receipts or invalid candidate metadata.
+        spec = importlib.util.spec_from_file_location("checks", self.SCRIPTS / "checks.py")
+        checks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checks)
+
+        def build_attempt_run(root, folder, reviewer_provider, reviewer_model, provider_label, real_tokens, real_omitted, attempt_hex):
+            cases = [
+                (sha("h1"), real_omitted, ["In src/real.py a token check is missing."]),
+                (sha("h2"), [], ["In src/other.py an edge case fails."]),
+            ]
+            rev = {"provider": reviewer_provider, "model": reviewer_model}
+            run_dir = self.recorded(root, folder, "regular", cases, limit=6000, reviewer=rev)
+            manifest = json.loads((run_dir / "manifest.json").read_text())
+            keys = [checks.key_of(c) for c in manifest]
+            (run_dir / "regular/findings").mkdir(parents=True, exist_ok=True)
+            for idx, (case, key) in enumerate(zip(manifest, keys)):
+                rec_path = run_dir / "regular/receipts" / f"{key}.json"
+                rec = json.loads(rec_path.read_text())
+                rec["benchmark"]["provider"] = provider_label
+                rec["benchmark"]["model"] = reviewer_model
+                rec["model_usage"] = {
+                    "input_tokens": real_tokens if idx == 0 else 200,
+                    "cached_input_tokens": 10,
+                    "output_tokens": 20,
+                    "reasoning_output_tokens": 5,
+                }
+                rec["max_findings"] = 12
+                rec["findings"] = []
+                rec["dropped"] = []
+                rec_bytes = (json.dumps(rec, sort_keys=True) + "\n").encode()
+                att_dir = run_dir / "regular/attempts" / key
+                att_dir.mkdir(parents=True, exist_ok=True)
+                att_id = f"{attempt_hex[:31]}{idx}"
+                (att_dir / f"{att_id}.json").write_bytes(rec_bytes)
+                cand = {
+                    "pr": {"repo": case["nwo"], "base": case["base"], "head": case["head"], "pr_number": case["pr_number"]},
+                    "agent": f"assay-regular-{reviewer_model}",
+                    "findings": [],
+                    "receipt_attempt": att_id,
+                    "receipt_sha256": hashlib.sha256(rec_bytes).hexdigest(),
+                }
+                (run_dir / "regular/findings" / f"{key}.json").write_text(json.dumps(cand))
+                # Poison the convenience copy in receipts/<key>.json with completely different tokens,
+                # omitted files, AND a mismatched reviewer provider!
+                stale = dict(rec)
+                stale["benchmark"] = dict(rec["benchmark"], provider="Claude Code" if reviewer_provider == "codex" else "Codex CLI", model="stale-model")
+                stale["degraded"] = ["src/stale_only.py"]
+                stale["model_usage"] = {"input_tokens": 999999, "cached_input_tokens": 0, "output_tokens": 0, "reasoning_tokens": 0}
+                rec_path.write_text(json.dumps(stale))
+            exp = json.loads((run_dir / "export.json").read_text())
+            exp["reviews_sha256"] = checks.reviews_digest_of(run_dir, "regular", manifest)
+            exp["manifest_sha256"] = hashlib.sha256((run_dir / "manifest.json").read_bytes()).hexdigest()
+            (run_dir / "export.json").write_text(json.dumps(exp))
+            (run_dir / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+            (run_dir / "martian/offline/analysis/score_profiles.py").write_text(
+                "PROFILE_CATEGORIES = {'strict': ['bug'], 'core': ['bug'], 'all': ['bug']}\n"
+                "def _load_golden_categories(folder):\n    return {}\n"
+            )
+            (run_dir / "scoring/results/judge/own-results.json").write_text(json.dumps({
+                "tool": exp["tool"], "judge": {"provider": "claude", "model": "judge"},
+                "cases": 2, "unjudged": 0,
+                "profiles": {pr: {"tp": 0, "fp": 0, "fn": 2} for pr in ("strict", "core", "all")},
+            }))
+            return run_dir, keys
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            run_a, keys_a = build_attempt_run(root, "a", "claude", "claude-sonnet-5-5", "Claude Code", 1000, ["src/real.py"], "a" * 32)
+            run_b, keys_b = build_attempt_run(root, "b", "claude", "opus", "Claude Code", 3000, ["src/real.py"], "b" * 32)
+            run_c, _ = build_attempt_run(root, "c", "codex", "gpt-6.2-sol", "Codex CLI", 5000, ["src/real.py"], "c" * 32)
+
+            # 1. All 4 receipt-based scripts use the authoritative attempt receipt and ignore stale receipts/<key>.json.
+            res_int = self.command("integrity.py", root, str(run_a))
+            self.assertEqual((res_int.returncode, res_int.stderr), (0, ""), res_int.stderr)
+            self.assertIn("  input 1200 | cached 20 | output 40 | reasoning 10", res_int.stdout)
+            self.assertNotIn("999999", res_int.stdout)
+
+            res_cmp = self.command("compare.py", root, "A=a", "B=b")
+            self.assertEqual((res_cmp.returncode, res_cmp.stderr), (0, ""), res_cmp.stderr)
+            self.assertIn("1,200", res_cmp.stdout)
+            self.assertNotIn("999,999", res_cmp.stdout)
+
+            res_lim = self.command("limits.py", root, "Cfg=a,b,c")
+            self.assertEqual((res_lim.returncode, res_lim.stderr), (0, ""), res_lim.stderr)
+            self.assertIn("1,200", res_lim.stdout)
+            self.assertNotIn("999,999", res_lim.stdout)
+
+            res_pair = self.command("paired.py", root, "A=a", "B=b")
+            self.assertEqual((res_pair.returncode, res_pair.stderr), (0, ""), res_pair.stderr)
+            self.assertIn("1 name a file that every run's review left out", res_pair.stdout)
+
+            # 2. Removing receipts/<key>.json completely STILL succeeds when candidate + attempt receipt exist.
+            (run_a / "regular/receipts" / f"{keys_a[0]}.json").unlink()
+            for script, args in (
+                ("integrity.py", (str(run_a),)),
+                ("compare.py", ("A=a", "B=b")),
+                ("limits.py", ("Cfg=a,b,c",)),
+                ("paired.py", ("A=a", "B=b")),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual((res.returncode, res.stderr), (0, ""), f"{script}: {res.stderr}")
+
+            # 3. Tampering the referenced attempt receipt (digest mismatch) is refused by all 4 scripts.
+            att0 = run_a / "regular/attempts" / keys_a[0] / f"{'a' * 31}0.json"
+            orig_att = att0.read_bytes()
+            tampered = json.loads(orig_att)
+            tampered["model_usage"]["input_tokens"] = 42
+            att0.write_text(json.dumps(tampered))
+            for script, args in (
+                ("integrity.py", (str(run_a),)),
+                ("compare.py", ("A=a", "B=b")),
+                ("limits.py", ("Cfg=a,b,c",)),
+                ("paired.py", ("A=a", "B=b")),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 1, f"{script} accepted tampered attempt receipt")
+                self.assertIn("does not match regular/findings/", res.stderr)
+
+            # 4. Missing referenced attempt receipt is refused by all 4 scripts.
+            att0.unlink()
+            for script, args in (
+                ("integrity.py", (str(run_a),)),
+                ("compare.py", ("A=a", "B=b")),
+                ("limits.py", ("Cfg=a,b,c",)),
+                ("paired.py", ("A=a", "B=b")),
+            ):
+                res = self.command(script, root, *args)
+                self.assertEqual(res.returncode, 1, f"{script} accepted missing attempt receipt")
+                self.assertIn("missing attempt receipt", res.stderr)
+            att0.write_bytes(orig_att)
+
+            # 5. Invalid receipt_attempt ID, non-object findings file, and legacy receipt_sha256 mismatch refused.
+            f0 = run_a / "regular/findings" / f"{keys_a[0]}.json"
+            orig_cand = f0.read_text()
+            bad_cand = json.loads(orig_cand)
+            bad_cand["receipt_attempt"] = "../escape"
+            f0.write_text(json.dumps(bad_cand))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_a, "a", "regular", keys_a[0])
+            self.assertIn("invalid receipt_attempt", str(stopped.exception))
+
+            f0.write_text("[]")
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_a, "a", "regular", keys_a[0])
+            self.assertIn("not a JSON object", str(stopped.exception))
+
+            # Attempt receipt that is valid JSON but not a JSON object is refused.
+            f0.write_text(orig_cand)
+            att_id0 = json.loads(orig_cand)["receipt_attempt"]
+            att_path0 = run_a / "regular/attempts" / keys_a[0] / f"{att_id0}.json"
+            orig_att0 = att_path0.read_bytes()
+            bad_att_bytes = b"[]"
+            att_path0.write_bytes(bad_att_bytes)
+            cand_arr = json.loads(orig_cand)
+            cand_arr["receipt_sha256"] = hashlib.sha256(bad_att_bytes).hexdigest()
+            f0.write_text(json.dumps(cand_arr))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_a, "a", "regular", keys_a[0])
+            self.assertIn("not a JSON object", str(stopped.exception))
+            att_path0.write_bytes(orig_att0)
+
+            leg_cand = json.loads(orig_cand)
+            leg_cand.pop("receipt_attempt")
+            f0.write_text(json.dumps(leg_cand))
+            rec0_path = run_a / "regular/receipts" / f"{keys_a[0]}.json"
+            rec0_path.write_text(json.dumps({"wrong": True}))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_a, "a", "regular", keys_a[0])
+            self.assertIn("does not match regular/findings/", str(stopped.exception))
+            # Non-string receipt_sha256 on legacy candidate is refused.
+            leg_bad_sha = dict(leg_cand, receipt_sha256=None)
+            f0.write_text(json.dumps(leg_bad_sha))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_a, "a", "regular", keys_a[0])
+            self.assertIn("does not match regular/findings/", str(stopped.exception))
+            # Non-object receipt JSON on legacy candidate is refused.
+            rec0_path.write_bytes(b"[]")
+            f0.write_text(json.dumps(dict(leg_cand, receipt_sha256=hashlib.sha256(b"[]").hexdigest())))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_a, "a", "regular", keys_a[0])
+            self.assertIn("not a JSON object", str(stopped.exception))
+            # Legacy candidate with missing receipt honors missing_ok=True (returns None) and refuses missing_ok=False.
+            f0.write_text(json.dumps(leg_cand))
+            rec0_path.unlink()
+            self.assertIsNone(checks.load_case_receipt(run_a, "a", "regular", keys_a[0], missing_ok=True))
+            with self.assertRaises(SystemExit) as stopped:
+                checks.load_case_receipt(run_a, "a", "regular", keys_a[0], missing_ok=False)
+            self.assertIn("missing receipt", str(stopped.exception))
+
 class Preparation(unittest.TestCase):
     def test_preparing_a_claude_run_without_a_model_stops_before_creating_anything(self):
         prepare = Path(run.__file__).with_name("prepare.sh")
@@ -5247,8 +5636,13 @@ class Runner(unittest.TestCase):
         """A run directory frozen for one reviewer, with no review yet."""
         frozen = reviewer if frozen is None else frozen
         (folder / "manifest.json").write_text(json.dumps([{}] * 50))
+        (folder / "golden.json").write_text(json.dumps([]))
+        (folder / "overlap.json").write_text(json.dumps({"checked": False, "rosters": [], "overlapping": [], "overlap_free": None}))
         for name, data in (("freeze.json", {"cases": 50, "tier": "regular", "reviewer": frozen, "reviewer_label": "Claude Code",
-                                            "manifest_sha256": hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest()}),
+                                            "manifest_sha256": hashlib.sha256((folder / "manifest.json").read_bytes()).hexdigest(),
+                                            "golden_sha256": hashlib.sha256((folder / "golden.json").read_bytes()).hexdigest(),
+                                            "overlap_sha256": hashlib.sha256((folder / "overlap.json").read_bytes()).hexdigest(),
+                                            "benchmark_sha256": {}}),
                            ("assay-pin.json", {"commit": "c" * 40, "tag": None, "blobs": {}}), ("reviewer.json", reviewer)):
             (folder / name).write_text(json.dumps(data))
 
@@ -5524,7 +5918,8 @@ class Runner(unittest.TestCase):
                     patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
                     patch.object(run.procgroup, "run", side_effect=start):
                 run.review(0)
-            self.assertEqual([cmd[5] for cmd in git_cmds], ["init", "merge-base", "checkout"])
+            self.assertTrue(all(cmd[1:5] == ["-c", "core.hooksPath=/dev/null", "-c", "gc.auto=0"] for cmd in git_cmds))
+            self.assertEqual([cmd[7] for cmd in git_cmds], ["init", "merge-base", "worktree", "diff"])
             self.assertEqual(len(started), 1)
             command = started[0]
             self.assertEqual(command[:3], [sys.executable, str(Path(tmp) / "review.py"), "0"])
@@ -5733,11 +6128,35 @@ class Runner(unittest.TestCase):
         calls = []
         def git(*args, check=True):
             calls.append(args)
-            return subprocess.CompletedProcess(args, 0)
+            return 0
         case = {"nwo": "ai-code-review-evaluation/sentry-greptile", "base": "a" * 40, "head": "b" * 40}
         run.fetch(git, case)
-        self.assertEqual(calls, [("remote", "add", "origin", "https://github.com/ai-code-review-evaluation/sentry-greptile.git"),
-                                 ("fetch", "--filter=blob:none", "--no-tags", "origin", "a" * 40, "b" * 40)])
+        self.assertEqual(calls, [
+            ("remote", "add", "origin", "https://github.com/ai-code-review-evaluation/sentry-greptile.git"),
+            ("fetch", "--filter=blob:none", "--no-tags", "origin",
+             f"+{'a' * 40}:refs/cache/{'a' * 40}", f"+{'b' * 40}:refs/cache/{'b' * 40}"),
+        ])
+        # Cached reuse: skips already-present commits and fetches only missing ones.
+        cached_calls = []
+        def git_cached(*args, check=True):
+            cached_calls.append(args)
+            if args[:3] == ("--no-lazy-fetch", "cat-file", "-e"):
+                return 0 if args[3].startswith("a" * 40) else 1
+            return 0
+        run.fetch(git_cached, case, cached=True)
+        self.assertEqual(cached_calls, [
+            ("remote", "get-url", "origin"),
+            ("remote", "set-url", "origin", "https://github.com/ai-code-review-evaluation/sentry-greptile.git"),
+            ("--no-lazy-fetch", "cat-file", "-e", f"{'a' * 40}^{{commit}}"),
+            ("--no-lazy-fetch", "cat-file", "-e", f"{'b' * 40}^{{commit}}"),
+            ("fetch", "--filter=blob:none", "--no-tags", "origin", f"+{'b' * 40}:refs/cache/{'b' * 40}"),
+        ])
+        # Identical base and head deduplicates to a single refspec.
+        same_calls = []
+        run.fetch(lambda *a, check=True: (same_calls.append(a), 0)[1],
+                  {"nwo": "ai-code-review-evaluation/sentry-greptile", "base": "c" * 40, "head": "c" * 40})
+        self.assertEqual(same_calls[-1],
+                         ("fetch", "--filter=blob:none", "--no-tags", "origin", f"+{'c' * 40}:refs/cache/{'c' * 40}"))
 
 
     def test_runner_verifies_existing_candidates_before_skipping_on_resume(self):
@@ -5918,7 +6337,7 @@ class Runner(unittest.TestCase):
             self.frozen(folder, sonnet)
 
             def fail_checkout(cmd, **kwargs):
-                if cmd[0] == "git" and "checkout" in cmd:
+                if cmd[0] == "git" and "worktree" in cmd and "add" in cmd:
                     return 1
                 return 0
 
@@ -5950,9 +6369,173 @@ class Runner(unittest.TestCase):
                     patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
                     patch.object(run.procgroup, "run", side_effect=stop_on_fetch):
                 run.review(0)
-            self.assertFalse(any("merge-base" in cmd or "checkout" in cmd or cmd[0] == sys.executable for cmd in seen_cmds))
+            self.assertFalse(any("merge-base" in cmd or ("worktree" in cmd and "add" in cmd) or cmd[0] == sys.executable for cmd in seen_cmds))
             run.cases.clear()
             run.stop.clear()
+
+
+    def test_runner_checks_full_freeze_before_launching_any_review(self):
+        # Finding 1 (c13): run.main() verifies golden.json, overlap.json, and frozen benchmark files
+        # up front (reading freeze.json and manifest.json once each) before login or any review.
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            self.frozen(folder, sonnet)
+            bm_file = folder / "martian/offline/analysis/score_profiles.py"
+            bm_file.parent.mkdir(parents=True)
+            bm_file.write_text("# frozen scorer\n")
+            bm_sha = hashlib.sha256(bm_file.read_bytes()).hexdigest()
+            fr = json.loads((folder / "freeze.json").read_text())
+            fr["benchmark_sha256"] = {"offline/analysis/score_profiles.py": bm_sha}
+            (folder / "freeze.json").write_text(json.dumps(fr))
+
+            def run_expect_refusal(expected_substr):
+                run.cases.clear()
+                with patch.object(run, "root", folder), \
+                        patch.object(run, "signed_in") as login, \
+                        patch.object(run, "review") as rev, \
+                        patch.object(sys, "argv", ["run.py"]), \
+                        self.assertRaises(SystemExit) as stopped:
+                    run.main()
+                self.assertIn("this run's freeze check failed", str(stopped.exception.code))
+                self.assertIn(expected_substr, str(stopped.exception.code))
+                login.assert_not_called()
+                rev.assert_not_called()
+                self.assertFalse((folder / "review.lock").exists())
+
+            # 1. Edited golden.json refused before login/review.
+            orig_golden = (folder / "golden.json").read_text()
+            (folder / "golden.json").write_text(json.dumps([{"index": 0}]))
+            run_expect_refusal("golden links differ from the freeze")
+            (folder / "golden.json").write_text(orig_golden)
+
+            # 2. Edited overlap.json refused before login/review.
+            orig_overlap = (folder / "overlap.json").read_text()
+            (folder / "overlap.json").write_text(json.dumps({"checked": True}))
+            run_expect_refusal("overlap check differs from the freeze")
+            (folder / "overlap.json").write_text(orig_overlap)
+
+            # 3. Edited frozen benchmark file refused before login/review.
+            orig_bm = bm_file.read_text()
+            bm_file.write_text("# edited scorer\n")
+            run_expect_refusal("score_profiles.py differs from the freeze")
+            bm_file.unlink()
+            run_expect_refusal("score_profiles.py differs from the freeze")
+            bm_file.write_text(orig_bm)
+            # 3b. Non-dict benchmark_sha256 in freeze.json is refused cleanly before login/review.
+            orig_fr = (folder / "freeze.json").read_text()
+            (folder / "freeze.json").write_text(json.dumps(dict(fr, benchmark_sha256=None)))
+            run_expect_refusal("freeze holds no benchmark digests")
+            (folder / "freeze.json").write_text(orig_fr)
+
+            # 4. Restored inputs pass and freeze.json is read only once.
+            freeze_reads = []
+            orig_read_text = Path.read_text
+            def count_freeze(path_obj, *args, **kwargs):
+                if path_obj == folder / "freeze.json":
+                    freeze_reads.append(path_obj)
+                return orig_read_text(path_obj, *args, **kwargs)
+            run.cases.clear()
+            with patch.object(run, "root", folder), \
+                    patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)"), \
+                    patch.object(run, "review") as rev, \
+                    patch.object(sys, "argv", ["run.py", "0"]), \
+                    patch.object(Path, "read_text", count_freeze):
+                run.main()
+            self.assertEqual((len(freeze_reads), rev.call_count), (1, 1))
+
+    def test_runner_reuses_per_repo_bare_cache_with_disposable_worktrees(self):
+        # Finding 5 (c13): real Git end-to-end test verifying a shared per-repository bare cache under
+        # `<run>/.git-cache/`, refs/cache/<sha> anchoring for delta fetches, disposable detached
+        # worktrees that pass `checkout_holds`, cleanup even after procgroup shutdown, and slug uniqueness.
+        self.assertNotEqual(run.repo_cache_slug("a_b/c"), run.repo_cache_slug("a/b_c"))
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        git_env = {"PATH": os.environ["PATH"], "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+                   "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+                   "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        with tempfile.TemporaryDirectory() as tmp:
+            origin = Path(tmp, "origin.git")
+            seed = Path(tmp, "seed")
+            folder = Path(tmp, "run")
+            folder.mkdir()
+            self.frozen(folder, sonnet)
+            subprocess.run(["git", "init", "-q", "--bare", str(origin)], check=True, env=git_env)
+            subprocess.run(["git", "clone", "-q", str(origin), str(seed)], check=True, env=git_env)
+            shas = []
+            for i in range(6):
+                (seed / f"file_{i}.txt").write_text(f"line {i}\n" * 20)
+                subprocess.run(["git", "-C", str(seed), "add", "."], check=True, env=git_env)
+                subprocess.run(["git", "-C", str(seed), "commit", "-q", "-m", f"commit {i}"], check=True, env=git_env)
+                shas.append(subprocess.check_output(["git", "-C", str(seed), "rev-parse", "HEAD"], text=True, env=git_env).strip())
+            subprocess.run(["git", "-C", str(seed), "push", "-q", "origin", "HEAD:refs/heads/main"], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowFilter", "true"], check=True, env=git_env)
+            subprocess.run(["git", "-C", str(origin), "config", "uploadpack.allowAnySHA1InWant", "true"], check=True, env=git_env)
+
+            case0 = {"nwo": "grafana/grafana", "pr_number": 10, "base": shas[1], "head": shas[3]}
+            case1 = {"nwo": "grafana/grafana", "pr_number": 11, "base": shas[3], "head": shas[5]}
+            real_procgroup_run = run.procgroup.run
+            observed = []
+            fetches = []
+
+            def intercept(cmd, **kwargs):
+                if cmd[0] == "git":
+                    if "fetch" in cmd:
+                        fetches.append(cmd)
+                    return real_procgroup_run(cmd, **kwargs)
+                # review.py invocation: inspect the disposable worktree while it is live.
+                idx = int(cmd[2])
+                wt = Path(cmd[4])
+                observed.append({
+                    "index": idx,
+                    "wt": wt,
+                    "dotgit_is_file": (wt / ".git").is_file(),
+                    "checkout_holds": review_output.checkout_holds(wt, run.cases[idx]),
+                })
+                # On case 1, simulate procgroup being closed during review to verify finally cleanup still works.
+                if idx == 1:
+                    run.procgroup._closed = True
+                return 0
+
+            run.cases[:] = [case0, case1]
+            run.stop.clear()
+            try:
+                with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                        patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                        patch.object(run, "repo_url", return_value=f"file://{origin}"), \
+                        patch.object(run.procgroup, "run", side_effect=intercept), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    run.review(0)
+                    # Simulate a stale worktree entry left by a SIGKILL'd worker before case 1 runs.
+                    orphan = folder / ".git-cache" / f"{run.repo_cache_slug('grafana/grafana')}.git" / "worktrees" / "stale-worker"
+                    orphan.mkdir(parents=True, exist_ok=True)
+                    (orphan / "gitdir").write_text(str(Path(tmp) / "gone-worktree/.git") + "\n")
+                    (orphan / "HEAD").write_text(shas[3] + "\n")
+                    run.review(1)
+            finally:
+                run.procgroup._closed = False
+                run.cases.clear()
+                run.stop.clear()
+
+            # Both cases ran in disposable worktrees (`.git` file) that passed `checkout_holds`, then were removed.
+            self.assertEqual(len(observed), 2)
+            for row in observed:
+                self.assertTrue(row["dotgit_is_file"], row)
+                self.assertTrue(row["checkout_holds"], row)
+                self.assertFalse(row["wt"].exists(), row)
+            # One shared bare cache was created and anchored fetched commits under refs/cache/<sha>.
+            slug = run.repo_cache_slug("grafana/grafana")
+            cache = folder / ".git-cache" / f"{slug}.git"
+            self.assertTrue((cache / "HEAD").exists())
+            self.assertTrue((cache / "refs/cache" / shas[3]).exists())
+            self.assertTrue((cache / "refs/cache" / shas[5]).exists())
+            # Case 1 already had shas[3] in cache so its fetch requested ONLY shas[5]!
+            self.assertEqual(len(fetches), 2)
+            self.assertTrue(any(shas[1] in arg for arg in fetches[0]) and any(shas[3] in arg for arg in fetches[0]))
+            self.assertFalse(any(shas[3] in arg for arg in fetches[1]))
+            self.assertTrue(any(shas[5] in arg for arg in fetches[1]))
+            # Both disposable worktrees were cleanly deregistered from the shared cache (even when procgroup closed).
+            wt_dir = cache / "worktrees"
+            self.assertEqual(list(wt_dir.iterdir()) if wt_dir.exists() else [], [])
 
 
 if __name__ == "__main__":
