@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 from by_pr import by_pull_request
-from checks import (case_url, format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, format_reviewer, load_verified_judgments, named_paths, parse_labeled_args, receipt_usage, reviewer_of, same_path, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 JUDGE = validate_judge_name(os.environ.get("MARTIAN_JUDGE", "claude-sonnet-5-5"))
@@ -373,11 +373,7 @@ for (name, _), row in zip(CONFIGS, data):
 
 
 def usage(r):
-    u = r.get("model_usage") or {}
-    if "cache_creation_input_tokens" in u or "cache_read_input_tokens" in u:
-        return (u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0),
-                u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0), u.get("output_tokens", 0))
-    return u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("output_tokens", 0)
+    return receipt_usage(r)[:3]
 
 
 print("\n## D. Control: the cases whose two reviews are alike in estimated prompt size and coverage")

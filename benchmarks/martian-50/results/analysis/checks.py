@@ -9,10 +9,12 @@ from pathlib import Path, PurePosixPath
 import re
 
 REPORT_GEN_RE = re.compile(r"^Report generation: `([0-9a-f]{64})`$", re.M)
-# Longest extensions come first and must end where the filename does, so `component.tsx` is not read
-# as `component.ts` and `component.pyx` is not read as `component.py`.
+# Match a complete path token before checking its extension, so `src/config.ts.bak`,
+# `src/config.ts-old`, `src/config.ts/foo` and `component.pyx` are never truncated to `src/config.ts`
+# or `component.py`, while sentence-ending punctuation like `src/config.ts.` still matches.
+PATH_TOKEN_RE = re.compile(r"[\w./-]+")
 FILE_PATH_RE = re.compile(
-    r"[\w./-]+\.(?:svelte|swift|scala|yaml|java|json|scss|tsx|jsx|yml|php|vue|sql|css|es6|sh|md|py|ts|js|go|rs|cs|kt|rb)(?!\w)"
+    r"(?:[\w./-]*/)?[\w.-]*\w[\w.-]*\.(?:svelte|swift|scala|yaml|java|json|scss|tsx|jsx|yml|php|vue|sql|css|es6|sh|md|py|ts|js|go|rs|cs|kt|rb)\Z"
 )
 SCORING_LOCK = "scoring.lock"
 RESULTS_LOCK = "results.lock"
@@ -621,8 +623,33 @@ def format_reviewer(identity):
 
 
 def named_paths(text):
-    """File paths named in a golden comment, matched by complete known extensions."""
-    return set(FILE_PATH_RE.findall(text))
+    """File paths named in a golden comment, matched as complete path tokens with known extensions."""
+    found = set()
+    for token in PATH_TOKEN_RE.findall(text):
+        candidate = token.rstrip(".")
+        if FILE_PATH_RE.fullmatch(candidate):
+            found.add(candidate)
+    return found
+
+
+def receipt_usage(receipt):
+    """Return `(input, cached, output, reasoning)` tokens for one receipt.
+
+    A multipass receipt sums top-level token counts into aggregate `model_usage` but keeps nested
+    fields such as Claude `thinking_tokens` from its last pass only; read each pass when available."""
+    passes = [p.get("model_usage") for p in receipt.get("passes") or [] if isinstance(p, dict) and p.get("model_usage")]
+    inp = cached = out = reasoning = 0
+    for u in passes or [receipt.get("model_usage") or {}]:
+        if "cache_creation_input_tokens" in u or "cache_read_input_tokens" in u:
+            inp += u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
+            cached += u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
+            reasoning += (u.get("output_tokens_details") or {}).get("thinking_tokens", 0)
+        else:
+            inp += u.get("input_tokens", 0)
+            cached += u.get("cached_input_tokens", 0)
+            reasoning += u.get("reasoning_output_tokens", 0)
+        out += u.get("output_tokens", 0)
+    return inp, cached, out, reasoning
 
 
 def same_path(a, b):

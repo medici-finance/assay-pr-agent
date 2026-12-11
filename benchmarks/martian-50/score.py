@@ -12,7 +12,7 @@ import sys
 import tempfile
 import threading
 from export import golden_urls, reviews_digest, tool_of
-from roster import (REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, publishing, read_report_pair as read_report_pair, report_generation, shared_publishing, verify_report_pair as verify_report_pair)
+from roster import (BENCHMARK_DATA, PULL, REPORTS as REPORTS, check_freeze, frozen_json, judge_names, link_report_pair as link_report_pair, publish as publish, publish_pair, publishing, read_report_pair as read_report_pair, report_generation, shared_publishing, verify_report_pair as verify_report_pair)
 
 PROFILES = ("strict", "core", "all")
 # The pipeline steps a tool with discrete findings still goes through: grouping duplicates, then judging.
@@ -354,12 +354,92 @@ def summarise(evaluations, scorer, categories, tool, urls):
             "profiles": {profile: scorer.score_tools(subset, categories, profile, 1.0).get(tool) for profile in PROFILES}}
 
 
-def published_core(martian, name, scorer, categories, recorded):
+def _is_nonneg_int(value):
+    return type(value) is int and value >= 0
+
+
+def _valid_copy_audit(copies):
+    """Whether `freeze['copies']` carries a complete per-tool published-copy revision audit."""
+    if not isinstance(copies, dict):
+        return False
+    for key in ("named", "gone", "as_record", "another_head", "another_base"):
+        if not _is_nonneg_int(copies.get(key)):
+            return False
+    for key in ("gone_by_tool", "another_base_by_tool"):
+        mapping = copies.get(key)
+        if not isinstance(mapping, dict) or not all(isinstance(k, str) and _is_nonneg_int(v) for k, v in mapping.items()):
+            return False
+    on_head = copies.get("on_another_head")
+    if not isinstance(on_head, list) or not all(
+        isinstance(entry, dict) and isinstance(entry.get("tools"), list) and all(isinstance(t, str) for t in entry["tools"])
+        for entry in on_head
+    ):
+        return False
+    if copies["gone"] > 0 and not any(v > 0 for v in copies["gone_by_tool"].values()):
+        return False
+    if copies["another_base"] > 0 and not any(v > 0 for v in copies["another_base_by_tool"].values()):
+        return False
+    if copies["another_head"] != len(on_head) or (copies["another_head"] > 0 and not all(entry["tools"] for entry in on_head)):
+        return False
+    return True
+
+
+def published_revision_caveats(copies, benchmark_data=None, evaluated_tools=None):
+    """Per-tool revision caveats from the freeze's published-copy audit (and frozen benchmark data):
+    reviews made on a different head or base, copies gone from GitHub, or reviews without a
+    verifiable PR URL."""
+    caveats = {}
+    def bump(tool_name, key, delta=1):
+        if delta:
+            bucket = caveats.setdefault(tool_name, {})
+            bucket[key] = bucket.get(key, 0) + delta
+    for tool_name, count in copies["gone_by_tool"].items():
+        bump(tool_name, "gone", count)
+    for tool_name, count in copies["another_base_by_tool"].items():
+        bump(tool_name, "another_base", count)
+    for entry in copies["on_another_head"]:
+        for tool_name in entry["tools"]:
+            bump(tool_name, "another_head", 1)
+    if benchmark_data is not None:
+        seen_tools = set()
+        for url, entry in benchmark_data.items():
+            rec = PULL.fullmatch(url)
+            for review in entry.get("reviews") or []:
+                rev_tool = review.get("tool")
+                if not isinstance(rev_tool, str) or not rev_tool:
+                    continue
+                seen_tools.add(rev_tool)
+                match = PULL.fullmatch(review.get("pr_url") or "")
+                if not match or (rec and match[1].lower() == rec[1].lower() and int(match[2]) != int(rec[2])):
+                    bump(rev_tool, "unverified_url", 1)
+        for tool_name in evaluated_tools or ():
+            if tool_name not in seen_tools:
+                caveats.setdefault(tool_name, {})["unverified_reviews"] = True
+    return caveats
+
+
+def _caveat_label(caveats):
+    parts = []
+    if caveats.get("another_head"):
+        parts.append(f"{caveats['another_head']} different head")
+    if caveats.get("another_base"):
+        parts.append(f"{caveats['another_base']} different base")
+    if caveats.get("gone"):
+        n = caveats["gone"]
+        parts.append(f"{n} unverified {'copy' if n == 1 else 'copies'}")
+    if caveats.get("unverified_url"):
+        parts.append(f"{caveats['unverified_url']} missing PR URL")
+    if caveats.get("unverified_reviews"):
+        parts.append("revisions unverified")
+    return ", ".join(parts)
+
+
+def published_core(martian, name, scorer, categories, recorded, copies=None, benchmark_data=None):
     """The benchmark's published tools under the core profile, for context only: none, where the
-    benchmark publishes no results for this judge; and none, with the reason, where it does but this
-    run's judge was not called through the endpoint the benchmark calls its own judges through. The
-    published results are of the judge's model ID as called there, and the same ID at another address
-    may be another model, so the two are not put in one report."""
+    benchmark publishes no results for this judge; none, with the reason, where this run's judge was
+    not called through the benchmark's gateway or its freeze lacks a complete published-copy audit.
+    Tools whose audited published reviews used a different base/head or unverified copy carry explicit
+    `revision_caveats` so they are never placed unmarked beside Assay's frozen-roster scores."""
     published = Path(martian) / "offline/results" / name / "evaluations.json"
     if not published.exists():
         return {}, None
@@ -367,7 +447,19 @@ def published_core(martian, name, scorer, categories, recorded):
     if not isinstance(base, str) or base.rstrip("/") != PUBLISHED_GATEWAY:
         return {}, (f"the benchmark publishes results for this judge as it is called through {PUBLISHED_GATEWAY}, "
                     f"and this run called it through {base}")
-    return scorer.score_tools(json.loads(published.read_text()), categories, "core", 1.0), None
+    if copies is None:
+        return {}, "this run's freeze did not audit the benchmark's published copies against the frozen roster"
+    if not _valid_copy_audit(copies):
+        return {}, "this run's freeze has an incomplete published-copy audit"
+    scored = scorer.score_tools(json.loads(published.read_text()), categories, "core", 1.0)
+    caveats = published_revision_caveats(copies, benchmark_data=benchmark_data, evaluated_tools=scored.keys())
+    annotated = {}
+    for other, row in scored.items():
+        if other in caveats:
+            annotated[other] = dict(row, revision_caveats=caveats[other])
+        else:
+            annotated[other] = row
+    return annotated, None
 
 
 def results_for(run, martian, tool, models, exported, states):
@@ -376,6 +468,7 @@ def results_for(run, martian, tool, models, exported, states):
     which the freeze has verified. `states` holds each judge's judgments and the endpoint they came
     from by the judge's folder name, or None where the judge was not scored."""
     freeze = check_freeze(run, martian)
+    benchmark_data = frozen_json(run, martian, BENCHMARK_DATA)
     scorer = load_scorer(martian)
     categories = scorer._load_golden_categories(martian / "offline/results")
     urls, free = scopes(run)
@@ -387,8 +480,10 @@ def results_for(run, martian, tool, models, exported, states):
         evaluations, recorded = states[name]
         # The benchmark's published tools under the same judge and scorer, for context only. The
         # benchmark publishes results for its own judges, as it calls them; a frozen custom judge has
-        # none, and a judge called through another endpoint is not compared with them.
-        published, omitted = published_core(martian, name, scorer, categories, recorded)
+        # none, a judge called through another endpoint is omitted, and published tools whose copies
+        # differed in base/head or could not be verified carry explicit revision caveats.
+        published, omitted = published_core(martian, name, scorer, categories, recorded,
+                                            copies=freeze.get("copies"), benchmark_data=benchmark_data)
         judges[name] = {"model": model, "scored": True, "endpoint": recorded.get("base_url"),
                         "all_cases": summarise(evaluations, scorer, categories, tool, urls),
                         "overlap_free": summarise(evaluations, scorer, categories, tool, free),
@@ -420,12 +515,23 @@ def markdown(results):
         if judge["scored"] and not judge["published_core"]:
             lines += [f"{name}: {judge.get('published_core_omitted') or 'the benchmark publishes no results for this judge'}.", ""]
     if compared:
-        lines += [f"Each judge compared was called through {PUBLISHED_GATEWAY}, where the benchmark made the results it publishes "
-                  "for it. `results.json` holds each judge's endpoint.", "",
-                  "| Tool | " + " | ".join(compared) + " |", "|---|" + "---|" * len(compared)]
         tools = sorted({tool for name in compared for tool in results["judges"][name]["published_core"]})
+        tool_caveats = {}
         for other in tools:
-            lines.append(f"| {other} | " + " | ".join(
+            for name in compared:
+                cav = results["judges"][name]["published_core"].get(other, {}).get("revision_caveats")
+                if cav:
+                    tool_caveats[other] = cav
+                    break
+        lines += [f"Each judge compared was called through {PUBLISHED_GATEWAY}, where the benchmark made the results it publishes "
+                  "for it. `results.json` holds each judge's endpoint.", ""]
+        if tool_caveats:
+            lines += ["Note: tools labeled below had published reviews on another base or head, or on copies whose revisions could not "
+                      "be verified when this run was frozen; those scores are not from the same diffs as Assay's frozen-roster scores.", ""]
+        lines += ["| Tool | " + " | ".join(compared) + " |", "|---|" + "---|" * len(compared)]
+        for other in tools:
+            label = f"{other} ({_caveat_label(tool_caveats[other])})" if other in tool_caveats else other
+            lines.append(f"| {label} | " + " | ".join(
                 f"{results['judges'][name]['published_core'].get(other, {}).get('f1', float('nan')):.1%}" for name in compared) + " |")
     return "\n".join(lines) + "\n"
 

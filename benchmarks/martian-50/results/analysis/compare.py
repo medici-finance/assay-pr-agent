@@ -21,7 +21,7 @@ import statistics
 from collections import Counter
 from pathlib import Path
 
-from checks import (case_url, load_verified_judgments, parse_labeled_args, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
+from checks import (case_url, load_verified_judgments, parse_labeled_args, receipt_usage, validate_judge_name, verify_matching_benchmark, verify_matching_provenance)
 
 BASE = Path(os.environ.get("MARTIAN_RUNS", "/private/tmp/assay-martian-20261209/martian/.benchmark-runs"))
 RUNS = parse_labeled_args(
@@ -221,19 +221,7 @@ print("   Each CLI reports usage in its own shape: Claude splits input into plai
 print(f"{'reviewer':<22} {'input':>11} {'cached':>11} {'output':>9} {'thinking':>9} {'calls':>6} {'elapsed':>9} {'median s':>9}")
 for label in LABELS:
     rec = list(data[label]["receipts"].values())
-    rows = []
-    for r in rec:
-        # A receipt of more than one pass sums its passes' token counts but keeps the nested ones, such as
-        # thinking, of its last pass only; so the passes are read where the receipt holds them.
-        passes = [x.get("model_usage") for x in r.get("passes") or [] if x.get("model_usage")]
-        for u in passes or [r.get("model_usage") or {}]:
-            if "cache_creation_input_tokens" in u or "cache_read_input_tokens" in u:
-                total = u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
-                cached = u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
-                thinking = (u.get("output_tokens_details") or {}).get("thinking_tokens", 0)
-            else:
-                total, cached, thinking = u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("reasoning_output_tokens", 0)
-            rows.append((total, cached, u.get("output_tokens", 0), thinking))
+    rows = [receipt_usage(r) for r in rec]
     inp, cached, out, thinking = (sum(x[i] for x in rows) for i in range(4))
     calls = sum(r.get("model_invocations", 0) for r in rec)
     secs = [(r.get("benchmark") or {}).get("elapsed_seconds") for r in rec]

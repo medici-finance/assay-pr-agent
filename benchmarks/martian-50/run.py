@@ -76,7 +76,7 @@ def verify_existing_candidate(index, key, findings_path, active_pin, model):
         ) from None
 
 
-def review(index):
+def _review(index):
     case = cases[index]
     provider, model = reviewer["provider"], reviewer["model"]
     nwo, base, head = (case[k] for k in ("nwo", "base", "head"))
@@ -100,9 +100,21 @@ def review(index):
     with TemporaryDirectory(prefix=f"martian-{index}-") as tmp:
         repo = Path(tmp) / "repo"
         repo.mkdir()
+        err_path = Path(tmp) / "git.err"
         def git(*args, check=True):
-            return subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args], env=env, check=check,
-                                  capture_output=True, timeout=FETCH_SECONDS)
+            # Stop before starting further Git steps once another worker or shutdown has set `stop`.
+            if stop.is_set():
+                return 0
+            cmd = ["git", "-c", "core.hooksPath=/dev/null", "-C", str(repo), *args]
+            # Run Git inside procgroup (and redirect stderr to a file instead of a pipe) so
+            # `procgroup.stop_all()` interrupts a slow fetch immediately without pipe deadlock.
+            with err_path.open("wb") as err_file:
+                code = procgroup.run(cmd, env=env, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=err_file, timeout=FETCH_SECONDS)
+            if check and code:
+                detail = err_path.read_text(errors="replace").strip()
+                raise subprocess.CalledProcessError(code, cmd, stderr=detail[:400])
+            return code
         git("init", "-q")
         fetch(git, case)
         git("merge-base", base, head)
@@ -124,6 +136,16 @@ def review(index):
         if code:
             stop.set()
             raise RuntimeError(f"case {index} failed; see its attempt under {tier}/attempts")
+
+
+def review(index):
+    # Signal `stop` inside the worker on any failure (including Git fetch/checkout errors or timeouts)
+    # before the executor can dispatch another queued case to a paid review.
+    try:
+        _review(index)
+    except BaseException:
+        stop.set()
+        raise
 
 
 def main():

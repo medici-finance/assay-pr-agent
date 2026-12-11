@@ -608,6 +608,60 @@ class Roster(unittest.TestCase):
             self.assertTrue((run_dir / "freeze.json").exists())
             self.assertTrue((run_dir / "manifest.json").exists())
 
+    def test_roster_build_hashes_and_parses_same_development_roster_bytes(self):
+        # Finding 6 (c11): a development roster replaced between parsing and hashing must never pair
+        # the replacement digest with overlap results computed from the old rows.
+        with tempfile.TemporaryDirectory() as tmp:
+            martian, run_dir = Path(tmp, "martian"), Path(tmp, "run")
+            benchmark(martian)
+            run_dir.mkdir()
+            (run_dir / "assay-pin.json").write_text(json.dumps(PIN))
+            (run_dir / "reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            dev_roster = Path(tmp, "dev-roster.json")
+            original_bytes = json.dumps([{"nwo": "octo/cat", "pr_number": 1}]).encode()
+            replacement_bytes = json.dumps([{"nwo": "octo/cat", "pr_number": 2}]).encode()
+            dev_roster.write_bytes(original_bytes)
+            real_parse = roster.parse_roster_cases
+            swapped = [False]
+
+            def parse_and_swap(data, p):
+                rows = real_parse(data, p)
+                if not swapped[0] and Path(p) == dev_roster:
+                    swapped[0] = True
+                    dev_roster.write_bytes(replacement_bytes)
+                return rows
+
+            orig_bd_sha = roster.digest(martian / roster.BENCHMARK_DATA)
+            orig_gc_sha = roster.digest(martian / "offline/golden_comments")
+            mutated_bench = [False]
+
+            def pull_and_mutate_bench(nwo, number):
+                if not mutated_bench[0]:
+                    mutated_bench[0] = True
+                    (martian / roster.BENCHMARK_DATA).write_text("{}")
+                    (martian / "offline/golden_comments/one.json").write_text("[]")
+                return github(nwo, number)
+
+            with on_github(pull=pull_and_mutate_bench), patch.object(roster, "parse_roster_cases", side_effect=parse_and_swap):
+                freeze = roster.build(run_dir, martian, [dev_roster], "regular", roster.JUDGES)
+            self.assertTrue(swapped[0])
+            self.assertTrue(mutated_bench[0])
+            self.assertEqual(freeze["benchmark_sha256"][roster.BENCHMARK_DATA], orig_bd_sha)
+            self.assertEqual(freeze["benchmark_sha256"]["offline/golden_comments"], orig_gc_sha)
+            overlap_doc = json.loads((run_dir / "overlap.json").read_text())
+            self.assertEqual(overlap_doc["rosters"], [{
+                "name": "dev-roster.json",
+                "sha256": hashlib.sha256(original_bytes).hexdigest(),
+                "cases": 1,
+            }])
+            self.assertNotEqual(overlap_doc["rosters"][0]["sha256"], hashlib.sha256(replacement_bytes).hexdigest())
+            self.assertEqual([row["pr_number"] for row in overlap_doc["overlapping"]], [1])
+            # Non-list/non-dict JSON rosters are rejected cleanly with SystemExit.
+            for bad in ("string", 123, None):
+                dev_roster.write_text(json.dumps(bad))
+                with self.assertRaises(SystemExit):
+                    roster.roster_cases(dev_roster)
+
 
 def reviewed(run_dir, key, findings, agent, state="reviewed", tier="regular"):
     report = {"state": state, "findings": findings, "benchmark": {
@@ -1701,20 +1755,29 @@ class Scoring(unittest.TestCase):
                     calls.append((profile, beta, sorted(evaluations)))
                     return {"other": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 0.0, "f1": 0.5}}
             tools = {"other": {"tp": 1, "fp": 0, "fn": 0, "precision": 1.0, "recall": 0.0, "f1": 0.5}}
-            # The endpoint the benchmark calls its judges through, with and without a trailing slash.
+            clean_copies = {"named": 1, "gone": 0, "as_record": 1, "another_head": 0, "another_base": 0,
+                            "gone_by_tool": {}, "another_base_by_tool": {}, "on_another_head": []}
+            # The endpoint the benchmark calls its judges through, with and without a trailing slash,
+            # when the freeze carries a verified published-copy audit.
             for recorded in ({"model": "openai/gpt-5.2", "base_url": score.PUBLISHED_GATEWAY},
                              {"base_url": score.PUBLISHED_GATEWAY + "/"}):
-                self.assertEqual(score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, recorded), (tools, None))
+                self.assertEqual(score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, recorded, copies=clean_copies),
+                                 (tools, None))
             self.assertEqual(calls, [("core", 1.0, ["u"])] * 2)
+            # Without a freeze copy audit (e.g. a legacy freeze): omitted with the reason.
+            self.assertEqual(
+                score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, {"base_url": score.PUBLISHED_GATEWAY}),
+                ({}, "this run's freeze did not audit the benchmark's published copies against the frozen roster"),
+            )
             # Through another address, by our own judge, or with no endpoint recorded: not compared.
             for recorded, called in (({"model": "openai/gpt-5.2", "base_url": "https://judge.invalid/v1"}, "https://judge.invalid/v1"),
                                      ({"provider": "claude", "model": "openai/gpt-5.2"}, "None"),
                                      (None, "None")):
-                self.assertEqual(score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, recorded),
+                self.assertEqual(score.published_core(martian, "openai_gpt-5.2", Scorer(), {}, recorded, copies=clean_copies),
                                  ({}, f"the benchmark publishes results for this judge as it is called through {score.PUBLISHED_GATEWAY}, "
                                       f"and this run called it through {called}"))
             # A judge the benchmark publishes no results for.
-            self.assertEqual(score.published_core(martian, "openai_gpt-5.1", Scorer(), {}, {}), ({}, None))
+            self.assertEqual(score.published_core(martian, "openai_gpt-5.1", Scorer(), {}, {}, copies=clean_copies), ({}, None))
             self.assertEqual(len(calls), 2)
 
     def test_saved_judgments_are_not_rescored_as_another_model_s_or_as_no_endpoint_s(self):
@@ -2921,6 +2984,183 @@ class Scoring(unittest.TestCase):
             self.assertNotIn(su3, sc_saved)
             score.forget_stale(sc_folder, sc_saved, score.candidate_digests(sc_data, sc_tool), sc_tool)
             self.assertIn(su2, json.loads((sc_folder / "dedup_groups.json").read_text()))
+
+    def test_own_judge_preserves_all_messages_and_roles(self):
+        # Finding 1 (c11): Completions.create must preserve system instructions, earlier turns, and roles.
+        import asyncio
+        seen = []
+
+        def fake_run(command, **kwargs):
+            seen.append((list(command), kwargs["input"]))
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps({"result": '{"ok": true}'}), stderr="")
+
+        client = own_judge.Client("claude-sonnet-5-5", 30, asyncio.Semaphore(2))
+        with patch.object(own_judge.subprocess, "run", side_effect=fake_run):
+            # 1. Standard [system, user] pair (the shape step2_5 and step3 send): system via --system-prompt, user on stdin.
+            resp = asyncio.run(client.chat.completions.create(
+                model="claude-sonnet-5-5",
+                messages=[
+                    {"role": "system", "content": "Always respond with valid JSON only."},
+                    {"role": "user", "content": "Evaluate candidate 0."},
+                ],
+            ))
+            self.assertEqual(resp.choices[0].message.content, '{"ok": true}')
+            cmd, stdin = seen[-1]
+            self.assertIn("--system-prompt=Always respond with valid JSON only.", cmd)
+            self.assertEqual(stdin, "Evaluate candidate 0.")
+
+            # 2. Leading system + multi-turn [user, assistant, user]: preserves every turn and role in order.
+            asyncio.run(client.chat.completions.create(
+                model="claude-sonnet-5-5",
+                messages=[
+                    {"role": "system", "content": "Rubric A"},
+                    {"role": "developer", "content": "Constraint B"},
+                    {"role": "user", "content": "First question"},
+                    {"role": "assistant", "content": "First answer"},
+                    {"role": "user", "content": "Follow-up question"},
+                ],
+            ))
+            cmd, stdin = seen[-1]
+            self.assertIn("--system-prompt=Rubric A\n\nConstraint B", cmd)
+            self.assertEqual(stdin, "[user]\nFirst question\n\n[assistant]\nFirst answer\n\n[user]\nFollow-up question")
+
+            # 3. Interleaved system message after a user turn stays in chronological order on stdin.
+            asyncio.run(client.chat.completions.create(
+                model="claude-sonnet-5-5",
+                messages=[
+                    {"role": "user", "content": "Turn 1"},
+                    {"role": "system", "content": "Mid-thread rubric"},
+                    {"role": "user", "content": "Turn 2"},
+                ],
+            ))
+            cmd, stdin = seen[-1]
+            self.assertFalse(any(a.startswith("--system-prompt=") for a in cmd))
+            self.assertEqual(stdin, "[user]\nTurn 1\n\n[system]\nMid-thread rubric\n\n[user]\nTurn 2")
+
+            # 4. Oversized leading system prompt stays on stdin with role headers (avoids argv ARG_MAX).
+            big_sys = "S" * (own_judge.MAX_SYSTEM_ARG_BYTES + 10)
+            asyncio.run(client.chat.completions.create(
+                model="claude-sonnet-5-5",
+                messages=[{"role": "system", "content": big_sys}, {"role": "user", "content": "Prompt"}],
+            ))
+            cmd, stdin = seen[-1]
+            self.assertFalse(any(a.startswith("--system-prompt=") for a in cmd))
+            self.assertEqual(stdin, f"[system]\n{big_sys}\n\n[user]\nPrompt")
+
+            # 5. System-only, non-user single turn, leading-dash system prompt, and structured text content parts.
+            sys_p, prompt = own_judge.render_messages([{"role": "system", "content": "Only rubric"}])
+            self.assertIsNone(sys_p)
+            self.assertEqual(prompt, "[system]\nOnly rubric")
+            sys_p, prompt = own_judge.render_messages([{"role": "assistant", "content": "Prior draft"}])
+            self.assertIsNone(sys_p)
+            self.assertEqual(prompt, "[assistant]\nPrior draft")
+            sys_p, prompt = own_judge.render_messages([
+                {"role": "system", "content": "-strict-json"},
+                {"role": "user", "content": [{"type": "text", "text": "Part 1"}, {"type": "text", "text": "Part 2"}]},
+            ])
+            self.assertEqual((sys_p, prompt), ("-strict-json", "Part 1\nPart 2"))
+            for bad in ([], [{"role": "", "content": "x"}], [{"role": "user", "content": [{"type": "image_url", "url": "x"}]}]):
+                with self.assertRaises(ValueError):
+                    own_judge.render_messages(bad)
+
+    def test_published_core_gates_unaudited_freezes_and_labels_revision_caveats(self):
+        # Finding 3 (c11): published tool comparison must gate freezes lacking a copy audit and
+        # explicitly label tools whose published reviews used different bases/heads or unverified copies.
+        with tempfile.TemporaryDirectory() as tmp:
+            judge = "openai/gpt-5.2"
+            run_dir, martian, tool, data = self.exported(tmp, judges=[judge])
+            urls = sorted(data)
+            # Add published evaluations for clean + affected tools (different head, different base,
+            # gone copy, missing PR URL, and an unaudited tool absent from benchmark_data.json).
+            pub_dir = martian / "offline/results/openai_gpt-5.2"
+            pub_dir.mkdir(parents=True)
+            (pub_dir / "evaluations.json").write_text(json.dumps({
+                urls[0]: {
+                    "augment": {"tp": 1, "fp": 0},
+                    "claude-code": {"tp": 1, "fp": 0},
+                    "coderabbit": {"tp": 1, "fp": 0},
+                    "mra-max": {"tp": 1, "fp": 0},
+                    "mystery-tool": {"tp": 1, "fp": 0},
+                }
+            }))
+            # Update benchmark_data.json to include all four known tools, with mra-max also having one missing PR URL.
+            bd_path = martian / roster.BENCHMARK_DATA
+            bd = json.loads(bd_path.read_text())
+            bd[urls[0]]["reviews"].extend([
+                {"tool": "claude-code", "pr_url": COPIES[1][0]},
+                {"tool": "coderabbit", "pr_url": COPIES[2][0]},
+                {"tool": "mra-max", "pr_url": None},
+            ])
+            bd_bytes = json.dumps(bd).encode()
+            bd_path.write_bytes(bd_bytes)
+            new_bd_sha = hashlib.sha256(bd_bytes).hexdigest()
+
+            freeze_path = run_dir / "freeze.json"
+            freeze = json.loads(freeze_path.read_text())
+            freeze["benchmark_sha256"][roster.BENCHMARK_DATA] = new_bd_sha
+            exp_path = run_dir / "export.json"
+            exp = json.loads(exp_path.read_text())
+            exp["benchmark_sha256"][roster.BENCHMARK_DATA] = new_bd_sha
+            exp_path.write_text(json.dumps(exp))
+
+            states = {"openai_gpt-5.2": ({urls[0]: {tool: {"tp": 1, "fp": 0}}},
+                                         {"model": judge, "base_url": score.PUBLISHED_GATEWAY})}
+
+            # 1. Legacy freeze with no `copies` audit omits published_core with explicit reason.
+            freeze_no_audit = dict(freeze)
+            freeze_no_audit.pop("copies", None)
+            freeze_path.write_text(json.dumps(freeze_no_audit))
+            res_legacy = score.results_for(run_dir, martian, tool, [judge], exp, states)
+            j_legacy = res_legacy["judges"]["openai_gpt-5.2"]
+            self.assertEqual(j_legacy["published_core"], {})
+            self.assertIn("did not audit", j_legacy["published_core_omitted"])
+            md_legacy = score.markdown(res_legacy)
+            self.assertIn("did not audit", md_legacy)
+            self.assertNotIn("| Tool |", md_legacy)
+
+            # 2. Incomplete `copies` audit (e.g. gone > 0 with empty gone_by_tool) is also gated.
+            for bad_copies in (
+                {"named": 1, "gone": 1, "as_record": 0, "another_head": 0, "another_base": 0,
+                 "gone_by_tool": {}, "another_base_by_tool": {}, "on_another_head": []},
+                {"named": 1, "gone": 0, "as_record": 0, "another_head": 1, "another_base": 0,
+                 "gone_by_tool": {}, "another_base_by_tool": {}, "on_another_head": []},
+                {"named": 1, "gone": 0, "as_record": 0, "another_head": 0, "another_base": 1,
+                 "gone_by_tool": {}, "another_base_by_tool": {}, "on_another_head": []},
+                {"named": True, "gone": 0, "as_record": 0, "another_head": 0, "another_base": 0,
+                 "gone_by_tool": {}, "another_base_by_tool": {}, "on_another_head": []},
+            ):
+                freeze_bad = dict(freeze, copies=bad_copies)
+                freeze_path.write_text(json.dumps(freeze_bad))
+                res_bad = score.results_for(run_dir, martian, tool, [judge], exp, states)
+                self.assertEqual(res_bad["judges"]["openai_gpt-5.2"]["published_core"], {})
+                self.assertIn("incomplete published-copy audit", res_bad["judges"]["openai_gpt-5.2"]["published_core_omitted"])
+
+            # 3. Complete `copies` audit labels every affected tool in both results.json and results.md,
+            # while leaving clean tools unmarked.
+            freeze_audited = dict(freeze, copies={
+                "named": 57, "gone": 49, "as_record": 1, "another_head": 2, "another_base": 5,
+                "gone_by_tool": {"mra-max": 49},
+                "another_base_by_tool": {"coderabbit": 5},
+                "on_another_head": [
+                    {"index": 34, "case": "keycloak/keycloak#36880", "copy": COPIES[1][0], "base": "a" * 40, "head": "b" * 40, "tools": ["claude-code"]},
+                    {"index": 37, "case": "keycloak/keycloak#37634", "copy": COPIES[1][0], "base": "a" * 40, "head": "c" * 40, "tools": ["claude-code"]},
+                ],
+            })
+            freeze_path.write_text(json.dumps(freeze_audited))
+            res_ok = score.results_for(run_dir, martian, tool, [judge], exp, states)
+            pub = res_ok["judges"]["openai_gpt-5.2"]["published_core"]
+            self.assertNotIn("revision_caveats", pub["augment"])
+            self.assertEqual(pub["claude-code"]["revision_caveats"], {"another_head": 2})
+            self.assertEqual(pub["coderabbit"]["revision_caveats"], {"another_base": 5})
+            self.assertEqual(pub["mra-max"]["revision_caveats"], {"gone": 49, "unverified_url": 1})
+            self.assertEqual(pub["mystery-tool"]["revision_caveats"], {"unverified_reviews": True})
+            md = score.markdown(res_ok)
+            self.assertIn("Note: tools labeled below had published reviews on another base or head", md)
+            self.assertIn("| augment | 50.0% |", md)
+            self.assertIn("| claude-code (2 different head) | 50.0% |", md)
+            self.assertIn("| coderabbit (5 different base) | 50.0% |", md)
+            self.assertIn("| mra-max (49 unverified copies, 1 missing PR URL) | 50.0% |", md)
+            self.assertIn("| mystery-tool (revisions unverified) | 50.0% |", md)
 
 
 class PairedTest(unittest.TestCase):
@@ -4324,6 +4564,167 @@ class Analysis(unittest.TestCase):
             self.assertNotIn("regular at", by_label["Mixed"])
             self.assertNotIn("regular at", by_label["Partial"])
 
+    def test_paired_requires_exact_manifest_receipt_keys(self):
+        # Finding 5 (c11): paired.py must verify every receipt filename matches the verified manifest,
+        # not only count >= cases and cross-run set equality (two runs missing the same case with the
+        # same leftover receipt must be refused).
+        login = "In src/auth/login.py the token is never checked."
+        cache = "The cache key in src/cache.py is never cleared."
+        cases = [(sha("head 1"), ["src/auth/login.py"], [login]), (sha("head 2"), ["src/cache.py"], [cache])]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            self.recorded(root, "a", "regular", cases)
+            self.recorded(root, "b", "regular", cases)
+            ok = self.command("paired.py", root, "A=a", "B=b")
+            self.assertEqual((ok.returncode, ok.stderr), (0, ""), ok.stderr)
+
+            # 1. Both runs miss case 2's receipt AND share the exact same leftover receipt -> refused!
+            case2_key = f"octo_cat_2-{sha('head 2')[:8]}.json"
+            for name in ("a", "b"):
+                rdir = root / name / "regular/receipts"
+                saved = (rdir / case2_key).read_text()
+                (rdir / case2_key).unlink()
+                (rdir / "leftover_99-deadbeef.json").write_text(saved)
+            bad = self.command("paired.py", root, "A=a", "B=b")
+            self.assertEqual((bad.returncode, bad.stdout), (1, ""))
+            self.assertIn("do not match its verified manifest", bad.stderr)
+            self.assertIn(case2_key, bad.stderr)
+            self.assertIn("leftover_99-deadbeef.json", bad.stderr)
+
+            # 2. Both runs have all manifest receipts PLUS a shared leftover receipt -> refused!
+            for name in ("a", "b"):
+                rdir = root / name / "regular/receipts"
+                (rdir / case2_key).write_text((rdir / "leftover_99-deadbeef.json").read_text())
+            extra = self.command("paired.py", root, "A=a", "B=b")
+            self.assertEqual((extra.returncode, extra.stdout), (1, ""))
+            self.assertIn("do not match its verified manifest", extra.stderr)
+            self.assertIn("leftover_99-deadbeef.json", extra.stderr)
+
+    def test_named_paths_matches_complete_path_tokens(self):
+        # Finding 7 (c11): complete path token matching rejects backup/suffixed/nested paths like
+        # src/config.ts.bak while still extracting sentence-terminated paths like src/config.ts.
+        spec = importlib.util.spec_from_file_location("checks", Path(__file__).with_name("results") / "analysis" / "checks.py")
+        checks = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(checks)
+        self.assertEqual(checks.named_paths("In src/config.ts.bak the secret leaks."), set())
+        self.assertEqual(checks.named_paths("See src/config.ts.bak. and src/config.ts.orig and src/config.ts.1."), set())
+        self.assertEqual(checks.named_paths("In src/config.ts-old and src/config.ts/foo and src/component.pyx."), set())
+        self.assertEqual(checks.named_paths("Not ..py or /.py"), set())
+        self.assertEqual(
+            checks.named_paths("Fix src/config.ts. Also `src/app.tsx`, (src/config.spec.ts), .eslintrc.json, src/a.py:42, and src/b.js..."),
+            {"src/config.ts", "src/app.tsx", "src/config.spec.ts", ".eslintrc.json", "src/a.py", "src/b.js"},
+        )
+        # End-to-end paired.py check: omitted src/config.ts is NOT matched by a comment about src/config.ts.bak,
+        # but IS matched by a sentence-ending mention of src/config.ts.
+        bak_comment = "In src/config.ts.bak the stale backup contains credentials."
+        dot_comment = "Credentials leak in src/config.ts."
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            self.recorded(root, "a", "regular", [
+                (sha("head 1"), ["src/config.ts"], [bak_comment]),
+                (sha("head 2"), ["src/config.ts"], [dot_comment]),
+            ])
+            self.recorded(root, "b", "regular", [
+                (sha("head 1"), ["src/config.ts"], [bak_comment]),
+                (sha("head 2"), ["src/config.ts"], [dot_comment]),
+            ])
+            res = self.command("paired.py", root, "A=a", "B=b")
+            self.assertEqual((res.returncode, res.stderr), (0, ""), res.stderr)
+            self.assertIn("of these, 1 name a file; 1 name a file that every run's review left out", res.stdout)
+            self.assertNotIn("config.ts.bak", res.stdout)
+            self.assertIn("Credentials leak in src/config.ts.", res.stdout)
+
+    def test_integrity_sums_multipass_thinking_tokens_matching_compare(self):
+        # Finding 8 (c11): integrity.py must sum thinking_tokens across receipt passes when available,
+        # matching compare.py instead of reading only the last pass from aggregate model_usage.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp, "runs")
+            root.mkdir()
+            cases = [(sha("head 1"), [], ["A strict bug in src/a.py."])]
+            self.recorded(root, "a", "mid", cases)
+            exp_a = json.loads((root / "a/export.json").read_text())
+            (root / "a/own-results.json").write_text(json.dumps({
+                "tool": exp_a["tool"], "judge": {"provider": "claude", "model": "judge"}, "cases": 1, "unjudged": 0,
+                "profiles": {pr: {"tp": 0, "fp": 0, "fn": 1, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+                             for pr in ("strict", "core", "all")},
+            }))
+            (root / "a/martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+            (root / "a/martian/offline/analysis/score_profiles.py").write_text(
+                "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\n"
+                "def _load_golden_categories(results_dir):\n    return {}\n"
+            )
+            rec_path = next((root / "a/mid/receipts").glob("*.json"))
+            rec = json.loads(rec_path.read_text())
+            rec["model_usage"] = {
+                "input_tokens": 200, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 500,
+                "output_tokens": 90, "output_tokens_details": {"thinking_tokens": 300},
+            }
+            rec["passes"] = [
+                {"model_usage": {
+                    "input_tokens": 120, "cache_creation_input_tokens": 100, "cache_read_input_tokens": 200,
+                    "output_tokens": 50, "output_tokens_details": {"thinking_tokens": 1200},
+                }},
+                {"model_usage": {
+                    "input_tokens": 80, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 300,
+                    "output_tokens": 40, "output_tokens_details": {"thinking_tokens": 300},
+                }},
+            ]
+            rec["benchmark"] = {"elapsed_seconds": 1, "provider": "claude", "model": "claude-sonnet-5-5"}
+            rec["model_invocations"] = 2
+            rec_path.write_text(json.dumps(rec))
+            int_res = self.command("integrity.py", root, str(root / "a"))
+            self.assertEqual((int_res.returncode, int_res.stderr), (0, ""), int_res.stderr)
+            self.assertIn("input 800 | cached 600 | output 90 | reasoning 1500", int_res.stdout)
+            # Compare against compare.py on the exact same run: both report 1,500 thinking tokens.
+            cmp_res = self.command("compare.py", root, "A=a")
+            self.assertEqual((cmp_res.returncode, cmp_res.stderr), (0, ""), cmp_res.stderr)
+            e_lines = [ln for ln in cmp_res.stdout.splitlines() if ln.startswith("A ") and "800" in ln]
+            self.assertEqual(len(e_lines), 1, cmp_res.stdout)
+            self.assertIn("1,500", e_lines[0])
+            # limits.py Section E also reads pass-level token usage via receipt_usage().
+            for extra_name, rev in (("b", {"provider": "claude", "model": "opus"}),
+                                    ("c", {"provider": "codex", "model": "gpt-6.2-sol"})):
+                self.recorded(root, extra_name, "mid", cases)
+                (root / extra_name / "reviewer.json").write_text(json.dumps(rev))
+                ex = json.loads((root / extra_name / "export.json").read_text())
+                (root / extra_name / "own-results.json").write_text(json.dumps({
+                    "tool": ex["tool"], "judge": {"provider": "claude", "model": "judge"}, "cases": 1, "unjudged": 0,
+                    "profiles": {pr: {"tp": 0, "fp": 0, "fn": 1, "precision": 0.0, "recall": 0.0, "f1": 0.0}
+                                 for pr in ("strict", "core", "all")},
+                }))
+                (root / extra_name / "martian/offline/analysis").mkdir(parents=True, exist_ok=True)
+                (root / extra_name / "martian/offline/analysis/score_profiles.py").write_text(
+                    "PROFILE_CATEGORIES = {'strict': {'bug'}, 'core': {'bug'}, 'all': {'bug'}}\n"
+                    "def _load_golden_categories(results_dir):\n    return {}\n"
+                )
+                rp = next((root / extra_name / "mid/receipts").glob("*.json"))
+                rd = json.loads(rp.read_text())
+                rd["benchmark"] = {"elapsed_seconds": 1, "provider": rev["provider"], "model": rev["model"]}
+                rd["model_invocations"] = 1
+                rd["model_usage"] = {"input_tokens": 100, "cached_input_tokens": 40, "output_tokens": 20}
+                rp.write_text(json.dumps(rd))
+            (root / "a/reviewer.json").write_text(json.dumps({"provider": "claude", "model": "claude-sonnet-5-5"}))
+            # Make aggregate model_usage on `a` intentionally differ from pass sums to prove limits.py sums passes.
+            rec["model_usage"] = {"input_tokens": 1, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                                  "output_tokens": 1, "output_tokens_details": {"thinking_tokens": 300}}
+            rec_path.write_text(json.dumps(rec))
+            lim_res = self.command("limits.py", root, "40k mid=a,b,c")
+            self.assertEqual((lim_res.returncode, lim_res.stderr), (0, ""), lim_res.stderr)
+            lim_e = [ln for ln in lim_res.stdout.split("## E.")[1].splitlines() if ln.startswith("40k mid") and "Sonnet" in ln]
+            self.assertEqual(len(lim_e), 1, lim_res.stdout)
+            self.assertIn("800", lim_e[0])
+            self.assertIn("600", lim_e[0])
+            self.assertIn("90", lim_e[0])
+            # Single-pass fallback without `passes` still works for both Claude and Codex usage shapes.
+            spec = importlib.util.spec_from_file_location("checks", Path(__file__).with_name("results") / "analysis" / "checks.py")
+            checks = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(checks)
+            self.assertEqual(checks.receipt_usage({"model_usage": {"input_tokens": 10, "cached_input_tokens": 4,
+                                                                   "output_tokens": 3, "reasoning_output_tokens": 7}}),
+                             (10, 4, 3, 7))
+
 
 class Preparation(unittest.TestCase):
     def test_preparing_a_claude_run_without_a_model_stops_before_creating_anything(self):
@@ -4627,20 +5028,26 @@ class Runner(unittest.TestCase):
     def test_the_runner_starts_a_review_with_the_frozen_reviewer_and_no_login(self):
         case = {"nwo": "ai-code-review-evaluation/octo-cat__PR1__20260101", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
         started = []
+        git_cmds = []
         environments = []
         sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
         def start(args, **options):
-            started.append(args)
-            environments.append(options["env"])
+            if args[0] == "git":
+                git_cmds.append(args)
+                self.assertIs(options["env"], run.env)
+            else:
+                started.append(args)
+                environments.append(options["env"])
             return 0
         with tempfile.TemporaryDirectory() as tmp:
             self.frozen(Path(tmp), sonnet)
+            run.stop.clear()
             with patch.object(run, "root", Path(tmp)), patch.object(run, "reviewer", sonnet), \
                     patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
                     patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
-                    patch.object(run.subprocess, "run", return_value=subprocess.CompletedProcess((), 0)), \
                     patch.object(run.procgroup, "run", side_effect=start):
                 run.review(0)
+            self.assertEqual([cmd[5] for cmd in git_cmds], ["init", "merge-base", "checkout"])
             self.assertEqual(len(started), 1)
             command = started[0]
             self.assertEqual(command[:3], [sys.executable, str(Path(tmp) / "review.py"), "0"])
@@ -4669,6 +5076,8 @@ class Runner(unittest.TestCase):
         saved = {}
         real_pool = run.ThreadPoolExecutor
         def start(args, **options):
+            if args[0] == "git":
+                return 0
             started.append(args)
             # The freeze is edited to another tier and another limit once the first review has started.
             if len(started) == 1:
@@ -4919,7 +5328,8 @@ class Runner(unittest.TestCase):
                 run.review(0)
             self.assertIn("not 'opus'", str(err3.exception))
 
-            # 5. Invalid case repository/revision is rejected with ValueError even under python -O.
+            # 5. Invalid case repository/revision is rejected with ValueError even under python -O
+            # and sets run.stop immediately inside the worker.
             bad_case = {"nwo": "bad repo", "pr_number": 7, "base": "not-a-sha", "head": "b" * 40}
             run.cases[:] = [bad_case]
             run.stop.clear()
@@ -4927,7 +5337,145 @@ class Runner(unittest.TestCase):
                     patch.object(run, "tier", "regular"), patch.object(run, "pin", PIN), \
                     self.assertRaises(ValueError):
                 run.review(0)
+            self.assertTrue(run.stop.is_set())
             run.cases.clear()
+
+    def test_runner_cancels_git_via_procgroup_and_sets_stop_on_worker_failure(self):
+        # Findings 2 & 4 (c11): git subprocesses run under procgroup (so stop_all kills a slow fetch
+        # promptly without waiting 900s), and any worker failure (including git fetch/checkout errors)
+        # sets `run.stop` before another queued case can reach a paid review.
+        import threading
+        import time
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        case0 = {"nwo": "octo/cat", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
+        case1 = {"nwo": "octo/cat", "pr_number": 2, "base": "c" * 40, "head": "d" * 40}
+
+        # 1. Real subprocess interruption: a hanging `git fetch` is stopped promptly by procgroup.stop_all().
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "run")
+            folder.mkdir()
+            self.frozen(folder, sonnet)
+            bin_dir = Path(tmp, "bin")
+            bin_dir.mkdir()
+            started_flag = Path(tmp, "fetch-started")
+            fake_git = bin_dir / "git"
+            fake_git.write_text(
+                "#!/bin/sh\n"
+                'for arg in "$@"; do\n'
+                '  if [ "$arg" = "fetch" ]; then\n'
+                f"    echo $$ > {str(started_flag)!r}\n"
+                "    exec sleep 30\n"
+                "  fi\n"
+                "done\n"
+                "exit 0\n"
+            )
+            fake_git.chmod(0o755)
+            test_env = dict(run.env, PATH=f"{bin_dir}:{run.env.get('PATH', '')}")
+            run.cases[:] = [case0]
+            run.stop.clear()
+            run.procgroup._closed = False
+            errors = []
+
+            def worker():
+                try:
+                    run.review(0)
+                except BaseException as exc:
+                    errors.append(exc)
+
+            with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                    patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                    patch.object(run, "env", test_env):
+                t = threading.Thread(target=worker)
+                t.start()
+                deadline = time.monotonic() + 10.0
+                while not started_flag.exists() and time.monotonic() < deadline:
+                    time.sleep(0.05)
+                self.assertTrue(started_flag.exists(), "fake git fetch did not start")
+                t0 = time.monotonic()
+                run.stop.set()
+                run.procgroup.stop_all(grace=1.0)
+                t.join(timeout=5.0)
+                elapsed = time.monotonic() - t0
+            run.procgroup._closed = False
+            self.assertFalse(t.is_alive(), "worker stayed blocked after procgroup.stop_all()")
+            self.assertLess(elapsed, 4.0)
+            self.assertEqual(len(errors), 1)
+            self.assertIsInstance(errors[0], subprocess.CalledProcessError)
+
+        # 2. A git fetch failure sets `run.stop` inside the worker, preventing queued case 1 from starting.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "run")
+            folder.mkdir()
+            self.frozen(folder, sonnet)
+            calls = []
+
+            def fake_procgroup_run(cmd, **kwargs):
+                calls.append(cmd)
+                # Ensure stderr is NOT a pipe (no child.wait() pipe deadlock).
+                if cmd[0] == "git":
+                    self.assertNotEqual(kwargs.get("stderr"), subprocess.PIPE)
+                    self.assertNotEqual(kwargs.get("stdout"), subprocess.PIPE)
+                    if "fetch" in cmd:
+                        kwargs["stderr"].write(b"fatal: simulated fetch error\n")
+                        kwargs["stderr"].flush()
+                        return 128
+                return 0
+
+            run.cases[:] = [case0, case1]
+            run.stop.clear()
+            with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                    patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                    patch.object(run.procgroup, "run", side_effect=fake_procgroup_run):
+                with self.assertRaises(subprocess.CalledProcessError) as err:
+                    run.review(0)
+                self.assertIn("simulated fetch error", err.exception.stderr)
+                self.assertTrue(run.stop.is_set())
+                before = len(calls)
+                run.review(1)
+                self.assertEqual(len(calls), before)
+
+        # 3. A git checkout failure also sets `run.stop` inside the worker before returning.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "run")
+            folder.mkdir()
+            self.frozen(folder, sonnet)
+
+            def fail_checkout(cmd, **kwargs):
+                if cmd[0] == "git" and "checkout" in cmd:
+                    return 1
+                return 0
+
+            run.cases[:] = [case0, case1]
+            run.stop.clear()
+            with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                    patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                    patch.object(run.procgroup, "run", side_effect=fail_checkout):
+                with self.assertRaises(subprocess.CalledProcessError):
+                    run.review(0)
+                self.assertTrue(run.stop.is_set())
+
+        # 4. If `run.stop` is set mid-fetch by another worker, subsequent git steps and review.py are skipped.
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp, "run")
+            folder.mkdir()
+            self.frozen(folder, sonnet)
+            seen_cmds = []
+
+            def stop_on_fetch(cmd, **kwargs):
+                seen_cmds.append(cmd)
+                if cmd[0] == "git" and "fetch" in cmd:
+                    run.stop.set()
+                return 0
+
+            run.cases[:] = [case0]
+            run.stop.clear()
+            with patch.object(run, "root", folder), patch.object(run, "reviewer", sonnet), \
+                    patch.object(run, "tier", "regular"), patch.object(run, "limit", None), \
+                    patch.object(run.procgroup, "run", side_effect=stop_on_fetch):
+                run.review(0)
+            self.assertFalse(any("merge-base" in cmd or "checkout" in cmd or cmd[0] == sys.executable for cmd in seen_cmds))
+            run.cases.clear()
+            run.stop.clear()
 
 
 if __name__ == "__main__":

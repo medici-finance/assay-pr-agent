@@ -14,7 +14,7 @@ import pathlib
 import statistics
 import sys
 
-from checks import RESULTS_LOCK, _parse_verified_manifest, shared_lock, verify_export_reviews
+from checks import RESULTS_LOCK, _parse_verified_manifest, receipt_usage, shared_lock, verify_export_reviews
 
 run = pathlib.Path(sys.argv[1])
 with shared_lock(run / RESULTS_LOCK):
@@ -35,12 +35,7 @@ if not recs and (type(reviewed) is not int or reviewed != 0):
 
 
 def usage(r):
-    u = r.get("model_usage") or {}
-    if "cache_creation_input_tokens" in u or "cache_read_input_tokens" in u:
-        total = u.get("input_tokens", 0) + u.get("cache_creation_input_tokens", 0) + u.get("cache_read_input_tokens", 0)
-        cached = u.get("cache_read_input_tokens", 0) + u.get("cache_creation_input_tokens", 0)
-        return total, cached, u.get("output_tokens", 0), (u.get("output_tokens_details") or {}).get("thinking_tokens", 0)
-    return (u.get("input_tokens", 0), u.get("cached_input_tokens", 0), u.get("output_tokens", 0), u.get("reasoning_output_tokens", 0))
+    return receipt_usage(r)
 rows = [usage(r) for r in recs]
 print("  input %d | cached %d | output %d | reasoning %d" % tuple(sum(x[i] for x in rows) for i in range(4)))
 # The cap is read from each receipt, and not fixed at twelve: a mid-tier review that reached its cap

@@ -40,10 +40,72 @@ def environment():
     return {name: os.environ[name] for name in KEPT if name in os.environ}
 
 
-def ask(prompt, model, timeout):
+# Maximum UTF-8 size passed via `--system-prompt=` on argv; larger leading system prompts stay on stdin.
+MAX_SYSTEM_ARG_BYTES = 32768
+
+
+def _message_text(content):
+    """Extract text from an OpenAI chat message's content (string, text-part list, or None)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and item.get("type", "text") == "text" and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+            else:
+                raise ValueError(f"unsupported message content part: {item!r}")
+        return "\n".join(parts)
+    raise ValueError(f"unsupported message content: {type(content).__name__}")
+
+
+def render_messages(messages):
+    """Split an OpenAI-style `messages` sequence into `(system_prompt, prompt)` for the Claude CLI,
+    preserving every message and its role in order.
+
+    Leading `system`/`developer` messages become `--system-prompt` when at least one non-system turn
+    follows and the combined text fits safely on argv; otherwise every message is rendered in order
+    on stdin with an explicit `[role]` header. When a single `user` turn remains after leading system
+    messages, stdin carries its text directly; multiple turns or non-`user` roles carry `[role]`
+    headers so earlier turns and roles are never dropped."""
+    if not isinstance(messages, (list, tuple)) or not messages:
+        raise ValueError("messages must be a non-empty sequence")
+    normalized = []
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("role"), str) or not msg["role"].strip():
+            raise ValueError(f"invalid chat message: {msg!r}")
+        normalized.append((msg["role"].strip(), _message_text(msg.get("content"))))
+    split = 0
+    while split < len(normalized) and normalized[split][0].lower() in ("system", "developer"):
+        split += 1
+    leading_system = normalized[:split]
+    rest = normalized[split:]
+    system_prompt = None
+    if leading_system and rest:
+        candidate = "\n\n".join(text for _, text in leading_system if text)
+        if candidate and "\x00" not in candidate and len(candidate.encode("utf-8")) <= MAX_SYSTEM_ARG_BYTES:
+            system_prompt = candidate
+        elif candidate:
+            rest = normalized
+    elif leading_system and not rest:
+        rest = normalized
+    if len(rest) == 1 and rest[0][0].lower() == "user":
+        prompt = rest[0][1]
+    else:
+        prompt = "\n\n".join(f"[{role}]\n{text}" for role, text in rest)
+    return system_prompt, prompt
+
+
+def ask(prompt, model, timeout, system_prompt=None):
     """One answer from the Claude Code CLI, on the subscription its configuration directory holds."""
     command = ["claude", "-p", "--safe-mode", "--output-format", "json", "--tools", "", "--strict-mcp-config",
                "--no-session-persistence", "--max-turns", "1", "--model", model]
+    if system_prompt is not None:
+        command.append(f"--system-prompt={system_prompt}")
     result = subprocess.run(command, input=prompt, env=environment(), capture_output=True, text=True, timeout=timeout)
     if result.returncode:
         raise RuntimeError(f"claude exited {result.returncode}: {result.stderr[:200]}")
@@ -63,9 +125,10 @@ class Completions:
         self.model, self.timeout, self.gate = model, timeout, gate
 
     async def create(self, model, messages, temperature=0.0, **settings):
+        system_prompt, prompt = render_messages(messages)
         # The pipeline's own batching gathers many calls; the gate keeps the CLI processes few.
         async with self.gate:
-            answer = await asyncio.to_thread(ask, messages[-1]["content"], self.model, self.timeout)
+            answer = await asyncio.to_thread(ask, prompt, self.model, self.timeout, system_prompt)
         # The shape the pipeline reads: an OpenAI-compatible response with one choice.
         return SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content=answer))])
 

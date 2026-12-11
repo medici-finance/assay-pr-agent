@@ -164,14 +164,26 @@ def roster_name(path):
     return f"{path.parent.name}/{path.name}" if path.name == "manifest.json" else path.name
 
 
-def roster_cases(path):
-    """The cases of a development roster: a list, or an object holding one under `cases`."""
-    value = json.loads(Path(path).read_text())
-    if isinstance(value, dict) and not isinstance(value.get("cases"), list):
+def parse_roster_cases(data, path):
+    """Parse a development roster from raw bytes: a list, or an object holding one under `cases`."""
+    value = json.loads(data)
+    if not isinstance(value, (list, dict)) or (isinstance(value, dict) and not isinstance(value.get("cases"), list)):
         raise SystemExit(f"{path} holds neither a list of cases nor a `cases` list")
     rows = value if isinstance(value, list) else value["cases"]
     if not all(isinstance(row, dict) for row in rows):
         raise SystemExit(f"{path} holds a case that is not an object")
+    return rows
+
+
+def roster_snapshot(path):
+    """Read a development roster once and return `(rows, sha256)` parsed and hashed from the same bytes."""
+    data = Path(path).read_bytes()
+    return parse_roster_cases(data, path), hashlib.sha256(data).hexdigest()
+
+
+def roster_cases(path):
+    """The cases of a development roster: a list, or an object holding one under `cases`."""
+    rows, _ = roster_snapshot(path)
     return rows
 
 
@@ -536,12 +548,26 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
         pairs = ", ".join(f"{ep} and {sub}" for ep, sub in cross)
         raise SystemExit(f"endpoint and subscription judges share a results folder, so one would refuse the other's "
                          f"saved judgments: {pairs}")
-    cases = golden_cases(martian)
     folder = martian / "offline/golden_comments"
-    golden = sum(len(entry["comments"]) for path in sorted(folder.glob("*.json")) for entry in json.loads(path.read_text()))
+    golden_files = [(item, item.read_bytes()) for item in sorted(p for p in folder.rglob("*") if p.is_file())]
+    golden_dir_sha = hashlib.sha256(
+        "\n".join(f"{item.relative_to(folder)} {hashlib.sha256(raw).hexdigest()}" for item, raw in golden_files).encode()
+    ).hexdigest()
+    cases, golden = [], 0
+    for item, raw in golden_files:
+        if item.parent != folder or item.suffix != ".json":
+            continue
+        for entry in json.loads(raw):
+            nwo, number, source, original = locate(entry)
+            cases.append({"nwo": nwo, "pr_number": number, "revision_source": source, "original": original,
+                          "golden_url": entry["url"],
+                          "source_file": item.name, "az_comment": entry.get("az_comment"), "title": entry.get("pr_title") or ""})
+            golden += len(entry["comments"])
     if len(cases) != CASES or golden != GOLDEN_COMMENTS:
         raise SystemExit(f"expected {CASES} cases and {GOLDEN_COMMENTS} golden comments, found {len(cases)} and {golden}")
-    published = json.loads((martian / BENCHMARK_DATA).read_text())
+    published_bytes = (martian / BENCHMARK_DATA).read_bytes()
+    published_sha = hashlib.sha256(published_bytes).hexdigest()
+    published = json.loads(published_bytes)
     if {case["golden_url"] for case in cases} != set(published):
         raise SystemExit("the golden entries are not the benchmark data's keys")
     checked = 0
@@ -592,9 +618,9 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
         raise SystemExit("two cases review the same PR revision")
     rosters_checked, overlapping = [], []
     for path in rosters:
-        rows = roster_cases(path)
+        rows, roster_sha = roster_snapshot(path)
         name = roster_name(path)
-        rosters_checked.append({"name": roster_name(path), "sha256": digest(path), "cases": len(rows)})
+        rosters_checked.append({"name": name, "sha256": roster_sha, "cases": len(rows)})
         for case in cases:
             for row in rows:
                 how = overlap(case, row)
@@ -614,17 +640,20 @@ def _build_locked(run, martian, rosters, tier, judges, max_input_tokens=None, ow
     publish(run / "golden.json", golden_rows)
     publish(run / "overlap.json", overlap_rows)
     pin = json.loads((run / "assay-pin.json").read_text())
+    reviewer_cfg = load_reviewer(run)
+    snap_digests = {"offline/golden_comments": golden_dir_sha, BENCHMARK_DATA: published_sha}
     freeze = {
         "created_utc": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
         "assay_commit": pin["commit"], "assay_tag": pin["tag"],
-        "reviewer": load_reviewer(run), "reviewer_label": REVIEWERS[load_reviewer(run)["provider"]], "tier": tier,
+        "reviewer": reviewer_cfg, "reviewer_label": REVIEWERS[reviewer_cfg["provider"]], "tier": tier,
         # The prompt limit each review runs within, where the run froze one: a tier's budget is a multiple of it.
         "max_input_tokens": max_input_tokens,
         "martian_commit": MARTIAN_COMMIT, "manifest_sha256": hashlib.sha256(manifest.encode()).hexdigest(),
         "golden_sha256": hashlib.sha256(golden_rows.encode()).hexdigest(),
         # The overlap-free score is taken over the cases the overlap check leaves, so it is frozen with the roster.
         "overlap_sha256": hashlib.sha256(overlap_rows.encode()).hexdigest(),
-        "benchmark_sha256": {name: digest(martian / name) if (martian / name).exists() else None for name in SCORED_FILES},
+        "benchmark_sha256": {name: snap_digests[name] if name in snap_digests else (digest(martian / name) if (martian / name).exists() else None)
+                             for name in SCORED_FILES},
         "cases": len(cases), "golden_comments": golden,
         "revision_sources": {source: sum(case["revision_source"] == source for case in cases)
                              for source in sorted({case["revision_source"] for case in cases})},
