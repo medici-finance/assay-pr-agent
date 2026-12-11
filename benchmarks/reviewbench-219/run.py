@@ -1,4 +1,5 @@
-"""Replay both tiers on frozen public PRs. Each PR has a disposable checkout."""
+"""Replay both tiers on frozen public PRs. Each PR has a disposable checkout, and each review runs
+within the prompt limit the run froze where it froze one."""
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import fcntl
 import json
@@ -12,7 +13,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, check_run, kept_environment, load_reviewer, signed_in
+from review_output import REVIEWERS, check_run, kept_environment, load_limit, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -23,6 +24,9 @@ env.update(GIT_CONFIG_GLOBAL=os.devnull, GIT_CONFIG_NOSYSTEM="1", GIT_TERMINAL_P
 stop = threading.Event()
 # The reviewer a run was prepared with, read once at startup so a resume cannot change it.
 reviewer = None
+# The prompt limit its preparation froze, read at the same time. None leaves each review to the limit
+# the pinned package reads from its own settings.
+limit = None
 quota_lock = threading.Lock()
 quota_until = 0
 
@@ -79,12 +83,13 @@ def review(index):
                 wait_for_subscription()
             if stop.is_set():
                 return
-            print(f"[{index + 1}/{len(cases)}] {key} {tier} {REVIEWERS[provider]} {model}",flush=True)
+            within = f" within {limit} tokens" if limit is not None else ""
+            print(f"[{index + 1}/{len(cases)}] {key} {tier}{within} {REVIEWERS[provider]} {model}",flush=True)
             # Its own process group: a timeout or shutdown also stops the CLI processes it started.
             # The review asks the provider CLI for the login itself, so its receipt names what the CLI
-            # reported before it. It is given the reviewer this run started with, and refuses a
-            # reviewer.json changed since.
-            started = [str(provider), str(model)]
+            # reported before it. It is given the reviewer this run started with and the prompt limit
+            # the run froze, and refuses a reviewer.json changed since.
+            started = [str(provider), str(model)] + ([limit] if limit is not None else [])
             code = procgroup.run([sys.executable, str(root/"review.py"),str(index),tier,str(repo),*started], env=env, cwd=root,
                                  timeout=2000)
             if code:
@@ -92,7 +97,7 @@ def review(index):
                 raise RuntimeError(f"case {index}, tier {tier} failed; see receipt")
 
 def main():
-    global reviewer
+    global reviewer, limit
     if not (root / "assay-pin.json").exists():
         sys.exit(
             "This run has no assay-pin.json. Resume a historical run with the scripts staged "
@@ -104,6 +109,12 @@ def main():
         reviewer = load_reviewer(root)
     except ValueError as error:
         sys.exit(f"reviewer.json in this run is not a reviewer ({error}). Fix it, or prepare a new run directory.")
+    # Read once with the reviewer, and refused before any checkout or login, as a file that is not a
+    # reviewer is.
+    try:
+        limit = load_limit(root)
+    except ValueError as error:
+        sys.exit(f"{error}. Fix it, or prepare a new run directory.")
     provider = reviewer["provider"]
     # An early refusal before any checkout; each review then asks the provider CLI itself.
     if signed_in(provider, env) is None:

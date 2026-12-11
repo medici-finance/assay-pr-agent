@@ -33,6 +33,9 @@ KEPT = ("PATH", "LANG", "LC_ALL", "HOME", "USER", "CODEX_HOME", "CLAUDE_CONFIG_D
 # against the home directory where it is named with `~`, and against the working directory otherwise.
 # It is passed on as that absolute path.
 DIRECTORIES = ("CODEX_HOME", "CLAUDE_CONFIG_DIR")
+# The prompt limit a run's preparation froze before its first review, where it froze one. The runner
+# reads it once at startup and gives it to each review after the reviewer.
+LIMIT = "prompt-limit.json"
 
 
 def validate_reviewer(value):
@@ -53,6 +56,39 @@ def load_reviewer(root):
     except FileNotFoundError:
         return validate_reviewer(DEFAULT_REVIEWER)
     return validate_reviewer(json.loads(saved))
+
+
+def limit_argument(value):
+    """Check a prompt limit as the text a review's command line carries it in, and return it: a whole
+    number of tokens, one at the least, as the pinned package takes it."""
+    if not isinstance(value, str) or not (value.isascii() and value.isdigit()) or int(value) < 1:
+        raise ValueError("a prompt limit is a whole number of tokens, one at the least")
+    return value
+
+
+def frozen_limit(value):
+    """What a run's preparation writes to freeze the prompt limit its operator named."""
+    return {"max_input_tokens": int(limit_argument(value))}
+
+
+def load_limit(root):
+    """The prompt limit a run froze before its first review, as the text its reviews' command lines
+    carry it in, or None where the run froze none, which leaves each review to the limit the pinned
+    package reads from its own settings."""
+    path = Path(root) / LIMIT
+    try:
+        raw = path.read_text()
+    except FileNotFoundError:
+        return None
+    try:
+        saved = json.loads(raw)
+    except ValueError:
+        saved = None
+    limit = saved.get("max_input_tokens") if isinstance(saved, dict) else None
+    # JSON `true` reads as an int in Python, and is no number of tokens.
+    if not isinstance(saved, dict) or set(saved) != {"max_input_tokens"} or type(limit) is not int or limit < 1:
+        raise ValueError(f"{LIMIT} in this run is not a prompt limit")
+    return str(limit)
 
 
 def kept_environment():
@@ -373,12 +409,14 @@ def review_setup(root, arguments):
     index, tier, repo, *started = arguments
     if tier not in TIERS:
         raise ValueError(USAGE)
-    # A limit is a whole number of tokens, one at the least, as the pinned package takes it.
+    # A limit is a whole number of tokens, one at the least, as the pinned package takes it: the same
+    # text the runner reads from the limit its run froze.
     limit = None
     if len(started) == 3:
-        if not isinstance(started[2], str) or not (started[2].isascii() and started[2].isdigit()) or int(started[2]) < 1:
-            raise ValueError(USAGE)
-        limit = int(started[2])
+        try:
+            limit = int(limit_argument(started[2]))
+        except ValueError:
+            raise ValueError(USAGE) from None
     reviewer = load_reviewer(root)
     if started:
         # One run's reviews all come from the reviewer it was started with.

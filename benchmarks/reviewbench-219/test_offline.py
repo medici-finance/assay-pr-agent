@@ -894,7 +894,15 @@ class ReviewerConfiguration(unittest.TestCase):
                  "supply --model with --provider claude"),
                 (["--effort", "high"], 2, "unknown option: --effort"),
                 (["--provider", "cursor", "--model", "m"], 1,
-                 "reviewer.json must hold a provider (codex or claude) and a plain model ID")):
+                 "reviewer.json must hold a provider (codex or claude) and a plain model ID"),
+                (["--max-input-tokens", "0"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "-5"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "4 000"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "40,000"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "٤٠٠٠٠"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                (["--max-input-tokens", "40000.0"], 1, "a prompt limit is a whole number of tokens, one at the least"),
+                # The reviewer is checked first: a Claude run without a model is refused before its limit is read.
+                (["--max-input-tokens", "40000", "--provider", "claude"], 2, "supply --model with --provider claude")):
             with self.subTest(arguments=arguments), tempfile.TemporaryDirectory() as tmp:
                 target = Path(tmp, "run")
                 result = subprocess.run(["sh", str(prepare), str(target), *arguments], capture_output=True, text=True,
@@ -904,6 +912,46 @@ class ReviewerConfiguration(unittest.TestCase):
                 self.assertIn(message, result.stderr)
                 # Each check comes before the run directory and the pin.
                 self.assertFalse(target.exists())
+
+    def test_preparing_a_run_freezes_the_prompt_limit_it_was_asked_for(self):
+        # The preparation up to its first download, with Git answering from a stand-in: the pin is the
+        # stand-in's, and nothing is fetched.
+        prepare = Path(review_output.__file__).with_name("prepare.sh")
+        with tempfile.TemporaryDirectory() as tmp:
+            stand_in = Path(tmp, "bin")
+            stand_in.mkdir()
+            (stand_in / "python3").symlink_to(sys.executable)
+            (stand_in / "git").write_text(
+                "#!/bin/sh\n"
+                "# Where the repository is, and one commit that holds a package: all the pin asks.\n"
+                'for argument in "$@"; do\n'
+                '  case $argument in\n'
+                '    --show-toplevel) echo "$STAND_IN_REPO" ;;\n'
+                '    *"{commit}") echo cccccccccccccccccccccccccccccccccccccccc ;;\n'
+                '    ls-tree) printf \'100644 blob bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb\\t__init__.py\\0\' ;;\n'
+                '    archive) echo "the stand-in Git has no archive" >&2; exit 97 ;;\n'
+                '  esac\n'
+                'done\n')
+            (stand_in / "git").chmod(0o755)
+            env = dict(os.environ, PATH=f"{stand_in}:{os.environ['PATH']}", STAND_IN_REPO=str(Path(tmp, "repo")))
+            def prepare_run(*options):
+                target = Path(tmp, "run")
+                shutil.rmtree(target, ignore_errors=True)
+                result = subprocess.run(["sh", str(prepare), str(target), "--provider", "claude", "--model", "claude-sonnet-5-5",
+                                         *options], capture_output=True, text=True, stdin=subprocess.DEVNULL, env=env, timeout=60)
+                # Stopped at its first download, after all it writes before any.
+                self.assertEqual((result.returncode, result.stdout, result.stderr),
+                                 (97, "", "the stand-in Git has no archive\n"))
+                return target
+            target = prepare_run("--max-input-tokens", "40000")
+            # The limit is written where the runner reads it, beside the reviewer.
+            self.assertEqual((target / review_output.LIMIT).read_text(), '{"max_input_tokens": 40000}\n')
+            self.assertEqual(review_output.load_limit(target), "40000")
+            self.assertEqual(json.loads((target / "reviewer.json").read_text()), {"provider": "claude", "model": "claude-sonnet-5-5"})
+            # A run prepared without a limit has none to read.
+            target = prepare_run()
+            self.assertFalse((target / review_output.LIMIT).exists())
+            self.assertIsNone(review_output.load_limit(target))
 
     def test_a_provider_whose_cli_is_not_installed_has_no_login(self):
         empty = Path(tempfile.mkdtemp())
@@ -1345,6 +1393,88 @@ class ReviewerConfiguration(unittest.TestCase):
         self.assertTrue(all(len(args) == 7 and args[4].endswith("/repo") for args in started))
         self.assertEqual([options["env"] for options in options_seen], [run.env, run.env])
         self.assertNotIn("login", json.dumps(run.env))
+
+    def test_the_runner_starts_each_review_within_the_prompt_limit_its_run_froze(self):
+        import contextlib
+        import io
+        import run
+        case = {"nwo": "octo/cat", "pr_number": 1, "base": "a" * 40, "head": "b" * 40}
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        started, printed = [], io.StringIO()
+        def start(args, **options):
+            started.append(args)
+            return 0
+        with tempfile.TemporaryDirectory() as tmp, patch.object(run, "root", Path(tmp)), \
+                patch.object(run, "reviewer", sonnet), patch.object(run, "cases", [case]), patch.object(run, "fetch"), \
+                patch.object(run, "limit", "40000"), patch.object(run.procgroup, "run", side_effect=start), \
+                patch.object(run.subprocess, "run", return_value=type("Done", (), {"returncode": 0})()), \
+                contextlib.redirect_stdout(printed):
+            run.review(0)
+        # The reviewer this run started with, then the limit its preparation froze: on both tiers, as
+        # the text the review's command line takes it in.
+        self.assertEqual([args[5:] for args in started], [["claude", "claude-sonnet-5-5", "40000"]] * 2)
+        self.assertTrue(all(len(args) == 8 and args[4].endswith("/repo") for args in started))
+        # Each review says which limit it runs within.
+        self.assertEqual(printed.getvalue().splitlines(),
+                         ["[1/1] octo_cat_1-bbbbbbbb regular within 40000 tokens Claude Code claude-sonnet-5-5",
+                          "[1/1] octo_cat_1-bbbbbbbb max within 40000 tokens Claude Code claude-sonnet-5-5"])
+
+    def test_a_run_reads_at_startup_the_prompt_limit_it_froze_and_refuses_one_that_is_no_limit(self):
+        import contextlib
+        import io
+        import run
+        sonnet = {"provider": "claude", "model": "claude-sonnet-5-5"}
+        refused = "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory."
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assay-pin.json").write_text("{}")
+            (root / "manifest.json").write_text(json.dumps([{}] * 219))
+            (root / "reviewer.json").write_text(json.dumps(sonnet))
+            seen = []
+            def start():
+                # The runner on this run directory, its reviews replaced by a record of the limit each
+                # was started with. What the runner read is kept off the other tests, which start
+                # reviews without it. It answers with how the run ended and how often the login was asked.
+                seen.clear()
+                run.stop.clear()
+                run.cases.clear()
+                outcome = None
+                with patch.object(run, "limit", None), patch.object(run, "root", root), \
+                        patch.object(run, "signed_in", return_value="Claude Code login (claude.ai)") as login, \
+                        patch.object(run, "review", lambda index: seen.append(run.limit)), \
+                        patch.object(run.procgroup, "exit_on_signals"), patch.object(sys, "argv", ["run.py", "0"]), \
+                        contextlib.redirect_stdout(io.StringIO()):
+                    try:
+                        run.main()
+                    except SystemExit as stopped:
+                        outcome = stopped.code
+                return outcome, login.call_count
+            # A run prepared without a limit, as every run prepared before the option existed, leaves
+            # each review to the limit the pinned package reads from its own settings.
+            self.assertEqual(start(), (None, 1))
+            self.assertEqual(seen, [None])
+            # What preparation writes is what the runner reads.
+            (root / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")
+            self.assertEqual(review_output.load_limit(root), "40000")
+            self.assertEqual(start(), (None, 1))
+            self.assertEqual(seen, ["40000"])
+            # A file that is not a prompt limit ends the run at startup with one sentence that names
+            # the file: before the provider is asked for its login, and before any review.
+            for bad in ("", "not json", "40000", "[]", "[40000]", "{}", '{"max_input_tokens": "40000"}',
+                        '{"max_input_tokens": 40000.0}', '{"max_input_tokens": true}', '{"max_input_tokens": 0}',
+                        '{"max_input_tokens": -5}', '{"max_input_tokens": null}', '{"max_input_tokens": 40000, "tier": "mid"}',
+                        '{"prompt_limit": 40000}'):
+                with self.subTest(bad=bad):
+                    (root / review_output.LIMIT).write_text(bad)
+                    self.assertEqual(start(), (refused, 0))
+                    self.assertEqual(seen, [])
+            # A limit is a whole number of tokens, one at the least, in the digits a command line takes.
+            for bad in ("", "0", "-5", "+5", "4 000", "40,000", "٤٠٠٠٠", "40000.0", " 40000", "40000\n", None, ["40000"], 40000):
+                with self.subTest(bad=bad), self.assertRaises(ValueError) as stopped:
+                    review_output.frozen_limit(bad)
+                self.assertEqual(str(stopped.exception), "a prompt limit is a whole number of tokens, one at the least")
+            self.assertEqual(review_output.frozen_limit("1"), {"max_input_tokens": 1})
+            self.assertEqual(review_output.frozen_limit("040000"), {"max_input_tokens": 40000})
 
     def test_a_review_runs_from_a_staged_run_and_ties_it_only_once_it_can_review(self):
         # `review.py` as the runner starts it, from a staged run. The pinned reviewer and the provider
@@ -1904,9 +2034,9 @@ class ReviewerConfiguration(unittest.TestCase):
             self.assertEqual(len(attempts()), 4)
             self.assertEqual(tied_reviewer(run), sonnet)
             outcome_is(state="reviewed")
-            # A run that froze a prompt limit has the runner pass it, and the review runs at the mid tier
-            # within it: its tier's budget is a multiple of that limit, and its publication is read with
-            # the reviews of the run.
+            # Started as the runner of a run that froze a prompt limit starts a review, with the limit
+            # after the reviewer, the review runs at the mid tier within it: its tier's budget is a
+            # multiple of that limit, and its publication is read with the reviews of the run.
             mid = subprocess.run([sys.executable, str(run / "review.py"), "0", "mid", str(repo), *started, "40000"], cwd=tmp,
                                  env={"PATH": f"{provider}:{git_directory}:/usr/bin:/bin", "HOME": tmp},
                                  capture_output=True, text=True, timeout=120)
