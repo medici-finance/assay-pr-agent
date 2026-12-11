@@ -13,7 +13,7 @@ import threading
 import time
 import procgroup
 from quota import read_quota
-from review_output import REVIEWERS, NO_LIMIT, check_run, kept_environment, load_limit, load_reviewer, signed_in
+from review_output import REVIEWERS, NO_LIMIT, Unreadable, check_run, kept_environment, load_limit, load_reviewer, signed_in
 
 root = Path(__file__).resolve().parent
 cases = []
@@ -109,6 +109,8 @@ def main():
     assert len(cases) == 219
     try:
         reviewer = load_reviewer(root)
+    except Unreadable as error:
+        sys.exit(f"{error}. Fix it, or prepare a new run directory.")
     except ValueError as error:
         sys.exit(f"reviewer.json in this run is not a reviewer ({error}). Fix it, or prepare a new run directory.")
     # Read once with the reviewer, and refused before any checkout or login, as a file that is not a

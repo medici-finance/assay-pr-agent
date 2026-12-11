@@ -721,6 +721,21 @@ class ReviewerConfiguration(unittest.TestCase):
                               side_effect=FileNotFoundError(errno.ENOENT, "removed", "reviewer.json")):
                 self.assertEqual(review_output.load_reviewer(tmp), {"provider": "codex", "model": "gpt-6.2-sol"})
             self.assertEqual(review_output.load_reviewer(tmp), chosen)
+        # A reviewer.json that is there and cannot be read, as a directory of its name is or a file
+        # the operator may not read, is no default choice: it is named with the system's reason.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "reviewer.json").mkdir()
+            with self.assertRaises(ValueError) as refused:
+                review_output.load_reviewer(tmp)
+            self.assertEqual(str(refused.exception),
+                             f"reviewer.json in this run cannot be read ({self.unreadable(root / 'reviewer.json')})")
+            (root / "reviewer.json").rmdir()
+            with patch.object(review_output.Path, "read_text",
+                              side_effect=PermissionError(errno.EACCES, "Permission denied", "reviewer.json")):
+                with self.assertRaises(ValueError) as refused:
+                    review_output.load_reviewer(tmp)
+            self.assertEqual(str(refused.exception), "reviewer.json in this run cannot be read (Permission denied)")
         # The model reaches agent names, receipts and state directories, so it is a plain ID.
         for bad in ({"provider": "cursor", "model": "m"}, {"provider": "claude", "model": "a/b"},
                     {"provider": "claude", "model": "../m"}, {"provider": "claude", "model": "m model"},
@@ -1013,6 +1028,15 @@ class ReviewerConfiguration(unittest.TestCase):
         (root / tier / "findings").mkdir(parents=True, exist_ok=True)
         (root / tier / "findings" / (key + ".json")).write_text(json.dumps(candidate))
 
+    @staticmethod
+    def unreadable(path):
+        """What the system says of a file that cannot be read, as a refusal names it."""
+        try:
+            path.read_text()
+        except OSError as error:
+            return error.strerror
+        raise AssertionError(f"{path} could be read")
+
     def test_a_run_whose_reviewer_json_is_not_a_reviewer_says_so(self):
         import run
         for bad in ("not json", json.dumps({"provider": "cursor", "model": "m"}), json.dumps({"provider": "claude"})):
@@ -1030,6 +1054,21 @@ class ReviewerConfiguration(unittest.TestCase):
                                 str(stopped.exception.code))
                 self.assertTrue(stopped.exception.code.endswith("). Fix it, or prepare a new run directory."))
                 login.assert_not_called()
+        # One that is there and cannot be read, as a directory of its name is, ends the run the same
+        # way, with the system's reason in place of what is wrong with it.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "assay-pin.json").write_text("{}")
+            (root / "manifest.json").write_text(json.dumps([{}] * 219))
+            (root / "reviewer.json").mkdir()
+            with patch.object(run, "root", root), patch.object(run, "signed_in") as login, \
+                    patch.object(sys, "argv", ["run.py"]), self.assertRaises(SystemExit) as stopped:
+                run.main()
+            run.cases.clear()
+            self.assertEqual(stopped.exception.code,
+                             f"reviewer.json in this run cannot be read ({self.unreadable(root / 'reviewer.json')}). "
+                             "Fix it, or prepare a new run directory.")
+            login.assert_not_called()
 
     def test_a_run_with_reviews_is_not_resumed_by_another_reviewer(self):
         import run
@@ -1138,8 +1177,17 @@ class ReviewerConfiguration(unittest.TestCase):
                 review_output.check_tie(root, sonnet)
             self.assertEqual(str(refused.exception),
                              "reviewer-bound.json in this run is not a reviewer. Restore it, or prepare a new run directory.")
-            # A claimer killed between writing the tie and publishing it leaves only its staging file.
+            # A tie that cannot be read, as a directory of its name is, is refused the same way, and
+            # is not replaced.
             (root / review_output.BOUND).unlink()
+            (root / review_output.BOUND).mkdir()
+            with self.assertRaises(ValueError) as refused:
+                review_output.check_tie(root, sonnet)
+            self.assertEqual(str(refused.exception),
+                             "reviewer-bound.json in this run is not a reviewer. Restore it, or prepare a new run directory.")
+            self.assertTrue((root / review_output.BOUND).is_dir())
+            (root / review_output.BOUND).rmdir()
+            # A claimer killed between writing the tie and publishing it leaves only its staging file.
             (root / ("." + review_output.BOUND + ".pending")).write_text('{"provider": "cl')
             (root / "reviewer.json").write_text(json.dumps(sol))
             review_output.bind_reviewer(root, sol)
@@ -1591,7 +1639,17 @@ class ReviewerConfiguration(unittest.TestCase):
                     self.assertEqual(str(refused.exception),
                                      "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory.")
                     asked.assert_not_called()
+            # A limit file that cannot be read, as a directory of its name is, ends the review the
+            # same way, with the system's reason, and with the provider not asked.
             (root / review_output.LIMIT).unlink()
+            (root / review_output.LIMIT).mkdir()
+            with patch.object(review_output, "signed_in") as asked, self.assertRaises(ValueError) as refused:
+                review_output.review_setup(root, ["1", "mid", "/tmp/repo"])
+            self.assertEqual(str(refused.exception),
+                             f"prompt-limit.json in this run cannot be read ({self.unreadable(root / review_output.LIMIT)}). "
+                             "Fix it, or prepare a new run directory.")
+            asked.assert_not_called()
+            (root / review_output.LIMIT).rmdir()
             with patch.object(review_output, "signed_in", return_value="Claude Code login (claude.ai)"):
                 for said_none in (["1", "max", "/tmp/repo", "claude", "claude-sonnet-5-5", review_output.NO_LIMIT],
                                   ["1", "mid", "/tmp/repo", "claude", "claude-sonnet-5-5", review_output.NO_LIMIT]):
@@ -1714,6 +1772,14 @@ class ReviewerConfiguration(unittest.TestCase):
                     (root / review_output.LIMIT).write_text(bad)
                     self.assertEqual(start(), (refused, 0))
                     self.assertEqual(seen, [])
+            # A limit file that is there and cannot be read, as a directory of its name is, ends the
+            # run the same way, with the system's reason.
+            (root / review_output.LIMIT).unlink()
+            (root / review_output.LIMIT).mkdir()
+            self.assertEqual(start(), (f"prompt-limit.json in this run cannot be read ({self.unreadable(root / review_output.LIMIT)}). "
+                                       "Fix it, or prepare a new run directory.", 0))
+            self.assertEqual(seen, [])
+            (root / review_output.LIMIT).rmdir()
             # A limit is a whole number of tokens, one at the least, in the digits a command line takes.
             for bad in ("", "0", "-5", "+5", "4 000", "40,000", "٤٠٠٠٠", "40000.0", " 40000", "40000\n", None, ["40000"], 40000):
                 with self.subTest(bad=bad), self.assertRaises(ValueError) as stopped:
@@ -2331,6 +2397,22 @@ class ReviewerConfiguration(unittest.TestCase):
             refused = review(False, repo)
             self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
                              (1, "", "prompt-limit.json in this run is not a prompt limit. Fix it, or prepare a new run directory."))
+            # A limit file that cannot be read, as a directory of its name is, the same way.
+            (run / review_output.LIMIT).unlink()
+            (run / review_output.LIMIT).mkdir()
+            refused = review(False, repo)
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", f"prompt-limit.json in this run cannot be read ({self.unreadable(run / review_output.LIMIT)}). "
+                                     "Fix it, or prepare a new run directory."))
+            (run / review_output.LIMIT).rmdir()
+            # A reviewer.json that cannot be read ends a review the same way.
+            (run / "reviewer.json").unlink()
+            (run / "reviewer.json").mkdir()
+            refused = review(True, repo)
+            self.assertEqual((refused.returncode, refused.stdout, refused.stderr.strip()),
+                             (1, "", f"reviewer.json in this run cannot be read ({self.unreadable(run / 'reviewer.json')})"))
+            (run / "reviewer.json").rmdir()
+            (run / "reviewer.json").write_text(json.dumps(sonnet))
             # A limit file that appeared after the runner read none ends the review the runner
             # started, with one sentence and nothing written.
             (run / review_output.LIMIT).write_text(json.dumps(review_output.frozen_limit("40000")) + "\n")

@@ -56,15 +56,29 @@ def validate_reviewer(value):
     return dict(value)
 
 
+class Unreadable(ValueError):
+    """A file a run is configured by that is there and cannot be read, as a directory of its name
+    is. Its message names the file and says why, so a runner ends with it as it ends with a file
+    that is not what it should be."""
+
+
+def read_setting(path, absent):
+    """The text of a file a run is configured by, or `absent` where the run holds none. One that is
+    there and cannot be read is refused with the system's reason, for the runner and a review to
+    say in one sentence."""
+    try:
+        return path.read_text()
+    except FileNotFoundError:
+        return absent
+    except OSError as error:
+        raise Unreadable(f"{path.name} in this run cannot be read ({error.strerror or error})") from None
+
+
 def load_reviewer(root):
     """The reviewer a run uses: its reviewer.json, or the historical default. One that is there
     to be found and gone when it is read is no choice, as one that was never written."""
-    path = Path(root) / "reviewer.json"
-    try:
-        saved = path.read_text()
-    except FileNotFoundError:
-        return validate_reviewer(DEFAULT_REVIEWER)
-    return validate_reviewer(json.loads(saved))
+    saved = read_setting(Path(root) / "reviewer.json", None)
+    return validate_reviewer(DEFAULT_REVIEWER if saved is None else json.loads(saved))
 
 
 def limit_argument(value):
@@ -84,10 +98,8 @@ def load_limit(root):
     """The prompt limit a run froze before its first review, as the text its reviews' command lines
     carry it in, or None where the run froze none, which leaves each review to the limit the pinned
     package reads from its own settings."""
-    path = Path(root) / LIMIT
-    try:
-        raw = path.read_text()
-    except FileNotFoundError:
+    raw = read_setting(Path(root) / LIMIT, None)
+    if raw is None:
         return None
     try:
         saved = json.loads(raw)
@@ -244,7 +256,11 @@ def read_tie(path):
         limit = value.get("limit", UNSAID)
         if limit is not UNSAID and not (limit is None or type(limit) is int and limit >= 1):
             raise ValueError
-    except (ValueError, TypeError, KeyError, AttributeError):
+    except FileNotFoundError:
+        # No tie, which the caller reads as none.
+        raise
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        # Not a reviewer, as a directory of its name is.
         raise ValueError(f"{BOUND} in this run is not a reviewer. Restore it, or prepare a new run directory.") from None
     return reviewer, running, limit
 
